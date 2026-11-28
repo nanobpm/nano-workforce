@@ -1,3 +1,9 @@
+## [0.236.2](https://github.com/nanobpm/nano-workforce/compare/v0.236.1...v0.236.2) (2026-11-28)
+
+### Bug Fixes
+
+* **deps:** adopt @nanobpm/urban ^0.101.1 and urban-testkit ^1.8.5 ([#1117](https://github.com/nanobpm/nano-workforce/issues/1117)) ([8b508be](https://github.com/nanobpm/nano-workforce/commit/8b508be3a25de7664e77d2adc3afd95b72950324))
+
 ## [0.236.1](https://github.com/nanobpm/nano-workforce/compare/v0.236.0...v0.236.1) (2026-11-27)
 
 ### Documentation
