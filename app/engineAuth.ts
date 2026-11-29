@@ -53,6 +53,12 @@ function nonBlank(v: string | undefined): string | undefined {
   return t ? t : undefined;
 }
 
+/** A credential value forwarded VERBATIM (whitespace can be significant in a password/secret);
+ *  only an all-blank value counts as unset. */
+function presentVerbatim(v: string | undefined): string | undefined {
+  return v !== undefined && v.trim() !== "" ? v : undefined;
+}
+
 /** Pure: which strategy the environment selects. An explicit SDK strategy wins; otherwise a
  *  `CAMUNDA_TOKEN` maps to `BEARER`; otherwise `NONE`. Throws on an unknown strategy so a typo is
  *  loud at boot instead of a silent unauthenticated client. */
@@ -88,11 +94,11 @@ export function createAuthenticatedEngineClient(opts: EngineClientOptions): { cl
   };
   if (strategy === "BASIC" || strategy === "OAUTH") {
     for (const k of SDK_AUTH_KEYS) {
-      const v = nonBlank(env[k]);
+      const v = presentVerbatim(env[k]);
       if (v !== undefined && k !== "CAMUNDA_AUTH_STRATEGY") config[k] = v;
     }
   }
-  const bearer = strategy === "BEARER" ? nonBlank(env.CAMUNDA_TOKEN) : undefined;
+  const bearer = strategy === "BEARER" ? presentVerbatim(env.CAMUNDA_TOKEN) : undefined;
   if (bearer) {
     // The SDK has no static-bearer strategy (and skips its auth interceptor under NONE), so the
     // CAMUNDA_TOKEN mapping injects the header through the SDK's `fetch` seam — every SDK REST
@@ -154,13 +160,20 @@ let lastHeaderError: string | undefined;
 export async function engineHeaders(
   base: Record<string, string> = {},
   auth?: EngineAuth,
+  signal?: AbortSignal | null,
 ): Promise<Record<string, string>> {
+  // Honour the caller's deadline while awaiting the provider: race it against the signal WITHOUT
+  // cancelling the (shared) provider work, so a stalled OAuth token fetch cannot outlast the
+  // caller's timeout. An abort rejects with the signal's reason, like `fetch` itself would.
+  signal?.throwIfAborted();
   try {
     const provider = auth ?? engineAuth();
-    const headers = { ...base, ...(await provider.headers()) };
+    const authHeaders = await raceAbort(provider.headers(), signal);
+    const headers = { ...base, ...authHeaders };
     lastHeaderError = undefined;
     return headers;
   } catch (err) {
+    if (signal?.aborted && err === signal.reason) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     if (msg !== lastHeaderError) {
       lastHeaderError = msg;
@@ -168,6 +181,24 @@ export async function engineHeaders(
     }
     return { ...base };
   }
+}
+
+function raceAbort<T>(p: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return p;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
 }
 
 /** THE way to `fetch` an engine REST URL. Every raw engine request goes through here so its
@@ -182,7 +213,7 @@ export async function engineFetch(
   new Headers(init.headers).forEach((v, k) => {
     base[k] = v;
   });
-  return fetchImpl(url, { ...init, headers: await engineHeaders(base, opts.auth) });
+  return fetchImpl(url, { ...init, headers: await engineHeaders(base, opts.auth, init.signal) });
 }
 
 /** One-line description of the resolved strategy, for boot logs and auth-failure hints. */

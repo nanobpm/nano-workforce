@@ -1,6 +1,9 @@
 // Guard (issue #1122): engine auth is constructed in ONE place — `app/engineAuth.ts`. A raw engine
 // fetch that builds its own `Authorization` (the historical `Bearer $CAMUNDA_TOKEN` per call site)
-// silently 401s under Basic/OAuth, so any reintroduction of that pattern fails here.
+// silently 401s under Basic/OAuth, so any reintroduction of that pattern fails here. Beyond the
+// historical spellings, every raw `fetch(` aimed at an engine base URL must take its headers from the
+// shared provider (`engineHeaders`) — an unauthenticated engine fetch or an inline `authorization`
+// header is a bypass (use `engineFetch`, which does this for you).
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
@@ -20,6 +23,24 @@ const BANNED: { re: RegExp; why: string }[] = [
   { re: /httpC8RestReader\(\{[^}]*\btoken\s*:/, why: "C8 REST reader with its own bearer (pass fetch: engineFetch)" },
 ];
 
+/** A raw (non-`engineFetch`) fetch whose URL starts from an engine base. */
+const ENGINE_FETCH = /(?<![\w.])fetch\(\s*`\$\{(base|ENGINE_BASE|restAddress|engineRest\.restAddress|rest)\b/g;
+
+/** Pure: the engine-auth bypasses in one source file. */
+export function engineAuthBypasses(rel: string, src: string): string[] {
+  const hits: string[] = [];
+  for (const { re, why } of BANNED) if (re.test(src)) hits.push(`${rel}: ${why}`);
+  for (const m of src.matchAll(ENGINE_FETCH)) {
+    const line = src.slice(0, m.index).split("\n").length;
+    const call = src.slice(m.index, m.index + 600);
+    const init = call.slice(0, call.search(/\n\s*\}\);?\s*\n|\)\s*;/) + 1 || call.length);
+    if (/authorization\s*['"]?\s*:/i.test(init)) hits.push(`${rel}:${line}: inline authorization on an engine fetch`);
+    else if (!/\bheaders\b/.test(init)) hits.push(`${rel}:${line}: unauthenticated engine fetch (use engineFetch)`);
+    else if (!/\bengineHeaders\(/.test(src)) hits.push(`${rel}:${line}: engine fetch headers not from engineHeaders`);
+  }
+  return hits;
+}
+
 function files(p: string): string[] {
   const abs = join(ROOT, p);
   if (statSync(abs).isFile()) return [p];
@@ -31,8 +52,19 @@ test("engine auth is built only in app/engineAuth.ts (no per-call engine Authori
   for (const f of DIRS.flatMap(files)) {
     const rel = relative(ROOT, join(ROOT, f));
     if (!rel.endsWith(".ts") || rel.endsWith(".test.ts") || ALLOW.has(rel)) continue;
-    const src = readFileSync(join(ROOT, rel), "utf8");
-    for (const { re, why } of BANNED) if (re.test(src)) hits.push(`${rel}: ${why}`);
+    hits.push(...engineAuthBypasses(rel, readFileSync(join(ROOT, rel), "utf8")));
   }
   assertEquals(hits, []);
+});
+
+test("the guard catches an unauthenticated engine fetch and an inline authorization header", () => {
+  const unauth = 'const r = await fetch(`${base}/jobs/search`, {\n  method: "POST",\n  body: "{}",\n});\n';
+  assertEquals(engineAuthBypasses("x.ts", unauth), ["x.ts:1: unauthenticated engine fetch (use engineFetch)"]);
+  const inline =
+    'const r = await fetch(`${ENGINE_BASE}/jobs/1`, {\n  headers: { authorization: `Basic ${x}` },\n});\n';
+  assertEquals(engineAuthBypasses("x.ts", inline), ["x.ts:1: inline authorization on an engine fetch"]);
+  const noProvider = "const r = await fetch(`${base}/x`, { headers: h });\n";
+  assertEquals(engineAuthBypasses("x.ts", noProvider), ["x.ts:1: engine fetch headers not from engineHeaders"]);
+  const ok = 'const headers = await engineHeaders();\nconst r = await fetch(`${base}/x`, { method: "POST", headers });\n';
+  assertEquals(engineAuthBypasses("x.ts", ok), []);
 });

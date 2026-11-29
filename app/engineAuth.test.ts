@@ -186,3 +186,32 @@ test("engineHeaders/engineFetch fail soft: a rejecting auth provider never throw
     console.error = origError;
   }
 });
+
+test("credential values are forwarded verbatim (significant whitespace is not trimmed)", async () => {
+  // nwf no longer trims what it hands on; the bearer mapping is nwf-owned end-to-end, so it is the
+  // observable surface (Basic/OAuth values go to the SDK's own config hydration unchanged).
+  const { auth } = createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: { CAMUNDA_TOKEN: " tkn " } });
+  assertEquals(await auth.headers(), { authorization: "Bearer  tkn " });
+});
+
+test("a stalled header provider does not outlast the caller's abort deadline", async () => {
+  const stalled: EngineAuth = { strategy: "OAUTH", headers: () => new Promise(() => undefined) };
+  const started = Date.now();
+  let err: unknown;
+  try {
+    await engineFetch(`${rest}/topology`, { signal: AbortSignal.timeout(50) }, { auth: stalled });
+  } catch (e) {
+    err = e;
+  }
+  assert(err instanceof Error && err.name === "TimeoutError", `aborted with the signal's reason, got ${String(err)}`);
+  assert(Date.now() - started < 2000, "returned promptly at the deadline");
+  const ac = new AbortController();
+  ac.abort();
+  let pre: unknown;
+  try {
+    await engineHeaders({}, stalled, ac.signal);
+  } catch (e) {
+    pre = e;
+  }
+  assert(pre !== undefined, "an already-aborted signal rejects immediately");
+});
