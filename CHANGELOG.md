@@ -1,3 +1,9 @@
+## [0.236.4](https://github.com/nanobpm/nano-workforce/compare/v0.236.3...v0.236.4) (2026-11-29)
+
+### Bug Fixes
+
+* **converge:** re-derive the PR-review workspace envelope every round ([#1120](https://github.com/nanobpm/nano-workforce/issues/1120)) ([255b59e](https://github.com/nanobpm/nano-workforce/commit/255b59ec60de10f782480de76a5966456299e200)), closes [#1118](https://github.com/nanobpm/nano-workforce/issues/1118) [#1118](https://github.com/nanobpm/nano-workforce/issues/1118) [#1118](https://github.com/nanobpm/nano-workforce/issues/1118)
+
 ## [0.236.3](https://github.com/nanobpm/nano-workforce/compare/v0.236.2...v0.236.3) (2026-11-29)
 
 ### Bug Fixes
