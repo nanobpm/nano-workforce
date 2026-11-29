@@ -205,3 +205,34 @@ test("abandonStatusForToken fails CLOSED on a non-string derived status", async 
   });
   await assertRejects(() => abandonStatusForToken(data, "weird"), Error, "is not a string");
 });
+
+test("renderAbandonBrief: a bare fence-check exit 1 is inconclusive, not cancelled (issue #1119)", () => {
+  // A live PR-only convergence round (camunda-8-js-sdk#918) aborted because fence-check exited 1
+  // while the app answered abandoned:false and the engine later accepted the job's completion — the
+  // lease was held. Exit 1 is also node's/c8's generic crash code, so only a corroborated loss aborts.
+  const brief = renderAbandonBrief("https://host/app/api/hooks/abandon?token=t");
+  assertEquals(/exit \*\*1\*\* \*\*with corroboration\*\*/.test(brief), true);
+  assertEquals(/lease-lost[\s\S]*job-gone[\s\S]*\$NANO_FENCE\\?` file now exists/.test(brief), true);
+  assertEquals(/bare exit 1[\s\S]*?\*\*inconclusive\*\*/.test(brief), true);
+  assertEquals(/uncorroborated exit 1, or any other code → inconclusive/.test(brief), true);
+  assertEquals(/Inconclusive is never "cancelled"/.test(brief), true);
+  // An uncorroborated exit 1 must never be mapped straight to "the run was cancelled".
+  assertEquals(/exit \*\*1\*\* → the job is lost \(the run was cancelled\)/.test(brief), false);
+});
+
+test("abandonStatusForToken reports a live PR-only convergence run (no feature parent) as not abandoned (issue #1119)", async () => {
+  // A `kind: pr` run has no feature/epic owner row; its liveness comes from its own PR row alone.
+  const data = memData();
+  await data.table("pull_requests", "pr_key").insert({
+    pr_key: "camunda/camunda-8-js-sdk#918",
+    abandon_token: "pr-only",
+    status: "converging",
+    feature_key: null,
+    owner_terminated: null,
+  });
+  assertEquals(await abandonStatusForToken(data, "pr-only"), {
+    prKey: "camunda/camunda-8-js-sdk#918",
+    status: "converging",
+    abandoned: false,
+  });
+});
