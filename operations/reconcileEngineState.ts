@@ -32,7 +32,7 @@ export default defineOperation("reconcileEngineState", async ({ req }, app) => {
   const engineAddress = resolveEngineAddress();
   const result = await runEngineReconcile(
     app.data,
-    { restAddress: engineAddress.restAddress, token: envVar("CAMUNDA_TOKEN") ?? undefined },
+    { restAddress: engineAddress.restAddress },
     { log: { info: (m) => app.log.info(m), warn: (m) => app.log.warn(m) } },
   );
   app.log.info("reconcileEngineState complete", {

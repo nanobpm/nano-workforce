@@ -5,6 +5,7 @@
 // of this needs a live engine or `process.env` mutation.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
+import { staticEngineAuth } from "./engineAuth.ts";
 import {
   announceEngine,
   describeEngine,
@@ -85,11 +86,11 @@ test("announceEngine announces Camunda 8 without rejecting", async () => {
   assertEquals(warn, []);
 });
 
-test("announceEngine sends CAMUNDA_TOKEN as a bearer credential on the probe", async () => {
+test("announceEngine sends the engine auth provider's credential on the probe", async () => {
   const { log } = capture();
   let sentAuth: string | undefined;
   await announceEngine(ADDR, log, {
-    token: "secret-token",
+    auth: staticEngineAuth({ authorization: "Bearer secret-token" }, "BEARER"),
     fetchImpl: ((_url: string, init: { headers: Record<string, string> }) => {
       sentAuth = init.headers.authorization;
       return Promise.resolve(okResponse({ nano: { engine: "nanobpmn" } }));
@@ -102,7 +103,10 @@ test("announceEngine treats 401/403 as an auth hint, not an unreachable warning"
   const { log, warn } = capture();
   const res = { ok: false, status: 401, json: () => Promise.reject(new Error("unused")) } as unknown as Response;
   await announceEngine(ADDR, log, { fetchImpl: (() => Promise.resolve(res)) as unknown as typeof fetch });
-  assert(warn.some((l) => l.includes("HTTP 401") && l.includes("CAMUNDA_TOKEN")), "points at the token, not unreachability");
+  assert(
+    warn.some((l) => l.includes("HTTP 401") && l.includes("AUTHENTICATION FAILED") && l.includes("CAMUNDA_AUTH_STRATEGY")),
+    "loudly reports the auth failure and names the auth config, not unreachability",
+  );
   assert(!warn.some((l) => l.includes("could not reach")), "does not claim the engine is unreachable");
 });
 

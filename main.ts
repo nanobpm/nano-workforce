@@ -22,6 +22,7 @@ import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urba
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
+import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup } from "./app/github.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
@@ -66,15 +67,27 @@ try {
 // canonical `resolveEngineAddress`, shared with the demand reader. A non-rejecting startup preflight
 // then echoes the resolved address and announces which engine answered (nano-workforce#391) so a
 // misconfigured address is obvious at boot rather than as a cryptic mid-run engine error.
+//
+// Engine auth (issue #1122) is resolved ONCE, from the SDK's own config (CAMUNDA_AUTH_STRATEGY
+// NONE/BASIC/OAUTH, or the CAMUNDA_TOKEN bearer mapping), into ONE SDK client. That client is the
+// main engine client AND the process-wide header provider every raw engine fetch uses
+// (`app/engineAuth.ts`), so the preflight, reconcile probes, pollers, demand reader and operations
+// authenticate exactly like the engine client (and share its OAuth token cache).
 const engineAddress = resolveEngineAddress();
+const engineSdk = createAuthenticatedEngineClient({
+  restAddress: engineAddress.restAddress,
+  transport: process.env.CAMUNDA_TRANSPORT ?? "auto",
+});
+setEngineAuth(engineSdk.auth);
+const engineSdkClient: unknown = engineSdk.client;
+if (!isNanoSdkClient(engineSdkClient)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
   warn: (msg) => host.log("warn", msg),
-}, { token: process.env.CAMUNDA_TOKEN });
+});
 const engine = await createNanoSdkEngineClient({
   restAddress: engineAddress.restAddress,
-  token: process.env.CAMUNDA_TOKEN,
-  transport: process.env.CAMUNDA_TRANSPORT ?? "auto",
+  client: engineSdkClient,
   log: host.log,
 });
 
@@ -158,7 +171,7 @@ if (app.data) {
   try {
     const reconciled = await runEngineReconcile(
       app.data,
-      { restAddress: engineAddress.restAddress, token: process.env.CAMUNDA_TOKEN },
+      { restAddress: engineAddress.restAddress },
       { log: { info: (m) => app.log.info(m), warn: (m) => app.log.warn(m) } },
     );
     if (reconciled.orphanedCount > 0) {
@@ -183,7 +196,7 @@ let shuttingDown = false;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 async function pollLoop(): Promise<void> {
   try {
-    if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress, token: process.env.CAMUNDA_TOKEN });
+    if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress });
   } catch (err) {
     console.error("poll error:", err);
   }

@@ -552,6 +552,11 @@ function stubUserTaskSearch(tasks: RawTask[]): () => void {
   // biome-ignore lint/suspicious/noExplicitAny: minimal fetch double for the raw-REST search surface
   globalThis.fetch = (async (url: string | URL, init?: any) => {
     const u = String(url);
+    // The descendant walk sees no callActivity children (a COMPLETE empty walk; issue #1122 makes a
+    // failed walk block the heal, so the stub must answer it rather than 404).
+    if (u.endsWith("/process-instances/search")) {
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     if (!u.endsWith("/user-tasks/search")) return new Response("not found", { status: 404 });
     const body = JSON.parse(init?.body ?? "{}");
     const from: number = body?.page?.from ?? 0;
@@ -720,6 +725,44 @@ test("pollUserTasks (engine-first): an answered task (no longer open) is deleted
   }
 
   assertEquals(stores.user_tasks, []);
+});
+
+for (const [label, failing] of [
+  ["a 401 (auth provider unavailable)", () => new Response("unauthorized", { status: 401 })],
+  ["a transport error", () => Promise.reject(new Error("ECONNRESET"))],
+] as const) {
+  test(`pollUserTasks (engine-first): an INCOMPLETE sweep (${label}) never deletes still-open inbox rows`, async () => {
+    // Deletion is decided on absence, so it must only happen on a COMPLETE open set. A failed sweep
+    // (e.g. OAuth headers unavailable → 401) returns nothing, which would otherwise wipe the inbox.
+    const { data, stores } = memData({
+      user_tasks: [
+        { user_task_key: "ut-open", element_id: "wait-answer", kind_label: "PR review", subject_type: "pr", subject_key: "o/r#30", subject_url: null, question: null, process_key: "rp-30", created_at: "2025-01-01T00:00:00.000Z", updated_at: "2025-01-01T00:00:00.000Z" },
+      ],
+    });
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => failing()) as unknown as typeof fetch;
+    try {
+      await pollUserTasks(data, fakeEngine({}), REST);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assertEquals((stores.user_tasks ?? []).map((r) => r.user_task_key), ["ut-open"]);
+  });
+}
+
+test("pollUserTasks (typed seam): a failed per-instance scan never deletes still-open inbox rows", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#30", status: "running", process_key: "rp-30", issue_url: null, title: "t", delivery_label: null }],
+    user_tasks: [
+      { user_task_key: "ut-open", element_id: "wait-answer", kind_label: "PR review", subject_type: "pr", subject_key: "o/r#30", subject_url: null, question: null, process_key: "rp-30", created_at: "2025-01-01T00:00:00.000Z", updated_at: "2025-01-01T00:00:00.000Z" },
+    ],
+  });
+  const engine = {
+    searchUserTasks: () => Promise.resolve([]),
+    openUserTasks: () => Promise.reject(new Error("engine down")),
+  } as unknown as EngineClient;
+  await pollUserTasks(data, engine);
+  assertEquals((stores.user_tasks ?? []).map((r) => r.user_task_key), ["ut-open"]);
 });
 
 test("pollUserTasks (engine-first): pages through a large open set (no first-page truncation)", async () => {
@@ -1059,6 +1102,10 @@ test("pollUserTasks (engine-first): a TRUNCATED best-effort sweep never heals a 
   const orig = globalThis.fetch;
   // biome-ignore lint/suspicious/noExplicitAny: minimal fetch double for the raw-REST search surface
   globalThis.fetch = (async (url: string | URL, init?: any) => {
+    // Descendant walk: no children (complete), so the per-instance confirmation is authoritative.
+    if (String(url).endsWith("/process-instances/search")) {
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     if (!String(url).endsWith("/user-tasks/search")) return new Response("not found", { status: 404 });
     const from: number = JSON.parse(init?.body ?? "{}")?.page?.from ?? 0;
     if (from === 0) {
@@ -1164,6 +1211,34 @@ test("pollUserTasks (engine-first): does NOT heal an escalated run parked in a c
   }
   const byKey = Object.fromEntries((stores.feature_runs ?? []).map((r) => [r.feature_key, r]));
   assertEquals(byKey["o/r#child"].status, "escalated", "a run parked in a callActivity child cell survives when the sweep missed it");
+});
+
+test("pollUserTasks (engine-first): does NOT heal an escalated run when the descendant walk is INCOMPLETE (auth outage, issue #1122)", async () => {
+  // The descendant walk is the proof that "no escalation is open anywhere in the run's tree". When it
+  // fails mid-walk (a 401 while the auth provider is down), the partial result must not be read as
+  // "no child instances" — that would heal a run genuinely parked in an unreached child cell.
+  const stale = new Date(Date.now() - 60 * 60_000).toISOString();
+  const { data, stores } = memData({
+    feature_runs: [
+      { feature_key: "o/r#auth", status: "escalated", process_key: "fp-auth", updated_at: stale, issue_url: null, title: "parked in child cell", delivery_label: null },
+    ],
+  });
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL) => {
+    const u = String(url);
+    if (u.endsWith("/user-tasks/search")) {
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response("unauthorized", { status: 401 }); // descendant walk fails
+  }) as typeof fetch;
+  const engine = fakeEngine({ "fp-auth": [], "child-x": [{ userTaskKey: "ut-x", elementId: "escalation" }] });
+  try {
+    await pollUserTasks(data, engine, REST);
+  } finally {
+    globalThis.fetch = orig;
+  }
+  const byKey = Object.fromEntries((stores.feature_runs ?? []).map((r) => [r.feature_key, r]));
+  assertEquals(byKey["o/r#auth"].status, "escalated", "an incomplete descendant walk never heals a run");
 });
 
 test("pollUserTasks (typed-seam fallback): self-heals an escalated run with no open feature-escalation task (issue #642)", async () => {

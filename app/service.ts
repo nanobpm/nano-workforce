@@ -40,6 +40,7 @@ import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsT
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
+import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
@@ -3329,12 +3330,10 @@ interface JobSearchItem {
  * transport failure leaves the ledger untouched and the next pass retries. */
 async function pollAgentActivations(
   data: DataLayer,
-  restAddress: string,
-  engineToken: string | undefined,
+  engineRest: EngineRest,
 ) {
-  const base = restAddress.replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (engineToken) headers.authorization = `Bearer ${engineToken}`;
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
   await pollAgentActivationsImpl(data, base, headers);
 }
 
@@ -3343,7 +3342,7 @@ async function pollAgentActivations(
 export async function pollAgentActivationsImpl(
   data: DataLayer,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
 ) {
   // Page through EVERY matching open job: a single first-page read would, under fleet saturation, let
   // long-lived jobs occupy the page on every pass while later jobs time out with their activation never
@@ -3356,7 +3355,7 @@ export async function pollAgentActivationsImpl(
     try {
       const res = await fetch(`${base}/jobs/search`, {
         method: "POST",
-        headers,
+        headers: await resolveEngineHeaders(headers),
         // ONE canonical sweep (no type filter): fixed-type agent jobs AND delivery-graph agent leaves
         // (arbitrary types) are classified per item below, so no job is fetched or recorded twice.
         // A queued and a leased job both project to CREATED (no ACTIVATED enum); the `worker` field
@@ -3428,12 +3427,10 @@ export function agentActivationLedgerKey(j: JobSearchItem): string | null {
  * leaves the last-known values untouched and the next pass retries. */
 async function pollJobActivation(
   data: DataLayer,
-  restAddress: string,
-  engineToken: string | undefined,
+  engineRest: EngineRest,
 ) {
-  const base = restAddress.replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (engineToken) headers.authorization = `Bearer ${engineToken}`;
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
   await pollJobActivationImpl(data, base, headers);
 }
 
@@ -3444,7 +3441,7 @@ async function pollJobActivation(
 export async function pollJobActivationImpl(
   data: DataLayer,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
 ) {
   const all = await prsTracking(data).all();
   for (const pr of all) {
@@ -3484,7 +3481,7 @@ export async function pollJobActivationImpl(
     try {
       const res = await fetch(`${base}/jobs/search`, {
         method: "POST",
-        headers,
+        headers: await resolveEngineHeaders(headers),
         body: JSON.stringify({
           filter: {
             // ANY convergence-agent job type: the loop moves between `review-round`
@@ -3577,13 +3574,13 @@ export function oldestActiveIncident(items: IncidentSearchItem[] | undefined): I
  * incident nor invent one). */
 export async function fetchActiveIncident(
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
   processInstanceKey: string,
 ): Promise<IncidentSearchItem | null | undefined> {
   try {
     const res = await fetch(`${base}/incidents/search`, {
       method: "POST",
-      headers,
+      headers: await resolveEngineHeaders(headers),
       body: JSON.stringify({
         filter: { processInstanceKey, state: "ACTIVE" },
         page: { limit: 20 },
@@ -3618,13 +3615,11 @@ export async function fetchActiveIncident(
  * grid. */
 async function pollIncidents(
   data: DataLayer,
-  restAddress: string,
-  engineToken: string | undefined,
+  engineRest: EngineRest,
   finish?: IncidentPrFinisher,
 ) {
-  const base = restAddress.replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (engineToken) headers.authorization = `Bearer ${engineToken}`;
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
   await pollIncidentsImpl(data, base, headers, finish);
 }
 
@@ -3635,7 +3630,7 @@ async function pollIncidents(
 export async function pollIncidentsImpl(
   data: DataLayer,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
   finish?: IncidentPrFinisher,
 ) {
   await reconcilePrIncidents(data, base, headers, finish);
@@ -3647,7 +3642,7 @@ export async function pollIncidentsImpl(
 async function reconcilePrIncidents(
   data: DataLayer,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
   finish?: IncidentPrFinisher,
 ) {
   const all = await prsTracking(data).all();
@@ -3710,7 +3705,7 @@ export interface IncidentPrFinisher {
 async function reconcileDeliveryIncidents(
   data: DataLayer,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
 ) {
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const all = await deliveryGraphRunsTracking(data).all();
@@ -3794,14 +3789,14 @@ interface MessageSubscriptionSearchItem {
  * be dropped into the void (the #262 wedge) nor buffered to trip a *later* wave's barrier. */
 async function waveMergedSubscriptionOpen(
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
   processKey: string,
   planKey: string,
 ): Promise<boolean | null> {
   try {
     const res = await fetch(`${base}/message-subscriptions/search`, {
       method: "POST",
-      headers,
+      headers: await resolveEngineHeaders(headers),
       body: JSON.stringify({
         filter: {
           processInstanceKey: processKey,
@@ -3863,7 +3858,7 @@ export async function pollWaveGatesImpl(
   engine: EngineClient,
   token: string,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
 ) {
   for (const plan of await plans(data).all()) {
     const gateWave = plan.gate_wave;
@@ -3931,7 +3926,7 @@ const READINESS_GATE_PROCESS_ID = "readiness-gate";
  * that wedges the gate forever. The client-side re-filter below is retained defensively. */
 async function messageSubscriptionOpen(
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
   processKey: string,
   messageName: string,
   correlationKey: string,
@@ -3939,7 +3934,7 @@ async function messageSubscriptionOpen(
   try {
     const res = await fetch(`${base}/message-subscriptions/search`, {
       method: "POST",
-      headers,
+      headers: await resolveEngineHeaders(headers),
       body: JSON.stringify({
         filter: { processInstanceKey: processKey, messageName, correlationKey, messageSubscriptionState: "CREATED" },
         page: { limit: 50 },
@@ -3999,7 +3994,7 @@ export async function pollCapabilityGatesImpl(
   data: DataLayer,
   engine: EngineClient,
   base: string,
-  headers: Record<string, string>,
+  headers: EngineHeaderSource,
   exec: ProbeExec = defaultProbeExec(),
   env: Record<string, string | undefined> = process.env,
 ) {
@@ -4954,8 +4949,12 @@ interface OpenUserTask {
  * case) is surfaced too. Pages defensively so a large open set is never silently truncated to the
  * first page; best-effort transport (a failed page projects what was gathered and retries next pass).
  * Deduped by `userTaskKey` so a page overlap can't double-project one task. */
-async function sweepOpenEscalationTasks(base: string, headers: Record<string, string>): Promise<OpenUserTask[]> {
+async function sweepOpenEscalationTasks(
+  base: string,
+  headers: EngineHeaderSource,
+): Promise<{ tasks: OpenUserTask[]; complete: boolean }> {
   const out: OpenUserTask[] = [];
+  let complete = false;
   const seen = new Set<string>();
   const limit = 100;
   let from = 0;
@@ -4964,10 +4963,10 @@ async function sweepOpenEscalationTasks(base: string, headers: Record<string, st
     try {
       const res = await fetch(`${base}/user-tasks/search`, {
         method: "POST",
-        headers,
+        headers: await resolveEngineHeaders(headers),
         body: JSON.stringify({ filter: { state: "CREATED" }, page: { from, limit } }),
       });
-      if (!res.ok) break; // engine unhappy → project what we have, retry next pass
+      if (!res.ok) break; // engine unhappy (e.g. 401) → INCOMPLETE; → project what we have, retry next pass
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const body = (await res.json()) as { items?: UserTaskSearchItem[] };
       items = body.items ?? [];
@@ -4986,10 +4985,13 @@ async function sweepOpenEscalationTasks(base: string, headers: Record<string, st
       seen.add(userTaskKey);
       out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey) });
     }
-    if (items.length < limit) break; // last page
+    if (items.length < limit) {
+      complete = true; // reached the last page: the open set is authoritative
+      break;
+    }
     from += items.length;
   }
-  return out;
+  return { tasks: out, complete };
 }
 
 /** Reconcile the unified Tasks-inbox read-model (`user_tasks`) against the engine's currently-open
@@ -5037,8 +5039,12 @@ interface ProcessInstanceSearchItem {
  * BFS. Bounded by a total-instance guard so a pathological/looping hierarchy can neither explode nor
  * spin; best-effort transport — a failed page/level returns what was gathered so far. Deduped so a
  * re-parented row can't be walked twice. */
-async function searchDescendantInstanceKeys(base: string, headers: Record<string, string>, rootKey: string): Promise<string[]> {
+async function searchDescendantInstanceKeys(base: string, headers: EngineHeaderSource, rootKey: string): Promise<{ keys: string[]; complete: boolean }> {
   const out: string[] = [];
+  // `complete` is false when ANY page/level failed (401 during an auth outage, transport error, guard
+  // hit): a caller deciding on ABSENCE (e.g. "no escalation task open anywhere in the tree") must not
+  // act on a partial walk (issue #1122).
+  let complete = true;
   const seen = new Set<string>([rootKey]);
   let frontier = [rootKey];
   const limit = 100;
@@ -5052,15 +5058,19 @@ async function searchDescendantInstanceKeys(base: string, headers: Record<string
         try {
           const res = await fetch(`${base}/process-instances/search`, {
             method: "POST",
-            headers,
+            headers: await resolveEngineHeaders(headers),
             body: JSON.stringify({ filter: { parentProcessInstanceKey: parent }, page: { from, limit } }),
           });
-          if (!res.ok) break; // engine unhappy → walk what we have, retry next pass
+          if (!res.ok) {
+            complete = false; // engine unhappy → walk what we have (INCOMPLETE), retry next pass
+            break;
+          }
           // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
           const body = (await res.json()) as { items?: ProcessInstanceSearchItem[] };
           items = body.items ?? [];
         } catch (err) {
           console.error(`[poller] process-instance hierarchy walk (${parent}): ${err}`);
+          complete = false;
           break;
         }
         for (const it of items) {
@@ -5071,13 +5081,19 @@ async function searchDescendantInstanceKeys(base: string, headers: Record<string
           next.push(key);
           if (out.length >= MAX_INSTANCES) break;
         }
-        if (items.length < limit || out.length >= MAX_INSTANCES) break; // last page / capped
+        if (out.length >= MAX_INSTANCES) {
+          complete = false; // capped: unvisited instances remain
+          break;
+        }
+        if (items.length < limit) break; // last page
         from += items.length;
+        if (guard === 999) complete = false; // page guard exhausted with more pages pending
       }
     }
     frontier = next;
   }
-  return out;
+  if (frontier.length > 0) complete = false; // depth guard hit with unwalked children
+  return { keys: out, complete };
 }
 
 /** Gather the element instances of an epic's plan-fanout instance AND every callActivity DESCENDANT of
@@ -5090,13 +5106,13 @@ async function searchDescendantInstanceKeys(base: string, headers: Record<string
  * enumerate children. */
 async function gatherHierarchyElementInstances(
   engine: Pick<EngineClient, "searchElementInstances">,
-  rest: { base: string; headers: Record<string, string> } | null,
+  rest: { base: string; headers: EngineHeaderSource } | null,
   rootKey: string,
 ): Promise<Awaited<ReturnType<EngineClient["searchElementInstances"]>>> {
   const instanceKeys = [rootKey];
   if (rest) {
     const descendants = await searchDescendantInstanceKeys(rest.base, rest.headers, rootKey);
-    instanceKeys.push(...descendants);
+    instanceKeys.push(...descendants.keys);
   }
   const all: Awaited<ReturnType<EngineClient["searchElementInstances"]>> = [];
   for (const key of instanceKeys) {
@@ -5124,14 +5140,13 @@ async function gatherHierarchyElementInstances(
 export async function pollEpicPhase(
   data: DataLayer,
   engine: Pick<EngineClient, "searchElementInstances">,
-  engineRest?: { restAddress: string; token?: string },
+  engineRest?: EngineRest,
 ) {
   const rest = engineRest
-    ? (() => {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
-        return { base: engineRest.restAddress.replace(/\/+$/, ""), headers };
-      })()
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth),
+      }
     : null;
   const waveByPlan = new Map<string, { current: number | null; total: number | null }>();
   for (const w of await data
@@ -5340,7 +5355,7 @@ export async function pollDeliveryProposals(data: DataLayer) {
 export async function pollUserTasks(
   data: DataLayer,
   engine: EngineClient,
-  engineRest?: { restAddress: string; token?: string },
+  engineRest?: EngineRest,
   opts: {
     /** PR conversation-comment reader for the human-assessment marker resume (issue #1037). Defaults
      *  to the GitHub reader when `githubToken` is set; absent both, no marker resume is attempted. */
@@ -5355,11 +5370,10 @@ export async function pollUserTasks(
   // Raw-REST context (present in production; the reduced-capability seam host passes no `engineRest`) —
   // used by the engine-first sweep AND the escalation self-heal's callActivity-hierarchy confirmation.
   const rest = engineRest
-    ? (() => {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
-        return { base: engineRest.restAddress.replace(/\/+$/, ""), headers };
-      })()
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth),
+      }
     : null;
 
   // ── Enrichment: subject descriptors keyed by the ENGINE process-instance the task parks on ────────
@@ -5641,8 +5655,11 @@ export async function pollUserTasks(
     if (row) desiredByKey.set(rowKey, row);
   };
 
+  let sweepComplete = true;
   if (rest) {
-    for (const t of await sweepOpenEscalationTasks(rest.base, rest.headers)) {
+    const sweep = await sweepOpenEscalationTasks(rest.base, rest.headers);
+    if (!sweep.complete) sweepComplete = false;
+    for (const t of sweep.tasks) {
       await project(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey);
     }
   } else {
@@ -5668,6 +5685,7 @@ export async function pollUserTasks(
         ]);
       } catch (err) {
         console.error(`[poller] user tasks (${processKey}): ${err}`);
+        sweepComplete = false;
         return;
       }
       // Direct tasks park on the subject's OWN instance, so their process/root instance IS `processKey`.
@@ -5701,7 +5719,11 @@ export async function pollUserTasks(
     const { user_task_key, created_at, ...patch } = row;
     await userTasks(data).update(user_task_key, { ...patch, updated_at: at });
   }
-  for (const key of deletes) await userTasks(data).delete(key);
+  // Deletion is decided on ABSENCE, so it needs a COMPLETE open set: a truncated/failed sweep (a 401
+  // from an unavailable auth provider, a transport error, a failed per-instance scan) would otherwise
+  // delete still-open tasks from the inbox. Skip deletes this pass; the next complete pass reconciles.
+  if (sweepComplete) for (const key of deletes) await userTasks(data).delete(key);
+  else if (deletes.length > 0) console.error(`[poller] user-task sweep incomplete: kept ${deletes.length} row(s) pending a complete pass`);
 
   // ── Self-heal: `escalated` holds ONLY while parked (issue #642) ──────────────────────────────────
   // `record-feature-escalation` is the sole writer of `status="escalated"`, but the answer loop-back
@@ -5760,7 +5782,11 @@ export async function pollUserTasks(
     let queryErrored = false;
     try {
       if (rest) {
-        const confirmInstances = [run.process_key, ...(await searchDescendantInstanceKeys(rest.base, rest.headers, run.process_key))];
+        const walk = await searchDescendantInstanceKeys(rest.base, rest.headers, run.process_key);
+        // An INCOMPLETE walk (e.g. a 401 mid-page during an auth outage) cannot prove "no escalation
+        // open anywhere in the tree" — treat it as a query error so the heal never acts on partial data.
+        if (!walk.complete) throw new Error("descendant-instance walk incomplete");
+        const confirmInstances = [run.process_key, ...walk.keys];
         for (const instanceKey of confirmInstances) {
           const openTasks = await engine.openUserTasks({ processInstanceKey: instanceKey });
           if (openTasks.some((t) => t.elementId === FEATURE_ESCALATION_ELEMENT || t.elementId === HUMAN_ESCALATION_ELEMENT)) {
@@ -5996,7 +6022,7 @@ export async function pollOnce(
   data: DataLayer,
   engine: EngineClient,
   token: string,
-  engineRest?: { restAddress: string; token?: string },
+  engineRest?: EngineRest,
 ) {
   await pollReviews(data, engine, token);
   await pollMerges(data, engine, token);
@@ -6029,13 +6055,12 @@ export async function pollOnce(
   await pollDeliveryProposals(data);
   if (engineRest) {
     const base = engineRest.restAddress.replace(/\/+$/, "");
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
+    const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
     await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
-    await pollJobActivation(data, engineRest.restAddress, engineRest.token);
-    await pollAgentActivations(data, engineRest.restAddress, engineRest.token);
-    await pollIncidents(data, engineRest.restAddress, engineRest.token, {
+    await pollJobActivation(data, engineRest);
+    await pollAgentActivations(data, engineRest);
+    await pollIncidents(data, engineRest, {
       engine,
       token,
     });

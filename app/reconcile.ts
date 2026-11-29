@@ -52,6 +52,7 @@
 // table carries, and the existing `app.db` backup convention makes the whole mutation reversible.
 
 import type { DataLayer, GatewayDataSource as DataSource, InstanceTracking } from "@nanobpm/urban";
+import { type EngineAuth, type EngineRest, engineFetch } from "./engineAuth.ts";
 import type { TopologyProbe } from "./enginePreflight.ts";
 import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor } from "./instanceTracking.ts";
 
@@ -184,17 +185,15 @@ export function parseEngineEpoch(body: TopologyProbe | null | undefined): number
  *  yields `reachable:false` (reconcile then does nothing), so an outage can never orphan live work. */
 export async function probeEngineEpoch(
   restAddress: string,
-  opts: { token?: string; fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch; timeoutMs?: number } = {},
 ): Promise<EngineEpochObservation> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${restAddress.replace(/\/+$/, "")}/topology`;
-  const headers: Record<string, string> = { accept: "application/json" };
-  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
   try {
-    const res = await fetchImpl(url, {
-      headers,
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 3000),
-    });
+    const res = await engineFetch(
+      url,
+      { headers: { accept: "application/json" }, signal: AbortSignal.timeout(opts.timeoutMs ?? 3000) },
+      { auth: opts.auth, fetchImpl: opts.fetchImpl },
+    );
     if (!res.ok) return { reachable: false, epoch: null };
     const body: TopologyProbe = await res.json();
     return { reachable: true, epoch: parseEngineEpoch(body) };
@@ -243,21 +242,23 @@ export const ENGINE_TERMINAL_STATES: ReadonlySet<string> = new Set(["COMPLETED",
  *  or outside {@link ENGINE_TERMINAL_STATES}), degrades to `null` ("unknown"), which the caller treats
  *  as "spare" (we never orphan what we could not confirm dead). */
 export function makeEngineActiveProbe(
-  engineRest: { restAddress: string; token?: string },
+  engineRest: EngineRest,
   opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
 ): EngineActiveProbe {
-  const fetchImpl = opts.fetchImpl ?? fetch;
   const base = engineRest.restAddress.replace(/\/+$/, "");
   const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
-  if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
   return async (processKey: string): Promise<boolean | null> => {
     try {
-      const res = await fetchImpl(`${base}/process-instances/search`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ filter: { processInstanceKey: processKey }, page: { from: 0, limit: 10 } }),
-        signal: AbortSignal.timeout(opts.timeoutMs ?? 3000),
-      });
+      const res = await engineFetch(
+        `${base}/process-instances/search`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ filter: { processInstanceKey: processKey }, page: { from: 0, limit: 10 } }),
+          signal: AbortSignal.timeout(opts.timeoutMs ?? 3000),
+        },
+        { auth: engineRest.auth, fetchImpl: opts.fetchImpl },
+      );
       if (!res.ok) return null;
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const body = (await res.json()) as { items?: InstanceSearchStateItem[] };
@@ -716,11 +717,11 @@ async function recordRun(
  *  row it leaves `activeStatuses`, so the vanished pass no longer selects it. */
 export async function runEngineReconcile(
   data: DataLayer,
-  engineRest: { restAddress: string; token?: string },
+  engineRest: EngineRest,
   opts: VanishedReconcileOptions & { fetchImpl?: typeof fetch } = {},
 ): Promise<ReconcileResult> {
   const observation = await probeEngineEpoch(engineRest.restAddress, {
-    token: engineRest.token,
+    auth: engineRest.auth,
     fetchImpl: opts.fetchImpl,
   });
   const epoch = await reconcileEngineBackedWork(data, observation, opts);
@@ -736,7 +737,7 @@ export async function runEngineReconcile(
     // instance the engine still reports ACTIVE is spared even when its `_urban_instance_state`
     // projection is absent (the merlin false-orphan: the projection lags, the instance is live). A
     // caller-supplied `engineActive` wins (tests inject a deterministic one); otherwise build one from
-    // the same engine address/token the epoch probe used.
+    // the same engine address/auth the epoch probe used.
     engineActive: opts.engineActive ?? makeEngineActiveProbe(engineRest, { fetchImpl: opts.fetchImpl }),
   });
 
