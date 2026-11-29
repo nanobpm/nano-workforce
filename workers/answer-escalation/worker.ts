@@ -283,12 +283,16 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
   // failed cleanup is recovered, not skipped). The insert itself is generation-fenced atomically, so a
   // superseded worker never closes a replacement run's wait.
   if (nonBlank(job.variables.answerContext) === "merge") {
-    const sameAnswerRetry =
-      !retiredNow &&
-      escalationId != null &&
-      (await escs.find({ pr_key: prKey })).some((e) => e.id === escalationId && e.status === "answered" && (e.answer ?? undefined) === (answer ?? undefined));
-    if (retiredNow || sameAnswerRetry) {
-      await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", new Date().toISOString(), generationGuard(prKey, jobProcessKey));
+    // On a redelivery, bind the cleanup to the ORIGINAL answer's `answered_at`: only a wait opened at or
+    // before that answer is the one it ended. A delayed duplicate arriving after the run opened a NEWER
+    // wait must leave that live wait open (issue #1129 review).
+    const retried =
+      retiredNow || escalationId == null
+        ? undefined
+        : (await escs.find({ pr_key: prKey })).find((e) => e.id === escalationId && e.status === "answered" && (e.answer ?? undefined) === (answer ?? undefined));
+    const cutoff = retiredNow ? undefined : typeof retried?.answered_at === "string" ? retried.answered_at : undefined;
+    if (retiredNow || cutoff !== undefined) {
+      await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", new Date().toISOString(), generationGuard(prKey, jobProcessKey), cutoff);
     }
   }
   if (!isConvergence) return {};

@@ -224,7 +224,7 @@ test("a superseded merge answer never closes the replacement run's audit wait (#
 });
 
 test("a redelivered merge answer recovers audit cleanup that failed after retirement (#1129 review)", async () => {
-  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "human-assessment", detail: "[head 51c424c0000000]" }];
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "human-assessment", detail: "[head 51c424c0000000]", at: "2000-01-01T00:00:00.000Z" }];
   const escRows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
   const { app, failMergeInsert } = fakeApp(escRows, [{ pr_key: "o/r#1", process_key: "pi-1" }], merges);
   const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "fix: x", answerContext: "merge", escalationId: 7 } };
@@ -240,6 +240,21 @@ test("a redelivered merge answer recovers audit cleanup that failed after retire
   await handler(job as any, app as any);
   const toRows = () => merges.map((r) => ({ id: Number(r.id), outcome: String(r.outcome), detail: String(r.detail ?? "") }));
   assertEquals(reviewWaitReason(toRows()), null, "redelivery closes the wait");
+});
+
+test("a delayed duplicate of an old merge answer never closes a NEWER review wait (#1129 review)", async () => {
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "human-assessment", detail: "", at: "2000-01-01T00:00:00.000Z" }];
+  const escRows: Record<string, unknown>[] = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+  const { app } = fakeApp(escRows, [{ pr_key: "o/r#1", process_key: "pi-1" }], merges);
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "fix: x", answerContext: "merge", escalationId: 7 } };
+  await handler(job as any, app as any);
+  assertEquals(merges.length, 2, "the original wait is closed");
+  // The same run later opens a newer wait, then the old answer is redelivered.
+  merges.push({ id: 3, pr_key: "o/r#1", outcome: "review-requested", detail: "", at: "2999-01-01T00:00:00.000Z" });
+  await handler(job as any, app as any);
+  assertEquals(merges.length, 3, "the newer live wait stays open");
+  const toRows = () => merges.map((r) => ({ id: Number(r.id), outcome: String(r.outcome), detail: String(r.detail ?? "") }));
+  assertEquals(reviewWaitReason(toRows()), "waiting_review");
 });
 
 test("a CONVERGENCE answer leaves the merge audit untouched (#1129 review)", async () => {
