@@ -1,3 +1,10 @@
+## [0.236.3](https://github.com/nanobpm/nano-workforce/compare/v0.236.2...v0.236.3) (2026-11-29)
+
+### Bug Fixes
+
+* **abandon:** an uncorroborated fence-check exit 1 is inconclusive, not cancelled ([#1121](https://github.com/nanobpm/nano-workforce/issues/1121)) ([a456b28](https://github.com/nanobpm/nano-workforce/commit/a456b28fa50abea0b6a3fc80548d3f87873aab67)), closes [camunda/camunda-8-js-sdk#918](https://github.com/camunda/camunda-8-js-sdk/issues/918) [#1119](https://github.com/nanobpm/nano-workforce/issues/1119)
+* **delivery-graph:** re-dispatch relaunches a run whose instance already ended ([#1112](https://github.com/nanobpm/nano-workforce/issues/1112)) ([4b2505c](https://github.com/nanobpm/nano-workforce/commit/4b2505caddbddb2dae98bbf6a5dbacd8f957eb2f)), closes [#1111](https://github.com/nanobpm/nano-workforce/issues/1111)
+
 ## [0.236.2](https://github.com/nanobpm/nano-workforce/compare/v0.236.1...v0.236.2) (2026-11-28)
 
 ### Bug Fixes
