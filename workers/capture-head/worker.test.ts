@@ -83,7 +83,7 @@ test("capture-head: re-derives the agent-task workspace envelope at the PR head 
   const { recoverBranchCreate } = await import("../../app/repoEnvelope.ts");
   const handler = makeHandler({
     readHead: async () => "sha-1",
-    readRefs: async () => ({ headRef: "feat/gate-snapshot", baseRef: "main" }),
+    readRefs: async () => ({ headRef: "feat/gate-snapshot", baseRef: "main", headRepo: "o/r" }),
   });
   const vars = { prKey: "o/r#17", repo: "o/r", prNumber: 17 };
   for (let round = 0; round < 2; round++) {
@@ -91,14 +91,33 @@ test("capture-head: re-derives the agent-task workspace envelope at the PR head 
     assertEquals(out["io.nanobpm.agentTask.repository.url"], "https://github.com/o/r.git");
     assertEquals(out["io.nanobpm.agentTask.repository.ref"], "feat/gate-snapshot");
     assertEquals(out["io.nanobpm.agentTask.repository.baseRef"], "main");
-    assertEquals(out["io.nanobpm.agentTask.repository.sha"], undefined, "no stale pinned sha");
+    assertEquals(out["io.nanobpm.agentTask.repository.sha"], "", "non-hex head clears any seeded pin");
     // The harness-side mirror reads the head branch from the merged (seed-less) process vars.
     assertEquals(recoverBranchCreate({}, { ...vars, ...out }), "feat/gate-snapshot");
   }
 });
 
-test("capture-head: an unresolvable head branch emits no envelope keys (never a bogus workspace)", async () => {
+test("capture-head: an unresolvable head branch FAILS the task (never an envelope-less review)", async () => {
   const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => null });
-  const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
-  assertEquals(out, { roundEntryHead: "sha-1" });
+  await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never), /head branch unresolved/);
+});
+
+test("capture-head: a throwing refs read FAILS the task", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error("x"); } });
+  await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never), /head branch unresolved/);
+});
+
+test("capture-head: a fork PR (head in another repo, or unresolvable) is rejected explicitly", async () => {
+  for (const headRepo of ["fork/r", null]) {
+    const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => ({ headRef: "main", baseRef: "main", headRepo }) });
+    await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never), /fork/);
+  }
+});
+
+test("capture-head: refreshes the pinned sha to the round-entry head, overriding a SHA-bearing seed", async () => {
+  const head = "a".repeat(40);
+  const handler = makeHandler({ readHead: async () => head, readRefs: async () => ({ headRef: "feat/x", baseRef: "main", headRepo: "o/r" }) });
+  const vars = { prKey: "o/r#2", repo: "o/r", prNumber: 2, "io.nanobpm.agentTask": { repository: { ref: "feat/x", sha: "b".repeat(40) } } };
+  const out: Record<string, unknown> = { ...(await handler(job(vars), {} as never)) };
+  assertEquals(out["io.nanobpm.agentTask.repository.sha"], head);
 });

@@ -35,7 +35,7 @@
 // loop's `arm-merge`, which clears `status` on entry before its agent runs.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
-import { fetchBranchHead, fetchPrHead, fetchPrMeta } from "../../app/github.ts";
+import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
 import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -48,27 +48,43 @@ type Out = WorkerOutputs["pr.capture-head"];
 
 const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
-/** Resolves a PR's head + base branch names (null when unreadable). */
-export type PrRefsReader = (repo: string, number: number) => Promise<{ headRef: string | null; baseRef: string | null } | null>;
+/** Resolves a PR's head + base branch names and the repository the head branch lives in (null when
+ * unreadable). `headRepo` is the FORK for a cross-repo PR (null when unresolvable, e.g. a deleted fork). */
+export type PrRefsReader = (
+  repo: string,
+  number: number,
+) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null } | null>;
 
 const defaultReadRefs: PrRefsReader = async (repo, number) => {
-  const meta = await fetchPrMeta(repo, number, process.env.GITHUB_TOKEN ?? "");
-  return meta ? { headRef: meta.headRef, baseRef: meta.baseRef } : null;
+  const pr = await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? "");
+  return pr ? { headRef: pr.headRef, baseRef: pr.baseRef, headRepo: pr.headRepo } : null;
 };
+
+const SHA_RE = /^[0-9a-f]{40}$/i;
 
 /** Issue #1118: re-derive the agent-task repository envelope EVERY round, as FLAT dotted
  * `io.nanobpm.agentTask.*` result variables (the channel the harness deep-merges over the whole-object
  * seed — see `collectEnvelopeFrom` in app/repoEnvelope.ts). A run whose submit-time PR meta read failed
  * was seeded with NO envelope, so every `senior:pr-review` round got an empty workspace; resolving it
  * here, from the ONE canonical `repoEnvelopeVars` builder, heals such a run on its next round entry.
- * The pinned `sha` is deliberately omitted (the head moves between rounds; the harness then clones the
- * head branch tip). Values are identical to a healthy seed's, so re-emitting them is a no-op there. */
-export function agentTaskEnvelopeVars(repo: string, headRef: string | null, baseRef: string | null): Record<string, string> {
-  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef)[AGENT_TASK_NS];
+ * The pinned `sha` is ALWAYS emitted so it overrides any seed-carried (checkpoint / merge-handoff) SHA
+ * that the dotted-key deep-merge would otherwise preserve: the round-entry head when it is a valid commit
+ * SHA, else the empty string (clears the stale pin; the harness then clones the head branch tip). */
+export function agentTaskEnvelopeVars(
+  repo: string,
+  headRef: string | null,
+  baseRef: string | null,
+  headSha: string | null = null,
+): Record<string, string> {
+  const sha = headSha && SHA_RE.test(headSha) ? headSha : null;
+  const env = repoEnvelopeVars(repo, headRef, baseRef, sha, headRef)[AGENT_TASK_NS];
   if (env === null || typeof env !== "object" || Array.isArray(env)) return {};
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(Object.fromEntries(Object.entries(env))))) {
     out[`${AGENT_TASK_NS}.${k}`] = v;
+  }
+  if (Object.keys(out).length > 0 && out[`${AGENT_TASK_NS}.repository.sha`] === undefined) {
+    out[`${AGENT_TASK_NS}.repository.sha`] = "";
   }
   return out;
 }
@@ -98,11 +114,18 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     const roundEntryHead = (await deps.readHead(ghRepo, ghNumber).catch(() => null)) ?? "";
     if (!deps.readRefs) return { roundEntryHead };
     const refs = await deps.readRefs(ghRepo, ghNumber).catch(() => null);
-    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null);
+    // Fork PRs: the head branch lives in another repository, so a base-repo envelope would clone a
+    // nonexistent (or same-named, unrelated) branch. Fork workspaces are unsupported — reject explicitly.
+    if (refs?.headRef && refs.headRepo?.toLowerCase() !== ghRepo.toLowerCase()) {
+      throw new Error(
+        `[capture-head] ${ghRepo}#${ghNumber} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PR workspaces are unsupported`,
+      );
+    }
+    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, roundEntryHead || null);
     if (Object.keys(envelope).length === 0) {
-      // Fail LOUDLY (issue #1118): the round will dispatch with whatever envelope the seed carried —
-      // possibly none, i.e. an empty workspace.
-      console.warn(`[capture-head] ${ghRepo}#${ghNumber} head branch unresolved — agent workspace may not be provisioned this round`);
+      // Fail the task (issue #1118): never dispatch an envelope-less review round with no workspace.
+      // A thrown error retries the job, so a transient GitHub hiccup self-heals.
+      throw new Error(`[capture-head] ${ghRepo}#${ghNumber} head branch unresolved — refusing to dispatch a review without a workspace`);
     }
     return { roundEntryHead, ...envelope };
   };
