@@ -1,3 +1,9 @@
+## [0.236.5](https://github.com/nanobpm/nano-workforce/compare/v0.236.4...v0.236.5) (2026-11-29)
+
+### Bug Fixes
+
+* **github:** require gh >= 2.48 and surface transport errors in the converge gate ([#1124](https://github.com/nanobpm/nano-workforce/issues/1124)) ([73b070a](https://github.com/nanobpm/nano-workforce/commit/73b070aa3c5ce3b120bc3ef6fdf2bffabf39e016)), closes [#1123](https://github.com/nanobpm/nano-workforce/issues/1123)
+
 ## [0.236.4](https://github.com/nanobpm/nano-workforce/compare/v0.236.3...v0.236.4) (2026-11-29)
 
 ### Bug Fixes
