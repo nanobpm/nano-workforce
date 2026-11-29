@@ -9,6 +9,7 @@ import { readDemand } from "./agentic/vocab/demand-report.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import {
   createAuthenticatedEngineClient,
+  type EngineAuth,
   engineFetch,
   engineHeaders,
   resetEngineAuthForTest,
@@ -152,5 +153,36 @@ test("demand reader uses the process-wide provider: fails without auth, reads wi
     resetEngineAuthForTest();
     if (prev === undefined) delete process.env.CAMUNDA_REST_ADDRESS;
     else process.env.CAMUNDA_REST_ADDRESS = prev;
+  }
+});
+
+test("engineHeaders/engineFetch fail soft: a rejecting auth provider never throws out of a poll pass", async () => {
+  const failing: EngineAuth = {
+    strategy: "OAUTH",
+    headers: async () => {
+      throw new Error("token endpoint down");
+    },
+  };
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const h = await engineHeaders({ "content-type": "application/json" }, failing);
+    assertEquals(h, { "content-type": "application/json" });
+    let called = 0;
+    const res = await engineFetch(
+      "http://engine.invalid/v2/x",
+      { method: "POST" },
+      {
+        auth: failing,
+        fetchImpl: async () => {
+          called++;
+          return new Response("", { status: 401 });
+        },
+      },
+    );
+    assertEquals(called, 1);
+    assertEquals(res.status, 401);
+  } finally {
+    console.error = origError;
   }
 });

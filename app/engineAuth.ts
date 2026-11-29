@@ -142,12 +142,32 @@ export function staticEngineAuth(headers: Record<string, string>, strategy: Engi
   return { strategy, headers: async () => lowerKeys(headers) };
 }
 
-/** The headers for a raw engine request: `base` merged with the auth provider's headers. */
+let lastHeaderError: string | undefined;
+
+/** The headers for a raw engine request: `base` merged with the auth provider's headers.
+ *
+ *  FAILS SOFT: a provider failure (e.g. the OAuth token endpoint is down or credentials are wrong)
+ *  never throws here. It is logged (once per distinct message) and `base` is returned
+ *  unauthenticated, so the request itself fails (401) INSIDE the caller's best-effort transport
+ *  handling — the pollers' "a transport failure leaves state untouched and the next pass retries"
+ *  contract holds, and one failing provider cannot starve the later passes of a poll cycle. */
 export async function engineHeaders(
   base: Record<string, string> = {},
-  auth: EngineAuth = engineAuth(),
+  auth?: EngineAuth,
 ): Promise<Record<string, string>> {
-  return { ...base, ...(await auth.headers()) };
+  try {
+    const provider = auth ?? engineAuth();
+    const headers = { ...base, ...(await provider.headers()) };
+    lastHeaderError = undefined;
+    return headers;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg !== lastHeaderError) {
+      lastHeaderError = msg;
+      console.error(`[engine-auth] could not resolve engine auth headers (request sent unauthenticated): ${msg}`);
+    }
+    return { ...base };
+  }
 }
 
 /** THE way to `fetch` an engine REST URL. Every raw engine request goes through here so its
