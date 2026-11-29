@@ -243,3 +243,62 @@ test("an authenticated strategy pins the SDK transport to rest (auto detection i
   assertEquals(resolveEngineTransport("NONE", undefined), "auto");
   assertEquals(resolveEngineTransport("NONE", "rest"), "rest");
 });
+
+// A real OAUTH-configured SDK client against a local token-endpoint stub: proves the OAuth config is
+// forwarded into the SDK and that the SDK requests and the raw `engineFetch` side channel share ONE
+// token cache (reuse) and both pick up a refreshed token once it expires.
+test("OAUTH: the SDK client and engineFetch share one token cache (reuse + refresh)", async () => {
+  let issued = 0;
+  const tokenCalls: string[] = [];
+  const engineAuths: string[] = [];
+  const srv = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => {
+      body += c;
+    });
+    req.on("end", () => {
+      if (req.url === "/token") {
+        tokenCalls.push(body);
+        issued += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ access_token: `tok${issued}`, token_type: "Bearer", expires_in: 3600 }));
+        return;
+      }
+      engineAuths.push(req.headers.authorization ?? "");
+      const ok = req.headers.authorization === `Bearer tok${issued}`;
+      res.writeHead(ok ? 200 : 401, { "content-type": "application/json" });
+      res.end(JSON.stringify(ok ? { items: [], brokers: [] } : { title: "Unauthorized" }));
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = srv.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const env = {
+      CAMUNDA_AUTH_STRATEGY: "OAUTH",
+      CAMUNDA_CLIENT_ID: "cid",
+      CAMUNDA_CLIENT_SECRET: "csecret",
+      CAMUNDA_OAUTH_URL: `${base}/token`,
+      CAMUNDA_TOKEN_AUDIENCE: "zeebe-api",
+    };
+    const { client, auth } = createAuthenticatedEngineClient({ restAddress: `${base}/v2`, transport: "rest", env });
+    assertEquals(auth.strategy, "OAUTH");
+    await client.getTopology();
+    assertEquals((await engineFetch(`${base}/v2/jobs/search`, { method: "POST", body: "{}" }, { auth })).status, 200);
+    await client.getTopology();
+    assertEquals(issued, 1, "one token reused across SDK requests and engineFetch");
+    assert(tokenCalls[0]?.includes("client_id=cid") && tokenCalls[0].includes("csecret"), "OAuth credentials forwarded");
+    assert(tokenCalls[0]?.includes("zeebe-api"), "OAuth audience forwarded");
+    assert(engineAuths.every((a) => a === "Bearer tok1"), "both paths sent the shared token");
+
+    // Refresh: clear the shared cache's token (token invalidated, e.g. expiry), then both paths must use the new one.
+    client.clearAuthCache({ disk: false, memory: true });
+    engineAuths.length = 0;
+    assertEquals((await engineFetch(`${base}/v2/jobs/search`, { method: "POST", body: "{}" }, { auth })).status, 200);
+    await client.getTopology();
+    assertEquals(issued, 2, "the cleared token was refreshed once and shared");
+    assert(engineAuths.every((a) => a === "Bearer tok2"), "both paths use the refreshed token");
+  } finally {
+    srv.close();
+  }
+});
