@@ -14,9 +14,10 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { questionFingerprint } from "../app/github.ts";
+import { reviewWaitReason } from "../app/reviewWait.ts";
 import handler, { makeAnswerEscalationHandler } from "../workers/answer-escalation/worker.ts";
 
-function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = []) {
+function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = [], merges: Record<string, unknown>[] = []) {
   const updates: { key: unknown; patch: Record<string, unknown> }[] = [];
   const prUpdates: { key: unknown; patch: Record<string, unknown> }[] = [];
   const adjudications: Record<string, unknown>[] = [];
@@ -94,6 +95,17 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
             },
           };
         }
+        if (name === "merges") {
+          return {
+            async find(where: Record<string, unknown>) {
+              return merges.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v));
+            },
+            async insert(r: Record<string, unknown>) {
+              merges.push({ id: merges.length + 1, ...r });
+              return merges.length;
+            },
+          };
+        }
         if (name === "pr_adjudications") {
           return {
             async find(where: Record<string, unknown>) {
@@ -133,7 +145,7 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       },
     },
   };
-  return { app, updates, prUpdates, adjudications, completions };
+  return { app, updates, prUpdates, adjudications, completions, merges };
 }
 
 test("retires the latest open escalation to answered with the submitted answer", async () => {
@@ -162,6 +174,28 @@ test("a MERGE-context answer returns the PR to `merging`, not `converging` (#112
   await handler(job as any, app as any);
   assertEquals(prUpdates.length, 1);
   assertEquals(prUpdates[0].patch.status, "merging", "a merge answer resumes the merge stage");
+});
+
+for (const [outcome, waiting] of [
+  ["review-requested", "waiting_review"],
+  ["human-assessment", "waiting_human_assessment(51c424c)"],
+] as const) {
+  test(`a MERGE-context answer closes an open ${outcome} audit wait so /status clears it (#1129 review)`, async () => {
+    const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome, detail: "[head 51c424c0000000]" }];
+    const rows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+    const { app } = fakeApp(rows, [], merges);
+    const toRows = () => merges.map((r) => ({ id: Number(r.id), outcome: String(r.outcome), detail: String(r.detail ?? "") }));
+    assertEquals(reviewWaitReason(toRows()), waiting);
+    await handler({ variables: { prKey: "o/r#1", answer: "fix: re-run it", answerContext: "merge" } } as any, app as any);
+    assertEquals(reviewWaitReason(toRows()), null, "the fix agent never runs under a stale wait reason");
+  });
+}
+
+test("a CONVERGENCE answer leaves the merge audit untouched (#1129 review)", async () => {
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "review-requested", detail: "" }];
+  const { app } = fakeApp([{ id: 7, pr_key: "o/r#1", status: "open", question: "Q" }], [], merges);
+  await handler({ variables: { prKey: "o/r#1", answer: "A", answerContext: "convergence" } } as any, app as any);
+  assertEquals(merges.length, 1);
 });
 
 test("retires ALL open rows: newest answered, any duplicate open rows marked stale", async () => {

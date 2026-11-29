@@ -20,6 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { runGh, useGh } from "../../app/github.ts";
+import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -273,6 +274,13 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
       `UPDATE "pull_requests" SET "status" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${guard.sql}`,
       [resumedStatus, ts, prKey, ...guard.params],
     );
+    // A merge answer moves past whatever wait raised the escalation (a review request or a human
+    // assessment). A `fix:` answer skips `arm-merge`, so close the audit wait here too — the ONE shared
+    // writer — or /status keeps reporting `waiting_review`/`waiting_human_assessment` while the fix
+    // agent runs (issue #1129 review). Fenced by the same generation check as the writes above.
+    if (resumedStatus === "merging" && retiredNow) {
+      await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", ts);
+    }
   }
   if (!isConvergence) return {};
   // A SCOPE escalation answered by anything other than the operator is not an operator decision: post
