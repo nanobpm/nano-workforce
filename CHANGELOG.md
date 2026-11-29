@@ -1,3 +1,9 @@
+## [0.237.0](https://github.com/nanobpm/nano-workforce/compare/v0.236.5...v0.237.0) (2026-11-29)
+
+### Features
+
+* **engine:** authenticate every engine call from one auth source (Basic/OAuth/bearer) ([#1126](https://github.com/nanobpm/nano-workforce/issues/1126)) ([9bb6741](https://github.com/nanobpm/nano-workforce/commit/9bb67410f6047f97d23b84554945c83864be418e)), closes [#1122](https://github.com/nanobpm/nano-workforce/issues/1122)
+
 ## [0.236.5](https://github.com/nanobpm/nano-workforce/compare/v0.236.4...v0.236.5) (2026-11-29)
 
 ### Bug Fixes
