@@ -1,3 +1,9 @@
+## [0.237.1](https://github.com/nanobpm/nano-workforce/compare/v0.237.0...v0.237.1) (2026-11-29)
+
+### Bug Fixes
+
+* **engine-auth:** count caller deadline expiries toward the capped auth backoff ([#1128](https://github.com/nanobpm/nano-workforce/issues/1128)) ([8260f8c](https://github.com/nanobpm/nano-workforce/commit/8260f8c08bfdfe34754110f8a22423d6c72276ec)), closes [#1122](https://github.com/nanobpm/nano-workforce/issues/1122) [#1127](https://github.com/nanobpm/nano-workforce/issues/1127)
+
 ## [0.237.0](https://github.com/nanobpm/nano-workforce/compare/v0.236.5...v0.237.0) (2026-11-29)
 
 ### Features
