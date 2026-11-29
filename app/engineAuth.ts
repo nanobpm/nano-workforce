@@ -150,6 +150,7 @@ export function engineAuth(): EngineAuth {
 export function resetEngineAuthForTest(): void {
   current = undefined;
   authBackoff = new WeakMap();
+  authGeneration = new WeakMap();
 }
 
 /** A static header provider (tests, or a caller that already holds headers). */
@@ -171,12 +172,16 @@ interface AuthBackoff {
   retryAt: number;
 }
 let authBackoff = new WeakMap<EngineAuth, AuthBackoff>();
+/** Per-provider recovery generation: bumped on every success so a failure from an attempt that
+ *  STARTED before the latest success cannot resurrect a backoff that success cleared. */
+let authGeneration = new WeakMap<EngineAuth, number>();
 let clock: () => number = Date.now;
 
 /** Test seam: override the backoff clock (pass nothing to restore `Date.now`) and clear backoff state. */
 export function setEngineAuthClockForTest(now?: () => number): void {
   clock = now ?? Date.now;
   authBackoff = new WeakMap();
+  authGeneration = new WeakMap();
   lastHeaderError = undefined;
 }
 
@@ -229,19 +234,26 @@ export async function engineHeaders(
   // failed. The request goes out unauthenticated and fails fast in the caller's best-effort handling.
   if (backoff && clock() < backoff.retryAt) return { ...base };
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
+  const startGeneration = authGeneration.get(provider) ?? 0;
   try {
     const authHeaders = await raceAbort(provider.headers(), deadline);
     const headers = { ...base, ...authHeaders };
     lastHeaderError = undefined;
     authBackoff.delete(provider); // first success resets the backoff
+    authGeneration.set(provider, (authGeneration.get(provider) ?? 0) + 1);
     return headers;
   } catch (err) {
     // Every failure — a provider rejection, the default deadline, AND a caller's deadline expiring
     // while the provider had not answered — counts toward the same capped backoff (issue #1127).
     // Otherwise a stalled provider plus callers that always pass a signal would bypass the backoff
     // and every pass would wait out its full (e.g. 3 s) deadline again.
-    const delayMs = backoff ? Math.min(backoff.delayMs * 2, ENGINE_AUTH_BACKOFF_MAX_MS) : ENGINE_AUTH_BACKOFF_MIN_MS;
-    authBackoff.set(provider, { delayMs, retryAt: clock() + delayMs });
+    // Read the CURRENT backoff (not the pre-await snapshot) so overlapping failures each count toward
+    // doubling, and ignore a failure from an attempt that predates the latest success.
+    if ((authGeneration.get(provider) ?? 0) === startGeneration) {
+      const latest = authBackoff.get(provider);
+      const delayMs = latest ? Math.min(latest.delayMs * 2, ENGINE_AUTH_BACKOFF_MAX_MS) : ENGINE_AUTH_BACKOFF_MIN_MS;
+      authBackoff.set(provider, { delayMs, retryAt: clock() + delayMs });
+    }
     if (signal?.aborted && err === signal.reason) throw err;
     const msg =
       !signal && deadline.aborted && err === deadline.reason

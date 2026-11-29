@@ -398,3 +398,38 @@ test("caller deadline expiries while auth is failing follow the capped backoff; 
     setEngineAuthClockForTest();
   }
 });
+
+test("overlapping deadline expiries each count toward doubling; a stale failure cannot resurrect a cleared backoff", async () => {
+  setEngineAuthClockForTest(() => 0);
+  const pending: Array<{ resolve: (h: Record<string, string>) => void }> = [];
+  const p: EngineAuth = {
+    strategy: "OAUTH",
+    headers: () => new Promise((resolve) => pending.push({ resolve })),
+  };
+  try {
+    const a = new AbortController();
+    const b = new AbortController();
+    const pa = engineHeaders({}, p, a.signal).catch(() => undefined);
+    const pb = engineHeaders({}, p, b.signal).catch(() => undefined);
+    a.abort(new Error("a"));
+    b.abort(new Error("b"));
+    await pa;
+    await pb;
+    assertEquals(engineAuthBackoff(p)?.delayMs, ENGINE_AUTH_BACKOFF_MIN_MS * 2, "second overlapping expiry doubles");
+
+    // Stale-failure ordering: an old attempt starts, a newer attempt succeeds, then the old one expires.
+    setEngineAuthClockForTest(() => 0);
+    pending.length = 0;
+    const old = new AbortController();
+    const pOld = engineHeaders({}, p, old.signal).catch((e: unknown) => e);
+    const pNew = engineHeaders({}, p, AbortSignal.timeout(60_000));
+    pending[1].resolve({ authorization: "Bearer ok" });
+    assertEquals(await pNew, { authorization: "Bearer ok" });
+    old.abort(new Error("old deadline"));
+    const err = await pOld;
+    assert(err instanceof Error && err.message === "old deadline", "stale caller abort still propagates");
+    assertEquals(engineAuthBackoff(p), undefined, "stale failure does not recreate the backoff");
+  } finally {
+    setEngineAuthClockForTest();
+  }
+});
