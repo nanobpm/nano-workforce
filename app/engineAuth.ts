@@ -77,6 +77,14 @@ function lowerKeys(h: Record<string, string>): Record<string, string> {
   return out;
 }
 
+/** Pure: the SDK transport for a strategy. nano-sdk's `auto` topology detection (and its Falcon
+ *  WebSocket) runs WITHOUT the SDK auth or custom fetch, so on a secured endpoint the probe 401s, is
+ *  cached as non-Nano, and silently degrades; any non-NONE strategy is therefore pinned to `rest`
+ *  (the only transport that carries the shared credentials) until the SDK authenticates detection. */
+export function resolveEngineTransport(strategy: EngineAuthStrategy, requested: string | undefined): string {
+  return strategy === "NONE" ? (requested ?? "auto") : "rest";
+}
+
 export interface EngineClientOptions {
   restAddress: string;
   transport?: string;
@@ -89,7 +97,7 @@ export function createAuthenticatedEngineClient(opts: EngineClientOptions): { cl
   const strategy = resolveEngineAuthStrategy(env);
   const config: Record<string, string> = {
     CAMUNDA_REST_ADDRESS: opts.restAddress,
-    CAMUNDA_TRANSPORT: opts.transport ?? "auto",
+    CAMUNDA_TRANSPORT: resolveEngineTransport(strategy, opts.transport),
     CAMUNDA_AUTH_STRATEGY: strategy === "BEARER" ? "NONE" : strategy,
   };
   if (strategy === "BASIC" || strategy === "OAUTH") {

@@ -26,6 +26,10 @@ const BANNED: { re: RegExp; why: string }[] = [
 /** A raw (non-`engineFetch`) fetch whose URL starts from an engine base. */
 const ENGINE_FETCH = /(?<![\w.])fetch\(\s*`\$\{(base|ENGINE_BASE|restAddress|engineRest\.restAddress|rest)\b/g;
 
+/** A per-request provider call that must appear in EACH engine fetch's own init (a provider call
+ *  elsewhere in the file must not vouch for an unrelated fetch). */
+const ENGINE_HEADER_CALL = /\b(engineHeaders|resolveEngineHeaders|engineRequestHeaders)\(/;
+
 /** Pure: the engine-auth bypasses in one source file. */
 export function engineAuthBypasses(rel: string, src: string): string[] {
   const hits: string[] = [];
@@ -36,7 +40,7 @@ export function engineAuthBypasses(rel: string, src: string): string[] {
     const init = call.slice(0, call.search(/\n\s*\}\);?\s*\n|\)\s*;/) + 1 || call.length);
     if (/authorization\s*['"]?\s*:/i.test(init)) hits.push(`${rel}:${line}: inline authorization on an engine fetch`);
     else if (!/\bheaders\b/.test(init)) hits.push(`${rel}:${line}: unauthenticated engine fetch (use engineFetch)`);
-    else if (!/\bengine(Headers|HeaderSource)\(/.test(src)) hits.push(`${rel}:${line}: engine fetch headers not from engineHeaders`);
+    else if (!ENGINE_HEADER_CALL.test(init)) hits.push(`${rel}:${line}: engine fetch headers not from engineHeaders`);
   }
   return hits;
 }
@@ -65,9 +69,13 @@ test("the guard catches an unauthenticated engine fetch and an inline authorizat
   assertEquals(engineAuthBypasses("x.ts", inline), ["x.ts:1: inline authorization on an engine fetch"]);
   const noProvider = "const r = await fetch(`${base}/x`, { headers: h });\n";
   assertEquals(engineAuthBypasses("x.ts", noProvider), ["x.ts:1: engine fetch headers not from engineHeaders"]);
-  const ok = 'const headers = await engineHeaders();\nconst r = await fetch(`${base}/x`, { method: "POST", headers });\n';
+  const ok = 'const r = await fetch(`${base}/x`, { method: "POST", headers: await engineHeaders() });\n';
   assertEquals(engineAuthBypasses("x.ts", ok), []);
   const perRequest =
     "const h = engineHeaderSource();\nconst r = await fetch(`${base}/x`, { headers: await resolveEngineHeaders(h) });\n";
   assertEquals(engineAuthBypasses("x.ts", perRequest), []);
+  // A provider call elsewhere in the file must not vouch for an unrelated fetch with `headers: {}`.
+  const mixed =
+    "const a = await fetch(`${base}/a`, { headers: await engineHeaders() });\nconst b = await fetch(`${base}/b`, { headers: {} });\n";
+  assertEquals(engineAuthBypasses("x.ts", mixed), ["x.ts:2: engine fetch headers not from engineHeaders"]);
 });

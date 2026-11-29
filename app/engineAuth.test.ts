@@ -9,6 +9,7 @@ import { readDemand } from "./agentic/vocab/demand-report.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import {
   createAuthenticatedEngineClient,
+  resolveEngineTransport,
   type EngineAuth,
   engineFetch,
   engineHeaderSource,
@@ -233,4 +234,12 @@ test("engineHeaderSource resolves auth PER REQUEST (no stale token snapshot acro
   assertEquals(await resolveEngineHeaders(source), { accept: "application/json", authorization: "Bearer t1" });
   assertEquals(await resolveEngineHeaders(source), { accept: "application/json", authorization: "Bearer t2" });
   assertEquals(await resolveEngineHeaders({ a: "b" }), { a: "b" }, "a fixed map passes through");
+});
+
+test("an authenticated strategy pins the SDK transport to rest (auto detection is unauthenticated)", () => {
+  assertEquals(resolveEngineTransport("BASIC", "auto"), "rest");
+  assertEquals(resolveEngineTransport("OAUTH", undefined), "rest");
+  assertEquals(resolveEngineTransport("BEARER", "auto"), "rest");
+  assertEquals(resolveEngineTransport("NONE", undefined), "auto");
+  assertEquals(resolveEngineTransport("NONE", "rest"), "rest");
 });
