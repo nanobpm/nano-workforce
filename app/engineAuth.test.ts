@@ -12,6 +12,7 @@ import {
   resolveEngineTransport,
   type EngineAuth,
   ENGINE_AUTH_BACKOFF_MAX_MS,
+  ENGINE_AUTH_BACKOFF_MIN_MS,
   engineAuthBackoff,
   engineFetch,
   engineHeaderSource,
@@ -346,5 +347,54 @@ test("OAUTH: the SDK client and engineFetch share one token cache (reuse + refre
     assert(engineAuths.every((a) => a === "Bearer tok2"), "both paths use the refreshed token");
   } finally {
     srv.close();
+  }
+});
+
+test("caller deadline expiries while auth is failing follow the capped backoff; first success resets it (issue #1127)", async () => {
+  let now = 0;
+  setEngineAuthClockForTest(() => now);
+  let calls = 0;
+  let healthy = false;
+  // A stalled provider: only the CALLER's deadline ever ends the wait (no provider rejection).
+  const stalled: EngineAuth = {
+    strategy: "OAUTH",
+    headers: () => {
+      calls++;
+      return healthy ? Promise.resolve({ authorization: "Bearer ok" }) : new Promise(() => undefined);
+    },
+  };
+  const expire = async (): Promise<unknown> => {
+    const ac = new AbortController();
+    const p = engineHeaders({}, stalled, ac.signal);
+    ac.abort(new Error("caller deadline"));
+    try {
+      await p;
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+  try {
+    const first = await expire();
+    assert(first instanceof Error && first.message === "caller deadline", "caller abort still rejects with its reason");
+    assertEquals(calls, 1);
+    assertEquals(engineAuthBackoff(stalled)?.delayMs, ENGINE_AUTH_BACKOFF_MIN_MS, "a deadline expiry opens the backoff");
+    // Inside the window: no new wait on the stalled provider (no repeated deadline-long waits).
+    assertEquals(await engineHeaders({ a: "b" }, stalled, AbortSignal.timeout(60_000)), { a: "b" });
+    assertEquals(calls, 1, "provider skipped during the backoff window");
+    let expected = ENGINE_AUTH_BACKOFF_MIN_MS;
+    for (let i = 0; i < 20; i++) {
+      now = engineAuthBackoff(stalled)?.retryAt ?? now;
+      await expire();
+      expected = Math.min(expected * 2, ENGINE_AUTH_BACKOFF_MAX_MS);
+      assertEquals(engineAuthBackoff(stalled)?.delayMs, expected, `capped doubling at step ${i}`);
+    }
+    assertEquals(engineAuthBackoff(stalled)?.delayMs, ENGINE_AUTH_BACKOFF_MAX_MS, "reaches the cap");
+    healthy = true;
+    now = engineAuthBackoff(stalled)?.retryAt ?? now;
+    assertEquals(await engineHeaders({}, stalled, AbortSignal.timeout(60_000)), { authorization: "Bearer ok" });
+    assertEquals(engineAuthBackoff(stalled), undefined, "first success resets the backoff");
+  } finally {
+    setEngineAuthClockForTest();
   }
 });

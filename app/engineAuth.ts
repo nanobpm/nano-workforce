@@ -236,10 +236,12 @@ export async function engineHeaders(
     authBackoff.delete(provider); // first success resets the backoff
     return headers;
   } catch (err) {
-    if (!(signal?.aborted && err === signal.reason)) {
-      const delayMs = backoff ? Math.min(backoff.delayMs * 2, ENGINE_AUTH_BACKOFF_MAX_MS) : ENGINE_AUTH_BACKOFF_MIN_MS;
-      authBackoff.set(provider, { delayMs, retryAt: clock() + delayMs });
-    }
+    // Every failure — a provider rejection, the default deadline, AND a caller's deadline expiring
+    // while the provider had not answered — counts toward the same capped backoff (issue #1127).
+    // Otherwise a stalled provider plus callers that always pass a signal would bypass the backoff
+    // and every pass would wait out its full (e.g. 3 s) deadline again.
+    const delayMs = backoff ? Math.min(backoff.delayMs * 2, ENGINE_AUTH_BACKOFF_MAX_MS) : ENGINE_AUTH_BACKOFF_MIN_MS;
+    authBackoff.set(provider, { delayMs, retryAt: clock() + delayMs });
     if (signal?.aborted && err === signal.reason) throw err;
     const msg =
       !signal && deadline.aborted && err === deadline.reason
