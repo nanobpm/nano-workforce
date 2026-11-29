@@ -8,13 +8,15 @@ import type { DataLayer } from "@nanobpm/urban";
 import { isReviewWaitOpen, REVIEW_WAIT_ENDED_OUTCOME } from "./reviewWait.ts";
 
 /** Append a {@link REVIEW_WAIT_ENDED_OUTCOME} row when the newest `merges` audit row for `prKey` is an
- *  open wait; a no-op otherwise. Returns whether a row was written. */
+ *  open wait; a no-op otherwise. With `guard` (a `generationGuard`), the insert is fenced on it in the
+ *  same statement. Returns whether a row was written. */
 export async function endOpenMergeAuditWait(
-  data: Pick<DataLayer, "table">,
+  data: Pick<DataLayer, "table" | "open">,
   prKey: string,
   method: string,
   detail: string,
   at: string = new Date().toISOString(),
+  guard?: { sql: string; params: unknown[] },
 ): Promise<boolean> {
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });
@@ -22,6 +24,15 @@ export async function endOpenMergeAuditWait(
     rows.map((r) => ({ id: typeof r.id === "number" ? r.id : Number(r.id), outcome: String(r.outcome ?? "") })),
   );
   if (!open) return false;
+  if (guard !== undefined) {
+    // Generation-fenced: the insert lands only while the caller's run still owns the PR, atomically,
+    // so a superseded worker can never close a replacement run's wait (issue #1129 review).
+    const res = await data.open().exec(
+      `INSERT INTO "merges" ("pr_key", "outcome", "method", "detail", "at") SELECT ?, ?, ?, ?, ? WHERE ${guard.sql}`,
+      [prKey, REVIEW_WAIT_ENDED_OUTCOME, method, detail, at, ...guard.params],
+    );
+    return (res?.changed ?? 0) > 0;
+  }
   await merges.insert({ pr_key: prKey, outcome: REVIEW_WAIT_ENDED_OUTCOME, method, detail, at });
   return true;
 }

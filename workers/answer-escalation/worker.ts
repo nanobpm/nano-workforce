@@ -274,12 +274,21 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
       `UPDATE "pull_requests" SET "status" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${guard.sql}`,
       [resumedStatus, ts, prKey, ...guard.params],
     );
-    // A merge answer moves past whatever wait raised the escalation (a review request or a human
-    // assessment). A `fix:` answer skips `arm-merge`, so close the audit wait here too — the ONE shared
-    // writer — or /status keeps reporting `waiting_review`/`waiting_human_assessment` while the fix
-    // agent runs (issue #1129 review). Fenced by the same generation check as the writes above.
-    if (resumedStatus === "merging" && retiredNow) {
-      await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", ts);
+  }
+  // A merge answer moves past whatever wait raised the escalation (a review request or a human
+  // assessment). A `fix:` answer skips `arm-merge`, so close the audit wait here too — the ONE shared
+  // writer — or /status keeps reporting `waiting_review`/`waiting_human_assessment` while the fix agent
+  // runs (issue #1129 review). Runs when THIS delivery retired the escalation OR on a redelivery of the
+  // SAME answer to the exact `escalationId` after a crash between retirement and this cleanup (so a
+  // failed cleanup is recovered, not skipped). The insert itself is generation-fenced atomically, so a
+  // superseded worker never closes a replacement run's wait.
+  if (nonBlank(job.variables.answerContext) === "merge") {
+    const sameAnswerRetry =
+      !retiredNow &&
+      escalationId != null &&
+      (await escs.find({ pr_key: prKey })).some((e) => e.id === escalationId && e.status === "answered" && (e.answer ?? undefined) === (answer ?? undefined));
+    if (retiredNow || sameAnswerRetry) {
+      await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", new Date().toISOString(), generationGuard(prKey, jobProcessKey));
     }
   }
   if (!isConvergence) return {};
