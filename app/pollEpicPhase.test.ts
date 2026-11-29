@@ -221,3 +221,38 @@ test("pollEpicPhase without a raw-REST surface reads the parent instance ALONE (
     assertEquals((await plans(data).get("owner/repo#7"))?.epic_phase, EPIC_PHASE.PLANNING);
   });
 });
+
+test("pollEpicPhase PRESERVES the stored phase when the descendant walk fails (401 / throw), then updates on a complete pass (issue #1127)", async () => {
+  // The furthest-active token sits in a child cell; the parent alone shows only an earlier phase. An
+  // incomplete walk (auth outage 401, transport throw) must not regress the stored phase to the parent's.
+  const engine = {
+    searchElementInstances: async ({ processInstanceKey }: { processInstanceKey: string }) =>
+      processInstanceKey === "child-pi"
+        ? [{ elementInstanceKey: "c1", processInstanceKey: "child-pi", elementId: "trial-merge", state: "ACTIVE" }]
+        : [{ elementInstanceKey: "e1", processInstanceKey: "pi-1", elementId: "plan", state: "ACTIVE" }],
+  };
+  for (const failure of ["401", "throw"] as const) {
+    await withData(async (data) => {
+      await seedPlan(data, { epic_phase: EPIC_PHASE.REVIEWING });
+      const orig = globalThis.fetch;
+      globalThis.fetch = (async () => {
+        if (failure === "throw") throw new Error("ECONNRESET");
+        return new Response("unauthorized", { status: 401 });
+      }) as typeof fetch;
+      try {
+        await pollEpicPhase(data, engine as never, { restAddress: "http://engine.test/v2" });
+      } finally {
+        globalThis.fetch = orig;
+      }
+      assertEquals((await plans(data).get("owner/repo#7"))?.epic_phase, EPIC_PHASE.REVIEWING);
+
+      const restore = stubProcessInstanceSearch({ "pi-1": ["child-pi"], "child-pi": [] });
+      try {
+        await pollEpicPhase(data, engine as never, { restAddress: "http://engine.test/v2" });
+      } finally {
+        restore();
+      }
+      assertEquals((await plans(data).get("owner/repo#7"))?.epic_phase, EPIC_PHASE.TRIAL_MERGING);
+    });
+  }
+});
