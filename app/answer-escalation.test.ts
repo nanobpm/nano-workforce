@@ -79,13 +79,16 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       return { changed: 1 };
     }
     if (/^\s*INSERT INTO "merges"/.test(sql)) {
-      // [pr_key, outcome, method, detail, at, ...guard]
-      const [pr_key, outcome, method, detail, at] = params;
+      // [pr_key, outcome, method, detail, at, pr_key, expectedNewestId, ...guard]
+      const [pr_key, outcome, method, detail, at, , expectedNewestId] = params;
       if (failMergeInsert.armed) {
         failMergeInsert.armed = false;
         throw new Error("audit insert failed");
       }
       if (fenced && !generationAllows(params[params.length - 2], params[params.length - 1])) return { changed: 0 };
+      // Emulate the compare-and-set on the newest audit row id.
+      const newestId = Math.max(0, ...merges.filter((r) => r.pr_key === pr_key).map((r) => Number(r.id)));
+      if (newestId !== expectedNewestId) return { changed: 0 };
       merges.push({ id: merges.length + 1, pr_key, outcome, method, detail, at });
       return { changed: 1 };
     }
@@ -94,7 +97,13 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
   const app = {
     data: {
       open() {
-        return { exec };
+        const query = async (sql: string, params: unknown[] = []) => {
+          if (/FROM "merges"/.test(sql)) return merges.filter((r) => r.pr_key === params[0]);
+          throw new Error(`unexpected query sql: ${sql}`);
+        };
+        // No rollback in this double — atomicity is validated against real SQLite in reviewWaitAudit.test.ts.
+        const src = { exec, query, tx: async <T,>(fn: (t: unknown) => Promise<T>) => fn(src) };
+        return src;
       },
       table(name: string, _key: string) {
         if (name === "pull_requests") {
@@ -569,7 +578,8 @@ test("records the adjudication BEFORE the escalation row transitions off `open` 
   const app = {
     data: {
       open() {
-        return {
+        const src = {
+          tx: async <T,>(fn: (t: unknown) => Promise<T>) => fn(src),
           async exec(sql: string, params: unknown[] = []) {
             if (/^\s*INSERT INTO "pr_adjudications"/.test(sql)) {
               order.push("adjudication");
@@ -587,6 +597,7 @@ test("records the adjudication BEFORE the escalation row transitions off `open` 
             return { changed: 0 };
           },
         };
+        return src;
       },
       table(name: string) {
         if (name === "pull_requests") return { async find() { return []; } };

@@ -12,6 +12,20 @@ function fakeApp(merges: Record<string, unknown>[]) {
   };
   const app = {
     data: {
+      // Raw-SQL surface `endOpenMergeAuditWait` uses (read + compare-and-set insert on the newest id);
+      // the CAS itself is validated against real SQLite in app/reviewWaitAudit.test.ts.
+      open() {
+        return {
+          query: (_sql: string, p: unknown[]) => Promise.resolve(merges.filter((r) => r.pr_key === p[0])),
+          exec: (_sql: string, p: unknown[]) => {
+            const [pr_key, outcome, method, detail, at, , expected] = p;
+            const newest = Math.max(0, ...merges.filter((r) => r.pr_key === pr_key).map((r) => Number(r.id)));
+            if (newest !== expected) return Promise.resolve({ changed: 0 });
+            merges.push({ id: merges.length + 1, pr_key, outcome, method, detail, at });
+            return Promise.resolve({ changed: 1 });
+          },
+        };
+      },
       table(name: string, key: string) {
         const store = (stores[name] ??= []);
         return {
