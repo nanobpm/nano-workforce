@@ -58,13 +58,92 @@ export async function runGh(args: string[], opts: { timeoutMs?: number } = {}): 
   });
 }
 
-let ghAvailable: Promise<boolean> | undefined;
-/** Whether the host `gh` CLI is present (memoized — probed at most once per process). */
-function isGhAvailable(): Promise<boolean> {
-  if (!ghAvailable) {
-    ghAvailable = runGh(["--version"]).then(() => true, () => false);
+/** The minimum host `gh` version nwf needs: `gh api --paginate --slurp` first shipped in 2.48 (issue
+ * #1123). An older `gh` fails every paged read with `unknown flag: --slurp`. */
+export const GH_MIN_VERSION = "2.48.0";
+
+/** Parse the `gh version X.Y.Z` banner from `gh --version` into `[major, minor, patch]`, or `null`. */
+export function parseGhVersion(out: string): [number, number, number] | null {
+  const m = /gh version (\d+)\.(\d+)\.(\d+)/.exec(out);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** Whether `v` is at least {@link GH_MIN_VERSION}. */
+export function ghVersionSatisfies(v: [number, number, number]): boolean {
+  const min = GH_MIN_VERSION.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (v[i] !== min[i]) return v[i] > (min[i] ?? 0);
   }
-  return ghAvailable;
+  return true;
+}
+
+/** Result of probing the host `gh`: usable, or why not (missing / too old / unparseable version). */
+export interface GhProbe {
+  usable: boolean;
+  version: string | null;
+  /** Operator-facing reason when present-but-unusable; `null` when usable or simply absent. */
+  problem: string | null;
+}
+
+let ghProbe: Promise<GhProbe> | undefined;
+/** Probe the host `gh` CLI once per process: present AND at least {@link GH_MIN_VERSION}. */
+export function probeGh(): Promise<GhProbe> {
+  if (!ghProbe) {
+    ghProbe = runGh(["--version"]).then(
+      (out): GhProbe => {
+        const v = parseGhVersion(out);
+        if (v === null) {
+          return { usable: false, version: null, problem: `could not parse the host gh version from \`gh --version\` (nwf needs gh >= ${GH_MIN_VERSION})` };
+        }
+        const version = v.join(".");
+        if (!ghVersionSatisfies(v)) {
+          return {
+            usable: false,
+            version,
+            problem: `host gh ${version} is too old: nwf needs gh >= ${GH_MIN_VERSION} (for \`gh api --paginate --slurp\`). Upgrade gh (https://cli.github.com) or set GITHUB_TOKEN with NANO_PR_GITHUB_TRANSPORT=token.`,
+          };
+        }
+        return { usable: true, version, problem: null };
+      },
+      (): GhProbe => ({ usable: false, version: null, problem: null }),
+    );
+  }
+  return ghProbe;
+}
+
+/** Test seam: forget the memoized gh probe so a test can re-probe against a stubbed `gh`. */
+export function resetGhProbeForTests(): void {
+  ghProbe = undefined;
+}
+
+/** Whether the host `gh` CLI is present AND new enough (memoized). `auto` never selects a too-old gh. */
+function isGhAvailable(): Promise<boolean> {
+  return probeGh().then((p) => p.usable);
+}
+
+/** Startup check (issue #1123): report a present-but-unusable gh LOUDLY so an operator sees the real
+ * cause, and which transport `auto` falls back to. Returns the error line logged, or `null` when fine. */
+export async function checkGhTransportAtStartup(log: (msg: string) => void): Promise<string | null> {
+  const msg = await describeGhTransportProblem();
+  if (msg !== null) log(msg);
+  return msg;
+}
+
+/** The ONE operator-facing description of a present-but-unusable gh (and what `auto` falls back
+ * to), or `null` when the transport is fine. Shared by the startup log and the converge gate's
+ * unverifiable-read escalation so a null (no-transport) read names the real cause (issue #1123). */
+export async function describeGhTransportProblem(): Promise<string | null> {
+  const mode = githubTransport();
+  if (mode === "token") return null;
+  const p = await probeGh();
+  if (!p.problem) return null;
+  const fallback =
+    mode === "gh"
+      ? "NANO_PR_GITHUB_TRANSPORT=gh forces it anyway — every paged GitHub read (and so every converge gate) will fail"
+      : (process.env.GITHUB_TOKEN ?? "")
+        ? "falling back to the token transport (GITHUB_TOKEN)"
+        : "no GITHUB_TOKEN is set, so GitHub reads are DISABLED until gh is upgraded or a token is provided";
+  return `GitHub transport problem: ${p.problem} — ${fallback}.`;
 }
 
 /** Fetch the reviews for one PR via the configured transport. Throws on transport failure so

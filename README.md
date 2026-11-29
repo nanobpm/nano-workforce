@@ -159,6 +159,10 @@ immediately.
 - **[Node](https://nodejs.org/) >= 22.6** (the app hosts on Node built-ins;
   `@nanobpm/urban` declares `engines.node >=22.6`).
 - The **c8ctl CLI with the `nano` plugin** (to hire/run agents).
+- On the app host: the **GitHub CLI `gh` >= 2.48** (nwf uses `gh api --paginate --slurp`;
+  Ubuntu 24.04's packaged gh 2.45 is too old — install from https://cli.github.com). At boot
+  nwf logs an error naming the found and minimum version, and the `auto` transport falls back
+  to `GITHUB_TOKEN` instead of selecting a too-old gh.
 - On each agent host: the **GitHub CLI** logged in (`gh auth login`) or a
   `GITHUB_TOKEN`/`GH_TOKEN` in the environment, plus the agent harness itself (e.g.
   the [Copilot CLI](https://github.com/github/copilot-cli)).
@@ -359,7 +363,7 @@ agent at that URL to author, compile, and submit a graph unaided. See
 | `NANO_APP_DB_URL` | `file:./app.db` | sqlite datasource |
 | `NANOBPMN_BASE_URL` | `http://localhost:8080` | engine base URL (or set `CAMUNDA_REST_ADDRESS` to the `/v2` REST address directly). See [Engine address & the startup preflight](#engine-address--the-startup-preflight) |
 | `GITHUB_TOKEN` | — | token for the review poller / merge (or use the host `gh` CLI) |
-| `NANO_PR_GITHUB_TRANSPORT` | `auto` | how the poller reads GitHub: `gh` (host CLI), `token` (`GITHUB_TOKEN` over HTTP), or `auto` |
+| `NANO_PR_GITHUB_TRANSPORT` | `auto` | how the poller reads GitHub: `gh` (host CLI, needs gh >= 2.48), `token` (`GITHUB_TOKEN` over HTTP), or `auto` (gh only when present and >= 2.48) |
 | `NANO_PR_POLL_MS` | `60000` | review-ready poll interval |
 | `NANO_PR_MAX_ROUNDS` | `20` | default cap: escalate after N rounds (per-submit override via the form / the `maxRounds` field on `start/convergence-loop`; clamped 1–100) |
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `GET /app/api/agent`, `/app/api/version`, `/app/api/status`); unset = open |

@@ -101,6 +101,10 @@ describe("escalation-steward orchestration (engine-level)", () => {
     // The converge-gate fails closed without a live GitHub transport (sealed here); stub it clean so a
     // resumed round finalizes rather than parking on a second escalation.
     await app.engine.registerWorker("pr.converge-gate", () => ({ convergeBlocked: false, convergeBlockReason: "" }));
+    // `pr.capture-head` now resolves the PR's head/base refs from GitHub for the per-round agent-task
+    // envelope and FAILS the task when they are unresolvable (issue #1118). GitHub is sealed here and
+    // this suite does not exercise the envelope (worker.test.ts does), so stub a blank round-entry head.
+    await app.engine.registerWorker("pr.capture-head", () => ({ roundEntryHead: "" }));
 
     // `senior:escalation-steward` is the external AGENT the steward process dispatches. Stub it to
     // capture its `claimedTasks` input (proving the `claimed`→`claimedTasks` ioMapping) and return a

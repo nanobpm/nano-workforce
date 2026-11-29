@@ -103,6 +103,10 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
     await app.engine.registerWorker("pr.converge-gate", () => {
       return { convergeBlocked: false, convergeBlockReason: "" };
     });
+    // `pr.capture-head` now resolves the PR's head/base refs from GitHub for the per-round agent-task
+    // envelope and FAILS the task when they are unresolvable (issue #1118). GitHub is sealed here and
+    // this suite does not exercise the envelope (worker.test.ts does), so stub a blank round-entry head.
+    await app.engine.registerWorker("pr.capture-head", () => ({ roundEntryHead: "" }));
     await app.engine.registerWorker("senior:scope-classify", () => {
       return { scopeBlocked: false, scopeBlockReason: "" };
     });

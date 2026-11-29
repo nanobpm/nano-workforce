@@ -24,6 +24,7 @@ import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
+import { checkGhTransportAtStartup } from "./app/github.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { MAX_ROUNDS, pollOnce } from "./app/service.ts";
@@ -183,6 +184,10 @@ if (app.data) {
     app.log.warn(`startup reconcile skipped: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
+
+// Issue #1123: a present-but-too-old host gh (no `gh api --slurp`) must not be silently selected by
+// the `auto` transport — flag it loudly at boot with the version found and the minimum required.
+await checkGhTransportAtStartup((m) => app.log.error(m)).catch(() => null);
 
 // Review-ready poller. Self-scheduling (not setInterval) so a slow GitHub call can never
 // overlap two passes (which could double-signal `readiness-ready`); the next pass is scheduled

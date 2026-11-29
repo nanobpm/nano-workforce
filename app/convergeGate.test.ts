@@ -761,6 +761,19 @@ test("converge-gate: FAILS CLOSED when a reader throws", async () => {
   assertStringIncludes(out.convergeBlockReason ?? "", "could not verify");
 });
 
+test("converge-gate: a transport failure's error text is surfaced in the block reason (#1123)", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error("unknown flag: --slurp");
+    },
+    readReviewBody: async () => "",
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertStringIncludes(out.convergeBlockReason ?? "", "could not verify");
+  assertStringIncludes(out.convergeBlockReason ?? "", "unknown flag: --slurp");
+});
+
 test("converge-gate: FAILS CLOSED when the target cannot be resolved", async () => {
   const handler = await makeUnderTest({
     readThreads: async () => [],

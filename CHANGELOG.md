@@ -1,3 +1,21 @@
+## [0.237.0](https://github.com/nanobpm/nano-workforce/compare/v0.236.5...v0.237.0) (2026-11-29)
+
+### Features
+
+* **engine:** authenticate every engine call from one auth source (Basic/OAuth/bearer) ([#1126](https://github.com/nanobpm/nano-workforce/issues/1126)) ([9bb6741](https://github.com/nanobpm/nano-workforce/commit/9bb67410f6047f97d23b84554945c83864be418e)), closes [#1122](https://github.com/nanobpm/nano-workforce/issues/1122)
+
+## [0.236.5](https://github.com/nanobpm/nano-workforce/compare/v0.236.4...v0.236.5) (2026-11-29)
+
+### Bug Fixes
+
+* **github:** require gh >= 2.48 and surface transport errors in the converge gate ([#1124](https://github.com/nanobpm/nano-workforce/issues/1124)) ([73b070a](https://github.com/nanobpm/nano-workforce/commit/73b070aa3c5ce3b120bc3ef6fdf2bffabf39e016)), closes [#1123](https://github.com/nanobpm/nano-workforce/issues/1123)
+
+## [0.236.4](https://github.com/nanobpm/nano-workforce/compare/v0.236.3...v0.236.4) (2026-11-29)
+
+### Bug Fixes
+
+* **converge:** re-derive the PR-review workspace envelope every round ([#1120](https://github.com/nanobpm/nano-workforce/issues/1120)) ([255b59e](https://github.com/nanobpm/nano-workforce/commit/255b59ec60de10f782480de76a5966456299e200)), closes [#1118](https://github.com/nanobpm/nano-workforce/issues/1118) [#1118](https://github.com/nanobpm/nano-workforce/issues/1118) [#1118](https://github.com/nanobpm/nano-workforce/issues/1118)
+
 ## [0.236.3](https://github.com/nanobpm/nano-workforce/compare/v0.236.2...v0.236.3) (2026-11-29)
 
 ### Bug Fixes
