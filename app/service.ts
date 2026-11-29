@@ -5039,8 +5039,12 @@ interface ProcessInstanceSearchItem {
  * BFS. Bounded by a total-instance guard so a pathological/looping hierarchy can neither explode nor
  * spin; best-effort transport — a failed page/level returns what was gathered so far. Deduped so a
  * re-parented row can't be walked twice. */
-async function searchDescendantInstanceKeys(base: string, headers: EngineHeaderSource, rootKey: string): Promise<string[]> {
+async function searchDescendantInstanceKeys(base: string, headers: EngineHeaderSource, rootKey: string): Promise<{ keys: string[]; complete: boolean }> {
   const out: string[] = [];
+  // `complete` is false when ANY page/level failed (401 during an auth outage, transport error, guard
+  // hit): a caller deciding on ABSENCE (e.g. "no escalation task open anywhere in the tree") must not
+  // act on a partial walk (issue #1122).
+  let complete = true;
   const seen = new Set<string>([rootKey]);
   let frontier = [rootKey];
   const limit = 100;
@@ -5057,12 +5061,16 @@ async function searchDescendantInstanceKeys(base: string, headers: EngineHeaderS
             headers: await resolveEngineHeaders(headers),
             body: JSON.stringify({ filter: { parentProcessInstanceKey: parent }, page: { from, limit } }),
           });
-          if (!res.ok) break; // engine unhappy → walk what we have, retry next pass
+          if (!res.ok) {
+            complete = false; // engine unhappy → walk what we have (INCOMPLETE), retry next pass
+            break;
+          }
           // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
           const body = (await res.json()) as { items?: ProcessInstanceSearchItem[] };
           items = body.items ?? [];
         } catch (err) {
           console.error(`[poller] process-instance hierarchy walk (${parent}): ${err}`);
+          complete = false;
           break;
         }
         for (const it of items) {
@@ -5073,13 +5081,19 @@ async function searchDescendantInstanceKeys(base: string, headers: EngineHeaderS
           next.push(key);
           if (out.length >= MAX_INSTANCES) break;
         }
-        if (items.length < limit || out.length >= MAX_INSTANCES) break; // last page / capped
+        if (out.length >= MAX_INSTANCES) {
+          complete = false; // capped: unvisited instances remain
+          break;
+        }
+        if (items.length < limit) break; // last page
         from += items.length;
+        if (guard === 999) complete = false; // page guard exhausted with more pages pending
       }
     }
     frontier = next;
   }
-  return out;
+  if (frontier.length > 0) complete = false; // depth guard hit with unwalked children
+  return { keys: out, complete };
 }
 
 /** Gather the element instances of an epic's plan-fanout instance AND every callActivity DESCENDANT of
@@ -5098,7 +5112,7 @@ async function gatherHierarchyElementInstances(
   const instanceKeys = [rootKey];
   if (rest) {
     const descendants = await searchDescendantInstanceKeys(rest.base, rest.headers, rootKey);
-    instanceKeys.push(...descendants);
+    instanceKeys.push(...descendants.keys);
   }
   const all: Awaited<ReturnType<EngineClient["searchElementInstances"]>> = [];
   for (const key of instanceKeys) {
@@ -5768,7 +5782,11 @@ export async function pollUserTasks(
     let queryErrored = false;
     try {
       if (rest) {
-        const confirmInstances = [run.process_key, ...(await searchDescendantInstanceKeys(rest.base, rest.headers, run.process_key))];
+        const walk = await searchDescendantInstanceKeys(rest.base, rest.headers, run.process_key);
+        // An INCOMPLETE walk (e.g. a 401 mid-page during an auth outage) cannot prove "no escalation
+        // open anywhere in the tree" — treat it as a query error so the heal never acts on partial data.
+        if (!walk.complete) throw new Error("descendant-instance walk incomplete");
+        const confirmInstances = [run.process_key, ...walk.keys];
         for (const instanceKey of confirmInstances) {
           const openTasks = await engine.openUserTasks({ processInstanceKey: instanceKey });
           if (openTasks.some((t) => t.elementId === FEATURE_ESCALATION_ELEMENT || t.elementId === HUMAN_ESCALATION_ELEMENT)) {

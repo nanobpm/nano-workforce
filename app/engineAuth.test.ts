@@ -11,6 +11,8 @@ import {
   createAuthenticatedEngineClient,
   resolveEngineTransport,
   type EngineAuth,
+  ENGINE_AUTH_BACKOFF_MAX_MS,
+  engineAuthBackoff,
   engineFetch,
   engineHeaderSource,
   engineHeaders,
@@ -18,6 +20,7 @@ import {
   resolveEngineHeaders,
   resolveEngineAuthStrategy,
   setEngineAuth,
+  setEngineAuthClockForTest,
   staticEngineAuth,
 } from "./engineAuth.ts";
 import { announceEngine } from "./enginePreflight.ts";
@@ -225,6 +228,49 @@ test("with NO caller signal a stalled provider is bounded by the default deadlin
   const h = await engineHeaders({ "content-type": "application/json" }, stalled, undefined, 50);
   assertEquals(h, { "content-type": "application/json" }, "sent unauthenticated, never hangs the pass");
   assert(Date.now() - started < 2000, "returned promptly at the default deadline");
+});
+
+test("auth outage backoff: skips the provider inside the window, caps at 60s, resets on first success (issue #1122)", async () => {
+  let now = 0;
+  setEngineAuthClockForTest(() => now);
+  let calls = 0;
+  let healthy = false;
+  const flaky: EngineAuth = {
+    strategy: "OAUTH",
+    headers: async () => {
+      calls++;
+      if (!healthy) throw new Error("token endpoint down");
+      return { authorization: "Bearer ok" };
+    },
+  };
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    await engineHeaders({}, flaky);
+    assertEquals(calls, 1);
+    // Inside the window: fail soft WITHOUT calling (and waiting on) the provider.
+    assertEquals(await engineHeaders({ a: "b" }, flaky), { a: "b" });
+    assertEquals(calls, 1, "provider skipped during the backoff window");
+    // Drive many failures: the delay never exceeds the cap, so polling never stalls longer than 60s.
+    for (let i = 0; i < 20; i++) {
+      now = engineAuthBackoff(flaky)?.retryAt ?? now;
+      await engineHeaders({}, flaky);
+      const b = engineAuthBackoff(flaky);
+      assert(b !== undefined && b.delayMs <= ENGINE_AUTH_BACKOFF_MAX_MS, `delay capped, got ${b?.delayMs}`);
+    }
+    assertEquals(engineAuthBackoff(flaky)?.delayMs, ENGINE_AUTH_BACKOFF_MAX_MS, "reaches the cap");
+    // Recovery: once the window expires and auth works, the first success resets the backoff.
+    healthy = true;
+    now = engineAuthBackoff(flaky)?.retryAt ?? now;
+    assertEquals(await engineHeaders({}, flaky), { authorization: "Bearer ok" });
+    assertEquals(engineAuthBackoff(flaky), undefined, "backoff reset on first success");
+    const before = calls;
+    assertEquals(await engineHeaders({}, flaky), { authorization: "Bearer ok" });
+    assertEquals(calls, before + 1, "healthy provider is called every request");
+  } finally {
+    console.error = origError;
+    setEngineAuthClockForTest();
+  }
 });
 
 test("engineHeaderSource resolves auth PER REQUEST (no stale token snapshot across a long sweep)", async () => {

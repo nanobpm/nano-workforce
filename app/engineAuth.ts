@@ -149,6 +149,7 @@ export function engineAuth(): EngineAuth {
 /** Test seam: forget the installed provider. */
 export function resetEngineAuthForTest(): void {
   current = undefined;
+  authBackoff = new WeakMap();
 }
 
 /** A static header provider (tests, or a caller that already holds headers). */
@@ -157,6 +158,32 @@ export function staticEngineAuth(headers: Record<string, string>, strategy: Engi
 }
 
 let lastHeaderError: string | undefined;
+
+/** Auth-outage backoff (issue #1122). After a provider failure, further header requests skip the
+ *  provider (and its up-to-{@link ENGINE_AUTH_HEADER_TIMEOUT_MS} wait) until a retry time, so an
+ *  outage cannot stretch every poll pass to N requests × timeout. The delay doubles from
+ *  {@link ENGINE_AUTH_BACKOFF_MIN_MS} and is CAPPED at {@link ENGINE_AUTH_BACKOFF_MAX_MS}, so recovery
+ *  is noticed within a minute; the first success resets it. Keyed per provider. */
+export const ENGINE_AUTH_BACKOFF_MIN_MS = 1_000;
+export const ENGINE_AUTH_BACKOFF_MAX_MS = 60_000;
+interface AuthBackoff {
+  delayMs: number;
+  retryAt: number;
+}
+let authBackoff = new WeakMap<EngineAuth, AuthBackoff>();
+let clock: () => number = Date.now;
+
+/** Test seam: override the backoff clock (pass nothing to restore `Date.now`) and clear backoff state. */
+export function setEngineAuthClockForTest(now?: () => number): void {
+  clock = now ?? Date.now;
+  authBackoff = new WeakMap();
+  lastHeaderError = undefined;
+}
+
+/** The current backoff state for a provider (undefined when healthy) — for tests and diagnostics. */
+export function engineAuthBackoff(auth?: EngineAuth): Readonly<AuthBackoff> | undefined {
+  return authBackoff.get(auth ?? engineAuth());
+}
 
 /** The default deadline for resolving auth headers when the caller supplies no abort signal. */
 export const ENGINE_AUTH_HEADER_TIMEOUT_MS = 30_000;
@@ -196,14 +223,23 @@ export async function engineHeaders(
   // must never hang a poll pass (and, because `main.ts` schedules the next pass only after this one
   // settles, every future pass). That deadline is a SOFT provider failure (logged, sent
   // unauthenticated), unlike a caller abort, which still rejects with the caller's reason.
+  const provider = auth ?? engineAuth();
+  const backoff = authBackoff.get(provider);
+  // Inside an outage backoff window: fail soft immediately instead of waiting on a provider that just
+  // failed. The request goes out unauthenticated and fails fast in the caller's best-effort handling.
+  if (backoff && clock() < backoff.retryAt) return { ...base };
   const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   try {
-    const provider = auth ?? engineAuth();
     const authHeaders = await raceAbort(provider.headers(), deadline);
     const headers = { ...base, ...authHeaders };
     lastHeaderError = undefined;
+    authBackoff.delete(provider); // first success resets the backoff
     return headers;
   } catch (err) {
+    if (!(signal?.aborted && err === signal.reason)) {
+      const delayMs = backoff ? Math.min(backoff.delayMs * 2, ENGINE_AUTH_BACKOFF_MAX_MS) : ENGINE_AUTH_BACKOFF_MIN_MS;
+      authBackoff.set(provider, { delayMs, retryAt: clock() + delayMs });
+    }
     if (signal?.aborted && err === signal.reason) throw err;
     const msg =
       !signal && deadline.aborted && err === deadline.reason
