@@ -48,9 +48,6 @@ type Out = WorkerOutputs["pr.capture-head"];
 
 const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
-/** Injectable head reader so unit tests never touch git/network; the default binds the same
- * branch-ref-over-stale-`head.sha` reader progress-check uses (#786), keeping the entry-head and the
- * exit-head reads byte-for-byte comparable. */
 /** Resolves a PR's head + base branch names (null when unreadable). */
 export type PrRefsReader = (repo: string, number: number) => Promise<{ headRef: string | null; baseRef: string | null } | null>;
 
@@ -76,6 +73,10 @@ export function agentTaskEnvelopeVars(repo: string, headRef: string | null, base
   return out;
 }
 
+/** Injectable head reader so unit tests never touch git/network; the default binds the same
+ * branch-ref-over-stale-`head.sha` reader progress-check uses (#786), keeping the entry-head and the
+ * exit-head reads byte-for-byte comparable. The optional `readRefs` resolves the PR's
+ * head/base branch names for the per-round agent-task envelope (#1118); it defaults to a GitHub meta read. */
 export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader }): AppJobHandler<In, Out & Record<string, unknown>> {
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
