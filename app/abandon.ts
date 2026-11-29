@@ -172,13 +172,22 @@ moment, so re-check right before the push):
    \`c8 nano fence-check\`), run it. It re-checks your job through the worker's own engine
    connection:
    - exit **0** → the job is still held; continue to step 2.
-   - exit **1** → the job is lost (the run was cancelled): **abort**.
-   - exit **75** (or any other code) → inconclusive (e.g. this job has no checker socket/token,
+   - exit **1** **with corroboration** → the job's lease is lost: **abort**. Corroboration means
+     the \`$NANO_FENCE\` file now exists (the worker's own loss marker; the fence-check output text is
+     not a stable contract, so never key on it). A bare exit 1 WITHOUT that is NOT a loss: exit 1 is also what
+     any crashed \`node\` script or unknown \`c8\` command returns, so treat it as **inconclusive**
+     (below). Never report the run as cancelled from an uncorroborated exit 1.
+   - exit **75**, an uncorroborated exit 1, or any other code → inconclusive (e.g. this job has no checker socket/token,
      as in a container job). If \`$NANO_FENCE\` is set, use the fence file instead (below);
      otherwise treat the fence as inconclusive. Either way **still run step 2**.
 
    If no usable \`fence-check\` is available but \`$NANO_FENCE\` is set, the fence is still in use: **abort** if
    the file \`$NANO_FENCE\` exists, otherwise treat the job as held.
+
+   *Inconclusive is never "cancelled"* (issue #1119): only a corroborated loss, a CLOSED PR, or the
+   app's \`"abandoned": true\` / 404 is a reason to abort as cancelled. If you do abort, say which
+   of those signals fired (quote the fence-check output) — never claim the run was cancelled when
+   the app answered \`"abandoned": false\`.
 2. **The PR (when you have one).** Run \`gh pr view <number> --repo <repo> --json state\` and
    **abort** if it reports \`CLOSED\` (a PR closed on GitHub without merging is abandoned even though
    the engine run is still alive). If \`gh\` **fails** or returns no readable state, the PR check is
@@ -197,9 +206,13 @@ moment, so re-check right before the push):
      app's LAN) or returns another error:
      - **with the fence in use** (\`fence-check\` exit 0, or the \`$NANO_FENCE\` file absent),
        the PR check conclusive (or there is no PR yet), and the fence said *held* → **proceed**. The URL is only an extra check; the fence and \`gh\` are authoritative.
-     - **without the fence** (an older worker, neither available) or when the fence was
-       inconclusive with no \`$NANO_FENCE\` file to consult, or the PR check was inconclusive →
-       **abort** (fail closed, as before).
+     - **without the fence** (an older worker, neither available) → **abort** (fail closed, as before).
+     - the PR check was inconclusive → **abort** (fail closed, as before): nothing else can see a
+       GitHub-side close.
+     - the fence was inconclusive with no \`$NANO_FENCE\` file to consult (but the PR check was
+       conclusive and not CLOSED) → **stop** without acting (fail closed, as before) — but this is an *inconclusive* stop, NOT a
+       cancellation: report that the cancel checks were inconclusive (quote the fence-check exit
+       code/output and the curl error), never that the run was cancelled.
 
 To **abort**: make no commits, push nothing, open no PR, request no review. Leave the working tree
 as-is and exit. A failure when you later try to complete the job is EXPECTED after a cancel — do not
