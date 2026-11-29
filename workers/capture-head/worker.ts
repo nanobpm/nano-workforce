@@ -36,6 +36,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
+import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
@@ -47,10 +48,51 @@ type Out = WorkerOutputs["pr.capture-head"];
 
 const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
+/** Resolves a PR's head + base branch names and the repository the head branch lives in (null when
+ * unreadable). `headRepo` is the FORK for a cross-repo PR (null when unresolvable, e.g. a deleted fork). */
+export type PrRefsReader = (
+  repo: string,
+  number: number,
+) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null } | null>;
+
+const defaultReadRefs: PrRefsReader = async (repo, number) => {
+  const pr = await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? "");
+  return pr ? { headRef: pr.headRef, baseRef: pr.baseRef, headRepo: pr.headRepo } : null;
+};
+
+/** Issue #1118: re-derive the agent-task repository envelope EVERY round, as FLAT dotted
+ * `io.nanobpm.agentTask.*` result variables (the channel the harness deep-merges over the whole-object
+ * seed — see `collectEnvelopeFrom` in app/repoEnvelope.ts). A run whose submit-time PR meta read failed
+ * was seeded with NO envelope, so every `senior:pr-review` round got an empty workspace; resolving it
+ * here, from the ONE canonical `repoEnvelopeVars` builder, heals such a run on its next round entry.
+ * The `sha` pin is ALWAYS emitted as the empty string so it overrides (clears) any seed-carried
+ * (checkpoint / merge-handoff) SHA the dotted-key deep-merge would otherwise preserve. It is never pinned
+ * to the round-entry head: the adversarial and findings-retry passes re-dispatch the review agent WITHIN
+ * the round without re-entering capture-head, so an entry-head pin would check out the pre-push commit
+ * and leave the fixes unreviewed. The harness clones the head branch tip instead; `roundEntryHead`
+ * remains the progress baseline. */
+export function agentTaskEnvelopeVars(
+  repo: string,
+  headRef: string | null,
+  baseRef: string | null,
+): Record<string, string> {
+  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef)[AGENT_TASK_NS];
+  if (env === null || typeof env !== "object" || Array.isArray(env)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(Object.fromEntries(Object.entries(env))))) {
+    out[`${AGENT_TASK_NS}.${k}`] = v;
+  }
+  if (Object.keys(out).length > 0 && out[`${AGENT_TASK_NS}.repository.sha`] === undefined) {
+    out[`${AGENT_TASK_NS}.repository.sha`] = "";
+  }
+  return out;
+}
+
 /** Injectable head reader so unit tests never touch git/network; the default binds the same
  * branch-ref-over-stale-`head.sha` reader progress-check uses (#786), keeping the entry-head and the
- * exit-head reads byte-for-byte comparable. */
-export function makeHandler(deps: { readHead: HeadReader }): AppJobHandler<In, Out> {
+ * exit-head reads byte-for-byte comparable. The optional `readRefs` resolves the PR's
+ * head/base branch names for the per-round agent-task envelope (#1118); it defaults to a GitHub meta read. */
+export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader }): AppJobHandler<In, Out & Record<string, unknown>> {
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
@@ -69,9 +111,32 @@ export function makeHandler(deps: { readHead: HeadReader }): AppJobHandler<In, O
     // string (the "unknown" sentinel), which progress-check treats as no round-entry baseline and
     // falls back to the persisted `last_round_head`; a non-empty string is the fresh entry baseline.
     const roundEntryHead = (await deps.readHead(ghRepo, ghNumber).catch(() => null)) ?? "";
-    return { roundEntryHead };
+    if (!deps.readRefs) return { roundEntryHead };
+    let refsError: unknown = null;
+    const refs = await deps.readRefs(ghRepo, ghNumber).catch((e: unknown) => {
+      refsError = e;
+      return null;
+    });
+    // Fork PRs: the head branch lives in another repository, so a base-repo envelope would clone a
+    // nonexistent (or same-named, unrelated) branch. Fork workspaces are unsupported — reject explicitly.
+    if (refs?.headRef && refs.headRepo?.toLowerCase() !== ghRepo.toLowerCase()) {
+      throw new Error(
+        `[capture-head] ${ghRepo}#${ghNumber} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PR workspaces are unsupported`,
+      );
+    }
+    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null);
+    if (Object.keys(envelope).length === 0) {
+      // Fail the task (issue #1118): never dispatch an envelope-less review round with no workspace.
+      // A thrown error retries the job, so a transient GitHub hiccup self-heals.
+      throw new Error(
+        `[capture-head] ${ghRepo}#${ghNumber} head branch unresolved — refusing to dispatch a review without a workspace${
+          refsError === null ? "" : ` (refs read failed: ${refsError instanceof Error ? refsError.message : String(refsError)})`
+        }`,
+      );
+    }
+    return { roundEntryHead, ...envelope };
   };
 }
 
-const handler = makeHandler({ readHead: defaultReadHead });
+const handler = makeHandler({ readHead: defaultReadHead, readRefs: defaultReadRefs });
 export default handler;
