@@ -112,7 +112,11 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     // falls back to the persisted `last_round_head`; a non-empty string is the fresh entry baseline.
     const roundEntryHead = (await deps.readHead(ghRepo, ghNumber).catch(() => null)) ?? "";
     if (!deps.readRefs) return { roundEntryHead };
-    const refs = await deps.readRefs(ghRepo, ghNumber).catch(() => null);
+    let refsError: unknown = null;
+    const refs = await deps.readRefs(ghRepo, ghNumber).catch((e: unknown) => {
+      refsError = e;
+      return null;
+    });
     // Fork PRs: the head branch lives in another repository, so a base-repo envelope would clone a
     // nonexistent (or same-named, unrelated) branch. Fork workspaces are unsupported — reject explicitly.
     if (refs?.headRef && refs.headRepo?.toLowerCase() !== ghRepo.toLowerCase()) {
@@ -124,7 +128,11 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     if (Object.keys(envelope).length === 0) {
       // Fail the task (issue #1118): never dispatch an envelope-less review round with no workspace.
       // A thrown error retries the job, so a transient GitHub hiccup self-heals.
-      throw new Error(`[capture-head] ${ghRepo}#${ghNumber} head branch unresolved — refusing to dispatch a review without a workspace`);
+      throw new Error(
+        `[capture-head] ${ghRepo}#${ghNumber} head branch unresolved — refusing to dispatch a review without a workspace${
+          refsError === null ? "" : ` (refs read failed: ${refsError instanceof Error ? refsError.message : String(refsError)})`
+        }`,
+      );
     }
     return { roundEntryHead, ...envelope };
   };

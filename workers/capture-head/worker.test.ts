@@ -103,8 +103,8 @@ test("capture-head: an unresolvable head branch FAILS the task (never an envelop
 });
 
 test("capture-head: a throwing refs read FAILS the task", async () => {
-  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error("x"); } });
-  await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never), /head branch unresolved/);
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error("HTTP 401 bad credentials"); } });
+  await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never), /head branch unresolved.*refs read failed: HTTP 401 bad credentials/);
 });
 
 test("capture-head: a fork PR (head in another repo, or unresolvable) is rejected explicitly", async () => {
