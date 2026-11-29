@@ -264,9 +264,14 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // `"converging"` now that the question is answered. Without this the row stays `escalated` (with
     // a now-null derived `openEscalation`) until the re-entered round's `persist-round` runs — a
     // `/status` inconsistency and a divergence from the merge path both loops are meant to share.
+    // A MERGE-loop answer returns the PR to the merge stage (`merging`), not `converging`: an
+    // operator `fix:` answer routes straight into the CI-fix subprocess without passing `arm-merge`,
+    // and the job-activation poller keys the stage's job type off this status (issue #1129 review).
+    // A non-fix merge answer re-arms, and `pr.arm-merge` then writes `waiting_merge` as before.
+    const resumedStatus = nonBlank(job.variables.answerContext) === "merge" ? "merging" : "converging";
     await db.exec(
-      `UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE "pr_key" = ? AND ${guard.sql}`,
-      [ts, prKey, ...guard.params],
+      `UPDATE "pull_requests" SET "status" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${guard.sql}`,
+      [resumedStatus, ts, prKey, ...guard.params],
     );
   }
   if (!isConvergence) return {};

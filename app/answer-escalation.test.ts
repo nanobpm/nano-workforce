@@ -70,10 +70,10 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       return { changed: 1 };
     }
     if (/UPDATE "pull_requests"/.test(sql)) {
-      // [updated_at, pr_key, ...guard]
-      const [updated_at, pr_key] = params;
+      // [status, updated_at, pr_key, ...guard]
+      const [status, updated_at, pr_key] = params;
       if (fenced && !generationAllows(params[params.length - 2], params[params.length - 1])) return { changed: 0 };
-      prUpdates.push({ key: pr_key, patch: { status: "converging", updated_at } });
+      prUpdates.push({ key: pr_key, patch: { status, updated_at } });
       return { changed: 1 };
     }
     throw new Error(`unexpected exec sql: ${sql}`);
@@ -153,6 +153,15 @@ test("retires the latest open escalation to answered with the submitted answer",
   assertEquals(prUpdates[0].key, "o/r#1", "the PR keyed by prKey is updated");
   assertEquals(prUpdates[0].patch.status, "converging", "answered escalation returns the PR to converging");
   assertEquals(typeof prUpdates[0].patch.updated_at, "string", "updated_at is stamped");
+});
+
+test("a MERGE-context answer returns the PR to `merging`, not `converging` (#1129)", async () => {
+  const rows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+  const { app, prUpdates } = fakeApp(rows);
+  const job = { variables: { prKey: "o/r#1", answer: "fix: re-run the hung check", answerContext: "merge" } };
+  await handler(job as any, app as any);
+  assertEquals(prUpdates.length, 1);
+  assertEquals(prUpdates[0].patch.status, "merging", "a merge answer resumes the merge stage");
 });
 
 test("retires ALL open rows: newest answered, any duplicate open rows marked stale", async () => {
@@ -437,7 +446,7 @@ test("a MERGE-loop answer is NOT recorded as a convergence adjudication (#806 re
   await handler(job as any, app as any);
   assertEquals(adjudications.length, 0, "a merge-context answer never contaminates the convergence adjudication memory");
   assertEquals(updates[0].patch.status, "answered", "the escalation row is still reconciled");
-  assertEquals(prUpdates[0].patch.status, "converging", "the PR row is still moved off `escalated`");
+  assertEquals(prUpdates[0].patch.status, "merging", "the PR row is still moved off `escalated`");
 });
 
 test("an absent answerContext (legacy) is NOT recorded as a convergence adjudication (#806 review)", async () => {

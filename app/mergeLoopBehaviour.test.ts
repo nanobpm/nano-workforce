@@ -1622,3 +1622,39 @@ for (const answer of ["retry", "accept", "fixed it upstream, retry"]) {
       .hasVariable("ciFixRound", 0);
   });
 }
+
+test("a blocked operator fix that pushed nothing reconciles and clears the one-shot instructions (#1129 review)", async () => {
+  const engine = await bootHungCheckEscalation({
+    "senior:fix-ci": () => ({ status: "blocked", pushed: false }),
+  });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: kill the hung job" });
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("wait-mergeable")
+    .hasCompletedElements("fix-ci", "ci-reconcile");
+  assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null, "a later automatic round must not replay the answer");
+});
+
+test("an operator fix answer resets a stale ciBlockedReconciled so a blocked attempt reconciles, not re-escalates (#1129 review)", async () => {
+  // An automatic CI episode reconciles once, then escalates on its second blocked result — leaving
+  // ciBlockedReconciled=true at wait-merge-answer. The operator's fix attempt must get its own reconcile.
+  let reconciles = 0;
+  const engine = await boot({
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "blocked", failingChecks: 1, failingChecksList: "build" },
+      "senior:fix-ci": () => ({ status: "blocked", pushed: false }),
+      "pr.arm-merge": () => {
+        reconciles++;
+        return {};
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  for (let i = 0; i < 6 && !completedElementIds(engine).has("merge-esc-attempt"); i++) {
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  }
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const before = reconciles;
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: kill the hung job" });
+  assertEquals(reconciles > before, true, "the operator's blocked attempt reconciles against ground truth first");
+});
