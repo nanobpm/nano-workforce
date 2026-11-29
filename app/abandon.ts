@@ -173,8 +173,8 @@ moment, so re-check right before the push):
    connection:
    - exit **0** → the job is still held; continue to step 2.
    - exit **1** **with corroboration** → the job's lease is lost: **abort**. Corroboration means
-     its output starts with \`lease-lost\` or \`job-gone\`, or the \`$NANO_FENCE\` file now exists.
-     A bare exit 1 WITHOUT that (no such message, no fence file) is NOT a loss: exit 1 is also what
+     the \`$NANO_FENCE\` file now exists (the worker's own loss marker; the fence-check output text is
+     not a stable contract, so never key on it). A bare exit 1 WITHOUT that is NOT a loss: exit 1 is also what
      any crashed \`node\` script or unknown \`c8\` command returns, so treat it as **inconclusive**
      (below). Never report the run as cancelled from an uncorroborated exit 1.
    - exit **75**, an uncorroborated exit 1, or any other code → inconclusive (e.g. this job has no checker socket/token,
@@ -206,9 +206,13 @@ moment, so re-check right before the push):
      app's LAN) or returns another error:
      - **with the fence in use** (\`fence-check\` exit 0, or the \`$NANO_FENCE\` file absent),
        the PR check conclusive (or there is no PR yet), and the fence said *held* → **proceed**. The URL is only an extra check; the fence and \`gh\` are authoritative.
-     - **without the fence** (an older worker, neither available) or when the fence was
-       inconclusive with no \`$NANO_FENCE\` file to consult, or the PR check was inconclusive →
-       **abort** (fail closed, as before).
+     - **without the fence** (an older worker, neither available) → **abort** (fail closed, as before).
+     - the PR check was inconclusive → **abort** (fail closed, as before): nothing else can see a
+       GitHub-side close.
+     - the fence was inconclusive with no \`$NANO_FENCE\` file to consult (but the PR check was
+       conclusive and not CLOSED) → **stop** without acting (fail closed, as before) — but this is an *inconclusive* stop, NOT a
+       cancellation: report that the cancel checks were inconclusive (quote the fence-check exit
+       code/output and the curl error), never that the run was cancelled.
 
 To **abort**: make no commits, push nothing, open no PR, request no review. Leave the working tree
 as-is and exit. A failure when you later try to complete the job is EXPECTED after a cancel — do not

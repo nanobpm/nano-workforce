@@ -212,12 +212,20 @@ test("renderAbandonBrief: a bare fence-check exit 1 is inconclusive, not cancell
   // lease was held. Exit 1 is also node's/c8's generic crash code, so only a corroborated loss aborts.
   const brief = renderAbandonBrief("https://host/app/api/hooks/abandon?token=t");
   assertEquals(/exit \*\*1\*\* \*\*with corroboration\*\*/.test(brief), true);
-  assertEquals(/lease-lost[\s\S]*job-gone[\s\S]*\$NANO_FENCE\\?` file now exists/.test(brief), true);
+  assertEquals(/with corroboration[\s\S]*\$NANO_FENCE\\?` file now exists/.test(brief), true);
   assertEquals(/bare exit 1[\s\S]*?\*\*inconclusive\*\*/.test(brief), true);
   assertEquals(/uncorroborated exit 1, or any other code → inconclusive/.test(brief), true);
   assertEquals(/Inconclusive is never "cancelled"/.test(brief), true);
   // An uncorroborated exit 1 must never be mapped straight to "the run was cancelled".
   assertEquals(/exit \*\*1\*\* → the job is lost \(the run was cancelled\)/.test(brief), false);
+});
+
+test("renderAbandonBrief: an inconclusive fence + unreachable URL is a fail-closed stop, not a cancel (issue #1119)", () => {
+  const brief = renderAbandonBrief("https://host/app/api/hooks/abandon?token=t");
+  assertEquals(/\*\*stop\*\* without acting \(fail closed, as before\)[\s\S]*NOT a\s+cancellation/.test(brief), true);
+  assertEquals(/fence was inconclusive[^\n]*\n[^\n]*→\s*\*\*abort\*\*/.test(brief), false);
+  // No ungrounded fence-check output markers: the output text is not a declared contract.
+  assertEquals(/lease-lost|job-gone/.test(brief), false);
 });
 
 test("abandonStatusForToken reports a live PR-only convergence run (no feature parent) as not abandoned (issue #1119)", async () => {
