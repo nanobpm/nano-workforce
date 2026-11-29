@@ -53,6 +53,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
+  describeGhTransportProblem,
   fetchBranchHead,
   fetchLatestCopilotReview,
   fetchPrHead,
@@ -141,6 +142,18 @@ const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBran
 const BLOCK_UNVERIFIABLE =
   "Convergence blocked: could not verify the PR's review comments against GitHub. A human must confirm every Copilot review thread is resolved and every suppressed advisory acknowledged before this PR converges (reply to resume the loop).";
 
+/** The fail-closed block reason for a read that THREW, carrying the underlying error text. */
+export function unverifiableReason(err: unknown): string {
+  const detail = (err instanceof Error ? err.message : String(err)).trim().slice(0, 500);
+  return detail ? `${BLOCK_UNVERIFIABLE} Underlying GitHub read error: ${detail}` : BLOCK_UNVERIFIABLE;
+}
+
+/** The fail-closed block reason for a read that returned NULL (no usable transport), carrying the
+ * transport cause when one is known (e.g. a too-old gh with no GITHUB_TOKEN, issue #1123). */
+export function unverifiableNullReason(transportProblem: string | null): string {
+  return transportProblem ? `${BLOCK_UNVERIFIABLE} Cause: ${transportProblem}` : BLOCK_UNVERIFIABLE;
+}
+
 /** Build the handler with injectable GitHub readers. The default export binds the real readers;
  * tests inject stubs. Fails CLOSED — any unreadable/errored state blocks convergence. */
 export function makeHandler(deps: {
@@ -151,8 +164,18 @@ export function makeHandler(deps: {
   readOperatorFeedback?: OperatorFeedbackReader;
   /** PR conversation comments (issue #1037: the `nano-assessment: accept <sha>` marker). */
   readComments?: (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
+  /** Why the GitHub transport is unusable (null when fine). Omitted ⇒ no cause (unit fixtures);
+   * the bound default handler wires the shared gh probe. */
+  transportProblem?: () => Promise<string | null>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
+  const transportProblem = deps.transportProblem ?? (async () => null);
+  const nullReadBlock = async () => ({
+    convergeBlocked: true,
+    convergeBlockReason: unverifiableNullReason(await transportProblem().catch(() => null)),
+    convergeAckOnly: false,
+    reviewStale: false,
+  });
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
@@ -174,14 +197,14 @@ export function makeHandler(deps: {
       // "no threads" and is fine.) An unverifiable block is NOT ack-only: it needs a human to
       // confirm GitHub state, so it must not enter the bounded agent auto-ack path (#796).
       if (threadsRead === null) {
-        return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+        return await nullReadBlock();
       }
       const review = await deps.readReview(ghRepo, ghNumber);
       // A null review read is an unverifiable read (no usable transport) — fail closed, same as a
       // null threads read. (A `{ body: "", commitId: null }` result is a verified "no Copilot
       // review / no advisories".)
       if (review === null) {
-        return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+        return await nullReadBlock();
       }
       // STALE-OR-MISSING-REVIEW GUARD (issues #799 / #923). Convergence requires a HEAD-CURRENT
       // reviewer verdict. Two states fail that precondition and must route to the review wait (the
@@ -281,7 +304,7 @@ export function makeHandler(deps: {
       if (deps.readOperatorFeedback) {
         const read = await deps.readOperatorFeedback(ghRepo, ghNumber, threadsRead);
         if (read === null) {
-          return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+          return await nullReadBlock();
         }
         feedback = read;
       }
@@ -299,8 +322,10 @@ export function makeHandler(deps: {
         acknowledgedKeys: parseAckedAdvisories(threadsRead),
         operatorFeedback: feedback.map((f) => ({ label: f.label })),
       });
-    } catch {
-      return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+    } catch (err) {
+      // Surface the underlying transport error (issue #1123) so the human sees the REAL cause (e.g.
+      // `unknown flag: --slurp` from a too-old gh) rather than only the generic review-thread prompt.
+      return { convergeBlocked: true, convergeBlockReason: unverifiableReason(err), convergeAckOnly: false, reviewStale: false };
     }
 
     return {
@@ -325,5 +350,6 @@ const handler = makeHandler({
   readHeadSha: defaultReadHead,
   readOperatorFeedback: defaultReadOperatorFeedback,
   readComments: (repo, prNumber) => listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  transportProblem: describeGhTransportProblem,
 });
 export default handler;
