@@ -1,0 +1,200 @@
+// Engine authentication — the ONE source of engine auth for every engine call (issue #1122).
+//
+// THE PROBLEM: the main engine client (the Camunda SDK, via `@nanobpm/nano-sdk`) honours the SDK auth
+// env (`CAMUNDA_AUTH_STRATEGY=BASIC|OAUTH` + credentials), but every hand-rolled engine `fetch` side
+// channel (startup preflight, reconcile probes, activation/incident pollers, demand reader,
+// delivery-graph progress, operations) built its own `Authorization: Bearer $CAMUNDA_TOKEN` header —
+// so under Basic/OAuth they got 401 and failed quietly, and (inversely) `CAMUNDA_TOKEN`, which is not
+// an SDK config key, authenticated the side channels but not the main client.
+//
+// THE FIX (the class, not the instance): auth is resolved ONCE, from the SDK's own config, into one
+// SDK client. That client is (a) the main engine client (`main.ts` hands it to
+// `createNanoSdkEngineClient` via its `client` seam) and (b) the header provider for every raw
+// engine request ({@link engineFetch} / {@link engineHeaders}) — so the OAuth token cache is shared and
+// no call site ever constructs an engine `Authorization` header itself. `CAMUNDA_TOKEN` is kept as an
+// nwf extension and MAPPED to a real strategy: a static bearer injected through the SDK's `fetch`
+// seam, so it now authenticates the main client too. A guard test
+// (`app/engineAuth.guard.test.ts`) fails if engine auth is constructed anywhere else.
+
+import { createCamundaClient } from "@nanobpm/nano-sdk";
+import type { createNanoSdkEngineClient } from "@nanobpm/urban";
+
+/** The urban runtime engine-client seam `createNanoSdkEngineClient({ client })` accepts. */
+type NanoSdkClient = NonNullable<Parameters<typeof createNanoSdkEngineClient>[0]["client"]>;
+
+/** The resolved engine auth strategy. `BEARER` is the nwf `CAMUNDA_TOKEN` mapping. */
+export type EngineAuthStrategy = "NONE" | "BASIC" | "OAUTH" | "BEARER";
+
+/** An auth-header provider for raw engine requests. */
+export interface EngineAuth {
+  readonly strategy: EngineAuthStrategy;
+  /** The auth headers to attach to an engine request (lower-cased keys; `{}` for NONE). */
+  headers(): Promise<Record<string, string>>;
+}
+
+/** The SDK client shape this module needs (the full client is returned to callers untouched). */
+type SdkClient = ReturnType<typeof createCamundaClient>;
+
+/** The SDK auth keys this module forwards from the environment into the SDK config. */
+const SDK_AUTH_KEYS = [
+  "CAMUNDA_AUTH_STRATEGY",
+  "CAMUNDA_BASIC_AUTH_USERNAME",
+  "CAMUNDA_BASIC_AUTH_PASSWORD",
+  "CAMUNDA_CLIENT_ID",
+  "CAMUNDA_CLIENT_SECRET",
+  "CAMUNDA_OAUTH_URL",
+  "CAMUNDA_TOKEN_AUDIENCE",
+] as const;
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+function nonBlank(v: string | undefined): string | undefined {
+  const t = v?.trim();
+  return t ? t : undefined;
+}
+
+/** Pure: which strategy the environment selects. An explicit SDK strategy wins; otherwise a
+ *  `CAMUNDA_TOKEN` maps to `BEARER`; otherwise `NONE`. Throws on an unknown strategy so a typo is
+ *  loud at boot instead of a silent unauthenticated client. */
+export function resolveEngineAuthStrategy(env: Env = process.env): EngineAuthStrategy {
+  const raw = nonBlank(env.CAMUNDA_AUTH_STRATEGY)?.toUpperCase();
+  if (raw === "BASIC" || raw === "OAUTH") return raw;
+  if (raw !== undefined && raw !== "NONE") {
+    throw new Error(`CAMUNDA_AUTH_STRATEGY="${env.CAMUNDA_AUTH_STRATEGY}" is not one of NONE, BASIC, OAUTH`);
+  }
+  return nonBlank(env.CAMUNDA_TOKEN) ? "BEARER" : "NONE";
+}
+
+function lowerKeys(h: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(h)) out[k.toLowerCase()] = v;
+  return out;
+}
+
+export interface EngineClientOptions {
+  restAddress: string;
+  transport?: string;
+  env?: Env;
+}
+
+/** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
+export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
+  const env = opts.env ?? process.env;
+  const strategy = resolveEngineAuthStrategy(env);
+  const config: Record<string, string> = {
+    CAMUNDA_REST_ADDRESS: opts.restAddress,
+    CAMUNDA_TRANSPORT: opts.transport ?? "auto",
+    CAMUNDA_AUTH_STRATEGY: strategy === "BEARER" ? "NONE" : strategy,
+  };
+  if (strategy === "BASIC" || strategy === "OAUTH") {
+    for (const k of SDK_AUTH_KEYS) {
+      const v = nonBlank(env[k]);
+      if (v !== undefined && k !== "CAMUNDA_AUTH_STRATEGY") config[k] = v;
+    }
+  }
+  const bearer = strategy === "BEARER" ? nonBlank(env.CAMUNDA_TOKEN) : undefined;
+  if (bearer) {
+    // The SDK has no static-bearer strategy (and skips its auth interceptor under NONE), so the
+    // CAMUNDA_TOKEN mapping injects the header through the SDK's `fetch` seam — every SDK REST
+    // request then carries it, exactly like the raw side channels.
+    const authorization = `Bearer ${bearer}`;
+    const client = createCamundaClient({
+      config,
+      fetch: (input, init) => {
+        const request = new Request(input, init);
+        if (!request.headers.has("authorization")) request.headers.set("authorization", authorization);
+        return fetch(request);
+      },
+    });
+    return { client, auth: { strategy, headers: async () => ({ authorization }) } };
+  }
+  const client = createCamundaClient({ config });
+  const auth: EngineAuth = {
+    strategy,
+    headers: async () => lowerKeys(await client.getAuthHeaders()),
+  };
+  return { client, auth };
+}
+
+let current: EngineAuth | undefined;
+
+/** Install the process-wide engine auth (called once by `main.ts` with the main client's provider). */
+export function setEngineAuth(auth: EngineAuth): void {
+  current = auth;
+}
+
+/** The process-wide engine auth. Lazily resolved from the environment when `main.ts` has not
+ *  installed one (operations run in-process with the app, so this is the same resolution). */
+export function engineAuth(): EngineAuth {
+  if (!current) {
+    current = createAuthenticatedEngineClient({ restAddress: "http://localhost:8080/v2", transport: "rest" }).auth;
+  }
+  return current;
+}
+
+/** Test seam: forget the installed provider. */
+export function resetEngineAuthForTest(): void {
+  current = undefined;
+}
+
+/** A static header provider (tests, or a caller that already holds headers). */
+export function staticEngineAuth(headers: Record<string, string>, strategy: EngineAuthStrategy = "NONE"): EngineAuth {
+  return { strategy, headers: async () => lowerKeys(headers) };
+}
+
+/** The headers for a raw engine request: `base` merged with the auth provider's headers. */
+export async function engineHeaders(
+  base: Record<string, string> = {},
+  auth: EngineAuth = engineAuth(),
+): Promise<Record<string, string>> {
+  return { ...base, ...(await auth.headers()) };
+}
+
+/** THE way to `fetch` an engine REST URL. Every raw engine request goes through here so its
+ *  `Authorization` comes from the one provider. */
+export async function engineFetch(
+  url: string,
+  init: RequestInit = {},
+  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch } = {},
+): Promise<Response> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const base: Record<string, string> = {};
+  new Headers(init.headers).forEach((v, k) => {
+    base[k] = v;
+  });
+  return fetchImpl(url, { ...init, headers: await engineHeaders(base, opts.auth) });
+}
+
+/** One-line description of the resolved strategy, for boot logs and auth-failure hints. */
+export function describeEngineAuth(strategy: EngineAuthStrategy): string {
+  switch (strategy) {
+    case "BASIC":
+      return "Basic auth (CAMUNDA_AUTH_STRATEGY=BASIC, CAMUNDA_BASIC_AUTH_USERNAME/CAMUNDA_BASIC_AUTH_PASSWORD)";
+    case "OAUTH":
+      return "OAuth (CAMUNDA_AUTH_STRATEGY=OAUTH, CAMUNDA_CLIENT_ID/CAMUNDA_CLIENT_SECRET/CAMUNDA_OAUTH_URL)";
+    case "BEARER":
+      return "static bearer token (CAMUNDA_TOKEN)";
+    default:
+      return "no authentication (set CAMUNDA_AUTH_STRATEGY=BASIC|OAUTH, or CAMUNDA_TOKEN)";
+  }
+}
+
+/** The raw-REST engine context threaded to pollers/probes: the address plus (optionally) an explicit
+ *  auth provider. Omit `auth` to use the process-wide provider ({@link engineAuth}). */
+export interface EngineRest {
+  restAddress: string;
+  auth?: EngineAuth;
+}
+
+/** Narrow the authenticated SDK client to the urban runtime's `NanoSdkClient` seam (the SDK's typed
+ *  deployment result has no index signature, so the structural types disagree only nominally). */
+export function isNanoSdkClient(client: unknown): client is NanoSdkClient {
+  return (
+    typeof client === "object" &&
+    client !== null &&
+    "createDeployment" in client &&
+    typeof client.createDeployment === "function" &&
+    "createProcessInstance" in client &&
+    typeof client.createProcessInstance === "function"
+  );
+}

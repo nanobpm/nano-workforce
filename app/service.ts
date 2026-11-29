@@ -40,6 +40,7 @@ import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsT
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
+import { type EngineRest, engineHeaders } from "./engineAuth.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
@@ -3329,12 +3330,10 @@ interface JobSearchItem {
  * transport failure leaves the ledger untouched and the next pass retries. */
 async function pollAgentActivations(
   data: DataLayer,
-  restAddress: string,
-  engineToken: string | undefined,
+  engineRest: EngineRest,
 ) {
-  const base = restAddress.replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (engineToken) headers.authorization = `Bearer ${engineToken}`;
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = await engineHeaders({ "content-type": "application/json" }, engineRest.auth);
   await pollAgentActivationsImpl(data, base, headers);
 }
 
@@ -3428,12 +3427,10 @@ export function agentActivationLedgerKey(j: JobSearchItem): string | null {
  * leaves the last-known values untouched and the next pass retries. */
 async function pollJobActivation(
   data: DataLayer,
-  restAddress: string,
-  engineToken: string | undefined,
+  engineRest: EngineRest,
 ) {
-  const base = restAddress.replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (engineToken) headers.authorization = `Bearer ${engineToken}`;
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = await engineHeaders({ "content-type": "application/json" }, engineRest.auth);
   await pollJobActivationImpl(data, base, headers);
 }
 
@@ -3618,13 +3615,11 @@ export async function fetchActiveIncident(
  * grid. */
 async function pollIncidents(
   data: DataLayer,
-  restAddress: string,
-  engineToken: string | undefined,
+  engineRest: EngineRest,
   finish?: IncidentPrFinisher,
 ) {
-  const base = restAddress.replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (engineToken) headers.authorization = `Bearer ${engineToken}`;
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = await engineHeaders({ "content-type": "application/json" }, engineRest.auth);
   await pollIncidentsImpl(data, base, headers, finish);
 }
 
@@ -5124,14 +5119,13 @@ async function gatherHierarchyElementInstances(
 export async function pollEpicPhase(
   data: DataLayer,
   engine: Pick<EngineClient, "searchElementInstances">,
-  engineRest?: { restAddress: string; token?: string },
+  engineRest?: EngineRest,
 ) {
   const rest = engineRest
-    ? (() => {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
-        return { base: engineRest.restAddress.replace(/\/+$/, ""), headers };
-      })()
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: await engineHeaders({ "content-type": "application/json" }, engineRest.auth),
+      }
     : null;
   const waveByPlan = new Map<string, { current: number | null; total: number | null }>();
   for (const w of await data
@@ -5340,7 +5334,7 @@ export async function pollDeliveryProposals(data: DataLayer) {
 export async function pollUserTasks(
   data: DataLayer,
   engine: EngineClient,
-  engineRest?: { restAddress: string; token?: string },
+  engineRest?: EngineRest,
   opts: {
     /** PR conversation-comment reader for the human-assessment marker resume (issue #1037). Defaults
      *  to the GitHub reader when `githubToken` is set; absent both, no marker resume is attempted. */
@@ -5355,11 +5349,10 @@ export async function pollUserTasks(
   // Raw-REST context (present in production; the reduced-capability seam host passes no `engineRest`) —
   // used by the engine-first sweep AND the escalation self-heal's callActivity-hierarchy confirmation.
   const rest = engineRest
-    ? (() => {
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
-        return { base: engineRest.restAddress.replace(/\/+$/, ""), headers };
-      })()
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: await engineHeaders({ "content-type": "application/json" }, engineRest.auth),
+      }
     : null;
 
   // ── Enrichment: subject descriptors keyed by the ENGINE process-instance the task parks on ────────
@@ -5996,7 +5989,7 @@ export async function pollOnce(
   data: DataLayer,
   engine: EngineClient,
   token: string,
-  engineRest?: { restAddress: string; token?: string },
+  engineRest?: EngineRest,
 ) {
   await pollReviews(data, engine, token);
   await pollMerges(data, engine, token);
@@ -6029,13 +6022,12 @@ export async function pollOnce(
   await pollDeliveryProposals(data);
   if (engineRest) {
     const base = engineRest.restAddress.replace(/\/+$/, "");
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (engineRest.token) headers.authorization = `Bearer ${engineRest.token}`;
+    const headers = await engineHeaders({ "content-type": "application/json" }, engineRest.auth);
     await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
-    await pollJobActivation(data, engineRest.restAddress, engineRest.token);
-    await pollAgentActivations(data, engineRest.restAddress, engineRest.token);
-    await pollIncidents(data, engineRest.restAddress, engineRest.token, {
+    await pollJobActivation(data, engineRest);
+    await pollAgentActivations(data, engineRest);
+    await pollIncidents(data, engineRest, {
       engine,
       token,
     });

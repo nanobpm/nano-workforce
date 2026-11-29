@@ -582,15 +582,16 @@ test("a clipped fact beyond the per-request call cap is not fetched and flags th
   assert.equal(read.variables.find((x) => x.name === "e0_pr")?.isTruncated, true);
 });
 
-test("fetchFullVariableValue sends CAMUNDA_TOKEN as a bearer credential (and none when unset)", async () => {
+test("fetchFullVariableValue sends the engine auth provider's credential (and none when NONE)", async () => {
   const { fetchFullVariableValue } = await import("./deliveryGraphProgress.ts");
+  const { staticEngineAuth } = await import("./engineAuth.ts");
   const seen: (string | null)[] = [];
   const fetchImpl: typeof fetch = async (_url, init) => {
     seen.push(new Headers(init?.headers).get("authorization"));
     return new Response(JSON.stringify({ value: "full", isTruncated: false }), { status: 200 });
   };
-  assert.equal(await fetchFullVariableValue("7", { token: "s3cret", fetchImpl }), "full");
-  assert.equal(await fetchFullVariableValue("7", { token: undefined, fetchImpl }), "full");
+  assert.equal(await fetchFullVariableValue("7", { auth: staticEngineAuth({ Authorization: "Bearer s3cret" }), fetchImpl }), "full");
+  assert.equal(await fetchFullVariableValue("7", { auth: staticEngineAuth({}), fetchImpl }), "full");
   assert.deepEqual(seen, ["Bearer s3cret", null]);
 });
 

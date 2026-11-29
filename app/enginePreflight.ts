@@ -16,6 +16,7 @@
 // error. Echoing the resolved address + which engine answered makes the
 // misconfiguration obvious at boot.
 
+import { describeEngineAuth, type EngineAuth, engineAuth, engineFetch } from "./engineAuth.ts";
 import { envVar } from "./version.ts";
 
 /** The resolved engine REST address plus a human label for where it came from. */
@@ -103,30 +104,35 @@ export interface PreflightLog {
  * block boot. A missing engine is a `warn` (features will fail to start until
  * it is reachable), not a fatal error.
  *
- * `opts.token` (the same `CAMUNDA_TOKEN` the engine client uses) is sent as a
- * bearer credential so a secured cluster does not answer the probe with a
- * misleading 401/403 while the real client is correctly configured.
+ * The probe authenticates through the ONE engine auth provider
+ * (`app/engineAuth.ts`, issue #1122) — the same credentials the engine client
+ * uses — so a secured cluster answers it truthfully. An auth rejection is
+ * reported LOUDLY (it means every engine call will fail), naming the strategy.
  */
 export async function announceEngine(
   addr: EngineAddress,
   log: PreflightLog,
-  opts: { token?: string; fetchImpl?: typeof fetch } = {},
+  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch } = {},
 ): Promise<void> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  log.info(`Engine address: ${addr.restAddress} (from ${addr.source})`);
+  const auth = opts.auth ?? engineAuth();
+  log.info(`Engine address: ${addr.restAddress} (from ${addr.source}); engine auth: ${describeEngineAuth(auth.strategy)}`);
   const url = `${addr.restAddress.replace(/\/+$/, "")}/topology`;
-  const headers: Record<string, string> = { accept: "application/json" };
-  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
   try {
-    const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(3000) });
+    const res = await engineFetch(
+      url,
+      { headers: { accept: "application/json" }, signal: AbortSignal.timeout(3000) },
+      { auth, fetchImpl: opts.fetchImpl },
+    );
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
-        // The engine is reachable but rejected the probe's credentials — the
-        // real client may still work (it authenticates independently), so this
-        // is an auth hint, not an "unreachable" warning.
+        // The engine is reachable but rejected the credentials. The probe uses the SAME auth as
+        // every engine call, so this is not a hint — every engine call will fail. Say so loudly.
         log.warn(
-          `Engine preflight: ${url} returned HTTP ${res.status} (authentication). ` +
-            `If the engine requires a token, set CAMUNDA_TOKEN — the engine client uses it independently.`,
+          `Engine preflight: ${url} returned HTTP ${res.status} — ENGINE AUTHENTICATION FAILED using ` +
+            `${describeEngineAuth(auth.strategy)}. Every engine call (start, poll, reconcile) will fail ` +
+            `until the engine credentials are fixed: set CAMUNDA_AUTH_STRATEGY=BASIC with ` +
+            `CAMUNDA_BASIC_AUTH_USERNAME/CAMUNDA_BASIC_AUTH_PASSWORD, CAMUNDA_AUTH_STRATEGY=OAUTH with ` +
+            `CAMUNDA_CLIENT_ID/CAMUNDA_CLIENT_SECRET/CAMUNDA_OAUTH_URL, or CAMUNDA_TOKEN for a static bearer.`,
         );
         return;
       }

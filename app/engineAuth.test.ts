@@ -1,0 +1,156 @@
+// Engine auth (issue #1122): one auth source for the SDK client AND every raw engine fetch side
+// channel. Each side channel is exercised against a real Basic-auth stub engine: 401 without the
+// credential, 200 with it.
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { after, before, test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { readDemand } from "./agentic/vocab/demand-report.ts";
+import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
+import {
+  createAuthenticatedEngineClient,
+  engineFetch,
+  engineHeaders,
+  resetEngineAuthForTest,
+  resolveEngineAuthStrategy,
+  setEngineAuth,
+  staticEngineAuth,
+} from "./engineAuth.ts";
+import { announceEngine } from "./enginePreflight.ts";
+import { makeEngineActiveProbe, probeEngineEpoch } from "./reconcile.ts";
+
+const BASIC = { CAMUNDA_AUTH_STRATEGY: "BASIC", CAMUNDA_BASIC_AUTH_USERNAME: "demo", CAMUNDA_BASIC_AUTH_PASSWORD: "s3cret" };
+const GOOD = `Basic ${Buffer.from("demo:s3cret").toString("base64")}`;
+
+let server: Server;
+let rest = "";
+const seen: { path: string; auth: string | undefined }[] = [];
+
+function reply(req: IncomingMessage): { status: number; body: unknown } {
+  if (req.headers.authorization !== GOOD) return { status: 401, body: { title: "Unauthorized" } };
+  const path = (req.url ?? "").replace(/^\/v2/, "");
+  if (path === "/topology") return { status: 200, body: { nano: { engine: "nanobpmn", incarnation: 3 }, brokers: [] } };
+  if (path === "/process-instances/search") return { status: 200, body: { items: [{ processInstanceKey: "1", state: "ACTIVE" }] } };
+  if (path.startsWith("/variables/")) return { status: 200, body: { value: "full", isTruncated: false } };
+  if (path === "/process-definitions/search") return { status: 200, body: { items: [], page: { totalItems: 0 } } };
+  return { status: 200, body: { items: [] } };
+}
+
+before(async () => {
+  server = createServer((req, res) => {
+    seen.push({ path: req.url ?? "", auth: req.headers.authorization });
+    req.resume();
+    req.on("end", () => {
+      const { status, body } = reply(req);
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as AddressInfo;
+  rest = `http://127.0.0.1:${port}/v2`;
+});
+
+after(() => {
+  resetEngineAuthForTest();
+  server.close();
+});
+
+const basic = () => createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: BASIC });
+const none = () => createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: {} });
+
+test("resolveEngineAuthStrategy: explicit SDK strategy wins, CAMUNDA_TOKEN maps to BEARER, else NONE", () => {
+  assertEquals(resolveEngineAuthStrategy({}), "NONE");
+  assertEquals(resolveEngineAuthStrategy({ CAMUNDA_AUTH_STRATEGY: "basic" }), "BASIC");
+  assertEquals(resolveEngineAuthStrategy({ CAMUNDA_AUTH_STRATEGY: "OAUTH", CAMUNDA_TOKEN: "t" }), "OAUTH");
+  assertEquals(resolveEngineAuthStrategy({ CAMUNDA_TOKEN: "t" }), "BEARER");
+  assertEquals(resolveEngineAuthStrategy({ CAMUNDA_AUTH_STRATEGY: "NONE", CAMUNDA_TOKEN: "t" }), "BEARER");
+  let threw = false;
+  try {
+    resolveEngineAuthStrategy({ CAMUNDA_AUTH_STRATEGY: "BASICK" });
+  } catch {
+    threw = true;
+  }
+  assert(threw, "an unknown strategy is a loud boot error, not a silent unauthenticated client");
+});
+
+test("the header provider derives Basic / bearer / none from the SDK config", async () => {
+  assertEquals(await basic().auth.headers(), { authorization: GOOD });
+  const bearer = createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: { CAMUNDA_TOKEN: "tkn" } });
+  assertEquals(bearer.auth.strategy, "BEARER");
+  assertEquals(await bearer.auth.headers(), { authorization: "Bearer tkn" });
+  assertEquals(await none().auth.headers(), {});
+});
+
+test("the main SDK client authenticates with the same Basic credential", async () => {
+  seen.length = 0;
+  await basic().client.getTopology();
+  assert(
+    seen.some((s) => s.path.endsWith("/topology") && s.auth === GOOD),
+    "SDK client sent Basic auth",
+  );
+});
+
+test("the main SDK client sends the CAMUNDA_TOKEN bearer (inverse drift: it used to be ignored)", async () => {
+  seen.length = 0;
+  const { client } = createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: { CAMUNDA_TOKEN: "tkn" } });
+  await client.getTopology().catch(() => undefined);
+  assert(seen.some((s) => s.path.endsWith("/topology") && s.auth === "Bearer tkn"), "SDK client sent the bearer");
+});
+
+test("engineFetch / engineHeaders (the pollers' path): 401 without auth, 200 with", async () => {
+  assertEquals((await engineFetch(`${rest}/jobs/search`, { method: "POST", body: "{}" }, { auth: none().auth })).status, 401);
+  assertEquals((await engineFetch(`${rest}/jobs/search`, { method: "POST", body: "{}" }, { auth: basic().auth })).status, 200);
+  const headers = await engineHeaders({ "content-type": "application/json" }, basic().auth);
+  assertEquals(headers["content-type"], "application/json");
+  assertEquals((await fetch(`${rest}/incidents/search`, { method: "POST", headers, body: "{}" })).status, 200);
+});
+
+test("startup preflight: announces the engine with auth, reports a 401 LOUDLY without", async () => {
+  const addr = { restAddress: rest, source: "CAMUNDA_REST_ADDRESS" } as const;
+  const ok = { info: [] as string[], warn: [] as string[] };
+  await announceEngine(addr, { info: (m) => ok.info.push(m), warn: (m) => ok.warn.push(m) }, { auth: basic().auth });
+  assertEquals(ok.warn, []);
+  assert(ok.info.some((l) => l.includes("Basic auth")), "boot log names the auth strategy");
+  const bad = { info: [] as string[], warn: [] as string[] };
+  await announceEngine(addr, { info: (m) => bad.info.push(m), warn: (m) => bad.warn.push(m) }, { auth: none().auth });
+  assert(bad.warn.some((l) => l.includes("HTTP 401") && l.includes("AUTHENTICATION FAILED")), "loud auth failure");
+});
+
+test("engine-epoch probe: unreachable without auth, reachable with", async () => {
+  assertEquals((await probeEngineEpoch(rest, { auth: none().auth })).reachable, false);
+  assertEquals(await probeEngineEpoch(rest, { auth: basic().auth }), { reachable: true, epoch: 3 });
+});
+
+test("engine-active probe: unknown without auth, ACTIVE with", async () => {
+  assertEquals(await makeEngineActiveProbe({ restAddress: rest, auth: none().auth })("1"), null);
+  assertEquals(await makeEngineActiveProbe({ restAddress: rest, auth: basic().auth })("1"), true);
+});
+
+test("delivery-graph progress full-variable read: undefined without auth, value with", async () => {
+  const prev = process.env.CAMUNDA_REST_ADDRESS;
+  process.env.CAMUNDA_REST_ADDRESS = rest;
+  try {
+    assertEquals(await fetchFullVariableValue("7", { auth: none().auth }), undefined);
+    assertEquals(await fetchFullVariableValue("7", { auth: basic().auth }), "full");
+  } finally {
+    if (prev === undefined) delete process.env.CAMUNDA_REST_ADDRESS;
+    else process.env.CAMUNDA_REST_ADDRESS = prev;
+  }
+});
+
+test("demand reader uses the process-wide provider: fails without auth, reads with", async () => {
+  const prev = process.env.CAMUNDA_REST_ADDRESS;
+  process.env.CAMUNDA_REST_ADDRESS = rest;
+  try {
+    setEngineAuth(none().auth);
+    assertEquals(await readDemand(), undefined);
+    setEngineAuth(basic().auth);
+    assertEquals(await readDemand(), []);
+    setEngineAuth(staticEngineAuth({}));
+  } finally {
+    resetEngineAuthForTest();
+    if (prev === undefined) delete process.env.CAMUNDA_REST_ADDRESS;
+    else process.env.CAMUNDA_REST_ADDRESS = prev;
+  }
+});

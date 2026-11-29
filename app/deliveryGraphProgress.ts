@@ -21,12 +21,12 @@
 
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
-import { readEnv } from "./contracts.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
 import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
+import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
 
@@ -442,17 +442,15 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
  */
 export async function fetchFullVariableValue(
   variableKey: string,
-  /** `token` defaults to the canonical `CAMUNDA_TOKEN` (the bearer the engine client uses); `fetchImpl` is a test seam. */
-  opts: { token?: string; fetchImpl?: typeof fetch } = {},
+  /** `auth` defaults to the ONE engine auth provider (`app/engineAuth.ts`, issue #1122); `fetchImpl` is a test seam. */
+  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch } = {},
 ): Promise<string | undefined> {
   try {
-    const token = "token" in opts ? opts.token : readEnv("CAMUNDA_TOKEN");
-    const headers: Record<string, string> = {};
-    if (token) headers.authorization = `Bearer ${token}`;
-    const res = await (opts.fetchImpl ?? fetch)(`${resolveEngineAddress().restAddress}/variables/${encodeURIComponent(variableKey)}`, {
-      headers,
-      signal: AbortSignal.timeout(10_000),
-    });
+    const res = await engineFetch(
+      `${resolveEngineAddress().restAddress}/variables/${encodeURIComponent(variableKey)}`,
+      { signal: AbortSignal.timeout(10_000) },
+      { auth: opts.auth, fetchImpl: opts.fetchImpl },
+    );
     if (!res.ok) return undefined;
     const body: unknown = await res.json();
     if (typeof body !== "object" || body === null || !("value" in body)) return undefined;

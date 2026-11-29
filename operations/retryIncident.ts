@@ -37,21 +37,19 @@
 // the projected MCP tool surface (`x-mcp`, see app/mcpExclusions.test.ts).
 
 import type { DataLayer } from "@nanobpm/urban";
+import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { fetchActiveIncident, type IncidentSearchItem } from "../app/service.ts";
-import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 // The engine REST base + auth the remedy calls run against, resolved ONCE at module load exactly as
 // main.ts wires the poller (`resolveEngineAddress` — CAMUNDA_REST_ADDRESS wins, else
-// NANOBPMN_BASE_URL + /v2 — and the CAMUNDA_TOKEN bearer).
+// NANOBPMN_BASE_URL + /v2). Auth headers come from the ONE engine auth provider (issue #1122),
+// resolved per request so an OAuth token refresh is honoured.
 const ENGINE_BASE = resolveEngineAddress().restAddress.replace(/\/+$/, "");
-const ENGINE_HEADERS: Record<string, string> = { "content-type": "application/json" };
-{
-  const token = envVar("CAMUNDA_TOKEN");
-  if (token) ENGINE_HEADERS.authorization = `Bearer ${token}`;
-}
+const engineRequestHeaders = (): Promise<Record<string, string>> =>
+  engineHeaders({ "content-type": "application/json" });
 
 /** The mirrored incident columns cleared off the record row after a confirmed resolution — the
  *  same all-four null write `pollIncidents`' clearing path makes, so the two can never drift. */
@@ -93,7 +91,7 @@ export default defineOperation("retryIncident", async ({ body }, app) => {
   // 502 (unknown, retry the action); `null` = no active incident → 409 (nothing to retry).
   let active: IncidentSearchItem | null | undefined;
   try {
-    active = await fetchActiveIncident(ENGINE_BASE, ENGINE_HEADERS, processInstanceKey);
+    active = await fetchActiveIncident(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
   } catch (err) {
     app.log.warn("retryIncident: incident search failed", { processInstanceKey, error: String(err) });
     return { status: 502, body: { ok: false, processInstanceKey, error: `incident search failed: ${String(err)}` } };
@@ -113,7 +111,7 @@ export default defineOperation("retryIncident", async ({ body }, app) => {
   if (jobKey) {
     const patch = await fetch(`${ENGINE_BASE}/jobs/${jobKey}`, {
       method: "PATCH",
-      headers: ENGINE_HEADERS,
+      headers: await engineRequestHeaders(),
       body: JSON.stringify({ changeset: { retries: 1 } }),
     });
     if (!patch.ok) {
@@ -132,7 +130,7 @@ export default defineOperation("retryIncident", async ({ body }, app) => {
   }
   const resolution = await fetch(`${ENGINE_BASE}/incidents/${incidentKey}/resolution`, {
     method: "POST",
-    headers: ENGINE_HEADERS,
+    headers: await engineRequestHeaders(),
   });
   if (!resolution.ok) {
     app.log.warn("retryIncident: incident resolution failed", { processInstanceKey, incidentKey, status: resolution.status });

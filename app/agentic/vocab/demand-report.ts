@@ -20,9 +20,9 @@ import {
 import type { RegisteredWorker } from "@nanobpm/agentic/vocab";
 import type { DataLayer, Logger } from "@nanobpm/urban";
 import type { StaleWorker, RegistryReport as WireRegistryReport } from "../../../nano-generated/api-io.d.ts";
+import { engineFetch } from "../../engineAuth.ts";
 import { resolveEngineAddress } from "../../enginePreflight.ts";
 import { assessWorkersWithAvailability, type HarnessAssessment } from "../../harnessProtocol.ts";
-import { envVar } from "../../version.ts";
 import { currentPresenceRegistry } from "../families/presence.family.ts";
 import { CREW_VOCAB_VERSION, crewResolver } from "./crew-vocab.ts";
 import { jobTypeToRoutingToken } from "./job-types.ts";
@@ -73,7 +73,12 @@ export function supplyWorkers(): RegisteredWorker[] {
  */
 export async function readDemand(log?: Logger): Promise<TaskDefinitionLeaf[] | undefined> {
   try {
-    const reader = httpC8RestReader({ restAddress: engineRestAddress(), token: envVar("CAMUNDA_TOKEN") ?? undefined });
+    // Every request authenticates through the ONE engine auth provider (issue #1122) — never a
+    // reader-built bearer, which 401s under Basic/OAuth.
+    const reader = httpC8RestReader({
+      restAddress: engineRestAddress(),
+      fetch: (input, init) => engineFetch(String(input), init),
+    });
     return await readDeployedTaskDefinitions(reader);
   } catch (err) {
     log?.warn("agentic registry: engine demand read failed — reporting supply only", { err: String(err) });

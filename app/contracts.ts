@@ -439,9 +439,62 @@ export const ENV_CONTRACTS = {
   CAMUNDA_TOKEN: {
     category: "env",
     name: "CAMUNDA_TOKEN",
-    owner: "app/agentGuide.ts",
-    semantics: "Bearer token for the engine REST API.",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Static bearer token for the engine REST API (nwf extension; not an SDK key). Used only when CAMUNDA_AUTH_STRATEGY is unset/NONE; app/engineAuth.ts maps it to an `Authorization: Bearer` header on the SDK client AND every raw engine fetch (issue #1122).",
     secret: true,
+  },
+  CAMUNDA_AUTH_STRATEGY: {
+    category: "env",
+    name: "CAMUNDA_AUTH_STRATEGY",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Engine auth strategy, read by the Camunda SDK config: NONE | BASIC | OAUTH. Resolved once in app/engineAuth.ts and applied to the SDK client and every raw engine fetch (issue #1122).",
+    default: "NONE",
+  },
+  CAMUNDA_BASIC_AUTH_USERNAME: {
+    category: "env",
+    name: "CAMUNDA_BASIC_AUTH_USERNAME",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Login name the engine expects in the Basic credential pair; required when CAMUNDA_AUTH_STRATEGY=BASIC.",
+  },
+  CAMUNDA_BASIC_AUTH_PASSWORD: {
+    category: "env",
+    name: "CAMUNDA_BASIC_AUTH_PASSWORD",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Secret paired with CAMUNDA_BASIC_AUTH_USERNAME to form the Basic Authorization header; never logged.",
+    secret: true,
+  },
+  CAMUNDA_CLIENT_ID: {
+    category: "env",
+    name: "CAMUNDA_CLIENT_ID",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Public identifier of this app registered with the identity provider, sent in the client-credentials grant.",
+  },
+  CAMUNDA_CLIENT_SECRET: {
+    category: "env",
+    name: "CAMUNDA_CLIENT_SECRET",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Confidential credential proving the registered client identity during the client-credentials grant; never logged.",
+    secret: true,
+  },
+  CAMUNDA_OAUTH_URL: {
+    category: "env",
+    name: "CAMUNDA_OAUTH_URL",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "URL of the identity provider token endpoint the SDK POSTs the client-credentials grant to (access tokens are cached and refreshed).",
+  },
+  CAMUNDA_TOKEN_AUDIENCE: {
+    category: "env",
+    name: "CAMUNDA_TOKEN_AUDIENCE",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Audience claim requested for the minted access token; the SDK default applies when unset.",
   },
   CAMUNDA_TRANSPORT: {
     category: "env",

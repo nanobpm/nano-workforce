@@ -398,9 +398,36 @@ The preflight is **informational, never a gate** — Nano Workforce runs against
 stock **Camunda 8** cluster too, so a non-Nano engine is announced
 (`Engine: Camunda 8 (gateway v8.x) — REST only …`), not rejected. If nothing
 answers, it logs a `warn` (`could not reach … features will fail to start until
-the engine is reachable`) and boot continues. On a **secured** cluster the probe
-sends `CAMUNDA_TOKEN` as a bearer credential; a `401/403` is reported as an auth
-hint (check `CAMUNDA_TOKEN`), not as an unreachable engine.
+the engine is reachable`) and boot continues. The probe authenticates exactly like
+every other engine call (see [Engine authentication](#engine-authentication)); a
+`401/403` is reported **loudly** as `ENGINE AUTHENTICATION FAILED` naming the
+configured strategy — not as an unreachable engine — because every engine call
+will fail until the credentials are fixed.
+
+### Engine authentication
+
+Engine auth is resolved **once**, from the Camunda SDK's own configuration, and
+applied to the main engine client **and** every raw engine REST call the app makes
+(startup preflight, reconcile probes, activation/incident pollers, the demand
+reader, delivery-graph progress, operator operations) — one source, no per-call
+credentials (`app/engineAuth.ts`). The boot log names the resolved strategy.
+
+| Engine requires | Set |
+| --- | --- |
+| nothing (default) | — (`CAMUNDA_AUTH_STRATEGY=NONE`) |
+| Basic auth | `CAMUNDA_AUTH_STRATEGY=BASIC`, `CAMUNDA_BASIC_AUTH_USERNAME`, `CAMUNDA_BASIC_AUTH_PASSWORD` |
+| OAuth (client credentials) | `CAMUNDA_AUTH_STRATEGY=OAUTH`, `CAMUNDA_CLIENT_ID`, `CAMUNDA_CLIENT_SECRET`, `CAMUNDA_OAUTH_URL` (optionally `CAMUNDA_TOKEN_AUDIENCE`) |
+| a static bearer token | `CAMUNDA_TOKEN` (used only when `CAMUNDA_AUTH_STRATEGY` is unset/`NONE`) |
+
+An explicit `CAMUNDA_AUTH_STRATEGY` wins over `CAMUNDA_TOKEN`; an unknown strategy
+fails boot. The OAuth token (and its cache/refresh) is shared by all engine calls.
+
+**Workers authenticate separately**, through their c8ctl profile — the app's env
+does not reach them. For a Basic-auth engine:
+
+```sh
+c8ctl add profile <name> --baseUrl <engine-url> --username <user> --password <password>
+```
 
 > **Watch the port when launched from a console.** A console-launched app can
 > default `NANOBPMN_BASE_URL` to `http://localhost:8080`. If **another Camunda 8**
@@ -425,7 +452,8 @@ the app and no engine incidents.
 **Requirements**
 
 - **Camunda 8.10 or later**, started with c8run. Its REST API is at
-  `http://localhost:8080/v2`, unauthenticated by default.
+  `http://localhost:8080/v2`, unauthenticated by default. If you start c8run with
+  Basic auth enabled, see the auth notes in steps 1 and 2.
 - **c8ctl-plugin-nano 1.79.2 or later** on every worker (`c8ctl nano update`).
   Camunda 8.10 names the job lease field `jobLeaseToken`. Older plugins send the
   legacy `leaseToken`, so Camunda rejects every agent job's completion with
@@ -442,6 +470,16 @@ export NANO_WORKFORCE_BASE_URL=http://localhost:3010   # what agents call back o
 npm start
 ```
 
+If c8run has Basic auth enabled, also set the engine credentials (they cover the
+engine client and every app-side engine call — see
+[Engine authentication](#engine-authentication)):
+
+```sh
+export CAMUNDA_AUTH_STRATEGY=BASIC
+export CAMUNDA_BASIC_AUTH_USERNAME=demo
+export CAMUNDA_BASIC_AUTH_PASSWORD=demo
+```
+
 The startup preflight should print
 `Engine: Camunda 8 (gateway v8.10.x) — REST only …`. The app then deploys every
 resource under `resources/` (processes, forms, and the `prompts/*.md` linked
@@ -452,6 +490,7 @@ the worker with it:
 
 ```sh
 c8ctl add profile local --baseUrl http://localhost:8080   # c8ctl appends /v2
+# Basic-auth c8run: add --username demo --password demo to the profile
 NANO_AGENTIC_URL=http://127.0.0.1:3010 \
   c8ctl nano work <agent-profile> --auto --profile local
 ```
