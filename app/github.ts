@@ -124,6 +124,15 @@ function isGhAvailable(): Promise<boolean> {
 /** Startup check (issue #1123): report a present-but-unusable gh LOUDLY so an operator sees the real
  * cause, and which transport `auto` falls back to. Returns the error line logged, or `null` when fine. */
 export async function checkGhTransportAtStartup(log: (msg: string) => void): Promise<string | null> {
+  const msg = await describeGhTransportProblem();
+  if (msg !== null) log(msg);
+  return msg;
+}
+
+/** The ONE operator-facing description of a present-but-unusable gh (and what `auto` falls back
+ * to), or `null` when the transport is fine. Shared by the startup log and the converge gate's
+ * unverifiable-read escalation so a null (no-transport) read names the real cause (issue #1123). */
+export async function describeGhTransportProblem(): Promise<string | null> {
   const mode = githubTransport();
   if (mode === "token") return null;
   const p = await probeGh();
@@ -134,9 +143,7 @@ export async function checkGhTransportAtStartup(log: (msg: string) => void): Pro
       : (process.env.GITHUB_TOKEN ?? "")
         ? "falling back to the token transport (GITHUB_TOKEN)"
         : "no GITHUB_TOKEN is set, so GitHub reads are DISABLED until gh is upgraded or a token is provided";
-  const msg = `GitHub transport problem: ${p.problem} — ${fallback}.`;
-  log(msg);
-  return msg;
+  return `GitHub transport problem: ${p.problem} — ${fallback}.`;
 }
 
 /** Fetch the reviews for one PR via the configured transport. Throws on transport failure so

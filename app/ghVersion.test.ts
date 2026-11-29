@@ -92,3 +92,29 @@ test("a new-enough gh is selected and startup reports nothing", async () => {
     assertEquals(await checkGhTransportAtStartup(() => {}), null);
   });
 });
+
+test("converge gate: a null read under a stubbed gh 2.45.0 with no token names the gh version (not a bare unverifiable)", async () => {
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const { describeGhTransportProblem } = await import("./github.ts");
+  await withStubGh("2.45.0", { NANO_PR_GITHUB_TRANSPORT: undefined, GITHUB_TOKEN: undefined }, async () => {
+    const reviewOk = () => Promise.resolve({ body: "", commitId: null });
+    const cases = [
+      makeHandler({ readThreads: () => Promise.resolve(null), readReview: reviewOk, transportProblem: describeGhTransportProblem }),
+      makeHandler({ readThreads: () => Promise.resolve([]), readReview: () => Promise.resolve(null), transportProblem: describeGhTransportProblem }),
+      makeHandler({
+        readThreads: () => Promise.resolve([]),
+        readReview: () => Promise.resolve({ body: "", commitId: "h" }),
+        readHeadSha: () => Promise.resolve("h"),
+        readOperatorFeedback: () => Promise.resolve(null),
+        transportProblem: describeGhTransportProblem,
+      }),
+    ];
+    for (const h of cases) {
+      // biome-ignore lint/suspicious/noExplicitAny: minimal job/app fixture
+      const out: any = await h({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, { data: { exec: async () => {}, query: async () => [] } } as any);
+      assertEquals(out.convergeBlocked, true);
+      assertStringIncludes(out.convergeBlockReason, "2.45.0");
+      assertStringIncludes(out.convergeBlockReason, "DISABLED");
+    }
+  });
+});
