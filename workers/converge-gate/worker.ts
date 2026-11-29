@@ -141,6 +141,12 @@ const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBran
 const BLOCK_UNVERIFIABLE =
   "Convergence blocked: could not verify the PR's review comments against GitHub. A human must confirm every Copilot review thread is resolved and every suppressed advisory acknowledged before this PR converges (reply to resume the loop).";
 
+/** The fail-closed block reason for a read that THREW, carrying the underlying error text. */
+export function unverifiableReason(err: unknown): string {
+  const detail = (err instanceof Error ? err.message : String(err)).trim().slice(0, 500);
+  return detail ? `${BLOCK_UNVERIFIABLE} Underlying GitHub read error: ${detail}` : BLOCK_UNVERIFIABLE;
+}
+
 /** Build the handler with injectable GitHub readers. The default export binds the real readers;
  * tests inject stubs. Fails CLOSED — any unreadable/errored state blocks convergence. */
 export function makeHandler(deps: {
@@ -299,8 +305,10 @@ export function makeHandler(deps: {
         acknowledgedKeys: parseAckedAdvisories(threadsRead),
         operatorFeedback: feedback.map((f) => ({ label: f.label })),
       });
-    } catch {
-      return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+    } catch (err) {
+      // Surface the underlying transport error (issue #1123) so the human sees the REAL cause (e.g.
+      // `unknown flag: --slurp` from a too-old gh) rather than only the generic review-thread prompt.
+      return { convergeBlocked: true, convergeBlockReason: unverifiableReason(err), convergeAckOnly: false, reviewStale: false };
     }
 
     return {
