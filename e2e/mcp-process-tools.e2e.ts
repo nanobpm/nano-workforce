@@ -423,6 +423,9 @@ describe("MCP process tools — message-started runs (issue #976)", () => {
 
   test("convergence-loop: a duplicate start-convergence-loop message is idempotent (no second run, no incident)", async () => {
     await withApp(async (app) => {
+      // Issue #1118: capture-head resolves PR refs from GitHub (not stubbed for pulls here) and fails the
+      // task when unresolvable — stub it so the admitted run parks cleanly (this test asserts no incident).
+      await app.engine.registerWorker("pr.capture-head", () => ({ roundEntryHead: "" }));
       const vars = { pr: "owner/repo#8" };
       await app.engine.publishMessage({ name: "start-convergence-loop", correlationKey: "mcp-pr-8a", variables: vars });
       await settleFully(app);
