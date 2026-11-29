@@ -75,3 +75,30 @@ test("capture-head: always publishes roundEntryHead so a husk retry / new round 
   assertEquals(first, { roundEntryHead: "sha-1" });
   assertEquals(second, { roundEntryHead: "sha-2" }, "the re-entry overwrites with a freshly-read head");
 });
+
+// Issue #1118: a PR-only convergence run seeded WITHOUT an agent-task envelope (submit-time meta read
+// failed) handed every senior:pr-review round an empty workspace. capture-head now re-derives the
+// envelope from the PR head on EVERY round entry, as flat dotted result vars the harness merges.
+test("capture-head: re-derives the agent-task workspace envelope at the PR head every round (#1118)", async () => {
+  const { recoverBranchCreate } = await import("../../app/repoEnvelope.ts");
+  const handler = makeHandler({
+    readHead: async () => "sha-1",
+    readRefs: async () => ({ headRef: "feat/gate-snapshot", baseRef: "main" }),
+  });
+  const vars = { prKey: "o/r#17", repo: "o/r", prNumber: 17 };
+  for (let round = 0; round < 2; round++) {
+    const out: Record<string, unknown> = { ...(await handler(job(vars), {} as never)) };
+    assertEquals(out["io.nanobpm.agentTask.repository.url"], "https://github.com/o/r.git");
+    assertEquals(out["io.nanobpm.agentTask.repository.ref"], "feat/gate-snapshot");
+    assertEquals(out["io.nanobpm.agentTask.repository.baseRef"], "main");
+    assertEquals(out["io.nanobpm.agentTask.repository.sha"], undefined, "no stale pinned sha");
+    // The harness-side mirror reads the head branch from the merged (seed-less) process vars.
+    assertEquals(recoverBranchCreate({}, { ...vars, ...out }), "feat/gate-snapshot");
+  }
+});
+
+test("capture-head: an unresolvable head branch emits no envelope keys (never a bogus workspace)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => null });
+  const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
+  assertEquals(out, { roundEntryHead: "sha-1" });
+});

@@ -35,7 +35,8 @@
 // loop's `arm-merge`, which clears `status` on entry before its agent runs.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
-import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
+import { fetchBranchHead, fetchPrHead, fetchPrMeta } from "../../app/github.ts";
+import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
@@ -50,7 +51,32 @@ const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBran
 /** Injectable head reader so unit tests never touch git/network; the default binds the same
  * branch-ref-over-stale-`head.sha` reader progress-check uses (#786), keeping the entry-head and the
  * exit-head reads byte-for-byte comparable. */
-export function makeHandler(deps: { readHead: HeadReader }): AppJobHandler<In, Out> {
+/** Resolves a PR's head + base branch names (null when unreadable). */
+export type PrRefsReader = (repo: string, number: number) => Promise<{ headRef: string | null; baseRef: string | null } | null>;
+
+const defaultReadRefs: PrRefsReader = async (repo, number) => {
+  const meta = await fetchPrMeta(repo, number, process.env.GITHUB_TOKEN ?? "");
+  return meta ? { headRef: meta.headRef, baseRef: meta.baseRef } : null;
+};
+
+/** Issue #1118: re-derive the agent-task repository envelope EVERY round, as FLAT dotted
+ * `io.nanobpm.agentTask.*` result variables (the channel the harness deep-merges over the whole-object
+ * seed — see `collectEnvelopeFrom` in app/repoEnvelope.ts). A run whose submit-time PR meta read failed
+ * was seeded with NO envelope, so every `senior:pr-review` round got an empty workspace; resolving it
+ * here, from the ONE canonical `repoEnvelopeVars` builder, heals such a run on its next round entry.
+ * The pinned `sha` is deliberately omitted (the head moves between rounds; the harness then clones the
+ * head branch tip). Values are identical to a healthy seed's, so re-emitting them is a no-op there. */
+export function agentTaskEnvelopeVars(repo: string, headRef: string | null, baseRef: string | null): Record<string, string> {
+  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef)[AGENT_TASK_NS];
+  if (env === null || typeof env !== "object" || Array.isArray(env)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(Object.fromEntries(Object.entries(env))))) {
+    out[`${AGENT_TASK_NS}.${k}`] = v;
+  }
+  return out;
+}
+
+export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader }): AppJobHandler<In, Out & Record<string, unknown>> {
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
@@ -69,9 +95,17 @@ export function makeHandler(deps: { readHead: HeadReader }): AppJobHandler<In, O
     // string (the "unknown" sentinel), which progress-check treats as no round-entry baseline and
     // falls back to the persisted `last_round_head`; a non-empty string is the fresh entry baseline.
     const roundEntryHead = (await deps.readHead(ghRepo, ghNumber).catch(() => null)) ?? "";
-    return { roundEntryHead };
+    if (!deps.readRefs) return { roundEntryHead };
+    const refs = await deps.readRefs(ghRepo, ghNumber).catch(() => null);
+    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null);
+    if (Object.keys(envelope).length === 0) {
+      // Fail LOUDLY (issue #1118): the round will dispatch with whatever envelope the seed carried —
+      // possibly none, i.e. an empty workspace.
+      console.warn(`[capture-head] ${ghRepo}#${ghNumber} head branch unresolved — agent workspace may not be provisioned this round`);
+    }
+    return { roundEntryHead, ...envelope };
   };
 }
 
-const handler = makeHandler({ readHead: defaultReadHead });
+const handler = makeHandler({ readHead: defaultReadHead, readRefs: defaultReadRefs });
 export default handler;
