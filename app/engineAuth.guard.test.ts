@@ -36,7 +36,7 @@ export function engineAuthBypasses(rel: string, src: string): string[] {
     const init = call.slice(0, call.search(/\n\s*\}\);?\s*\n|\)\s*;/) + 1 || call.length);
     if (/authorization\s*['"]?\s*:/i.test(init)) hits.push(`${rel}:${line}: inline authorization on an engine fetch`);
     else if (!/\bheaders\b/.test(init)) hits.push(`${rel}:${line}: unauthenticated engine fetch (use engineFetch)`);
-    else if (!/\bengineHeaders\(/.test(src)) hits.push(`${rel}:${line}: engine fetch headers not from engineHeaders`);
+    else if (!/\bengine(Headers|HeaderSource)\(/.test(src)) hits.push(`${rel}:${line}: engine fetch headers not from engineHeaders`);
   }
   return hits;
 }
@@ -67,4 +67,7 @@ test("the guard catches an unauthenticated engine fetch and an inline authorizat
   assertEquals(engineAuthBypasses("x.ts", noProvider), ["x.ts:1: engine fetch headers not from engineHeaders"]);
   const ok = 'const headers = await engineHeaders();\nconst r = await fetch(`${base}/x`, { method: "POST", headers });\n';
   assertEquals(engineAuthBypasses("x.ts", ok), []);
+  const perRequest =
+    "const h = engineHeaderSource();\nconst r = await fetch(`${base}/x`, { headers: await resolveEngineHeaders(h) });\n";
+  assertEquals(engineAuthBypasses("x.ts", perRequest), []);
 });

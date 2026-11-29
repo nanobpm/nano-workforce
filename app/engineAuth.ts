@@ -150,6 +150,23 @@ export function staticEngineAuth(headers: Record<string, string>, strategy: Engi
 
 let lastHeaderError: string | undefined;
 
+/** The default deadline for resolving auth headers when the caller supplies no abort signal. */
+export const ENGINE_AUTH_HEADER_TIMEOUT_MS = 30_000;
+
+/** Headers for a sequence of engine requests: either a fixed map (tests) or a resolver called PER
+ *  REQUEST, so a long multi-page sweep never reuses an OAuth token that expired mid-sweep. */
+export type EngineHeaderSource = Record<string, string> | (() => Promise<Record<string, string>>);
+
+/** A per-request header source over the engine auth provider (see {@link EngineHeaderSource}). */
+export function engineHeaderSource(base: Record<string, string> = {}, auth?: EngineAuth): EngineHeaderSource {
+  return () => engineHeaders(base, auth);
+}
+
+/** Resolve an {@link EngineHeaderSource} for ONE request. */
+export async function resolveEngineHeaders(source: EngineHeaderSource): Promise<Record<string, string>> {
+  return typeof source === "function" ? source() : source;
+}
+
 /** The headers for a raw engine request: `base` merged with the auth provider's headers.
  *
  *  FAILS SOFT: a provider failure (e.g. the OAuth token endpoint is down or credentials are wrong)
@@ -161,20 +178,31 @@ export async function engineHeaders(
   base: Record<string, string> = {},
   auth?: EngineAuth,
   signal?: AbortSignal | null,
+  timeoutMs: number = ENGINE_AUTH_HEADER_TIMEOUT_MS,
 ): Promise<Record<string, string>> {
   // Honour the caller's deadline while awaiting the provider: race it against the signal WITHOUT
   // cancelling the (shared) provider work, so a stalled OAuth token fetch cannot outlast the
   // caller's timeout. An abort rejects with the signal's reason, like `fetch` itself would.
   signal?.throwIfAborted();
+  // With no caller signal, bound the wait with a finite default deadline: a stalled OAuth provider
+  // must never hang a poll pass (and, because `main.ts` schedules the next pass only after this one
+  // settles, every future pass). That deadline is a SOFT provider failure (logged, sent
+  // unauthenticated), unlike a caller abort, which still rejects with the caller's reason.
+  const deadline = signal ?? AbortSignal.timeout(timeoutMs);
   try {
     const provider = auth ?? engineAuth();
-    const authHeaders = await raceAbort(provider.headers(), signal);
+    const authHeaders = await raceAbort(provider.headers(), deadline);
     const headers = { ...base, ...authHeaders };
     lastHeaderError = undefined;
     return headers;
   } catch (err) {
     if (signal?.aborted && err === signal.reason) throw err;
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg =
+      !signal && deadline.aborted && err === deadline.reason
+        ? `auth provider did not answer within ${timeoutMs}ms`
+        : err instanceof Error
+          ? err.message
+          : String(err);
     if (msg !== lastHeaderError) {
       lastHeaderError = msg;
       console.error(`[engine-auth] could not resolve engine auth headers (request sent unauthenticated): ${msg}`);

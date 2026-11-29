@@ -11,8 +11,10 @@ import {
   createAuthenticatedEngineClient,
   type EngineAuth,
   engineFetch,
+  engineHeaderSource,
   engineHeaders,
   resetEngineAuthForTest,
+  resolveEngineHeaders,
   resolveEngineAuthStrategy,
   setEngineAuth,
   staticEngineAuth,
@@ -214,4 +216,21 @@ test("a stalled header provider does not outlast the caller's abort deadline", a
     pre = e;
   }
   assert(pre !== undefined, "an already-aborted signal rejects immediately");
+});
+
+test("with NO caller signal a stalled provider is bounded by the default deadline and fails soft", async () => {
+  const stalled: EngineAuth = { strategy: "OAUTH", headers: () => new Promise(() => undefined) };
+  const started = Date.now();
+  const h = await engineHeaders({ "content-type": "application/json" }, stalled, undefined, 50);
+  assertEquals(h, { "content-type": "application/json" }, "sent unauthenticated, never hangs the pass");
+  assert(Date.now() - started < 2000, "returned promptly at the default deadline");
+});
+
+test("engineHeaderSource resolves auth PER REQUEST (no stale token snapshot across a long sweep)", async () => {
+  let n = 0;
+  const rotating: EngineAuth = { strategy: "OAUTH", headers: async () => ({ authorization: `Bearer t${++n}` }) };
+  const source = engineHeaderSource({ accept: "application/json" }, rotating);
+  assertEquals(await resolveEngineHeaders(source), { accept: "application/json", authorization: "Bearer t1" });
+  assertEquals(await resolveEngineHeaders(source), { accept: "application/json", authorization: "Bearer t2" });
+  assertEquals(await resolveEngineHeaders({ a: "b" }), { a: "b" }, "a fixed map passes through");
 });

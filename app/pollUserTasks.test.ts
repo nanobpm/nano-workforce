@@ -722,6 +722,44 @@ test("pollUserTasks (engine-first): an answered task (no longer open) is deleted
   assertEquals(stores.user_tasks, []);
 });
 
+for (const [label, failing] of [
+  ["a 401 (auth provider unavailable)", () => new Response("unauthorized", { status: 401 })],
+  ["a transport error", () => Promise.reject(new Error("ECONNRESET"))],
+] as const) {
+  test(`pollUserTasks (engine-first): an INCOMPLETE sweep (${label}) never deletes still-open inbox rows`, async () => {
+    // Deletion is decided on absence, so it must only happen on a COMPLETE open set. A failed sweep
+    // (e.g. OAuth headers unavailable → 401) returns nothing, which would otherwise wipe the inbox.
+    const { data, stores } = memData({
+      user_tasks: [
+        { user_task_key: "ut-open", element_id: "wait-answer", kind_label: "PR review", subject_type: "pr", subject_key: "o/r#30", subject_url: null, question: null, process_key: "rp-30", created_at: "2025-01-01T00:00:00.000Z", updated_at: "2025-01-01T00:00:00.000Z" },
+      ],
+    });
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => failing()) as unknown as typeof fetch;
+    try {
+      await pollUserTasks(data, fakeEngine({}), REST);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assertEquals((stores.user_tasks ?? []).map((r) => r.user_task_key), ["ut-open"]);
+  });
+}
+
+test("pollUserTasks (typed seam): a failed per-instance scan never deletes still-open inbox rows", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#30", status: "running", process_key: "rp-30", issue_url: null, title: "t", delivery_label: null }],
+    user_tasks: [
+      { user_task_key: "ut-open", element_id: "wait-answer", kind_label: "PR review", subject_type: "pr", subject_key: "o/r#30", subject_url: null, question: null, process_key: "rp-30", created_at: "2025-01-01T00:00:00.000Z", updated_at: "2025-01-01T00:00:00.000Z" },
+    ],
+  });
+  const engine = {
+    searchUserTasks: () => Promise.resolve([]),
+    openUserTasks: () => Promise.reject(new Error("engine down")),
+  } as unknown as EngineClient;
+  await pollUserTasks(data, engine);
+  assertEquals((stores.user_tasks ?? []).map((r) => r.user_task_key), ["ut-open"]);
+});
+
 test("pollUserTasks (engine-first): pages through a large open set (no first-page truncation)", async () => {
   // Open escalations are normally few, but the sweep must page defensively so a large set is not silently
   // truncated to the first page. 150 open escalations across a 100-item page size → all 150 projected.
