@@ -5,7 +5,7 @@
 // shared provider (`engineHeaders`) — an unauthenticated engine fetch or an inline `authorization`
 // header is a bypass (use `engineFetch`, which does this for you).
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 
@@ -54,9 +54,10 @@ function files(p: string): string[] {
 test("engine auth is built only in app/engineAuth.ts (no per-call engine Authorization)", () => {
   const hits: string[] = [];
   for (const f of DIRS.flatMap(files)) {
-    const rel = relative(ROOT, join(ROOT, f));
+    // POSIX-normalise so the ALLOW set matches on Windows too (relative() yields `\` there).
+    const rel = relative(ROOT, join(ROOT, f)).split(sep).join("/");
     if (!rel.endsWith(".ts") || rel.endsWith(".test.ts") || ALLOW.has(rel)) continue;
-    hits.push(...engineAuthBypasses(rel, readFileSync(join(ROOT, rel), "utf8")));
+    hits.push(...engineAuthBypasses(rel, readFileSync(join(ROOT, f), "utf8")));
   }
   assertEquals(hits, []);
 });
