@@ -5112,6 +5112,9 @@ async function gatherHierarchyElementInstances(
   const instanceKeys = [rootKey];
   if (rest) {
     const descendants = await searchDescendantInstanceKeys(rest.base, rest.headers, rootKey);
+    // An incomplete walk (auth outage, transport error, guard cap) may have missed the furthest-active
+    // child, so a phase derived from it could regress the stored phase: fail so the caller keeps it.
+    if (!descendants.complete) throw new Error("descendant-instance walk incomplete");
     instanceKeys.push(...descendants.keys);
   }
   const all: Awaited<ReturnType<EngineClient["searchElementInstances"]>> = [];
