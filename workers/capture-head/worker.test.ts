@@ -91,7 +91,7 @@ test("capture-head: re-derives the agent-task workspace envelope at the PR head 
     assertEquals(out["io.nanobpm.agentTask.repository.url"], "https://github.com/o/r.git");
     assertEquals(out["io.nanobpm.agentTask.repository.ref"], "feat/gate-snapshot");
     assertEquals(out["io.nanobpm.agentTask.repository.baseRef"], "main");
-    assertEquals(out["io.nanobpm.agentTask.repository.sha"], "", "non-hex head clears any seeded pin");
+    assertEquals(out["io.nanobpm.agentTask.repository.sha"], "", "the sha pin is always cleared");
     // The harness-side mirror reads the head branch from the merged (seed-less) process vars.
     assertEquals(recoverBranchCreate({}, { ...vars, ...out }), "feat/gate-snapshot");
   }
@@ -114,10 +114,14 @@ test("capture-head: a fork PR (head in another repo, or unresolvable) is rejecte
   }
 });
 
-test("capture-head: refreshes the pinned sha to the round-entry head, overriding a SHA-bearing seed", async () => {
+test("capture-head: CLEARS the pinned sha (even with a valid entry head) so a later in-round pass sees pushed fixes", async () => {
   const head = "a".repeat(40);
   const handler = makeHandler({ readHead: async () => head, readRefs: async () => ({ headRef: "feat/x", baseRef: "main", headRepo: "o/r" }) });
   const vars = { prKey: "o/r#2", repo: "o/r", prNumber: 2, "io.nanobpm.agentTask": { repository: { ref: "feat/x", sha: "b".repeat(40) } } };
   const out: Record<string, unknown> = { ...(await handler(job(vars), {} as never)) };
-  assertEquals(out["io.nanobpm.agentTask.repository.sha"], head);
+  // The adversarial / findings-retry passes re-dispatch WITHOUT re-entering capture-head, so a pin to
+  // the entry head would check out the pre-push commit. The pin is cleared; the branch tip is cloned.
+  assertEquals(out["io.nanobpm.agentTask.repository.sha"], "");
+  assertEquals(out.roundEntryHead, head, "roundEntryHead stays the progress baseline");
+  assertEquals(out["io.nanobpm.agentTask.repository.ref"], "feat/x");
 });
