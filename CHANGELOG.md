@@ -1,3 +1,9 @@
+## [0.237.2](https://github.com/nanobpm/nano-workforce/compare/v0.237.1...v0.237.2) (2026-11-30)
+
+### Bug Fixes
+
+* **merge-loop:** act on a fix: answer at wait-merge-answer even when checks are hung ([#1130](https://github.com/nanobpm/nano-workforce/issues/1130)) ([0ccfd53](https://github.com/nanobpm/nano-workforce/commit/0ccfd53aaf0d3ef2ee6823efbe6d1ad80cba4683)), closes [#1129](https://github.com/nanobpm/nano-workforce/issues/1129)
+
 ## [0.237.1](https://github.com/nanobpm/nano-workforce/compare/v0.237.0...v0.237.1) (2026-11-29)
 
 ### Bug Fixes
