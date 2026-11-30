@@ -14,13 +14,15 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { questionFingerprint } from "../app/github.ts";
+import { reviewWaitReason } from "../app/reviewWait.ts";
 import handler, { makeAnswerEscalationHandler } from "../workers/answer-escalation/worker.ts";
 
-function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = []) {
+function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = [], merges: Record<string, unknown>[] = []) {
   const updates: { key: unknown; patch: Record<string, unknown> }[] = [];
   const prUpdates: { key: unknown; patch: Record<string, unknown> }[] = [];
   const adjudications: Record<string, unknown>[] = [];
   const completions: Record<string, unknown>[] = [];
+  const failMergeInsert = { armed: false };
   // Emulates ONLY the two guarded statements `recordAdjudication` issues via `data.open().exec` — the
   // generation-fenced conditional INSERT and the blank→known compare-and-set UPDATE — over the same
   // in-memory `adjudications`/`prRows` arrays the `table()` double reads. (The guard SQL itself is
@@ -70,10 +72,24 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       return { changed: 1 };
     }
     if (/UPDATE "pull_requests"/.test(sql)) {
-      // [updated_at, pr_key, ...guard]
-      const [updated_at, pr_key] = params;
+      // [status, updated_at, pr_key, ...guard]
+      const [status, updated_at, pr_key] = params;
       if (fenced && !generationAllows(params[params.length - 2], params[params.length - 1])) return { changed: 0 };
-      prUpdates.push({ key: pr_key, patch: { status: "converging", updated_at } });
+      prUpdates.push({ key: pr_key, patch: { status, updated_at } });
+      return { changed: 1 };
+    }
+    if (/^\s*INSERT INTO "merges"/.test(sql)) {
+      // [pr_key, outcome, method, detail, at, pr_key, expectedNewestId, ...guard]
+      const [pr_key, outcome, method, detail, at, , expectedNewestId] = params;
+      if (failMergeInsert.armed) {
+        failMergeInsert.armed = false;
+        throw new Error("audit insert failed");
+      }
+      if (fenced && !generationAllows(params[params.length - 2], params[params.length - 1])) return { changed: 0 };
+      // Emulate the compare-and-set on the newest audit row id.
+      const newestId = Math.max(0, ...merges.filter((r) => r.pr_key === pr_key).map((r) => Number(r.id)));
+      if (newestId !== expectedNewestId) return { changed: 0 };
+      merges.push({ id: merges.length + 1, pr_key, outcome, method, detail, at });
       return { changed: 1 };
     }
     throw new Error(`unexpected exec sql: ${sql}`);
@@ -81,7 +97,13 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
   const app = {
     data: {
       open() {
-        return { exec };
+        const query = async (sql: string, params: unknown[] = []) => {
+          if (/FROM "merges"/.test(sql)) return merges.filter((r) => r.pr_key === params[0]);
+          throw new Error(`unexpected query sql: ${sql}`);
+        };
+        // No rollback in this double — atomicity is validated against real SQLite in reviewWaitAudit.test.ts.
+        const src = { exec, query, tx: async <T,>(fn: (t: unknown) => Promise<T>) => fn(src) };
+        return src;
       },
       table(name: string, _key: string) {
         if (name === "pull_requests") {
@@ -91,6 +113,17 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
             },
             async update(key: unknown, patch: Record<string, unknown>) {
               prUpdates.push({ key, patch });
+            },
+          };
+        }
+        if (name === "merges") {
+          return {
+            async find(where: Record<string, unknown>) {
+              return merges.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v));
+            },
+            async insert(r: Record<string, unknown>) {
+              merges.push({ id: merges.length + 1, ...r });
+              return merges.length;
             },
           };
         }
@@ -133,7 +166,7 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       },
     },
   };
-  return { app, updates, prUpdates, adjudications, completions };
+  return { app, updates, prUpdates, adjudications, completions, merges, failMergeInsert };
 }
 
 test("retires the latest open escalation to answered with the submitted answer", async () => {
@@ -153,6 +186,91 @@ test("retires the latest open escalation to answered with the submitted answer",
   assertEquals(prUpdates[0].key, "o/r#1", "the PR keyed by prKey is updated");
   assertEquals(prUpdates[0].patch.status, "converging", "answered escalation returns the PR to converging");
   assertEquals(typeof prUpdates[0].patch.updated_at, "string", "updated_at is stamped");
+});
+
+test("a MERGE-context answer returns the PR to `merging`, not `converging` (#1129)", async () => {
+  const rows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+  const { app, prUpdates } = fakeApp(rows);
+  const job = { variables: { prKey: "o/r#1", answer: "fix: re-run the hung check", answerContext: "merge" } };
+  await handler(job as any, app as any);
+  assertEquals(prUpdates.length, 1);
+  assertEquals(prUpdates[0].patch.status, "merging", "a merge answer resumes the merge stage");
+});
+
+for (const [outcome, waiting] of [
+  ["review-requested", "waiting_review"],
+  ["human-assessment", "waiting_human_assessment(51c424c)"],
+] as const) {
+  test(`a MERGE-context answer closes an open ${outcome} audit wait so /status clears it (#1129 review)`, async () => {
+    const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome, detail: "[head 51c424c0000000]" }];
+    const rows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+    const { app } = fakeApp(rows, [], merges);
+    const toRows = () => merges.map((r) => ({ id: Number(r.id), outcome: String(r.outcome), detail: String(r.detail ?? "") }));
+    assertEquals(reviewWaitReason(toRows()), waiting);
+    await handler({ variables: { prKey: "o/r#1", answer: "fix: re-run it", answerContext: "merge" } } as any, app as any);
+    assertEquals(reviewWaitReason(toRows()), null, "the fix agent never runs under a stale wait reason");
+  });
+}
+
+test("a superseded merge answer never closes the replacement run's audit wait (#1129 review)", async () => {
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "review-requested", detail: "" }];
+  const prRows = [{ pr_key: "o/r#1", process_key: "pi-1" }];
+  const escRows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+  const { app } = fakeApp(escRows, prRows, merges);
+  // The ownership read passes, then a resubmit advances process_key before the writes land.
+  const origFind = app.data.table("escalations", "id").find;
+  let flipped = false;
+  const table = app.data.table.bind(app.data);
+  app.data.table = ((name: string, key: string) => {
+    const t = table(name, key);
+    if (name === "escalations" && !flipped) {
+      return { ...t, async find(w: Record<string, unknown>) { const r = await origFind(w); if (w.status === "open") { flipped = true; prRows[0].process_key = "pi-2"; } return r; } };
+    }
+    return t;
+  }) as typeof app.data.table;
+  await handler({ processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "fix: x", answerContext: "merge", escalationId: 7 } } as any, app as any);
+  assertEquals(merges.length, 1, "the replacement run's wait is left open");
+});
+
+test("a redelivered merge answer recovers audit cleanup that failed after retirement (#1129 review)", async () => {
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "human-assessment", detail: "[head 51c424c0000000]", at: "2000-01-01T00:00:00.000Z" }];
+  const escRows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+  const { app, failMergeInsert } = fakeApp(escRows, [{ pr_key: "o/r#1", process_key: "pi-1" }], merges);
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "fix: x", answerContext: "merge", escalationId: 7 } };
+  failMergeInsert.armed = true;
+  let threw = false;
+  try {
+    await handler(job as any, app as any);
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(escRows[0].status, "answered", "retirement landed before the failure");
+  await handler(job as any, app as any);
+  const toRows = () => merges.map((r) => ({ id: Number(r.id), outcome: String(r.outcome), detail: String(r.detail ?? "") }));
+  assertEquals(reviewWaitReason(toRows()), null, "redelivery closes the wait");
+});
+
+test("a delayed duplicate of an old merge answer never closes a NEWER review wait (#1129 review)", async () => {
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "human-assessment", detail: "", at: "2000-01-01T00:00:00.000Z" }];
+  const escRows: Record<string, unknown>[] = [{ id: 7, pr_key: "o/r#1", status: "open", question: "CI hung" }];
+  const { app } = fakeApp(escRows, [{ pr_key: "o/r#1", process_key: "pi-1" }], merges);
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "fix: x", answerContext: "merge", escalationId: 7 } };
+  await handler(job as any, app as any);
+  assertEquals(merges.length, 2, "the original wait is closed");
+  // The same run later opens a newer wait, then the old answer is redelivered.
+  merges.push({ id: 3, pr_key: "o/r#1", outcome: "review-requested", detail: "", at: "2999-01-01T00:00:00.000Z" });
+  await handler(job as any, app as any);
+  assertEquals(merges.length, 3, "the newer live wait stays open");
+  const toRows = () => merges.map((r) => ({ id: Number(r.id), outcome: String(r.outcome), detail: String(r.detail ?? "") }));
+  assertEquals(reviewWaitReason(toRows()), "waiting_review");
+});
+
+test("a CONVERGENCE answer leaves the merge audit untouched (#1129 review)", async () => {
+  const merges: Record<string, unknown>[] = [{ id: 1, pr_key: "o/r#1", outcome: "review-requested", detail: "" }];
+  const { app } = fakeApp([{ id: 7, pr_key: "o/r#1", status: "open", question: "Q" }], [], merges);
+  await handler({ variables: { prKey: "o/r#1", answer: "A", answerContext: "convergence" } } as any, app as any);
+  assertEquals(merges.length, 1);
 });
 
 test("retires ALL open rows: newest answered, any duplicate open rows marked stale", async () => {
@@ -437,7 +555,7 @@ test("a MERGE-loop answer is NOT recorded as a convergence adjudication (#806 re
   await handler(job as any, app as any);
   assertEquals(adjudications.length, 0, "a merge-context answer never contaminates the convergence adjudication memory");
   assertEquals(updates[0].patch.status, "answered", "the escalation row is still reconciled");
-  assertEquals(prUpdates[0].patch.status, "converging", "the PR row is still moved off `escalated`");
+  assertEquals(prUpdates[0].patch.status, "merging", "the PR row is still moved off `escalated`");
 });
 
 test("an absent answerContext (legacy) is NOT recorded as a convergence adjudication (#806 review)", async () => {
@@ -460,7 +578,8 @@ test("records the adjudication BEFORE the escalation row transitions off `open` 
   const app = {
     data: {
       open() {
-        return {
+        const src = {
+          tx: async <T,>(fn: (t: unknown) => Promise<T>) => fn(src),
           async exec(sql: string, params: unknown[] = []) {
             if (/^\s*INSERT INTO "pr_adjudications"/.test(sql)) {
               order.push("adjudication");
@@ -478,6 +597,7 @@ test("records the adjudication BEFORE the escalation row transitions off `open` 
             return { changed: 0 };
           },
         };
+        return src;
       },
       table(name: string) {
         if (name === "pull_requests") return { async find() { return []; } };

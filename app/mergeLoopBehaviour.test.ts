@@ -1549,3 +1549,112 @@ for (const [jobType, mergeState, failingChecks, failingChecksList, status] of [
     assert(!prompts[0].includes("Operator custom instructions"), "absent instructions must not append the block");
   });
 }
+
+// ---------------------------------------------------------------------------
+// Operator `fix:` answers at wait-merge-answer (#1129)
+// ---------------------------------------------------------------------------
+
+/** Escalate on a merge stall whose required check is still PENDING (hung) — no failing check. */
+async function bootHungCheckEscalation(responses: Record<string, Responder | null> = {}): Promise<WasmEngineClient> {
+  const engine = await boot({
+    vars: { mergeStallMax: 0 },
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "waiting", failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 1 },
+      ...responses,
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  return engine;
+}
+
+test("a `fix:` answer with a hung (pending, not failing) check dispatches a fix-ci round carrying the answer (#1129)", async () => {
+  const fixJobs: Record<string, unknown>[] = [];
+  const engine = await bootHungCheckEscalation({
+    "senior:fix-ci": (job) => {
+      fixJobs.push(job.variables);
+      return { status: "fixed" };
+    },
+  });
+  const answer = "fix: the test suite hangs on Node 22 — close the leaked server handle in teardown";
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer });
+  assertEquals(fixJobs.length, 1, "a fix answer must dispatch exactly one fix-ci agent round");
+  assertStringIncludes(String(fixJobs[0].appendPrompt), answer);
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("wait-mergeable")
+    .hasCompletedElements("record-merge-answer", "fix-ci", "arm-merge")
+    .hasVariable("ciFixRound", 1);
+  // The operator's instructions are one-shot: re-arming clears them so a later automatic CI-fix
+  // round never replays a stale answer.
+  assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null);
+});
+
+test("a `Fix` answer is recognised case-insensitively and with leading whitespace (#1129)", async () => {
+  const fixJobs: Record<string, unknown>[] = [];
+  const engine = await bootHungCheckEscalation({
+    "senior:fix-ci": (job) => {
+      fixJobs.push(job.variables);
+      return { status: "fixed" };
+    },
+  });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "  Fix the hung build job" });
+  assertEquals(fixJobs.length, 1);
+  assertStringIncludes(String(fixJobs[0].appendPrompt), "Fix the hung build job");
+});
+
+for (const answer of ["retry", "accept", "fixed it upstream, retry"]) {
+  test(`a non-fix answer (${JSON.stringify(answer)}) keeps today's behaviour: re-arm, no agent (#1129)`, async () => {
+    let fixRuns = 0;
+    const engine = await bootHungCheckEscalation({
+      "senior:fix-ci": () => {
+        fixRuns++;
+        return { status: "fixed" };
+      },
+    });
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer });
+    assertEquals(fixRuns, 0);
+    assertThatInstance(engine, byProcessId("merge-loop"))
+      .isActive()
+      .hasActiveElement("wait-mergeable")
+      .hasCompletedElements("record-merge-answer", "arm-merge")
+      .hasVariable("ciFixRound", 0);
+  });
+}
+
+test("a blocked operator fix that pushed nothing reconciles and clears the one-shot instructions (#1129 review)", async () => {
+  const engine = await bootHungCheckEscalation({
+    "senior:fix-ci": () => ({ status: "blocked", pushed: false }),
+  });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: kill the hung job" });
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("wait-mergeable")
+    .hasCompletedElements("fix-ci", "ci-reconcile");
+  assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null, "a later automatic round must not replay the answer");
+});
+
+test("an operator fix answer resets a stale ciBlockedReconciled so a blocked attempt reconciles, not re-escalates (#1129 review)", async () => {
+  // An automatic CI episode reconciles once, then escalates on its second blocked result — leaving
+  // ciBlockedReconciled=true at wait-merge-answer. The operator's fix attempt must get its own reconcile.
+  let reconciles = 0;
+  const engine = await boot({
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "blocked", failingChecks: 1, failingChecksList: "build" },
+      "senior:fix-ci": () => ({ status: "blocked", pushed: false }),
+      "pr.arm-merge": () => {
+        reconciles++;
+        return {};
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  for (let i = 0; i < 6 && !completedElementIds(engine).has("merge-esc-attempt"); i++) {
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  }
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const before = reconciles;
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: kill the hung job" });
+  assertEquals(reconciles > before, true, "the operator's blocked attempt reconciles against ground truth first");
+});

@@ -20,6 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { runGh, useGh } from "../../app/github.ts";
+import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -243,31 +244,66 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // predicate as the adjudication writes (one guard, no second implementation): it applies only while
     // the PR's current `process_key` still matches this job's generation, so a superseded worker touches
     // nothing. Fails open when `jobProcessKey` is undefined, exactly like the gate above.
-    const db = app.data.open();
     const guard = generationGuard(prKey, jobProcessKey);
-    const res = await db.exec(
-      `UPDATE "escalations" SET "answer" = ?, "status" = 'answered', "answered_at" = ? WHERE "id" = ? AND "status" = 'open' AND ${guard.sql}`,
-      [answer ?? null, ts, target.id, ...guard.params],
-    );
-    retiredNow = (res?.changed ?? 0) > 0;
-    // Mark any OTHER still-open row `stale` (a `pr.persist-escalation` retry can leave more than one
-    // open for the same question). We retire every open row except the one we just answered so a phantom
-    // `activePrs` never keeps deriving while the PR is `escalated`.
-    for (const dup of open) {
-      if (dup.id === target.id) continue;
-      await db.exec(
-        `UPDATE "escalations" SET "status" = 'stale' WHERE "id" = ? AND ${guard.sql}`,
-        [dup.id, ...guard.params],
+    const isMerge = nonBlank(job.variables.answerContext) === "merge";
+    // ONE transaction (issue #1129 review — atomicity): retiring the escalation, staling duplicates,
+    // moving the PR status and (for a merge answer) closing the audit wait commit together or not at
+    // all, so a failure mid-way can never leave the escalation answered with a stale status/wait. A
+    // redelivery after a rollback re-finds the still-open row and redoes the whole unit.
+    retiredNow = await app.data.open().tx(async (db) => {
+      const res = await db.exec(
+        `UPDATE "escalations" SET "answer" = ?, "status" = 'answered', "answered_at" = ? WHERE "id" = ? AND "status" = 'open' AND ${guard.sql}`,
+        [answer ?? null, ts, target.id, ...guard.params],
       );
+      if ((res?.changed ?? 0) === 0) return false;
+      // Mark any OTHER still-open row `stale` (a `pr.persist-escalation` retry can leave more than one
+      // open for the same question). We retire every open row except the one we just answered so a phantom
+      // `activePrs` never keeps deriving while the PR is `escalated`.
+      for (const dup of open) {
+        if (dup.id === target.id) continue;
+        await db.exec(
+          `UPDATE "escalations" SET "status" = 'stale' WHERE "id" = ? AND ${guard.sql}`,
+          [dup.id, ...guard.params],
+        );
+      }
+      // Move the PR off `status="escalated"` back to
+      // `"converging"` now that the question is answered. Without this the row stays `escalated` (with
+      // a now-null derived `openEscalation`) until the re-entered round's `persist-round` runs — a
+      // `/status` inconsistency and a divergence from the merge path both loops are meant to share.
+      // A MERGE-loop answer returns the PR to the merge stage (`merging`), not `converging`: an
+      // operator `fix:` answer routes straight into the CI-fix subprocess without passing `arm-merge`,
+      // and the job-activation poller keys the stage's job type off this status (issue #1129 review).
+      // A non-fix merge answer re-arms, and `pr.arm-merge` then writes `waiting_merge` as before.
+      const resumedStatus = isMerge ? "merging" : "converging";
+      await db.exec(
+        `UPDATE "pull_requests" SET "status" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${guard.sql}`,
+        [resumedStatus, ts, prKey, ...guard.params],
+      );
+      if (isMerge) {
+        await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", ts, guard, undefined, db);
+      }
+      return true;
+    });
+  }
+  // A merge answer moves past whatever wait raised the escalation (a review request or a human
+  // assessment). A `fix:` answer skips `arm-merge`, so close the audit wait here too — the ONE shared
+  // writer — or /status keeps reporting `waiting_review`/`waiting_human_assessment` while the fix agent
+  // runs (issue #1129 review). Runs when THIS delivery retired the escalation OR on a redelivery of the
+  // SAME answer to the exact `escalationId` after a crash between retirement and this cleanup (so a
+  // failed cleanup is recovered, not skipped). The insert itself is generation-fenced atomically, so a
+  // superseded worker never closes a replacement run's wait.
+  if (nonBlank(job.variables.answerContext) === "merge") {
+    // On a redelivery, bind the cleanup to the ORIGINAL answer's `answered_at`: only a wait opened at or
+    // before that answer is the one it ended. A delayed duplicate arriving after the run opened a NEWER
+    // wait must leave that live wait open (issue #1129 review).
+    const retried =
+      retiredNow || escalationId == null
+        ? undefined
+        : (await escs.find({ pr_key: prKey })).find((e) => e.id === escalationId && e.status === "answered" && (e.answer ?? undefined) === (answer ?? undefined));
+    const cutoff = typeof retried?.answered_at === "string" ? retried.answered_at : undefined;
+    if (!retiredNow && cutoff !== undefined) {
+      await endOpenMergeAuditWait(app.data, prKey, "answer-escalation", "merge escalation answered; wait ended", new Date().toISOString(), generationGuard(prKey, jobProcessKey), cutoff);
     }
-    // Move the PR off `status="escalated"` back to
-    // `"converging"` now that the question is answered. Without this the row stays `escalated` (with
-    // a now-null derived `openEscalation`) until the re-entered round's `persist-round` runs — a
-    // `/status` inconsistency and a divergence from the merge path both loops are meant to share.
-    await db.exec(
-      `UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE "pr_key" = ? AND ${guard.sql}`,
-      [ts, prKey, ...guard.params],
-    );
   }
   if (!isConvergence) return {};
   // A SCOPE escalation answered by anything other than the operator is not an operator decision: post
