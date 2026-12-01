@@ -7,7 +7,7 @@
 // derived, and malformed intake fails loudly at submit.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "./featureReadiness.ts";
+import { blockedOnWithIssueDependencies, mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "./featureReadiness.ts";
 
 const ENV = { NANO_READINESS_POLL_TIMEOUT: "PT30M", NANO_READINESS_POLL_EVERY_MS: "15000" } as Record<string, string | undefined>;
 
@@ -197,4 +197,17 @@ test("mergeBlockedOn + parseFeatureReadiness: issue-body prerequisites desugar t
   );
   assertEquals(mergeBlockedOn(undefined, []), undefined);
   assertEquals(mergeBlockedOn("bad", ["o/r#1"]), "bad");
+});
+
+test("issue #1147: bold dependency labels parse with the colon inside or outside the bold marker", () => {
+  for (const body of ["**Depends on:** #12", "- **Blocked by:** #12", "**Depends on**: #12", "* **Depends-on:** o/r#12"]) {
+    assertEquals(parseIssueDependencies(body, "o/r", "o/r#1"), ["o/r#12"], body);
+  }
+});
+
+test("issue #1147: blockedOnWithIssueDependencies merges the issue body's prerequisites (shared HTTP + MCP admission)", async () => {
+  const issue = { repo: "o/r", number: 1, planKey: "o/r#1" };
+  assertEquals(await blockedOnWithIssueDependencies(["x/y#3"], issue, "", async () => "Depends on #12"), ["x/y#3", "o/r#12"]);
+  assertEquals(await blockedOnWithIssueDependencies(undefined, issue, "", async () => null), undefined);
+  assertEquals(await blockedOnWithIssueDependencies(["x/y#3"], issue, "", () => Promise.reject(new Error("down"))), ["x/y#3"]);
 });

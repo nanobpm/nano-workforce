@@ -186,6 +186,28 @@ test("issue #1147: a feature parked in its readiness preflight reports what it i
   assertEquals(after.body.settings.blockedOn, ["nanobpm/nano-bpm#2005", "<redacted>"]);
 });
 
+test("issue #1147: a partially completed preflight reports only the probes still unmet", async () => {
+  const a = { kind: "command", target: "gh api repos/o/a/issues/1 --jq .state", match: { stdoutIncludes: "closed" } };
+  const b = { kind: "command", target: "gh api repos/o/b/issues/2 --jq .state", match: { stdoutIncludes: "closed" } };
+  const app = memApp(
+    { feature_runs: [feature()] },
+    PKS,
+    [
+      { name: "readinessProbes", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify([a, b]) },
+      // A's MI child completed (its scope is no longer active); B's child is still parked.
+      { name: "probe", processInstanceKey: "proc-f", scopeKey: "child-a", value: JSON.stringify(a) },
+      { name: "probe", processInstanceKey: "proc-f", scopeKey: "child-b", value: JSON.stringify(b) },
+    ],
+    [
+      { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "body" },
+      { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "child-b" },
+    ],
+  );
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.waitingOn, ["o/b#2"]);
+  assertEquals(res.body.settings.blockedOn, ["o/a#1", "o/b#2"]);
+});
+
 test("a converging feature carries its convergence-loop PR as a child, worker/lease and both instance keys", async () => {
   const app = memApp(
     { feature_runs: [feature({ status: "converging", pr_key: "o/r#9" })], pull_requests: [pr()] },

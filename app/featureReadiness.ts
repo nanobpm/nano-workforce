@@ -21,6 +21,7 @@
 //
 // The derivation is pure (no I/O, no engine) so it is trivially unit-testable — the seam
 // `startFeature` calls at submit to seed the gate.
+import { fetchIssueBody } from "./github.ts";
 import { parseIssue } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import {
@@ -182,10 +183,10 @@ export function parseFeatureReadiness(
 }
 
 /** A dependency line in an issue body: `Depends on #12`, `Depends-on: owner/repo#12, #13`,
- * `Blocked by #12` (optionally bulleted). Only a line that STARTS with the keyword counts, and only the
+ * `Blocked by #12` (optionally bulleted; a bold label may put the colon inside or outside the `**`). Only a line that STARTS with the keyword counts, and only the
  * issue refs immediately following it — prose that merely mentions "depends on" mid-sentence is not a
  * declared dependency. */
-const DEPENDENCY_LINE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:depends[-\s]?on|blocked[-\s]?by)(?:\*\*)?\s*:?\s*(.+)$/i;
+const DEPENDENCY_LINE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:depends[-\s]?on|blocked[-\s]?by)(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$/i;
 
 /** Extract the `owner/repo#N` handles an issue body declares as prerequisites (issue #1147). A bare
  * `#N` resolves against `repo` (the issue's own repo); a GitHub issue/PR URL is accepted too. The
@@ -221,4 +222,18 @@ export function mergeBlockedOn(explicit: unknown, fromBody: readonly string[]): 
   const seen = new Set(merged.map((h) => (typeof h === "string" ? h.trim() : h)));
   for (const h of fromBody) if (!seen.has(h)) merged.push(h);
   return merged;
+}
+
+/** The ONE shared feature-admission step that folds an issue's declared prerequisites into the intake
+ * `blockedOn` (issue #1147) — used by BOTH the HTTP operation and the `start_feature` MCP worker, so no
+ * entry point can dispatch past a `Depends on #N` line. Best-effort read: a fetch failure gates on the
+ * explicit intake only (never blocks the start). `fetchBody` is injectable for tests. */
+export async function blockedOnWithIssueDependencies(
+  explicit: unknown,
+  issue: { repo: string; number: number; planKey: string },
+  token: string,
+  fetchBody: (repo: string, number: number, token: string) => Promise<string | null> = fetchIssueBody,
+): Promise<unknown> {
+  const body = await fetchBody(issue.repo, issue.number, token).catch(() => null);
+  return mergeBlockedOn(explicit, parseIssueDependencies(body, issue.repo, issue.planKey));
 }

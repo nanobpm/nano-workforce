@@ -20,8 +20,8 @@ import {
 } from "../app/effectiveSettings.ts";
 import { startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
-import { type FeatureReadiness, mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "../app/featureReadiness.ts";
-import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueBody } from "../app/github.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
 import {
   admitPlan,
   DefaultBaseNotConfirmedError,
@@ -197,16 +197,16 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // the `blockedOn` gate, so the run PARKS until they close/merge instead of dispatching an agent that
   // finds them missing from the base branch and escalates. Best-effort read: a fetch failure gates on
   // the explicit intake only (never blocks the start).
-  const issueDeps = parseIssueDependencies(
-    await fetchIssueBody(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
-    parsed.repo,
-    parsed.planKey,
+  const blockedOn = await blockedOnWithIssueDependencies(
+    "blockedOn" in body ? body.blockedOn : undefined,
+    parsed,
+    process.env.GITHUB_TOKEN ?? "",
   );
   let readiness: FeatureReadiness;
   try {
     readiness = parseFeatureReadiness({
       readiness: "readiness" in body ? body.readiness : undefined,
-      blockedOn: mergeBlockedOn("blockedOn" in body ? body.blockedOn : undefined, issueDeps),
+      blockedOn,
       consumerPackage: "consumerPackage" in body ? body.consumerPackage : undefined,
     });
   } catch (err) {
@@ -276,7 +276,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     hasCustomInstructions: typeof customInstructions === "string" && customInstructions.trim() !== "",
     readinessProbes: readiness.probes.length,
-    issueDependencies: issueDeps,
+    blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
   });

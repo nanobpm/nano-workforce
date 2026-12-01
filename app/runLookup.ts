@@ -109,15 +109,30 @@ async function readRootVar(engine: Engine | undefined, processKey: string | null
 /** The feature preflight subprocess (feature.bpmn) a gated run parks in until every readiness probe is green. */
 const FEATURE_PREFLIGHT_ELEMENT = "readiness-preflight";
 
-/** Whether the feature instance is currently parked in its readiness preflight (best-effort: false
- *  when the engine cannot answer). */
-async function parkedInPreflight(engine: Engine | undefined, processKey: string | null): Promise<boolean> {
-  if (!engine?.searchElementInstances || !processKey) return false;
+/** The probes a feature parked in its readiness preflight is STILL waiting on, or null when it is not
+ *  parked (best-effort: null when the engine cannot answer). The preflight is a multi-instance
+ *  subprocess with one child per probe (`inputElement="probe"`); a child whose probe went green has
+ *  completed, so only the probes scoped to a still-ACTIVE preflight instance are unmet. When the engine
+ *  exposes no per-child `probe` variable, fall back to the full configured list. */
+async function unmetPreflightProbes(engine: Engine | undefined, processKey: string | null, probes: unknown): Promise<unknown[] | null> {
+  if (!engine?.searchElementInstances || !processKey || !Array.isArray(probes)) return null;
   try {
     const rows = await engine.searchElementInstances({ processInstanceKey: processKey, elementId: FEATURE_PREFLIGHT_ELEMENT, state: "ACTIVE" });
-    return rows.some((r) => r.elementId === FEATURE_PREFLIGHT_ELEMENT);
+    const active = new Set(rows.filter((r) => r.elementId === FEATURE_PREFLIGHT_ELEMENT).map((r) => String(r.elementInstanceKey)));
+    if (active.size === 0) return null;
+    const scoped = await engine.searchVariables({ processInstanceKey: processKey, name: "probe" }).catch(() => []);
+    const unmet: unknown[] = [];
+    for (const v of scoped) {
+      if (v.name !== "probe" || !active.has(String(v.scopeKey))) continue;
+      try {
+        unmet.push(JSON.parse(v.value));
+      } catch {
+        // an unreadable probe variable is skipped; the full-list fallback below still applies
+      }
+    }
+    return unmet.length > 0 ? unmet : probes;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -322,7 +337,8 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     const status = await effectiveStatus(data, feature.derived_status, feature.process_key);
     const probes = await readRootVar(engine, feature.process_key, "readinessProbes");
     const blockedOn = blockedOnOf(probes);
-    const waitingOn = blockedOn && blockedOn.length > 0 && (await parkedInPreflight(engine, feature.process_key)) ? blockedOn : null;
+    const unmet = blockedOn && blockedOn.length > 0 ? await unmetPreflightProbes(engine, feature.process_key, probes) : null;
+    const waitingOn = unmet ? blockedOnOf(unmet) : null;
     const { children, child, delegating, terminalBasis, rolledStatus, terminal } = await featureRollup(data, engine, feature);
     const topStatus = rolledStatus ?? status;
     // Stage derives from the SAME rolled-up basis as `terminal` (a lagging feature row must not read

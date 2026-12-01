@@ -24,7 +24,7 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type StartFeatureResult, startFeature } from "./feature.ts";
 import { resolveFeatureFlags } from "./featureFlags.ts";
-import { type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
 import { admitPlan, parseIssue, startPlan } from "./plan.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "./service.ts";
 
@@ -92,11 +92,13 @@ export async function admitFeatureTool(
   const confirmDefaultBase = optionalBool(variables, "confirmDefaultBase", tool) === true;
   // The intake readiness gate desugars `blockedOn` (+ `consumerPackage`) exactly as the API door
   // does; a malformed gate throws here (→ incident) rather than wedging the preflight at runtime.
+  // Issue #1147: the issue's own `Depends on #N` lines join the gate through the SAME shared admission
+  // step the HTTP door uses, so an MCP start parks on them too.
+  const token = process.env.GITHUB_TOKEN ?? "";
   const readiness: FeatureReadiness = parseFeatureReadiness({
-    blockedOn: optionalStringList(variables, "blockedOn", tool),
+    blockedOn: await blockedOnWithIssueDependencies(optionalStringList(variables, "blockedOn", tool), parsed, token),
     consumerPackage: variables.consumerPackage,
   });
-  const token = process.env.GITHUB_TOKEN ?? "";
   const normalizedBase = await admitPlan(data, parsed.repo, baseBranch, token, {
     allowSharedBase,
     confirmDefaultBase,
