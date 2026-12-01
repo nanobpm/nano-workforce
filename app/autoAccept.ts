@@ -216,14 +216,14 @@ export function autoAcceptComment(args: { prKey: string; head: string; followUpU
 
 const keyLocks = new Map<string, Promise<unknown>>();
 
-/** Run `fn` exclusively per `key` within this process: overlapping callers for the same key queue
- *  behind each other (a rejection releases the lock for the next caller). Used to serialize the
- *  read→classify→effects sequence of an acceptance per (PR, head), and policy init with admission. */
 /** The ONE lock key every write of a (PR, head)'s auto-accept decision serializes on. */
 export function autoAcceptLockKey(prKey: string, head: string): string {
   return `auto-accept:${prKey}@${head}`;
 }
 
+/** Run `fn` exclusively per `key` within this process: overlapping callers for the same key queue
+ *  behind each other (a rejection releases the lock for the next caller). Used to serialize the
+ *  read→classify→effects sequence of an acceptance per (PR, head), and policy init with admission. */
 export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = keyLocks.get(key) ?? Promise.resolve();
   const run = prev.then(fn, fn);
