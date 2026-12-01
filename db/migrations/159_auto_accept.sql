@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS auto_accept_decisions (
   comment_posted INTEGER NOT NULL DEFAULT 0,
   dispatched_at  TEXT,            -- when the follow-up run was started (after the PR merged)
   dispatch_attempts INTEGER NOT NULL DEFAULT 0, -- failed follow-up start attempts
-  dispatch_error TEXT,            -- last start error once attempts hit the bound (parked; no more retries)
+  dispatch_error TEXT,            -- last start error (kept for visibility; the row keeps retrying with backoff)
+  dispatch_last_attempt_at TEXT,  -- when the last failed start happened (drives the retry backoff)
   created_at     TEXT NOT NULL,
   PRIMARY KEY (pr_key, head_sha)
 );

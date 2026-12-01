@@ -14,7 +14,9 @@ import {
   classifyResidualFindings,
   followUpIssue,
   parseAutoAcceptAfterRounds,
-  MAX_FOLLOWUP_DISPATCH_ATTEMPTS,
+  clearAutoAcceptPolicy,
+  followUpBackoffMs,
+  markerScanSince,
   pollAutoAcceptFollowUps,
   readAutoAcceptDecision,
   readAutoAcceptPolicy,
@@ -254,7 +256,7 @@ test("#1133 applyAutoAccept: a crash after createIssue does not file a second fo
   });
 });
 
-test("#1133 follow-up dispatch: failures are logged and parked after a bounded number of attempts", async () => {
+test("#1133 follow-up dispatch: failures back off but are NEVER parked — an outage of any length recovers", async () => {
   await withData(async (data) => {
     const { gh } = fakeGithub();
     await seedPr(data);
@@ -262,18 +264,123 @@ test("#1133 follow-up dispatch: failures are logged and parked after a bounded n
     await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
     const logs: string[] = [];
     let tries = 0;
+    let down = true;
     const deps = {
       async start() {
         tries++;
-        throw new Error("boom");
+        if (down) throw new Error("boom");
       },
       log: (m: string) => logs.push(m),
     };
-    for (let i = 0; i < MAX_FOLLOWUP_DISPATCH_ATTEMPTS + 3; i++) assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
-    assertEquals(tries, MAX_FOLLOWUP_DISPATCH_ATTEMPTS);
-    assertEquals(logs.length, MAX_FOLLOWUP_DISPATCH_ATTEMPTS);
+    let t = Date.parse("2026-01-01T00:00:00Z");
+    for (let i = 0; i < 12; i++) {
+      assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t)), 0);
+      // A pass inside the backoff window does not retry.
+      assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t + 1000)), 0);
+      t += followUpBackoffMs(i + 1);
+    }
+    assertEquals(tries, 12);
     assertStringIncludes(logs[0], "boom");
     const row = data.source().db.all<{ dispatch_error: string | null }>("SELECT dispatch_error FROM auto_accept_decisions")[0];
     assertEquals(row.dispatch_error, "boom");
+    down = false;
+    assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t)), 1);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t + 10 * 3_600_000)), 0);
+  });
+});
+
+test("#1133 followUpBackoffMs: exponential from one minute, capped at an hour", () => {
+  assertEquals([0, 1, 2, 3].map(followUpBackoffMs), [0, 60_000, 120_000, 240_000]);
+  assertEquals(followUpBackoffMs(50), 3_600_000);
+});
+
+test("#1133 classifier: security PARAPHRASES that name no attack still escalate (sensitive-surface net)", () => {
+  for (const f of [
+    "The password is written to the public log",
+    "Unauthenticated users can read other customers' records",
+    "The API key is printed in plaintext",
+    "Any user can delete another user's project (missing permission check)",
+    "Session cookies are not invalidated on logout",
+    "PII is stored unencrypted",
+    "Tenant A can see tenant B's jobs (cross-tenant)",
+  ]) {
+    const c = classifyResidualFindings({ ...base, findings: `${BENIGN}\n${f}` });
+    assertEquals([c.decision, c.category], ["escalate", "security"], f);
+  }
+});
+
+test("#1133 applyAutoAccept: a PENDING accept (comment not posted) is re-classified on redelivery and downgraded when unsafe", async () => {
+  for (const change of [
+    { failingChecks: 1 },
+    { issueTexts: ["nano-scope-in: docs wording"], findings: `${BENIGN}\ndocs wording` },
+    { findings: `${BENIGN}\nthe password is logged` },
+    { issueTextsUnreadable: true },
+  ]) {
+    await withData(async (data) => {
+      await seedPr(data);
+      const { gh, calls } = fakeGithub();
+      const failingComment: AutoAcceptGithub = {
+        ...gh,
+        async comment() {
+          throw new Error("comment failed");
+        },
+      };
+      await applyAutoAccept(data, failingComment, ctx).then(
+        () => assert(false, "expected failure"),
+        () => undefined,
+      );
+      assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD)?.decision, "accept");
+      const out = await applyAutoAccept(data, gh, { ...ctx, ...change });
+      assertEquals(out.decision, "escalate", JSON.stringify(change));
+      assertEquals(calls.comments.length, 0);
+      const row = readAutoAcceptDecision(data, "o/r#7", HEAD);
+      assertEquals([row?.decision, row?.followup_issue], ["escalate", "o/r#901"]);
+      assertEquals((await data.table("merges", "id").find({ pr_key: "o/r#7", outcome: "assessment-accepted" })).length, 0);
+      // A later safe re-accept reuses the recorded follow-up — no second issue.
+      const again = await applyAutoAccept(data, gh, ctx);
+      assertEquals([again.decision, again.followUpUrl, calls.issues.length], ["accept", "https://github.com/o/r/issues/901", 1]);
+    });
+  }
+});
+
+test("#1133 applyAutoAccept: a FULLY APPLIED accept is final (redelivery does not re-classify)", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh } = fakeGithub();
+    await applyAutoAccept(data, gh, ctx);
+    const out = await applyAutoAccept(data, gh, { ...ctx, failingChecks: 1 });
+    assertEquals(out.decision, "accept");
+  });
+});
+
+test("#1133 applyAutoAccept: the follow-up marker scan is bounded by the decision time and a failed scan fails closed", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    const seen: string[] = [];
+    const failing: AutoAcceptGithub = {
+      ...gh,
+      async findIssueByMarker(_repo, _marker, since) {
+        seen.push(since);
+        throw new Error("cannot establish absence");
+      },
+    };
+    await applyAutoAccept(data, failing, ctx).then(
+      () => assert(false, "expected failure"),
+      () => undefined,
+    );
+    assertEquals(calls.issues.length, 0);
+    const created = readAutoAcceptDecision(data, "o/r#7", HEAD)?.created_at;
+    assertEquals(seen, [markerScanSince(created)]);
+    assert(Date.parse(seen[0]) < Date.parse(String(created)));
+  });
+  assertEquals(markerScanSince(null), "1970-01-01T00:00:00.000Z");
+});
+
+test("#1133 clearAutoAcceptPolicy: a cleared subject falls back to no per-run override", async () => {
+  await withData(async (data) => {
+    setAutoAcceptPolicy(data, "o/r#5", 3);
+    await clearAutoAcceptPolicy(data, "o/r#5");
+    assertEquals(readAutoAcceptPolicy(data, ["o/r#5"]), null);
   });
 });

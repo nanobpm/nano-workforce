@@ -76,6 +76,7 @@ import {
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
+import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import {
@@ -85,6 +86,7 @@ import {
   isTrustedAuthor,
   type OperatorFeedbackItem,
   parseClosingIssueNumbers,
+  parseLinkedIssueNumbers,
   renderOperatorFeedbackBrief,
   runStartOnIssue,
   toFeedbackReview,
@@ -378,6 +380,28 @@ export function makeHandler(deps: {
   };
 }
 
+/** The run's durable lineage root (`pull_requests.root_request_key`), or null when absent/unreadable. */
+function readRootRequestKey(data: Parameters<AppJobHandler<In, Out>>[1]["data"], prKey: string): string | null {
+  try {
+    const row = data.source().db.all<{ root_request_key: string | null }>("SELECT root_request_key FROM pull_requests WHERE pr_key = ?", [prKey])[0];
+    return row?.root_request_key ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Pure: the issues whose auto-accept policy and `nano-scope-in:` lines govern a PR — the lineage root
+ *  issue (when it is an issue key) plus every issue the PR text links (closing, `Refs`, `Part of`). */
+export function autoAcceptIssueKeys(args: { repo: string; rootRequestKey: string | null; prText: string | null }): Array<{ repo: string; number: number }> {
+  const out = new Map<string, { repo: string; number: number }>();
+  const root = args.rootRequestKey ? parseIssue(args.rootRequestKey) : null;
+  if (root) out.set(`${root.repo.toLowerCase()}#${root.number}`, { repo: root.repo, number: root.number });
+  for (const n of args.prText ? parseLinkedIssueNumbers(args.prText, args.repo) : []) {
+    out.set(`${args.repo.toLowerCase()}#${n}`, { repo: args.repo, number: n });
+  }
+  return [...out.values()];
+}
+
 export type AutoAcceptRunner = (
   app: Parameters<AppJobHandler<In, Out>>[1],
   args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
@@ -389,8 +413,15 @@ export type AutoAcceptRunner = (
 export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   const token = process.env.GITHUB_TOKEN ?? "";
   const meta = await fetchPrMeta(args.repo, args.prNumber, token);
-  const closing = meta ? parseClosingIssueNumbers(`${meta.title ?? ""}\n${meta.body}`, args.repo) : [];
-  const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...closing.map((n) => `${args.repo}#${n}`)]);
+  // ONE issue set drives both the policy lookup and the scope-in check: the run's originating issue from
+  // durable lineage (`pull_requests.root_request_key`, set for feature runs), plus every issue the PR
+  // links — closing refs AND the supported non-closing `Refs #N` / `Part of #N` forms.
+  const issueKeys = autoAcceptIssueKeys({
+    repo: args.repo,
+    rootRequestKey: readRootRequestKey(app.data, args.prKey),
+    prText: meta ? `${meta.title ?? ""}\n${meta.body}` : null,
+  });
+  const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...issueKeys.map((k) => `${k.repo}#${k.number}`)]);
   const repoPolicy = runPolicy === null ? (await loadMergeProtocol(args.repo, token)).autoAcceptAfterRounds : undefined;
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, repoPolicy);
   if (afterRounds === null) return null;
@@ -399,11 +430,11 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   // Fail closed: an unreadable PR meta / issue body / comment list means the scope-in terms are
   // unknown, so the classifier must escalate rather than auto-accept.
   let issueTextsUnreadable = meta === null;
-  for (const n of closing) {
-    const issue = await fetchIssueBody(args.repo, n, token).catch(() => null);
+  for (const { repo, number: n } of issueKeys) {
+    const issue = await fetchIssueBody(repo, n, token).catch(() => null);
     if (issue === null) issueTextsUnreadable = true;
     else issueTexts.push(issue);
-    const comments = await listIssueComments(args.repo, n, token).catch(() => null);
+    const comments = await listIssueComments(repo, n, token).catch(() => null);
     if (comments === null) issueTextsUnreadable = true;
     for (const c of comments ?? []) if (isTrustedAuthor(c.association, c.login)) issueTexts.push(c.body);
   }

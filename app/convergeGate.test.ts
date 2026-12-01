@@ -1637,3 +1637,15 @@ test("converge-gate #1133: auto-accept OFF (null) or a throwing runner keeps the
     assertEquals(out.convergeBlocked, true);
   }
 });
+
+test("#1133 autoAcceptIssueKeys: lineage root + closing + Refs/Part of refs form ONE issue set", async () => {
+  const { autoAcceptIssueKeys } = await import("../workers/converge-gate/worker.ts");
+  const keys = autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "o/r#12", prText: "feat: x\nRefs #12\nPart of #13\nCloses #14" });
+  assertEquals(keys.map((k) => `${k.repo}#${k.number}`).sort(), ["o/r#12", "o/r#13", "o/r#14"]);
+  // A non-issue lineage key (a UUID) contributes nothing; unreadable PR text still keeps the root.
+  assertEquals(autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "bcdd8e60-9e55", prText: null }), []);
+  assertEquals(
+    autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "o/r#9", prText: null }).map((k) => k.number),
+    [9],
+  );
+});

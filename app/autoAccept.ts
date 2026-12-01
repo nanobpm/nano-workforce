@@ -61,8 +61,34 @@ export interface AutoAcceptClassification {
   reason: string;
 }
 
-const SECURITY_RE =
-  /\b(?:security|secrets?|credentials?|leak(?:s|ed|ing|age)?|tokens? (?:exposure|exposed)|injection|xss|csrf|ssrf|rce|privilege|escalation of privilege|auth(?:entication|orization)? bypass|vulnerab\w*|exploit\w*|unsanitized|sanitiz\w*|path traversal)\b/i;
+// The security net is deliberately a broad SENSITIVE-SURFACE net, not a list of attack names: any
+// finding that so much as touches credentials, authn/authz, access to other principals' data, data
+// exposure, or crypto escalates. A paraphrase ("the password is written to the public log",
+// "unauthenticated users can read other customers' records") names the surface even when it names no
+// attack, so matching the surface fails CLOSED on wording the net's author did not anticipate. A false
+// escalation costs one human look; a false accept authorises a merge.
+const SECURITY_RE = new RegExp(
+  "\\b(?:" +
+    [
+      // attack / weakness vocabulary
+      "security|insecure\\w*|vulnerab\\w*|exploit\\w*|attack\\w*|malicious|injection|injectable|xss|csrf|ssrf|rce|xxe|path traversal|" +
+        "unsaniti[sz]\\w*|saniti[sz]\\w*|escap(?:e|ed|ing) (?:html|sql|shell)|tamper\\w*|spoof\\w*|forg(?:e|ed|ery)|replay attacks?",
+      // secrets / credentials
+      "secrets?|credentials?|passwords?|passphrases?|passwd|api[- ]?keys?|private keys?|tokens?|bearer|cookies?|sessions?|" +
+        "certificates?|signing keys?|hmac|salt(?:ed)?",
+      // authn / authz / access
+      "auth\\w*|unauth\\w*|log(?:in|on)s?|permissions?|privileges?|roles?|rbac|acls?|access(?:ible)?|" +
+        "allowlist\\w*|denylist\\w*|impersonat\\w*|trust(?:ed)?",
+      // data exposure / privacy
+      "leak\\w*|expos\\w*|disclos\\w*|reveal\\w*|public(?:ly)?|world[- ]readable|plain ?text|cleartext|unencrypted|" +
+        "privacy|private|personal(?:ly)?|pii|gdpr|sensitive|confidential\\w*|(?:other|another) (?:users?|customers?|tenants?|accounts?)|" +
+        "cross[- ]tenant|multi[- ]tenant\\w*|customers?'? (?:data|records?)",
+      // crypto
+      "encrypt\\w*|decrypt\\w*|crypt\\w*|tls|ssl|https? downgrade|signature\\w*",
+    ].join("|") +
+    ")\\b",
+  "i",
+);
 const DIVERGENCE_RE =
   /\b(?:replicas?|replicat\w*|diverge\w*|divergen\w*|determinis\w*|non-?determinis\w*|nondeterminis\w*|race conditions?|consensus|split[- ]brain)\b/i;
 
@@ -176,6 +202,12 @@ export function autoAcceptComment(args: { head: string; followUpUrl: string; rou
 
 // ── Persistence ─────────────────────────────────────────────────────────────────────────────────
 
+/** Clear a subject's per-run opt-in (a NEW run admitted without `autoAcceptAfterRounds` must not
+ *  inherit a previous run's threshold). */
+export async function clearAutoAcceptPolicy(data: DataLayer, subjectKey: string): Promise<void> {
+  await data.table("auto_accept_policies", "subject_key").delete(subjectKey);
+}
+
 /** Record (upsert) a per-run opt-in for a subject key (PR or issue `owner/repo#N`). */
 export function setAutoAcceptPolicy(data: DataLayer, subjectKey: string, afterRounds: number): void {
   data
@@ -187,7 +219,7 @@ export function setAutoAcceptPolicy(data: DataLayer, subjectKey: string, afterRo
     );
 }
 
-/** The per-run opt-in for the first subject key that has one (PR key first, then closing issues). */
+/** The per-run opt-in for the first subject key that has one (PR key first, then the linked/lineage issues). */
 export function readAutoAcceptPolicy(data: DataLayer, subjectKeys: readonly string[]): number | null {
   for (const key of subjectKeys) {
     const row = data
@@ -222,8 +254,10 @@ export function readAutoAcceptDecision(data: DataLayer, prKey: string, head: str
   );
 }
 
-/** Record the classifier decision for a head (first decision per head wins for `accept`; an `escalate`
- *  row is refreshed so a later round that crosses the threshold can still accept). */
+/** Record the classifier decision for a head. A FULLY APPLIED `accept` (comment posted) is final; an
+ *  `escalate` or a still-pending `accept` row is refreshed, so a later round that crosses the threshold
+ *  can still accept and a pending accept whose inputs turned unsafe is downgraded. The follow-up
+ *  identifiers are never overwritten (dedupe across a downgrade + re-accept). */
 export function recordAutoAcceptDecision(
   data: DataLayer,
   row: { prKey: string; head: string; round: number | null; afterRounds: number; baseBranch: string | null } & AutoAcceptClassification,
@@ -234,7 +268,9 @@ export function recordAutoAcceptDecision(
       "INSERT INTO auto_accept_decisions (pr_key, head_sha, round, after_rounds, decision, category, reason, base_branch, created_at) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pr_key, head_sha) DO UPDATE SET round = excluded.round, " +
         "after_rounds = excluded.after_rounds, decision = excluded.decision, category = excluded.category, reason = excluded.reason, " +
-        "base_branch = COALESCE(excluded.base_branch, auto_accept_decisions.base_branch) WHERE auto_accept_decisions.decision != 'accept'",
+        "base_branch = COALESCE(excluded.base_branch, auto_accept_decisions.base_branch) " +
+        // A fully applied acceptance (comment posted) is final; a pending one may be downgraded.
+        "WHERE auto_accept_decisions.decision != 'accept' OR auto_accept_decisions.comment_posted != 1",
       [row.prKey, row.head, row.round, row.afterRounds, row.decision, row.category, row.reason, row.baseBranch, new Date().toISOString()],
     );
 }
@@ -245,8 +281,19 @@ export function recordAutoAcceptDecision(
 export interface AutoAcceptGithub {
   createIssue(repo: string, issue: { title: string; body: string }): Promise<{ number: number; url: string }>;
   comment(repo: string, number: number, body: string): Promise<void>;
-  /** A previously filed issue whose body contains `marker` (crash-recovery dedupe), else null. */
-  findIssueByMarker(repo: string, marker: string): Promise<{ number: number; url: string } | null>;
+  /** A previously filed issue whose body contains `marker` (crash-recovery dedupe), else null. Scans
+   *  EVERY issue created/updated at or after `since` (the decision row's creation — a follow-up can't
+   *  predate it). Must THROW when absence cannot be established (read failure or page cap). */
+  findIssueByMarker(repo: string, marker: string, since: string): Promise<{ number: number; url: string } | null>;
+}
+
+/** Pages (100 issues each) the follow-up marker scan drains before failing closed. */
+export const MARKER_SCAN_PAGE_CAP = 20;
+
+/** Pure: the `since` bound for the marker scan — the decision row's creation, minus a clock-skew margin. */
+export function markerScanSince(createdAt: string | null | undefined): string {
+  const t = createdAt ? Date.parse(createdAt) : Number.NaN;
+  return Number.isFinite(t) ? new Date(t - 10 * 60_000).toISOString() : "1970-01-01T00:00:00.000Z";
 }
 
 export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
@@ -256,10 +303,14 @@ export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
     comment: async (repo, number, body) => {
       await gh.comment(repo, number, body);
     },
-    async findIssueByMarker(repo, marker) {
-      const recent = gh.listRecentIssues ? await gh.listRecentIssues(repo) : [];
-      const hit = recent.find((i) => i.body.includes(marker));
-      return hit ? { number: hit.number, url: hit.url } : null;
+    async findIssueByMarker(repo, marker, since) {
+      for (let page = 1; page <= MARKER_SCAN_PAGE_CAP; page++) {
+        const { issues, more } = await gh.listIssuesSincePage(repo, since, page);
+        const hit = issues.find((i) => i.body.includes(marker));
+        if (hit) return { number: hit.number, url: hit.url };
+        if (!more) return null;
+      }
+      throw new Error(`auto-accept follow-up dedupe: more than ${MARKER_SCAN_PAGE_CAP} pages of issues since ${since} — cannot establish absence`);
     },
   };
 }
@@ -289,8 +340,13 @@ export async function applyAutoAccept(
   ctx: AutoAcceptContext,
 ): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
   const existing = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+  // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
+  // PENDING one (recorded, but a crash/failure interrupted the follow-up or the comment) is re-classified
+  // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
+  // security finding on the same head downgrades it to escalate. The follow-up identifiers already on
+  // the row are kept, so a later re-accept reuses the same issue rather than filing a second one.
   const cls: AutoAcceptClassification =
-    existing?.decision === "accept"
+    existing?.decision === "accept" && Number(existing.comment_posted) === 1
       ? { decision: "accept", category: null, reason: existing.reason }
       : classifyResidualFindings({
           findings: ctx.findings,
@@ -326,7 +382,7 @@ export async function applyAutoAccept(
     // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
     // the job retries) instead of risking a second follow-up.
     const made =
-      (await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head))) ?? (await github.createIssue(ctx.repo, issue));
+      (await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head), markerScanSince(row?.created_at))) ?? (await github.createIssue(ctx.repo, issue));
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
     data
       .source()
@@ -374,46 +430,61 @@ export interface FollowUpDispatchDeps {
   log?(msg: string): void;
 }
 
-/** A follow-up whose start has failed this many times is parked (dispatch_error set, no more retries). */
-export const MAX_FOLLOWUP_DISPATCH_ATTEMPTS = 5;
+/** Upper bound on the retry backoff for a failing follow-up start. */
+export const MAX_FOLLOWUP_BACKOFF_MS = 60 * 60_000;
+
+/** Pure: how long after its last failed attempt a follow-up becomes eligible again — exponential from
+ *  one minute, capped at an hour. A follow-up is NEVER parked for good: an outage of any length
+ *  dispatches it once GitHub/the engine recovers (the last error stays visible in `dispatch_error`). */
+export function followUpBackoffMs(attempts: number): number {
+  if (!Number.isFinite(attempts) || attempts <= 0) return 0;
+  return Math.min(MAX_FOLLOWUP_BACKOFF_MS, 60_000 * 2 ** Math.min(attempts - 1, 20));
+}
 
 /** Poller pass: dispatch every auto-accept follow-up whose PR has MERGED and that has not been
- *  dispatched yet. Best-effort per row; a failing start is retried on the next pass. */
-export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDispatchDeps): Promise<number> {
+ *  dispatched yet. Best-effort per row; a failing start is retried with backoff on a later pass. */
+export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDispatchDeps, now: Date = new Date()): Promise<number> {
   const rows = data
     .source()
-    .db.all<{ pr_key: string; head_sha: string; followup_issue: string; base_branch: string | null; merge_requested: number | null }>(
-      "SELECT d.pr_key, d.head_sha, d.followup_issue, d.base_branch, p.merge_requested FROM auto_accept_decisions d " +
-        "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.followup_issue IS NOT NULL " +
-        "AND d.dispatched_at IS NULL AND d.dispatch_error IS NULL AND p.status = 'merged'",
+    .db.all<{
+      pr_key: string;
+      head_sha: string;
+      followup_issue: string;
+      base_branch: string | null;
+      merge_requested: number | null;
+      dispatch_attempts: number | null;
+      dispatch_last_attempt_at: string | null;
+    }>(
+      "SELECT d.pr_key, d.head_sha, d.followup_issue, d.base_branch, d.dispatch_attempts, d.dispatch_last_attempt_at, " +
+        "p.merge_requested FROM auto_accept_decisions d " +
+        "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.comment_posted = 1 " +
+        "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL AND p.status = 'merged'",
     );
   let dispatched = 0;
   for (const r of rows) {
+    const last = r.dispatch_last_attempt_at ? Date.parse(r.dispatch_last_attempt_at) : Number.NaN;
+    if (Number.isFinite(last) && now.getTime() - last < followUpBackoffMs(Number(r.dispatch_attempts ?? 0))) continue;
     try {
       await deps.start(r.followup_issue, r.base_branch ?? "main", Number(r.merge_requested ?? 0) === 1);
       data
         .source()
         .db.run("UPDATE auto_accept_decisions SET dispatched_at = ? WHERE pr_key = ? AND head_sha = ?", [
-          new Date().toISOString(),
+          now.toISOString(),
           r.pr_key,
           r.head_sha,
         ]);
       dispatched++;
     } catch (err) {
-      // Retried on the next pass, up to a bound; then parked with the error so it stops retrying.
+      // Never parked: retried with exponential backoff; the last error stays visible on the row.
       const msg = err instanceof Error ? err.message : String(err);
       (deps.log ?? ((m: string) => console.warn(m)))(`auto-accept follow-up ${r.followup_issue} (${r.pr_key}) failed to start: ${msg}`);
-      const db = data.source().db;
-      db.run("UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1 WHERE pr_key = ? AND head_sha = ?", [
-        r.pr_key,
-        r.head_sha,
-      ]);
-      db.run("UPDATE auto_accept_decisions SET dispatch_error = ? WHERE pr_key = ? AND head_sha = ? AND dispatch_attempts >= ?", [
-        msg,
-        r.pr_key,
-        r.head_sha,
-        MAX_FOLLOWUP_DISPATCH_ATTEMPTS,
-      ]);
+      data
+        .source()
+        .db.run(
+          "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
+            "dispatch_last_attempt_at = ? WHERE pr_key = ? AND head_sha = ?",
+          [msg, now.toISOString(), r.pr_key, r.head_sha],
+        );
     }
   }
   return dispatched;

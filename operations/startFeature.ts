@@ -13,7 +13,7 @@
 // confirm-default / shared-base rules, with the same typed-error → HTTP mapping.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
+import { clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
 import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
@@ -262,6 +262,9 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
   });
+  // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
+  // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
+  if (autoAccept.value === undefined && result.outcome === "started") await clearAutoAcceptPolicy(app.data, parsed.planKey);
   // Discriminated intake outcome (issue #704): a `noop-terminal` means the engine accepted the start
   // but returned no instance key, so NOTHING was dispatched. That is not a success — surface it as a
   // 502 so the feature page renders "nothing started" distinctly (a red error banner), never a bare

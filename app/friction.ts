@@ -606,8 +606,9 @@ export interface FrictionGithub {
    *  closed finding's fingerprint still dedupes. `more` is true when a further page may exist. */
   listIssuesPage(repo: string, label: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   reopen(repo: string, issueNumber: number): Promise<void>;
-  /** The 100 most recently CREATED issues (any state, any label) — a dedupe scan for a just-filed issue. */
-  listRecentIssues?(repo: string): Promise<FrictionIssue[]>;
+  /** One page (100) of issues of any state/label created or updated at or after `since` — a complete,
+   *  paginated dedupe scan for a just-filed issue. `more` is true when a further page may exist. */
+  listIssuesSincePage(repo: string, since: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<{ url: string }>;
 }
@@ -670,14 +671,15 @@ export function frictionGithub(token: string): FrictionGithub {
       }
       return out;
     },
-    async listRecentIssues(repo) {
-      const res = await api("GET", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`);
-      const out: FrictionIssue[] = [];
-      for (const r of Array.isArray(res) ? res : []) {
+    async listIssuesSincePage(repo, since, page) {
+      const res = await api("GET", `repos/${repo}/issues?state=all&since=${encodeURIComponent(since)}&per_page=100&page=${page}`);
+      if (!Array.isArray(res)) throw new Error(`GitHub issues list for ${repo} returned a non-array`);
+      const issues: FrictionIssue[] = [];
+      for (const r of res) {
         const issue = toIssue(r);
-        if (issue) out.push(issue);
+        if (issue) issues.push(issue);
       }
-      return out;
+      return { issues, more: res.length >= 100 };
     },
     async listIssuesPage(repo, label, page) {
       const res = await api("GET", `repos/${repo}/issues?state=all&labels=${encodeURIComponent(label)}&per_page=100&page=${page}`);

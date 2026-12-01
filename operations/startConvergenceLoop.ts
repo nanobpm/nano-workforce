@@ -14,7 +14,7 @@
 // JSON schema can't express — an unparseable reference is a 400.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
+import { clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
 import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -76,7 +76,11 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     autoResolveEscalations,
     hasCustomInstructions: customInstructions != null && customInstructions.trim() !== "",
   });
-  if ("alreadyRunning" in result && result.alreadyRunning === true) {
+  // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
+  // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
+  const adopted = "alreadyRunning" in result && result.alreadyRunning === true;
+  if (autoAccept.value === undefined && !adopted) await clearAutoAcceptPolicy(app.data, parsed.prKey);
+  if (adopted) {
     return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [ADOPTED_CONVERGENCE_WARNING] } };
   }
   const warnings: string[] = [];
