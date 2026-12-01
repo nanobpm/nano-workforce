@@ -313,12 +313,47 @@ export function overlapEdgesClosingCycle(
     .map((e) => ({ pr_key: e.pr_key, depends_on_key: e.depends_on_key }));
 }
 
+/** Whether adding `from -> to` to `edges` closes a cycle (i.e. `to` already reaches `from`). */
+export function wouldCloseCycle(edges: readonly { pr_key: string; depends_on_key: string }[], from: string, to: string): boolean {
+  if (from === to) return true;
+  const fwd = new Map<string, string[]>();
+  for (const e of edges) fwd.set(e.pr_key, [...(fwd.get(e.pr_key) ?? []), e.depends_on_key]);
+  const seen = new Set<string>();
+  const stack = [to];
+  for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+    if (n === from) return true;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    for (const m of fwd.get(n) ?? []) stack.push(m);
+  }
+  return false;
+}
+
+/** Re-plan retired automatic edges (#1134 review): for each retired `u -> v`, the reversed edge
+ * `v -> u`, added in order whenever it keeps `kept` (plus the reversals already accepted) acyclic.
+ * A pair whose reversal would also cycle is already ordered transitively by the remaining graph. */
+export function reverseRetiredOverlapEdges(
+  kept: readonly { pr_key: string; depends_on_key: string }[],
+  retired: readonly { pr_key: string; depends_on_key: string }[],
+): { pr_key: string; depends_on_key: string }[] {
+  const graph = [...kept];
+  const out: { pr_key: string; depends_on_key: string }[] = [];
+  for (const e of retired) {
+    const rev = { pr_key: e.depends_on_key, depends_on_key: e.pr_key };
+    if (wouldCloseCycle(graph, rev.pr_key, rev.depends_on_key)) continue;
+    graph.push(rev);
+    out.push(rev);
+  }
+  return out;
+}
+
 /** The I/O seams {@link detectPrOverlaps} uses (overridable in tests). */
 export interface OverlapIo {
   fetchFiles: (repo: string, number: number | string, token: string) => Promise<string[] | null>;
   fetchBody: (repo: string, number: number | string, token: string) => Promise<string | null>;
   updateBody: (repo: string, number: number | string, body: string, token: string) => Promise<unknown>;
-  addDependency: (prKey: string, depKey: string) => Promise<void>;
+  /** Commit a follower -> leader edge; resolves false when refused (it would now close a cycle). */
+  addDependency: (prKey: string, depKey: string) => Promise<boolean>;
 }
 
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
@@ -355,10 +390,16 @@ export async function detectPrOverlaps(
       console.warn(`[overlap] ${o.prKey} files: ${err}`);
     }
   }
-  const overlaps = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised);
+  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised);
+  // Commit each edge FIRST (re-checked against the live graph); a refused pair is not recorded.
+  const refused = new Set<string>();
+  for (const o of planned) {
+    if (o.relation !== "waits-on") continue;
+    if ((await io.addDependency(o.prKey, o.other)) === false) refused.add([o.prKey, o.other].sort().join("|"));
+  }
+  const overlaps = planned.filter((o) => !refused.has([o.prKey, o.other].sort().join("|")));
   if (overlaps.length === 0) return [];
   await recordOverlaps(data, overlaps);
-  for (const o of overlaps) if (o.relation === "waits-on") await io.addDependency(o.prKey, o.other);
   // Refresh the body section of every PR touched, from the FULL recorded set (not just this pass).
   const all = await readOverlapsByPr(data);
   const touched = new Set(overlaps.map((o) => o.prKey));

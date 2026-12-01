@@ -9,6 +9,8 @@ import {
   OVERLAP_END,
   type OverlapIo,
   overlapEdgesClosingCycle,
+  reverseRetiredOverlapEdges,
+  wouldCloseCycle,
   overlapLeader,
   planOverlaps,
   readOverlapsByPr,
@@ -57,6 +59,7 @@ function fakeIo(files: Record<number, string[]>, bodies: Record<number, string> 
     },
     addDependency: async (pr, dep) => {
       deps.push(`${pr}->${dep}`);
+      return true;
     },
   };
   return { io, deps, written };
@@ -200,4 +203,38 @@ test("overlapEdgesClosingCycle: only overlap-sourced edges on a to ⇝ from path
   assertEquals(overlapEdgesClosingCycle(edges, "a", "c"), [{ pr_key: "b", depends_on_key: "a" }]);
   assertEquals(overlapEdgesClosingCycle(edges, "a", "x"), []);
   assertEquals(overlapEdgesClosingCycle([{ pr_key: "b", depends_on_key: "a", source: null }], "a", "b"), []);
+});
+
+test("reverseRetiredOverlapEdges: multiple retired automatic edges are re-planned, keeping every pair ordered", () => {
+  // auto b->a and c->b, then explicit a->c retires both; the re-plan must keep b serialised with a and c.
+  const edges = [auto("b", "a"), auto("c", "b"), { pr_key: "a", depends_on_key: "c", source: null }];
+  const retired = overlapEdgesClosingCycle(edges, "a", "c");
+  assertEquals(retired.length, 2);
+  const kept = [{ pr_key: "a", depends_on_key: "c" }];
+  const rev = reverseRetiredOverlapEdges(kept, retired);
+  assertEquals(rev.length, 2);
+  const graph = [...kept, ...rev];
+  for (const e of graph) assertEquals(wouldCloseCycle(graph.filter((x) => x !== e), e.pr_key, e.depends_on_key), false);
+});
+
+test("planOverlaps: a lane ordering joins the cycle check (A lane B, A -> C; C overlapping B adds no C -> B)", () => {
+  const C = { prKey: "o/r#3", repo: "o/r", number: 3, status: "converging", createdAt: "2026-11-30T02:00:00Z" };
+  const Bw = { ...B, status: "waiting_review" };
+  const files = new Map([
+    [C.prKey, ["src/x.ts"]],
+    [Bw.prKey, ["src/x.ts"]],
+  ]);
+  const existing = new Set([`${A.prKey}->${C.prKey}`, `${A.prKey}->${Bw.prKey}`, `${Bw.prKey}->${A.prKey}`]);
+  const out = planOverlaps(C, [Bw], files, existing);
+  // C -> B would close C ⇝ B ⇝(lane) A ⇝ C, so the planner orders the pair the safe way round.
+  assertEquals(out.filter((o) => o.relation === "waits-on").map((o) => `${o.prKey}->${o.other}`), [`${Bw.prKey}->${C.prKey}`]);
+});
+
+test("detectPrOverlaps: an edge refused at commit time (graph changed concurrently) is not recorded", async () => {
+  const { data, rows } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  io.addDependency = async () => false;
+  const found = await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(found, []);
+  assertEquals(rows.length, 0);
 });
