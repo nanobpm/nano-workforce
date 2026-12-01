@@ -1,3 +1,9 @@
+## [0.240.0](https://github.com/nanobpm/nano-workforce/compare/v0.239.0...v0.240.0) (2026-12-01)
+
+### Features
+
+* **overview:** filter by status and bulk-dismiss selected rows ([#1152](https://github.com/nanobpm/nano-workforce/issues/1152)) ([7d03f58](https://github.com/nanobpm/nano-workforce/commit/7d03f58ed0869932b288e87c73a6f0c3965a2107)), closes [#1151](https://github.com/nanobpm/nano-workforce/issues/1151)
+
 ## [0.239.0](https://github.com/nanobpm/nano-workforce/compare/v0.238.1...v0.239.0) (2026-12-01)
 
 ### Features
