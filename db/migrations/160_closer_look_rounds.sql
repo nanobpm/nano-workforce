@@ -7,5 +7,7 @@ CREATE TABLE IF NOT EXISTS closer_look_rounds (
   pr_key     TEXT PRIMARY KEY COLLATE NOCASE,  -- owner/repo#N
   phase      TEXT NOT NULL,                    -- 'agent-round' | 're-review'
   head_sha   TEXT NOT NULL,                    -- the head the phase was entered on
+  job_key    TEXT,                             -- the converge-gate job that entered the phase
+  result     TEXT,                             -- that job's result (JSON), replayed on redelivery
   updated_at TEXT NOT NULL
 );

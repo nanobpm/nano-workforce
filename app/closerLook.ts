@@ -25,6 +25,57 @@ export type CloserLookPhase = "agent-round" | "re-review";
 export interface CloserLookState {
   phase: CloserLookPhase;
   head: string;
+  /** The converge-gate job that entered this phase, and its result (JSON). Persisted with the phase
+   *  in ONE write so a redelivery of that same job (the worker died before completion was accepted)
+   *  replays the original result instead of advancing the sequence a second time. */
+  jobKey?: string;
+  result?: string;
+}
+
+/** The converge-gate result shape a closer-look step persists and replays. */
+export interface CloserLookResult {
+  convergeBlocked: boolean;
+  convergeBlockReason?: string;
+  convergeAckOnly?: boolean;
+  reviewStale?: boolean;
+  reviewWaitCutoff?: string;
+  operatorFeedbackBrief?: string;
+}
+
+/** Pure: the persisted result to replay when `jobKey` is a redelivery of the job that wrote `state`
+ *  (null when it is not, or the stored result is unreadable — then the sequence proceeds normally). */
+export function replayCloserLook(state: CloserLookState | null, jobKey: string | undefined): CloserLookResult | null {
+  if (!state?.result || !jobKey || state.jobKey !== jobKey) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(state.result);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const o = new Map(Object.entries(parsed));
+  const blocked = o.get("convergeBlocked");
+  if (typeof blocked !== "boolean") return null;
+  const out: CloserLookResult = { convergeBlocked: blocked };
+  const str = (k: string) => {
+    const v = o.get(k);
+    return typeof v === "string" ? v : undefined;
+  };
+  const bool = (k: string) => {
+    const v = o.get(k);
+    return typeof v === "boolean" ? v : undefined;
+  };
+  const reason = str("convergeBlockReason");
+  if (reason !== undefined) out.convergeBlockReason = reason;
+  const ackOnly = bool("convergeAckOnly");
+  if (ackOnly !== undefined) out.convergeAckOnly = ackOnly;
+  const stale = bool("reviewStale");
+  if (stale !== undefined) out.reviewStale = stale;
+  const cutoff = str("reviewWaitCutoff");
+  if (cutoff !== undefined) out.reviewWaitCutoff = cutoff;
+  const brief = str("operatorFeedbackBrief");
+  if (brief !== undefined) out.operatorFeedbackBrief = brief;
+  return out;
 }
 
 export type CloserLookStep = "agent-round" | "re-review" | "escalate";
@@ -75,10 +126,13 @@ export function readCloserLook(data: DataLayer, prKey: string): CloserLookState 
   try {
     const row = data
       .source()
-      .db.all<{ phase: string; head_sha: string }>("SELECT phase, head_sha FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
+      .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null }>("SELECT phase, head_sha, job_key, result FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
     if (!row) return null;
     if (row.phase !== "agent-round" && row.phase !== "re-review") return null;
-    return { phase: row.phase, head: row.head_sha };
+    const state: CloserLookState = { phase: row.phase, head: row.head_sha };
+    if (row.job_key) state.jobKey = row.job_key;
+    if (row.result) state.result = row.result;
+    return state;
   } catch {
     return null;
   }
@@ -89,9 +143,9 @@ export function writeCloserLook(data: DataLayer, prKey: string, state: CloserLoo
   data
     .source()
     .db.run(
-      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, updated_at) VALUES (?, ?, ?, ?) " +
-        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, updated_at = excluded.updated_at",
-      [prKey, state.phase, state.head, new Date().toISOString()],
+      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, updated_at = excluded.updated_at",
+      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, new Date().toISOString()],
     );
 }
 

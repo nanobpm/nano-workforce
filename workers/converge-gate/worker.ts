@@ -60,7 +60,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { CLOSER_LOOK_BRIEF, type CloserLookStore, dbCloserLookStore, nextCloserLookStep } from "../../app/closerLook.ts";
+import { CLOSER_LOOK_BRIEF, type CloserLookStore, dbCloserLookStore, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
@@ -288,7 +288,15 @@ export function makeHandler(deps: {
         // agent answers the verdict (fix or evidence comment), then the review is re-requested once.
         const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
         const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-        let step = store ? nextCloserLookStep(store.read(closerKey), headSha) : "escalate";
+        const closerState = store ? store.read(closerKey) : null;
+        // REDELIVERY (issue #1145 review): the phase and the result it produced are persisted in ONE
+        // write, keyed by this job. If this is that same job redelivered (the worker died after the
+        // write, before completion was accepted), replay the original result — including its
+        // review-wait cutoff — instead of advancing the sequence and skipping the agent round or the
+        // fresh review.
+        const replayed = replayCloserLook(closerState, job.jobKey);
+        if (replayed) return replayed;
+        let step = store ? nextCloserLookStep(closerState, headSha) : "escalate";
         // The agent round rides the bounded ack-only retry (the BPMN bumps ackRetryRound on an
         // ack-only block and escalates once it exceeds ackRetryMax). If that budget is already spent
         // the agent round could never run, so escalate plainly instead of claiming it will.
@@ -303,9 +311,8 @@ export function makeHandler(deps: {
             if (read === null) return await nullReadBlock();
             feedbackBrief = renderOperatorFeedbackBrief(read);
           }
-          store.write(closerKey, { phase: "agent-round", head: headSha });
           const verdict = reviewVerdictExcerpt(review.body);
-          return {
+          const out = {
             convergeBlocked: true,
             convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
               repo: ghRepo,
@@ -319,13 +326,16 @@ export function makeHandler(deps: {
             reviewStale: false,
             operatorFeedbackBrief: feedbackBrief ? `${feedbackBrief}\n\n${CLOSER_LOOK_BRIEF}` : CLOSER_LOOK_BRIEF,
           };
+          store.write(closerKey, { phase: "agent-round", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          return out;
         }
         if (store && step === "re-review") {
           const cutoff = new Date().toISOString();
-          store.write(closerKey, { phase: "re-review", head: headSha });
-          if (deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
           // Park on the review wait: only a review submitted after the cutoff releases it.
-          return { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: cutoff, operatorFeedbackBrief: "" };
+          const out = { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: cutoff, operatorFeedbackBrief: "" };
+          store.write(closerKey, { phase: "re-review", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          if (deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
+          return out;
         }
         // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
         // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or

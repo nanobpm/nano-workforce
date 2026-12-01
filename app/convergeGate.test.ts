@@ -1800,3 +1800,35 @@ test("converge-gate #1145: a spent ack-retry budget skips the agent round and es
   assertStringIncludes(res.convergeBlockReason ?? "", "Do NOT dispatch a fix round");
   assertEquals((res.convergeBlockReason ?? "").includes("answering the verdict first"), false);
 });
+
+test("converge-gate #1145: a redelivered agent-round job replays its result instead of skipping to re-review", async () => {
+  const mem = memoryCloserLookStore();
+  const requested: string[] = [];
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem, requested);
+  const job = { ...JOB, jobKey: "J1" };
+  const first = await gate(job, {} as any);
+  // The worker died before completion was accepted: the same job is redelivered.
+  const again = await gate(job, {} as any);
+  assertEquals(again, first);
+  assertEquals(requested, []);
+  // A NEW gate job (after the agent round) advances to the re-review.
+  assertEquals((await gate({ ...JOB, jobKey: "J2" }, {} as any)).reviewStale, true);
+});
+
+test("converge-gate #1145: a redelivered re-review job replays its cutoff instead of escalating on the old verdict", async () => {
+  const mem = memoryCloserLookStore();
+  const requested: string[] = [];
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem, requested);
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  const rr = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  const again = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals([again.convergeBlocked, again.reviewStale, again.reviewWaitCutoff], [false, true, rr.reviewWaitCutoff]);
+  assertEquals(requested, ["o/r#1"]);
+});
+
+test("convergence-loop #1145: the review round consumes the closer-look brief (cleared on completion)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+  const round = xml.slice(xml.indexOf('<bpmn:serviceTask id="review-round"'), xml.indexOf("</bpmn:serviceTask>", xml.indexOf('<bpmn:serviceTask id="review-round"')));
+  assertStringIncludes(round, '<zeebe:output source="=null" target="operatorFeedbackBrief" />');
+});
