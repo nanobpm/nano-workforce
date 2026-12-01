@@ -6554,7 +6554,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual \"Needs a closer look\" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off."
+                      description: 'OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual "Needs a closer look" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -6589,7 +6589,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual \"Needs a closer look\" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off."
+                      description: 'OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual "Needs a closer look" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8379,7 +8379,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual \"Needs a closer look\" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off."
+                      description: 'OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual "Needs a closer look" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8542,7 +8542,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual \"Needs a closer look\" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off."
+                      description: 'OPT-IN (issue #1133): once the PR has had this many assessment rounds, a residual "Needs a closer look" verdict no longer escalates — the run files a follow-up issue quoting the findings, posts `nano-assessment: accept <sha7>` linking it, continues to merge, and dispatches the follow-up after the merge. Security, replica-divergence/determinism findings, a failing required check, and findings the issue scopes in (`nano-scope-in:` lines) still escalate. Omitted = the repo default (`autoAcceptAfterRounds` in the merge-protocol descriptor); 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
