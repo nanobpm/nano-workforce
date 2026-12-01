@@ -210,17 +210,19 @@ function enhanceSection(doc, section, title, kind) {
       st.pending = true;
       btn.disabled = true;
       msg.textContent = "";
+      // Snapshot what is sent: rows selected while the request is in flight must survive it.
+      const submitted = [...selected];
       try {
         const url = new URL(BULK_DISMISS_PATH, new URL(".", import.meta.url));
         const r = await fetch(url, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(bulkRequest(kind, selected)),
+          body: JSON.stringify(bulkRequest(kind, submitted)),
         });
         const out = await r.json().catch(() => ({}));
         if (!r.ok || out.ok === false) msg.textContent = out.error || out.message || `HTTP ${r.status}`;
         for (const res of out.results ?? []) if (res.ok) selected.delete(res.key);
-        if (r.ok && out.ok !== false) selected.clear();
+        if (r.ok && out.ok !== false) for (const k of submitted) selected.delete(k);
         doc.dispatchEvent(new CustomEvent("pc:refresh"));
       } catch (e) {
         msg.textContent = String(e?.message ?? e);

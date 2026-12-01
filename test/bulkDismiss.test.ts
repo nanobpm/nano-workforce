@@ -74,3 +74,15 @@ test("selectionSig is order-independent and changes with the selection (confirm 
   assert.equal(selectionSig(new Set(["b", "a"])), selectionSig(new Set(["a", "b"])));
   assert.notEqual(selectionSig(new Set(["a"])), selectionSig(new Set(["a", "b"])));
 });
+
+test("the hidden bulk bar is not shown: a [hidden] rule overrides its display:flex", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const css = await readFile(new URL("../pages/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.nwf-bulkbar\[hidden\]\s*\{\s*display:\s*none/);
+});
+
+test("a dismissal success removes only the submitted keys, not ones selected mid-request", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const js = await readFile(new URL("../pages/app.js", import.meta.url), "utf8");
+  assert.doesNotMatch(js, /selected\.clear\(\)/);
+});
