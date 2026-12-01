@@ -147,6 +147,36 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
   };
 }
 
+/** STRICT descriptor validation for safety gates (issue #1133): unlike the lenient
+ * {@link parseMergeProtocol} (which defaults/drops anything invalid so a merge never wedges), this
+ * returns null — fail closed — for an unparseable or non-object descriptor, a missing / non-array /
+ * EMPTY `requiredChecks`, any `requiredChecks` entry that the lenient parser would silently drop (no
+ * usable name, non-string conclusions), or an unknown `land.method` / `freshHeadRun`. A descriptor
+ * that cannot positively declare the checks to verify must never let a required-check gate pass
+ * vacuously. */
+export function parseMergeProtocolStrict(raw: unknown): MergeProtocol | null {
+  if (!isRecord(raw)) return null;
+  const rc = raw.requiredChecks;
+  if (!Array.isArray(rc) || rc.length === 0) return null;
+  for (const entry of rc) {
+    if (typeof entry === "string") {
+      if (entry.trim() === "") return null;
+      continue;
+    }
+    if (!isRecord(entry)) return null;
+    if (typeof entry.name !== "string" || entry.name.trim() === "") return null;
+    const ac = entry.acceptedConclusions;
+    if (ac !== undefined && (!Array.isArray(ac) || ac.some((c) => typeof c !== "string" || c.trim() === ""))) return null;
+  }
+  if (raw.land !== undefined) {
+    if (!isRecord(raw.land)) return null;
+    if (raw.land.method !== undefined && oneOf<LandMethod>(raw.land.method, LAND_METHODS) === undefined) return null;
+  }
+  if (raw.freshHeadRun !== undefined && oneOf<FreshHeadRun>(raw.freshHeadRun, FRESH_HEAD_RUNS) === undefined) return null;
+  const protocol = parseMergeProtocol(raw);
+  return protocol.requiredChecks.length === rc.length ? protocol : null;
+}
+
 /** Extract the JSON body of the first ```merge-protocol fenced block in a markdown document, or
  * `null` if there is none. The info-string may carry a second word (```merge-protocol json). */
 export function extractProtocolBlock(markdown: string): string | null {
@@ -207,7 +237,8 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
 }
 
 /** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the
- * repo's merge policy cannot be established — a read failure OR no declared descriptor (missing file)
+ * repo's merge policy cannot be established — a read failure, no declared descriptor (missing file),
+ * or a malformed/unparseable one ({@link parseMergeProtocolStrict})
  * — instead of degrading to {@link DEFAULT_MERGE_PROTOCOL}, whose empty `requiredChecks` would make
  * every required-check gate pass vacuously. Callers MUST fail closed on null. */
 export async function loadMergeProtocolStrict(
@@ -218,9 +249,9 @@ export async function loadMergeProtocolStrict(
   try {
     const agents = await fetchFile(repo, "AGENTS.md", token).catch(() => null);
     const block = agents ? extractProtocolBlock(agents) : null;
-    if (block !== null) return parseMergeProtocol(parseJsonLoose(block));
+    if (block !== null) return parseMergeProtocolStrict(parseJsonLoose(block));
     const json = await fetchFile(repo, ".github/merge-protocol.json", token).catch(() => null);
-    return json !== null ? parseMergeProtocol(parseJsonLoose(json)) : null;
+    return json !== null ? parseMergeProtocolStrict(parseJsonLoose(json)) : null;
   } catch {
     return null;
   }

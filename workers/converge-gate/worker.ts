@@ -483,7 +483,7 @@ export async function autoAcceptWithPolicy(
     const failClosed = {
       decision: "escalate" as const,
       category: "failing-check" as const,
-      reason: "the repo's merge policy (required checks) could not be read — never auto-accepted (fail closed)",
+      reason: "the repo's merge policy (required checks) could not be read or is malformed — never auto-accepted (fail closed)",
     };
     // Durably record this fail-closed decision through the common path, like every other decision.
     recordAutoAcceptDecision(app.data, {

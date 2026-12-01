@@ -637,3 +637,36 @@ test("#1135 a lost comment stamp does not MISS the follow-up: redelivery stamps 
     assertEquals([started, calls.issues.length, calls.comments.length], [["o/r#901"], 1, 1]);
   });
 });
+
+test("#1133 loadMergeProtocolStrict: a malformed or unparseable descriptor is null (fail closed), never a vacuous empty-requiredChecks policy", async () => {
+  const at = (body: string, path = ".github/merge-protocol.json") =>
+    loadMergeProtocolStrict("o/r", "", async (_r, p) => (p === path ? body : null));
+  const md = (block: string) => `# Repo\n\n\`\`\`merge-protocol\n${block}\n\`\`\`\n`;
+  const malformed: Array<[string, string]> = [
+    ["unparseable JSON", "{ not json"],
+    ["non-object", "[1,2]"],
+    ["requiredChecks missing", JSON.stringify({ land: { method: "gh-merge" } })],
+    ["requiredChecks not an array", JSON.stringify({ requiredChecks: "build" })],
+    ["requiredChecks empty", JSON.stringify({ requiredChecks: [] })],
+    ["entry without a name", JSON.stringify({ requiredChecks: [{ name: "build" }, { acceptedConclusions: ["success"] }] })],
+    ["blank entry", JSON.stringify({ requiredChecks: ["build", "  "] })],
+    ["non-string acceptedConclusions", JSON.stringify({ requiredChecks: [{ name: "build", acceptedConclusions: [1] }] })],
+    ["invalid land.method", JSON.stringify({ requiredChecks: ["build"], land: { method: "yolo" } })],
+  ];
+  for (const [label, body] of malformed) {
+    assertEquals(await at(body), null, `json: ${label}`);
+    assertEquals(await at(md(body), "AGENTS.md"), null, `AGENTS.md block: ${label}`);
+  }
+  // A malformed AGENTS.md block must NOT fall through to a permissive .github descriptor either.
+  assertEquals(
+    await loadMergeProtocolStrict("o/r", "", async (_r, p) =>
+      p === "AGENTS.md" ? md("{ broken") : JSON.stringify({ requiredChecks: ["build"] }),
+    ),
+    null,
+    "malformed AGENTS.md block shadows the json file",
+  );
+  // The lenient merge-stage parser is unchanged.
+  assertEquals(parseMergeProtocol(undefined).requiredChecks, []);
+  const ok = await at(md(JSON.stringify({ requiredChecks: ["build", { name: "lint", acceptedConclusions: ["success", "skipped"] }] })), "AGENTS.md");
+  assertEquals(ok?.requiredChecks.map((c) => c.name), ["build", "lint"]);
+});
