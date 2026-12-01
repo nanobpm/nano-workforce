@@ -110,6 +110,7 @@ import {
   type PrOverlap,
   readOverlapsByPr,
   recordOverlaps,
+  refreshOverlapBodies,
   reverseRetiredOverlapEdges,
   wouldCloseCycle,
 } from "./prOverlap.ts";
@@ -654,9 +655,11 @@ export function parseDependsOn(body: string): string[] {
  * `pollMerges` dependency read can never observe the transiently EMPTY set a DELETE-then-INSERTs
  * sequence would otherwise expose and publish a spurious `deps-cleared` ahead of unmerged
  * prerequisites (issue #1007 review, round 3). */
-async function registerDependencies(data: DataLayer, prKey: string, depKeys: string[]) {
+async function registerDependencies(data: DataLayer, prKey: string, depKeys: string[], token: string) {
   const ts = now();
   const keys = [...new Set(depKeys)].filter((k) => k !== prKey);
+  const lane = await laneEdgesBestEffort(data, prKey);
+  const touched = new Set<string>();
   // Under the PR's dependency lock so a resubmit's replacement is totally ordered with
   // `pollMerges`' read-then-publish of `deps-cleared` (issue #1007 review, round 7).
   await withDependencyLock(prKey, () => withGraphLock(prKey, async () => {
@@ -665,19 +668,40 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
       for (const depKey of keys) {
         await q.exec(`INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)`, [prKey, depKey, ts]);
       }
-      await retireOverlapCycles(q, prKey, keys);
+      for (const k of await retireOverlapCycles(q, prKey, keys, lane)) touched.add(k);
     });
   }));
+  await refreshOverlapBodies(data, touched, token);
+}
+
+/** The merge-lane orderings around `prKey` as cycle-check edges (#1134 review) — a lane is a real
+ * wait, so explicit-vs-automatic reconciliation must see it. Best-effort: an unreadable lane
+ * decision reads as no lane edges (the prior behaviour), never failing the declaration. */
+async function laneEdgesBestEffort(data: DataLayer, prKey: string): Promise<{ pr_key: string; depends_on_key: string }[]> {
+  try {
+    return (await laneSerialisedPairs(data, prKey)).edges;
+  } catch (err) {
+    console.warn(`[deps] ${prKey} lane read: ${err}`);
+    return [];
+  }
 }
 
 /** Union `keys` into `prKey`'s dependency set — never deleting an edge another channel recorded.
  * Adoption uses this so independently declared blockers (a `Depends-on:` PR-body line, a
  * `pr.record-dependency` edge a merge-stage agent discovered) survive a caller whose `dependsOn`
  * omits them (issue #1007 review, round 3). */
-export async function unionDependencies(data: DataLayer, prKey: string, keys: string[]) {
+export async function unionDependencies(
+  data: DataLayer,
+  prKey: string,
+  keys: string[],
+  token = process.env.GITHUB_TOKEN ?? "",
+  bodyIo?: Parameters<typeof refreshOverlapBodies>[3],
+) {
   const ts = now();
   const add = [...new Set(keys)].filter((k) => k !== prKey);
   if (add.length === 0) return;
+  const lane = await laneEdgesBestEffort(data, prKey);
+  const touched = new Set<string>();
   // ONE transaction under the PR's dependency lock (issue #1007 review, round 6): a live adoption's
   // additions are atomic AND totally ordered with `pollMerges`' read-then-publish of `deps-cleared`,
   // so the poller can never clear a PR from a partial (or pre-addition) prerequisite set.
@@ -690,9 +714,10 @@ export async function unionDependencies(data: DataLayer, prKey: string, keys: st
           [prKey, depKey, ts],
         );
       }
-      await retireOverlapCycles(q, prKey, add);
+      for (const k of await retireOverlapCycles(q, prKey, add, lane)) touched.add(k);
     });
   }));
+  await refreshOverlapBodies(data, touched, token, bodyIo);
 }
 
 /** Explicit beats automatic (issue #1134 review): after recording explicit edges `prKey -> depKey`,
@@ -701,17 +726,28 @@ export async function unionDependencies(data: DataLayer, prKey: string, keys: st
  * so the two PRs can never both park at `waiting_deps`. Runs in the caller's transaction. */
 type TxHandle = Parameters<Parameters<ReturnType<DataLayer["open"]>["tx"]>[0]>[0];
 
-async function retireOverlapCycles(q: TxHandle, prKey: string, depKeys: readonly string[]) {
+/** Returns the PR keys whose overlap ordering changed (their PR-body sections need a refresh).
+ * `laneEdges` (merge-lane orderings) join both the cycle search and the reversal planning: a late
+ * explicit declaration can close a cycle THROUGH a lane (A leads B in a lane, C -> B automatic, then
+ * A -> C), and the automatic edge on that path must be retired too (#1134 review). */
+async function retireOverlapCycles(
+  q: TxHandle,
+  prKey: string,
+  depKeys: readonly string[],
+  laneEdges: readonly { pr_key: string; depends_on_key: string }[] = [],
+): Promise<Set<string>> {
+  const touched = new Set<string>();
   for (const depKey of depKeys) {
     const all = await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`);
-    const retired = overlapEdgesClosingCycle(all, prKey, depKey);
+    const retired = overlapEdgesClosingCycle([...all, ...laneEdges.map((e) => ({ ...e, source: "lane" }))], prKey, depKey);
     if (retired.length === 0) continue;
     const keyOf = (e: { pr_key: string; depends_on_key: string }) => `${e.pr_key}->${e.depends_on_key}`;
     const gone = new Set(retired.map(keyOf));
     // Re-plan (#1134 review): REVERSE each retired automatic edge where that keeps the graph acyclic,
     // so every overlapping pair stays serialised (just the other way round) instead of going unordered.
-    const kept = all.filter((e) => !gone.has(keyOf(e)));
+    const kept = [...all.filter((e) => !gone.has(keyOf(e))), ...laneEdges];
     for (const e of retired) {
+      touched.add(e.pr_key).add(e.depends_on_key);
       await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [
         e.pr_key,
         e.depends_on_key,
@@ -728,6 +764,7 @@ async function retireOverlapCycles(q: TxHandle, prKey: string, depKeys: readonly
       await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'leads' WHERE "pr_key" = ? AND "other_key" = ?`, [e.depends_on_key, e.pr_key]);
     }
   }
+  return touched;
 }
 
 /** Add an AUTOMATIC overlap edge (issue #1134): `source = 'overlap'`, so the merge stage may waive it
@@ -1175,7 +1212,7 @@ async function submitPrCritical(
     // back to the worker's launch dir (the legacy behavior) and escalates if it isn't a checkout.
     console.warn(`[submit] ${parsed.prKey} head branch unresolved — agent workspace won't be provisioned`);
   }
-  await registerDependencies(data, parsed.prKey, [...depKeys]);
+  await registerDependencies(data, parsed.prKey, [...depKeys], token);
 
   const ts = now();
   // Cooperative abandon check (#76): reuse the PR's existing capability token across re-runs (and
@@ -3210,6 +3247,8 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
           d.pr_key,
           d.depends_on_key,
         ]);
+      // The pair no longer orders: drop it from both PR bodies (the shared projection already hides it).
+      await refreshOverlapBodies(data, [d.pr_key, d.depends_on_key], token);
       continue;
     }
     return d.depends_on_key;

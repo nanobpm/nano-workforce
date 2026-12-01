@@ -193,17 +193,25 @@ function decodeFiles(raw: string): string[] {
   }
 }
 
-/** Every recorded overlap, grouped by PR — the `/status` read (one query). Best-effort: a store
- * predating migration 159 reads as no overlaps. */
+/** Every recorded overlap that still ORDERS its pair, grouped by PR — the ONE projection `/status`
+ * (`nwf status`) and every PR-body refresh read. Best-effort: a store predating migration 159 reads
+ * as no overlaps. A row is live only while the dependency edge it describes exists (`waits-on`:
+ * `pr_key -> other`; `leads`: `other -> pr_key`) — derived from `pr_dependencies`, so a waived,
+ * retired or reversed edge can never keep advertising an obsolete order (#1134 review). */
 export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
   const out = new Map<string, PrOverlap[]>();
   let rows: OverlapRow[] = [];
+  let edges = new Set<string>();
   try {
     rows = await overlapTable(data).all();
+    const depRows = await data.table<{ pr_key: string; depends_on_key: string }>("pr_dependencies", "pr_key").all();
+    edges = new Set(depRows.map((d) => `${d.pr_key}->${d.depends_on_key}`));
   } catch {
     return out;
   }
   for (const r of rows) {
+    const edge = r.relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
+    if (!edges.has(edge)) continue;
     const list = out.get(r.pr_key) ?? [];
     list.push({
       prKey: r.pr_key,
@@ -419,9 +427,29 @@ export async function detectPrOverlaps(
     }
   }
   if (overlaps.length === 0) return [];
-  // Refresh the body section of every PR touched, from the FULL recorded set (not just this pass).
-  const all = await readOverlapsByPr(data);
-  const touched = new Set(overlaps.map((o) => o.prKey));
+  await refreshOverlapBodies(data, overlaps.map((o) => o.prKey), token, io);
+  return overlaps;
+}
+
+/** Re-render the overlap section of each PR in `keys` from the committed projection
+ * ({@link readOverlapsByPr}) — the ONE body-refresh path, used after detection, after an explicit
+ * declaration reverses/retires an automatic edge, and after a waived edge is dropped (#1134 review).
+ * Best-effort per PR (logged); never throws. */
+export async function refreshOverlapBodies(
+  data: DataLayer,
+  keys: Iterable<string>,
+  token: string,
+  io: Pick<OverlapIo, "fetchBody" | "updateBody"> = { fetchBody: defaultOverlapIo(async () => false).fetchBody, updateBody: updatePrBody },
+): Promise<void> {
+  const touched = new Set(keys);
+  if (touched.size === 0) return;
+  let all: Map<string, PrOverlap[]>;
+  try {
+    all = await readOverlapsByPr(data);
+  } catch (err) {
+    console.warn(`[overlap] body refresh: ${err}`);
+    return;
+  }
   for (const key of touched) {
     const p = parsePr(key);
     if (!p) continue;
@@ -434,5 +462,4 @@ export async function detectPrOverlaps(
       console.warn(`[overlap] ${key} body: ${err}`);
     }
   }
-  return overlaps;
 }

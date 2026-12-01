@@ -7,7 +7,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
+import { renderOverlapSection } from "./prOverlap.ts";
 import { addOverlapDependency, unionDependencies, withOverlapLock } from "./service.ts";
+
+const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 
 function realDeps() {
   const db = new DatabaseSync(":memory:");
@@ -24,7 +27,10 @@ function realDeps() {
       return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));
     },
   };
-  const data = { open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }) } as unknown as DataLayer;
+  const data = {
+    open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }),
+    table: (name: string) => ({ all: () => q.query(`SELECT * FROM "${name}"`) }),
+  } as unknown as DataLayer;
   const source = (pr: string, dep: string) =>
     (db.prepare(`SELECT source FROM pr_dependencies WHERE pr_key = ? AND depends_on_key = ?`).get(pr, dep) as { source: string | null } | undefined)?.source;
   return { data, source, db };
@@ -39,7 +45,7 @@ test("provenance: an overlap edge is tagged 'overlap'", async () => {
 
 test("provenance: an explicit dep declared FIRST is never downgraded by an overlap edge", async () => {
   const { data, source, db } = realDeps();
-  await unionDependencies(data, "o/r#2", ["o/r#1"]);
+  await unionDependencies(data, "o/r#2", ["o/r#1"], "", noBodies);
   await addOverlapDependency(data, "o/r#2", "o/r#1");
   assertEquals(source("o/r#2", "o/r#1"), null);
   db.close();
@@ -48,7 +54,7 @@ test("provenance: an explicit dep declared FIRST is never downgraded by an overl
 test("provenance: an explicit dep declared LATER clears the overlap source", async () => {
   const { data, source, db } = realDeps();
   await addOverlapDependency(data, "o/r#2", "o/r#1");
-  await unionDependencies(data, "o/r#2", ["o/r#1"]);
+  await unionDependencies(data, "o/r#2", ["o/r#1"], "", noBodies);
   assertEquals(source("o/r#2", "o/r#1"), null);
   db.close();
 });
@@ -57,21 +63,34 @@ test("explicit beats automatic: declaring A -> B retires the overlap edge B -> A
   const { data, source, db } = realDeps();
   await addOverlapDependency(data, "o/r#2", "o/r#1"); // enrollment derived B(#2) -> A(#1)
   db.exec(`INSERT INTO pr_overlaps VALUES ('o/r#2','o/r#1','waits-on','[]','t'), ('o/r#1','o/r#2','leads','[]','t')`);
-  await unionDependencies(data, "o/r#1", ["o/r#2"]); // A then reports waiting-on-pr B
+  const bodies: Record<number, string> = {
+    1: renderOverlapSection("a", [{ prKey: "o/r#1", other: "o/r#2", relation: "leads", files: [] }]),
+    2: renderOverlapSection("b", [{ prKey: "o/r#2", other: "o/r#1", relation: "waits-on", files: [] }]),
+  };
+  const bodyIo = {
+    fetchBody: async (_r: string, n: number | string) => bodies[Number(n)] ?? null,
+    updateBody: async (_r: string, n: number | string, b: string) => {
+      bodies[Number(n)] = b;
+    },
+  };
+  await unionDependencies(data, "o/r#1", ["o/r#2"], "", bodyIo); // A then reports waiting-on-pr B
   assertEquals(source("o/r#2", "o/r#1"), undefined);
   assertEquals(source("o/r#1", "o/r#2"), null);
   const rel = (a: string, b: string) =>
     (db.prepare(`SELECT relation FROM pr_overlaps WHERE pr_key = ? AND other_key = ?`).get(a, b) as { relation: string }).relation;
   assertEquals(rel("o/r#1", "o/r#2"), "waits-on");
   assertEquals(rel("o/r#2", "o/r#1"), "leads");
+  // Both PR bodies are re-rendered from committed state: no stale opposite order (#1134 review).
+  assertEquals(bodies[1].includes("Waits on https://github.com/o/r/pull/2"), true);
+  assertEquals(bodies[2].includes("Leads https://github.com/o/r/pull/1"), true);
   db.close();
 });
 
 test("explicit beats automatic: a TRANSITIVE overlap cycle is broken too; explicit edges are kept", async () => {
   const { data, source, db } = realDeps();
-  await unionDependencies(data, "o/r#3", ["o/r#2"]); // explicit C -> B
+  await unionDependencies(data, "o/r#3", ["o/r#2"], "", noBodies); // explicit C -> B
   await addOverlapDependency(data, "o/r#2", "o/r#1"); // overlap B -> A
-  await unionDependencies(data, "o/r#1", ["o/r#3"]); // explicit A -> C closes A -> C -> B -> A
+  await unionDependencies(data, "o/r#1", ["o/r#3"], "", noBodies); // explicit A -> C closes A -> C -> B -> A
   assertEquals(source("o/r#2", "o/r#1"), undefined);
   assertEquals(source("o/r#3", "o/r#2"), null);
   db.close();
