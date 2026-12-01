@@ -33,7 +33,7 @@
 // worse than the pre-fix behaviour, and idempotent (a re-run re-adopts the SAME open PR rather than
 // opening a second one, because the adoption lookup runs before any create).
 import type { HeadPr } from "./github.ts";
-import { classifyAdoptablePrs } from "./implementReconcile.ts";
+import { classifyAdoptablePrs, openPrFromAheadBranch } from "./implementReconcile.ts";
 import { parsePr } from "./prParse.ts";
 import { sliceBranchCreate } from "./repoEnvelope.ts";
 
@@ -70,7 +70,12 @@ export type ComparisonLookup = (
   base: string,
   head: string,
   token: string,
-) => Promise<{ status: "ahead" | "behind" | "identical" | "diverged"; aheadBy: number; behindBy: number } | null>;
+) => Promise<{
+  status: "ahead" | "behind" | "identical" | "diverged";
+  aheadBy: number;
+  behindBy: number;
+  commitMessages?: readonly string[];
+} | null>;
 export type OpenPrLookup = (repo: string, branch: string, token: string) => Promise<HeadPr[] | null>;
 export type PrCreator = (
   repo: string,
@@ -173,32 +178,10 @@ export async function reconcileBlockedFeature(
   if (verdict.kind === "ambiguous") return escalate;
   if (verdict.kind === "one") return { featureStatus: "opened", prKey: `${parsed.repo}#${verdict.pr.number}` };
 
-  // 3. No open PR. Deliver only when the branch observably carries commits base lacks
-  //    (`aheadBy > 0` — GitHub's three-dot compare counts commits on head since the merge-base, so a
-  //    `diverged` branch that merely needs a rebase still qualifies; the convergence loop owns
-  //    green/mergeability, not this gate). `identical`/`behind` means no commit to deliver —
-  //    escalate. Unknown (null/throw) escalates rather than opening a maybe-empty PR.
-  let aheadBy: number;
-  try {
-    const cmp = await io.compare(parsed.repo, base, branch, token);
-    if (!cmp) return escalate;
-    aheadBy = cmp.aheadBy;
-  } catch {
-    return escalate;
-  }
-  if (aheadBy <= 0) return escalate;
-
-  // 4. The branch is pushed and ahead with no open PR — open it (a DRAFT: the agent reported
-  //    `blocked`, so it never vouched for the work as review-ready) and converge it. A create
-  //    failure/null escalates — the run records `blocked` with the branch still pushed, so the
-  //    human (or a re-dispatch) can open the same PR; never record an `opened` run with no PR.
-  if (!io.createPr) return escalate;
-  let created: { number: number; url: string } | null;
-  try {
-    created = await io.createPr(parsed.repo, branch, base, reconcilePrTitle(parsed.prKey), reconcilePrBody(parsed.prKey, branch), true, token);
-  } catch {
-    return escalate;
-  }
-  if (!created || !Number.isFinite(created.number) || created.number <= 0) return escalate;
-  return { featureStatus: "opened", prKey: `${parsed.repo}#${created.number}` };
+  // 3–4. No open PR: open a DRAFT PR from the branch only when it observably carries commits base
+  //      lacks (the agent reported `blocked`, so it never vouched for the work as review-ready).
+  const outcome = await openPrFromAheadBranch(parsed.repo, branch, base, io, token, reconcilePrTitle(parsed.prKey), reconcilePrBody(parsed.prKey, branch));
+  if (outcome.kind !== "created") return escalate;
+  return { featureStatus: "opened", prKey: `${parsed.repo}#${outcome.number}` };
 }
+

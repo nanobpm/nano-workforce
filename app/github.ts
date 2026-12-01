@@ -2751,7 +2751,8 @@ function isEpicBranch(branch: string): boolean {
 }
 
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
- * (a 404 from the git-ref endpoint). Throws only on a genuine transport failure. */
+ * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
+ * `object.sha`) — only an explicit 404 proves absence. */
 async function branchHeadSha(repo: string, branch: string, token: string): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
@@ -2765,8 +2766,9 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
       const out = await runGh(["api", apiPath]);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { object?: { sha?: string } };
-      return j.object?.sha ?? null;
+      return requireRefSha(j, apiPath);
     } catch (err) {
+      if (err instanceof MalformedRefError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (/\b404\b|not found|no such/i.test(msg)) return null;
       throw err;
@@ -2780,7 +2782,18 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
   if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { object?: { sha?: string } };
-  return j.object?.sha ?? null;
+  return requireRefSha(j, apiPath);
+}
+
+/** A successful git-ref read whose body carries no `object.sha` (e.g. a non-exact match's array, or a
+ * truncated body). It is NOT proof of absence — only an explicit 404 is — so it throws instead of
+ * resolving `null`, keeping every caller fail-closed (#1142 review). */
+class MalformedRefError extends Error {}
+
+function requireRefSha(j: { object?: { sha?: string } } | null, apiPath: string): string {
+  const sha = j?.object?.sha;
+  if (typeof sha !== "string" || sha === "") throw new MalformedRefError(`malformed git-ref response for ${apiPath}: no object.sha`);
+  return sha;
 }
 
 /** The ancestry relationship between two commits on `repo`, from GitHub's compare endpoint
@@ -2795,6 +2808,9 @@ export interface CommitComparison {
   readonly status: "ahead" | "behind" | "identical" | "diverged";
   readonly aheadBy: number;
   readonly behindBy: number;
+  /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
+   *  Used to tie a recovered branch's commits to its issue (issue #1138). */
+  readonly commitMessages?: readonly string[];
 }
 
 export async function compareCommits(
@@ -2810,7 +2826,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -2829,7 +2845,15 @@ export async function compareCommits(
       }
       return v;
     };
-    return { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const commitMessages = Array.isArray(j.commits)
+      ? j.commits.flatMap((c: unknown) => {
+          const m = c && typeof c === "object" && "commit" in c ? c.commit : undefined;
+          const msg = m && typeof m === "object" && "message" in m ? m.message : undefined;
+          return typeof msg === "string" ? [msg] : [];
+        })
+      : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
     const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"]);

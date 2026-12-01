@@ -1445,6 +1445,18 @@ test("fetchBranchHead: a 404 (branch absent) resolves to null, never throws", as
   assertEquals(sha, null);
 });
 
+test("fetchBranchHead: a malformed 2xx (no object.sha) throws — only a 404 proves absence (#1142)", async () => {
+  for (const body of [[], {}, { object: {} }, { object: { sha: "" } }, null]) {
+    let threw = false;
+    try {
+      await withRefFetch(() => ({ status: 200, body }), () => fetchBranchHead("o/r", "feat/x", "tok"));
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true, `body ${JSON.stringify(body)} must throw`);
+  }
+});
+
 test("fetchBranchHead: no usable transport (token mode, empty token) resolves to null, never throws", async () => {
   // The documented contract promises `null` when no transport is usable, matching fetchPrHead /
   // fetchPrBase — a missing token under the token transport must not surface an exception to callers

@@ -8,6 +8,8 @@ import { assertEquals } from "#test-assert";
 import type { HeadPr } from "./github.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
 import {
+  commitsReferenceIssue,
+  globallyUniqueIssueNumber,
   implementCellBranch,
   isKeylessOpened,
   reconcileBranches,
@@ -503,4 +505,227 @@ test("reconcileImplement: keyless 'opened' + NO PR → auto-retry once, like a c
   assertEquals(res.reconciled, false);
   assertEquals(res.retry, true);
   assertEquals(res.retried, true);
+});
+
+// Issue #1138: recovery must not repeat implementation work that is already on the remote.
+type Created = { number: number; url: string };
+function deliverIo(
+  aheadBy: number | null,
+  created: Created | null = { number: 900, url: "u" },
+  opts: { head?: string | null | "throw"; compareThrows?: boolean; createThrows?: boolean; messages?: string[] } = {},
+) {
+  const commitMessages = opts.messages ?? ["feat: work (#2186)", "fix: more\n\nRefs #5"];
+  const creates: Array<{ head: string; base: string; title: string; draft: boolean }> = [];
+  // Default: the branch exists unless the comparison models "absent" (aheadBy === null).
+  const head = "head" in opts ? opts.head : aheadBy === null ? null : "sha1";
+  return {
+    creates,
+    io: {
+      branch: async () => {
+        if (head === "throw") throw new Error("github 502");
+        return head ?? null;
+      },
+      compare: async () => {
+        if (opts.compareThrows) throw new Error("github 502");
+        return aheadBy === null ? null : { status: "ahead" as const, aheadBy, behindBy: 0, commitMessages };
+      },
+      createPr: async (_r: string, head: string, base: string, title: string, _b: string, draft: boolean) => {
+        creates.push({ head, base, title, draft });
+        if (opts.createThrows) throw new Error("github 502");
+        return created;
+      },
+    },
+  };
+}
+
+test("reconcileImplement (#1138): pushed branch with NO PR and no result → opens a draft PR and adopts it", async () => {
+  const d = deliverIo(3);
+  const res = await reconcileImplement(
+    { status: null, subjectKey: "nanobpm/nano-bpm#2186", taskId: "issue-2186", baseBranch: "main" },
+    async () => [],
+    "token",
+    d.io,
+  );
+  assertEquals(res, { reconciled: true, status: "opened", pr: "nanobpm/nano-bpm#900", ...verified });
+  assertEquals(d.creates.length, 1);
+  assertEquals(d.creates[0].head, "feat/issue-2186");
+  assertEquals(d.creates[0].base, "main");
+  assertEquals(d.creates[0].draft, true);
+});
+
+test("reconcileImplement (#1138): crash mid-implementation after a push (claimed completion) → adopt the branch, NOT an auto-retry", async () => {
+  const d = deliverIo(1);
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" },
+    async () => [],
+    "token",
+    d.io,
+  );
+  assertEquals(res.reconciled, true);
+  assertEquals(res.retry, false);
+  assertEquals(res.pr, "owner/repo#900");
+});
+
+test("reconcileImplement (#1138): a branch with nothing over base (or absent) still retries/escalates; no PR is opened", async () => {
+  const empty = deliverIo(0);
+  const r1 = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" }, async () => [], "t", empty.io);
+  assertEquals(r1.retry, true);
+  const absent = deliverIo(null);
+  const r2 = await reconcileImplement({ status: null, subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" }, async () => [], "t", absent.io);
+  assertEquals(r2, { reconciled: false, status: null, pr: null, ...verified });
+  assertEquals(empty.creates.length + absent.creates.length, 0);
+});
+
+test("reconcileImplement (#1138): an open PR on ANOTHER base does not block recovery — the pushed branch delivers onto the run's base", async () => {
+  const d = deliverIo(4);
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" },
+    async () => [openPr(77, "old-base")],
+    "token",
+    d.io,
+  );
+  assertEquals(res.reconciled, true);
+  assertEquals(res.retry, false);
+  assertEquals(res.pr, "owner/repo#900");
+  assertEquals(d.creates.map((c) => c.base), ["main"]);
+});
+
+test("reconcileImplement (#1138): a re-run adopts the PR an earlier recovery opened (idempotent, no second create)", async () => {
+  const d = deliverIo(4);
+  const res = await reconcileImplement(
+    { status: null, subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" },
+    async () => [openPr(900, "main")],
+    "token",
+    d.io,
+  );
+  assertEquals(res.pr, "owner/repo#900");
+  assertEquals(d.creates.length, 0);
+});
+
+// #1142 review: an UNKNOWN delivery state (branch/compare read failed, or the branch is ahead but the
+// PR create failed or its response was lost) must never be treated as confirmed absence — no
+// auto-retry (that would redispatch work already on the remote), escalate unverified instead.
+for (const [name, d] of [
+  ["branch read throws", () => deliverIo(2, undefined, { head: "throw" })],
+  ["compare throws", () => deliverIo(2, undefined, { compareThrows: true })],
+  ["compare unavailable (null) on an existing branch", () => deliverIo(null, undefined, { head: "sha1" })],
+  ["create throws on an ahead branch", () => deliverIo(2, undefined, { createThrows: true })],
+  ["create returns no PR (lost response) on an ahead branch", () => deliverIo(2, null)],
+] as const) {
+  for (const status of ["completed", "opened"]) {
+    test(`reconcileImplement (#1142): ${name} → escalate unverified, NO retry (status ${status})`, async () => {
+      const res = await reconcileImplement(
+        { status, subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" },
+        async () => [],
+        "t",
+        d().io,
+      );
+      assertEquals(res.retry, false);
+      assertEquals(res.retried, false);
+      assertEquals(res.reconciled, false);
+      assertEquals(res.deliveryVerified, false);
+    });
+  }
+}
+
+test("reconcileImplement (#1142): a branch that was never pushed is CONFIRMED absent → the one auto-retry still fires", async () => {
+  const d = deliverIo(2, undefined, { head: null });
+  const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main" }, async () => [], "t", d.io);
+  assertEquals(res.retry, true);
+  assertEquals(res.deliveryVerified, true);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1142): delivery I/O wired but NO base → escalate unverified, never auto-retry", async () => {
+  const d = deliverIo(2);
+  const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5" }, async () => [], "t", d.io);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1142): an unknown create on the REPORTED branch stops recovery — no PR from the fallback", async () => {
+  const creates: string[] = [];
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main", branch: "feat/custom" },
+    async () => [],
+    "t",
+    {
+      branch: async () => "sha1",
+      compare: async () => ({ status: "ahead" as const, aheadBy: 2, behindBy: 0 }),
+      createPr: async (_r: string, head: string) => {
+        creates.push(head);
+        if (head === "feat/custom") throw new Error("lost response");
+        return { number: 901, url: "u" };
+      },
+    },
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+  // A pushed NON-deterministic branch has unverifiable ownership: escalate before any create.
+  assertEquals(creates, []);
+});
+
+test("reconcileImplement (#1142): an unknown branch read on the REPORTED branch stops recovery before the fallback", async () => {
+  const reads: string[] = [];
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main", branch: "feat/custom" },
+    async () => [],
+    "t",
+    {
+      branch: async (_r: string, b: string) => {
+        reads.push(b);
+        throw new Error("502");
+      },
+      compare: async () => ({ status: "ahead" as const, aheadBy: 2, behindBy: 0 }),
+      createPr: async () => ({ number: 901, url: "u" }),
+    },
+  );
+  assertEquals(res.retry, false);
+  assertEquals(reads, ["feat/custom"]);
+});
+
+// #1142 escalation answer (B): auto-open only the deterministic branch of a globally-unique
+// `issue-<N>` id whose commits reference `#<N>`; anything else escalates unverified.
+test("reconcileImplement (#1142): a plan-local id (t1) with a pushed ahead branch escalates unverified — no PR opened", async () => {
+  const d = deliverIo(2, undefined, { messages: ["feat: t1 work (#7)"] });
+  const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main" }, async () => [], "t", d.io);
+  assertEquals(res.reconciled, false);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1142): issue-N branch whose commits reference #N auto-opens", async () => {
+  const d = deliverIo(2, undefined, { messages: ["feat: thing\n\nCloses #77"] });
+  const res = await reconcileImplement({ status: null, subjectKey: "owner/repo#77", taskId: "issue-77", baseBranch: "main" }, async () => [], "t", d.io);
+  assertEquals(res.pr, "owner/repo#900");
+  assertEquals(d.creates.map((c) => c.head), ["feat/issue-77"]);
+});
+
+for (const [name, messages] of [
+  ["commits reference no issue", ["feat: unrelated"]],
+  ["commits reference only a longer number (#770)", ["feat: x (#770)"]],
+  ["compare lists no commits", undefined],
+] as const) {
+  test(`reconcileImplement (#1142): issue-N branch whose ${name} escalates unverified`, async () => {
+    const d = deliverIo(2);
+    const io = { ...d.io, compare: async () => ({ status: "ahead" as const, aheadBy: 2, behindBy: 0, commitMessages: messages }) };
+    const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#77", taskId: "issue-77", baseBranch: "main" }, async () => [], "t", io);
+    assertEquals(res.reconciled, false);
+    assertEquals(res.retry, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+test("globallyUniqueIssueNumber / commitsReferenceIssue", () => {
+  assertEquals(globallyUniqueIssueNumber("issue-12"), 12);
+  assertEquals(globallyUniqueIssueNumber("t1"), null);
+  assertEquals(globallyUniqueIssueNumber("issue-0"), null);
+  assertEquals(globallyUniqueIssueNumber("issue-12a"), null);
+  assertEquals(commitsReferenceIssue(["x #12"], 12), true);
+  assertEquals(commitsReferenceIssue(["x #123"], 12), false);
+  assertEquals(commitsReferenceIssue(undefined, 12), false);
 });
