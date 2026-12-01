@@ -11,6 +11,7 @@
 // guessed default.
 
 import { redactProbeTargetForDisplay } from "./deliveryGraphCompiler.ts";
+import { handleOfIssueStateCommand } from "./featureReadiness.ts";
 
 /** The effective settings of a started run, as seeded on its engine instance. */
 export interface EffectiveSettings {
@@ -47,6 +48,13 @@ export function blockedOnOf(probes: unknown): string[] | null {
     const kind: unknown = Reflect.get(p, "kind");
     const target: unknown = Reflect.get(p, "target");
     if (typeof target !== "string" || target === "") continue;
+    // A desugared `blockedOn` handle (`gh api repos/<o>/<r>/issues/<n> --jq .state`) displays as the
+    // handle it waits on — its shape is slug/number-constrained, so it carries no secret (issue #1147).
+    const handle = typeof kind === "string" && kind.trim() === "command" ? handleOfIssueStateCommand(target) : null;
+    if (handle) {
+      targets.push(handle);
+      continue;
+    }
     // Fail closed: a probe without a string kind cannot be classified, so its target is redacted.
     targets.push(typeof kind === "string" ? redactProbeTargetForDisplay({ kind, target }) : "<redacted>");
   }

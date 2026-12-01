@@ -14,7 +14,7 @@ type Row = any;
 
 const T0 = "2026-11-01T00:00:00Z";
 
-function memApp(stores: Record<string, Row[]>, pks: Record<string, string>, vars: Row[] = []): AppApi {
+function memApp(stores: Record<string, Row[]>, pks: Record<string, string>, vars: Row[] = [], elements: Row[] = []): AppApi {
   const table = (name: string) => {
     const rows = stores[name] ?? [];
     const pk = pks[name];
@@ -37,6 +37,9 @@ function memApp(stores: Record<string, Row[]>, pks: Record<string, string>, vars
   const engine = {
     async searchVariables(q: Record<string, unknown>) {
       return vars.filter((v) => Object.entries(q).every(([k, val]) => v[k] === val));
+    },
+    async searchElementInstances(q: Record<string, unknown>) {
+      return elements.filter((e) => Object.entries(q).every(([k, val]) => e[k] === val));
     },
   };
   return { data: { table: withTrackingViews(table) }, engine, log: noopLog() } as unknown as AppApi;
@@ -155,6 +158,32 @@ test("a feature's blockedOn is redacted display strings — never raw probes car
   assertEquals(JSON.stringify(res.body).includes("TOKEN"), false);
   assertEquals(String(shown[0]).includes("user:"), false);
   assertEquals(shown.slice(1), ["<redacted>", "<redacted>", "<redacted>"]);
+});
+
+test("issue #1147: a feature parked in its readiness preflight reports what it is waiting on", async () => {
+  const probes = {
+    name: "readinessProbes",
+    processInstanceKey: "proc-f",
+    scopeKey: "proc-f",
+    value: JSON.stringify([
+      { kind: "command", target: "gh api repos/nanobpm/nano-bpm/issues/2005 --jq .state", match: { stdoutIncludes: "closed" } },
+      { kind: "command", target: "curl -H 'Authorization: Bearer TOKEN' x" },
+    ]),
+  };
+  const parked = memApp({ feature_runs: [feature()] }, PKS, [probes], [
+    { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "e1" },
+  ]);
+  const res = (await handler(input("o/r#5"), parked)) as Row;
+  // A desugared blockedOn handle displays as the handle; an arbitrary command stays redacted.
+  assertEquals(res.body.settings.blockedOn, ["nanobpm/nano-bpm#2005", "<redacted>"]);
+  assertEquals(res.body.waitingOn, ["nanobpm/nano-bpm#2005", "<redacted>"]);
+  assertEquals(JSON.stringify(res.body).includes("TOKEN"), false);
+
+  // Past the gate (no active preflight) the run is no longer waiting, though its blockedOn setting stays.
+  const released = memApp({ feature_runs: [feature()] }, PKS, [probes]);
+  const after = (await handler(input("o/r#5"), released)) as Row;
+  assertEquals(after.body.waitingOn, null);
+  assertEquals(after.body.settings.blockedOn, ["nanobpm/nano-bpm#2005", "<redacted>"]);
 });
 
 test("a converging feature carries its convergence-loop PR as a child, worker/lease and both instance keys", async () => {
@@ -327,6 +356,7 @@ test("a live epic parked on its readiness wait surfaces the gate as stage + bloc
   const b = ((await handler(input("o/r#5"), app)) as Row).body;
   assertEquals(b.stage, "Waiting on o/p capability");
   assertEquals(b.settings.blockedOn, [{ waitGate: "waiting", label: "Waiting on o/p capability" }]);
+  assertEquals(b.waitingOn, ["Waiting on o/p capability"]);
 });
 
 test("a cancelled PR run and a cancelled delivery run with a stale incident_key read `cancelled`", async () => {

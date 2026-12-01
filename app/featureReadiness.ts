@@ -22,6 +22,7 @@
 // The derivation is pure (no I/O, no engine) so it is trivially unit-testable — the seam
 // `startFeature` calls at submit to seed the gate.
 import { parseIssue } from "./plan.ts";
+import { parsePr } from "./prParse.ts";
 import {
   DEFAULT_READINESS_TIMEOUT,
   parseProbe,
@@ -99,10 +100,35 @@ function desugarHandle(handle: string, consumerPackage: string | null): Readines
   // `/issues/<n>` state check covers both an issue being closed and a PR being merged (→ closed).
   return {
     kind: "command",
-    target: `gh api repos/${parsed.repo}/issues/${parsed.number} --jq .state`,
+    target: issueStateCommand(parsed.repo, parsed.number),
     match: { stdoutIncludes: "closed" },
     onTimeout: "escalate",
   };
+}
+
+/** The `command` target the "merged is enough" fallback probes: the issue/PR's REST state. One builder
+ * so {@link handleOfIssueStateCommand} can recognise exactly this shape again. */
+export function issueStateCommand(repo: string, number: number): string {
+  return `gh api repos/${repo}/issues/${number} --jq .state`;
+}
+
+const ISSUE_STATE_PREFIX = "gh api repos/";
+const ISSUE_STATE_SUFFIX = " --jq .state";
+
+/** The `owner/repo#N` handle a desugared `blockedOn` command probe waits on, or null for any other
+ * command. Safe to display: it is recognised only when the target is EXACTLY what
+ * {@link issueStateCommand} builds for a slug-constrained repo and a numeric issue, so it can carry no
+ * secret — unlike an arbitrary `command` target, which stays `<redacted>` (issue #1147: "waiting on X"). */
+export function handleOfIssueStateCommand(target: string): string | null {
+  const t = target.trim();
+  if (!t.startsWith(ISSUE_STATE_PREFIX) || !t.endsWith(ISSUE_STATE_SUFFIX)) return null;
+  const path = t.slice(ISSUE_STATE_PREFIX.length, t.length - ISSUE_STATE_SUFFIX.length);
+  const cut = path.lastIndexOf("/issues/");
+  if (cut < 0) return null;
+  const repo = path.slice(0, cut);
+  const number = Number(path.slice(cut + "/issues/".length));
+  if (!GITHUB_SLUG.test(repo) || !Number.isSafeInteger(number) || number <= 0) return null;
+  return issueStateCommand(repo, number) === t ? `${repo}#${number}` : null;
 }
 
 /** Parse + desugar a feature's optional intake readiness into the gate's `readinessProbes` +
@@ -153,4 +179,46 @@ export function parseFeatureReadiness(
     .map((p) => readinessPollEvery(p, env))
     .reduce((a, b) => (isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) < isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a));
   return { probes, probeTimeout, probePollEvery };
+}
+
+/** A dependency line in an issue body: `Depends on #12`, `Depends-on: owner/repo#12, #13`,
+ * `Blocked by #12` (optionally bulleted). Only a line that STARTS with the keyword counts, and only the
+ * issue refs immediately following it — prose that merely mentions "depends on" mid-sentence is not a
+ * declared dependency. */
+const DEPENDENCY_LINE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:depends[-\s]?on|blocked[-\s]?by)(?:\*\*)?\s*:?\s*(.+)$/i;
+
+/** Extract the `owner/repo#N` handles an issue body declares as prerequisites (issue #1147). A bare
+ * `#N` resolves against `repo` (the issue's own repo); a GitHub issue/PR URL is accepted too. The
+ * issue's own handle (`self`) is dropped so a run can never wait on itself. Pure — the intake seam feeds
+ * the result into the `blockedOn` shorthand so a declared prerequisite PARKS the run (no agent is
+ * dispatched until it closes/merges) instead of dispatching an agent that finds it missing and escalates. */
+export function parseIssueDependencies(body: string | null | undefined, repo: string, self?: string): string[] {
+  const out = new Set<string>();
+  for (const line of (body ?? "").split(/\r?\n/)) {
+    const m = line.match(DEPENDENCY_LINE);
+    if (!m) continue;
+    for (const raw of m[1].split(/[,\s]+/)) {
+      const tok = raw.replace(/[.;:)]+$/, "");
+      if (tok === "" || /^(and|&)$/i.test(tok)) continue;
+      // A bare `#N` is the issue's own repo; full handles and issue/PR URLs go through the canonical
+      // grammars (`parseIssue` → `parsePr`), never a local regex.
+      const ref = parseIssue(/^#\d+$/.test(tok) ? `${repo}${tok}` : tok) ?? parsePr(tok);
+      if (!ref) break; // the ref list ends at the first non-ref word ("Depends on #2 being fixed")
+      const handle = "planKey" in ref ? ref.planKey : ref.prKey;
+      if (handle !== self) out.add(handle);
+    }
+  }
+  return [...out];
+}
+
+/** Merge the issue-body prerequisites into an intake's explicit `blockedOn` list (deduplicated,
+ * explicit handles first). A non-array explicit value is returned unchanged so `parseFeatureReadiness`
+ * still rejects it loudly. */
+export function mergeBlockedOn(explicit: unknown, fromBody: readonly string[]): unknown {
+  if (fromBody.length === 0) return explicit;
+  if (explicit !== undefined && explicit !== null && !Array.isArray(explicit)) return explicit;
+  const merged: unknown[] = Array.isArray(explicit) ? [...explicit] : [];
+  const seen = new Set(merged.map((h) => (typeof h === "string" ? h.trim() : h)));
+  for (const h of fromBody) if (!seen.has(h)) merged.push(h);
+  return merged;
 }

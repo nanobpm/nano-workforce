@@ -7,7 +7,7 @@
 // derived, and malformed intake fails loudly at submit.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { parseFeatureReadiness } from "./featureReadiness.ts";
+import { mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "./featureReadiness.ts";
 
 const ENV = { NANO_READINESS_POLL_TIMEOUT: "PT30M", NANO_READINESS_POLL_EVERY_MS: "15000" } as Record<string, string | undefined>;
 
@@ -165,4 +165,36 @@ test("parseFeatureReadiness: a non-array readiness/blockedOn is rejected", () =>
   }
   assertEquals(a, true);
   assertEquals(b, true);
+});
+
+// ── Issue #1147: prerequisites the ISSUE declares park the run ─────────────────────────────────────
+test("parseIssueDependencies: extracts Depends on / Blocked by lines, resolving bare #N to the issue repo", () => {
+  const body = [
+    "## Problem",
+    "This depends on #3 being fixed first, in prose — not a declaration.",
+    "Depends on #2004",
+    "- Depends-on: nanobpm/nano-bpm#2005, #2005 and other/repo#7.",
+    "**Blocked by** https://github.com/o/r/pull/12",
+    "Depends on #2006 (this issue itself)",
+  ].join("\n");
+  assertEquals(parseIssueDependencies(body, "nanobpm/nano-bpm", "nanobpm/nano-bpm#2006"), [
+    "nanobpm/nano-bpm#2004",
+    "nanobpm/nano-bpm#2005",
+    "other/repo#7",
+    "o/r#12",
+  ]);
+  assertEquals(parseIssueDependencies(null, "o/r"), []);
+  assertEquals(parseIssueDependencies("Depends on the new API landing", "o/r"), []);
+});
+
+test("mergeBlockedOn + parseFeatureReadiness: issue-body prerequisites desugar to closed-state gate probes", () => {
+  const blockedOn = mergeBlockedOn(["o/r#1"], ["o/r#1", "o/r#2"]);
+  assertEquals(blockedOn, ["o/r#1", "o/r#2"]);
+  const gate = parseFeatureReadiness({ blockedOn }, {});
+  assertEquals(
+    gate.probes.map((p) => p.target),
+    ["gh api repos/o/r/issues/1 --jq .state", "gh api repos/o/r/issues/2 --jq .state"],
+  );
+  assertEquals(mergeBlockedOn(undefined, []), undefined);
+  assertEquals(mergeBlockedOn("bad", ["o/r#1"]), "bad");
 });
