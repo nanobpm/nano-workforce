@@ -1206,6 +1206,28 @@ export async function fetchIssueTitle(
   }
 }
 
+/** Best-effort read of an issue's body (issue #1133: the auto-accept classifier reads the run's issue
+ * for explicit `nano-scope-in:` lines). Null on any failure — the caller treats a missing body as "no
+ * scope-in terms", and the classifier still fails closed on every other category. */
+export async function fetchIssueBody(repo: string, number: number | string, token: string): Promise<string | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "body"]);
+      const j: unknown = JSON.parse(out);
+      return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
+    }
+    if (!token) return null;
+    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) return null;
+    const j: unknown = await r.json();
+    return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Coalesce best-effort title candidates to a non-blank identity for the title-led grids (issue
  * #248). A candidate that is null/undefined OR blank/whitespace-only is treated as missing —
  * external data (`fetchIssueTitle`/`fetchPrMeta`) can legitimately return `""`, which `??` would
@@ -2230,7 +2252,10 @@ export function classifyBlockedCause(s: PrState): BlockedCause {
  * Degrades safely: with no declared `requiredChecks`, or in token mode where checks can't be
  * enumerated (`failingChecks < 0`, so the per-check lists are empty), it returns `"pass"` and never
  * newly blocks or waits — repos keep exactly today's behaviour. */
-function requiredChecksVerdict(s: PrState, protocol?: MergeProtocol): "blocked" | "waiting" | "pass" {
+export function requiredChecksVerdict(
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  protocol?: MergeProtocol,
+): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
   if (required.length === 0) return "pass";
   // Token mode: the transport can't enumerate checks (`failingChecks === -1`), so the per-check lists
@@ -2548,6 +2573,34 @@ export async function fetchRepoFile(
   });
   if (!r.ok) return null;
   return await r.text();
+}
+
+/** STRICT variant of {@link fetchRepoFile} for safety gates: `null` ONLY when the file is confirmed
+ * absent (HTTP 404); any other failure — no usable transport, auth, rate limit, 5xx, network — THROWS,
+ * so a caller can never mistake an unreadable authoritative descriptor for a missing one. */
+export async function fetchRepoFileStrict(repo: string, path: string, token: string): Promise<string | null> {
+  const apiPath = `repos/${repo}/contents/${path}`;
+  if (await useGh()) {
+    try {
+      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isNotFoundMessage(msg)) return null;
+      throw new Error(`fetchRepoFileStrict ${repo}:${path}: ${msg}`);
+    }
+  }
+  if (!token) throw new Error(`fetchRepoFileStrict ${repo}:${path}: no usable GitHub transport`);
+  const r = await fetch(`https://api.github.com/${apiPath}`, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`fetchRepoFileStrict ${repo}:${path}: HTTP ${r.status}`);
+  return await r.text();
+}
+
+/** Pure: does a `gh api` error message report a confirmed 404 (and nothing else)? */
+export function isNotFoundMessage(msg: string): boolean {
+  return /\(HTTP 404\)/.test(msg);
 }
 
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks

@@ -239,6 +239,9 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
     reopen: async (_repo, n) => {
       calls.push(`reopen:${n}`);
     },
+    updateIssueBody: async (_repo, n) => {
+      calls.push(`update:${n}`);
+    },
     createIssue: async (_repo, issue) => {
       calls.push("create");
       created.push(issue);

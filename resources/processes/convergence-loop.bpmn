@@ -106,6 +106,7 @@
           <nano:extend name="prKey" type="string" />
           <nano:extend name="repo" type="string" optional="true" />
           <nano:extend name="prNumber" type="integer" optional="true" />
+          <nano:extend name="round" type="integer" optional="true" />
         </nano:shape>
         <nano:shape id="PrConvergeGateOut" name="Converge gate — result">
           <nano:extend name="convergeBlocked" type="boolean" />

@@ -163,8 +163,12 @@ export const MCP_TOOL_COUNT_BUDGET = 61;
  * RAISE PROVENANCE — 96_000 → 97_000 (#1055): the read-only `getDeliveryGraphRun` per-node progress
  * tool (`DeliveryGraphRunProgress` / `DeliveryGraphNodeProgress` schemas). Measured 96,089 bytes
  * serialized. Deliberate, documented growth of a real new read surface — not schema fat.
+ *
+ * RAISE PROVENANCE — 97_000 → 98_000 (#1133): the opt-in `autoAcceptAfterRounds` start option on the
+ * convergence-loop and feature start tools (description trimmed to its essentials). Measured 97,823
+ * bytes serialized. Deliberate, documented growth of a real new start option — not schema fat.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 97_000;
+export const MCP_SURFACE_BYTES_BUDGET = 98_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

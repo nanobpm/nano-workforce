@@ -14,6 +14,7 @@ import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudi
 import { AGENT_SLA_JOB_TYPES, deliveryNodeActivationJobType, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
+import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -92,6 +93,7 @@ import {
 } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import {
+  admitPlan,
   capabilityGates,
   inboundPlanDeps,
   type Plan,
@@ -6033,6 +6035,24 @@ export async function pollOnce(
   await reconcileMissingPrRows(data, token, { engine });
   await pollPromotion(data, engine, token);
   await pollFeatureDelivery(data, engine);
+  // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
+  // the accepted code on the base branch).
+  try {
+    await pollAutoAcceptFollowUps(
+      data,
+      defaultFollowUpStarter(
+        data,
+        engine,
+        (repo, base) => admitPlan(data, repo, base, token, { confirmDefaultBase: true, allowSharedBase: true }),
+        async (prKey) => {
+          const pr = parsePr(prKey);
+          return pr !== null && (await fetchPrState(pr.repo, pr.number, token))?.merged === true;
+        },
+      ),
+    );
+  } catch (err) {
+    console.error(`[poller] auto-accept follow-ups: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);
   await pollLineage(data);

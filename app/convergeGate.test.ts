@@ -609,9 +609,11 @@ async function makeUnderTest(deps: {
   reviewCommitId?: string | null;
   headSha?: string | null;
   readComments?: (repo: string, n: number) => Promise<any[] | null>;
+  autoAccept?: any;
 }) {
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   return makeHandler({
+    autoAccept: deps.autoAccept,
     readComments: deps.readComments,
     readThreads: deps.readThreads,
     readReview: async (repo, n) => {
@@ -1584,4 +1586,104 @@ test("converge-gate #1037: a trusted nano-assessment accept for THIS head clears
   assertEquals((await run([comment("nano-assessment: accept 1234567")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "NONE")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "MEMBER", "github-actions[bot]")])).convergeBlocked, true);
+});
+
+// ── Opt-in auto-accept after N rounds (issue #1133) ──────────────────────────
+test("converge-gate #1133: an auto-accepted residual verdict converges (the runner gets head + round)", async () => {
+  const seen: any[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+    autoAccept: async (_app: unknown, args: any) => {
+      seen.push(args);
+      return { decision: "accept", category: null, reason: "ok", followUpUrl: "https://github.com/o/r/issues/9" };
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 4 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals([seen[0].head, seen[0].round, seen[0].prKey], [ASSESS_HEAD, 4, "o/r#1"]);
+});
+
+test("converge-gate #1133: an escalating classifier decision still blocks, naming the category", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+    autoAccept: async () => ({ decision: "escalate", category: "security", reason: "secret leak", followUpUrl: null }),
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 4 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeAckOnly, false);
+  assertStringIncludes(out.convergeBlockReason ?? "", "nano-assessment: accept 68de21c");
+  assertStringIncludes(out.convergeBlockReason ?? "", "escalated (security)");
+});
+
+test("converge-gate #1133: auto-accept OFF (null) or a throwing runner keeps the human assessment (fail closed)", async () => {
+  for (const autoAccept of [async () => null, async () => { throw new Error("boom"); }]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => [],
+      readReviewBody: async () => CLOSER_LOOK,
+      reviewCommitId: ASSESS_HEAD,
+      headSha: ASSESS_HEAD,
+      readComments: async () => [],
+      autoAccept,
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 9 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true);
+  }
+});
+
+test("#1133 autoAcceptIssueKeys: lineage root + closing + Refs/Part of refs form ONE issue set", async () => {
+  const { autoAcceptIssueKeys } = await import("../workers/converge-gate/worker.ts");
+  const keys = autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "o/r#12", prText: "feat: x\nRefs #12\nPart of #13\nCloses #14" });
+  assertEquals(keys.map((k) => `${k.repo}#${k.number}`).sort(), ["o/r#12", "o/r#13", "o/r#14"]);
+  // A non-issue lineage key (a UUID) contributes nothing; unreadable PR text still keeps the root.
+  assertEquals(autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "bcdd8e60-9e55", prText: null }), []);
+  assertEquals(
+    autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "o/r#9", prText: null }).map((k) => k.number),
+    [9],
+  );
+});
+
+test("#1135 checkStateForHead: a check rollup read for another (or unknown) head is unreadable", async () => {
+  const { checkStateForHead } = await import("../workers/converge-gate/worker.ts");
+  const s = { headRefOid: "aaa", failingChecks: 0 };
+  assertEquals(checkStateForHead(s, "aaa"), s);
+  assertEquals(checkStateForHead(s, "bbb"), null);
+  assertEquals(checkStateForHead({ headRefOid: null, failingChecks: 0 }, "aaa"), null);
+  assertEquals(checkStateForHead(null, "aaa"), null);
+});
+
+test("#1135 requiredChecksGate: auto-accept honours declared required checks (presence + accepted conclusions)", async () => {
+  const { requiredChecksGate } = await import("../workers/converge-gate/worker.ts");
+  const { parseMergeProtocol } = await import("./mergeProtocol.ts");
+  const protocol = parseMergeProtocol({ requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] });
+  assert(protocol.requiredChecks.length === 1, "fixture protocol must declare build");
+  const base = { failingChecks: 0, failingCheckNames: [] as string[], pendingCheckNames: [] as string[] };
+  const skipped = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["SKIPPED"] } };
+  const neutral = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["NEUTRAL"] } };
+  const absent = { ...base, presentCheckNames: [] as string[], checkGateConclusions: {} };
+  const green = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["SUCCESS"] } };
+  for (const s of [skipped, neutral, absent]) {
+    const out = requiredChecksGate(s, protocol);
+    assertEquals([out?.failingChecks, out?.failingCheckNames], [1, ["build"]]);
+  }
+  assertEquals(requiredChecksGate(green, protocol), green);
+  // Unreadable protocol or state → unreadable (fail closed).
+  assertEquals(requiredChecksGate(green, null), null);
+  assertEquals(requiredChecksGate(null, protocol), null);
+});
+
+test("#1135 autoAcceptIssueKeys: a case-variant linked ref never replaces the lineage root's spelling", async () => {
+  const { autoAcceptIssueKeys } = await import("../workers/converge-gate/worker.ts");
+  const keys = autoAcceptIssueKeys({ repo: "org/repo", rootRequestKey: "Org/Repo#12", prText: "feat: x\nRefs #12" });
+  assertEquals(
+    keys.map((k) => `${k.repo}#${k.number}`),
+    ["Org/Repo#12"],
+  );
 });

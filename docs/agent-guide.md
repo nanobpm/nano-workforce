@@ -84,6 +84,7 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `maxRounds` | integer | round cap before escalating (1–100; default `NANO_PR_MAX_ROUNDS`, 20). |
 | `dependsOn` | string[] | `prKey`s that must land before this one merges. |
 | `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Default `false`. |
+| `autoAcceptAfterRounds` | integer | OPT-IN auto-accept of residual "Needs a closer look" findings after N rounds (§3, *Auto-accept residual findings*). 0–100; `0` = off; omitted = the repo default. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
@@ -214,6 +215,27 @@ disables it). The steward submits the recommended choice through `completeUserTa
 Every resolution and abstention is recorded for review in **Auto-resolutions** (nav badge =
 pending count). Read with `listAutoResolutions` (`GET __BASE__/auto-resolutions`), review with
 `reviewAutoResolution` (`{ id, action: "dismiss" | "intervene", note? }`).
+
+### Auto-accept residual review findings after N rounds (opt-in)
+
+A convergence run often goes through several rounds of 🔵 "Needs a closer look" Copilot verdicts,
+each parked on a human assessment. With `autoAcceptAfterRounds: N` on the convergence or feature
+start door (`nwf start --autoAcceptAfterRounds=N`), or the repo default `"autoAcceptAfterRounds": N`
+in the repo's `merge-protocol` descriptor (the per-run value wins; `0` turns it off for one run),
+once the PR has had N rounds such a verdict no longer escalates. The converge-gate instead:
+
+1. files a follow-up issue in the PR's repo quoting the residual findings verbatim and the head sha;
+2. posts `nano-assessment: accept <sha7>` on the PR, linking the follow-up;
+3. continues to merge (the merge stage honours the recorded acceptance for that head);
+4. dispatches the follow-up as a feature run only **after** the PR has merged.
+
+A classifier step still escalates (never auto-accepts) when the findings mention a **security**
+concern (leak, credential, injection, auth bypass, …), a **replica-divergence or determinism** risk,
+when the head has a **failing (or unreadable) required check**, or when the findings match a term
+the run's issue explicitly scopes in with a line-start `nano-scope-in: <term>` (issue body or a
+trusted comment). Every decision — accept or escalate, with its category and reason — is recorded
+per PR head in `auto_accept_decisions`, and an escalation's question names the category. Off by
+default.
 
 ### The friction sweep (opt-in)
 

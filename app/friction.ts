@@ -597,6 +597,9 @@ export interface FrictionIssue {
   state?: string;
   /** GitHub's close reason (`completed`, `not_planned`, …) for a closed issue. */
   stateReason?: string | null;
+  /** The issue author's login and repo association — provenance for a marker-based dedupe. */
+  author?: string;
+  authorAssociation?: string;
 }
 
 /** The narrow GitHub surface the sweep needs — injectable so tests stub it. */
@@ -606,8 +609,13 @@ export interface FrictionGithub {
    *  closed finding's fingerprint still dedupes. `more` is true when a further page may exist. */
   listIssuesPage(repo: string, label: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   reopen(repo: string, issueNumber: number): Promise<void>;
+  /** One page (100) of issues of any state/label created or updated at or after `since` — a complete,
+   *  paginated dedupe scan for a just-filed issue. `more` is true when a further page may exist. */
+  listIssuesSincePage(repo: string, since: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<{ url: string }>;
+  /** Replace an issue's body. */
+  updateIssueBody(repo: string, issueNumber: number, body: string): Promise<void>;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -624,6 +632,8 @@ function toIssue(v: unknown): FrictionIssue | null {
     body: typeof v.body === "string" ? v.body : "",
     state: typeof v.state === "string" ? v.state : undefined,
     stateReason: typeof v.state_reason === "string" ? v.state_reason : null,
+    author: isRecord(v.user) && typeof v.user.login === "string" ? v.user.login : undefined,
+    authorAssociation: typeof v.author_association === "string" ? v.author_association : undefined,
   };
 }
 
@@ -668,6 +678,16 @@ export function frictionGithub(token: string): FrictionGithub {
       }
       return out;
     },
+    async listIssuesSincePage(repo, since, page) {
+      const res = await api("GET", `repos/${repo}/issues?state=all&since=${encodeURIComponent(since)}&per_page=100&page=${page}`);
+      if (!Array.isArray(res)) throw new Error(`GitHub issues list for ${repo} returned a non-array`);
+      const issues: FrictionIssue[] = [];
+      for (const r of res) {
+        const issue = toIssue(r);
+        if (issue) issues.push(issue);
+      }
+      return { issues, more: res.length >= 100 };
+    },
     async listIssuesPage(repo, label, page) {
       const res = await api("GET", `repos/${repo}/issues?state=all&labels=${encodeURIComponent(label)}&per_page=100&page=${page}`);
       const rows = Array.isArray(res) ? res : [];
@@ -677,6 +697,9 @@ export function frictionGithub(token: string): FrictionGithub {
         if (issue) issues.push(issue);
       }
       return { issues, more: rows.length >= 100 };
+    },
+    async updateIssueBody(repo, issueNumber, body) {
+      await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { body });
     },
     async reopen(repo, issueNumber) {
       await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { state: "open" });

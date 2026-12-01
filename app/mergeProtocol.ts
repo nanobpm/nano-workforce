@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchRepoFile, isMergifyQueueCheck } from "./github.ts";
+import { fetchRepoFile, fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -55,6 +55,9 @@ export interface MergeProtocol {
   requiredChecks: RequiredCheck[];
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
+  /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
+   * rounds (issue #1133, app/autoAccept.ts). Absent/0 = off; a per-run setting overrides it. */
+  autoAcceptAfterRounds?: number;
 }
 
 /** Absent-descriptor behaviour = exactly what Merlin did before #43: no synthetic head run, a
@@ -122,6 +125,10 @@ function oneOf<T extends string>(v: unknown, allowed: ReadonlySet<string>): T | 
   return s !== undefined && allowed.has(s) ? (s as T) : undefined;
 }
 
+function autoAcceptField(v: unknown): { autoAcceptAfterRounds?: number } {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 100 ? { autoAcceptAfterRounds: v } : {};
+}
+
 /** Narrow arbitrary parsed JSON onto a MergeProtocol, defaulting every missing/invalid field.
  * Never throws — an invalid descriptor degrades to the default rather than wedging the merge. */
 export function parseMergeProtocol(raw: unknown): MergeProtocol {
@@ -136,7 +143,38 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     land: comment !== undefined ? { method, comment } : { method },
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
+    ...autoAcceptField(raw.autoAcceptAfterRounds),
   };
+}
+
+/** STRICT descriptor validation for safety gates (issue #1133): unlike the lenient
+ * {@link parseMergeProtocol} (which defaults/drops anything invalid so a merge never wedges), this
+ * returns null — fail closed — for an unparseable or non-object descriptor, a missing / non-array /
+ * EMPTY `requiredChecks`, any `requiredChecks` entry that the lenient parser would silently drop (no
+ * usable name, non-string conclusions), or an unknown `land.method` / `freshHeadRun`. A descriptor
+ * that cannot positively declare the checks to verify must never let a required-check gate pass
+ * vacuously. */
+export function parseMergeProtocolStrict(raw: unknown): MergeProtocol | null {
+  if (!isRecord(raw)) return null;
+  const rc = raw.requiredChecks;
+  if (!Array.isArray(rc) || rc.length === 0) return null;
+  for (const entry of rc) {
+    if (typeof entry === "string") {
+      if (entry.trim() === "") return null;
+      continue;
+    }
+    if (!isRecord(entry)) return null;
+    if (typeof entry.name !== "string" || entry.name.trim() === "") return null;
+    const ac = entry.acceptedConclusions;
+    if (ac !== undefined && (!Array.isArray(ac) || ac.some((c) => typeof c !== "string" || c.trim() === ""))) return null;
+  }
+  if (raw.land !== undefined) {
+    if (!isRecord(raw.land)) return null;
+    if (raw.land.method !== undefined && oneOf<LandMethod>(raw.land.method, LAND_METHODS) === undefined) return null;
+  }
+  if (raw.freshHeadRun !== undefined && oneOf<FreshHeadRun>(raw.freshHeadRun, FRESH_HEAD_RUNS) === undefined) return null;
+  const protocol = parseMergeProtocol(raw);
+  return protocol.requiredChecks.length === rc.length ? protocol : null;
 }
 
 /** Extract the JSON body of the first ```merge-protocol fenced block in a markdown document, or
@@ -196,6 +234,30 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
 
   cache.set(repo, { at: Date.now(), protocol });
   return protocol;
+}
+
+/** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the
+ * repo's merge policy cannot be established — a read failure, no declared descriptor (missing file),
+ * or a malformed/unparseable one ({@link parseMergeProtocolStrict})
+ * — instead of degrading to {@link DEFAULT_MERGE_PROTOCOL}, whose empty `requiredChecks` would make
+ * every required-check gate pass vacuously. Callers MUST fail closed on null. */
+export async function loadMergeProtocolStrict(
+  repo: string,
+  token: string,
+  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
+): Promise<MergeProtocol | null> {
+  try {
+    // `fetchFile` returns null ONLY for a confirmed-absent file and throws on any read failure. A
+    // failed AGENTS.md read must NOT fall through to the weaker `.github/merge-protocol.json`: the
+    // fallback is consulted only when AGENTS.md is confirmed missing or read without a protocol block.
+    const agents = await fetchFile(repo, "AGENTS.md", token);
+    const block = agents ? extractProtocolBlock(agents) : null;
+    if (block !== null) return parseMergeProtocolStrict(parseJsonLoose(block));
+    const json = await fetchFile(repo, ".github/merge-protocol.json", token);
+    return json !== null ? parseMergeProtocolStrict(parseJsonLoose(json)) : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface FreshHeadRunAttempt {

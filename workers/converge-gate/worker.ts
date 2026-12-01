@@ -50,31 +50,48 @@
 // letting an unverifiable "converged" through — the opposite of the no-progress guard, because a
 // merge-gating check must escalate-on-uncertainty so #770 cannot recur.
 import type { AppJobHandler } from "@nanobpm/urban";
+import {
+  applyAutoAccept,
+  autoAcceptLockKey,
+  defaultAutoAcceptGithub,
+  readAutoAcceptPolicy,
+  reconcileAcceptCommentPosted,
+  recordAutoAcceptDecision,
+  resolveAutoAcceptAfterRounds,
+  withKeyLock,
+} from "../../app/autoAccept.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
   fetchBranchHead,
+  fetchIssueBody,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrMeta,
   fetchPrReviews,
+  fetchPrState,
   fetchReviewThreads,
   isAckThread,
   parseAckedAdvisories,
   parseSuppressedAdvisories,
   type ReviewThread,
   reconcileReviewOpenFindings,
+  requiredChecksVerdict,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
+import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
   isOperatorThread,
+  isTrustedAuthor,
   type OperatorFeedbackItem,
   parseClosingIssueNumbers,
+  parseLinkedIssueNumbers,
   renderOperatorFeedbackBrief,
   runStartOnIssue,
   toFeedbackReview,
@@ -167,6 +184,9 @@ export function makeHandler(deps: {
   /** Why the GitHub transport is unusable (null when fine). Omitted ⇒ no cause (unit fixtures);
    * the bound default handler wires the shared gh probe. */
   transportProblem?: () => Promise<string | null>;
+  /** Opt-in auto-accept of a residual "Needs a closer look" verdict (issue #1133). Returns null when
+   * auto-accept is OFF for this PR. Omitted ⇒ off (unit fixtures); the bound handler wires the real one. */
+  autoAccept?: AutoAcceptRunner;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -255,7 +275,37 @@ export function makeHandler(deps: {
       // assessment question (escalates to a human, never the ack-only auto-retry path).
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(() => null) : null;
-        if (comments !== null && isAssessmentAccepted(comments, headSha)) {
+        // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
+        // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
+        // must still escalate (security / divergence / failing check / scoped-in). Off by default.
+        let autoNote = "";
+        let autoAccepted = false;
+        if (!(comments !== null && isAssessmentAccepted(comments, headSha)) && deps.autoAccept) {
+          try {
+            const outcome = await deps.autoAccept(app, {
+              prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
+              repo: ghRepo,
+              prNumber: ghNumber,
+              head: headSha,
+              round: typeof job.variables.round === "number" ? job.variables.round : null,
+              reviewBody: review.body,
+            });
+            if (outcome?.decision === "accept") autoAccepted = true;
+            else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
+          } catch (err) {
+            autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
+          }
+        }
+        if (autoAccepted || (comments !== null && isAssessmentAccepted(comments, headSha))) {
+          // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
+          // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
+          if (!autoAccepted) {
+            try {
+              reconcileAcceptCommentPosted(app.data, typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`, headSha);
+            } catch {
+              // No decision table/row (auto-accept never ran): nothing to reconcile.
+            }
+          }
           openFindings = [];
         } else {
           return {
@@ -266,7 +316,7 @@ export function makeHandler(deps: {
               head: headSha,
               verdict: reviewVerdictExcerpt(review.body),
               channel: "comment",
-            })} Do NOT dispatch a fix round for this verdict.`,
+            })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
             convergeAckOnly: false,
             reviewStale: false,
           };
@@ -344,7 +394,153 @@ export function makeHandler(deps: {
   };
 }
 
+/** The run's durable lineage root (`pull_requests.root_request_key`), or null when absent/unreadable. */
+function readRootRequestKey(data: Parameters<AppJobHandler<In, Out>>[1]["data"], prKey: string): string | null {
+  try {
+    const row = data.source().db.all<{ root_request_key: string | null }>("SELECT root_request_key FROM pull_requests WHERE pr_key = ?", [prKey])[0];
+    return row?.root_request_key ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Pure: the issues whose auto-accept policy and `nano-scope-in:` lines govern a PR — the lineage root
+ *  issue (when it is an issue key) plus every issue the PR text links (closing, `Refs`, `Part of`). */
+export function autoAcceptIssueKeys(args: { repo: string; rootRequestKey: string | null; prText: string | null }): Array<{ repo: string; number: number }> {
+  const out = new Map<string, { repo: string; number: number }>();
+  const root = args.rootRequestKey ? parseIssue(args.rootRequestKey) : null;
+  if (root) out.set(`${root.repo.toLowerCase()}#${root.number}`, { repo: root.repo, number: root.number });
+  for (const n of args.prText ? parseLinkedIssueNumbers(args.prText, args.repo) : []) {
+    // Keep the FIRST spelling seen (the lineage root's, which policy writes used): a linked reference
+    // that differs only in case must not replace it, or a case-sensitive policy lookup misses the row.
+    const k = `${args.repo.toLowerCase()}#${n}`;
+    if (!out.has(k)) out.set(k, { repo: args.repo, number: n });
+  }
+  return [...out.values()];
+}
+
+/** Pure: the PR check state only when it was read for `head` (else null → unreadable, escalate). */
+export function checkStateForHead<T extends { headRefOid: string | null }>(state: T | null, head: string): T | null {
+  return state !== null && state.headRefOid !== null && state.headRefOid === head ? state : null;
+}
+
+/** Fold the canonical declared-required-check evaluation (`requiredChecksVerdict`: presence AND each
+ *  check's accepted conclusions) into the failing-check count the classifier gates on. A rollup whose
+ *  required checks are not all satisfied (e.g. a SKIPPED/NEUTRAL `build` under a success-only protocol,
+ *  or an absent/pending required check) is treated as failing; an unreadable protocol is treated as
+ *  unreadable checks (fail closed). */
+export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] }>(state: T | null, protocol: MergeProtocol | null): T | null {
+  if (state === null || protocol === null) return null;
+  if (state.failingChecks !== 0) return state;
+  if (requiredChecksVerdict(state, protocol) === "pass") return state;
+  const names = protocol.requiredChecks.map((c) => c.name);
+  return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };
+}
+
+export type AutoAcceptRunner = (
+  app: Parameters<AppJobHandler<In, Out>>[1],
+  args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
+) => Promise<{ decision: "accept" | "escalate"; category: string | null; reason: string; followUpUrl: string | null } | null>;
+
+/** The production auto-accept runner: resolve the opt-in (per-run policy for the PR or an issue it
+ * closes, else the repo's merge-protocol default), read the classifier's inputs from GitHub, then
+ * classify + record + (on accept) file the follow-up and post the acceptance. */
+export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const meta = await fetchPrMeta(args.repo, args.prNumber, token);
+  // ONE issue set drives both the policy lookup and the scope-in check: the run's originating issue from
+  // durable lineage (`pull_requests.root_request_key`, set for feature runs), plus every issue the PR
+  // links — closing refs AND the supported non-closing `Refs #N` / `Part of #N` forms.
+  const issueKeys = autoAcceptIssueKeys({
+    repo: args.repo,
+    rootRequestKey: readRootRequestKey(app.data, args.prKey),
+    prText: meta ? `${meta.title ?? ""}\n${meta.body}` : null,
+  });
+  const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...issueKeys.map((k) => `${k.repo}#${k.number}`)]);
+  // The merge policy is read STRICTLY (uncached, no default fallback): a read failure or a missing
+  // descriptor yields null, never the empty-requiredChecks default that would pass the check gate.
+  const protocol = await loadMergeProtocolStrict(args.repo, token);
+  return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol });
+};
+
+/** Policy-dependent half of {@link defaultAutoAccept}. With no per-run opt-in and no readable merge
+ *  policy, auto-accept is simply not configured (null — the normal human-assessment path, no note).
+ *  With a per-run opt-in, an unreadable merge policy FAILS CLOSED: it escalates, never auto-accepts. */
+export async function autoAcceptWithPolicy(
+  app: Parameters<AutoAcceptRunner>[0],
+  args: Parameters<AutoAcceptRunner>[1],
+  ctx: {
+    token: string;
+    meta: Awaited<ReturnType<typeof fetchPrMeta>>;
+    issueKeys: Array<{ repo: string; number: number }>;
+    runPolicy: number | null;
+    protocol: MergeProtocol | null;
+  },
+  fetchState: typeof fetchPrState = fetchPrState,
+): ReturnType<AutoAcceptRunner> {
+  const { token, meta, issueKeys, runPolicy, protocol } = ctx;
+  if (protocol === null) {
+    // No per-run threshold and no descriptor (or an unreadable one): nothing opted in, so there is no
+    // auto-accept decision to make — returning null never accepts, so this stays closed.
+    // An explicitly disabled run (a non-positive threshold) is likewise not opted in.
+    const optedInAfter = resolveAutoAcceptAfterRounds(runPolicy, undefined);
+    if (optedInAfter === null) return null;
+    const failClosed = {
+      decision: "escalate" as const,
+      category: "failing-check" as const,
+      reason: "the repo's merge policy (required checks) could not be read or is malformed — never auto-accepted (fail closed)",
+    };
+    // Durably record this fail-closed decision through the common path, under the SAME per-(PR, head)
+    // lock applyAutoAccept holds, so an overlapping delivery mid-acceptance can never be overwritten
+    // (recordAutoAcceptDecision itself keeps a completed acceptance final).
+    return withKeyLock(autoAcceptLockKey(args.prKey, args.head), async () => {
+      recordAutoAcceptDecision(app.data, {
+        prKey: args.prKey,
+        head: args.head,
+        round: args.round,
+        afterRounds: optedInAfter,
+        baseBranch: meta?.baseRef ?? null,
+        ...failClosed,
+      });
+      return { ...failClosed, followUpUrl: null };
+    });
+  }
+  const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
+  if (afterRounds === null) return null;
+  const fetched = await fetchState(args.repo, args.prNumber, token).catch(() => null);
+  // The check rollup must belong to the head being accepted: the PR projection's headRefOid can lag a
+  // push, so a green rollup for an OLDER head must not authorise this one — treat it as unreadable.
+  const state = requiredChecksGate(checkStateForHead(fetched, args.head), protocol);
+  const issueTexts: string[] = [];
+  // Fail closed: an unreadable PR meta / issue body / comment list means the scope-in terms are
+  // unknown, so the classifier must escalate rather than auto-accept.
+  let issueTextsUnreadable = meta === null;
+  for (const { repo, number: n } of issueKeys) {
+    const issue = await fetchIssueBody(repo, n, token).catch(() => null);
+    if (issue === null) issueTextsUnreadable = true;
+    else issueTexts.push(issue);
+    const comments = await listIssueComments(repo, n, token).catch(() => null);
+    if (comments === null) issueTextsUnreadable = true;
+    for (const c of comments ?? []) if (isTrustedAuthor(c.association, c.login)) issueTexts.push(c.body);
+  }
+  return applyAutoAccept(app.data, defaultAutoAcceptGithub(token), {
+    prKey: args.prKey,
+    repo: args.repo,
+    prNumber: args.prNumber,
+    head: args.head,
+    round: args.round,
+    findings: args.reviewBody,
+    afterRounds,
+    failingChecks: state ? state.failingChecks : null,
+    failingCheckNames: state?.failingCheckNames ?? [],
+    issueTexts,
+    issueTextsUnreadable,
+    baseBranch: meta?.baseRef ?? null,
+  });
+};
+
 const handler = makeHandler({
+  autoAccept: defaultAutoAccept,
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,

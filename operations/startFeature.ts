@@ -13,6 +13,7 @@
 // confirm-default / shared-base rules, with the same typed-error → HTTP mapping.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
@@ -229,7 +230,18 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       };
     }
   }
-  const result = await startFeature(
+  // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
+  // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
+  const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  if ("error" in autoAccept) {
+    app.log.warn("start-feature rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
+    return { status: 400, body: { error: autoAccept.error } };
+  }
+  // Policy init/cleanup is serialized with admission per feature (issue #1133 review): a concurrent
+  // omitted-field request's post-admission clear must not erase another request's explicit opt-out.
+  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.planKey, autoAccept.value);
+  const r = await startFeature(
     app.data,
     app.engine,
     parsed,
@@ -241,6 +253,11 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     humanApproval,
     autoResolveEscalations,
   );
+  // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
+  // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
+  if (autoAccept.value === undefined && r.outcome === "started") await clearAutoAcceptPolicy(app.data, parsed.planKey);
+  return r;
+  });
   app.log.info("feature run intake", {
     featureKey: parsed.planKey,
     requestedBaseBranch: normalizedBase,

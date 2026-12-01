@@ -1,0 +1,677 @@
+// Opt-in auto-accept of residual review findings after N rounds (issue #1133).
+//
+// A PR convergence run can go through several rounds of 🔵 "Needs a closer look" Copilot verdicts. Each
+// one parks on a human assessment (issue #1037, app/humanAssessment.ts), and the operator usually
+// accepts and files a follow-up issue for the residue by hand. This module lets a run (or a repo)
+// OPT IN to doing that automatically once the PR has had N rounds:
+//   1. file a follow-up issue quoting the residual findings verbatim, linked to the PR;
+//   2. post `nano-assessment: accept <sha7>` on the PR, linking the follow-up;
+//   3. continue to merge (the converge-gate clears the verdict and records an `assessment-accepted`
+//      merge-audit row for the head, which the merge backstop already honours);
+//   4. dispatch the follow-up only after the PR has merged (`pollAutoAcceptFollowUps`).
+//
+// It NEVER auto-accepts (a classifier step, recorded per head in `auto_accept_decisions`):
+//   • findings classified as a security leak, or as replica-divergence / determinism risk;
+//   • a head with a failing (or unreadable) required check;
+//   • a finding the run's issue explicitly scopes in (a `nano-scope-in: <term>` line on the issue).
+//
+// OFF by default: no policy row and no repo descriptor key ⇒ the #1037 human assessment is unchanged.
+import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { startFeature } from "./feature.ts";
+import { frictionGithub } from "./friction.ts";
+import { assessmentAcceptMarker } from "./humanAssessment.ts";
+import { parseIssue } from "./issueParse.ts";
+import { listIssueComments } from "./issuePrLink.ts";
+import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
+import { parsePr } from "./prParse.ts";
+import { reviewHeadToken } from "./reviewWait.ts";
+
+/** Upper bound on the opt-in round threshold (mirrors the convergence `maxRounds` clamp). */
+export const MAX_AUTO_ACCEPT_ROUNDS = 100;
+
+// The hidden marker on the app-owned auto-accept PR comment lives with the feedback derivation that
+// exempts it (`isRunOwnComment`), so the comment never reads as unacknowledged operator feedback.
+export { AUTO_ACCEPT_NOTE_MARKER };
+
+/** The hidden marker on a filed follow-up issue, keyed by PR and head (dedupe + provenance). */
+export function followUpMarker(prKey: string, head: string): string {
+  return `<!-- nwf:auto-accept-followup ${prKey}@${head} -->`;
+}
+
+/** The hidden per-(PR, head) marker on the app-owned acceptance PR comment: the comment-side dedupe
+ *  key, so a redelivery whose earlier comment landed (response lost) never posts a second one. */
+export function autoAcceptCommentMarker(prKey: string, head: string): string {
+  return `<!-- nwf:auto-accept-comment ${prKey}@${head} -->`;
+}
+
+/** Pure: validate a per-run `autoAcceptAfterRounds` request value. `undefined` = not supplied;
+ *  a non-integer / out-of-range value is an error message (the start doors 400 on it). `0` = off. */
+export function parseAutoAcceptAfterRounds(v: unknown): { value: number | undefined } | { error: string } {
+  if (v === undefined || v === null) return { value: undefined };
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > MAX_AUTO_ACCEPT_ROUNDS) {
+    return { error: `autoAcceptAfterRounds must be an integer between 0 and ${MAX_AUTO_ACCEPT_ROUNDS} (0 = off)` };
+  }
+  return { value: v };
+}
+
+/** Pure: the effective threshold — the per-run setting wins (including an explicit 0 = off), else the
+ *  repo default, else off. Returns null when auto-accept is off. */
+export function resolveAutoAcceptAfterRounds(run: number | null | undefined, repo: number | null | undefined): number | null {
+  const pick = typeof run === "number" ? run : typeof repo === "number" ? repo : null;
+  return pick !== null && Number.isInteger(pick) && pick > 0 ? pick : null;
+}
+
+export type EscalationCategory = "security" | "divergence" | "failing-check" | "scoped-in" | "below-threshold";
+
+export interface AutoAcceptClassification {
+  decision: "accept" | "escalate";
+  category: EscalationCategory | null;
+  reason: string;
+}
+
+// The security net is deliberately a broad SENSITIVE-SURFACE net, not a list of attack names: any
+// finding that so much as touches credentials, authn/authz, access to other principals' data, data
+// exposure, or crypto escalates. A paraphrase ("the password is written to the public log",
+// "unauthenticated users can read other customers' records") names the surface even when it names no
+// attack, so matching the surface fails CLOSED on wording the net's author did not anticipate. A false
+// escalation costs one human look; a false accept authorises a merge.
+const SECURITY_RE = new RegExp(
+  "\\b(?:" +
+    [
+      // attack / weakness vocabulary
+      "security|insecure\\w*|vulnerab\\w*|exploit\\w*|attack\\w*|malicious|injection|injectable|xss|csrf|ssrf|rce|xxe|path traversal|" +
+        "unsaniti[sz]\\w*|saniti[sz]\\w*|escap(?:e|ed|ing) (?:html|sql|shell)|tamper\\w*|spoof\\w*|forg(?:e|ed|ery)|replay attacks?",
+      // secrets / credentials
+      "secrets?|credentials?|passwords?|passphrases?|passwd|api[- ]?keys?|private keys?|tokens?|bearer|cookies?|sessions?|" +
+        "certificates?|signing keys?|hmac|salt(?:ed)?",
+      // authn / authz / access
+      "auth\\w*|unauth\\w*|log(?:in|on)s?|permissions?|privileges?|roles?|rbac|acls?|access(?:ible)?|" +
+        "allowlist\\w*|denylist\\w*|impersonat\\w*|trust(?:ed)?",
+      // data exposure / privacy
+      "leak\\w*|expos\\w*|disclos\\w*|reveal\\w*|public(?:ly)?|world[- ]readable|plain ?text|cleartext|unencrypted|" +
+        "privacy|private|personal(?:ly)?|pii|gdpr|sensitive|confidential\\w*|(?:other|another) (?:users?|customers?|tenants?|accounts?)|" +
+        "cross[- ]tenant|multi[- ]tenant\\w*|customers?'? (?:data|records?)",
+      // crypto
+      "encrypt\\w*|decrypt\\w*|crypt\\w*|tls|ssl|https? downgrade|signature\\w*",
+    ].join("|") +
+    ")\\b",
+  "i",
+);
+const DIVERGENCE_RE =
+  /\b(?:replicas?|replicat\w*|diverge\w*|divergen\w*|determinis\w*|non-?determinis\w*|nondeterminis\w*|race conditions?|consensus|split[- ]brain)\b/i;
+
+/** Pure: the terms an issue explicitly scopes in — every `nano-scope-in: <term>` line (case-insensitive,
+ *  line-start, not quoted). A residual finding mentioning one of them must still escalate. */
+export function scopedInTerms(issueTexts: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const text of issueTexts) {
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^nano-scope-in:[ \t]*(.+?)[ \t]*$/i.exec(line);
+      if (m && m[1].trim() !== "") out.push(m[1].trim());
+    }
+  }
+  return out;
+}
+
+/** Pure: the classifier step. Decides whether the residual findings (the head-current review body) may
+ *  be auto-accepted at `round` under threshold `afterRounds`. Fails CLOSED: an unknown check state is a
+ *  failing check. Order is fixed so the recorded category is deterministic. */
+export function classifyResidualFindings(input: {
+  findings: string;
+  round: number | null | undefined;
+  afterRounds: number;
+  /** Failing required checks on the head; -1 / null = unreadable (treated as failing). */
+  failingChecks: number | null;
+  failingCheckNames?: readonly string[];
+  /** Bodies + comments of the issues the PR closes (for `nano-scope-in:` lines). */
+  issueTexts: readonly string[];
+  /** True when the PR metadata or any closing issue's body/comments could not be read: the scope-in
+   *  check cannot be evaluated, so it fails closed. */
+  issueTextsUnreadable?: boolean;
+}): AutoAcceptClassification {
+  const round = typeof input.round === "number" ? input.round : 0;
+  if (round < input.afterRounds) {
+    return {
+      decision: "escalate",
+      category: "below-threshold",
+      reason: `round ${round} has not reached the auto-accept threshold of ${input.afterRounds} round(s)`,
+    };
+  }
+  const sec = SECURITY_RE.exec(input.findings);
+  if (sec) {
+    return { decision: "escalate", category: "security", reason: `findings mention a security concern ("${sec[0]}") — never auto-accepted` };
+  }
+  const div = DIVERGENCE_RE.exec(input.findings);
+  if (div) {
+    return {
+      decision: "escalate",
+      category: "divergence",
+      reason: `findings mention a replica-divergence / determinism risk ("${div[0]}") — never auto-accepted`,
+    };
+  }
+  if (input.failingChecks === null || input.failingChecks !== 0) {
+    const names = (input.failingCheckNames ?? []).join(", ");
+    return {
+      decision: "escalate",
+      category: "failing-check",
+      reason:
+        input.failingChecks === null || input.failingChecks < 0
+          ? "the head's required checks could not be read — never auto-accepted (fail closed)"
+          : `the head has ${input.failingChecks} failing required check(s)${names ? ` (${names})` : ""} — never auto-accepted`,
+    };
+  }
+  if (input.issueTextsUnreadable === true) {
+    return {
+      decision: "escalate",
+      category: "scoped-in",
+      reason: "the run's issue text could not be read, so its nano-scope-in terms are unknown — never auto-accepted (fail closed)",
+    };
+  }
+  const lower = input.findings.toLowerCase();
+  const scoped = scopedInTerms(input.issueTexts).find((t) => lower.includes(t.toLowerCase()));
+  if (scoped !== undefined) {
+    return { decision: "escalate", category: "scoped-in", reason: `the run's issue explicitly scopes in "${scoped}" — never auto-accepted` };
+  }
+  return { decision: "accept", category: null, reason: `round ${round} ≥ ${input.afterRounds}: residual findings auto-accepted` };
+}
+
+/** Pure: the follow-up issue filed for an auto-accepted head. Quotes the findings verbatim + the head sha. */
+/** The generated follow-up title's fixed prefix (also a provenance check on adoption). */
+export const FOLLOW_UP_TITLE_PREFIX = "Follow-up: residual review findings from ";
+
+export function followUpIssue(args: { prKey: string; prUrl: string; head: string; round: number; findings: string }): {
+  title: string;
+  body: string;
+} {
+  const sha7 = args.head.slice(0, 7);
+  const quoted = args.findings
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => `> ${l}`)
+    .join("\n");
+  return {
+    title: `${FOLLOW_UP_TITLE_PREFIX}${args.prKey} (${sha7})`,
+    body:
+      `${followUpMarker(args.prKey, args.head)}\n` +
+      `Residual review findings auto-accepted on ${args.prUrl} after ${args.round} assessment round(s) ` +
+      `(opt-in \`autoAcceptAfterRounds\`, issue https://github.com/nanobpm/nano-workforce/issues/1133).\n\n` +
+      `Head sha: \`${args.head}\`\n\n` +
+      `## Findings (verbatim, head-current review)\n\n${quoted}\n\n` +
+      `This follow-up is dispatched only after ${args.prKey} has merged, so the fix works on code that is on the base branch.\n`,
+  };
+}
+
+/** Pure: the PR comment recording the acceptance. Line 1 is the canonical `nano-assessment: accept <sha7>`. */
+export function autoAcceptComment(args: { prKey: string; head: string; followUpUrl: string; round: number; afterRounds: number }): string {
+  return (
+    `${assessmentAcceptMarker(args.head.slice(0, 7))}\n` +
+    `${AUTO_ACCEPT_NOTE_MARKER}\n` +
+    `${autoAcceptCommentMarker(args.prKey, args.head)}\n` +
+    `Auto-accepted after ${args.round} assessment round(s) (threshold ${args.afterRounds}). ` +
+    `The residual findings are tracked in ${args.followUpUrl}, which is dispatched after this PR merges.`
+  );
+}
+
+// ── Per-key serialization ───────────────────────────────────────────────────────────────────────
+
+const keyLocks = new Map<string, Promise<unknown>>();
+
+/** The ONE lock key every write of a (PR, head)'s auto-accept decision serializes on. */
+export function autoAcceptLockKey(prKey: string, head: string): string {
+  return `auto-accept:${prKey}@${head}`;
+}
+
+/** The ONE lock key policy init (set/clear) serializes on for a subject. Lower-cased because the
+ *  `auto_accept_policies.subject_key` column is `COLLATE NOCASE` (migration 159): case-variant
+ *  subjects share one row, so they must share one lock too. */
+export function autoAcceptPolicyLockKey(subjectKey: string): string {
+  return `auto-accept-policy:${subjectKey.toLowerCase()}`;
+}
+
+/** Run `fn` exclusively per `key` within this process: overlapping callers for the same key queue
+ *  behind each other (a rejection releases the lock for the next caller). Used to serialize the
+ *  read→classify→effects sequence of an acceptance per (PR, head), and policy init with admission. */
+export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = keyLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  keyLocks.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (keyLocks.get(key) === tail) keyLocks.delete(key);
+  }
+}
+
+// ── Persistence ─────────────────────────────────────────────────────────────────────────────────
+
+/** Clear a subject's per-run opt-in (a NEW run admitted without `autoAcceptAfterRounds` must not
+ *  inherit a previous run's threshold). */
+export async function clearAutoAcceptPolicy(data: DataLayer, subjectKey: string): Promise<void> {
+  // The key column is `COLLATE NOCASE` (migration 159), so `subject_key = ?` matches every case variant.
+  await data.table("auto_accept_policies", "subject_key").delete(subjectKey);
+}
+
+/** Record (upsert) a per-run opt-in for a subject key (PR or issue `owner/repo#N`). */
+export function setAutoAcceptPolicy(data: DataLayer, subjectKey: string, afterRounds: number): void {
+  data
+    .source()
+    .db.run(
+      "INSERT INTO auto_accept_policies (subject_key, after_rounds, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(subject_key) DO UPDATE SET after_rounds = excluded.after_rounds, updated_at = excluded.updated_at",
+      [subjectKey, afterRounds, new Date().toISOString()],
+    );
+}
+
+/** The per-run opt-in for the first subject key that has one (PR key first, then the linked/lineage issues). */
+export function readAutoAcceptPolicy(data: DataLayer, subjectKeys: readonly string[]): number | null {
+  for (const key of subjectKeys) {
+    const row = data
+      .source()
+      // Repo owner/name are case-insensitive on GitHub, so `Org/Repo#12` and `org/repo#12` are one subject.
+      .db.all<{ after_rounds: number }>(
+        "SELECT after_rounds FROM auto_accept_policies WHERE subject_key = ? COLLATE NOCASE ORDER BY updated_at DESC",
+        [key],
+      )[0];
+    if (row) return Number(row.after_rounds);
+  }
+  return null;
+}
+
+export interface AutoAcceptDecisionRow {
+  pr_key: string;
+  head_sha: string;
+  round: number | null;
+  after_rounds: number | null;
+  decision: string;
+  category: string | null;
+  reason: string;
+  base_branch: string | null;
+  followup_issue: string | null;
+  followup_url: string | null;
+  comment_posted: number;
+  dispatched_at: string | null;
+  created_at: string;
+}
+
+export function readAutoAcceptDecision(data: DataLayer, prKey: string, head: string): AutoAcceptDecisionRow | null {
+  return (
+    data
+      .source()
+      .db.all<AutoAcceptDecisionRow>("SELECT * FROM auto_accept_decisions WHERE pr_key = ? AND head_sha = ?", [prKey, head])[0] ?? null
+  );
+}
+
+/** Record the classifier decision for a head. A FULLY APPLIED `accept` (comment posted) is final; an
+ *  `escalate` or a still-pending `accept` row is refreshed, so a later round that crosses the threshold
+ *  can still accept and a pending accept whose inputs turned unsafe is downgraded. The follow-up
+ *  identifiers are never overwritten (dedupe across a downgrade + re-accept). */
+export function recordAutoAcceptDecision(
+  data: DataLayer,
+  row: { prKey: string; head: string; round: number | null; afterRounds: number; baseBranch: string | null } & AutoAcceptClassification,
+): void {
+  data
+    .source()
+    .db.run(
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, round, after_rounds, decision, category, reason, base_branch, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pr_key, head_sha) DO UPDATE SET round = excluded.round, " +
+        "after_rounds = excluded.after_rounds, decision = excluded.decision, category = excluded.category, reason = excluded.reason, " +
+        "base_branch = COALESCE(excluded.base_branch, auto_accept_decisions.base_branch) " +
+        // A fully applied acceptance (comment posted) is final; a pending one may be downgraded.
+        "WHERE auto_accept_decisions.decision != 'accept' OR auto_accept_decisions.comment_posted != 1",
+      [row.prKey, row.head, row.round, row.afterRounds, row.decision, row.category, row.reason, row.baseBranch, new Date().toISOString()],
+    );
+}
+
+// ── The effectful step the converge-gate runs ───────────────────────────────────────────────────
+
+/** The GitHub side effects auto-accept needs (injectable for tests). */
+export interface AutoAcceptGithub {
+  createIssue(repo: string, issue: { title: string; body: string }): Promise<{ number: number; url: string }>;
+  comment(repo: string, number: number, body: string): Promise<void>;
+  /** A previously filed issue whose body contains `marker` (crash-recovery dedupe), else null. Scans
+   *  EVERY issue created/updated at or after `since` (the decision row's creation — a follow-up can't
+   *  predate it). Must THROW when absence cannot be established (read failure or page cap). */
+  findIssueByMarker(repo: string, marker: string, since: string): Promise<{ number: number; url: string } | null>;
+  /** Is a trusted-author PR comment carrying `marker` already on the PR? Must THROW when the comment
+   *  list cannot be read (absence unknown ⇒ never risk a duplicate post). */
+  hasCommentWithMarker(repo: string, number: number, marker: string): Promise<boolean>;
+  /** Rewrite a reused follow-up's body so it quotes the findings actually being accepted. */
+  updateIssueBody(repo: string, number: number, body: string): Promise<void>;
+}
+
+/** Pure: may a listed issue be adopted as this (PR, head)'s follow-up? It must carry the marker, be
+ *  authored by a trusted (owner/member/collaborator, non-bot) login, and bear the generated title. */
+export function isAdoptableFollowUp(
+  issue: { body: string; title?: string; author?: string; authorAssociation?: string },
+  marker: string,
+): boolean {
+  return (
+    issue.body.includes(marker) &&
+    (issue.title ?? "").startsWith(FOLLOW_UP_TITLE_PREFIX) &&
+    isTrustedAuthor(issue.authorAssociation, issue.author)
+  );
+}
+
+/** Pure: the issue number out of a stored `owner/repo#N` follow-up key (null when unparseable). */
+export function followUpNumber(key: string | null | undefined): number | null {
+  return parsePr(key)?.number ?? null;
+}
+
+/** Reconcile a PENDING acceptance whose `nano-assessment: accept` comment is already on the PR (the
+ *  comment landed but its response was lost, or the worker died before stamping it): stamp
+ *  `comment_posted = 1` so the post-merge follow-up dispatch sees the decision as applied. Only an
+ *  accept row that already carries its follow-up is stamped. */
+export function reconcileAcceptCommentPosted(data: DataLayer, prKey: string, head: string): void {
+  data
+    .source()
+    .db.run(
+      "UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept' " +
+        "AND followup_url IS NOT NULL AND comment_posted != 1",
+      [prKey, head],
+    );
+}
+
+/** Pages (100 issues each) the follow-up marker scan drains before failing closed. */
+export const MARKER_SCAN_PAGE_CAP = 20;
+
+/** Pure: the `since` bound for the marker scan — the decision row's creation, minus a clock-skew margin. */
+export function markerScanSince(createdAt: string | null | undefined): string {
+  const t = createdAt ? Date.parse(createdAt) : Number.NaN;
+  return Number.isFinite(t) ? new Date(t - 10 * 60_000).toISOString() : "1970-01-01T00:00:00.000Z";
+}
+
+export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
+  const gh = frictionGithub(token);
+  return {
+    createIssue: (repo, issue) => gh.createIssue(repo, { ...issue, labels: [] }),
+    comment: async (repo, number, body) => {
+      await gh.comment(repo, number, body);
+    },
+    updateIssueBody: (repo, number, body) => gh.updateIssueBody(repo, number, body),
+    async hasCommentWithMarker(repo, number, marker) {
+      const comments = await listIssueComments(repo, number, token);
+      if (comments === null) throw new Error(`auto-accept comment dedupe: cannot read comments on ${repo}#${number}`);
+      return comments.some((c) => c.body.includes(marker) && isTrustedAuthor(c.association, c.login));
+    },
+    async findIssueByMarker(repo, marker, since) {
+      for (let page = 1; page <= MARKER_SCAN_PAGE_CAP; page++) {
+        const { issues, more } = await gh.listIssuesSincePage(repo, since, page);
+        // Provenance: marker possession is NOT authorisation — anyone who can open an issue can paste
+        // the marker. Only an issue filed by a trusted author (the operator credentials that file the
+        // follow-up are a repo owner/member/collaborator) carrying the generated title is adopted.
+        const hit = issues.find((i) => isAdoptableFollowUp(i, marker));
+        if (hit) return { number: hit.number, url: hit.url };
+        if (!more) return null;
+      }
+      throw new Error(`auto-accept follow-up dedupe: more than ${MARKER_SCAN_PAGE_CAP} pages of issues since ${since} — cannot establish absence`);
+    },
+  };
+}
+
+/** Everything the converge-gate knows when a head is parked on a human assessment. */
+export interface AutoAcceptContext {
+  prKey: string;
+  repo: string;
+  prNumber: number;
+  head: string;
+  round: number | null | undefined;
+  findings: string;
+  afterRounds: number;
+  failingChecks: number | null;
+  failingCheckNames?: readonly string[];
+  issueTexts: readonly string[];
+  issueTextsUnreadable?: boolean;
+  baseBranch: string | null;
+}
+
+/** Classify, record, and — on accept — file the follow-up, post the acceptance comment, and stamp the
+ *  `assessment-accepted` merge-audit row the merge backstop honours. Idempotent per (PR, head): a
+ *  redelivered job reuses the recorded follow-up instead of filing a second one. */
+export async function applyAutoAccept(
+  data: DataLayer,
+  github: AutoAcceptGithub,
+  ctx: AutoAcceptContext,
+): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
+  // Overlapping deliveries for the same (PR, head) must not both pass the marker lookup and file two
+  // follow-ups: serialize the whole read → classify → effects sequence, re-reading the decision row
+  // after the lock is acquired (the second delivery then sees the first one's issue / posted comment).
+  return withKeyLock(autoAcceptLockKey(ctx.prKey, ctx.head), () => applyAutoAcceptExclusive(data, github, ctx));
+}
+
+async function applyAutoAcceptExclusive(
+  data: DataLayer,
+  github: AutoAcceptGithub,
+  ctx: AutoAcceptContext,
+): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
+  const existing = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+  // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
+  // PENDING one (recorded, but a crash/failure interrupted the follow-up or the comment) is re-classified
+  // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
+  // security finding on the same head downgrades it to escalate. The follow-up identifiers already on
+  // the row are kept, so a later re-accept reuses the same issue rather than filing a second one.
+  const cls: AutoAcceptClassification =
+    existing?.decision === "accept" && Number(existing.comment_posted) === 1
+      ? { decision: "accept", category: null, reason: existing.reason }
+      : classifyResidualFindings({
+          findings: ctx.findings,
+          round: ctx.round,
+          afterRounds: ctx.afterRounds,
+          failingChecks: ctx.failingChecks,
+          failingCheckNames: ctx.failingCheckNames,
+          issueTexts: ctx.issueTexts,
+          issueTextsUnreadable: ctx.issueTextsUnreadable,
+        });
+  recordAutoAcceptDecision(data, {
+    prKey: ctx.prKey,
+    head: ctx.head,
+    round: typeof ctx.round === "number" ? ctx.round : null,
+    afterRounds: ctx.afterRounds,
+    baseBranch: ctx.baseBranch,
+    ...cls,
+  });
+  if (cls.decision !== "accept") return { ...cls, followUpUrl: null };
+
+  let row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+  let followUpUrl = row?.followup_url ?? null;
+  const round = typeof ctx.round === "number" ? ctx.round : ctx.afterRounds;
+  const issue = followUpIssue({
+    prKey: ctx.prKey,
+    prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+    head: ctx.head,
+    round,
+    findings: ctx.findings,
+  });
+  if (followUpUrl === null) {
+    // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
+    // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
+    // the job retries) instead of risking a second follow-up.
+    const found = await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head), markerScanSince(row?.created_at));
+    // A reused issue may quote an earlier delivery's findings — bring it up to date (below).
+    const made = found ?? (await github.createIssue(ctx.repo, issue));
+    followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
+    data
+      .source()
+      .db.run("UPDATE auto_accept_decisions SET followup_issue = ?, followup_url = ? WHERE pr_key = ? AND head_sha = ?", [
+        `${ctx.repo}#${made.number}`,
+        followUpUrl,
+        ctx.prKey,
+        ctx.head,
+      ]);
+    row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+    if (found !== null && row !== null && Number(row.comment_posted) !== 1) await github.updateIssueBody(ctx.repo, found.number, issue.body);
+  } else if (row !== null && Number(row.comment_posted) !== 1) {
+    // A PENDING acceptance re-classified on redelivery may be accepting a DIFFERENT review body on the
+    // same head: reconcile the reused follow-up's quoted findings before the acceptance is posted.
+    const n = followUpNumber(row.followup_issue);
+    if (n !== null) await github.updateIssueBody(ctx.repo, n, issue.body);
+  }
+  if (row !== null && Number(row.comment_posted) !== 1) {
+    // Comment-side dedupe: an earlier delivery's comment may have landed with its response lost (or
+    // the worker died before stamping). Re-post only when the marker is provably absent.
+    if (!(await github.hasCommentWithMarker(ctx.repo, ctx.prNumber, autoAcceptCommentMarker(ctx.prKey, ctx.head)))) {
+      await github.comment(
+        ctx.repo,
+        ctx.prNumber,
+        autoAcceptComment({ prKey: ctx.prKey, head: ctx.head, followUpUrl, round: row.round ?? ctx.afterRounds, afterRounds: ctx.afterRounds }),
+      );
+    }
+    data
+      .source()
+      .db.run("UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept'", [
+        ctx.prKey,
+        ctx.head,
+      ]);
+  }
+  // The merge backstop (workers/merge/worker.ts) honours an `assessment-accepted` row for the head, so
+  // the accepted verdict does not re-park at merge time.
+  const merges = data.table("merges", "id");
+  const prior = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
+  const token = reviewHeadToken(ctx.head);
+  if (!prior.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token))) {
+    await merges.insert({
+      pr_key: ctx.prKey,
+      outcome: "assessment-accepted",
+      method: "auto-accept",
+      detail: `auto-accepted the "Needs a closer look" verdict after ${row?.round ?? ctx.round} round(s); follow-up ${followUpUrl} ${token}`,
+      at: new Date().toISOString(),
+    });
+  }
+  return { ...cls, followUpUrl };
+}
+
+// ── Post-merge dispatch (a poller pass) ─────────────────────────────────────────────────────────
+
+export interface FollowUpDispatchDeps {
+  /** Start the follow-up run (admission + `startFeature`). Injectable for tests. */
+  start(issueRef: string, baseBranch: string, autoMerge: boolean): Promise<void>;
+  /** Replay guard: has a follow-up run for `issueRef` been launched at/after `sinceIso` (a start whose
+   *  `dispatched_at` stamp was lost)? When true the row is stamped dispatched instead of restarted. */
+  launchedSince?(issueRef: string, sinceIso: string): Promise<boolean>;
+  /** Merge probe for a PR whose row is not `merged` (e.g. a review-only run left at `converged` that the
+   *  operator merged on GitHub — no merge pass scans it). Absent → only `merged` rows dispatch. */
+  isMerged?(prKey: string): Promise<boolean>;
+  /** Where a failed start is reported (default: console.warn). */
+  log?(msg: string): void;
+}
+
+/** Upper bound on the retry backoff for a failing follow-up start. */
+export const MAX_FOLLOWUP_BACKOFF_MS = 60 * 60_000;
+
+/** Pure: how long after its last failed attempt a follow-up becomes eligible again — exponential from
+ *  one minute, capped at an hour. A follow-up is NEVER parked for good: an outage of any length
+ *  dispatches it once GitHub/the engine recovers (the last error stays visible in `dispatch_error`). */
+export function followUpBackoffMs(attempts: number): number {
+  if (!Number.isFinite(attempts) || attempts <= 0) return 0;
+  return Math.min(MAX_FOLLOWUP_BACKOFF_MS, 60_000 * 2 ** Math.min(attempts - 1, 20));
+}
+
+/** Poller pass: dispatch every auto-accept follow-up whose PR has MERGED and that has not been
+ *  dispatched yet. Best-effort per row; a failing start is retried with backoff on a later pass. */
+export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDispatchDeps, now: Date = new Date()): Promise<number> {
+  const rows = data
+    .source()
+    .db.all<{
+      pr_key: string;
+      head_sha: string;
+      followup_issue: string;
+      base_branch: string | null;
+      merge_requested: number | null;
+      pr_status: string | null;
+      dispatch_attempts: number | null;
+      dispatch_last_attempt_at: string | null;
+      dispatch_claimed_at: string | null;
+    }>(
+      "SELECT d.pr_key, d.head_sha, d.followup_issue, d.base_branch, d.dispatch_attempts, d.dispatch_last_attempt_at, " +
+        "d.dispatch_claimed_at, p.merge_requested, p.status AS pr_status FROM auto_accept_decisions d " +
+        "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.comment_posted = 1 " +
+        "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL",
+    );
+  const log = deps.log ?? ((m: string) => console.warn(m));
+  const stampDispatched = (r: { pr_key: string; head_sha: string }) =>
+    data
+      .source()
+      .db.run("UPDATE auto_accept_decisions SET dispatched_at = ? WHERE pr_key = ? AND head_sha = ?", [now.toISOString(), r.pr_key, r.head_sha]);
+  let dispatched = 0;
+  for (const r of rows) {
+    const last = r.dispatch_last_attempt_at ? Date.parse(r.dispatch_last_attempt_at) : Number.NaN;
+    if (Number.isFinite(last) && now.getTime() - last < followUpBackoffMs(Number(r.dispatch_attempts ?? 0))) continue;
+    try {
+      // Only a MERGED PR dispatches. A row the merge passes never mark merged (a review-only run parked
+      // at `converged`, merged by the operator on GitHub) is reconciled against GitHub here.
+      // (Only `converged` is probed: every other live status is advanced by the merge/review passes.)
+      if (r.pr_status !== "merged" && !(r.pr_status === "converged" && deps.isMerged && (await deps.isMerged(r.pr_key)))) continue;
+      // Replay safety: a previous pass claimed this dispatch; if the run it launched exists, the lost
+      // `dispatched_at` stamp is repaired instead of restarting (and duplicating) the follow-up.
+      if (r.dispatch_claimed_at && deps.launchedSince && (await deps.launchedSince(r.followup_issue, r.dispatch_claimed_at))) {
+        stampDispatched(r);
+        dispatched++;
+        continue;
+      }
+      data
+        .source()
+        .db.run("UPDATE auto_accept_decisions SET dispatch_claimed_at = ? WHERE pr_key = ? AND head_sha = ?", [
+          now.toISOString(),
+          r.pr_key,
+          r.head_sha,
+        ]);
+      await deps.start(r.followup_issue, r.base_branch ?? "main", Number(r.merge_requested ?? 0) === 1);
+      stampDispatched(r);
+      dispatched++;
+    } catch (err) {
+      // Never parked: retried with exponential backoff; the last error stays visible on the row.
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`auto-accept follow-up ${r.followup_issue} (${r.pr_key}) failed to start: ${msg}`);
+      data
+        .source()
+        .db.run(
+          "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
+            "dispatch_last_attempt_at = ? WHERE pr_key = ? AND head_sha = ?",
+          [msg, now.toISOString(), r.pr_key, r.head_sha],
+        );
+    }
+  }
+  return dispatched;
+}
+
+/** Pure-ish: did a follow-up feature run for `issueRef` get an engine instance at/after `sinceIso`?
+ *  `startFeature` stamps `updated_at` on every (re-)seed and installs `process_key` once the instance
+ *  exists, so a row with a key and `updated_at >= since` is a run launched by (or after) the claim. */
+export function followUpLaunchedSince(data: DataLayer, issueRef: string, sinceIso: string): boolean {
+  const row = data
+    .source()
+    .db.all<{ process_key: string | null; updated_at: string | null; created_at: string | null }>(
+      "SELECT process_key, updated_at, created_at FROM feature_runs WHERE feature_key = ?",
+      [issueRef],
+    )[0];
+  if (!row || row.process_key == null) return false;
+  const since = Date.parse(sinceIso);
+  const at = Math.max(Date.parse(row.updated_at ?? ""), Date.parse(row.created_at ?? ""));
+  return Number.isFinite(since) && Number.isFinite(at) && at >= since;
+}
+
+/** The production follow-up starter: the canonical admission + `startFeature` (converge on). */
+export function defaultFollowUpStarter(
+  data: DataLayer,
+  engine: EngineClient,
+  admit: (repo: string, baseBranch: string) => Promise<string>,
+  isMerged?: (prKey: string) => Promise<boolean>,
+): FollowUpDispatchDeps {
+  return {
+    async start(issueRef, baseBranch, autoMerge) {
+      const parsed = parseIssue(issueRef);
+      if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
+      const base = await admit(parsed.repo, baseBranch);
+      const result = await startFeature(data, engine, parsed, base, true, autoMerge);
+      if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
+    },
+    async launchedSince(issueRef, sinceIso) {
+      const parsed = parseIssue(issueRef);
+      return parsed !== null && followUpLaunchedSince(data, parsed.planKey, sinceIso);
+    },
+    isMerged,
+  };
+}
