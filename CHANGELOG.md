@@ -1,3 +1,14 @@
+## [0.239.0](https://github.com/nanobpm/nano-workforce/compare/v0.238.1...v0.239.0) (2026-12-01)
+
+### Features
+
+* **converge:** answer a 'Needs a closer look' verdict with an agent round and one re-review before escalating ([#1146](https://github.com/nanobpm/nano-workforce/issues/1146)) ([f754d82](https://github.com/nanobpm/nano-workforce/commit/f754d825d3e1f7127117fa0919342c7cdb8facd2)), closes [#1145](https://github.com/nanobpm/nano-workforce/issues/1145)
+* **readiness:** park implement dispatch until readiness probes/dependencies are met ([#1150](https://github.com/nanobpm/nano-workforce/issues/1150)) ([7b5583e](https://github.com/nanobpm/nano-workforce/commit/7b5583eff637bc01d0286fbecc5ac3074f7331df)), closes [#1147](https://github.com/nanobpm/nano-workforce/issues/1147)
+
+### Bug Fixes
+
+* **build:** allow the bpmn-auto-layout tarball dep so a fresh npm ci works ([#1149](https://github.com/nanobpm/nano-workforce/issues/1149)) ([ce600f3](https://github.com/nanobpm/nano-workforce/commit/ce600f327bf268622161c364a0652892c7de1f8e)), closes [#1148](https://github.com/nanobpm/nano-workforce/issues/1148)
+
 ## [0.238.1](https://github.com/nanobpm/nano-workforce/compare/v0.238.0...v0.238.1) (2026-12-01)
 
 ### Bug Fixes
