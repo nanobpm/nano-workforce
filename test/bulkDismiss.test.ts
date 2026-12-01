@@ -68,3 +68,9 @@ test("#1151: select-all toggles the visible (filtered) keys and selection prunes
   toggleAll(sel, []);
   assert.equal(sel.size, 0);
 });
+
+test("selectionSig is order-independent and changes with the selection (confirm survives observer re-syncs)", async () => {
+  const { selectionSig } = await app();
+  assert.equal(selectionSig(new Set(["b", "a"])), selectionSig(new Set(["a", "b"])));
+  assert.notEqual(selectionSig(new Set(["a"])), selectionSig(new Set(["a", "b"])));
+});

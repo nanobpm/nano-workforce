@@ -196,15 +196,18 @@ function enhanceSection(doc, section, title, kind) {
       live.sync();
     });
     // Two-step in-page confirm: native confirm() is a no-op in the console's sandboxed iframe (#276).
-    let armed = false;
+    // `armed` holds the selection signature that was confirmed, so an observer-only re-sync keeps
+    // it while any selection change disarms it; `pending` alone gates the button during a request.
     btn.addEventListener("click", async () => {
-      if (selected.size === 0) return;
-      if (!armed) {
-        armed = true;
-        btn.textContent = `Confirm: dismiss ${selected.size}?`;
+      const st = bar._nwf;
+      if (selected.size === 0 || st.pending) return;
+      if (st.armed !== selectionSig(selected)) {
+        st.armed = selectionSig(selected);
+        st.live.sync();
         return;
       }
-      armed = false;
+      st.armed = null;
+      st.pending = true;
       btn.disabled = true;
       msg.textContent = "";
       try {
@@ -222,11 +225,11 @@ function enhanceSection(doc, section, title, kind) {
       } catch (e) {
         msg.textContent = String(e?.message ?? e);
       } finally {
-        btn.disabled = false;
+        bar._nwf.pending = false;
         bar._nwf.live.sync();
       }
     });
-    bar._nwf = { allBox, btn, disarm: () => (armed = false), live: null };
+    bar._nwf = { allBox, btn, armed: null, pending: false, live: null };
   }
   // Re-bound on every pass: the grid re-renders its tbody, so the bar's once-wired handlers must
   // always reach the CURRENT rows, never the tbody captured on the first pass.
@@ -243,16 +246,21 @@ function enhanceSection(doc, section, title, kind) {
   }
   function sync() {
     const vis = currentVisible();
-    const { allBox, btn, disarm } = bar._nwf;
+    const st = bar._nwf;
     bar.hidden = vis.length === 0;
-    allBox.checked = vis.length > 0 && vis.every((k) => selected.has(k));
-    if (!btn.disabled) {
-      disarm();
-      btn.textContent = `Dismiss selected (${selected.size})`;
-      btn.disabled = selected.size === 0;
-    }
+    st.allBox.checked = vis.length > 0 && vis.every((k) => selected.has(k));
+    if (st.armed !== null && st.armed !== selectionSig(selected)) st.armed = null;
+    const label =
+      st.armed !== null ? `Confirm: dismiss ${selected.size}?` : `Dismiss selected (${selected.size})`;
+    // Only write when changed: a textContent write is a childList mutation that re-runs the observer.
+    if (st.btn.textContent !== label) st.btn.textContent = label;
+    st.btn.disabled = st.pending || selected.size === 0;
   }
   sync();
+}
+
+export function selectionSig(selected) {
+  return [...selected].sort().join("\n");
 }
 
 function enhanceAll(doc) {
