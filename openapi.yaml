@@ -9169,6 +9169,62 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResult"
+  /actions/acknowledge-bulk:
+    post:
+      operationId: acknowledgeBulk
+      x-cli:
+        command: [ack, bulk]
+        audience: operator
+      # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): operator-only cockpit door — the Overview page's
+      # "Dismiss selected" bulk action (issue #1151). Agents never file finished rows into History.
+      x-mcp:
+        exclude: true
+      summary: "Dismiss several finished rows of ONE kind at once (issue #1151) — the Overview page's
+        \"Dismiss selected\". Iterates the SAME canonical per-row acknowledge path the per-row Dismiss
+        ops use (acknowledge-pr/-epic/-done/-delivery-graph), so each key gets identical semantics
+        (404 unknown, 409 not dismissable, idempotent on an already-acknowledged row). Returns 200 when
+        every key was acknowledged, else 207 with a per-key `results` breakdown."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind, keys]
+              properties:
+                kind:
+                  type: string
+                  enum: [pr, epic, feature, deliveryGraph]
+                  description: Which dismissable surface the keys belong to.
+                keys:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                  description: The row keys (pr_key / plan_key / feature_key / run_key) to dismiss.
+      responses:
+        "200":
+          description: Every selected row was acknowledged and moved to History.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "207":
+          description: Some selected rows could not be dismissed; `results` carries the per-key outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "400":
+          description: kind or keys was missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
   /hooks/agent-complete:
     post:
       operationId: agentCompleteEscalation

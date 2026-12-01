@@ -464,8 +464,12 @@ test("issue #641: no Active/History grid filters a base-`status` allowlist — e
     const allFilters: Json[] = [g.props?.data?.filter, ...tabs.map((t) => t?.filter)];
     for (const filter of allFilters) {
       if (!Array.isArray(filter)) continue;
+      // #1151: a status-filter TAB that ALSO buckets on `list_bucket` is a narrowing domain filter
+      // (activeness stays derived), not an activeness allowlist — allowed.
+      const bucketed = filter.some((p: Json) => p?.field === "list_bucket");
       for (const pred of filter) {
         assert(
+          bucketed ||
           !(pred?.field === "status" && (Array.isArray(pred.in) || pred.eq !== undefined)),
           `${g.__page}: Active/History grid "${title || tabs.map((t) => t.label).join("/")}" filters a base-\`status\` allowlist ` +
             `(${JSON.stringify(pred)}) — bucket on the derived \`list_bucket\` over the read-model VIEW instead (issue #641).`,

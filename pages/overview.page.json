@@ -143,6 +143,12 @@
           "orderBy": { "field": "updated_at", "dir": "desc" },
           "filter": [{ "field": "list_bucket", "in": ["active"] }]
         },
+        "tabs": [
+          { "label": "All", "filter": [{ "field": "list_bucket", "in": ["active"] }] },
+          { "label": "Converging", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["converging", "waiting_review", "waiting_deps", "waiting_merge", "waiting_lane", "queued", "merging"] }] },
+          { "label": "Escalated", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["escalated"] }] },
+          { "label": "Finished", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "ack_open", "eq": 1 }] }
+        ],
         "columns": [
           { "field": "title", "template": "{{title}}", "header": "Item", "subtitleField": "pr_key", "truncate": true, "width": "36%", "link": { "kind": "page", "page": "home", "keyField": "pr_key" } },
           { "field": "status", "header": "Status", "link": { "kind": "processExplorer", "keyField": "process_key" } },
@@ -190,6 +196,12 @@
           "orderBy": { "field": "updated_at", "dir": "desc" },
           "filter": [{ "field": "list_bucket", "in": ["active"] }]
         },
+        "tabs": [
+          { "label": "All", "filter": [{ "field": "list_bucket", "in": ["active"] }] },
+          { "label": "Planning", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["planning"] }] },
+          { "label": "Dispatched", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["dispatched"] }] },
+          { "label": "Finished", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "ack_open", "eq": 1 }] }
+        ],
         "columns": [
           { "field": "title", "template": "{{title}}", "header": "Item", "subtitleField": "plan_key", "truncate": true, "width": "36%", "link": { "kind": "page", "page": "epic-detail", "keyField": "plan_key" } },
           { "field": "status", "header": "Status", "link": { "kind": "processExplorer", "keyField": "process_key" } },
@@ -228,6 +240,12 @@
           "orderBy": { "field": "updated_at", "dir": "desc" },
           "filter": [{ "field": "list_bucket", "in": ["active"] }]
         },
+        "tabs": [
+          { "label": "All", "filter": [{ "field": "list_bucket", "in": ["active"] }] },
+          { "label": "Running", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["running"] }] },
+          { "label": "Escalated", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["escalated", "awaiting_operator"] }] },
+          { "label": "Finished", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "ack_open", "eq": 1 }] }
+        ],
         "columns": [
           { "field": "title", "template": "{{title}}", "header": "Item", "subtitleField": "feature_key", "truncate": true, "width": "36%", "link": { "kind": "page", "page": "feature", "keyField": "feature_key" } },
           { "field": "status", "header": "Status", "link": { "kind": "processExplorer", "keyField": "process_key" } },
@@ -270,6 +288,11 @@
           "orderBy": { "field": "updated_at", "dir": "desc" },
           "filter": [{ "field": "list_bucket", "in": ["active"] }]
         },
+        "tabs": [
+          { "label": "All", "filter": [{ "field": "list_bucket", "in": ["active"] }] },
+          { "label": "Running", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "status", "in": ["running"] }] },
+          { "label": "Finished", "filter": [{ "field": "list_bucket", "in": ["active"] }, { "field": "ack_open", "eq": 1 }] }
+        ],
         "columns": [
           { "field": "title", "template": "{{title}}", "header": "Item", "subtitleField": "run_key", "truncate": true, "width": "30%", "link": { "kind": "page", "page": "delivery-graph-detail", "keyField": "run_key" } },
           { "field": "status", "header": "Status", "link": { "kind": "processExplorer", "keyField": "process_key" } },
