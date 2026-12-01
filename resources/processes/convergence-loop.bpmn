@@ -107,6 +107,8 @@
           <nano:extend name="repo" type="string" optional="true" />
           <nano:extend name="prNumber" type="integer" optional="true" />
           <nano:extend name="round" type="integer" optional="true" />
+          <nano:extend name="ackRetryRound" type="integer" optional="true" />
+          <nano:extend name="ackRetryMax" type="integer" optional="true" />
         </nano:shape>
         <nano:shape id="PrConvergeGateOut" name="Converge gate — result">
           <nano:extend name="convergeBlocked" type="boolean" />
@@ -272,6 +274,7 @@
           <zeebe:output source="=null" target="answer" />
           <zeebe:output source="=false" target="scopePending" />
           <zeebe:output source="=null" target="adversarialFindings" />
+          <zeebe:output source="=null" target="operatorFeedbackBrief" />
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />

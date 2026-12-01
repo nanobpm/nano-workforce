@@ -253,6 +253,25 @@ gh api repos/OWNER/REPO/pulls/PR/comments -f commit_id="$CID" -f path="PATH" -F 
    output you generated outside the tracked tree. Leave the host as you found it —
    the harness will reap the workspace it provisioned.
 
+## "Needs a closer look" with no open thread
+
+Sometimes the latest Copilot review's overall verdict is **"Needs a closer look"**
+but there is no open review thread. Copilot then states its concerns in the review
+**body** (the overview). When the process sends you such a round, your appended
+context carries a *Copilot says "Needs a closer look"* section. Then:
+
+1. Read the newest Copilot review body in full and list each concern it states.
+2. Fix each concern in code (commit, push), **or** post one PR comment
+   (`gh pr comment`) that answers every concern with evidence: tests you ran and
+   their result, your reasoning, and links to the code.
+3. If a concern needs a product or design decision, say so in that comment and
+   return `needs_input` with the question.
+4. Evidence only (no push): return `converged`. Pushed: return `addressed`.
+
+Do not request a review yourself (step 6 above still applies). The process
+re-requests the Copilot review once; if the fresh verdict still says "Needs a
+closer look", the PR goes to one human assessment.
+
 ## Convergence / stop condition
 
 Consider the PR **converged** when the latest review has no actionable comment:
