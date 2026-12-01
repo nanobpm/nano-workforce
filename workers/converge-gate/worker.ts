@@ -288,8 +288,21 @@ export function makeHandler(deps: {
         // agent answers the verdict (fix or evidence comment), then the review is re-requested once.
         const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
         const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-        const step = store ? nextCloserLookStep(store.read(closerKey), headSha) : "escalate";
+        let step = store ? nextCloserLookStep(store.read(closerKey), headSha) : "escalate";
+        // The agent round rides the bounded ack-only retry (the BPMN bumps ackRetryRound on an
+        // ack-only block and escalates once it exceeds ackRetryMax). If that budget is already spent
+        // the agent round could never run, so escalate plainly instead of claiming it will.
+        const ackRound = job.variables.ackRetryRound;
+        const ackMax = job.variables.ackRetryMax;
+        if (step === "agent-round" && typeof ackRound === "number" && typeof ackMax === "number" && ackRound + 1 > ackMax) step = "escalate";
         if (store && step === "agent-round") {
+          // Carry any pending operator feedback into the same round (it must not be dropped).
+          let feedbackBrief = "";
+          if (deps.readOperatorFeedback) {
+            const read = await deps.readOperatorFeedback(ghRepo, ghNumber, threadsRead);
+            if (read === null) return await nullReadBlock();
+            feedbackBrief = renderOperatorFeedbackBrief(read);
+          }
           store.write(closerKey, { phase: "agent-round", head: headSha });
           const verdict = reviewVerdictExcerpt(review.body);
           return {
@@ -304,7 +317,7 @@ export function makeHandler(deps: {
             // Recoverable: re-enters the review-round agent (bounded by ackRetryMax) with the brief.
             convergeAckOnly: true,
             reviewStale: false,
-            operatorFeedbackBrief: CLOSER_LOOK_BRIEF,
+            operatorFeedbackBrief: feedbackBrief ? `${feedbackBrief}\n\n${CLOSER_LOOK_BRIEF}` : CLOSER_LOOK_BRIEF,
           };
         }
         if (store && step === "re-review") {

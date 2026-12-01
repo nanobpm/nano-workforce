@@ -1774,3 +1774,29 @@ test("converge-gate #1145: the nano-assessment accept escape hatch still clears 
   assertEquals((await gate(JOB, {} as any)).convergeBlocked, false);
   assertEquals(mem.rows.size, 0);
 });
+
+test("converge-gate #1145: the closer-look agent round still carries pending operator feedback", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    readOperatorFeedback: async () => [{ source: "pr", id: 77, login: "jwulf", body: "also update the docs", label: "PR comment 77" }],
+  });
+  const res = await gate(JOB, {} as any);
+  assertEquals(res.convergeAckOnly, true);
+  assertStringIncludes(res.operatorFeedbackBrief ?? "", "issuecomment-77");
+  assertStringIncludes(res.operatorFeedbackBrief ?? "", "Needs a closer look");
+});
+
+test("converge-gate #1145: a spent ack-retry budget skips the agent round and escalates plainly", async () => {
+  const mem = memoryCloserLookStore();
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem, []);
+  const res = await gate({ variables: { ...JOB.variables, ackRetryRound: 2, ackRetryMax: 2 } } as any, {} as any);
+  assertEquals([res.convergeBlocked, res.convergeAckOnly], [true, false]);
+  assertStringIncludes(res.convergeBlockReason ?? "", "Do NOT dispatch a fix round");
+  assertEquals((res.convergeBlockReason ?? "").includes("answering the verdict first"), false);
+});
