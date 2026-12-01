@@ -26,12 +26,19 @@ import { parseIssue } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import {
   DEFAULT_READINESS_TIMEOUT,
+  GITHUB_SLUG,
+  handleOfIssueStateCommand,
+  issueStateCommand,
   parseProbe,
   type ReadinessProbe,
   readinessPollEvery,
   readinessTimeout,
 } from "./readiness.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+
+// Re-exported: the builder/recogniser live with the probe executor (which reads the dependency over
+// the token transport when `gh` is absent), the desugaring consumes them here.
+export { handleOfIssueStateCommand, issueStateCommand };
 
 /** The raw intake shape a submitted feature may carry (all optional). `readiness` is one or more
  * full {@link ReadinessProbe} descriptors; `blockedOn` is the ergonomic shorthand — a list of
@@ -57,12 +64,6 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim() !== "";
 }
 
-/** A valid GitHub `owner/repo` slug: both segments are restricted to the characters GitHub itself
- * allows (alphanumerics, `-`, `_`, `.`). `parseIssue`'s shorthand branch matches `[^#]+` for the
- * slug, so it would otherwise admit shell metacharacters (`;`, `$( )`, backticks, spaces) that get
- * interpolated verbatim into the `command` probe's `exec` string (and the `capability` target).
- * Constraining the slug here shuts that injection surface for the whole `blockedOn` desugaring. */
-const GITHUB_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 /** Normalise a single `blockedOn` handle into a `capability` (with `consumerPackage`) or `command`
  * (fallback) probe. The handle MUST parse as a full `owner/repo#N` reference — a bare `repo#N`
@@ -106,35 +107,6 @@ function desugarHandle(handle: string, consumerPackage: string | null): Readines
     match: { stdoutIncludes: "closed" },
     onTimeout: "escalate",
   };
-}
-
-/** The `command` target the "merged is enough" fallback probes: the issue/PR's REST state. One builder
- * so {@link handleOfIssueStateCommand} can recognise exactly this shape again. */
-export function issueStateCommand(repo: string, number: number): string {
-  return `gh api repos/${repo}/issues/${number} --jq ${ISSUE_STATE_JQ}`;
-}
-
-/** Prints `closed` only for a closed ISSUE or a MERGED PR; a PR (open or closed-unmerged) prints
- * `pending`, so a handle's PR identity survives the `/issues/<n>` read and an abandoned PR never
- * releases the gate. */
-const ISSUE_STATE_JQ = `'if .pull_request then (if .pull_request.merged_at then "closed" else "pending" end) else .state end'`;
-const ISSUE_STATE_PREFIX = "gh api repos/";
-const ISSUE_STATE_SUFFIX = ` --jq ${ISSUE_STATE_JQ}`;
-
-/** The `owner/repo#N` handle a desugared `blockedOn` command probe waits on, or null for any other
- * command. Safe to display: it is recognised only when the target is EXACTLY what
- * {@link issueStateCommand} builds for a slug-constrained repo and a numeric issue, so it can carry no
- * secret — unlike an arbitrary `command` target, which stays `<redacted>` (issue #1147: "waiting on X"). */
-export function handleOfIssueStateCommand(target: string): string | null {
-  const t = target.trim();
-  if (!t.startsWith(ISSUE_STATE_PREFIX) || !t.endsWith(ISSUE_STATE_SUFFIX)) return null;
-  const path = t.slice(ISSUE_STATE_PREFIX.length, t.length - ISSUE_STATE_SUFFIX.length);
-  const cut = path.lastIndexOf("/issues/");
-  if (cut < 0) return null;
-  const repo = path.slice(0, cut);
-  const number = Number(path.slice(cut + "/issues/".length));
-  if (!GITHUB_SLUG.test(repo) || !Number.isSafeInteger(number) || number <= 0) return null;
-  return issueStateCommand(repo, number) === t ? `${repo}#${number}` : null;
 }
 
 /** Parse + desugar a feature's optional intake readiness into the gate's `readinessProbes` +
@@ -211,7 +183,10 @@ export function parseIssueDependencies(body: string | null | undefined, repo: st
       const ref = parseIssue(/^#\d+$/.test(tok) ? `${repo}${tok}` : tok) ?? parsePr(tok);
       if (!ref) break; // the ref list ends at the first non-ref word ("Depends on #2 being fixed")
       const handle = "planKey" in ref ? ref.planKey : ref.prKey;
-      if (handle !== self) out.add(handle);
+      // GitHub owner/repo names are case-insensitive: compare (and dedupe) on the folded handle so a
+      // case-variant self-reference (`Owner/Repo#1` in `owner/repo#1`) is dropped, never awaited.
+      if (self !== undefined && handle.toLowerCase() === self.toLowerCase()) continue;
+      if (![...out].some((h) => h.toLowerCase() === handle.toLowerCase())) out.add(handle);
     }
   }
   return [...out];
@@ -224,8 +199,9 @@ export function mergeBlockedOn(explicit: unknown, fromBody: readonly string[]): 
   if (fromBody.length === 0) return explicit;
   if (explicit !== undefined && explicit !== null && !Array.isArray(explicit)) return explicit;
   const merged: unknown[] = Array.isArray(explicit) ? [...explicit] : [];
-  const seen = new Set(merged.map((h) => (typeof h === "string" ? h.trim() : h)));
-  for (const h of fromBody) if (!seen.has(h)) merged.push(h);
+  const fold = (h: unknown) => (typeof h === "string" ? h.trim().toLowerCase() : h);
+  const seen = new Set(merged.map(fold));
+  for (const h of fromBody) if (!seen.has(fold(h))) merged.push(h);
   return merged;
 }
 

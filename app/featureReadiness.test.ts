@@ -230,3 +230,12 @@ test("issueDependencyReadiness gates on the issue body's declared prerequisites"
   const free = await issueDependencyReadiness(issue, "t", async () => "no deps");
   assertEquals(free.probes, []);
 });
+
+test("parseIssueDependencies: a case-variant self-reference is dropped and case-variant duplicates collapse", () => {
+  const body = "Depends on Owner/Repo#7, owner/repo#3, OWNER/REPO#3\nBlocked by https://github.com/Owner/Repo/issues/7";
+  assertEquals(parseIssueDependencies(body, "owner/repo", "owner/repo#7"), ["owner/repo#3"]);
+});
+
+test("mergeBlockedOn: dedupes body handles against explicit ones case-insensitively", () => {
+  assertEquals(mergeBlockedOn(["O/R#1"], ["o/r#1", "o/r#2"]), ["O/R#1", "o/r#2"]);
+});

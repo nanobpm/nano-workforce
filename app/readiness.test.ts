@@ -10,6 +10,7 @@ import {
   type CommandResult,
   cmpVersion,
   DEFAULT_ATTEMPT_TIMEOUT_MS,
+  issueStateCommand,
   DEFAULT_EVERY_MS,
   DEFAULT_TIMEOUT_MS,
   defaultProbeExec,
@@ -1532,4 +1533,55 @@ test("#1000 parseProbe/probeOnce issue: a canonical /issues/ URL target is accep
   await probeOnce(p, stubExec({ command: { code: 0, stdout: JSON.stringify(OPEN_ISSUE), stderr: "" }, capture }), {});
   assertStringIncludes(capture.cmd ?? "", "gh issue view '9' --repo 'o/r'");
   assertThrows(() => parseProbe({ kind: "issue", target: "https://github.com/o/r/pull/9" }), Error, "issue");
+});
+
+// ── blockedOn dependency read: token-only transport + fail-open (issue #1147 review) ─────────────
+const depProbe = () => parseProbe({ kind: "command", target: issueStateCommand("o/r", 5), match: { stdoutIncludes: "closed" } });
+const noGh: CommandResult = { code: 127, stdout: "", stderr: "gh: command not found" };
+
+test("dependency probe: gh present → the gh result decides (no REST read)", async () => {
+  const cap: { headers?: Record<string, string> } = {};
+  const r = await probeOnce(depProbe(), stubExec({ command: { code: 0, stdout: "pending\n", stderr: "" }, capture: cap }), { GITHUB_TOKEN: "t" });
+  assertEquals(r.ready, false);
+  assertEquals(cap.headers, undefined);
+});
+
+test("dependency probe: token-only (no gh) reads a closed issue over REST → ready", async () => {
+  const cap: { headers?: Record<string, string> } = {};
+  const exec = stubExec({ command: noGh, http: { status: 200, body: JSON.stringify({ state: "closed" }) }, capture: cap });
+  const r = await probeOnce(depProbe(), exec, { GITHUB_TOKEN: "t" });
+  assertEquals(r.ready, true);
+  assertEquals(cap.headers?.authorization, "Bearer t");
+});
+
+test("dependency probe: token-only keeps waiting on an open issue and on a closed-unmerged PR", async () => {
+  const open = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 200, body: JSON.stringify({ state: "open" }) } }), { GITHUB_TOKEN: "t" });
+  assertEquals(open.ready, false);
+  const abandoned = { state: "closed", pull_request: { merged_at: null } };
+  const pr = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 200, body: JSON.stringify(abandoned) } }), { GITHUB_TOKEN: "t" });
+  assertEquals(pr.ready, false);
+  const merged = { state: "closed", pull_request: { merged_at: "2026-01-01T00:00:00Z" } };
+  const ok = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 200, body: JSON.stringify(merged) } }), { GITHUB_TOKEN: "t" });
+  assertEquals(ok.ready, true);
+});
+
+test("dependency probe: an impossible read (no gh, no token / 404) fails OPEN so dispatch is never permanently blocked", async () => {
+  const none = await probeOnce(depProbe(), stubExec({ command: noGh }), {});
+  assertEquals(none.ready, true);
+  assertStringIncludes(none.detail, "fail open");
+  const gone = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 404, body: "" } }), { GITHUB_TOKEN: "t" });
+  assertEquals(gone.ready, true);
+});
+
+test("dependency probe: a transient REST failure (5xx / 403 rate limit) stays not ready", async () => {
+  for (const status of [403, 502]) {
+    const r = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status, body: "" } }), { GITHUB_TOKEN: "t" });
+    assertEquals(r.ready, false);
+  }
+});
+
+test("a non-dependency command probe never fails open", async () => {
+  const p = parseProbe({ kind: "command", target: "check.sh", match: { stdoutIncludes: "closed" } });
+  const r = await probeOnce(p, stubExec({ command: noGh }), {});
+  assertEquals(r.ready, false);
 });
