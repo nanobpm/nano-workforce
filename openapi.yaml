@@ -6554,7 +6554,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -6589,7 +6589,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8379,7 +8379,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8542,7 +8542,7 @@ paths:
                       type: integer
                       minimum: 0
                       maximum: 100
-                      description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
