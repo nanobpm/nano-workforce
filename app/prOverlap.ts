@@ -1,0 +1,281 @@
+// nano-workforce — automatic overlap detection between in-flight PRs (issue #1134).
+//
+// Seven long-running PRs were wasted on 2026-11-30 because another PR on the same subsystem merged
+// first with a different design and the rebase agent could not reconcile them. This module makes
+// that collision VISIBLE and SERIALISED, always on (no flag):
+//
+//   • When a PR enrolls (`submitPr`), compare its changed files with every other in-flight tracked
+//     PR in the same repo. The file-overlap derivation is the canonical `deriveExclusions`
+//     (app/mergeExclusion.ts) — the same one the wave conflict-scan uses — not a second one.
+//   • For each overlapping PR, the one CLOSER TO MERGING leads ({@link overlapLeader}); the other
+//     gets a `pr_dependencies` edge on it, so the existing merge-stage dependency wait
+//     (`waiting_deps` → `deps-cleared`) holds it until the leader lands, after which the merge loop
+//     rebases it onto main (the leader's design) as it does for any declared dependency.
+//   • The pair is recorded in `pr_overlaps` (both directions) for `/status` (`nwf status`) and
+//     written into each PR's body between {@link OVERLAP_BEGIN}/{@link OVERLAP_END} markers.
+//   • An overlap edge whose leader is CLOSED without merging is moot ({@link isOverlapEdgeMoot}) —
+//     an explicit `Depends-on:` on a closed PR still blocks, but an automatically derived one must
+//     never wedge the follower.
+import type { DataLayer } from "@nanobpm/urban";
+import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
+import { deriveExclusions } from "./mergeExclusion.ts";
+import { parsePr } from "./prParse.ts";
+
+/** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs). */
+const IGNORED_BASENAMES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "Cargo.lock",
+  "go.sum",
+  "poetry.lock",
+  "CHANGELOG.md",
+]);
+
+/** The files that count toward an overlap: everything but the {@link IGNORED_BASENAMES}. */
+export function significantFiles(files: Iterable<string>): string[] {
+  const out = new Set<string>();
+  for (const f of files) {
+    const p = String(f).trim();
+    if (!p) continue;
+    const base = p.slice(p.lastIndexOf("/") + 1);
+    if (IGNORED_BASENAMES.has(base)) continue;
+    out.add(p);
+  }
+  return [...out].sort();
+}
+
+/** How far a PR status is along the road to merge — higher is closer. */
+const MERGE_PROXIMITY: Record<string, number> = {
+  merging: 6,
+  queued: 6,
+  waiting_lane: 5,
+  waiting_merge: 4,
+  waiting_deps: 3,
+  waiting_review: 2,
+  converging: 1,
+  escalated: 1,
+};
+
+/** The minimal PR shape the overlap planner needs. */
+export interface OverlapCandidate {
+  prKey: string;
+  status: string;
+  createdAt: string;
+}
+
+/** Of two overlapping PRs, the one that should land first: the one further along toward merge; on a
+ * tie, the one enrolled first (it has had longer to establish its design). Deterministic. */
+export function overlapLeader(a: OverlapCandidate, b: OverlapCandidate): OverlapCandidate {
+  const pa = MERGE_PROXIMITY[a.status] ?? 0;
+  const pb = MERGE_PROXIMITY[b.status] ?? 0;
+  if (pa !== pb) return pa > pb ? a : b;
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? a : b;
+  return a.prKey < b.prKey ? a : b;
+}
+
+/** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
+ * waits on this PR. */
+export interface PrOverlap {
+  prKey: string;
+  other: string;
+  relation: "waits-on" | "leads";
+  files: string[];
+}
+
+/** Pure planner: the overlaps between `self` and `others` given each PR's changed files. Each
+ * overlapping pair yields BOTH directions. A pair where the would-be follower is already a declared
+ * prerequisite of the would-be leader (`existingDeps` holds `"<pr>-><dep>"`) flips the order rather
+ * than create a cycle. */
+export function planOverlaps(
+  self: OverlapCandidate,
+  others: readonly OverlapCandidate[],
+  filesByPr: ReadonlyMap<string, Iterable<string>>,
+  existingDeps: ReadonlySet<string> = new Set(),
+): PrOverlap[] {
+  const selfFiles = filesByPr.get(self.prKey);
+  if (!selfFiles) return [];
+  const mine = significantFiles(selfFiles);
+  const out: PrOverlap[] = [];
+  for (const o of others) {
+    if (o.prKey === self.prKey) continue;
+    const theirs = filesByPr.get(o.prKey);
+    if (!theirs) continue;
+    const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs)]]));
+    if (edges.length === 0) continue;
+    const files = edges[0].files;
+    let leader = overlapLeader(self, o);
+    let follower = leader === self ? o : self;
+    if (existingDeps.has(`${leader.prKey}->${follower.prKey}`)) [leader, follower] = [follower, leader];
+    out.push({ prKey: follower.prKey, other: leader.prKey, relation: "waits-on", files });
+    out.push({ prKey: leader.prKey, other: follower.prKey, relation: "leads", files });
+  }
+  return out;
+}
+
+export const OVERLAP_BEGIN = "<!-- nwf-overlap:begin -->";
+export const OVERLAP_END = "<!-- nwf-overlap:end -->";
+
+/** Replace (or append) the overlap section of a PR body. An empty `overlaps` removes the section.
+ * Idempotent: rendering the same overlaps twice yields the same body. */
+export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[]): string {
+  const start = body.indexOf(OVERLAP_BEGIN);
+  const end = body.indexOf(OVERLAP_END);
+  const base =
+    start >= 0 && end > start ? (body.slice(0, start) + body.slice(end + OVERLAP_END.length)).trimEnd() : body.trimEnd();
+  if (overlaps.length === 0) return base;
+  const lines = [OVERLAP_BEGIN, "## Overlapping PRs (nwf)", ""];
+  for (const o of [...overlaps].sort((a, b) => (a.other < b.other ? -1 : a.other > b.other ? 1 : 0))) {
+    const shown = o.files.slice(0, 10).map((f) => `\`${f}\``).join(", ");
+    const more = o.files.length > 10 ? ` (+${o.files.length - 10} more)` : "";
+    const url = parsePr(o.other)?.url ?? o.other;
+    lines.push(
+      o.relation === "waits-on"
+        ? `- Waits on ${url}: it is closer to merging. This PR merges after it and is rebased onto its design. Shared files: ${shown}${more}`
+        : `- Leads ${url}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
+    );
+  }
+  lines.push(OVERLAP_END);
+  return `${base}${base ? "\n\n" : ""}${lines.join("\n")}`;
+}
+
+interface OverlapRow {
+  pr_key: string;
+  other_key: string;
+  relation: string;
+  files: string;
+  created_at: string;
+}
+
+const overlapTable = (data: DataLayer) => data.table<OverlapRow>("pr_overlaps", "pr_key");
+
+function decodeFiles(raw: string): string[] {
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Every recorded overlap, grouped by PR — the `/status` read (one query). Best-effort: a store
+ * predating migration 159 reads as no overlaps. */
+export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
+  const out = new Map<string, PrOverlap[]>();
+  let rows: OverlapRow[] = [];
+  try {
+    rows = await overlapTable(data).all();
+  } catch {
+    return out;
+  }
+  for (const r of rows) {
+    const list = out.get(r.pr_key) ?? [];
+    list.push({
+      prKey: r.pr_key,
+      other: r.other_key,
+      relation: r.relation === "leads" ? "leads" : "waits-on",
+      files: decodeFiles(r.files),
+    });
+    out.set(r.pr_key, list);
+  }
+  return out;
+}
+
+/** Persist overlaps (upsert per `(pr_key, other_key)` direction). */
+export async function recordOverlaps(data: DataLayer, overlaps: readonly PrOverlap[]): Promise<void> {
+  const ts = new Date().toISOString();
+  const db = data.open();
+  for (const o of overlaps) {
+    await db.exec(
+      `INSERT INTO "pr_overlaps" ("pr_key", "other_key", "relation", "files", "created_at") VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT ("pr_key", "other_key") DO UPDATE SET "relation" = excluded."relation", "files" = excluded."files"`,
+      [o.prKey, o.other, o.relation, JSON.stringify(o.files), ts],
+    );
+  }
+}
+
+/** Whether `depKey` is an automatically derived overlap leader of `prKey` that was CLOSED without
+ * merging — then it can never land, so the follower must not keep waiting on it. Explicit
+ * dependencies are unaffected (this returns false for an edge with no `waits-on` overlap row). */
+export async function isOverlapEdgeMoot(
+  data: DataLayer,
+  prKey: string,
+  depKey: string,
+  token: string,
+  io: { fetchState?: typeof fetchPrState } = {},
+): Promise<boolean> {
+  let rows: OverlapRow[] = [];
+  try {
+    rows = await overlapTable(data).find({ pr_key: prKey, other_key: depKey });
+  } catch {
+    return false;
+  }
+  if (!rows.some((r) => r.relation === "waits-on")) return false;
+  const parsed = parsePr(depKey);
+  if (!parsed) return true;
+  const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
+  return classifyPrLiveness(st) === "closed";
+}
+
+/** The I/O seams {@link detectPrOverlaps} uses (overridable in tests). */
+export interface OverlapIo {
+  fetchFiles: (repo: string, number: number | string, token: string) => Promise<string[] | null>;
+  fetchBody: (repo: string, number: number | string, token: string) => Promise<string | null>;
+  updateBody: (repo: string, number: number | string, body: string, token: string) => Promise<unknown>;
+  addDependency: (prKey: string, depKey: string) => Promise<void>;
+}
+
+export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
+  fetchFiles: fetchPrFiles,
+  fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token))?.body ?? null,
+  updateBody: updatePrBody,
+  addDependency,
+});
+
+/** Detect and act on `self`'s overlaps with the other in-flight PRs of its repo: record them,
+ * serialise each follower behind its leader (a `pr_dependencies` edge), and refresh the overlap
+ * section of every affected PR body. Returns the overlaps found. Per-PR GitHub failures skip that
+ * PR (logged); the whole pass is best-effort and never blocks enrollment. */
+export async function detectPrOverlaps(
+  data: DataLayer,
+  self: OverlapCandidate & { repo: string; number: number },
+  others: readonly (OverlapCandidate & { repo: string; number: number })[],
+  existingDeps: ReadonlySet<string>,
+  token: string,
+  io: OverlapIo,
+): Promise<PrOverlap[]> {
+  const peers = others.filter((o) => o.repo === self.repo && o.prKey !== self.prKey);
+  if (peers.length === 0) return [];
+  const filesByPr = new Map<string, string[]>();
+  const selfFiles = await io.fetchFiles(self.repo, self.number, token);
+  if (!selfFiles) return [];
+  filesByPr.set(self.prKey, selfFiles);
+  for (const o of peers) {
+    try {
+      const f = await io.fetchFiles(o.repo, o.number, token);
+      if (f) filesByPr.set(o.prKey, f);
+    } catch (err) {
+      console.warn(`[overlap] ${o.prKey} files: ${err}`);
+    }
+  }
+  const overlaps = planOverlaps(self, peers, filesByPr, existingDeps);
+  if (overlaps.length === 0) return [];
+  await recordOverlaps(data, overlaps);
+  for (const o of overlaps) if (o.relation === "waits-on") await io.addDependency(o.prKey, o.other);
+  // Refresh the body section of every PR touched, from the FULL recorded set (not just this pass).
+  const all = await readOverlapsByPr(data);
+  const touched = new Set(overlaps.map((o) => o.prKey));
+  for (const key of touched) {
+    const p = parsePr(key);
+    if (!p) continue;
+    try {
+      const body = await io.fetchBody(p.repo, p.number, token);
+      if (body === null) continue;
+      const next = renderOverlapSection(body, all.get(key) ?? []);
+      if (next !== body) await io.updateBody(p.repo, p.number, next, token);
+    } catch (err) {
+      console.warn(`[overlap] ${key} body: ${err}`);
+    }
+  }
+  return overlaps;
+}

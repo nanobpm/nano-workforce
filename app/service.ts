@@ -102,6 +102,7 @@ import {
   planTaskNeeds,
   planTasks,
 } from "./plan.ts";
+import { defaultOverlapIo, detectPrOverlaps, isOverlapEdgeMoot, readOverlapsByPr } from "./prOverlap.ts";
 import { derivePromotionState, isEpicIntegrationBranch, isPromotable, promotionPrBody, promotionPrTitle } from "./promotion.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import {
@@ -756,6 +757,30 @@ function withPrSubmitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Run the overlap pass for a PR being enrolled (issue #1134). Best-effort: any failure is logged
+ * and enrollment proceeds. */
+async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string) {
+  try {
+    const others = (await prsTracking(data).all())
+      .filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey)
+      .filter((p) => !TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged")
+      .map((p) => ({ prKey: p.pr_key, repo: p.repo, number: p.number, status: p.status, createdAt: p.created_at }));
+    if (others.length === 0) return;
+    const existingDeps = new Set((await deps(data).all()).map((d) => `${d.pr_key}->${d.depends_on_key}`));
+    const found = await detectPrOverlaps(
+      data,
+      { prKey: parsed.prKey, repo: parsed.repo, number: parsed.number, status: "converging", createdAt },
+      others,
+      existingDeps,
+      token,
+      defaultOverlapIo((prKey, depKey) => unionDependencies(data, prKey, [depKey])),
+    );
+    if (found.length > 0) console.log(`[overlap] ${parsed.prKey}: ${found.length / 2} overlapping PR(s)`);
+  } catch (err) {
+    console.warn(`[overlap] ${parsed.prKey}: ${err}`);
+  }
+}
+
 /** Register a PR row (if new) and start the convergence process. Idempotent on prKey. Optional
  * `dependsOn` (explicit refs) is unioned with any `Depends-on:` line parsed from the PR body and
  * recorded as the PR's merge-stage dependency set. Concurrent calls for the SAME PR are serialized
@@ -982,6 +1007,9 @@ async function submitPrCritical(
     console.warn(`[submit] ${parsed.prKey} head branch unresolved — agent workspace won't be provisioned`);
   }
   await registerDependencies(data, parsed.prKey, [...depKeys]);
+  // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
+  // in-flight PR in the same repo that changes the same files, and make the overlap visible.
+  await detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? now(), token);
 
   const ts = now();
   // Cooperative abandon check (#76): reuse the PR's existing capability token across re-runs (and
@@ -1497,6 +1525,9 @@ export interface ActivePr {
    * waits on a Copilot review of that head (derived from the newest `merges` audit rows); null
    * otherwise — so a review wait no longer reads identically to "waiting for CI". */
   waitReason: string | null;
+  /** Other in-flight PRs that change the same files (issue #1134). `waits-on`: this PR merges after
+   * that one; `leads`: that one waits on this PR. */
+  overlaps: { prKey: string; relation: "waits-on" | "leads"; files: string[] }[];
 }
 
 /** Every tracked PR not in a terminal state (converged/abandoned), newest-updated first. Backs
@@ -1618,6 +1649,8 @@ export async function projectPrRows(
       ),
     );
   }
+  // Issue #1134: the PR's recorded overlaps with other in-flight PRs (one local read).
+  const overlapsByPr = await readOverlapsByPr(data);
   return active.map((p) => {
     // Issue #931: an ACTIVE engine incident parked on the loop's instance must be VISIBLE — the row
     // kept reading `converging` for hours while nothing ran. Overlay the derived `incident` status
@@ -1644,6 +1677,7 @@ export async function projectPrRows(
       incident,
       terminationReason: p.termination_reason ?? null,
       waitReason: waitReasonByPr.get(p.pr_key) ?? null,
+      overlaps: (overlapsByPr.get(p.pr_key) ?? []).map((o) => ({ prKey: o.other, relation: o.relation, files: o.files })),
     };
   });
 }
@@ -2991,7 +3025,10 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       const cleared = await withDependencyLock(prKey, async () => {
         const depRows = await deps(data).find({ pr_key: prKey });
         for (const d of depRows) {
-          if (!(await isDepMerged(data, d.depends_on_key, token))) return false;
+          if (await isDepMerged(data, d.depends_on_key, token)) continue;
+          // An automatically derived overlap leader closed without merging can never land (#1134).
+          if (await isOverlapEdgeMoot(data, prKey, d.depends_on_key, token)) continue;
+          return false;
         }
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
