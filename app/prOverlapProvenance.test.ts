@@ -1,0 +1,135 @@
+// Issue #1134 / PR #1137 review: dependency PROVENANCE against real SQLite. An automatic overlap edge
+// is `source = 'overlap'` (waivable); an explicit declaration is NULL and always wins — whether it
+// existed first or is added later — so a closed/cancelled leader can never waive an explicit dep.
+import { readFileSync } from "node:fs";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { DataLayer } from "@nanobpm/urban";
+import { assertEquals } from "#test-assert";
+import { renderOverlapSection } from "./prOverlap.ts";
+import { addOverlapDependency, NeedDependencyLocks, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
+
+const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
+
+function realDeps() {
+  const db = new DatabaseSync(":memory:");
+  // The base table exactly as 004_merge.sql declares it, then migration 159 (adds `source`).
+  db.exec(`CREATE TABLE IF NOT EXISTS pr_dependencies (
+    pr_key TEXT NOT NULL, depends_on_key TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY (pr_key, depends_on_key))`);
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/159_pr_overlaps.sql", import.meta.url)), "utf8"));
+  const q = {
+    async exec(sql: string, params: unknown[] = []) {
+      db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
+    async query(sql: string, params: unknown[] = []) {
+      return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
+  };
+  const data = {
+    open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }),
+    table: (name: string) => ({ all: () => q.query(`SELECT * FROM "${name}"`) }),
+  } as unknown as DataLayer;
+  const source = (pr: string, dep: string) =>
+    (db.prepare(`SELECT source FROM pr_dependencies WHERE pr_key = ? AND depends_on_key = ?`).get(pr, dep) as { source: string | null } | undefined)?.source;
+  return { data, source, db };
+}
+
+test("provenance: an overlap edge is tagged 'overlap'", async () => {
+  const { data, source, db } = realDeps();
+  await addOverlapDependency(data, "o/r#2", "o/r#1");
+  assertEquals(source("o/r#2", "o/r#1"), "overlap");
+  db.close();
+});
+
+test("provenance: an explicit dep declared FIRST is never downgraded by an overlap edge", async () => {
+  const { data, source, db } = realDeps();
+  await unionDependencies(data, "o/r#2", ["o/r#1"], "", noBodies);
+  await addOverlapDependency(data, "o/r#2", "o/r#1");
+  assertEquals(source("o/r#2", "o/r#1"), null);
+  db.close();
+});
+
+test("provenance: an explicit dep declared LATER clears the overlap source", async () => {
+  const { data, source, db } = realDeps();
+  await addOverlapDependency(data, "o/r#2", "o/r#1");
+  await unionDependencies(data, "o/r#2", ["o/r#1"], "", noBodies);
+  assertEquals(source("o/r#2", "o/r#1"), null);
+  db.close();
+});
+
+test("explicit beats automatic: declaring A -> B retires the overlap edge B -> A and flips the recorded direction", async () => {
+  const { data, source, db } = realDeps();
+  await addOverlapDependency(data, "o/r#2", "o/r#1"); // enrollment derived B(#2) -> A(#1)
+  db.exec(`INSERT INTO pr_overlaps VALUES ('o/r#2','o/r#1','waits-on','[]','t'), ('o/r#1','o/r#2','leads','[]','t')`);
+  const bodies: Record<number, string> = {
+    1: renderOverlapSection("a", [{ prKey: "o/r#1", other: "o/r#2", relation: "leads", files: [] }]),
+    2: renderOverlapSection("b", [{ prKey: "o/r#2", other: "o/r#1", relation: "waits-on", files: [] }]),
+  };
+  const bodyIo = {
+    fetchBody: async (_r: string, n: number | string) => bodies[Number(n)] ?? null,
+    updateBody: async (_r: string, n: number | string, b: string) => {
+      bodies[Number(n)] = b;
+    },
+  };
+  await unionDependencies(data, "o/r#1", ["o/r#2"], "", bodyIo); // A then reports waiting-on-pr B
+  assertEquals(source("o/r#2", "o/r#1"), undefined);
+  assertEquals(source("o/r#1", "o/r#2"), null);
+  const rel = (a: string, b: string) =>
+    (db.prepare(`SELECT relation FROM pr_overlaps WHERE pr_key = ? AND other_key = ?`).get(a, b) as { relation: string }).relation;
+  assertEquals(rel("o/r#1", "o/r#2"), "waits-on");
+  assertEquals(rel("o/r#2", "o/r#1"), "leads");
+  // Both PR bodies are re-rendered from committed state: no stale opposite order (#1134 review).
+  assertEquals(bodies[1].includes("Waits on https://github.com/o/r/pull/2"), true);
+  assertEquals(bodies[2].includes("Leads https://github.com/o/r/pull/1"), true);
+  db.close();
+});
+
+test("explicit beats automatic: a TRANSITIVE overlap cycle is broken too; explicit edges are kept", async () => {
+  const { data, source, db } = realDeps();
+  await unionDependencies(data, "o/r#3", ["o/r#2"], "", noBodies); // explicit C -> B
+  await addOverlapDependency(data, "o/r#2", "o/r#1"); // overlap B -> A
+  await unionDependencies(data, "o/r#1", ["o/r#3"], "", noBodies); // explicit A -> C closes A -> C -> B -> A
+  assertEquals(source("o/r#2", "o/r#1"), undefined);
+  assertEquals(source("o/r#3", "o/r#2"), null);
+  db.close();
+});
+
+test("provenance: an overlap edge never makes a PR wait on itself", async () => {
+  const { data, source, db } = realDeps();
+  await addOverlapDependency(data, "o/r#2", "o/r#2");
+  assertEquals(source("o/r#2", "o/r#2"), undefined);
+  db.close();
+});
+
+test("concurrent enrollments in one repo run their overlap passes strictly one after another", async () => {
+  const events: string[] = [];
+  const pass = (id: string) => async () => {
+    events.push(`${id}:start`);
+    await new Promise((r) => setTimeout(r, 5));
+    events.push(`${id}:end`);
+  };
+  await Promise.all([withOverlapLock("o/r", pass("a")), withOverlapLock("o/r", pass("b")), withOverlapLock("o/other", pass("c"))]);
+  const r = events.filter((e) => !e.startsWith("c"));
+  assertEquals(r, ["a:start", "a:end", "b:start", "b:end"]);
+});
+
+test("a dependency rewrite that adds an edge to ANOTHER PR holds that PR's dependency lock (#1134 review)", async () => {
+  const events: string[] = [];
+  let attempts = 0;
+  let landing: Promise<void> | undefined;
+  await withRewriteLocks("o/r#1", async (held) => {
+    attempts++;
+    if (!held.has("o/r#2")) throw new NeedDependencyLocks(["o/r#2"]);
+    // B's land-time dependency check must wait until this rewrite commits.
+    landing = withDependencyLock("o/r#2", async () => {
+      events.push("b-land-check");
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    events.push("rewrite-commit");
+  });
+  await landing;
+  assertEquals(attempts, 2);
+  assertEquals(events, ["rewrite-commit", "b-land-check"]);
+});

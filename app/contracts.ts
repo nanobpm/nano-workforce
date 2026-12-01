@@ -277,6 +277,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "How long the merge loop waits for the poller's `merge-ready` before the stall-probe timer arm fires (dead-poller backstop, #636; FEEL/ISO-8601 duration).",
   },
+  NANO_PR_DEPS_WAIT_TIMEOUT: {
+    category: "env",
+    name: "NANO_PR_DEPS_WAIT_TIMEOUT",
+    owner: "app/service.ts",
+    semantics:
+      "How long the merge loop waits at `wait-deps` for recorded dependencies to merge before escalating to a human (#1134; ISO-8601 duration, default PT24H).",
+  },
   NANO_PR_MERGEABLE_REPOLL_INTERVAL: {
     category: "env",
     name: "NANO_PR_MERGEABLE_REPOLL_INTERVAL",

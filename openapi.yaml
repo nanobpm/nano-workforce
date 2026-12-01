@@ -116,6 +116,25 @@ components:
           type: string
           enum: [pr]
           description: "The row kind discriminator — present on the `items` rows of listActivePrs (#972)."
+        overlaps:
+          type: array
+          description: >-
+            Other in-flight PRs in the same repo that change the same files (issue #1134). `waits-on`:
+            this PR merges after that one; `leads`: that PR waits on this one.
+          items:
+            type: object
+            additionalProperties: false
+            required: [prKey, relation, files]
+            properties:
+              prKey:
+                type: string
+              relation:
+                type: string
+                enum: [waits-on, leads]
+              files:
+                type: array
+                items:
+                  type: string
         waitReason:
           type: string
           nullable: true

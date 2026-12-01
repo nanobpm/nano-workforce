@@ -1,0 +1,358 @@
+// Unit tests for automatic overlap detection between in-flight PRs (issue #1134).
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import type { DataLayer } from "@nanobpm/urban";
+import {
+  detectPrOverlaps,
+  isOverlapEdgeMoot,
+  OVERLAP_BEGIN,
+  OVERLAP_END,
+  type OverlapIo,
+  overlapEdgesClosingCycle,
+  reverseRetiredOverlapEdges,
+  wouldCloseCycle,
+  overlapLeader,
+  planOverlaps,
+  readOverlapsByPr,
+  recordOverlaps,
+  refreshOverlapBodies,
+  renderOverlapSection,
+  significantFiles,
+} from "./prOverlap.ts";
+
+// Minimal fake for the two surfaces prOverlap uses: `pr_overlaps` upserts via `open().exec` and
+// reads via `table("pr_overlaps").all()/find()`.
+function memData(): { data: DataLayer; rows: any[]; edges: any[] } {
+  const rows: any[] = [];
+  // `pr_dependencies`: the projection only shows a row whose edge exists (#1134 review). Auto-derived
+  // from each recorded `waits-on` row unless a test manages `edges` itself.
+  const edges: any[] = [];
+  const data: any = {
+    open: () => ({
+      async exec(_sql: string, p: any[]) {
+        const [pr_key, other_key, relation, files, created_at] = p;
+        const r = rows.find((x) => x.pr_key === pr_key && x.other_key === other_key);
+        if (r) Object.assign(r, { relation, files });
+        else rows.push({ pr_key, other_key, relation, files, created_at });
+        if (relation === "waits-on" && !edges.some((e) => e.pr_key === pr_key && e.depends_on_key === other_key))
+          edges.push({ pr_key, depends_on_key: other_key });
+      },
+    }),
+    table: (name: string) => {
+      const src = name === "pr_dependencies" ? edges : rows;
+      return {
+        async all() {
+          return src;
+        },
+        async find(where: any) {
+          return src.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v));
+        },
+      };
+    },
+  };
+  return { data, rows, edges };
+}
+
+const auto = (pr_key: string, depends_on_key: string) => ({ pr_key, depends_on_key, source: "overlap" });
+
+const A = { prKey: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", createdAt: "2026-11-30T00:00:00Z" };
+const B = { prKey: "o/r#2", repo: "o/r", number: 2, status: "converging", createdAt: "2026-11-30T01:00:00Z" };
+
+function fakeIo(files: Record<number, string[]>, bodies: Record<number, string> = {}, data?: DataLayer) {
+  const deps: string[] = [];
+  const written: Record<number, string> = {};
+  const io: OverlapIo = {
+    fetchFiles: async (_r, n) => files[Number(n)] ?? [],
+    fetchBody: async (_r, n) => written[Number(n)] ?? bodies[Number(n)] ?? "",
+    updateBody: async (_r, n, body) => {
+      written[Number(n)] = body;
+    },
+    addDependency: async (pr, dep, rows) => {
+      deps.push(`${pr}->${dep}`);
+      // The real seam commits the edge and its rows in one transaction (#1134 review).
+      if (data) await recordOverlaps(data.open(), rows);
+      return true;
+    },
+  };
+  return { io, deps, written };
+}
+
+test("significantFiles drops lockfiles and changelogs", () => {
+  assertEquals(significantFiles(["a/package-lock.json", "CHANGELOG.md", "src/x.ts", "src/x.ts", " "]), ["src/x.ts"]);
+});
+
+test("overlapLeader prefers the PR closer to merging, then the earlier one", () => {
+  assertEquals(overlapLeader({ ...B, status: "waiting_merge" }, A).prKey, B.prKey);
+  assertEquals(overlapLeader(A, { ...B, status: "waiting_review" }).prKey, A.prKey);
+});
+
+test("planOverlaps: two runs on the same files are serialised (the later waits on the leader)", () => {
+  const files = new Map([
+    [A.prKey, ["src/client.ts", "package-lock.json"]],
+    [B.prKey, ["src/client.ts", "src/other.ts"]],
+  ]);
+  const out = planOverlaps(B, [A], files);
+  assertEquals(out, [
+    { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["src/client.ts"] },
+    { prKey: A.prKey, other: B.prKey, relation: "leads", files: ["src/client.ts"] },
+  ]);
+});
+
+test("planOverlaps: only shared lockfiles is not an overlap", () => {
+  const files = new Map([
+    [A.prKey, ["package-lock.json"]],
+    [B.prKey, ["package-lock.json", "src/b.ts"]],
+  ]);
+  assertEquals(planOverlaps(B, [A], files), []);
+});
+
+test("planOverlaps: never creates a dependency cycle with an existing edge", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  // A already declared it depends on B, so B must lead even though A is closer to merging.
+  const out = planOverlaps(B, [A], files, new Set([`${A.prKey}->${B.prKey}`]));
+  assertEquals(out[0], { prKey: A.prKey, other: B.prKey, relation: "waits-on", files: ["src/x.ts"] });
+});
+
+test("renderOverlapSection appends, replaces idempotently, and removes", () => {
+  const ov = [{ prKey: B.prKey, other: A.prKey, relation: "waits-on" as const, files: ["src/x.ts"] }];
+  const once = renderOverlapSection("Body\n", ov);
+  assert(once.startsWith("Body\n\n" + OVERLAP_BEGIN));
+  assert(once.includes("https://github.com/o/r/pull/1"));
+  assert(once.endsWith(OVERLAP_END));
+  assertEquals(renderOverlapSection(once, ov), once);
+  assertEquals(renderOverlapSection(once, []), "Body");
+});
+
+test("detectPrOverlaps serialises, records both directions, and writes both PR bodies", async () => {
+  const { data } = memData();
+  const { io, deps, written } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts", "src/y.ts"] }, { 1: "A body", 2: "B body" }, data);
+  const found = await detectPrOverlaps(data, B, [A, { ...A, prKey: "other/repo#1", repo: "other/repo" }], new Set(), "", io);
+  assertEquals(found.length, 2);
+  assertEquals(deps, [`${B.prKey}->${A.prKey}`]);
+  const by = await readOverlapsByPr(data);
+  assertEquals(by.get(B.prKey)?.[0].relation, "waits-on");
+  assertEquals(by.get(A.prKey)?.[0].relation, "leads");
+  assert(written[1].includes("Leads https://github.com/o/r/pull/2"));
+  assert(written[2].includes("Waits on https://github.com/o/r/pull/1"));
+});
+
+test("readOverlapsByPr: a pair whose ordering edge is gone (waived / retired) is hidden from status and bodies", async () => {
+  const { data, edges } = memData();
+  await recordOverlaps(data.open(), [
+    { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] },
+    { prKey: A.prKey, other: B.prKey, relation: "leads", files: ["x"] },
+  ]);
+  assertEquals((await readOverlapsByPr(data)).get(B.prKey)?.length, 1);
+  edges.splice(0); // the merge stage waived the dead leader's automatic edge
+  const by = await readOverlapsByPr(data);
+  assertEquals(by.get(A.prKey), undefined);
+  assertEquals(by.get(B.prKey), undefined);
+});
+
+test("refreshOverlapBodies: drops a section whose ordering no longer exists", async () => {
+  const { data, edges } = memData();
+  await recordOverlaps(data.open(), [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  edges.splice(0);
+  const stale = renderOverlapSection("hello", [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  const { io, written } = fakeIo({}, { 2: stale });
+  await refreshOverlapBodies(data, [B.prKey], "", io);
+  assertEquals(written[2], "hello");
+});
+
+test("detectPrOverlaps: no shared files → nothing recorded, no dependency", async () => {
+  const { data, rows } = memData();
+  const { io, deps } = fakeIo({ 1: ["src/a.ts"], 2: ["src/b.ts"] }, {}, data);
+  assertEquals(await detectPrOverlaps(data, B, [A], new Set(), "", io), []);
+  assertEquals(deps, []);
+  assertEquals(rows, []);
+});
+
+test("isOverlapEdgeMoot: a closed overlap leader no longer blocks; an open one or an explicit dep does", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  const open = async () => ({ merged: false, state: "open" }) as any;
+  const live = async () => ({ status: "converging" });
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: closed, fetchLeader: live }), true);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: open, fetchLeader: live }), false);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, "o/r#9"), "", { fetchState: closed, fetchLeader: live }), false);
+});
+
+test("isOverlapEdgeMoot: a leader nwf stopped driving no longer blocks even with its PR still open", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  const open = async () => ({ merged: false, state: "open" }) as any;
+  const moot = (row: any) => isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: open, fetchLeader: async () => row });
+  assertEquals(await moot({ status: "abandoned" }), true);
+  assertEquals(await moot({ status: "waiting_review", derived_status: "abandoned" }), true);
+  assertEquals(await moot({ status: "converged", merge_requested: 0 }), true);
+  assertEquals(await moot(null), true);
+  assertEquals(await moot({ status: "converged", merge_requested: 1 }), false);
+  assertEquals(await moot({ status: "escalated" }), false);
+});
+
+test("planOverlaps: a transitive chain never closes into a dependency cycle", () => {
+  const a = { prKey: "o/r#1", status: "waiting_merge", createdAt: "1" };
+  const c = { prKey: "o/r#3", status: "converging", createdAt: "3" };
+  // A is closer to merging (would lead C), but A -> B -> C already exists, so C -> A would cycle.
+  const files = new Map([[a.prKey, ["src/x.ts"]], [c.prKey, ["src/x.ts"]]]);
+  const out = planOverlaps(c, [a], files, new Set(["o/r#1->o/r#2", "o/r#2->o/r#3"]));
+  // A transitively waits on C, so C must lead (flip), never C -> A.
+  assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: a.prKey, other: c.prKey, relation: "waits-on", files: ["src/x.ts"] });
+  // Both orders cyclic → no edge.
+  assertEquals(planOverlaps(c, [a], files, new Set(["o/r#1->o/r#3", "o/r#3->o/r#1"])), []);
+});
+
+test("isOverlapEdgeMoot: an explicit dependency that also overlaps is never waived (provenance)", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io);
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  const gone = async () => null;
+  for (const source of [null, undefined, "", "explicit"]) {
+    const dep = { pr_key: B.prKey, depends_on_key: A.prKey, source };
+    assertEquals(await isOverlapEdgeMoot(data, dep, "", { fetchState: closed, fetchLeader: gone }), false);
+  }
+});
+
+test("planOverlaps: a pair already ordered by a merge-exclusion lane gets no overlap edge (lane order is canonical)", () => {
+  const files = new Map([
+    [A.prKey, ["src/client.ts"]],
+    [B.prKey, ["src/client.ts"]],
+  ]);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => true), []);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => false).length, 2);
+});
+
+test("overlapEdgesClosingCycle: only overlap-sourced edges on a to ⇝ from path are returned", () => {
+  const edges = [
+    { pr_key: "b", depends_on_key: "a", source: "overlap" },
+    { pr_key: "c", depends_on_key: "b", source: null },
+    { pr_key: "d", depends_on_key: "a", source: "overlap" }, // not on a c ⇝ a path
+  ];
+  assertEquals(overlapEdgesClosingCycle(edges, "a", "c"), [{ pr_key: "b", depends_on_key: "a" }]);
+  assertEquals(overlapEdgesClosingCycle(edges, "a", "x"), []);
+  assertEquals(overlapEdgesClosingCycle([{ pr_key: "b", depends_on_key: "a", source: null }], "a", "b"), []);
+});
+
+test("reverseRetiredOverlapEdges: multiple retired automatic edges are re-planned, keeping every pair ordered", () => {
+  // auto b->a and c->b, then explicit a->c retires both; the re-plan must keep b serialised with a and c.
+  const edges = [auto("b", "a"), auto("c", "b"), { pr_key: "a", depends_on_key: "c", source: null }];
+  const retired = overlapEdgesClosingCycle(edges, "a", "c");
+  assertEquals(retired.length, 2);
+  const kept = [{ pr_key: "a", depends_on_key: "c" }];
+  const rev = reverseRetiredOverlapEdges(kept, retired);
+  assertEquals(rev.length, 2);
+  const graph = [...kept, ...rev];
+  for (const e of graph) assertEquals(wouldCloseCycle(graph.filter((x) => x !== e), e.pr_key, e.depends_on_key), false);
+});
+
+test("planOverlaps: a lane ordering joins the cycle check (A lane B, A -> C; C overlapping B adds no C -> B)", () => {
+  const C = { prKey: "o/r#3", repo: "o/r", number: 3, status: "converging", createdAt: "2026-11-30T02:00:00Z" };
+  const Bw = { ...B, status: "waiting_review" };
+  const files = new Map([
+    [C.prKey, ["src/x.ts"]],
+    [Bw.prKey, ["src/x.ts"]],
+  ]);
+  const existing = new Set([`${A.prKey}->${C.prKey}`, `${A.prKey}->${Bw.prKey}`, `${Bw.prKey}->${A.prKey}`]);
+  const out = planOverlaps(C, [Bw], files, existing);
+  // C -> B would close C ⇝ B ⇝(lane) A ⇝ C, so the planner orders the pair the safe way round.
+  assertEquals(out.filter((o) => o.relation === "waits-on").map((o) => `${o.prKey}->${o.other}`), [`${Bw.prKey}->${C.prKey}`]);
+});
+
+test("detectPrOverlaps: an edge refused at commit time (graph changed concurrently) is not recorded", async () => {
+  const { data, rows } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  io.addDependency = async () => false;
+  const found = await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(found, []);
+  assertEquals(rows.length, 0);
+});
+
+test("detectPrOverlaps: each edge is committed together with BOTH of its overlap rows (one atomic write)", async () => {
+  const { data, rows } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  const seen: string[][] = [];
+  io.addDependency = async (pr, dep, pair) => {
+    seen.push([`${pr}->${dep}`, ...pair.map((o) => `${o.prKey}:${o.relation}:${o.other}`).sort()]);
+    return true;
+  };
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(seen.length, 1);
+  assertEquals(seen[0].length, 3);
+  assert(seen[0].some((s) => s.includes(":waits-on:")) && seen[0].some((s) => s.includes(":leads:")));
+  // Nothing is written outside the seam: the rows exist only if the edge commit wrote them.
+  assertEquals(rows.length, 0);
+});
+
+// ── Human review (#1134): no deadlock, enrollment failure never strands, age breaks ties ──
+
+test("planOverlaps: a two-run cycle is broken — B already waits on A, so A never waits on B", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  // Both at the same stage: PR age decides (the older A leads) and the existing B -> A edge agrees.
+  const a = { ...A, status: "converging" };
+  const out = planOverlaps(a, [B], files, new Set([`${B.prKey}->${A.prKey}`]));
+  assertEquals(out.filter((o) => o.relation === "waits-on").map((o) => `${o.prKey}->${o.other}`), [`${B.prKey}->${A.prKey}`]);
+  assert(!wouldCloseCycle([{ pr_key: B.prKey, depends_on_key: A.prKey }], B.prKey, A.prKey));
+  assert(wouldCloseCycle([{ pr_key: B.prKey, depends_on_key: A.prKey }], A.prKey, B.prKey));
+});
+
+test("planOverlaps: same-stage runs are ordered by PR age (older leads), whichever enrolls second", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  const a = { ...A, status: "converging" };
+  for (const out of [planOverlaps(a, [B], files), planOverlaps(B, [a], files)]) {
+    assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["src/x.ts"] });
+  }
+});
+
+test("detectPrOverlaps: an enrollment failure (edge commit throws) skips that edge and proceeds", async () => {
+  const C = { prKey: "o/r#3", repo: "o/r", number: 3, status: "converging", createdAt: "2026-11-30T02:00:00Z" };
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"], 3: ["src/x.ts"] });
+  const committed: string[] = [];
+  io.addDependency = async (pr, dep) => {
+    if (dep === A.prKey) throw new Error("db locked");
+    committed.push(`${pr}->${dep}`);
+    return true;
+  };
+  const found = await detectPrOverlaps(data, C, [A, B], new Set(), "", io);
+  assertEquals(committed, [`${C.prKey}->${B.prKey}`]);
+  assert(found.every((o) => o.other !== A.prKey && o.prKey !== A.prKey));
+});
+
+test("detectPrOverlaps: an unreadable file list for the enrolling PR never throws (run proceeds)", async () => {
+  const { data } = memData();
+  const { io, deps } = fakeIo({});
+  io.fetchFiles = async () => {
+    throw new Error("github 502");
+  };
+  assertEquals(await detectPrOverlaps(data, B, [A], new Set(), "", io), []);
+  assertEquals(deps, []);
+});
+
+test("overlapEdgesClosingCycle: a late explicit edge closing a cycle THROUGH a merge lane retires the automatic edge", () => {
+  // A(#1) and B(#2) share a lane (modelled both ways); automatic C(#3) -> B; then A declares A -> C.
+  const lane = [
+    { pr_key: "o/r#1", depends_on_key: "o/r#2", source: "lane" },
+    { pr_key: "o/r#2", depends_on_key: "o/r#1", source: "lane" },
+  ];
+  const graph = [auto("o/r#3", "o/r#2"), ...lane];
+  assertEquals(overlapEdgesClosingCycle([auto("o/r#3", "o/r#2")], "o/r#1", "o/r#3"), []); // lane-blind: missed
+  assertEquals(overlapEdgesClosingCycle(graph, "o/r#1", "o/r#3"), [{ pr_key: "o/r#3", depends_on_key: "o/r#2" }]);
+  // Reversal planning sees the lane too: B -> C is acyclic given A -> C and the lane.
+  const kept = [{ pr_key: "o/r#1", depends_on_key: "o/r#3" }, ...lane];
+  assertEquals(reverseRetiredOverlapEdges(kept, [{ pr_key: "o/r#3", depends_on_key: "o/r#2" }]), [
+    { pr_key: "o/r#2", depends_on_key: "o/r#3" },
+  ]);
+});

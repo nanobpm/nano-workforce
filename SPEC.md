@@ -898,6 +898,29 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   time** by a `fix-ci`/`rebase` agent (`status: "waiting-on-pr"`, above). `merge-loop`
   parks at *wait: deps merged*; the poller checks each dependency (own tracked row
   first, else GitHub `merged` state) and publishes `deps-cleared` once all have landed.
+- **Automatic overlap detection** (issue #1134, always on, no flag) — a fourth way a
+  dependency is declared. When a PR enrolls (`submitPr`), `app/prOverlap.ts` compares its
+  changed files with every other in-flight tracked PR in the same repo (lockfiles and
+  `CHANGELOG.md` don't count; the overlap itself is the canonical `deriveExclusions`).
+  For each overlapping pair, the PR **closer to merging** leads (further merge-stage
+  status, then enrolled first); the other gets a `pr_dependencies` edge on it, so it
+  waits at *wait: deps merged* until the leader lands (rebase/revalidation onto the
+  leader's design is the follow-up https://github.com/nanobpm/nano-workforce/issues/1136).
+  Edges carry provenance (`pr_dependencies.source = 'overlap'`); the pass runs after the
+  PR's row exists, under a per-repo lock, so concurrent enrollments can't miss each other.
+  The pair is recorded in `pr_overlaps` (migration 159), shown per PR as `overlaps` in
+  `/status` (`nwf status`), and written into both PR bodies between
+  `<!-- nwf-overlap:begin -->` / `<!-- nwf-overlap:end -->`. A leader closed without
+  merging no longer blocks its follower; an explicit dependency on the same PR (declared
+  before or after) still does. **Never a deadlock:** an edge that would close a cycle in the
+  wait-for graph (explicit, overlap, or lane edges) is flipped or dropped, and a tie is
+  broken by PR age (older leads). **Enrollment never strands:** a failed overlap read or
+  edge commit is logged and the run proceeds without that edge. **Bounded wait:**
+  *wait: deps merged* races a `depsWaitTimeout` timer (`NANO_PR_DEPS_WAIT_TIMEOUT`,
+  default `PT24H`) that escalates to a human. **Land-time re-check:** `pr.merge`
+  re-reads every recorded dependency under the PR's dependency lock (the lock every edge
+  writer takes) and, if one is still pending, returns `deps-pending` and re-parks at the
+  bounded dependency wait instead of landing.
 - **Mergeability** — the poller classifies GitHub's `mergeStateStatus`, but a
   first-class `isDraft` guard runs *first* (`classifyMergeability`, `app/github.ts`):
   a draft PR is `draft` regardless of `mergeStateStatus`. Otherwise, by status:

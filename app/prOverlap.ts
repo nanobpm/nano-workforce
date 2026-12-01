@@ -1,0 +1,465 @@
+// nano-workforce — automatic overlap detection between in-flight PRs (issue #1134).
+//
+// Seven long-running PRs were wasted on 2026-11-30 because another PR on the same subsystem merged
+// first with a different design and the rebase agent could not reconcile them. This module makes
+// that collision VISIBLE and SERIALISED, always on (no flag):
+//
+//   • When a PR enrolls (`submitPr`), compare its changed files with every other in-flight tracked
+//     PR in the same repo. The file-overlap derivation is the canonical `deriveExclusions`
+//     (app/mergeExclusion.ts) — the same one the wave conflict-scan uses — not a second one.
+//   • For each overlapping PR, the one CLOSER TO MERGING leads ({@link overlapLeader}); the other
+//     gets a `pr_dependencies` edge on it, so the existing merge-stage dependency wait
+//     (`waiting_deps` → `deps-cleared`) holds it until the leader lands, exactly as for any
+//     declared dependency. (Rebasing/revalidating the follower on the leader's design after it lands
+//     is the follow-up https://github.com/nanobpm/nano-workforce/issues/1136.)
+//   • The pair is recorded in `pr_overlaps` (both directions) for `/status` (`nwf status`) and
+//     written into each PR's body between {@link OVERLAP_BEGIN}/{@link OVERLAP_END} markers.
+//   • An overlap edge whose leader is CLOSED without merging is moot ({@link isOverlapEdgeMoot}) —
+//     an explicit `Depends-on:` on a closed PR still blocks, but an automatically derived one must
+//     never wedge the follower.
+import type { DataLayer } from "@nanobpm/urban";
+import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
+import { deriveExclusions } from "./mergeExclusion.ts";
+import { parsePr } from "./prParse.ts";
+
+/** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs). */
+const IGNORED_BASENAMES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "Cargo.lock",
+  "go.sum",
+  "poetry.lock",
+  "CHANGELOG.md",
+]);
+
+/** The files that count toward an overlap: everything but the {@link IGNORED_BASENAMES}. */
+export function significantFiles(files: Iterable<string>): string[] {
+  const out = new Set<string>();
+  for (const f of files) {
+    const p = String(f).trim();
+    if (!p) continue;
+    const base = p.slice(p.lastIndexOf("/") + 1);
+    if (IGNORED_BASENAMES.has(base)) continue;
+    out.add(p);
+  }
+  return [...out].sort();
+}
+
+/** How far a PR status is along the road to merge — higher is closer. */
+const MERGE_PROXIMITY: Record<string, number> = {
+  merging: 6,
+  queued: 6,
+  waiting_lane: 5,
+  waiting_merge: 4,
+  waiting_deps: 3,
+  waiting_review: 2,
+  converging: 1,
+  escalated: 1,
+};
+
+/** The minimal PR shape the overlap planner needs. */
+export interface OverlapCandidate {
+  prKey: string;
+  status: string;
+  createdAt: string;
+}
+
+/** Of two overlapping PRs, the one that should land first: the one further along toward merge; on a
+ * tie, the one enrolled first (it has had longer to establish its design). Deterministic. */
+export function overlapLeader(a: OverlapCandidate, b: OverlapCandidate): OverlapCandidate {
+  const pa = MERGE_PROXIMITY[a.status] ?? 0;
+  const pb = MERGE_PROXIMITY[b.status] ?? 0;
+  if (pa !== pb) return pa > pb ? a : b;
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? a : b;
+  return a.prKey < b.prKey ? a : b;
+}
+
+/** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
+ * waits on this PR. */
+export interface PrOverlap {
+  prKey: string;
+  other: string;
+  relation: "waits-on" | "leads";
+  files: string[];
+}
+
+/** Pure planner: the overlaps between `self` and `others` given each PR's changed files. Each
+ * overlapping pair yields BOTH directions. A pair where the would-be follower is already a declared
+ * prerequisite of the would-be leader — directly or transitively, over `existingDeps` (`"<pr>-><dep>"`)
+ * plus the edges this pass adds — flips the order rather than create a cycle; if both orders would
+ * cycle, no edge is added. A pair `laneSerialised` already orders (same merge-exclusion lane) gets no
+ * edge: the lane order is canonical. */
+export function planOverlaps(
+  self: OverlapCandidate,
+  others: readonly OverlapCandidate[],
+  filesByPr: ReadonlyMap<string, Iterable<string>>,
+  existingDeps: ReadonlySet<string> = new Set(),
+  laneSerialised: (a: string, b: string) => boolean = () => false,
+): PrOverlap[] {
+  const selfFiles = filesByPr.get(self.prKey);
+  if (!selfFiles) return [];
+  const mine = significantFiles(selfFiles);
+  const out: PrOverlap[] = [];
+  // Dependency graph (`pr -> deps`) over the existing edges PLUS the ones this pass adds, so a
+  // transitive chain (not just the direct reverse edge) can never close into a deadlock.
+  const graph = new Map<string, Set<string>>();
+  const addEdge = (from: string, to: string) => {
+    const s = graph.get(from) ?? new Set<string>();
+    s.add(to);
+    graph.set(from, s);
+  };
+  for (const e of existingDeps) {
+    const i = e.indexOf("->");
+    if (i > 0) addEdge(e.slice(0, i), e.slice(i + 2));
+  }
+  const reaches = (from: string, to: string): boolean => {
+    const seen = new Set<string>();
+    const stack = [from];
+    for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+      if (n === to) return true;
+      if (seen.has(n)) continue;
+      seen.add(n);
+      for (const m of graph.get(n) ?? []) stack.push(m);
+    }
+    return false;
+  };
+  for (const o of others) {
+    if (o.prKey === self.prKey) continue;
+    // Already ordered by a merge-exclusion lane (app/mergeTrain.ts): the lane is the ONE canonical
+    // landing order for that pair. A second, independently derived overlap edge could point the other
+    // way and deadlock `waiting_deps` against `waiting_lane` — so the lane wins and no edge is added.
+    if (laneSerialised(self.prKey, o.prKey)) continue;
+    const theirs = filesByPr.get(o.prKey);
+    if (!theirs) continue;
+    const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs)]]));
+    if (edges.length === 0) continue;
+    const files = edges[0].files;
+    let leader = overlapLeader(self, o);
+    let follower = leader === self ? o : self;
+    // follower -> leader would close a cycle if the leader already (transitively) waits on the follower.
+    if (reaches(leader.prKey, follower.prKey)) [leader, follower] = [follower, leader];
+    // Both orders would cycle: the pair is already serialised by the existing graph — add no edge.
+    if (reaches(leader.prKey, follower.prKey)) continue;
+    addEdge(follower.prKey, leader.prKey);
+    out.push({ prKey: follower.prKey, other: leader.prKey, relation: "waits-on", files });
+    out.push({ prKey: leader.prKey, other: follower.prKey, relation: "leads", files });
+  }
+  return out;
+}
+
+export const OVERLAP_BEGIN = "<!-- nwf-overlap:begin -->";
+export const OVERLAP_END = "<!-- nwf-overlap:end -->";
+
+/** Replace (or append) the overlap section of a PR body. An empty `overlaps` removes the section.
+ * Idempotent: rendering the same overlaps twice yields the same body. */
+export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[]): string {
+  const start = body.indexOf(OVERLAP_BEGIN);
+  const end = body.indexOf(OVERLAP_END);
+  const base =
+    start >= 0 && end > start ? (body.slice(0, start) + body.slice(end + OVERLAP_END.length)).trimEnd() : body.trimEnd();
+  if (overlaps.length === 0) return base;
+  const lines = [OVERLAP_BEGIN, "## Overlapping PRs (nwf)", ""];
+  for (const o of [...overlaps].sort((a, b) => (a.other < b.other ? -1 : a.other > b.other ? 1 : 0))) {
+    const shown = o.files.slice(0, 10).map((f) => `\`${f}\``).join(", ");
+    const more = o.files.length > 10 ? ` (+${o.files.length - 10} more)` : "";
+    const url = parsePr(o.other)?.url ?? o.other;
+    lines.push(
+      o.relation === "waits-on"
+        ? `- Waits on ${url}: it is closer to merging. This PR merges after it. Shared files: ${shown}${more}`
+        : `- Leads ${url}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
+    );
+  }
+  lines.push(OVERLAP_END);
+  return `${base}${base ? "\n\n" : ""}${lines.join("\n")}`;
+}
+
+interface OverlapRow {
+  pr_key: string;
+  other_key: string;
+  relation: string;
+  files: string;
+  created_at: string;
+}
+
+const overlapTable = (data: DataLayer) => data.table<OverlapRow>("pr_overlaps", "pr_key");
+
+function decodeFiles(raw: string): string[] {
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Every recorded overlap that still ORDERS its pair, grouped by PR — the ONE projection `/status`
+ * (`nwf status`) and every PR-body refresh read. Best-effort: a store predating migration 159 reads
+ * as no overlaps. A row is live only while the dependency edge it describes exists (`waits-on`:
+ * `pr_key -> other`; `leads`: `other -> pr_key`) — derived from `pr_dependencies`, so a waived,
+ * retired or reversed edge can never keep advertising an obsolete order (#1134 review). */
+export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
+  const out = new Map<string, PrOverlap[]>();
+  let rows: OverlapRow[] = [];
+  let edges = new Set<string>();
+  try {
+    rows = await overlapTable(data).all();
+    const depRows = await data.table<{ pr_key: string; depends_on_key: string }>("pr_dependencies", "pr_key").all();
+    edges = new Set(depRows.map((d) => `${d.pr_key}->${d.depends_on_key}`));
+  } catch {
+    return out;
+  }
+  for (const r of rows) {
+    const edge = r.relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
+    if (!edges.has(edge)) continue;
+    const list = out.get(r.pr_key) ?? [];
+    list.push({
+      prKey: r.pr_key,
+      other: r.other_key,
+      relation: r.relation === "leads" ? "leads" : "waits-on",
+      files: decodeFiles(r.files),
+    });
+    out.set(r.pr_key, list);
+  }
+  return out;
+}
+
+/** Persist overlaps (upsert per `(pr_key, other_key)` direction) through `db` — pass a transaction
+ * handle to commit them atomically with the dependency edge they describe (#1134 review). */
+export async function recordOverlaps(
+  db: { exec: (sql: string, params?: unknown[]) => Promise<unknown> },
+  overlaps: readonly PrOverlap[],
+): Promise<void> {
+  const ts = new Date().toISOString();
+  for (const o of overlaps) {
+    await db.exec(
+      `INSERT INTO "pr_overlaps" ("pr_key", "other_key", "relation", "files", "created_at") VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT ("pr_key", "other_key") DO UPDATE SET "relation" = excluded."relation", "files" = excluded."files"`,
+      [o.prKey, o.other, o.relation, JSON.stringify(o.files), ts],
+    );
+  }
+}
+
+/** The leader's tracked row, as far as {@link isOverlapEdgeMoot} needs it. */
+export interface OverlapLeaderRow {
+  status: string;
+  /** The derived (ADR-0065) status — a cancelled run is `abandoned` here while `status` is frozen. */
+  derived_status?: string | null;
+  merge_requested?: number | null;
+}
+
+/** Whether `depKey` is an automatically derived overlap leader of `prKey` that will never land, so
+ * the follower must not keep waiting on it: CLOSED on GitHub without merging, no longer tracked by
+ * nwf, abandoned (`nwf cancel` leaves the PR open), or converged without merge intent (a
+ * converge-only / autoMerge=false run stops there). Explicit dependencies are unaffected: this
+ * returns false unless the `pr_dependencies` edge's provenance is `overlap` (an explicit
+ * declaration clears it) AND a `waits-on` overlap row exists. */
+export async function isOverlapEdgeMoot(
+  data: DataLayer,
+  dep: { pr_key: string; depends_on_key: string; source?: string | null },
+  token: string,
+  io: {
+    fetchState?: typeof fetchPrState;
+    fetchLeader?: (prKey: string) => Promise<OverlapLeaderRow | null>;
+  } = {},
+): Promise<boolean> {
+  // Provenance, fail closed: only an edge that is EXCLUSIVELY automatic may be waived. An explicit
+  // dependency (NULL source) — even one that also overlaps — always blocks until it merges.
+  if (dep.source !== "overlap") return false;
+  const prKey = dep.pr_key;
+  const depKey = dep.depends_on_key;
+  let rows: OverlapRow[] = [];
+  try {
+    rows = await overlapTable(data).find({ pr_key: prKey, other_key: depKey });
+  } catch {
+    return false;
+  }
+  if (!rows.some((r) => r.relation === "waits-on")) return false;
+  const parsed = parsePr(depKey);
+  if (!parsed) return true;
+  const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
+  if (!leader) return true;
+  if (leader.status === "abandoned" || leader.derived_status === "abandoned") return true;
+  if (leader.status === "converged" && !leader.merge_requested) return true;
+  const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
+  return classifyPrLiveness(st) === "closed";
+}
+
+const defaultFetchLeader =
+  (data: DataLayer) =>
+  async (prKey: string): Promise<OverlapLeaderRow | null> => {
+    const rows = await data.table<OverlapLeaderRow & { pr_key: string }>("pull_requests", "pr_key").find({ pr_key: prKey });
+    return rows[0] ?? null;
+  };
+
+/** The AUTOMATIC (`overlap`-sourced) edges to retire so that adding the explicit edge `from -> to`
+ * cannot close a cycle: every overlap edge `u -> v` lying on some path `to ⇝ from` (i.e. `to` reaches
+ * `u` and `v` reaches `from`). An explicit declaration always outranks a derived ordering. Explicit
+ * edges are never returned — a cycle made only of explicit edges is the declarer's problem. */
+export function overlapEdgesClosingCycle(
+  edges: readonly { pr_key: string; depends_on_key: string; source?: string | null }[],
+  from: string,
+  to: string,
+): { pr_key: string; depends_on_key: string }[] {
+  const fwd = new Map<string, string[]>();
+  const rev = new Map<string, string[]>();
+  for (const e of edges) {
+    fwd.set(e.pr_key, [...(fwd.get(e.pr_key) ?? []), e.depends_on_key]);
+    rev.set(e.depends_on_key, [...(rev.get(e.depends_on_key) ?? []), e.pr_key]);
+  }
+  const closure = (start: string, adj: Map<string, string[]>) => {
+    const seen = new Set<string>();
+    const stack = [start];
+    for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+      if (seen.has(n)) continue;
+      seen.add(n);
+      for (const m of adj.get(n) ?? []) stack.push(m);
+    }
+    return seen;
+  };
+  const fromTo = closure(to, fwd);
+  const toFrom = closure(from, rev);
+  return edges
+    .filter((e) => e.source === "overlap" && fromTo.has(e.pr_key) && toFrom.has(e.depends_on_key))
+    .map((e) => ({ pr_key: e.pr_key, depends_on_key: e.depends_on_key }));
+}
+
+/** Whether adding `from -> to` to `edges` closes a cycle (i.e. `to` already reaches `from`). */
+export function wouldCloseCycle(edges: readonly { pr_key: string; depends_on_key: string }[], from: string, to: string): boolean {
+  if (from === to) return true;
+  const fwd = new Map<string, string[]>();
+  for (const e of edges) fwd.set(e.pr_key, [...(fwd.get(e.pr_key) ?? []), e.depends_on_key]);
+  const seen = new Set<string>();
+  const stack = [to];
+  for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+    if (n === from) return true;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    for (const m of fwd.get(n) ?? []) stack.push(m);
+  }
+  return false;
+}
+
+/** Re-plan retired automatic edges (#1134 review): for each retired `u -> v`, the reversed edge
+ * `v -> u`, added in order whenever it keeps `kept` (plus the reversals already accepted) acyclic.
+ * A pair whose reversal would also cycle is already ordered transitively by the remaining graph. */
+export function reverseRetiredOverlapEdges(
+  kept: readonly { pr_key: string; depends_on_key: string }[],
+  retired: readonly { pr_key: string; depends_on_key: string }[],
+): { pr_key: string; depends_on_key: string }[] {
+  const graph = [...kept];
+  const out: { pr_key: string; depends_on_key: string }[] = [];
+  for (const e of retired) {
+    const rev = { pr_key: e.depends_on_key, depends_on_key: e.pr_key };
+    if (wouldCloseCycle(graph, rev.pr_key, rev.depends_on_key)) continue;
+    graph.push(rev);
+    out.push(rev);
+  }
+  return out;
+}
+
+/** The I/O seams {@link detectPrOverlaps} uses (overridable in tests). */
+export interface OverlapIo {
+  fetchFiles: (repo: string, number: number | string, token: string) => Promise<string[] | null>;
+  fetchBody: (repo: string, number: number | string, token: string) => Promise<string | null>;
+  updateBody: (repo: string, number: number | string, body: string, token: string) => Promise<unknown>;
+  /** Commit a follower -> leader edge AND its overlap rows (both directions) in ONE transaction under
+   * the graph lock; resolves false — writing nothing — when refused (it would now close a cycle). */
+  addDependency: (prKey: string, depKey: string, rows: readonly PrOverlap[]) => Promise<boolean>;
+}
+
+export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
+  fetchFiles: fetchPrFiles,
+  fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token))?.body ?? null,
+  updateBody: updatePrBody,
+  addDependency,
+});
+
+/** Detect and act on `self`'s overlaps with the other in-flight PRs of its repo: record them,
+ * serialise each follower behind its leader (a `pr_dependencies` edge), and refresh the overlap
+ * section of every affected PR body. Returns the overlaps found. Per-PR GitHub failures skip that
+ * PR (logged); the whole pass is best-effort and never blocks enrollment. */
+export async function detectPrOverlaps(
+  data: DataLayer,
+  self: OverlapCandidate & { repo: string; number: number },
+  others: readonly (OverlapCandidate & { repo: string; number: number })[],
+  existingDeps: ReadonlySet<string>,
+  token: string,
+  io: OverlapIo,
+  laneSerialised: (a: string, b: string) => boolean = () => false,
+): Promise<PrOverlap[]> {
+  const peers = others.filter((o) => o.repo === self.repo && o.prKey !== self.prKey);
+  if (peers.length === 0) return [];
+  const filesByPr = new Map<string, string[]>();
+  // Enrollment must never strand on an overlap failure (#1134): an unreadable file list for the
+  // enrolling PR means no overlap is derived — the run proceeds unserialised, and says so.
+  let selfFiles: string[] | null = null;
+  try {
+    selfFiles = await io.fetchFiles(self.repo, self.number, token);
+  } catch (err) {
+    console.warn(`[overlap] ${self.prKey} files: ${err} — enrolling without overlap ordering`);
+  }
+  if (!selfFiles) return [];
+  filesByPr.set(self.prKey, selfFiles);
+  for (const o of peers) {
+    try {
+      const f = await io.fetchFiles(o.repo, o.number, token);
+      if (f) filesByPr.set(o.prKey, f);
+    } catch (err) {
+      console.warn(`[overlap] ${o.prKey} files: ${err}`);
+    }
+  }
+  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised);
+  // Commit each edge TOGETHER with both of its overlap rows (re-checked against the live graph, one
+  // transaction): an edge can never exist without its `waits-on` row, nor a row without its edge,
+  // and a concurrent reversal can't interleave between them. A refused pair writes nothing.
+  const pairOf = (o: PrOverlap) => [o.prKey, o.other].sort().join("|");
+  const overlaps: PrOverlap[] = [];
+  for (const o of planned) {
+    if (o.relation !== "waits-on") continue;
+    const rows = planned.filter((p) => pairOf(p) === pairOf(o));
+    // A failed edge commit skips ONLY that pair (logged): the other pairs still serialise and the run
+    // proceeds — a follower is never stranded on a half-written edge (the commit is atomic).
+    try {
+      if ((await io.addDependency(o.prKey, o.other, rows)) === true) overlaps.push(...rows);
+    } catch (err) {
+      console.warn(`[overlap] ${o.prKey} -> ${o.other}: edge not recorded (${err}); proceeding without it`);
+    }
+  }
+  if (overlaps.length === 0) return [];
+  await refreshOverlapBodies(data, overlaps.map((o) => o.prKey), token, io);
+  return overlaps;
+}
+
+/** Re-render the overlap section of each PR in `keys` from the committed projection
+ * ({@link readOverlapsByPr}) — the ONE body-refresh path, used after detection, after an explicit
+ * declaration reverses/retires an automatic edge, and after a waived edge is dropped (#1134 review).
+ * Best-effort per PR (logged); never throws. */
+export async function refreshOverlapBodies(
+  data: DataLayer,
+  keys: Iterable<string>,
+  token: string,
+  io: Pick<OverlapIo, "fetchBody" | "updateBody"> = { fetchBody: defaultOverlapIo(async () => false).fetchBody, updateBody: updatePrBody },
+): Promise<void> {
+  const touched = new Set(keys);
+  if (touched.size === 0) return;
+  let all: Map<string, PrOverlap[]>;
+  try {
+    all = await readOverlapsByPr(data);
+  } catch (err) {
+    console.warn(`[overlap] body refresh: ${err}`);
+    return;
+  }
+  for (const key of touched) {
+    const p = parsePr(key);
+    if (!p) continue;
+    try {
+      const body = await io.fetchBody(p.repo, p.number, token);
+      if (body === null) continue;
+      const next = renderOverlapSection(body, all.get(key) ?? []);
+      if (next !== body) await io.updateBody(p.repo, p.number, next, token);
+    } catch (err) {
+      console.warn(`[overlap] ${key} body: ${err}`);
+    }
+  }
+}

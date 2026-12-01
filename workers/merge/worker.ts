@@ -5,6 +5,8 @@
 //               via the bounded retry gate (no human, no remediation agent)
 //   • blocked — GitHub refused (conflict / failing gate / perms) → escalate to a human, who
 //               resolves it and replies to retry (the process re-arms and re-polls).
+//   • deps-pending — a recorded dependency has not merged yet (re-checked under the dependency
+//               lock at land time, issue #1134) → process re-parks at `wait-deps`
 // HOW it lands is governed by the target repo's published merge protocol (#43): a `mergify-queue`
 // repo (e.g. nanobpm/nano-bpm, auto-merge OFF) is landed by posting `@mergifyio queue` and
 // waiting for the queue, NOT a direct `gh pr merge` — which that repo refuses. The actual gh/API
@@ -53,7 +55,14 @@ import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
-import { abandonClosedPr, ensurePr, MERGE_ADMIN, MERGE_METHOD } from "../../app/service.ts";
+import {
+  abandonClosedPr,
+  ensurePr,
+  firstPendingDependency,
+  MERGE_ADMIN,
+  MERGE_METHOD,
+  withDependencyLock,
+} from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -61,7 +70,7 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
-  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings";
+  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending";
   status?: string;
   question?: string;
   /** The head the backstop found unreviewed (issue #1034) — named in the review escalation. */
@@ -372,81 +381,95 @@ export function makeHandler(deps: {
     };
   }
 
-  // Load the repo protocol for every worker invocation. A retry after fix-ci/rebase is a fresh
-  // landing attempt, so land-method decisions must not be latched across earlier heads.
-  const protocol = await loadMergeProtocol(repo, token).catch(() => null);
-  const method = protocol?.land.method ?? "gh-merge";
-
-  let outcome: "merged" | "queued" | "blocked" | "retry";
-  let detail: string;
-  let auditMethod: string;
-
-  if (method === "mergify-queue") {
-    // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
-    // watch (service.ts block 3) then advances the process when the queue merges it.
-    const comment = protocol?.land.comment ?? "@mergifyio queue";
-    // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
-    // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
-    // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
-    const headNow = await readHeadSha(repo, prNumber).catch(() => null);
-    if (headNow === null || headNow.trim() !== verifiedHead) {
-      outcome = "retry";
-      detail =
-        headNow === null
-          ? `head could not be re-read after the review backstop; re-verifying before enqueue`
-          : `head moved from ${verifiedHead} to ${headNow} after the review backstop; re-verifying before enqueue`;
-    } else {
-      const ok = await enqueueViaComment(repo, prNumber, token, comment);
-      outcome = ok ? "queued" : "blocked";
-      detail = ok ? `enqueued via "${comment}"` : `failed to post enqueue comment "${comment}"`;
+  // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap
+  // detected when a sibling enrolled, an agent-discovered prerequisite) must still hold this PR back.
+  // The check and the land run under the PR's dependency lock — the same lock every edge writer
+  // (`addOverlapDependency`, `unionDependencies`) takes — so no edge can be added between the check
+  // and the merge decision. A pending dependency parks the PR back at `wait-deps` (bounded by its
+  // escalating timer), never lands it.
+  return await withDependencyLock(prKey, async (): Promise<Out> => {
+    const pendingDep = await firstPendingDependency(app.data, prKey, token);
+    if (pendingDep !== null) {
+      await app.data.table("pull_requests", "pr_key").update(prKey, { status: "waiting_deps", updated_at: now });
+      app.log("info", `merge: ${prKey} still waits on ${pendingDep} — re-parking at wait-deps`, { prKey, pendingDep });
+      return { mergeStatus: "deps-pending" };
     }
-    auditMethod = "queue-comment";
-  } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {
-    // The repo requires a human to click Merge (`land.method=ui`); Merlin can't. This is the
-    // only decision-required land method — escalate rather than pretend.
-    outcome = "blocked";
-    detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
-    auditMethod = "ui";
-  } else {
-    const admin = method === "admin" || MERGE_ADMIN;
-    const res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
-    // No usable transport → treat as a block so a human is asked to configure/merge, rather than
-    // silently completing the process without landing the PR.
-    outcome = res?.outcome ?? "blocked";
-    detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
-    auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
-  }
+    // Load the repo protocol for every worker invocation. A retry after fix-ci/rebase is a fresh
+    // landing attempt, so land-method decisions must not be latched across earlier heads.
+    const protocol = await loadMergeProtocol(repo, token).catch(() => null);
+    const method = protocol?.land.method ?? "gh-merge";
 
-  const auditRow = { pr_key: prKey, method: auditMethod, detail, at: now };
-  if (outcome === "merged") await recordMergedOnce(app.data, auditRow);
-  else await app.data.table("merges", "id").insert({ ...auditRow, outcome });
+    let outcome: "merged" | "queued" | "blocked" | "retry";
+    let detail: string;
+    let auditMethod: string;
 
-  // Exhaustive dispatch on the land outcome. Modelled as a tagged value so
-  // `matchTags` forces a handler for every case — adding a new outcome to the
-  // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
-  // than silently falling through to the "blocked" branch.
-  const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
-  return await matchTags(tag(outcome, { detail }), {
-    queued: async () => {
-      await app.data.table("pull_requests", "pr_key").update(prKey, {
-        status: "queued",
-        updated_at: now,
-      });
-      return { mergeStatus: "queued" };
-    },
-    merged: async () => ({ mergeStatus: "merged" }),
-    // retry → a transient base/head-moved race (GitHub told us to re-attempt). Re-enter the merge
-    // loop on the settled base via the model's bounded retry gate — NO human escalation, NO
-    // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
-    retry: async () => ({ mergeStatus: "retry" }),
-    // blocked → hand the escalation machinery a concrete question.
-    blocked: async (o) => ({
-      mergeStatus: "blocked",
-      status: "blocked",
-      question:
-        `Automated merge was blocked: ${o.detail}. ` +
-        `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
-    }),
+    if (method === "mergify-queue") {
+      // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
+      // watch (service.ts block 3) then advances the process when the queue merges it.
+      const comment = protocol?.land.comment ?? "@mergifyio queue";
+      // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
+      // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
+      // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
+      const headNow = await readHeadSha(repo, prNumber).catch(() => null);
+      if (headNow === null || headNow.trim() !== verifiedHead) {
+        outcome = "retry";
+        detail =
+          headNow === null
+            ? `head could not be re-read after the review backstop; re-verifying before enqueue`
+            : `head moved from ${verifiedHead} to ${headNow} after the review backstop; re-verifying before enqueue`;
+      } else {
+        const ok = await enqueueViaComment(repo, prNumber, token, comment);
+        outcome = ok ? "queued" : "blocked";
+        detail = ok ? `enqueued via "${comment}"` : `failed to post enqueue comment "${comment}"`;
+      }
+      auditMethod = "queue-comment";
+    } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {
+      // The repo requires a human to click Merge (`land.method=ui`); Merlin can't. This is the
+      // only decision-required land method — escalate rather than pretend.
+      outcome = "blocked";
+      detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
+      auditMethod = "ui";
+    } else {
+      const admin = method === "admin" || MERGE_ADMIN;
+      const res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      // No usable transport → treat as a block so a human is asked to configure/merge, rather than
+      // silently completing the process without landing the PR.
+      outcome = res?.outcome ?? "blocked";
+      detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
+      auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
+    }
+
+    const auditRow = { pr_key: prKey, method: auditMethod, detail, at: now };
+    if (outcome === "merged") await recordMergedOnce(app.data, auditRow);
+    else await app.data.table("merges", "id").insert({ ...auditRow, outcome });
+
+    // Exhaustive dispatch on the land outcome. Modelled as a tagged value so
+    // `matchTags` forces a handler for every case — adding a new outcome to the
+    // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
+    // than silently falling through to the "blocked" branch.
+    const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
+    return await matchTags(tag(outcome, { detail }), {
+      queued: async () => {
+        await app.data.table("pull_requests", "pr_key").update(prKey, {
+          status: "queued",
+          updated_at: now,
+        });
+        return { mergeStatus: "queued" };
+      },
+      merged: async () => ({ mergeStatus: "merged" }),
+      // retry → a transient base/head-moved race (GitHub told us to re-attempt). Re-enter the merge
+      // loop on the settled base via the model's bounded retry gate — NO human escalation, NO
+      // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
+      retry: async () => ({ mergeStatus: "retry" }),
+      // blocked → hand the escalation machinery a concrete question.
+      blocked: async (o) => ({
+        mergeStatus: "blocked",
+        status: "blocked",
+        question:
+          `Automated merge was blocked: ${o.detail}. ` +
+          `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
+      }),
+    });
   });
   };
   return handler;

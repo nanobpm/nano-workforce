@@ -90,8 +90,10 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
     // Dependency replacement runs in one transaction (issue #1007 review, round 3) so a
     // `pollMerges` read can never observe the transient empty set. The double applies the same
     // DELETE+INSERTs against the in-memory store, in order.
-    tx: async (fn: (q: { exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) => {
+    tx: async (fn: (q: { query: () => Promise<any[]>; exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) => {
       const q = {
+        // Cycle reconciliation (#1134) reads the edge set back.
+        query: async () => stores.pr_dependencies?.rows ?? [],
         exec: async (sql: string, params: any[] = []) => {
           if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) {
             const store = stores.pr_dependencies;
@@ -106,12 +108,12 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
             }
             return { changed };
           }
-          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at"\) VALUES \(\?, \?, \?\)$/.test(sql)) {
+          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at", "source"\) VALUES \(\?, \?, \?, NULL\)$/.test(sql)) {
             stores.pr_dependencies?.rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
             return { changed: 1 };
           }
-          // Adoption's additive union (issue #1007 review, round 6): insert-if-absent, never delete.
-          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at"\) SELECT \?, \?, \? WHERE NOT EXISTS/.test(sql)) {
+          // Adoption's additive union (issue #1007 review, round 6): upsert (explicit wins), never delete.
+          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at", "source"\) VALUES \(\?, \?, \?, NULL\)\s+ON CONFLICT .* DO UPDATE SET "source" = NULL$/s.test(sql)) {
             const rows = (stores.pr_dependencies ??= { rows: [], key: "id" }).rows;
             if (rows.some((r) => r.pr_key === params[0] && r.depends_on_key === params[1])) return { changed: 0 };
             rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
@@ -564,8 +566,9 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
       // The tx channel is unused here — the submit fails at the adjudication reset, after the
       // dependency registration — but the double must still offer it (registerDependencies runs
       // its DELETE+INSERTs through `tx` since the round-3 atomicity fix).
-      tx: async (fn: (q: { exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
+      tx: async (fn: (q: { query: () => Promise<any[]>; exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
         fn({
+          query: async () => stores.pr_dependencies.rows,
           exec: async (sql: string, params: any[] = []) => {
             if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) return { changed: 0 };
             if (/^INSERT INTO "pr_dependencies"/.test(sql)) {
