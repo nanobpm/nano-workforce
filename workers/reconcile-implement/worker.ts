@@ -23,7 +23,7 @@
 // never re-running the implementation (auto-retry) or escalating already-delivered work.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
-import { compareCommits, createPullRequest, listPrsForHead } from "../../app/github.ts";
+import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
 import { type ReconcileImplementResult, reconcileImplement } from "../../app/implementReconcile.ts";
 
 interface In extends Record<string, unknown> {
@@ -79,6 +79,7 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
     process.env.GITHUB_TOKEN ?? "",
     // Issue #1138: a pushed slice branch with no PR gets its (draft) PR opened and adopted.
     {
+      branch: fetchBranchHead,
       compare: compareCommits,
       createPr: (repo, head, base, title, body, draft, token) => createPullRequest(repo, head, base, title, body, token, { draft }),
     },

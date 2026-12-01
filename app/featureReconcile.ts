@@ -175,8 +175,8 @@ export async function reconcileBlockedFeature(
 
   // 3–4. No open PR: open a DRAFT PR from the branch only when it observably carries commits base
   //      lacks (the agent reported `blocked`, so it never vouched for the work as review-ready).
-  const created = await openPrFromAheadBranch(parsed.repo, branch, base, io, token, reconcilePrTitle(parsed.prKey), reconcilePrBody(parsed.prKey, branch));
-  if (created === null) return escalate;
-  return { featureStatus: "opened", prKey: `${parsed.repo}#${created}` };
+  const outcome = await openPrFromAheadBranch(parsed.repo, branch, base, io, token, reconcilePrTitle(parsed.prKey), reconcilePrBody(parsed.prKey, branch));
+  if (outcome.kind !== "created") return escalate;
+  return { featureStatus: "opened", prKey: `${parsed.repo}#${outcome.number}` };
 }
 

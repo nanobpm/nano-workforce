@@ -19,7 +19,7 @@
 // `listPrsForHead`) so this stays a pure, exhaustively testable mirror of the `ic_reconcile_gw`
 // gateway — no second GitHub reconciler.
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
-import type { ComparisonLookup, PrCreator } from "./featureReconcile.ts";
+import type { BranchLookup, ComparisonLookup, PrCreator } from "./featureReconcile.ts";
 import type { HeadPr } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
@@ -223,6 +223,10 @@ type CoreResult = Omit<ReconcileImplementResult, "summary">;
  *  an agent that crashed mid-implementation, or ended without a result — gets its draft PR opened
  *  and adopted, instead of re-running the implementation (auto-retry) or escalating. */
 export interface BranchDeliveryIo {
+  /** Branch head read (canonical `fetchBranchHead`): `null` = the branch does not exist (confirmed
+   *  absent — nothing was pushed), a throw = unknown. Distinguishes "never pushed" (retry is safe)
+   *  from a compare/create failure on a pushed branch (retry would redo delivered work). */
+  branch: BranchLookup;
   compare: ComparisonLookup;
   createPr?: PrCreator;
 }
@@ -325,8 +329,21 @@ async function reconcileImplementCore(
   // the pushed branch still delivers onto the run's base, mirroring #967). Open the PR from it and adopt it — never re-run the implementation or escalate
   // work that is already on the remote. Needs the run's base (the PR's target).
   if (deliver && base) {
+    // Any branch whose delivery state is UNKNOWN (head/compare read failed, or it is ahead but the
+    // create failed / its response was lost) must NOT fall through to the auto-retry: the work may
+    // already be pushed or the PR already open, so a redispatch would duplicate it and burn the retry
+    // budget (#1142 review). Escalate unverified instead; the next pass re-adopts/re-opens.
+    let unknown = false;
     for (const branch of branches) {
-      const created = await openPrFromAheadBranch(
+      let head: string | null;
+      try {
+        head = await deliver.branch(parsed.repo, branch, token);
+      } catch {
+        unknown = true;
+        continue;
+      }
+      if (!head) continue; // confirmed: nothing pushed on this branch
+      const outcome = await openPrFromAheadBranch(
         parsed.repo,
         branch,
         base,
@@ -335,18 +352,20 @@ async function reconcileImplementCore(
         recoveredPrTitle(parsed.prKey, taskId),
         recoveredPrBody(parsed.prKey, branch),
       );
-      if (created !== null) {
+      if (outcome.kind === "created") {
         return {
           reconciled: true,
           status: "opened",
-          pr: `${parsed.repo}#${created}`,
+          pr: `${parsed.repo}#${outcome.number}`,
           retry: false,
           retryNudge: null,
           retried: alreadyRetried,
           deliveryVerified: true,
         };
       }
+      if (outcome.kind === "unknown") unknown = true;
     }
+    if (unknown) return escalate;
   }
   // The lookup SUCCEEDED and confirmed no adoptable PR — delivery is verified (absent), so the
   // escalation reason may say "none was found"; only now may a claimed completion auto-retry.
@@ -390,10 +409,19 @@ function maybeRetry(
  *  blocked reconcile (#967) and the implement-cell reconcile (#1138). Deliver only when the branch
  *  observably carries commits base lacks (`aheadBy > 0` — GitHub's three-dot compare counts commits on
  *  head since the merge-base, so a `diverged` branch that merely needs a rebase still qualifies; the
- *  convergence loop owns green/mergeability). `identical`/`behind`, an unknown comparison (null/throw),
- *  no `createPr`, or a create failure all return `null` — never record a delivery with no PR. The PR is
+ *  convergence loop owns green/mergeability). `identical`/`behind` is a confirmed `notAhead`; an unknown
+ *  comparison (null/throw), no `createPr`, or a create failure is `unknown` — never record a delivery
+ *  with no PR, and never treat unknown as confirmed absence. The PR is
  *  always a DRAFT: the agent never vouched for it as review-ready. Callers MUST run their open-PR
  *  adoption lookup first, so a re-run adopts the PR an earlier pass opened instead of duplicating it. */
+export type AheadBranchOutcome =
+  | { kind: "created"; number: number }
+  /** CONFIRMED: the branch carries nothing over base (identical/behind). */
+  | { kind: "notAhead" }
+  /** Delivery state unknown: the compare failed/was unavailable, or the branch IS ahead but no PR
+   *  could be created (no creator, a create failure, or a lost/invalid response). */
+  | { kind: "unknown" };
+
 export async function openPrFromAheadBranch(
   repo: string,
   branch: string,
@@ -402,19 +430,20 @@ export async function openPrFromAheadBranch(
   token: string,
   title: string,
   body: string,
-): Promise<number | null> {
+): Promise<AheadBranchOutcome> {
   try {
     const cmp = await io.compare(repo, base, branch, token);
-    if (!cmp || cmp.aheadBy <= 0) return null;
+    if (!cmp) return { kind: "unknown" };
+    if (cmp.aheadBy <= 0) return { kind: "notAhead" };
   } catch {
-    return null;
+    return { kind: "unknown" };
   }
-  if (!io.createPr) return null;
+  if (!io.createPr) return { kind: "unknown" };
   try {
     const created = await io.createPr(repo, branch, base, title, body, true, token);
-    if (!created || !Number.isFinite(created.number) || created.number <= 0) return null;
-    return created.number;
+    if (!created || !Number.isFinite(created.number) || created.number <= 0) return { kind: "unknown" };
+    return { kind: "created", number: created.number };
   } catch {
-    return null;
+    return { kind: "unknown" };
   }
 }
