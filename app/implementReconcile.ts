@@ -19,6 +19,7 @@
 // `listPrsForHead`) so this stays a pure, exhaustively testable mirror of the `ic_reconcile_gw`
 // gateway — no second GitHub reconciler.
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
+import type { ComparisonLookup, PrCreator } from "./featureReconcile.ts";
 import type { HeadPr } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
@@ -181,8 +182,9 @@ export async function reconcileImplement(
   input: ReconcileImplementInput,
   lookup: OpenPrLookup,
   token: string,
+  deliver?: BranchDeliveryIo,
 ): Promise<ReconcileImplementResult> {
-  const res = await reconcileImplementCore(input, lookup, token);
+  const res = await reconcileImplementCore(input, lookup, token, deliver);
   const summary = str(input.summary) ?? null;
   // A keyless `opened` that could NOT be reconciled (verified absence, ambiguous listing, failed/null
   // lookup, missing inputs, or an answerable question) must NEVER leave the cell with the SUCCESS status
@@ -216,10 +218,38 @@ export function stampKeylessOpened(summary: string | null): string {
 
 type CoreResult = Omit<ReconcileImplementResult, "summary">;
 
+/** The injected GitHub compare + PR create (issue #1138) — the canonical `compareCommits` /
+ *  `createPullRequest`. When supplied, a slice branch that was PUSHED (ahead of base) but has no PR —
+ *  an agent that crashed mid-implementation, or ended without a result — gets its draft PR opened
+ *  and adopted, instead of re-running the implementation (auto-retry) or escalating. */
+export interface BranchDeliveryIo {
+  compare: ComparisonLookup;
+  createPr?: PrCreator;
+}
+
+/** Title/body of a PR the implement reconcile opens from a pushed slice branch (issue #1138). A
+ *  NON-closing ref: the agent never vouched for the delivery, so the scope classifier must not see a
+ *  `Closes` it never claimed. */
+export function recoveredPrTitle(subjectKey: string, taskId: string): string {
+  return `feat: ${subjectKey} ${taskId} (recovered delivery)`;
+}
+
+export function recoveredPrBody(subjectKey: string, branch: string): string {
+  return [
+    `Refs ${subjectKey}`,
+    "",
+    `The implementation agent pushed \`${branch}\` but ended without opening a pull request (no`,
+    `result, or a crash mid-implementation), so the implement-cell reconcile opened this PR from the`,
+    `pushed branch (issue #1138) instead of re-running the implementation. Opened as a draft because`,
+    `the agent never vouched for it as review-ready.`,
+  ].join("\n");
+}
+
 async function reconcileImplementCore(
   input: ReconcileImplementInput,
   lookup: OpenPrLookup,
   token: string,
+  deliver?: BranchDeliveryIo,
 ): Promise<CoreResult> {
   const alreadyRetried = input.retried === true;
   const escalate: CoreResult = {
@@ -290,6 +320,34 @@ async function reconcileImplementCore(
       deliveryVerified: true,
     };
   }
+  // Issue #1138: the branch may be PUSHED with no PR (a crash mid-implementation, or a run that ended
+  // without a result) — whatever base any stale PR on it targets (a wrong-base PR is not adoptable, but
+  // the pushed branch still delivers onto the run's base, mirroring #967). Open the PR from it and adopt it — never re-run the implementation or escalate
+  // work that is already on the remote. Needs the run's base (the PR's target).
+  if (deliver && base) {
+    for (const branch of branches) {
+      const created = await openPrFromAheadBranch(
+        parsed.repo,
+        branch,
+        base,
+        deliver,
+        token,
+        recoveredPrTitle(parsed.prKey, taskId),
+        recoveredPrBody(parsed.prKey, branch),
+      );
+      if (created !== null) {
+        return {
+          reconciled: true,
+          status: "opened",
+          pr: `${parsed.repo}#${created}`,
+          retry: false,
+          retryNudge: null,
+          retried: alreadyRetried,
+          deliveryVerified: true,
+        };
+      }
+    }
+  }
   // The lookup SUCCEEDED and confirmed no adoptable PR — delivery is verified (absent), so the
   // escalation reason may say "none was found"; only now may a claimed completion auto-retry.
   const verifiedAbsent: CoreResult = { ...escalate, deliveryVerified: true };
@@ -326,4 +384,37 @@ function maybeRetry(
     };
   }
   return escalate;
+}
+
+/** The ONE canonical "open the missing PR from a pushed branch" step, shared by the feature-run
+ *  blocked reconcile (#967) and the implement-cell reconcile (#1138). Deliver only when the branch
+ *  observably carries commits base lacks (`aheadBy > 0` — GitHub's three-dot compare counts commits on
+ *  head since the merge-base, so a `diverged` branch that merely needs a rebase still qualifies; the
+ *  convergence loop owns green/mergeability). `identical`/`behind`, an unknown comparison (null/throw),
+ *  no `createPr`, or a create failure all return `null` — never record a delivery with no PR. The PR is
+ *  always a DRAFT: the agent never vouched for it as review-ready. Callers MUST run their open-PR
+ *  adoption lookup first, so a re-run adopts the PR an earlier pass opened instead of duplicating it. */
+export async function openPrFromAheadBranch(
+  repo: string,
+  branch: string,
+  base: string,
+  io: { compare: ComparisonLookup; createPr?: PrCreator },
+  token: string,
+  title: string,
+  body: string,
+): Promise<number | null> {
+  try {
+    const cmp = await io.compare(repo, base, branch, token);
+    if (!cmp || cmp.aheadBy <= 0) return null;
+  } catch {
+    return null;
+  }
+  if (!io.createPr) return null;
+  try {
+    const created = await io.createPr(repo, branch, base, title, body, true, token);
+    if (!created || !Number.isFinite(created.number) || created.number <= 0) return null;
+    return created.number;
+  } catch {
+    return null;
+  }
 }

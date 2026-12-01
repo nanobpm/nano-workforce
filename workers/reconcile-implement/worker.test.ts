@@ -38,7 +38,7 @@ test("adopts an open PR on the branch: emits reconciled + status=opened + pr", a
   }
 });
 
-test("wires baseBranch through: a wrong-base open PR is NOT adopted → escalate", async () => {
+test("wires baseBranch through: a wrong-base open PR is NOT adopted (and the branch is not comparable) → escalate", async () => {
   const prevToken = process.env.GITHUB_TOKEN;
   const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
   const prevFetch = globalThis.fetch;
@@ -121,4 +121,41 @@ test("resolveReportedBranch falls back to the harness io.nanobpm.agentResult.bra
   assertEquals(resolveReportedBranch({ reportedBranch: null, "io.nanobpm.agentResult": { branch: "feat/pushed" } }), "feat/pushed");
   assertEquals(resolveReportedBranch({ "io.nanobpm.agentResult": { branch: "" } }), undefined);
   assertEquals(resolveReportedBranch({}), undefined);
+});
+
+// Issue #1138: an agent that pushed `feat/<task.id>` and then crashed / ended with no result and no PR
+// gets its draft PR opened from the pushed branch and adopted — the worker wires compare + create.
+test("pushed branch with no PR (crash mid-implementation): opens a draft PR on the run's base and adopts it", async () => {
+  const prevToken = process.env.GITHUB_TOKEN;
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevFetch = globalThis.fetch;
+  process.env.GITHUB_TOKEN = "t";
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === "POST") {
+      posts.push({ url, body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ number: 1200, html_url: "https://github.com/owner/repo/pull/1200" }), { status: 201 });
+    }
+    if (url.includes("/compare/")) return new Response(JSON.stringify({ status: "ahead", ahead_by: 2, behind_by: 0 }), { status: 200 });
+    return new Response(JSON.stringify([]), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const out = await handler(
+      { jobKey: "j9", variables: { subjectKey: "owner/repo#9", task: { id: "issue-9" }, status: null, baseBranch: "main" } } as never,
+      fakeApp,
+    );
+    assertEquals(out.reconciled, true);
+    assertEquals(out.status, "opened");
+    assertEquals(out.pr, "owner/repo#1200");
+    assertEquals(posts.length, 1);
+    assertEquals([posts[0].body.head, posts[0].body.base, posts[0].body.draft], ["feat/issue-9", "main", true]);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevToken;
+    if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+  }
 });
