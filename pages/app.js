@@ -228,6 +228,7 @@ function enhanceSection(doc, section, title, kind) {
         msg.textContent = String(e?.message ?? e);
       } finally {
         bar._nwf.pending = false;
+        bar._nwf.live.refreshBoxes();
         bar._nwf.live.sync();
       }
     });
@@ -265,7 +266,7 @@ export function selectionSig(selected) {
   return [...selected].sort().join("\n");
 }
 
-function enhanceAll(doc) {
+export function enhanceAll(doc) {
   for (const section of doc.querySelectorAll("section.pc-card")) {
     const titleEl = section.querySelector(".pc-collapse-title") ?? section.querySelector("h2");
     const title = titleEl ? titleEl.textContent.trim() : "";
