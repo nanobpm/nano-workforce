@@ -1223,6 +1223,9 @@ function dependencyRefOfIssueStateCommand(target: string): { repo: string; numbe
 /** HTTP statuses that mean the dependency can NEVER be read with this credential (bad/insufficient
  * token, or the issue is invisible/absent) — retrying cannot help. 403 is excluded: GitHub also uses it for
  * a (transient) rate limit, so it stays not-ready and retries within the bounded wait. */
+/** The shell's "command not found" exit — the ONLY gh failure that means the CLI is absent. */
+const GH_ABSENT_EXIT = 127;
+
 const PERMANENT_READ_FAILURES = new Set([401, 404, 410]);
 
 /** The `blockedOn` dependency read when the `gh` command failed (issue #1147 review): a token-only
@@ -1230,15 +1233,20 @@ const PERMANENT_READ_FAILURES = new Set([401, 404, 410]);
  * ordering must never permanently block dispatch: when the read is IMPOSSIBLE (no token, or a permanent
  * 401/404) the probe fails OPEN — ready, with a detail the worker logs — so the run proceeds. This
  * applies to dependency ordering ONLY; merge gates never route through here. A transient failure
- * (network, 5xx, rate limit) stays not-ready so the bounded wait retries it. */
+ * (network, 5xx, rate limit — including an installed `gh` that exits non-127 with no token) stays not-ready so the bounded wait retries it. */
 async function dependencyStateViaToken(
   dep: { repo: string; number: number },
   exec: ProbeExec,
   env: Record<string, string | undefined>,
+  ghAbsent: boolean,
 ): Promise<ProbeResult> {
   const handle = `${dep.repo}#${dep.number}`;
   const token = readEnvOr("GITHUB_TOKEN", "", env);
   if (token === "") {
+    // gh IS installed but failed (network blip, 5xx, rate limit, sandbox denial): transient — the
+    // default deployment authenticates gh from its own login with no GITHUB_TOKEN, so failing open
+    // here would release the gate before the upstream merges. Only a genuinely absent gh is impossible.
+    if (!ghAbsent) return { ready: false, detail: `dependency ${handle}: gh read failed (not ready)` };
     return { ready: true, detail: `dependency ${handle}: unreadable (gh failed, no GITHUB_TOKEN) — proceeding without dependency ordering (fail open)` };
   }
   const resp = await exec.httpGet(`https://api.github.com/repos/${dep.repo}/issues/${dep.number}`, {
@@ -1279,7 +1287,7 @@ export async function probeOnce(
       const out = await exec.run(probe.target, env);
       const dep = dependencyRefOfIssueStateCommand(probe.target);
       if (dep === null || out.code === 0) return matchCommand(probe.match, out);
-      return dependencyStateViaToken(dep, exec, env);
+      return dependencyStateViaToken(dep, exec, env, out.code === GH_ABSENT_EXIT);
     }
     case "npm":
       return matchNpm(probe.match, probe.target, await exec.run(npmCommand(probe.target), env));

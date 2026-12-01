@@ -1573,6 +1573,12 @@ test("dependency probe: an impossible read (no gh, no token / 404) fails OPEN so
   assertEquals(gone.ready, true);
 });
 
+test("dependency probe: an installed gh that fails transiently with no GITHUB_TOKEN stays not ready", async () => {
+  const transient: CommandResult = { code: 1, stdout: "", stderr: "HTTP 502" };
+  const r = await probeOnce(depProbe(), stubExec({ command: transient }), {});
+  assertEquals(r.ready, false);
+});
+
 test("dependency probe: a transient REST failure (5xx / 403 rate limit) stays not ready", async () => {
   for (const status of [403, 502]) {
     const r = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status, body: "" } }), { GITHUB_TOKEN: "t" });
