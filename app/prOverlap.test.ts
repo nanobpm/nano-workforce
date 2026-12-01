@@ -14,6 +14,7 @@ import {
   overlapLeader,
   planOverlaps,
   readOverlapsByPr,
+  recordOverlaps,
   renderOverlapSection,
   significantFiles,
 } from "./prOverlap.ts";
@@ -48,7 +49,7 @@ const auto = (pr_key: string, depends_on_key: string) => ({ pr_key, depends_on_k
 const A = { prKey: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", createdAt: "2026-11-30T00:00:00Z" };
 const B = { prKey: "o/r#2", repo: "o/r", number: 2, status: "converging", createdAt: "2026-11-30T01:00:00Z" };
 
-function fakeIo(files: Record<number, string[]>, bodies: Record<number, string> = {}) {
+function fakeIo(files: Record<number, string[]>, bodies: Record<number, string> = {}, data?: DataLayer) {
   const deps: string[] = [];
   const written: Record<number, string> = {};
   const io: OverlapIo = {
@@ -57,8 +58,10 @@ function fakeIo(files: Record<number, string[]>, bodies: Record<number, string> 
     updateBody: async (_r, n, body) => {
       written[Number(n)] = body;
     },
-    addDependency: async (pr, dep) => {
+    addDependency: async (pr, dep, rows) => {
       deps.push(`${pr}->${dep}`);
+      // The real seam commits the edge and its rows in one transaction (#1134 review).
+      if (data) await recordOverlaps(data.open(), rows);
       return true;
     },
   };
@@ -116,7 +119,7 @@ test("renderOverlapSection appends, replaces idempotently, and removes", () => {
 
 test("detectPrOverlaps serialises, records both directions, and writes both PR bodies", async () => {
   const { data } = memData();
-  const { io, deps, written } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts", "src/y.ts"] }, { 1: "A body", 2: "B body" });
+  const { io, deps, written } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts", "src/y.ts"] }, { 1: "A body", 2: "B body" }, data);
   const found = await detectPrOverlaps(data, B, [A, { ...A, prKey: "other/repo#1", repo: "other/repo" }], new Set(), "", io);
   assertEquals(found.length, 2);
   assertEquals(deps, [`${B.prKey}->${A.prKey}`]);
@@ -129,7 +132,7 @@ test("detectPrOverlaps serialises, records both directions, and writes both PR b
 
 test("detectPrOverlaps: no shared files → nothing recorded, no dependency", async () => {
   const { data, rows } = memData();
-  const { io, deps } = fakeIo({ 1: ["src/a.ts"], 2: ["src/b.ts"] });
+  const { io, deps } = fakeIo({ 1: ["src/a.ts"], 2: ["src/b.ts"] }, {}, data);
   assertEquals(await detectPrOverlaps(data, B, [A], new Set(), "", io), []);
   assertEquals(deps, []);
   assertEquals(rows, []);
@@ -137,7 +140,7 @@ test("detectPrOverlaps: no shared files → nothing recorded, no dependency", as
 
 test("isOverlapEdgeMoot: a closed overlap leader no longer blocks; an open one or an explicit dep does", async () => {
   const { data } = memData();
-  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   const closed = async () => ({ merged: false, state: "closed" }) as any;
   const open = async () => ({ merged: false, state: "open" }) as any;
@@ -149,7 +152,7 @@ test("isOverlapEdgeMoot: a closed overlap leader no longer blocks; an open one o
 
 test("isOverlapEdgeMoot: a leader nwf stopped driving no longer blocks even with its PR still open", async () => {
   const { data } = memData();
-  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   const open = async () => ({ merged: false, state: "open" }) as any;
   const moot = (row: any) => isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: open, fetchLeader: async () => row });
@@ -175,7 +178,7 @@ test("planOverlaps: a transitive chain never closes into a dependency cycle", ()
 
 test("isOverlapEdgeMoot: an explicit dependency that also overlaps is never waived (provenance)", async () => {
   const { data } = memData();
-  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
   await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io);
   const closed = async () => ({ merged: false, state: "closed" }) as any;
   const gone = async () => null;
@@ -232,9 +235,25 @@ test("planOverlaps: a lane ordering joins the cycle check (A lane B, A -> C; C o
 
 test("detectPrOverlaps: an edge refused at commit time (graph changed concurrently) is not recorded", async () => {
   const { data, rows } = memData();
-  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
   io.addDependency = async () => false;
   const found = await detectPrOverlaps(data, B, [A], new Set(), "", io);
   assertEquals(found, []);
+  assertEquals(rows.length, 0);
+});
+
+test("detectPrOverlaps: each edge is committed together with BOTH of its overlap rows (one atomic write)", async () => {
+  const { data, rows } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  const seen: string[][] = [];
+  io.addDependency = async (pr, dep, pair) => {
+    seen.push([`${pr}->${dep}`, ...pair.map((o) => `${o.prKey}:${o.relation}:${o.other}`).sort()]);
+    return true;
+  };
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(seen.length, 1);
+  assertEquals(seen[0].length, 3);
+  assert(seen[0].some((s) => s.includes(":waits-on:")) && seen[0].some((s) => s.includes(":leads:")));
+  // Nothing is written outside the seam: the rows exist only if the edge commit wrote them.
   assertEquals(rows.length, 0);
 });

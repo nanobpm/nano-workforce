@@ -216,10 +216,13 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
   return out;
 }
 
-/** Persist overlaps (upsert per `(pr_key, other_key)` direction). */
-export async function recordOverlaps(data: DataLayer, overlaps: readonly PrOverlap[]): Promise<void> {
+/** Persist overlaps (upsert per `(pr_key, other_key)` direction) through `db` — pass a transaction
+ * handle to commit them atomically with the dependency edge they describe (#1134 review). */
+export async function recordOverlaps(
+  db: { exec: (sql: string, params?: unknown[]) => Promise<unknown> },
+  overlaps: readonly PrOverlap[],
+): Promise<void> {
   const ts = new Date().toISOString();
-  const db = data.open();
   for (const o of overlaps) {
     await db.exec(
       `INSERT INTO "pr_overlaps" ("pr_key", "other_key", "relation", "files", "created_at") VALUES (?, ?, ?, ?, ?)
@@ -352,8 +355,9 @@ export interface OverlapIo {
   fetchFiles: (repo: string, number: number | string, token: string) => Promise<string[] | null>;
   fetchBody: (repo: string, number: number | string, token: string) => Promise<string | null>;
   updateBody: (repo: string, number: number | string, body: string, token: string) => Promise<unknown>;
-  /** Commit a follower -> leader edge; resolves false when refused (it would now close a cycle). */
-  addDependency: (prKey: string, depKey: string) => Promise<boolean>;
+  /** Commit a follower -> leader edge AND its overlap rows (both directions) in ONE transaction under
+   * the graph lock; resolves false — writing nothing — when refused (it would now close a cycle). */
+  addDependency: (prKey: string, depKey: string, rows: readonly PrOverlap[]) => Promise<boolean>;
 }
 
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
@@ -391,15 +395,17 @@ export async function detectPrOverlaps(
     }
   }
   const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised);
-  // Commit each edge FIRST (re-checked against the live graph); a refused pair is not recorded.
-  const refused = new Set<string>();
+  // Commit each edge TOGETHER with both of its overlap rows (re-checked against the live graph, one
+  // transaction): an edge can never exist without its `waits-on` row, nor a row without its edge,
+  // and a concurrent reversal can't interleave between them. A refused pair writes nothing.
+  const pairOf = (o: PrOverlap) => [o.prKey, o.other].sort().join("|");
+  const overlaps: PrOverlap[] = [];
   for (const o of planned) {
     if (o.relation !== "waits-on") continue;
-    if ((await io.addDependency(o.prKey, o.other)) === false) refused.add([o.prKey, o.other].sort().join("|"));
+    const rows = planned.filter((p) => pairOf(p) === pairOf(o));
+    if ((await io.addDependency(o.prKey, o.other, rows)) === true) overlaps.push(...rows);
   }
-  const overlaps = planned.filter((o) => !refused.has([o.prKey, o.other].sort().join("|")));
   if (overlaps.length === 0) return [];
-  await recordOverlaps(data, overlaps);
   // Refresh the body section of every PR touched, from the FULL recorded set (not just this pass).
   const all = await readOverlapsByPr(data);
   const touched = new Set(overlaps.map((o) => o.prKey));

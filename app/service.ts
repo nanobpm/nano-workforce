@@ -107,7 +107,9 @@ import {
   detectPrOverlaps,
   isOverlapEdgeMoot,
   overlapEdgesClosingCycle,
+  type PrOverlap,
   readOverlapsByPr,
+  recordOverlaps,
   reverseRetiredOverlapEdges,
   wouldCloseCycle,
 } from "./prOverlap.ts";
@@ -731,6 +733,7 @@ export async function addOverlapDependency(
   prKey: string,
   depKey: string,
   extraEdges: readonly { pr_key: string; depends_on_key: string }[] = [],
+  overlapRows: readonly PrOverlap[] = [],
 ): Promise<boolean> {
   if (depKey === prKey) return false;
   return withDependencyLock(prKey, () =>
@@ -744,6 +747,7 @@ export async function addOverlapDependency(
            ON CONFLICT ("pr_key", "depends_on_key") DO NOTHING`,
           [prKey, depKey, now()],
         );
+        await recordOverlaps(q, overlapRows);
         added = true;
       });
       return added;
@@ -887,7 +891,7 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
       others,
       existingDeps,
       token,
-      defaultOverlapIo((prKey, depKey) => addOverlapDependency(data, prKey, depKey, lane.edges)),
+      defaultOverlapIo((prKey, depKey, rows) => addOverlapDependency(data, prKey, depKey, lane.edges, rows)),
       lane.pairs,
     );
     if (found.length > 0) console.log(`[overlap] ${parsed.prKey}: ${found.length / 2} overlapping PR(s)`);
