@@ -55,6 +55,7 @@ import {
   defaultAutoAcceptGithub,
   readAutoAcceptPolicy,
   reconcileAcceptCommentPosted,
+  recordAutoAcceptDecision,
   resolveAutoAcceptAfterRounds,
 } from "../../app/autoAccept.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
@@ -476,13 +477,24 @@ export async function autoAcceptWithPolicy(
   if (protocol === null) {
     // No per-run threshold and no descriptor (or an unreadable one): nothing opted in, so there is no
     // auto-accept decision to make — returning null never accepts, so this stays closed.
-    if (runPolicy === null) return null;
-    return {
-      decision: "escalate",
-      category: "failing-check",
+    // An explicitly disabled run (a non-positive threshold) is likewise not opted in.
+    const optedInAfter = resolveAutoAcceptAfterRounds(runPolicy, undefined);
+    if (optedInAfter === null) return null;
+    const failClosed = {
+      decision: "escalate" as const,
+      category: "failing-check" as const,
       reason: "the repo's merge policy (required checks) could not be read — never auto-accepted (fail closed)",
-      followUpUrl: null,
     };
+    // Durably record this fail-closed decision through the common path, like every other decision.
+    recordAutoAcceptDecision(app.data, {
+      prKey: args.prKey,
+      head: args.head,
+      round: args.round,
+      afterRounds: optedInAfter,
+      baseBranch: meta?.baseRef ?? null,
+      ...failClosed,
+    });
+    return { ...failClosed, followUpUrl: null };
   }
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
   if (afterRounds === null) return null;

@@ -525,7 +525,24 @@ test("#1135 autoAcceptWithPolicy: an unreadable merge policy escalates even with
     assertEquals([out?.decision, out?.category], ["escalate", "failing-check"]);
     assertStringIncludes(out?.reason ?? "", "merge policy");
     assertEquals(stateReads, 0);
-    assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD), null, "no acceptance recorded");
+    const row = readAutoAcceptDecision(data, "o/r#7", HEAD);
+    assertEquals([row?.decision, row?.category], ["escalate", "failing-check"], "fail-closed decision is durably recorded");
+    assertStringIncludes(row?.reason ?? "", "merge policy");
+  });
+});
+
+test("#1135 autoAcceptWithPolicy: an explicitly disabled run with an unreadable merge policy records no decision", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const out = await autoAcceptWithPolicy(
+      // biome-ignore lint/plugin: minimal job-context stub — only `data` is read on this path
+      { data } as unknown as Parameters<typeof autoAcceptWithPolicy>[0],
+      { prKey: "o/r#7", repo: "o/r", prNumber: 7, head: HEAD, round: 9, reviewBody: BENIGN },
+      { token: "", meta: null, issueKeys: [], runPolicy: 0, protocol: null },
+      async () => null,
+    );
+    assertEquals(out, null);
+    assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD), null);
   });
 });
 
