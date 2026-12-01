@@ -383,7 +383,14 @@ export async function detectPrOverlaps(
   const peers = others.filter((o) => o.repo === self.repo && o.prKey !== self.prKey);
   if (peers.length === 0) return [];
   const filesByPr = new Map<string, string[]>();
-  const selfFiles = await io.fetchFiles(self.repo, self.number, token);
+  // Enrollment must never strand on an overlap failure (#1134): an unreadable file list for the
+  // enrolling PR means no overlap is derived — the run proceeds unserialised, and says so.
+  let selfFiles: string[] | null = null;
+  try {
+    selfFiles = await io.fetchFiles(self.repo, self.number, token);
+  } catch (err) {
+    console.warn(`[overlap] ${self.prKey} files: ${err} — enrolling without overlap ordering`);
+  }
   if (!selfFiles) return [];
   filesByPr.set(self.prKey, selfFiles);
   for (const o of peers) {
@@ -403,7 +410,13 @@ export async function detectPrOverlaps(
   for (const o of planned) {
     if (o.relation !== "waits-on") continue;
     const rows = planned.filter((p) => pairOf(p) === pairOf(o));
-    if ((await io.addDependency(o.prKey, o.other, rows)) === true) overlaps.push(...rows);
+    // A failed edge commit skips ONLY that pair (logged): the other pairs still serialise and the run
+    // proceeds — a follower is never stranded on a half-written edge (the commit is atomic).
+    try {
+      if ((await io.addDependency(o.prKey, o.other, rows)) === true) overlaps.push(...rows);
+    } catch (err) {
+      console.warn(`[overlap] ${o.prKey} -> ${o.other}: edge not recorded (${err}); proceeding without it`);
+    }
   }
   if (overlaps.length === 0) return [];
   // Refresh the body section of every PR touched, from the FULL recorded set (not just this pass).

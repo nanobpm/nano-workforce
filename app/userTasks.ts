@@ -91,6 +91,7 @@ export const PR_ESCALATION_PRODUCER_ELEMENTS: readonly string[] = [
   "merge-esc-conflict",
   "merge-esc-attempt",
   "merge-esc-landed",
+  "merge-esc-deps",
   "merge-esc-threads",
 ];
 

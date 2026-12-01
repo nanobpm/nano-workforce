@@ -9,6 +9,7 @@ import { assertEquals } from "#test-assert";
 import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
+import { withDependencyLock } from "../../app/service.ts";
 import handler, { makeHandler } from "./worker.ts";
 
 function fakeApp() {
@@ -793,4 +794,61 @@ test("pr.merge #1037: a verified acceptance for this head survives a landing ret
     const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
   });
+});
+
+// ── Land-time dependency re-check (issue #1134 human review) ──────────────────────────────────────
+// A dependency recorded AFTER `deps-cleared` (an overlap edge from a sibling's enrollment, an
+// agent-discovered prerequisite) must still hold the PR back at land time, and the check must share
+// the dependency lock with the merge decision so no edge slips in between.
+
+test("pr.merge #1134: a recorded dependency that has not merged re-parks the PR (no land)", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/8$/.test(url)) return new Response(JSON.stringify({ merged: false, state: "open" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async (calls) => {
+      const { app, stores } = fakeApp();
+      stores.pr_dependencies = [{ pr_key: "acme/widgets#9", depends_on_key: "acme/widgets#8", source: null }];
+      const out = (await reviewedHandler(
+        { variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any,
+        app,
+      )) as Record<string, unknown>;
+      assertEquals(out, { mergeStatus: "deps-pending" });
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(stores.merges.length, 0);
+      assertEquals(stores.pull_requests.find((r) => r.pr_key === "acme/widgets#9")?.status, "waiting_deps");
+    },
+  );
+});
+
+test("pr.merge #1134: merge race — an edge written while the land is in flight waits for the decision", async () => {
+  const events: string[] = [];
+  let writer: Promise<void> | null = null;
+  const { app, stores } = fakeApp();
+  await withGithub(
+    (url, init) => {
+      if (/\/pulls\/9\/merge$/.test(url) && init?.method === "PUT") {
+        // A concurrent edge writer (the same lock every dependency writer takes) arrives mid-land.
+        writer = withDependencyLock("acme/widgets#9", async () => {
+          events.push(`edge-written after ${stores.merges.length} merge row(s)`);
+        });
+        events.push("merge-put");
+        return new Response(JSON.stringify({ merged: true, sha: "abc" }));
+      }
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      const out = (await reviewedHandler(
+        { variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any,
+        app,
+      )) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "merged");
+      await writer;
+      // The edge lands only AFTER the merge decision was recorded — never between check and land.
+      assertEquals(events, ["merge-put", "edge-written after 1 merge row(s)"]);
+    },
+  );
 });

@@ -135,6 +135,7 @@ import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
   escalatedWaitReason,
+  isoDuration,
   isoDurationToMs,
   isReviewMissingOrStale,
   isReviewStale,
@@ -335,6 +336,13 @@ export const MERGE_LANDED_WAIT_TIMEOUT = mergeLandedWaitTimeout(
 export const MERGEABLE_WAIT_TIMEOUT = mergeableWaitTimeout(
   process.env.NANO_PR_MERGEABLE_WAIT_TIMEOUT,
 );
+
+/** How long the merge loop parks at `wait-deps` for its recorded dependencies to merge before the
+ * timer arm of `gw-deps-wait` escalates to a human (issue #1134: every wait is bounded — an overlap
+ * or declared dependency whose leader never lands must not strand the follower silently). Seeded as
+ * the `depsWaitTimeout` process variable; a malformed `NANO_PR_DEPS_WAIT_TIMEOUT` falls back to the
+ * default so an uninterpretable timer is never deployed. */
+export const DEPS_WAIT_TIMEOUT = isoDuration(process.env.NANO_PR_DEPS_WAIT_TIMEOUT, "PT24H");
 
 /** How long the merge loop waits before re-deriving mergeability from ground truth when
  * `gw-mergeable` sees an async-`UNKNOWN` `"waiting"` verdict (issue #774). Seeded as the
@@ -1558,6 +1566,7 @@ export async function startMerge(
       agentSlaTimeout: AGENT_SLA_TIMEOUT,
       landedWaitTimeout: MERGE_LANDED_WAIT_TIMEOUT,
       mergeableWaitTimeout: MERGEABLE_WAIT_TIMEOUT,
+      depsWaitTimeout: DEPS_WAIT_TIMEOUT,
       mergeableRepollInterval: MERGEABLE_REPOLL_INTERVAL,
       mergeStallRounds: 0,
       mergeStallMax: MAX_MERGE_STALL_ROUNDS,
@@ -3177,6 +3186,37 @@ export async function ensureHeadReviewRequested(
   return result;
 }
 
+/** The first recorded dependency of `prKey` that still blocks it from landing, or null when every
+ * dependency has merged (or is a moot automatic overlap edge, which is retired here). The ONE
+ * dependency check shared by the poller's `waiting_deps` pass and the `pr.merge` worker's
+ * land-time re-check (issue #1134): call it under {@link withDependencyLock}(prKey) so no edge can be
+ * added between the check and the decision it gates. */
+export async function firstPendingDependency(data: DataLayer, prKey: string, token: string): Promise<string | null> {
+  const depRows = await deps(data).find({ pr_key: prKey });
+  for (const d of depRows) {
+    if (await isDepMerged(data, d.depends_on_key, token)) continue;
+    // An automatically derived overlap leader closed without merging can never land (#1134).
+    if (
+      !isEnrolling(d.depends_on_key) &&
+      (await isOverlapEdgeMoot(data, d, token, {
+        fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
+      }))
+    ) {
+      // Retire the waived automatic edge (#1134 review) so a later re-enrollment of the dead
+      // leader is not kept AHEAD of this PR by a stale edge in the cycle guard.
+      await data
+        .open()
+        .exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [
+          d.pr_key,
+          d.depends_on_key,
+        ]);
+      continue;
+    }
+    return d.depends_on_key;
+  }
+  return null;
+}
+
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string) {
   // 0) Pending predecessor retirements from earlier hand-offs (PR #944 review).
   try {
@@ -3195,28 +3235,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
       const cleared = await withDependencyLock(prKey, async () => {
-        const depRows = await deps(data).find({ pr_key: prKey });
-        for (const d of depRows) {
-          if (await isDepMerged(data, d.depends_on_key, token)) continue;
-          // An automatically derived overlap leader closed without merging can never land (#1134).
-          if (
-            !isEnrolling(d.depends_on_key) &&
-            (await isOverlapEdgeMoot(data, d, token, {
-              fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
-            }))
-          ) {
-            // Retire the waived automatic edge (#1134 review) so a later re-enrollment of the dead
-            // leader is not kept AHEAD of this PR by a stale edge in the cycle guard.
-            await data
-              .open()
-              .exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [
-                d.pr_key,
-                d.depends_on_key,
-              ]);
-            continue;
-          }
-          return false;
-        }
+        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,

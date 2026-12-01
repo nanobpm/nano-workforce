@@ -1658,3 +1658,29 @@ test("an operator fix answer resets a stale ciBlockedReconciled so a blocked att
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: kill the hung job" });
   assertEquals(reconciles > before, true, "the operator's blocked attempt reconciles against ground truth first");
 });
+
+// ---------------------------------------------------------------------------
+// Dependency wait is bounded (issue #1134 human review): every wait escalates
+// ---------------------------------------------------------------------------
+
+test("wait-deps races a timer: a dependency that never merges escalates instead of wedging (#1134)", async () => {
+  const engine = await boot({ vars: { depsWaitTimeout: "PT1H" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElements("wait-deps", "wait-deps-timeout");
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasNoIncident()
+    .hasCompletedElements("merge-esc-deps")
+    .hasActiveElement("wait-merge-answer");
+});
+
+test("a land-time deps-pending result re-parks at the bounded dependency wait (#1134)", async () => {
+  const engine = await boot({ responses: { "pr.merge": { mergeStatus: "deps-pending" } } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasNoIncident()
+    .hasCompletedElements("attempt-merge")
+    .hasActiveElements("wait-deps", "wait-deps-timeout");
+});

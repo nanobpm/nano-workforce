@@ -912,7 +912,15 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   `/status` (`nwf status`), and written into both PR bodies between
   `<!-- nwf-overlap:begin -->` / `<!-- nwf-overlap:end -->`. A leader closed without
   merging no longer blocks its follower; an explicit dependency on the same PR (declared
-  before or after) still does.
+  before or after) still does. **Never a deadlock:** an edge that would close a cycle in the
+  wait-for graph (explicit, overlap, or lane edges) is flipped or dropped, and a tie is
+  broken by PR age (older leads). **Enrollment never strands:** a failed overlap read or
+  edge commit is logged and the run proceeds without that edge. **Bounded wait:**
+  *wait: deps merged* races a `depsWaitTimeout` timer (`NANO_PR_DEPS_WAIT_TIMEOUT`,
+  default `PT24H`) that escalates to a human. **Land-time re-check:** `pr.merge`
+  re-reads every recorded dependency under the PR's dependency lock (the lock every edge
+  writer takes) and, if one is still pending, returns `deps-pending` and re-parks at the
+  bounded dependency wait instead of landing.
 - **Mergeability** — the poller classifies GitHub's `mergeStateStatus`, but a
   first-class `isDraft` guard runs *first* (`classifyMergeability`, `app/github.ts`):
   a draft PR is `draft` regardless of `mergeStateStatus`. Otherwise, by status:

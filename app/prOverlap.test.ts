@@ -257,3 +257,54 @@ test("detectPrOverlaps: each edge is committed together with BOTH of its overlap
   // Nothing is written outside the seam: the rows exist only if the edge commit wrote them.
   assertEquals(rows.length, 0);
 });
+
+// ── Human review (#1134): no deadlock, enrollment failure never strands, age breaks ties ──
+
+test("planOverlaps: a two-run cycle is broken — B already waits on A, so A never waits on B", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  // Both at the same stage: PR age decides (the older A leads) and the existing B -> A edge agrees.
+  const a = { ...A, status: "converging" };
+  const out = planOverlaps(a, [B], files, new Set([`${B.prKey}->${A.prKey}`]));
+  assertEquals(out.filter((o) => o.relation === "waits-on").map((o) => `${o.prKey}->${o.other}`), [`${B.prKey}->${A.prKey}`]);
+  assert(!wouldCloseCycle([{ pr_key: B.prKey, depends_on_key: A.prKey }], B.prKey, A.prKey));
+  assert(wouldCloseCycle([{ pr_key: B.prKey, depends_on_key: A.prKey }], A.prKey, B.prKey));
+});
+
+test("planOverlaps: same-stage runs are ordered by PR age (older leads), whichever enrolls second", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  const a = { ...A, status: "converging" };
+  for (const out of [planOverlaps(a, [B], files), planOverlaps(B, [a], files)]) {
+    assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["src/x.ts"] });
+  }
+});
+
+test("detectPrOverlaps: an enrollment failure (edge commit throws) skips that edge and proceeds", async () => {
+  const C = { prKey: "o/r#3", repo: "o/r", number: 3, status: "converging", createdAt: "2026-11-30T02:00:00Z" };
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"], 3: ["src/x.ts"] });
+  const committed: string[] = [];
+  io.addDependency = async (pr, dep) => {
+    if (dep === A.prKey) throw new Error("db locked");
+    committed.push(`${pr}->${dep}`);
+    return true;
+  };
+  const found = await detectPrOverlaps(data, C, [A, B], new Set(), "", io);
+  assertEquals(committed, [`${C.prKey}->${B.prKey}`]);
+  assert(found.every((o) => o.other !== A.prKey && o.prKey !== A.prKey));
+});
+
+test("detectPrOverlaps: an unreadable file list for the enrolling PR never throws (run proceeds)", async () => {
+  const { data } = memData();
+  const { io, deps } = fakeIo({});
+  io.fetchFiles = async () => {
+    throw new Error("github 502");
+  };
+  assertEquals(await detectPrOverlaps(data, B, [A], new Set(), "", io), []);
+  assertEquals(deps, []);
+});
