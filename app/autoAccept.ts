@@ -21,6 +21,7 @@ import { startFeature } from "./feature.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
+import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
@@ -35,6 +36,12 @@ export { AUTO_ACCEPT_NOTE_MARKER };
 /** The hidden marker on a filed follow-up issue, keyed by PR and head (dedupe + provenance). */
 export function followUpMarker(prKey: string, head: string): string {
   return `<!-- nwf:auto-accept-followup ${prKey}@${head} -->`;
+}
+
+/** The hidden per-(PR, head) marker on the app-owned acceptance PR comment: the comment-side dedupe
+ *  key, so a redelivery whose earlier comment landed (response lost) never posts a second one. */
+export function autoAcceptCommentMarker(prKey: string, head: string): string {
+  return `<!-- nwf:auto-accept-comment ${prKey}@${head} -->`;
 }
 
 /** Pure: validate a per-run `autoAcceptAfterRounds` request value. `undefined` = not supplied;
@@ -195,10 +202,11 @@ export function followUpIssue(args: { prKey: string; prUrl: string; head: string
 }
 
 /** Pure: the PR comment recording the acceptance. Line 1 is the canonical `nano-assessment: accept <sha7>`. */
-export function autoAcceptComment(args: { head: string; followUpUrl: string; round: number; afterRounds: number }): string {
+export function autoAcceptComment(args: { prKey: string; head: string; followUpUrl: string; round: number; afterRounds: number }): string {
   return (
     `${assessmentAcceptMarker(args.head.slice(0, 7))}\n` +
     `${AUTO_ACCEPT_NOTE_MARKER}\n` +
+    `${autoAcceptCommentMarker(args.prKey, args.head)}\n` +
     `Auto-accepted after ${args.round} assessment round(s) (threshold ${args.afterRounds}). ` +
     `The residual findings are tracked in ${args.followUpUrl}, which is dispatched after this PR merges.`
   );
@@ -311,6 +319,9 @@ export interface AutoAcceptGithub {
    *  EVERY issue created/updated at or after `since` (the decision row's creation — a follow-up can't
    *  predate it). Must THROW when absence cannot be established (read failure or page cap). */
   findIssueByMarker(repo: string, marker: string, since: string): Promise<{ number: number; url: string } | null>;
+  /** Is a trusted-author PR comment carrying `marker` already on the PR? Must THROW when the comment
+   *  list cannot be read (absence unknown ⇒ never risk a duplicate post). */
+  hasCommentWithMarker(repo: string, number: number, marker: string): Promise<boolean>;
   /** Rewrite a reused follow-up's body so it quotes the findings actually being accepted. */
   updateIssueBody(repo: string, number: number, body: string): Promise<void>;
 }
@@ -364,6 +375,11 @@ export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
       await gh.comment(repo, number, body);
     },
     updateIssueBody: (repo, number, body) => gh.updateIssueBody(repo, number, body),
+    async hasCommentWithMarker(repo, number, marker) {
+      const comments = await listIssueComments(repo, number, token);
+      if (comments === null) throw new Error(`auto-accept comment dedupe: cannot read comments on ${repo}#${number}`);
+      return comments.some((c) => c.body.includes(marker) && isTrustedAuthor(c.association, c.login));
+    },
     async findIssueByMarker(repo, marker, since) {
       for (let page = 1; page <= MARKER_SCAN_PAGE_CAP; page++) {
         const { issues, more } = await gh.listIssuesSincePage(repo, since, page);
@@ -477,11 +493,15 @@ async function applyAutoAcceptExclusive(
     if (n !== null) await github.updateIssueBody(ctx.repo, n, issue.body);
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
-    await github.comment(
-      ctx.repo,
-      ctx.prNumber,
-      autoAcceptComment({ head: ctx.head, followUpUrl, round: row.round ?? ctx.afterRounds, afterRounds: ctx.afterRounds }),
-    );
+    // Comment-side dedupe: an earlier delivery's comment may have landed with its response lost (or
+    // the worker died before stamping). Re-post only when the marker is provably absent.
+    if (!(await github.hasCommentWithMarker(ctx.repo, ctx.prNumber, autoAcceptCommentMarker(ctx.prKey, ctx.head)))) {
+      await github.comment(
+        ctx.repo,
+        ctx.prNumber,
+        autoAcceptComment({ prKey: ctx.prKey, head: ctx.head, followUpUrl, round: row.round ?? ctx.afterRounds, afterRounds: ctx.afterRounds }),
+      );
+    }
     data
       .source()
       .db.run("UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ?", [ctx.prKey, ctx.head]);

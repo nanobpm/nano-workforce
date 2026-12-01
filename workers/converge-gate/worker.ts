@@ -80,7 +80,7 @@ import {
 import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -451,12 +451,38 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
     prText: meta ? `${meta.title ?? ""}\n${meta.body}` : null,
   });
   const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...issueKeys.map((k) => `${k.repo}#${k.number}`)]);
-  // The merge protocol is loaded even when a per-run threshold applies: its declared required checks
-  // gate acceptance below. An unreadable protocol with no per-run policy throws (as before).
-  const protocol = runPolicy === null ? await loadMergeProtocol(args.repo, token) : await loadMergeProtocol(args.repo, token).catch(() => null);
-  const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol?.autoAcceptAfterRounds : undefined);
+  // The merge policy is read STRICTLY (uncached, no default fallback): a read failure or a missing
+  // descriptor yields null, never the empty-requiredChecks default that would pass the check gate.
+  const protocol = await loadMergeProtocolStrict(args.repo, token);
+  return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol });
+};
+
+/** Policy-dependent half of {@link defaultAutoAccept}. An unreadable merge policy (null) FAILS CLOSED:
+ *  it escalates and never auto-accepts, whether or not a per-run threshold opted in. */
+export async function autoAcceptWithPolicy(
+  app: Parameters<AutoAcceptRunner>[0],
+  args: Parameters<AutoAcceptRunner>[1],
+  ctx: {
+    token: string;
+    meta: Awaited<ReturnType<typeof fetchPrMeta>>;
+    issueKeys: Array<{ repo: string; number: number }>;
+    runPolicy: number | null;
+    protocol: MergeProtocol | null;
+  },
+  fetchState: typeof fetchPrState = fetchPrState,
+): ReturnType<AutoAcceptRunner> {
+  const { token, meta, issueKeys, runPolicy, protocol } = ctx;
+  if (protocol === null) {
+    return {
+      decision: "escalate",
+      category: "failing-check",
+      reason: "the repo's merge policy (required checks) could not be read — never auto-accepted (fail closed)",
+      followUpUrl: null,
+    };
+  }
+  const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
   if (afterRounds === null) return null;
-  const fetched = await fetchPrState(args.repo, args.prNumber, token).catch(() => null);
+  const fetched = await fetchState(args.repo, args.prNumber, token).catch(() => null);
   // The check rollup must belong to the head being accepted: the PR projection's headRefOid can lag a
   // push, so a green rollup for an OLDER head must not authorise this one — treat it as unreadable.
   const state = requiredChecksGate(checkStateForHead(fetched, args.head), protocol);

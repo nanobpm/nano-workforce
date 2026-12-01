@@ -8,6 +8,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootTestApp } from "@nanobpm/urban-testkit";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
+  autoAcceptCommentMarker,
   type AutoAcceptGithub,
   applyAutoAccept,
   autoAcceptComment,
@@ -29,7 +30,8 @@ import {
   reconcileAcceptCommentPosted,
 } from "./autoAccept.ts";
 import { isAssessmentAccepted } from "./humanAssessment.ts";
-import { parseMergeProtocol } from "./mergeProtocol.ts";
+import { loadMergeProtocolStrict, parseMergeProtocol } from "./mergeProtocol.ts";
+import { autoAcceptWithPolicy } from "../workers/converge-gate/worker.ts";
 import { isRunOwnComment } from "./operatorFeedback.ts";
 import { parseReviewHead } from "./reviewWait.ts";
 
@@ -126,7 +128,7 @@ test("#1133 follow-up issue quotes the findings verbatim and the head sha; the P
   const issue = followUpIssue({ prKey: "o/r#7", prUrl: "https://github.com/o/r/pull/7", head: HEAD, round: 3, findings: BENIGN });
   assertStringIncludes(issue.body, HEAD);
   for (const line of BENIGN.split("\n")) assertStringIncludes(issue.body, `> ${line}`);
-  const comment = autoAcceptComment({ head: HEAD, followUpUrl: "https://github.com/o/r/issues/9", round: 3, afterRounds: 3 });
+  const comment = autoAcceptComment({ prKey: "o/r#7", head: HEAD, followUpUrl: "https://github.com/o/r/issues/9", round: 3, afterRounds: 3 });
   assert(comment.startsWith("nano-assessment: accept 68de21c\n"));
   assertStringIncludes(comment, "https://github.com/o/r/issues/9");
   // The marker line is recognised by the canonical assessment reader, and the note is the run's own.
@@ -159,6 +161,9 @@ function fakeGithub() {
     async findIssueByMarker(_repo, marker) {
       const i = calls.issues.findIndex((x) => x.body.includes(marker));
       return i < 0 ? null : { number: 901 + i, url: `https://github.com/o/r/issues/${901 + i}` };
+    },
+    async hasCommentWithMarker(repo, n, marker) {
+      return calls.comments.some((c) => c.repo === repo && c.n === n && c.body.includes(marker));
     },
   };
   return { gh, calls };
@@ -487,4 +492,111 @@ test("#1135 withKeyLock: same-key callers are serialized; a rejection releases t
   });
   assertEquals(await Promise.all([first, second]), ["failed", "ok"]);
   assertEquals(order, ["a-start", "a-end", "b"]);
+});
+
+test("#1135 loadMergeProtocolStrict: a missing descriptor or a read failure is null (fail closed), never the default", async () => {
+  assertEquals(await loadMergeProtocolStrict("o/r", "", async () => null), null, "missing files");
+  assertEquals(
+    await loadMergeProtocolStrict("o/r", "", async () => {
+      throw new Error("HTTP 502");
+    }),
+    null,
+    "API error",
+  );
+  const json = JSON.stringify({ requiredChecks: [{ name: "build" }] });
+  const got = await loadMergeProtocolStrict("o/r", "", async (_r, path) => (path.endsWith("merge-protocol.json") ? json : null));
+  assertEquals(got?.requiredChecks.map((c) => c.name), ["build"]);
+});
+
+test("#1135 autoAcceptWithPolicy: an unreadable merge policy escalates even with a per-run opt-in (never reads checks or accepts)", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    let stateReads = 0;
+    const out = await autoAcceptWithPolicy(
+      // biome-ignore lint/plugin: minimal job-context stub — only `data` is read on this path
+      { data } as unknown as Parameters<typeof autoAcceptWithPolicy>[0],
+      { prKey: "o/r#7", repo: "o/r", prNumber: 7, head: HEAD, round: 9, reviewBody: BENIGN },
+      { token: "", meta: null, issueKeys: [], runPolicy: 1, protocol: null },
+      async () => {
+        stateReads++;
+        return null;
+      },
+    );
+    assertEquals([out?.decision, out?.category], ["escalate", "failing-check"]);
+    assertStringIncludes(out?.reason ?? "", "merge policy");
+    assertEquals(stateReads, 0);
+    assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD), null, "no acceptance recorded");
+  });
+});
+
+test("#1135 applyAutoAccept: a comment that LANDED but whose response was lost is never posted twice (marker dedupe)", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    const lostResponse: AutoAcceptGithub = {
+      ...gh,
+      async comment(repo, n, body) {
+        await gh.comment(repo, n, body);
+        throw new Error("socket hang up");
+      },
+    };
+    await applyAutoAccept(data, lostResponse, ctx).then(
+      () => assert(false, "expected failure"),
+      () => undefined,
+    );
+    assertEquals(calls.comments.length, 1);
+    assertStringIncludes(calls.comments[0]?.body ?? "", autoAcceptCommentMarker("o/r#7", HEAD));
+    const out = await applyAutoAccept(data, gh, ctx);
+    assertEquals(out.decision, "accept");
+    assertEquals(calls.comments.length, 1, "no duplicate acceptance comment");
+    assertEquals(Number(readAutoAcceptDecision(data, "o/r#7", HEAD)?.comment_posted), 1);
+  });
+});
+
+test("#1135 applyAutoAccept: an unreadable comment list fails closed (no blind re-post)", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    const unreadable: AutoAcceptGithub = {
+      ...gh,
+      async hasCommentWithMarker() {
+        throw new Error("cannot read comments");
+      },
+    };
+    await applyAutoAccept(data, unreadable, ctx).then(
+      () => assert(false, "expected failure"),
+      () => undefined,
+    );
+    assertEquals(calls.comments.length, 0);
+    assertEquals(Number(readAutoAcceptDecision(data, "o/r#7", HEAD)?.comment_posted), 0);
+  });
+});
+
+test("#1135 a lost comment stamp does not MISS the follow-up: redelivery stamps it and the merged PR dispatches it exactly once", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    const lostResponse: AutoAcceptGithub = {
+      ...gh,
+      async comment(repo, n, body) {
+        await gh.comment(repo, n, body);
+        throw new Error("socket hang up");
+      },
+    };
+    await applyAutoAccept(data, lostResponse, ctx).catch(() => undefined);
+    const started: string[] = [];
+    const deps = {
+      async start(ref: string) {
+        started.push(ref);
+      },
+    };
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0, "pending row is not dispatched");
+    await applyAutoAccept(data, gh, ctx);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 1);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    await applyAutoAccept(data, gh, ctx);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals([started, calls.issues.length, calls.comments.length], [["o/r#901"], 1, 1]);
+  });
 });

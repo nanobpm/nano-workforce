@@ -206,6 +206,26 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
   return protocol;
 }
 
+/** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the
+ * repo's merge policy cannot be established — a read failure OR no declared descriptor (missing file)
+ * — instead of degrading to {@link DEFAULT_MERGE_PROTOCOL}, whose empty `requiredChecks` would make
+ * every required-check gate pass vacuously. Callers MUST fail closed on null. */
+export async function loadMergeProtocolStrict(
+  repo: string,
+  token: string,
+  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFile,
+): Promise<MergeProtocol | null> {
+  try {
+    const agents = await fetchFile(repo, "AGENTS.md", token).catch(() => null);
+    const block = agents ? extractProtocolBlock(agents) : null;
+    if (block !== null) return parseMergeProtocol(parseJsonLoose(block));
+    const json = await fetchFile(repo, ".github/merge-protocol.json", token).catch(() => null);
+    return json !== null ? parseMergeProtocol(parseJsonLoose(json)) : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface FreshHeadRunAttempt {
   /** Current PR head commit. A rebase produces a new value, which starts a new landing attempt. */
   headRefOid?: string | null;
