@@ -20,7 +20,7 @@ import {
 } from "../app/effectiveSettings.ts";
 import { startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
-import { type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
 import {
   admitPlan,
@@ -193,11 +193,20 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // the run. A narrower local silently drops a field the parser produced (issue #579: `probePollEvery`
   // was dropped, so every gated start 500'd on startFeature's invariant) without TypeScript flagging it,
   // because the narrower shape is structurally assignable from the wider return.
+  // Issue #1147: prerequisites the ISSUE itself declares (`Depends on #N` / `Blocked by #N` lines) join
+  // the `blockedOn` gate, so the run PARKS until they close/merge instead of dispatching an agent that
+  // finds them missing from the base branch and escalates. Best-effort read: a fetch failure gates on
+  // the explicit intake only (never blocks the start).
+  const blockedOn = await blockedOnWithIssueDependencies(
+    "blockedOn" in body ? body.blockedOn : undefined,
+    parsed,
+    process.env.GITHUB_TOKEN ?? "",
+  );
   let readiness: FeatureReadiness;
   try {
     readiness = parseFeatureReadiness({
       readiness: "readiness" in body ? body.readiness : undefined,
-      blockedOn: "blockedOn" in body ? body.blockedOn : undefined,
+      blockedOn,
       consumerPackage: "consumerPackage" in body ? body.consumerPackage : undefined,
     });
   } catch (err) {
@@ -267,6 +276,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     hasCustomInstructions: typeof customInstructions === "string" && customInstructions.trim() !== "",
     readinessProbes: readiness.probes.length,
+    blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
   });

@@ -313,7 +313,7 @@ components:
       type: object
       description: "One run looked up by key at any stage (issue #1054) — GET /run?key=."
       additionalProperties: false
-      required: [key, kind, title, status, terminal, stage, settings, processInstanceKey, processInstanceKeys, activeWorker, leaseUntil, prUrl, openEscalation, incident, acknowledgedAt, createdAt, updatedAt, plannedChildren, children]
+      required: [key, kind, title, status, terminal, stage, settings, waitingOn, processInstanceKey, processInstanceKeys, activeWorker, leaseUntil, prUrl, openEscalation, incident, acknowledgedAt, createdAt, updatedAt, plannedChildren, children]
       properties:
         key:
           type: string
@@ -368,6 +368,16 @@ components:
               type: boolean
             hasCustomInstructions:
               type: boolean
+        waitingOn:
+          type: array
+          nullable: true
+          items:
+            type: string
+          description: >-
+            What the run is parked on right now (issue 1147) — a feature waiting in its readiness
+            preflight lists the unmet gate's handles/targets (redacted as settings.blockedOn; a desugared
+            blockedOn handle shows as owner/repo#N), an epic parked on its inter-epic wait gate lists the
+            gate label. Null when the run is not parked.
         processInstanceKey:
           type: string
           nullable: true

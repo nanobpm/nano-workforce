@@ -45,6 +45,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
+import { issueDependencyReadiness } from "./featureReadiness.ts";
 import {
   FRICTION_PROCESS_ID,
   FRICTION_SUMMARY_ELEMENT,
@@ -6048,6 +6049,7 @@ export async function pollOnce(
           const pr = parsePr(prKey);
           return pr !== null && (await fetchPrState(pr.repo, pr.number, token))?.merged === true;
         },
+        (issue) => issueDependencyReadiness(issue, token),
       ),
     );
   } catch (err) {

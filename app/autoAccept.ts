@@ -18,6 +18,7 @@
 // OFF by default: no policy row and no repo descriptor key ⇒ the #1037 human assessment is unchanged.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { startFeature } from "./feature.ts";
+import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
@@ -659,13 +660,21 @@ export function defaultFollowUpStarter(
   engine: EngineClient,
   admit: (repo: string, baseBranch: string) => Promise<string>,
   isMerged?: (prKey: string) => Promise<boolean>,
+  // Issue #1147: the follow-up's declared prerequisites gate it exactly as at the HTTP/MCP doors.
+  readinessFor: (issue: { repo: string; number: number; planKey: string }) => Promise<FeatureReadiness> = (issue) =>
+    issueDependencyReadiness(issue, process.env.GITHUB_TOKEN ?? ""),
 ): FollowUpDispatchDeps {
   return {
     async start(issueRef, baseBranch, autoMerge) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
+      const readiness = await readinessFor(parsed);
       const base = await admit(parsed.repo, baseBranch);
-      const result = await startFeature(data, engine, parsed, base, true, autoMerge);
+      const result = await startFeature(data, engine, parsed, base, true, autoMerge, null, {
+        probes: readiness.probes,
+        probeTimeout: readiness.probeTimeout,
+        probePollEvery: readiness.probePollEvery,
+      });
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
     },
     async launchedSince(issueRef, sinceIso) {

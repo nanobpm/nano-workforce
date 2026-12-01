@@ -6,8 +6,8 @@
 // `capability` probes (with `consumerPackage`) or `command` state probes (fallback), the bound is
 // derived, and malformed intake fails loudly at submit.
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
-import { parseFeatureReadiness } from "./featureReadiness.ts";
+import { assert, assertEquals } from "#test-assert";
+import { blockedOnWithIssueDependencies, handleOfIssueStateCommand, issueDependencyReadiness, issueStateCommand, mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "./featureReadiness.ts";
 
 const ENV = { NANO_READINESS_POLL_TIMEOUT: "PT30M", NANO_READINESS_POLL_EVERY_MS: "15000" } as Record<string, string | undefined>;
 
@@ -39,7 +39,7 @@ test("parseFeatureReadiness: blockedOn without consumerPackage ⇒ command state
   const out = parseFeatureReadiness({ blockedOn: ["octo/cat#7"] }, ENV);
   assertEquals(out.probes[0], {
     kind: "command",
-    target: "gh api repos/octo/cat/issues/7 --jq .state",
+    target: issueStateCommand("octo/cat", 7),
     match: { stdoutIncludes: "closed" },
     onTimeout: "escalate",
   });
@@ -70,7 +70,7 @@ test("parseFeatureReadiness: readiness + blockedOn concatenate", () => {
   );
   assertEquals(out.probes.length, 2);
   assertEquals(out.probes[0].kind, "command");
-  assertEquals(out.probes[1].target, "gh api repos/octo/cat/issues/7 --jq .state");
+  assertEquals(out.probes[1].target, issueStateCommand("octo/cat", 7));
 });
 
 test("parseFeatureReadiness: a longer per-probe budget wins the derived bound", () => {
@@ -165,4 +165,77 @@ test("parseFeatureReadiness: a non-array readiness/blockedOn is rejected", () =>
   }
   assertEquals(a, true);
   assertEquals(b, true);
+});
+
+// ── Issue #1147: prerequisites the ISSUE declares park the run ─────────────────────────────────────
+test("parseIssueDependencies: extracts Depends on / Blocked by lines, resolving bare #N to the issue repo", () => {
+  const body = [
+    "## Problem",
+    "This depends on #3 being fixed first, in prose — not a declaration.",
+    "Depends on #2004",
+    "- Depends-on: nanobpm/nano-bpm#2005, #2005 and other/repo#7.",
+    "**Blocked by** https://github.com/o/r/pull/12",
+    "Depends on #2006 (this issue itself)",
+  ].join("\n");
+  assertEquals(parseIssueDependencies(body, "nanobpm/nano-bpm", "nanobpm/nano-bpm#2006"), [
+    "nanobpm/nano-bpm#2004",
+    "nanobpm/nano-bpm#2005",
+    "other/repo#7",
+    "o/r#12",
+  ]);
+  assertEquals(parseIssueDependencies(null, "o/r"), []);
+  assertEquals(parseIssueDependencies("Depends on the new API landing", "o/r"), []);
+});
+
+test("mergeBlockedOn + parseFeatureReadiness: issue-body prerequisites desugar to closed-state gate probes", () => {
+  const blockedOn = mergeBlockedOn(["o/r#1"], ["o/r#1", "o/r#2"]);
+  assertEquals(blockedOn, ["o/r#1", "o/r#2"]);
+  const gate = parseFeatureReadiness({ blockedOn }, {});
+  assertEquals(
+    gate.probes.map((p) => p.target),
+    [issueStateCommand("o/r", 1), issueStateCommand("o/r", 2)],
+  );
+  assertEquals(mergeBlockedOn(undefined, []), undefined);
+  assertEquals(mergeBlockedOn("bad", ["o/r#1"]), "bad");
+});
+
+test("issue #1147: bold dependency labels parse with the colon inside or outside the bold marker", () => {
+  for (const body of ["**Depends on:** #12", "- **Blocked by:** #12", "**Depends on**: #12", "* **Depends-on:** o/r#12"]) {
+    assertEquals(parseIssueDependencies(body, "o/r", "o/r#1"), ["o/r#12"], body);
+  }
+});
+
+test("issue #1147: blockedOnWithIssueDependencies merges the issue body's prerequisites (shared HTTP + MCP admission)", async () => {
+  const issue = { repo: "o/r", number: 1, planKey: "o/r#1" };
+  assertEquals(await blockedOnWithIssueDependencies(["x/y#3"], issue, "", async () => "Depends on #12"), ["x/y#3", "o/r#12"]);
+  assertEquals(await blockedOnWithIssueDependencies(undefined, issue, "", async () => null), undefined);
+  assertEquals(await blockedOnWithIssueDependencies(["x/y#3"], issue, "", () => Promise.reject(new Error("down"))), ["x/y#3"]);
+});
+
+// ── issue #1147: a PR dependency releases only on MERGE, never on a closed-but-unmerged PR ─────────
+test("the merged-is-enough fallback distinguishes a merged PR from a closed-unmerged one", () => {
+  const target = parseFeatureReadiness({ blockedOn: ["o/r#12"] }).probes[0].target;
+  assert(target.includes(".pull_request.merged_at"), "probe reads the PR merge state, not just .state");
+  assert(target.includes('"pending"'), "an unmerged PR prints a non-matching token");
+  assertEquals(handleOfIssueStateCommand(target), "o/r#12");
+  const fromUrl = parseIssueDependencies("Depends on https://github.com/o/r/pull/12", "o/r");
+  assertEquals(parseFeatureReadiness({ blockedOn: fromUrl }).probes[0].target, issueStateCommand("o/r", 12));
+});
+
+// ── issue #1147: the no-intake starter (auto-accept follow-up) still gates on declared deps ───────
+test("issueDependencyReadiness gates on the issue body's declared prerequisites", async () => {
+  const issue = { repo: "o/r", number: 5, planKey: "o/r#5" };
+  const gated = await issueDependencyReadiness(issue, "t", async () => "Depends on #3");
+  assertEquals(gated.probes.map((p) => p.target), [issueStateCommand("o/r", 3)]);
+  const free = await issueDependencyReadiness(issue, "t", async () => "no deps");
+  assertEquals(free.probes, []);
+});
+
+test("parseIssueDependencies: a case-variant self-reference is dropped and case-variant duplicates collapse", () => {
+  const body = "Depends on Owner/Repo#7, owner/repo#3, OWNER/REPO#3\nBlocked by https://github.com/Owner/Repo/issues/7";
+  assertEquals(parseIssueDependencies(body, "owner/repo", "owner/repo#7"), ["owner/repo#3"]);
+});
+
+test("mergeBlockedOn: dedupes body handles against explicit ones case-insensitively", () => {
+  assertEquals(mergeBlockedOn(["O/R#1"], ["o/r#1", "o/r#2"]), ["O/R#1", "o/r#2"]);
 });

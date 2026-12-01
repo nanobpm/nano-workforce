@@ -16,20 +16,29 @@
 //     late-binds the resolved `pkg@version` back into the run (`resolvedArtifacts`), so the agent can
 //     bump the consumer dependency to exactly that version.
 //   • Without a `consumerPackage` (no published-artifact edge applies) → a `command` probe that goes
-//     green once the referenced issue/PR is closed/merged (`gh api …/issues/<n> --jq .state`), the
+//     green once the referenced issue/PR is closed/merged (`gh api …/issues/<n>`, merged-PR aware), the
 //     "merged is enough" fallback.
 //
 // The derivation is pure (no I/O, no engine) so it is trivially unit-testable — the seam
 // `startFeature` calls at submit to seed the gate.
+import { fetchIssueBody } from "./github.ts";
 import { parseIssue } from "./plan.ts";
+import { parsePr } from "./prParse.ts";
 import {
   DEFAULT_READINESS_TIMEOUT,
+  GITHUB_SLUG,
+  handleOfIssueStateCommand,
+  issueStateCommand,
   parseProbe,
   type ReadinessProbe,
   readinessPollEvery,
   readinessTimeout,
 } from "./readiness.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+
+// Re-exported: the builder/recogniser live with the probe executor (which reads the dependency over
+// the token transport when `gh` is absent), the desugaring consumes them here.
+export { handleOfIssueStateCommand, issueStateCommand };
 
 /** The raw intake shape a submitted feature may carry (all optional). `readiness` is one or more
  * full {@link ReadinessProbe} descriptors; `blockedOn` is the ergonomic shorthand — a list of
@@ -55,12 +64,6 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim() !== "";
 }
 
-/** A valid GitHub `owner/repo` slug: both segments are restricted to the characters GitHub itself
- * allows (alphanumerics, `-`, `_`, `.`). `parseIssue`'s shorthand branch matches `[^#]+` for the
- * slug, so it would otherwise admit shell metacharacters (`;`, `$( )`, backticks, spaces) that get
- * interpolated verbatim into the `command` probe's `exec` string (and the `capability` target).
- * Constraining the slug here shuts that injection surface for the whole `blockedOn` desugaring. */
-const GITHUB_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 /** Normalise a single `blockedOn` handle into a `capability` (with `consumerPackage`) or `command`
  * (fallback) probe. The handle MUST parse as a full `owner/repo#N` reference — a bare `repo#N`
@@ -95,11 +98,12 @@ function desugarHandle(handle: string, consumerPackage: string | null): Readines
     };
   }
   // Fallback (no published-artifact edge): "merged is enough". `gh` reads its token from the ambient
-  // env (like the `github-check`/`capability` kinds), and PRs are issues in the REST API, so a single
-  // `/issues/<n>` state check covers both an issue being closed and a PR being merged (→ closed).
+  // env (like the `github-check`/`capability` kinds). PRs are issues in the REST API, but a PR closed
+  // WITHOUT merging is also `closed` — so the probe prints `closed` only for a closed issue or a MERGED
+  // PR, never for an abandoned PR (its code never landed). See {@link issueStateCommand}.
   return {
     kind: "command",
-    target: `gh api repos/${parsed.repo}/issues/${parsed.number} --jq .state`,
+    target: issueStateCommand(parsed.repo, parsed.number),
     match: { stdoutIncludes: "closed" },
     onTimeout: "escalate",
   };
@@ -153,4 +157,75 @@ export function parseFeatureReadiness(
     .map((p) => readinessPollEvery(p, env))
     .reduce((a, b) => (isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) < isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a));
   return { probes, probeTimeout, probePollEvery };
+}
+
+/** A dependency line in an issue body: `Depends on #12`, `Depends-on: owner/repo#12, #13`,
+ * `Blocked by #12` (optionally bulleted; a bold label may put the colon inside or outside the `**`). Only a line that STARTS with the keyword counts, and only the
+ * issue refs immediately following it — prose that merely mentions "depends on" mid-sentence is not a
+ * declared dependency. */
+const DEPENDENCY_LINE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:depends[-\s]?on|blocked[-\s]?by)(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$/i;
+
+/** Extract the `owner/repo#N` handles an issue body declares as prerequisites (issue #1147). A bare
+ * `#N` resolves against `repo` (the issue's own repo); a GitHub issue/PR URL is accepted too. The
+ * issue's own handle (`self`) is dropped so a run can never wait on itself. Pure — the intake seam feeds
+ * the result into the `blockedOn` shorthand so a declared prerequisite PARKS the run (no agent is
+ * dispatched until it closes/merges) instead of dispatching an agent that finds it missing and escalates. */
+export function parseIssueDependencies(body: string | null | undefined, repo: string, self?: string): string[] {
+  const out = new Set<string>();
+  for (const line of (body ?? "").split(/\r?\n/)) {
+    const m = line.match(DEPENDENCY_LINE);
+    if (!m) continue;
+    for (const raw of m[1].split(/[,\s]+/)) {
+      const tok = raw.replace(/[.;:)]+$/, "");
+      if (tok === "" || /^(and|&)$/i.test(tok)) continue;
+      // A bare `#N` is the issue's own repo; full handles and issue/PR URLs go through the canonical
+      // grammars (`parseIssue` → `parsePr`), never a local regex.
+      const ref = parseIssue(/^#\d+$/.test(tok) ? `${repo}${tok}` : tok) ?? parsePr(tok);
+      if (!ref) break; // the ref list ends at the first non-ref word ("Depends on #2 being fixed")
+      const handle = "planKey" in ref ? ref.planKey : ref.prKey;
+      // GitHub owner/repo names are case-insensitive: compare (and dedupe) on the folded handle so a
+      // case-variant self-reference (`Owner/Repo#1` in `owner/repo#1`) is dropped, never awaited.
+      if (self !== undefined && handle.toLowerCase() === self.toLowerCase()) continue;
+      if (![...out].some((h) => h.toLowerCase() === handle.toLowerCase())) out.add(handle);
+    }
+  }
+  return [...out];
+}
+
+/** Merge the issue-body prerequisites into an intake's explicit `blockedOn` list (deduplicated,
+ * explicit handles first). A non-array explicit value is returned unchanged so `parseFeatureReadiness`
+ * still rejects it loudly. */
+export function mergeBlockedOn(explicit: unknown, fromBody: readonly string[]): unknown {
+  if (fromBody.length === 0) return explicit;
+  if (explicit !== undefined && explicit !== null && !Array.isArray(explicit)) return explicit;
+  const merged: unknown[] = Array.isArray(explicit) ? [...explicit] : [];
+  const fold = (h: unknown) => (typeof h === "string" ? h.trim().toLowerCase() : h);
+  const seen = new Set(merged.map(fold));
+  for (const h of fromBody) if (!seen.has(fold(h))) merged.push(h);
+  return merged;
+}
+
+/** The ONE shared feature-admission step that folds an issue's declared prerequisites into the intake
+ * `blockedOn` (issue #1147) — used by BOTH the HTTP operation and the `start_feature` MCP worker, so no
+ * entry point can dispatch past a `Depends on #N` line. Best-effort read: a fetch failure gates on the
+ * explicit intake only (never blocks the start). `fetchBody` is injectable for tests. */
+export async function blockedOnWithIssueDependencies(
+  explicit: unknown,
+  issue: { repo: string; number: number; planKey: string },
+  token: string,
+  fetchBody: (repo: string, number: number, token: string) => Promise<string | null> = fetchIssueBody,
+): Promise<unknown> {
+  const body = await fetchBody(issue.repo, issue.number, token).catch(() => null);
+  return mergeBlockedOn(explicit, parseIssueDependencies(body, issue.repo, issue.planKey));
+}
+
+/** The readiness gate for a start with NO explicit intake (e.g. an auto-accept follow-up, issue #1133):
+ * the issue's own declared `Depends on`/`Blocked by` prerequisites through the SAME shared admission step
+ * the HTTP and MCP doors use, so no production starter dispatches past a declared dependency. */
+export async function issueDependencyReadiness(
+  issue: { repo: string; number: number; planKey: string },
+  token: string,
+  fetchBody: (repo: string, number: number, token: string) => Promise<string | null> = fetchIssueBody,
+): Promise<FeatureReadiness> {
+  return parseFeatureReadiness({ blockedOn: await blockedOnWithIssueDependencies(undefined, issue, token, fetchBody) });
 }

@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
+import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -171,6 +172,62 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       );
     } finally {
       await app.stop();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("PARKED (issue #1147, pi:773674 regression): an unmet probe never dispatches and never escalates, then dispatches once the dependency lands", async () => {
+    // pi:773674: a feature whose own readiness probe ("#2005 closed") reported NOT ready was dispatched
+    // anyway. Root cause: the preflight's timeout routed a not-ready probe into an escalation whose
+    // acknowledge / SLA-elapsed / abandon arms ALL fell through to `pf_end → ensure-base-branch`, so an
+    // unmet gate became a dispatch once the escalation settled. The gate now parks (re-probes on its
+    // timer) with no escalation and no agent job until the probe goes green.
+    let upstreamLanded = false;
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: upstreamLanded ? 0 : 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight PARKED e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#9",
+          issue: "owner/repo#9",
+          readinessProbes: [{ kind: "command", target: "upstream-landed", onTimeout: "escalate" }],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          escalationSlaTimeout: "PT2M",
+          gateKey: "feature-readiness:owner/repo#9",
+        }),
+      });
+      await app.settle();
+      // Well past the probe timeout AND the (old) escalation SLA: the gate must still be parked.
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      let flows = takenFlows(app);
+      assert.ok(flows.includes("gw-readiness->readiness-preflight"), "the gated feature enters the preflight");
+      assert.ok(
+        !flows.includes("readiness-preflight->ensure-base-branch") && !flows.some((f) => f.endsWith("->implement-task")),
+        `an unmet probe must never dispatch the implement agent (flows: ${flows.join(", ")})`,
+      );
+      const tasks = await app.engine.searchUserTasks({ processInstanceKey });
+      assert.equal(tasks.length, 0, `an unmet probe parks without escalating (tasks: ${tasks.map((t) => t.elementId).join(", ")})`);
+
+      // The dependency lands → the next poll goes green and the run dispatches.
+      upstreamLanded = true;
+      await app.advanceTime(16_000);
+      await app.advanceTime(16_000);
+      await app.settle();
+      flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw->pf_end"), "the probe goes green once the dependency lands");
+      assert.ok(
+        flows.includes("readiness-preflight->ensure-base-branch") && flows.includes("slice-branch->implement-task"),
+        `the run dispatches after the dependency lands (flows: ${flows.join(", ")})`,
+      );
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
       rmSync(dbDir, { recursive: true, force: true });
     }
   });

@@ -64,6 +64,10 @@ export interface RunView {
    *  delivery run's phase. */
   stage: string | null;
   settings: RunSettings;
+  /** What the run is PARKED on right now (issue #1147): a feature sitting in its readiness preflight
+   *  lists the handles/targets its unmet gate waits on (display-redacted, as `settings.blockedOn`); an
+   *  epic parked on its inter-epic wait gate lists the gate label. Null when the run is not parked. */
+  waitingOn: string[] | null;
   processInstanceKey: string | null;
   /** Every engine instance this run spans (its own, then its children's). */
   processInstanceKeys: string[];
@@ -83,7 +87,7 @@ export interface RunView {
   children: RunView[];
 }
 
-type Engine = Pick<EngineClient, "searchVariables">;
+type Engine = Pick<EngineClient, "searchVariables"> & Partial<Pick<EngineClient, "searchElementInstances">>;
 
 /** Best-effort root-scope variable read (JSON-decoded); undefined when absent or unreadable. */
 async function readRootVar(engine: Engine | undefined, processKey: string | null, name: string): Promise<unknown> {
@@ -99,6 +103,47 @@ async function readRootVar(engine: Engine | undefined, processKey: string | null
     }
   } catch {
     return undefined;
+  }
+}
+
+/** The feature preflight subprocess (feature.bpmn) a gated run parks in until every readiness probe is green. */
+const FEATURE_PREFLIGHT_ELEMENT = "readiness-preflight";
+
+/** The engine search page size: a result this long may be truncated. */
+const ENGINE_SEARCH_PAGE = 100;
+
+/** The probes a feature parked in its readiness preflight is STILL waiting on, or null when it is not
+ *  parked (best-effort: null when the engine cannot answer). The preflight is a multi-instance
+ *  subprocess with one child per probe (`inputElement="probe"`); a child whose probe went green has
+ *  completed, so only the probes scoped to a still-ACTIVE preflight instance are unmet. When the engine
+ *  exposes no per-child `probe` variable, fall back to the full configured list. */
+async function unmetPreflightProbes(engine: Engine | undefined, processKey: string | null, probes: unknown): Promise<unknown[] | null> {
+  if (!engine?.searchElementInstances || !processKey || !Array.isArray(probes)) return null;
+  try {
+    const rows = await engine.searchElementInstances({ processInstanceKey: processKey, elementId: FEATURE_PREFLIGHT_ELEMENT, state: "ACTIVE" });
+    // A full page may be truncated: we cannot prove which probes are unmet, so report the full list.
+    if (rows.length >= ENGINE_SEARCH_PAGE) return probes;
+    const active = [...new Set(rows.filter((r) => r.elementId === FEATURE_PREFLIGHT_ELEMENT).map((r) => String(r.elementInstanceKey)))];
+    if (active.length === 0) return null;
+    // Read each active child's OWN `probe` by scopeKey (never a process-wide search, which pages at 100
+    // and would silently drop still-blocking probes). Any unreadable child makes the observation
+    // incomplete → fall back to the full configured list rather than under-report. (The MI body shares
+    // the element id but carries no `probe`, so a scope without one is skipped, not treated as unread.)
+    const unmet: unknown[] = [];
+    for (const scopeKey of active) {
+      const vars = await engine.searchVariables({ processInstanceKey: processKey, scopeKey, name: "probe" }).catch(() => null);
+      if (vars === null) return probes;
+      const row = vars.find((v) => v.name === "probe" && String(v.scopeKey) === scopeKey);
+      if (!row) continue;
+      try {
+        unmet.push(JSON.parse(row.value));
+      } catch {
+        return probes;
+      }
+    }
+    return unmet.length > 0 ? unmet : probes;
+  } catch {
+    return null;
   }
 }
 
@@ -190,6 +235,7 @@ async function prViews(
           autoResolveEscalations: p.autoResolveEscalations,
           hasCustomInstructions: p.hasCustomInstructions,
         },
+        waitingOn: null,
         processInstanceKey: p.processKey,
         processInstanceKeys: p.processKey ? [p.processKey] : [],
         activeWorker: p.activeWorker,
@@ -301,6 +347,9 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     const openEsc = newestEscalation(tasks);
     const status = await effectiveStatus(data, feature.derived_status, feature.process_key);
     const probes = await readRootVar(engine, feature.process_key, "readinessProbes");
+    const blockedOn = blockedOnOf(probes);
+    const unmet = blockedOn && blockedOn.length > 0 ? await unmetPreflightProbes(engine, feature.process_key, probes) : null;
+    const waitingOn = unmet ? blockedOnOf(unmet) : null;
     const { children, child, delegating, terminalBasis, rolledStatus, terminal } = await featureRollup(data, engine, feature);
     const topStatus = rolledStatus ?? status;
     // Stage derives from the SAME rolled-up basis as `terminal` (a lagging feature row must not read
@@ -327,11 +376,12 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
         autoMerge: feature.auto_merge === 1,
         humanApproval: feature.human_approval === 1,
         // Redacted display strings only (never the raw probe: a target can carry credentials).
-        blockedOn: blockedOnOf(probes),
+        blockedOn,
         maxRounds: child?.settings.maxRounds ?? null,
         autoResolveEscalations: feature.auto_resolve_escalations === 1,
         hasCustomInstructions: typeof feature.custom_instructions === "string" && feature.custom_instructions !== "",
       },
+      waitingOn,
       processInstanceKey: feature.process_key ?? null,
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
@@ -377,6 +427,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
         blockedOn: gated ? [{ waitGate: plan.wait_gate, label: gateLabel }] : null,
         autoResolveEscalations: plan.auto_resolve_escalations === 1,
       },
+      waitingOn: gated && gateLabel ? [gateLabel] : null,
       processInstanceKey: plan.process_key ?? null,
       processInstanceKeys: plan.process_key ? [plan.process_key] : [],
       activeWorker: null,
@@ -408,6 +459,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       terminal,
       stage: d.phase ?? status,
       settings: { ...emptySettings(), autoResolveEscalations: d.autoResolveEscalations },
+      waitingOn: null,
       processInstanceKey: d.processKey,
       processInstanceKeys: d.processKey ? [d.processKey] : [],
       activeWorker: null,

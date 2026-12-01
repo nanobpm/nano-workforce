@@ -474,27 +474,29 @@ test("S5 P7: an already-published capability keeps the gate GREEN even after the
   assertEquals(res.bind?.resolvedArtifact, `${PKG}@1.4.0`);
 });
 
-test("S5 P7: a still-gated dependent past its bounded timeout reads 'escalated', never 'waiting forever'", () => {
+test("S5 P7: a still-gated dependent past its bounded timeout stays visibly 'waiting' (re-parked, issue #1147), naming its producer", () => {
   const start = "2026-01-01T00:00:00.000Z";
   const plan: WaitGateLifecycle = { status: "planning", current_wave: null, bound_artifacts: null, created_at: start };
   const got = deriveWaitGate([workedEdge], plan, {
     nowMs: Date.parse(start) + 48 * 60 * 60 * 1000, // well past the default 30m bound
   });
-  assertEquals(got.wait_gate, "escalated", "a stranded gate surfaces as escalated, not an eternal wait");
-  assert(got.wait_gate_label?.includes(PRODUCER), "the escalation still names the blocking producer");
+  assertEquals(got.wait_gate, "waiting", "the preflight re-parks past its bound — no phantom escalation");
+  assert(got.wait_gate_label?.includes("parked over"), "says how long it has been parked, not a silent stall");
+  assert(got.wait_gate_label?.includes(PRODUCER), "still names the blocking producer");
 });
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 // S5 P8 — the operator projection (S4) shows a parked dependent as "waiting on #N", and shows the
 // bound version once resolved.
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-test("S5 P8: a parked dependent projects 'waiting on <producer> @ <package>' with a live escalation deadline", () => {
+test("S5 P8: a parked dependent projects 'waiting on <producer> @ <package>' with its re-check cadence", () => {
   const start = "2026-01-01T00:00:00.000Z";
   const plan: WaitGateLifecycle = { status: "planning", current_wave: null, bound_artifacts: null, created_at: start };
   const got = deriveWaitGate([workedEdge], plan, { nowMs: Date.parse(start) + 1000 });
   assertEquals(got.wait_gate, "waiting");
   assert(got.wait_gate_label?.includes(`${PRODUCER} @ ${PKG}`), "names the producer#N @ package it is blocked on");
-  assert(got.wait_gate_label?.includes("escalates by"), "shows the bounded escalation deadline, not a silent stall");
+  assert(got.wait_gate_label?.includes("re-checks every"), "shows the re-check cadence, not a silent stall");
+  assert(!got.wait_gate_label?.includes("escalat"), "advertises no escalation the re-parking preflight never performs");
 });
 
 test("S5 P8: once resolved, the dependent projects 'ready' with the exact bound pkg@version", () => {
