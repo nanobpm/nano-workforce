@@ -486,5 +486,8 @@ export function commitsReferenceIssue(messages: readonly string[] | undefined, n
   if (!messages) return false;
   const want = repo.trim().toLowerCase();
   const re = new RegExp(`(?<![\\w/.#-])(?:([\\w.-]+/[\\w.-]+))?#${n}(?!\\d)`, "g");
-  return messages.some((m) => [...m.matchAll(re)].some((hit) => hit[1] === undefined || hit[1].toLowerCase() === want));
+  // Blank out every URL span first: a `#<n>` inside a URL (fragment or query, e.g. `?q=#12`) is not
+  // an issue reference, so a URL-only message is never ownership evidence (#1144 review).
+  const url = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]*/gi;
+  return messages.some((m) => [...m.replace(url, " ").matchAll(re)].some((hit) => hit[1] === undefined || hit[1].toLowerCase() === want));
 }

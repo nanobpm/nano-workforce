@@ -737,6 +737,11 @@ test("commitsReferenceIssue (#1143): ownership evidence is keyed by owner/repo +
   assertEquals(commitsReferenceIssue(["Closes Owner/Repo#12"], 12, "owner/repo"), true);
   assertEquals(commitsReferenceIssue(["other/repo#12 and also #12"], 12, "owner/repo"), true);
   assertEquals(commitsReferenceIssue(["see https://x/other/repo#12"], 12, "owner/repo"), false);
+  // URL spans are never issue references, even in a query string (bare or qualified).
+  assertEquals(commitsReferenceIssue(["see https://example.com/?q=#12"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["see https://example.com/search?q=owner/repo#12"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["see <http://example.com/x=#12>"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["see https://example.com/?q=1 then fixes #12"], 12, "owner/repo"), true);
 });
 
 test("reconcileImplement (#1143): a branch whose commits only reference ANOTHER repo's #N is not adopted", async () => {
