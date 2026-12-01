@@ -1687,3 +1687,90 @@ test("#1135 autoAcceptIssueKeys: a case-variant linked ref never replaces the li
     ["Org/Repo#12"],
   );
 });
+
+// ── Closer look: agent answers first, one re-review, then a human (issue #1145) ──────────────
+function memoryCloserLookStore() {
+  const rows = new Map<string, any>();
+  return { rows, store: { read: (k: string) => rows.get(k) ?? null, write: (k: string, s: any) => rows.set(k, s), clear: (k: string) => rows.delete(k) } };
+}
+
+async function closerLookGate(view: { body: () => string; commit: () => string; head: () => string }, mem: ReturnType<typeof memoryCloserLookStore>, requested: string[]) {
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  return makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: view.body(), commitId: view.commit() }),
+    readHeadSha: async () => view.head(),
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    requestReview: async (repo, n) => {
+      requested.push(`${repo}#${n}`);
+    },
+  });
+}
+const CLEAN_REVIEW = "## Pull request overview\n\nLooks good.";
+const JOB = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any;
+
+test("converge-gate #1145: closer-look → agent round → re-review → clean verdict → converges", async () => {
+  let body = CLOSER_LOOK;
+  const mem = memoryCloserLookStore();
+  const requested: string[] = [];
+  const gate = await closerLookGate({ body: () => body, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem, requested);
+  // 1. Agent round: recoverable (ack-only) block carrying the closer-look brief into the round prompt.
+  const first = await gate(JOB, {} as any);
+  assertEquals([first.convergeBlocked, first.convergeAckOnly, first.reviewStale], [true, true, false]);
+  assertStringIncludes(first.operatorFeedbackBrief ?? "", "Needs a closer look");
+  assertEquals(requested, []);
+  // 2. The agent answered with evidence (no push): re-request the review once and wait for it.
+  const second = await gate(JOB, {} as any);
+  assertEquals([second.convergeBlocked, second.reviewStale], [false, true]);
+  assertEquals(typeof second.reviewWaitCutoff, "string");
+  assertEquals(requested, ["o/r#1"]);
+  // 3. The fresh verdict is clean: converge, and the sequence state is cleared.
+  body = CLEAN_REVIEW;
+  const third = await gate(JOB, {} as any);
+  assertEquals([third.convergeBlocked, third.reviewStale], [false, false]);
+  assertEquals(mem.rows.size, 0);
+});
+
+test("converge-gate #1145: closer-look again after the re-review → exactly one human escalation", async () => {
+  const mem = memoryCloserLookStore();
+  const requested: string[] = [];
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem, requested);
+  assertEquals((await gate(JOB, {} as any)).convergeAckOnly, true); // agent round
+  assertEquals((await gate(JOB, {} as any)).reviewStale, true); // re-review
+  const esc = await gate(JOB, {} as any);
+  assertEquals([esc.convergeBlocked, esc.convergeAckOnly, esc.reviewStale], [true, false, false]);
+  assertStringIncludes(esc.convergeBlockReason ?? "", "Do NOT dispatch a fix round");
+  // Never a second re-review or agent round on the same head.
+  const again = await gate(JOB, {} as any);
+  assertEquals([again.convergeAckOnly, again.reviewStale], [false, false]);
+  assertEquals(requested, ["o/r#1"]);
+});
+
+test("converge-gate #1145: an agent push answers the verdict — a closer-look on the new head escalates without a second re-review", async () => {
+  const NEW = "99de21c0aaaabbbbccccddddeeeeffff00001111";
+  let head = ASSESS_HEAD;
+  const mem = memoryCloserLookStore();
+  const requested: string[] = [];
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => head, head: () => head }, mem, requested);
+  assertEquals((await gate(JOB, {} as any)).convergeAckOnly, true);
+  head = NEW;
+  const esc = await gate(JOB, {} as any);
+  assertEquals([esc.convergeBlocked, esc.convergeAckOnly], [true, false]);
+  assertStringIncludes(esc.convergeBlockReason ?? "", "nano-assessment: accept 99de21c");
+  assertEquals(requested, []);
+});
+
+test("converge-gate #1145: the nano-assessment accept escape hatch still clears the verdict before any agent round", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    closerLook: () => mem.store,
+  });
+  assertEquals((await gate(JOB, {} as any)).convergeBlocked, false);
+  assertEquals(mem.rows.size, 0);
+});

@@ -60,6 +60,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
+import { CLOSER_LOOK_BRIEF, type CloserLookStore, dbCloserLookStore, nextCloserLookStep } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
@@ -77,6 +78,7 @@ import {
   parseSuppressedAdvisories,
   type ReviewThread,
   reconcileReviewOpenFindings,
+  requestCopilotReview,
   requiredChecksVerdict,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
@@ -187,6 +189,12 @@ export function makeHandler(deps: {
   /** Opt-in auto-accept of a residual "Needs a closer look" verdict (issue #1133). Returns null when
    * auto-accept is OFF for this PR. Omitted ⇒ off (unit fixtures); the bound handler wires the real one. */
   autoAccept?: AutoAcceptRunner;
+  /** The per-PR closer-look sequence state (issue #1145: agent round → one re-review → human).
+   * Omitted ⇒ no sequence, straight to the human assessment (unit fixtures); the bound handler wires
+   * the DB-backed store. */
+  closerLook?: (app: Parameters<AppJobHandler<In, Out>>[1]) => CloserLookStore;
+  /** Re-request the Copilot review on the PR (issue #1145 re-review step). Best-effort. */
+  requestReview?: (repo: string, prNumber: number) => Promise<unknown>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -275,12 +283,43 @@ export function makeHandler(deps: {
       // assessment question (escalates to a human, never the ack-only auto-retry path).
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(() => null) : null;
+        const accepted = comments !== null && isAssessmentAccepted(comments, headSha);
+        // AGENT FIRST, ONE RE-REVIEW, THEN HUMAN (issue #1145): before the human assessment, the round
+        // agent answers the verdict (fix or evidence comment), then the review is re-requested once.
+        const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
+        const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+        const step = store ? nextCloserLookStep(store.read(closerKey), headSha) : "escalate";
+        if (store && step === "agent-round") {
+          store.write(closerKey, { phase: "agent-round", head: headSha });
+          const verdict = reviewVerdictExcerpt(review.body);
+          return {
+            convergeBlocked: true,
+            convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
+              repo: ghRepo,
+              prNumber: ghNumber,
+              head: headSha,
+              verdict,
+              channel: "comment",
+            })} The round agent is answering the verdict first (fix or evidence), then the review is re-requested once.`,
+            // Recoverable: re-enters the review-round agent (bounded by ackRetryMax) with the brief.
+            convergeAckOnly: true,
+            reviewStale: false,
+            operatorFeedbackBrief: CLOSER_LOOK_BRIEF,
+          };
+        }
+        if (store && step === "re-review") {
+          const cutoff = new Date().toISOString();
+          store.write(closerKey, { phase: "re-review", head: headSha });
+          if (deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
+          // Park on the review wait: only a review submitted after the cutoff releases it.
+          return { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: cutoff, operatorFeedbackBrief: "" };
+        }
         // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
         // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
         // must still escalate (security / divergence / failing check / scoped-in). Off by default.
         let autoNote = "";
         let autoAccepted = false;
-        if (!(comments !== null && isAssessmentAccepted(comments, headSha)) && deps.autoAccept) {
+        if (!accepted && deps.autoAccept) {
           try {
             const outcome = await deps.autoAccept(app, {
               prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
@@ -296,7 +335,7 @@ export function makeHandler(deps: {
             autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
           }
         }
-        if (autoAccepted || (comments !== null && isAssessmentAccepted(comments, headSha))) {
+        if (autoAccepted || accepted) {
           // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
           // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
           if (!autoAccepted) {
@@ -378,6 +417,14 @@ export function makeHandler(deps: {
       return { convergeBlocked: true, convergeBlockReason: unverifiableReason(err), convergeAckOnly: false, reviewStale: false };
     }
 
+    if (!result.convergeBlocked && deps.closerLook) {
+      // A clean pass ends any closer-look sequence, so a later verdict gets the full sequence again.
+      try {
+        deps.closerLook(app).clear(typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`);
+      } catch {
+        // Best-effort.
+      }
+    }
     return {
       convergeBlocked: result.convergeBlocked,
       convergeBlockReason: result.convergeBlockReason,
@@ -541,6 +588,8 @@ export async function autoAcceptWithPolicy(
 
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
+  closerLook: (app) => dbCloserLookStore(app.data),
+  requestReview: (repo, prNumber) => requestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
