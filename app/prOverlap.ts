@@ -85,7 +85,8 @@ export interface PrOverlap {
 
 /** Pure planner: the overlaps between `self` and `others` given each PR's changed files. Each
  * overlapping pair yields BOTH directions. A pair where the would-be follower is already a declared
- * prerequisite of the would-be leader (`existingDeps` holds `"<pr>-><dep>"`) flips the order rather
+ * prerequisite of the would-be leader — directly or transitively, over `existingDeps` (`"<pr>-><dep>"`)
+ * plus the edges this pass adds — flips the order rather; if both orders would cycle, no edge is added
  * than create a cycle. */
 export function planOverlaps(
   self: OverlapCandidate,
@@ -97,6 +98,29 @@ export function planOverlaps(
   if (!selfFiles) return [];
   const mine = significantFiles(selfFiles);
   const out: PrOverlap[] = [];
+  // Dependency graph (`pr -> deps`) over the existing edges PLUS the ones this pass adds, so a
+  // transitive chain (not just the direct reverse edge) can never close into a deadlock.
+  const graph = new Map<string, Set<string>>();
+  const addEdge = (from: string, to: string) => {
+    const s = graph.get(from) ?? new Set<string>();
+    s.add(to);
+    graph.set(from, s);
+  };
+  for (const e of existingDeps) {
+    const i = e.indexOf("->");
+    if (i > 0) addEdge(e.slice(0, i), e.slice(i + 2));
+  }
+  const reaches = (from: string, to: string): boolean => {
+    const seen = new Set<string>();
+    const stack = [from];
+    for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+      if (n === to) return true;
+      if (seen.has(n)) continue;
+      seen.add(n);
+      for (const m of graph.get(n) ?? []) stack.push(m);
+    }
+    return false;
+  };
   for (const o of others) {
     if (o.prKey === self.prKey) continue;
     const theirs = filesByPr.get(o.prKey);
@@ -106,7 +130,11 @@ export function planOverlaps(
     const files = edges[0].files;
     let leader = overlapLeader(self, o);
     let follower = leader === self ? o : self;
-    if (existingDeps.has(`${leader.prKey}->${follower.prKey}`)) [leader, follower] = [follower, leader];
+    // follower -> leader would close a cycle if the leader already (transitively) waits on the follower.
+    if (reaches(leader.prKey, follower.prKey)) [leader, follower] = [follower, leader];
+    // Both orders would cycle: the pair is already serialised by the existing graph — add no edge.
+    if (reaches(leader.prKey, follower.prKey)) continue;
+    addEdge(follower.prKey, leader.prKey);
     out.push({ prKey: follower.prKey, other: leader.prKey, relation: "waits-on", files });
     out.push({ prKey: leader.prKey, other: follower.prKey, relation: "leads", files });
   }
@@ -194,15 +222,28 @@ export async function recordOverlaps(data: DataLayer, overlaps: readonly PrOverl
   }
 }
 
-/** Whether `depKey` is an automatically derived overlap leader of `prKey` that was CLOSED without
- * merging — then it can never land, so the follower must not keep waiting on it. Explicit
- * dependencies are unaffected (this returns false for an edge with no `waits-on` overlap row). */
+/** The leader's tracked row, as far as {@link isOverlapEdgeMoot} needs it. */
+export interface OverlapLeaderRow {
+  status: string;
+  /** The derived (ADR-0065) status — a cancelled run is `abandoned` here while `status` is frozen. */
+  derived_status?: string | null;
+  merge_requested?: number | null;
+}
+
+/** Whether `depKey` is an automatically derived overlap leader of `prKey` that will never land, so
+ * the follower must not keep waiting on it: CLOSED on GitHub without merging, no longer tracked by
+ * nwf, abandoned (`nwf cancel` leaves the PR open), or converged without merge intent (a
+ * converge-only / autoMerge=false run stops there). Explicit dependencies are unaffected (this
+ * returns false for an edge with no `waits-on` overlap row). */
 export async function isOverlapEdgeMoot(
   data: DataLayer,
   prKey: string,
   depKey: string,
   token: string,
-  io: { fetchState?: typeof fetchPrState } = {},
+  io: {
+    fetchState?: typeof fetchPrState;
+    fetchLeader?: (prKey: string) => Promise<OverlapLeaderRow | null>;
+  } = {},
 ): Promise<boolean> {
   let rows: OverlapRow[] = [];
   try {
@@ -213,9 +254,20 @@ export async function isOverlapEdgeMoot(
   if (!rows.some((r) => r.relation === "waits-on")) return false;
   const parsed = parsePr(depKey);
   if (!parsed) return true;
+  const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
+  if (!leader) return true;
+  if (leader.status === "abandoned" || leader.derived_status === "abandoned") return true;
+  if (leader.status === "converged" && !leader.merge_requested) return true;
   const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
   return classifyPrLiveness(st) === "closed";
 }
+
+const defaultFetchLeader =
+  (data: DataLayer) =>
+  async (prKey: string): Promise<OverlapLeaderRow | null> => {
+    const rows = await data.table<OverlapLeaderRow & { pr_key: string }>("pull_requests", "pr_key").find({ pr_key: prKey });
+    return rows[0] ?? null;
+  };
 
 /** The I/O seams {@link detectPrOverlaps} uses (overridable in tests). */
 export interface OverlapIo {

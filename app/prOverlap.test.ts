@@ -135,7 +135,34 @@ test("isOverlapEdgeMoot: a closed overlap leader no longer blocks; an open one o
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   const closed = async () => ({ merged: false, state: "closed" }) as any;
   const open = async () => ({ merged: false, state: "open" }) as any;
-  assertEquals(await isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: closed }), true);
-  assertEquals(await isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: open }), false);
-  assertEquals(await isOverlapEdgeMoot(data, B.prKey, "o/r#9", "", { fetchState: closed }), false);
+  const live = async () => ({ status: "converging" });
+  assertEquals(await isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: closed, fetchLeader: live }), true);
+  assertEquals(await isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: open, fetchLeader: live }), false);
+  assertEquals(await isOverlapEdgeMoot(data, B.prKey, "o/r#9", "", { fetchState: closed, fetchLeader: live }), false);
+});
+
+test("isOverlapEdgeMoot: a leader nwf stopped driving no longer blocks even with its PR still open", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  const open = async () => ({ merged: false, state: "open" }) as any;
+  const moot = (row: any) => isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: open, fetchLeader: async () => row });
+  assertEquals(await moot({ status: "abandoned" }), true);
+  assertEquals(await moot({ status: "waiting_review", derived_status: "abandoned" }), true);
+  assertEquals(await moot({ status: "converged", merge_requested: 0 }), true);
+  assertEquals(await moot(null), true);
+  assertEquals(await moot({ status: "converged", merge_requested: 1 }), false);
+  assertEquals(await moot({ status: "escalated" }), false);
+});
+
+test("planOverlaps: a transitive chain never closes into a dependency cycle", () => {
+  const a = { prKey: "o/r#1", status: "waiting_merge", createdAt: "1" };
+  const c = { prKey: "o/r#3", status: "converging", createdAt: "3" };
+  // A is closer to merging (would lead C), but A -> B -> C already exists, so C -> A would cycle.
+  const files = new Map([[a.prKey, ["src/x.ts"]], [c.prKey, ["src/x.ts"]]]);
+  const out = planOverlaps(c, [a], files, new Set(["o/r#1->o/r#2", "o/r#2->o/r#3"]));
+  // A transitively waits on C, so C must lead (flip), never C -> A.
+  assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: a.prKey, other: c.prKey, relation: "waits-on", files: ["src/x.ts"] });
+  // Both orders cyclic → no edge.
+  assertEquals(planOverlaps(c, [a], files, new Set(["o/r#1->o/r#3", "o/r#3->o/r#1"])), []);
 });

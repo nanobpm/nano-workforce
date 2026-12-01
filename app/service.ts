@@ -3027,7 +3027,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         for (const d of depRows) {
           if (await isDepMerged(data, d.depends_on_key, token)) continue;
           // An automatically derived overlap leader closed without merging can never land (#1134).
-          if (await isOverlapEdgeMoot(data, prKey, d.depends_on_key, token)) continue;
+          if (
+            await isOverlapEdgeMoot(data, prKey, d.depends_on_key, token, {
+              fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
+            })
+          )
+            continue;
           return false;
         }
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
