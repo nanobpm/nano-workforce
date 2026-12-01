@@ -21,7 +21,8 @@ import { startFeature } from "./feature.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
-import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
+import { parsePr } from "./prParse.ts";
+import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
 
 /** Upper bound on the opt-in round threshold (mirrors the convergence `maxRounds` clamp). */
@@ -168,6 +169,9 @@ export function classifyResidualFindings(input: {
 }
 
 /** Pure: the follow-up issue filed for an auto-accepted head. Quotes the findings verbatim + the head sha. */
+/** The generated follow-up title's fixed prefix (also a provenance check on adoption). */
+export const FOLLOW_UP_TITLE_PREFIX = "Follow-up: residual review findings from ";
+
 export function followUpIssue(args: { prKey: string; prUrl: string; head: string; round: number; findings: string }): {
   title: string;
   body: string;
@@ -179,7 +183,7 @@ export function followUpIssue(args: { prKey: string; prUrl: string; head: string
     .map((l) => `> ${l}`)
     .join("\n");
   return {
-    title: `Follow-up: residual review findings from ${args.prKey} (${sha7})`,
+    title: `${FOLLOW_UP_TITLE_PREFIX}${args.prKey} (${sha7})`,
     body:
       `${followUpMarker(args.prKey, args.head)}\n` +
       `Residual review findings auto-accepted on ${args.prUrl} after ${args.round} assessment round(s) ` +
@@ -285,6 +289,40 @@ export interface AutoAcceptGithub {
    *  EVERY issue created/updated at or after `since` (the decision row's creation — a follow-up can't
    *  predate it). Must THROW when absence cannot be established (read failure or page cap). */
   findIssueByMarker(repo: string, marker: string, since: string): Promise<{ number: number; url: string } | null>;
+  /** Rewrite a reused follow-up's body so it quotes the findings actually being accepted. */
+  updateIssueBody(repo: string, number: number, body: string): Promise<void>;
+}
+
+/** Pure: may a listed issue be adopted as this (PR, head)'s follow-up? It must carry the marker, be
+ *  authored by a trusted (owner/member/collaborator, non-bot) login, and bear the generated title. */
+export function isAdoptableFollowUp(
+  issue: { body: string; title?: string; author?: string; authorAssociation?: string },
+  marker: string,
+): boolean {
+  return (
+    issue.body.includes(marker) &&
+    (issue.title ?? "").startsWith(FOLLOW_UP_TITLE_PREFIX) &&
+    isTrustedAuthor(issue.authorAssociation, issue.author)
+  );
+}
+
+/** Pure: the issue number out of a stored `owner/repo#N` follow-up key (null when unparseable). */
+export function followUpNumber(key: string | null | undefined): number | null {
+  return parsePr(key)?.number ?? null;
+}
+
+/** Reconcile a PENDING acceptance whose `nano-assessment: accept` comment is already on the PR (the
+ *  comment landed but its response was lost, or the worker died before stamping it): stamp
+ *  `comment_posted = 1` so the post-merge follow-up dispatch sees the decision as applied. Only an
+ *  accept row that already carries its follow-up is stamped. */
+export function reconcileAcceptCommentPosted(data: DataLayer, prKey: string, head: string): void {
+  data
+    .source()
+    .db.run(
+      "UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept' " +
+        "AND followup_url IS NOT NULL AND comment_posted != 1",
+      [prKey, head],
+    );
 }
 
 /** Pages (100 issues each) the follow-up marker scan drains before failing closed. */
@@ -303,10 +341,14 @@ export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
     comment: async (repo, number, body) => {
       await gh.comment(repo, number, body);
     },
+    updateIssueBody: (repo, number, body) => gh.updateIssueBody(repo, number, body),
     async findIssueByMarker(repo, marker, since) {
       for (let page = 1; page <= MARKER_SCAN_PAGE_CAP; page++) {
         const { issues, more } = await gh.listIssuesSincePage(repo, since, page);
-        const hit = issues.find((i) => i.body.includes(marker));
+        // Provenance: marker possession is NOT authorisation — anyone who can open an issue can paste
+        // the marker. Only an issue filed by a trusted author (the operator credentials that file the
+        // follow-up are a repo owner/member/collaborator) carrying the generated title is adopted.
+        const hit = issues.find((i) => isAdoptableFollowUp(i, marker));
         if (hit) return { number: hit.number, url: hit.url };
         if (!more) return null;
       }
@@ -369,20 +411,21 @@ export async function applyAutoAccept(
 
   let row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
   let followUpUrl = row?.followup_url ?? null;
+  const round = typeof ctx.round === "number" ? ctx.round : ctx.afterRounds;
+  const issue = followUpIssue({
+    prKey: ctx.prKey,
+    prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+    head: ctx.head,
+    round,
+    findings: ctx.findings,
+  });
   if (followUpUrl === null) {
-    const round = typeof ctx.round === "number" ? ctx.round : ctx.afterRounds;
-    const issue = followUpIssue({
-      prKey: ctx.prKey,
-      prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
-      head: ctx.head,
-      round,
-      findings: ctx.findings,
-    });
     // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
     // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
     // the job retries) instead of risking a second follow-up.
-    const made =
-      (await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head), markerScanSince(row?.created_at))) ?? (await github.createIssue(ctx.repo, issue));
+    const found = await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head), markerScanSince(row?.created_at));
+    // A reused issue may quote an earlier delivery's findings — bring it up to date (below).
+    const made = found ?? (await github.createIssue(ctx.repo, issue));
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
     data
       .source()
@@ -393,6 +436,12 @@ export async function applyAutoAccept(
         ctx.head,
       ]);
     row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+    if (found !== null && row !== null && Number(row.comment_posted) !== 1) await github.updateIssueBody(ctx.repo, found.number, issue.body);
+  } else if (row !== null && Number(row.comment_posted) !== 1) {
+    // A PENDING acceptance re-classified on redelivery may be accepting a DIFFERENT review body on the
+    // same head: reconcile the reused follow-up's quoted findings before the acceptance is posted.
+    const n = followUpNumber(row.followup_issue);
+    if (n !== null) await github.updateIssueBody(ctx.repo, n, issue.body);
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
     await github.comment(

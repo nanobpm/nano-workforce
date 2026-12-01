@@ -54,6 +54,7 @@ import {
   applyAutoAccept,
   defaultAutoAcceptGithub,
   readAutoAcceptPolicy,
+  reconcileAcceptCommentPosted,
   resolveAutoAcceptAfterRounds,
 } from "../../app/autoAccept.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
@@ -292,6 +293,15 @@ export function makeHandler(deps: {
           }
         }
         if (autoAccepted || (comments !== null && isAssessmentAccepted(comments, headSha))) {
+          // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
+          // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
+          if (!autoAccepted) {
+            try {
+              reconcileAcceptCommentPosted(app.data, typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`, headSha);
+            } catch {
+              // No decision table/row (auto-accept never ran): nothing to reconcile.
+            }
+          }
           openFindings = [];
         } else {
           return {
@@ -402,6 +412,11 @@ export function autoAcceptIssueKeys(args: { repo: string; rootRequestKey: string
   return [...out.values()];
 }
 
+/** Pure: the PR check state only when it was read for `head` (else null → unreadable, escalate). */
+export function checkStateForHead<T extends { headRefOid: string | null }>(state: T | null, head: string): T | null {
+  return state !== null && state.headRefOid !== null && state.headRefOid === head ? state : null;
+}
+
 export type AutoAcceptRunner = (
   app: Parameters<AppJobHandler<In, Out>>[1],
   args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
@@ -425,7 +440,10 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   const repoPolicy = runPolicy === null ? (await loadMergeProtocol(args.repo, token)).autoAcceptAfterRounds : undefined;
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, repoPolicy);
   if (afterRounds === null) return null;
-  const state = await fetchPrState(args.repo, args.prNumber, token).catch(() => null);
+  const fetched = await fetchPrState(args.repo, args.prNumber, token).catch(() => null);
+  // The check rollup must belong to the head being accepted: the PR projection's headRefOid can lag a
+  // push, so a green rollup for an OLDER head must not authorise this one — treat it as unreadable.
+  const state = checkStateForHead(fetched, args.head);
   const issueTexts: string[] = [];
   // Fail closed: an unreadable PR meta / issue body / comment list means the scope-in terms are
   // unknown, so the classifier must escalate rather than auto-accept.

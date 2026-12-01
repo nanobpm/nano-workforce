@@ -23,6 +23,10 @@ import {
   resolveAutoAcceptAfterRounds,
   scopedInTerms,
   setAutoAcceptPolicy,
+  followUpMarker,
+  followUpNumber,
+  isAdoptableFollowUp,
+  reconcileAcceptCommentPosted,
 } from "./autoAccept.ts";
 import { isAssessmentAccepted } from "./humanAssessment.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
@@ -132,9 +136,14 @@ test("#1133 follow-up issue quotes the findings verbatim and the head sha; the P
 });
 
 function fakeGithub() {
-  const calls: { issues: { repo: string; title: string; body: string }[]; comments: { repo: string; n: number; body: string }[] } = {
+  const calls: {
+    issues: { repo: string; title: string; body: string }[];
+    comments: { repo: string; n: number; body: string }[];
+    updates: { n: number; body: string }[];
+  } = {
     issues: [],
     comments: [],
+    updates: [],
   };
   const gh: AutoAcceptGithub = {
     async createIssue(repo, issue) {
@@ -143,6 +152,9 @@ function fakeGithub() {
     },
     async comment(repo, n, body) {
       calls.comments.push({ repo, n, body });
+    },
+    async updateIssueBody(_repo, n, body) {
+      calls.updates.push({ n, body });
     },
     async findIssueByMarker(_repo, marker) {
       const i = calls.issues.findIndex((x) => x.body.includes(marker));
@@ -383,4 +395,59 @@ test("#1133 clearAutoAcceptPolicy: a cleared subject falls back to no per-run ov
     await clearAutoAcceptPolicy(data, "o/r#5");
     assertEquals(readAutoAcceptPolicy(data, ["o/r#5"]), null);
   });
+});
+
+test("#1135 isAdoptableFollowUp: marker possession alone never adopts an issue (provenance + title required)", () => {
+  const marker = followUpMarker("o/r#7", HEAD);
+  const good = { body: `${marker}\nx`, title: "Follow-up: residual review findings from o/r#7 (abc)", author: "op", authorAssociation: "OWNER" };
+  assert(isAdoptableFollowUp(good, marker));
+  assert(!isAdoptableFollowUp({ ...good, authorAssociation: "NONE" }, marker), "outsider");
+  assert(!isAdoptableFollowUp({ ...good, authorAssociation: "CONTRIBUTOR" }, marker), "contributor");
+  assert(!isAdoptableFollowUp({ ...good, author: "evil[bot]" }, marker), "bot");
+  assert(!isAdoptableFollowUp({ ...good, author: undefined }, marker), "no author");
+  assert(!isAdoptableFollowUp({ ...good, title: "do something else" }, marker), "foreign title");
+  assert(!isAdoptableFollowUp({ ...good, body: "no marker" }, marker), "no marker");
+});
+
+test("#1135 applyAutoAccept: a pending accept re-classified on a new review body updates the reused follow-up's findings", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    const failingComment: AutoAcceptGithub = {
+      ...gh,
+      async comment() {
+        throw new Error("comment lost");
+      },
+    };
+    await applyAutoAccept(data, failingComment, ctx).catch(() => undefined);
+    assertEquals(calls.issues.length, 1);
+    const newer = `${BENIGN}\nAnother benign wording nit.`;
+    await applyAutoAccept(data, gh, { ...ctx, findings: newer });
+    assertEquals(calls.issues.length, 1, "no second issue");
+    assertEquals(calls.updates.length, 1);
+    assertEquals(calls.updates[0]?.n, 901);
+    assertStringIncludes(calls.updates[0]?.body ?? "", "Another benign wording nit.");
+    // Once the comment is posted the acceptance is final: no further rewrite.
+    await applyAutoAccept(data, gh, { ...ctx, findings: newer });
+    assertEquals(calls.updates.length, 1);
+  });
+});
+
+test("#1135 reconcileAcceptCommentPosted: an acceptance comment already on the PR stamps the pending row", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh } = fakeGithub();
+    const failingComment: AutoAcceptGithub = {
+      ...gh,
+      async comment() {
+        throw new Error("response lost");
+      },
+    };
+    await applyAutoAccept(data, failingComment, ctx).catch(() => undefined);
+    assertEquals(Number(readAutoAcceptDecision(data, "o/r#7", HEAD)?.comment_posted), 0);
+    reconcileAcceptCommentPosted(data, "o/r#7", HEAD);
+    assertEquals(Number(readAutoAcceptDecision(data, "o/r#7", HEAD)?.comment_posted), 1);
+  });
+  assertEquals(followUpNumber("o/r#12"), 12);
+  assertEquals(followUpNumber(null), null);
 });

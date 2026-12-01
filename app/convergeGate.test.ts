@@ -1649,3 +1649,12 @@ test("#1133 autoAcceptIssueKeys: lineage root + closing + Refs/Part of refs form
     [9],
   );
 });
+
+test("#1135 checkStateForHead: a check rollup read for another (or unknown) head is unreadable", async () => {
+  const { checkStateForHead } = await import("../workers/converge-gate/worker.ts");
+  const s = { headRefOid: "aaa", failingChecks: 0 };
+  assertEquals(checkStateForHead(s, "aaa"), s);
+  assertEquals(checkStateForHead(s, "bbb"), null);
+  assertEquals(checkStateForHead({ headRefOid: null, failingChecks: 0 }, "aaa"), null);
+  assertEquals(checkStateForHead(null, "aaa"), null);
+});
