@@ -21,8 +21,8 @@ import { startFeature } from "./feature.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
-import { parsePr } from "./prParse.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
+import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
 
 /** Upper bound on the opt-in round threshold (mirrors the convergence `maxRounds` clamp). */
@@ -204,6 +204,28 @@ export function autoAcceptComment(args: { head: string; followUpUrl: string; rou
   );
 }
 
+// ── Per-key serialization ───────────────────────────────────────────────────────────────────────
+
+const keyLocks = new Map<string, Promise<unknown>>();
+
+/** Run `fn` exclusively per `key` within this process: overlapping callers for the same key queue
+ *  behind each other (a rejection releases the lock for the next caller). Used to serialize the
+ *  read→classify→effects sequence of an acceptance per (PR, head), and policy init with admission. */
+export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = keyLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  keyLocks.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (keyLocks.get(key) === tail) keyLocks.delete(key);
+  }
+}
+
 // ── Persistence ─────────────────────────────────────────────────────────────────────────────────
 
 /** Clear a subject's per-run opt-in (a NEW run admitted without `autoAcceptAfterRounds` must not
@@ -377,6 +399,17 @@ export interface AutoAcceptContext {
  *  `assessment-accepted` merge-audit row the merge backstop honours. Idempotent per (PR, head): a
  *  redelivered job reuses the recorded follow-up instead of filing a second one. */
 export async function applyAutoAccept(
+  data: DataLayer,
+  github: AutoAcceptGithub,
+  ctx: AutoAcceptContext,
+): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
+  // Overlapping deliveries for the same (PR, head) must not both pass the marker lookup and file two
+  // follow-ups: serialize the whole read → classify → effects sequence, re-reading the decision row
+  // after the lock is acquired (the second delivery then sees the first one's issue / posted comment).
+  return withKeyLock(`auto-accept:${ctx.prKey}@${ctx.head}`, () => applyAutoAcceptExclusive(data, github, ctx));
+}
+
+async function applyAutoAcceptExclusive(
   data: DataLayer,
   github: AutoAcceptGithub,
   ctx: AutoAcceptContext,

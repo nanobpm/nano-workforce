@@ -74,12 +74,13 @@ import {
   parseSuppressedAdvisories,
   type ReviewThread,
   reconcileReviewOpenFindings,
+  requiredChecksVerdict,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -417,6 +418,19 @@ export function checkStateForHead<T extends { headRefOid: string | null }>(state
   return state !== null && state.headRefOid !== null && state.headRefOid === head ? state : null;
 }
 
+/** Fold the canonical declared-required-check evaluation (`requiredChecksVerdict`: presence AND each
+ *  check's accepted conclusions) into the failing-check count the classifier gates on. A rollup whose
+ *  required checks are not all satisfied (e.g. a SKIPPED/NEUTRAL `build` under a success-only protocol,
+ *  or an absent/pending required check) is treated as failing; an unreadable protocol is treated as
+ *  unreadable checks (fail closed). */
+export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] }>(state: T | null, protocol: MergeProtocol | null): T | null {
+  if (state === null || protocol === null) return null;
+  if (state.failingChecks !== 0) return state;
+  if (requiredChecksVerdict(state, protocol) === "pass") return state;
+  const names = protocol.requiredChecks.map((c) => c.name);
+  return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };
+}
+
 export type AutoAcceptRunner = (
   app: Parameters<AppJobHandler<In, Out>>[1],
   args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
@@ -437,13 +451,15 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
     prText: meta ? `${meta.title ?? ""}\n${meta.body}` : null,
   });
   const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...issueKeys.map((k) => `${k.repo}#${k.number}`)]);
-  const repoPolicy = runPolicy === null ? (await loadMergeProtocol(args.repo, token)).autoAcceptAfterRounds : undefined;
-  const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, repoPolicy);
+  // The merge protocol is loaded even when a per-run threshold applies: its declared required checks
+  // gate acceptance below. An unreadable protocol with no per-run policy throws (as before).
+  const protocol = runPolicy === null ? await loadMergeProtocol(args.repo, token) : await loadMergeProtocol(args.repo, token).catch(() => null);
+  const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol?.autoAcceptAfterRounds : undefined);
   if (afterRounds === null) return null;
   const fetched = await fetchPrState(args.repo, args.prNumber, token).catch(() => null);
   // The check rollup must belong to the head being accepted: the PR projection's headRefOid can lag a
   // push, so a green rollup for an OLDER head must not authorise this one — treat it as unreadable.
-  const state = checkStateForHead(fetched, args.head);
+  const state = requiredChecksGate(checkStateForHead(fetched, args.head), protocol);
   const issueTexts: string[] = [];
   // Fail closed: an unreadable PR meta / issue body / comment list means the scope-in terms are
   // unknown, so the classifier must escalate rather than auto-accept.

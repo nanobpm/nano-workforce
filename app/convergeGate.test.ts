@@ -1658,3 +1658,23 @@ test("#1135 checkStateForHead: a check rollup read for another (or unknown) head
   assertEquals(checkStateForHead({ headRefOid: null, failingChecks: 0 }, "aaa"), null);
   assertEquals(checkStateForHead(null, "aaa"), null);
 });
+
+test("#1135 requiredChecksGate: auto-accept honours declared required checks (presence + accepted conclusions)", async () => {
+  const { requiredChecksGate } = await import("../workers/converge-gate/worker.ts");
+  const { parseMergeProtocol } = await import("./mergeProtocol.ts");
+  const protocol = parseMergeProtocol({ requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] });
+  assert(protocol.requiredChecks.length === 1, "fixture protocol must declare build");
+  const base = { failingChecks: 0, failingCheckNames: [] as string[], pendingCheckNames: [] as string[] };
+  const skipped = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["SKIPPED"] } };
+  const neutral = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["NEUTRAL"] } };
+  const absent = { ...base, presentCheckNames: [] as string[], checkGateConclusions: {} };
+  const green = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["SUCCESS"] } };
+  for (const s of [skipped, neutral, absent]) {
+    const out = requiredChecksGate(s, protocol);
+    assertEquals([out?.failingChecks, out?.failingCheckNames], [1, ["build"]]);
+  }
+  assertEquals(requiredChecksGate(green, protocol), green);
+  // Unreadable protocol or state → unreadable (fail closed).
+  assertEquals(requiredChecksGate(green, null), null);
+  assertEquals(requiredChecksGate(null, protocol), null);
+});

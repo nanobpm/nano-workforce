@@ -451,3 +451,40 @@ test("#1135 reconcileAcceptCommentPosted: an acceptance comment already on the P
   assertEquals(followUpNumber("o/r#12"), 12);
   assertEquals(followUpNumber(null), null);
 });
+
+test("#1135 applyAutoAccept: OVERLAPPING deliveries for one (PR, head) file ONE follow-up and post ONE comment", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    // Make the marker lookup yield, so both deliveries would pass it before either issue exists.
+    const slow: AutoAcceptGithub = {
+      ...gh,
+      async findIssueByMarker(repo, marker, since) {
+        await new Promise((r) => setTimeout(r, 10));
+        return gh.findIssueByMarker(repo, marker, since);
+      },
+    };
+    const [a, b] = await Promise.all([applyAutoAccept(data, slow, ctx), applyAutoAccept(data, slow, ctx)]);
+    assertEquals([a.decision, b.decision], ["accept", "accept"]);
+    assertEquals(calls.issues.length, 1);
+    assertEquals(calls.comments.length, 1);
+    assertEquals(a.followUpUrl, b.followUpUrl);
+  });
+});
+
+test("#1135 withKeyLock: same-key callers are serialized; a rejection releases the lock", async () => {
+  const { withKeyLock } = await import("./autoAccept.ts");
+  const order: string[] = [];
+  const first = withKeyLock("k", async () => {
+    order.push("a-start");
+    await new Promise((r) => setTimeout(r, 10));
+    order.push("a-end");
+    throw new Error("boom");
+  }).catch(() => "failed");
+  const second = withKeyLock("k", async () => {
+    order.push("b");
+    return "ok";
+  });
+  assertEquals(await Promise.all([first, second]), ["failed", "ok"]);
+  assertEquals(order, ["a-start", "a-end", "b"]);
+});

@@ -14,7 +14,7 @@
 // JSON schema can't express — an unparseable reference is a 400.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
+import { clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -65,8 +65,16 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     app.log.warn("start-convergence rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
   }
-  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-  const result = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions);
+  // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
+  // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
+  const result = await withKeyLock(`auto-accept-policy:${parsed.prKey}`, async () => {
+    if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
+    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions);
+    // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
+    // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
+    if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);
+    return r;
+  });
   app.log.info("convergence loop started", {
     prKey: parsed.prKey,
     alreadyRunning: "alreadyRunning" in result && result.alreadyRunning === true,
@@ -76,10 +84,7 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     autoResolveEscalations,
     hasCustomInstructions: customInstructions != null && customInstructions.trim() !== "",
   });
-  // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
-  // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
   const adopted = "alreadyRunning" in result && result.alreadyRunning === true;
-  if (autoAccept.value === undefined && !adopted) await clearAutoAcceptPolicy(app.data, parsed.prKey);
   if (adopted) {
     return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [ADOPTED_CONVERGENCE_WARNING] } };
   }

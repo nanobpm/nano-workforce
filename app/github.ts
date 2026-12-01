@@ -2252,7 +2252,10 @@ export function classifyBlockedCause(s: PrState): BlockedCause {
  * Degrades safely: with no declared `requiredChecks`, or in token mode where checks can't be
  * enumerated (`failingChecks < 0`, so the per-check lists are empty), it returns `"pass"` and never
  * newly blocks or waits — repos keep exactly today's behaviour. */
-function requiredChecksVerdict(s: PrState, protocol?: MergeProtocol): "blocked" | "waiting" | "pass" {
+export function requiredChecksVerdict(
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  protocol?: MergeProtocol,
+): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
   if (required.length === 0) return "pass";
   // Token mode: the transport can't enumerate checks (`failingChecks === -1`), so the per-check lists
