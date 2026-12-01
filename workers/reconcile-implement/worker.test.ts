@@ -45,7 +45,8 @@ test("wires baseBranch through: a wrong-base open PR is NOT adopted (and the bra
   process.env.GITHUB_TOKEN = "t";
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
   // The only open PR on the head branch targets a different base than the run's pinned `baseBranch`.
-  globalThis.fetch = (async () =>
+  globalThis.fetch = (async (url: string | URL | Request) =>
+    String(url).includes("/git/ref/") ? new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }) :
     new Response(JSON.stringify([{ number: 55, html_url: "https://github.com/owner/repo/pull/55", state: "open", base: { ref: "stale-base" } }]), {
       status: 200,
     })) as typeof fetch;
@@ -70,7 +71,7 @@ test("no open PR on the branch: falls through to escalate (reconciled=false)", a
   const prevFetch = globalThis.fetch;
   process.env.GITHUB_TOKEN = "t";
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
-  globalThis.fetch = (async () => new Response(JSON.stringify([]), { status: 200 })) as typeof fetch;
+  globalThis.fetch = (async (url: string | URL | Request) => String(url).includes("/git/ref/") ? new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }) : new Response(JSON.stringify([]), { status: 200 })) as typeof fetch;
   try {
     const out = await handler(
       { jobKey: "j2", variables: { subjectKey: "owner/repo#7", task: { id: "issue-7" }, status: null, baseBranch: "main" } } as never,
@@ -92,7 +93,7 @@ test("claimed-completion (off-vocabulary status) + no PR → auto-retry once wit
   const prevFetch = globalThis.fetch;
   process.env.GITHUB_TOKEN = "t";
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
-  globalThis.fetch = (async () => new Response(JSON.stringify([]), { status: 200 })) as typeof fetch;
+  globalThis.fetch = (async (url: string | URL | Request) => String(url).includes("/git/ref/") ? new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }) : new Response(JSON.stringify([]), { status: 200 })) as typeof fetch;
   try {
     const out = await handler(
       {
