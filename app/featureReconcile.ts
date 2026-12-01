@@ -70,7 +70,12 @@ export type ComparisonLookup = (
   base: string,
   head: string,
   token: string,
-) => Promise<{ status: "ahead" | "behind" | "identical" | "diverged"; aheadBy: number; behindBy: number } | null>;
+) => Promise<{
+  status: "ahead" | "behind" | "identical" | "diverged";
+  aheadBy: number;
+  behindBy: number;
+  commitMessages?: readonly string[];
+} | null>;
 export type OpenPrLookup = (repo: string, branch: string, token: string) => Promise<HeadPr[] | null>;
 export type PrCreator = (
   repo: string,

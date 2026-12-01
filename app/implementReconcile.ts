@@ -347,6 +347,12 @@ async function reconcileImplementCore(
         return escalate;
       }
       if (!head) continue; // confirmed: nothing pushed on this branch
+      // Ownership (#1142 review): `feat/<task.id>` is only globally unique when the id is `issue-<N>`;
+      // a plan-local id (`t1`) may name another plan's leftover branch. Auto-open ONLY the
+      // deterministic branch of a globally-unique id, and only when its commits reference `#<N>`
+      // (checked in openPrFromAheadBranch). Any other pushed branch escalates unverified.
+      const issueNumber = globallyUniqueIssueNumber(taskId);
+      if (issueNumber === null || branch !== implementCellBranch(taskId)) return escalate;
       const outcome = await openPrFromAheadBranch(
         parsed.repo,
         branch,
@@ -355,6 +361,7 @@ async function reconcileImplementCore(
         token,
         recoveredPrTitle(parsed.prKey, taskId),
         recoveredPrBody(parsed.prKey, branch),
+        issueNumber,
       );
       if (outcome.kind === "created") {
         return {
@@ -433,11 +440,15 @@ export async function openPrFromAheadBranch(
   token: string,
   title: string,
   body: string,
+  requireIssueRef?: number,
 ): Promise<AheadBranchOutcome> {
   try {
     const cmp = await io.compare(repo, base, branch, token);
     if (!cmp) return { kind: "unknown" };
     if (cmp.aheadBy <= 0) return { kind: "notAhead" };
+    // Ownership proof (issue #1138): when required, at least one ahead commit must reference `#<N>`;
+    // unlisted messages or no reference is unverified — never open someone else's commits.
+    if (requireIssueRef !== undefined && !commitsReferenceIssue(cmp.commitMessages, requireIssueRef)) return { kind: "unknown" };
   } catch {
     return { kind: "unknown" };
   }
@@ -449,4 +460,20 @@ export async function openPrFromAheadBranch(
   } catch {
     return { kind: "unknown" };
   }
+}
+
+/** The issue number when `taskId` is the globally-unique `issue-<N>` form (feature runs), else `null`
+ *  — a plan-local id like `t1` does not identify its `feat/<id>` branch across plans (#1142 review). */
+export function globallyUniqueIssueNumber(taskId: string): number | null {
+  const m = /^issue-([1-9]\d*)$/.exec(taskId.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/** Whether any commit message references issue `#<n>` (word-bounded, so `#11` never matches `#1`). */
+export function commitsReferenceIssue(messages: readonly string[] | undefined, n: number): boolean {
+  if (!messages) return false;
+  const re = new RegExp(`#${n}(?!\\d)`);
+  return messages.some((m) => re.test(m));
 }

@@ -139,7 +139,7 @@ test("pushed branch with no PR (crash mid-implementation): opens a draft PR on t
       return new Response(JSON.stringify({ number: 1200, html_url: "https://github.com/owner/repo/pull/1200" }), { status: 201 });
     }
     if (url.includes("/git/ref/")) return new Response(JSON.stringify({ object: { sha: "abc123" } }), { status: 200 });
-    if (url.includes("/compare/")) return new Response(JSON.stringify({ status: "ahead", ahead_by: 2, behind_by: 0 }), { status: 200 });
+    if (url.includes("/compare/")) return new Response(JSON.stringify({ status: "ahead", ahead_by: 2, behind_by: 0, commits: [{ commit: { message: "feat: x (#9)" } }] }), { status: 200 });
     return new Response(JSON.stringify([]), { status: 200 });
   }) as typeof fetch;
   try {

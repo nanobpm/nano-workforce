@@ -2795,6 +2795,9 @@ export interface CommitComparison {
   readonly status: "ahead" | "behind" | "identical" | "diverged";
   readonly aheadBy: number;
   readonly behindBy: number;
+  /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
+   *  Used to tie a recovered branch's commits to its issue (issue #1138). */
+  readonly commitMessages?: readonly string[];
 }
 
 export async function compareCommits(
@@ -2810,7 +2813,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -2829,7 +2832,15 @@ export async function compareCommits(
       }
       return v;
     };
-    return { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const commitMessages = Array.isArray(j.commits)
+      ? j.commits.flatMap((c: unknown) => {
+          const m = c && typeof c === "object" && "commit" in c ? c.commit : undefined;
+          const msg = m && typeof m === "object" && "message" in m ? m.message : undefined;
+          return typeof msg === "string" ? [msg] : [];
+        })
+      : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
     const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"]);

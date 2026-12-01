@@ -8,6 +8,8 @@ import { assertEquals } from "#test-assert";
 import type { HeadPr } from "./github.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
 import {
+  commitsReferenceIssue,
+  globallyUniqueIssueNumber,
   implementCellBranch,
   isKeylessOpened,
   reconcileBranches,
@@ -510,8 +512,9 @@ type Created = { number: number; url: string };
 function deliverIo(
   aheadBy: number | null,
   created: Created | null = { number: 900, url: "u" },
-  opts: { head?: string | null | "throw"; compareThrows?: boolean; createThrows?: boolean } = {},
+  opts: { head?: string | null | "throw"; compareThrows?: boolean; createThrows?: boolean; messages?: string[] } = {},
 ) {
+  const commitMessages = opts.messages ?? ["feat: work (#2186)", "fix: more\n\nRefs #5"];
   const creates: Array<{ head: string; base: string; title: string; draft: boolean }> = [];
   // Default: the branch exists unless the comparison models "absent" (aheadBy === null).
   const head = "head" in opts ? opts.head : aheadBy === null ? null : "sha1";
@@ -524,7 +527,7 @@ function deliverIo(
       },
       compare: async () => {
         if (opts.compareThrows) throw new Error("github 502");
-        return aheadBy === null ? null : { status: "ahead" as const, aheadBy, behindBy: 0 };
+        return aheadBy === null ? null : { status: "ahead" as const, aheadBy, behindBy: 0, commitMessages };
       },
       createPr: async (_r: string, head: string, base: string, title: string, _b: string, draft: boolean) => {
         creates.push({ head, base, title, draft });
@@ -660,7 +663,8 @@ test("reconcileImplement (#1142): an unknown create on the REPORTED branch stops
   assertEquals(res.reconciled, false);
   assertEquals(res.retry, false);
   assertEquals(res.deliveryVerified, false);
-  assertEquals(creates, ["feat/custom"]);
+  // A pushed NON-deterministic branch has unverifiable ownership: escalate before any create.
+  assertEquals(creates, []);
 });
 
 test("reconcileImplement (#1142): an unknown branch read on the REPORTED branch stops recovery before the fallback", async () => {
@@ -680,4 +684,48 @@ test("reconcileImplement (#1142): an unknown branch read on the REPORTED branch 
   );
   assertEquals(res.retry, false);
   assertEquals(reads, ["feat/custom"]);
+});
+
+// #1142 escalation answer (B): auto-open only the deterministic branch of a globally-unique
+// `issue-<N>` id whose commits reference `#<N>`; anything else escalates unverified.
+test("reconcileImplement (#1142): a plan-local id (t1) with a pushed ahead branch escalates unverified — no PR opened", async () => {
+  const d = deliverIo(2, undefined, { messages: ["feat: t1 work (#7)"] });
+  const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main" }, async () => [], "t", d.io);
+  assertEquals(res.reconciled, false);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1142): issue-N branch whose commits reference #N auto-opens", async () => {
+  const d = deliverIo(2, undefined, { messages: ["feat: thing\n\nCloses #77"] });
+  const res = await reconcileImplement({ status: null, subjectKey: "owner/repo#77", taskId: "issue-77", baseBranch: "main" }, async () => [], "t", d.io);
+  assertEquals(res.pr, "owner/repo#900");
+  assertEquals(d.creates.map((c) => c.head), ["feat/issue-77"]);
+});
+
+for (const [name, messages] of [
+  ["commits reference no issue", ["feat: unrelated"]],
+  ["commits reference only a longer number (#770)", ["feat: x (#770)"]],
+  ["compare lists no commits", undefined],
+] as const) {
+  test(`reconcileImplement (#1142): issue-N branch whose ${name} escalates unverified`, async () => {
+    const d = deliverIo(2);
+    const io = { ...d.io, compare: async () => ({ status: "ahead" as const, aheadBy: 2, behindBy: 0, commitMessages: messages }) };
+    const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#77", taskId: "issue-77", baseBranch: "main" }, async () => [], "t", io);
+    assertEquals(res.reconciled, false);
+    assertEquals(res.retry, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+test("globallyUniqueIssueNumber / commitsReferenceIssue", () => {
+  assertEquals(globallyUniqueIssueNumber("issue-12"), 12);
+  assertEquals(globallyUniqueIssueNumber("t1"), null);
+  assertEquals(globallyUniqueIssueNumber("issue-0"), null);
+  assertEquals(globallyUniqueIssueNumber("issue-12a"), null);
+  assertEquals(commitsReferenceIssue(["x #12"], 12), true);
+  assertEquals(commitsReferenceIssue(["x #123"], 12), false);
+  assertEquals(commitsReferenceIssue(undefined, 12), false);
 });
