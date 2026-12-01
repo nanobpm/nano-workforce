@@ -569,3 +569,37 @@ test("a feature/epic tie is decided by the newest launch (process key), not the 
   const body = ((await handler(input("o/r#5"), memApp({ feature_runs: [restarted], plans: [epic] }, PKS))) as Row).body;
   assertEquals(body.kind, "feature");
 });
+
+test("issue #1147: unmet probes are read per active child scope, not via a paged process-wide search", async () => {
+  const mk = (i: number) => ({ kind: "command", target: issueStateCommand("o/a", i), match: { stdoutIncludes: "closed" } });
+  const all = Array.from({ length: 150 }, (_, i) => mk(i + 1));
+  const vars = [
+    { name: "readinessProbes", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify(all) },
+    ...all.map((p, i) => ({ name: "probe", processInstanceKey: "proc-f", scopeKey: `c${i}`, value: JSON.stringify(p) })),
+  ];
+  const app = memApp({ feature_runs: [feature()] }, PKS, vars, [
+    { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "c149" },
+  ]);
+  // A process-wide search paged at 100 would never see child c149's probe.
+  const real = app.engine.searchVariables.bind(app.engine);
+  // biome-ignore lint/plugin: test double narrowing
+  (app.engine as unknown as { searchVariables: (q: Record<string, unknown>) => Promise<unknown[]> }).searchVariables = async (q) =>
+    // biome-ignore lint/plugin: test double narrowing
+    ((await real(q as never)) as unknown[]).slice(0, 100);
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.waitingOn, ["o/a#150"]);
+});
+
+test("issue #1147: a full page of active preflight children is incomplete — report the full list", async () => {
+  const mk = (i: number) => ({ kind: "command", target: issueStateCommand("o/a", i), match: { stdoutIncludes: "closed" } });
+  const all = Array.from({ length: 101 }, (_, i) => mk(i + 1));
+  const els = Array.from({ length: 100 }, (_, i) => ({ processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: `c${i}` }));
+  const app = memApp(
+    { feature_runs: [feature()] },
+    PKS,
+    [{ name: "readinessProbes", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify(all) }],
+    els,
+  );
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.waitingOn.length, 101);
+});

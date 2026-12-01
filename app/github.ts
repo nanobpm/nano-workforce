@@ -1209,16 +1209,27 @@ export async function fetchIssueTitle(
 /** Best-effort read of an issue's body (issue #1133: the auto-accept classifier reads the run's issue
  * for explicit `nano-scope-in:` lines). Null on any failure — the caller treats a missing body as "no
  * scope-in terms", and the classifier still fails closed on every other category. */
-export async function fetchIssueBody(repo: string, number: number | string, token: string): Promise<string | null> {
+/** Deadline for {@link fetchIssueBody}: it is awaited inside `pollOnce` (auto-accept), so a hung read
+ * must not stall the self-scheduling poll loop. Bounds BOTH transports — the `gh` child is killed, and
+ * the REST signal aborts the request AND its body consumption. */
+export const ISSUE_BODY_TIMEOUT_MS = 15_000;
+
+export async function fetchIssueBody(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<string | null> {
   try {
     if (await useGh()) {
-      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "body"]);
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "body"], { timeoutMs });
       const j: unknown = JSON.parse(out);
       return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
     }
     if (!token) return null;
     const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) return null;
     const j: unknown = await r.json();

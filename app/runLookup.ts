@@ -109,6 +109,9 @@ async function readRootVar(engine: Engine | undefined, processKey: string | null
 /** The feature preflight subprocess (feature.bpmn) a gated run parks in until every readiness probe is green. */
 const FEATURE_PREFLIGHT_ELEMENT = "readiness-preflight";
 
+/** The engine search page size: a result this long may be truncated. */
+const ENGINE_SEARCH_PAGE = 100;
+
 /** The probes a feature parked in its readiness preflight is STILL waiting on, or null when it is not
  *  parked (best-effort: null when the engine cannot answer). The preflight is a multi-instance
  *  subprocess with one child per probe (`inputElement="probe"`); a child whose probe went green has
@@ -118,16 +121,24 @@ async function unmetPreflightProbes(engine: Engine | undefined, processKey: stri
   if (!engine?.searchElementInstances || !processKey || !Array.isArray(probes)) return null;
   try {
     const rows = await engine.searchElementInstances({ processInstanceKey: processKey, elementId: FEATURE_PREFLIGHT_ELEMENT, state: "ACTIVE" });
-    const active = new Set(rows.filter((r) => r.elementId === FEATURE_PREFLIGHT_ELEMENT).map((r) => String(r.elementInstanceKey)));
-    if (active.size === 0) return null;
-    const scoped = await engine.searchVariables({ processInstanceKey: processKey, name: "probe" }).catch(() => []);
+    // A full page may be truncated: we cannot prove which probes are unmet, so report the full list.
+    if (rows.length >= ENGINE_SEARCH_PAGE) return probes;
+    const active = [...new Set(rows.filter((r) => r.elementId === FEATURE_PREFLIGHT_ELEMENT).map((r) => String(r.elementInstanceKey)))];
+    if (active.length === 0) return null;
+    // Read each active child's OWN `probe` by scopeKey (never a process-wide search, which pages at 100
+    // and would silently drop still-blocking probes). Any unreadable child makes the observation
+    // incomplete → fall back to the full configured list rather than under-report. (The MI body shares
+    // the element id but carries no `probe`, so a scope without one is skipped, not treated as unread.)
     const unmet: unknown[] = [];
-    for (const v of scoped) {
-      if (v.name !== "probe" || !active.has(String(v.scopeKey))) continue;
+    for (const scopeKey of active) {
+      const vars = await engine.searchVariables({ processInstanceKey: processKey, scopeKey, name: "probe" }).catch(() => null);
+      if (vars === null) return probes;
+      const row = vars.find((v) => v.name === "probe" && String(v.scopeKey) === scopeKey);
+      if (!row) continue;
       try {
-        unmet.push(JSON.parse(v.value));
+        unmet.push(JSON.parse(row.value));
       } catch {
-        // an unreadable probe variable is skipped; the full-list fallback below still applies
+        return probes;
       }
     }
     return unmet.length > 0 ? unmet : probes;
