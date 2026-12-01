@@ -1678,3 +1678,12 @@ test("#1135 requiredChecksGate: auto-accept honours declared required checks (pr
   assertEquals(requiredChecksGate(green, null), null);
   assertEquals(requiredChecksGate(null, protocol), null);
 });
+
+test("#1135 autoAcceptIssueKeys: a case-variant linked ref never replaces the lineage root's spelling", async () => {
+  const { autoAcceptIssueKeys } = await import("../workers/converge-gate/worker.ts");
+  const keys = autoAcceptIssueKeys({ repo: "org/repo", rootRequestKey: "Org/Repo#12", prText: "feat: x\nRefs #12" });
+  assertEquals(
+    keys.map((k) => `${k.repo}#${k.number}`),
+    ["Org/Repo#12"],
+  );
+});

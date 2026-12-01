@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS auto_accept_decisions (
   dispatch_attempts INTEGER NOT NULL DEFAULT 0, -- failed follow-up start attempts
   dispatch_error TEXT,            -- last start error (kept for visibility; the row keeps retrying with backoff)
   dispatch_last_attempt_at TEXT,  -- when the last failed start happened (drives the retry backoff)
+  dispatch_claimed_at TEXT,       -- set just before a start attempt; recovery recognises a run launched since (replay-safe)
   created_at     TEXT NOT NULL,
   PRIMARY KEY (pr_key, head_sha)
 );

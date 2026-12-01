@@ -670,3 +670,109 @@ test("#1133 loadMergeProtocolStrict: a malformed or unparseable descriptor is nu
   const ok = await at(md(JSON.stringify({ requiredChecks: ["build", { name: "lint", acceptedConclusions: ["success", "skipped"] }] })), "AGENTS.md");
   assertEquals(ok?.requiredChecks.map((c) => c.name), ["build", "lint"]);
 });
+
+test("#1135 readAutoAcceptPolicy: a subject key matches regardless of owner/repo case", async () => {
+  await withData(async (data) => {
+    setAutoAcceptPolicy(data, "Org/Repo#12", 0);
+    assertEquals(readAutoAcceptPolicy(data, ["org/repo#12"]), 0);
+  });
+});
+
+test("#1135 loadMergeProtocolStrict: a FAILED AGENTS.md read never falls back to the weaker merge-protocol.json", async () => {
+  const json = JSON.stringify({ requiredChecks: ["lint"] });
+  const got = await loadMergeProtocolStrict("o/r", "", async (_r, p) => {
+    if (p === "AGENTS.md") throw new Error("HTTP 502");
+    return json;
+  });
+  assertEquals(got, null);
+  // A CONFIRMED-absent AGENTS.md (null) still falls back to the json descriptor.
+  const ok = await loadMergeProtocolStrict("o/r", "", async (_r, p) => (p === "AGENTS.md" ? null : json));
+  assertEquals(ok?.requiredChecks.map((c) => c.name), ["lint"]);
+});
+
+test("#1135 isNotFoundMessage: only a gh 404 counts as confirmed absence", async () => {
+  const { isNotFoundMessage } = await import("./github.ts");
+  assertEquals(isNotFoundMessage("gh: Not Found (HTTP 404)"), true);
+  assertEquals(isNotFoundMessage("gh: Server Error (HTTP 502)"), false);
+  assertEquals(isNotFoundMessage("error connecting to api.github.com"), false);
+});
+
+test("#1135 unreadable-policy escalate cannot overwrite an in-flight acceptance (same per-head lock)", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh } = fakeGithub();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const slow: AutoAcceptGithub = {
+      ...gh,
+      async comment(repo, n, body) {
+        await gate;
+        await gh.comment(repo, n, body);
+      },
+    };
+    const first = applyAutoAccept(data, slow, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    const second = autoAcceptWithPolicy(
+      // biome-ignore lint/plugin: minimal job-context stub — only `data` is read on this path
+      { data } as unknown as Parameters<typeof autoAcceptWithPolicy>[0],
+      { prKey: "o/r#7", repo: "o/r", prNumber: 7, head: HEAD, round: 9, reviewBody: BENIGN },
+      { token: "", meta: null, issueKeys: [], runPolicy: 1, protocol: null },
+    );
+    release();
+    await first;
+    await second;
+    const row = readAutoAcceptDecision(data, "o/r#7", HEAD);
+    assertEquals([row?.decision, Number(row?.comment_posted)], ["accept", 1]);
+  });
+});
+
+test("#1135 follow-up dispatch is replay-safe: a lost dispatched_at stamp never relaunches a launched run", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    let starts = 0;
+    let launched = false;
+    const deps = {
+      async start() {
+        starts++;
+        launched = true;
+        throw new Error("host died before the stamp");
+      },
+      async launchedSince() {
+        return launched;
+      },
+      log: () => undefined,
+    };
+    const t = Date.parse("2026-01-01T00:00:00Z");
+    assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t)), 0);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t + 3_600_000)), 1);
+    assertEquals(starts, 1);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps, new Date(t + 7_200_000)), 0);
+  });
+});
+
+test("#1135 follow-up dispatch: a review-only PR left at converged dispatches once GitHub reports it merged", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data, "converged");
+    await applyAutoAccept(data, gh, ctx);
+    let merged = false;
+    const started: string[] = [];
+    const deps = {
+      async start(ref: string) {
+        started.push(ref);
+      },
+      async isMerged() {
+        return merged;
+      },
+    };
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    merged = true;
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 1);
+    assertEquals(started, ["o/r#901"]);
+  });
+});

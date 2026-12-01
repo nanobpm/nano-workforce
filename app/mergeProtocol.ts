@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchRepoFile, isMergifyQueueCheck } from "./github.ts";
+import { fetchRepoFile, fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -244,13 +244,16 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
 export async function loadMergeProtocolStrict(
   repo: string,
   token: string,
-  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFile,
+  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
 ): Promise<MergeProtocol | null> {
   try {
-    const agents = await fetchFile(repo, "AGENTS.md", token).catch(() => null);
+    // `fetchFile` returns null ONLY for a confirmed-absent file and throws on any read failure. A
+    // failed AGENTS.md read must NOT fall through to the weaker `.github/merge-protocol.json`: the
+    // fallback is consulted only when AGENTS.md is confirmed missing or read without a protocol block.
+    const agents = await fetchFile(repo, "AGENTS.md", token);
     const block = agents ? extractProtocolBlock(agents) : null;
     if (block !== null) return parseMergeProtocolStrict(parseJsonLoose(block));
-    const json = await fetchFile(repo, ".github/merge-protocol.json", token).catch(() => null);
+    const json = await fetchFile(repo, ".github/merge-protocol.json", token);
     return json !== null ? parseMergeProtocolStrict(parseJsonLoose(json)) : null;
   } catch {
     return null;

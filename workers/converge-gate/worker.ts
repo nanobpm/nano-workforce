@@ -52,11 +52,13 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import {
   applyAutoAccept,
+  autoAcceptLockKey,
   defaultAutoAcceptGithub,
   readAutoAcceptPolicy,
   reconcileAcceptCommentPosted,
   recordAutoAcceptDecision,
   resolveAutoAcceptAfterRounds,
+  withKeyLock,
 } from "../../app/autoAccept.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -409,7 +411,10 @@ export function autoAcceptIssueKeys(args: { repo: string; rootRequestKey: string
   const root = args.rootRequestKey ? parseIssue(args.rootRequestKey) : null;
   if (root) out.set(`${root.repo.toLowerCase()}#${root.number}`, { repo: root.repo, number: root.number });
   for (const n of args.prText ? parseLinkedIssueNumbers(args.prText, args.repo) : []) {
-    out.set(`${args.repo.toLowerCase()}#${n}`, { repo: args.repo, number: n });
+    // Keep the FIRST spelling seen (the lineage root's, which policy writes used): a linked reference
+    // that differs only in case must not replace it, or a case-sensitive policy lookup misses the row.
+    const k = `${args.repo.toLowerCase()}#${n}`;
+    if (!out.has(k)) out.set(k, { repo: args.repo, number: n });
   }
   return [...out.values()];
 }
@@ -485,16 +490,20 @@ export async function autoAcceptWithPolicy(
       category: "failing-check" as const,
       reason: "the repo's merge policy (required checks) could not be read or is malformed — never auto-accepted (fail closed)",
     };
-    // Durably record this fail-closed decision through the common path, like every other decision.
-    recordAutoAcceptDecision(app.data, {
-      prKey: args.prKey,
-      head: args.head,
-      round: args.round,
-      afterRounds: optedInAfter,
-      baseBranch: meta?.baseRef ?? null,
-      ...failClosed,
+    // Durably record this fail-closed decision through the common path, under the SAME per-(PR, head)
+    // lock applyAutoAccept holds, so an overlapping delivery mid-acceptance can never be overwritten
+    // (recordAutoAcceptDecision itself keeps a completed acceptance final).
+    return withKeyLock(autoAcceptLockKey(args.prKey, args.head), async () => {
+      recordAutoAcceptDecision(app.data, {
+        prKey: args.prKey,
+        head: args.head,
+        round: args.round,
+        afterRounds: optedInAfter,
+        baseBranch: meta?.baseRef ?? null,
+        ...failClosed,
+      });
+      return { ...failClosed, followUpUrl: null };
     });
-    return { ...failClosed, followUpUrl: null };
   }
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
   if (afterRounds === null) return null;

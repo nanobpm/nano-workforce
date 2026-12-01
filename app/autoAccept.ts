@@ -219,6 +219,11 @@ const keyLocks = new Map<string, Promise<unknown>>();
 /** Run `fn` exclusively per `key` within this process: overlapping callers for the same key queue
  *  behind each other (a rejection releases the lock for the next caller). Used to serialize the
  *  read→classify→effects sequence of an acceptance per (PR, head), and policy init with admission. */
+/** The ONE lock key every write of a (PR, head)'s auto-accept decision serializes on. */
+export function autoAcceptLockKey(prKey: string, head: string): string {
+  return `auto-accept:${prKey}@${head}`;
+}
+
 export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = keyLocks.get(key) ?? Promise.resolve();
   const run = prev.then(fn, fn);
@@ -258,7 +263,11 @@ export function readAutoAcceptPolicy(data: DataLayer, subjectKeys: readonly stri
   for (const key of subjectKeys) {
     const row = data
       .source()
-      .db.all<{ after_rounds: number }>("SELECT after_rounds FROM auto_accept_policies WHERE subject_key = ?", [key])[0];
+      // Repo owner/name are case-insensitive on GitHub, so `Org/Repo#12` and `org/repo#12` are one subject.
+      .db.all<{ after_rounds: number }>(
+        "SELECT after_rounds FROM auto_accept_policies WHERE subject_key = ? COLLATE NOCASE ORDER BY updated_at DESC",
+        [key],
+      )[0];
     if (row) return Number(row.after_rounds);
   }
   return null;
@@ -422,7 +431,7 @@ export async function applyAutoAccept(
   // Overlapping deliveries for the same (PR, head) must not both pass the marker lookup and file two
   // follow-ups: serialize the whole read → classify → effects sequence, re-reading the decision row
   // after the lock is acquired (the second delivery then sees the first one's issue / posted comment).
-  return withKeyLock(`auto-accept:${ctx.prKey}@${ctx.head}`, () => applyAutoAcceptExclusive(data, github, ctx));
+  return withKeyLock(autoAcceptLockKey(ctx.prKey, ctx.head), () => applyAutoAcceptExclusive(data, github, ctx));
 }
 
 async function applyAutoAcceptExclusive(
@@ -504,7 +513,10 @@ async function applyAutoAcceptExclusive(
     }
     data
       .source()
-      .db.run("UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ?", [ctx.prKey, ctx.head]);
+      .db.run("UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept'", [
+        ctx.prKey,
+        ctx.head,
+      ]);
   }
   // The merge backstop (workers/merge/worker.ts) honours an `assessment-accepted` row for the head, so
   // the accepted verdict does not re-park at merge time.
@@ -528,6 +540,12 @@ async function applyAutoAcceptExclusive(
 export interface FollowUpDispatchDeps {
   /** Start the follow-up run (admission + `startFeature`). Injectable for tests. */
   start(issueRef: string, baseBranch: string, autoMerge: boolean): Promise<void>;
+  /** Replay guard: has a follow-up run for `issueRef` been launched at/after `sinceIso` (a start whose
+   *  `dispatched_at` stamp was lost)? When true the row is stamped dispatched instead of restarted. */
+  launchedSince?(issueRef: string, sinceIso: string): Promise<boolean>;
+  /** Merge probe for a PR whose row is not `merged` (e.g. a review-only run left at `converged` that the
+   *  operator merged on GitHub — no merge pass scans it). Absent → only `merged` rows dispatch. */
+  isMerged?(prKey: string): Promise<boolean>;
   /** Where a failed start is reported (default: console.warn). */
   log?(msg: string): void;
 }
@@ -554,32 +572,51 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
       followup_issue: string;
       base_branch: string | null;
       merge_requested: number | null;
+      pr_status: string | null;
       dispatch_attempts: number | null;
       dispatch_last_attempt_at: string | null;
+      dispatch_claimed_at: string | null;
     }>(
       "SELECT d.pr_key, d.head_sha, d.followup_issue, d.base_branch, d.dispatch_attempts, d.dispatch_last_attempt_at, " +
-        "p.merge_requested FROM auto_accept_decisions d " +
+        "d.dispatch_claimed_at, p.merge_requested, p.status AS pr_status FROM auto_accept_decisions d " +
         "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.comment_posted = 1 " +
-        "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL AND p.status = 'merged'",
+        "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL",
     );
+  const log = deps.log ?? ((m: string) => console.warn(m));
+  const stampDispatched = (r: { pr_key: string; head_sha: string }) =>
+    data
+      .source()
+      .db.run("UPDATE auto_accept_decisions SET dispatched_at = ? WHERE pr_key = ? AND head_sha = ?", [now.toISOString(), r.pr_key, r.head_sha]);
   let dispatched = 0;
   for (const r of rows) {
     const last = r.dispatch_last_attempt_at ? Date.parse(r.dispatch_last_attempt_at) : Number.NaN;
     if (Number.isFinite(last) && now.getTime() - last < followUpBackoffMs(Number(r.dispatch_attempts ?? 0))) continue;
     try {
-      await deps.start(r.followup_issue, r.base_branch ?? "main", Number(r.merge_requested ?? 0) === 1);
+      // Only a MERGED PR dispatches. A row the merge passes never mark merged (a review-only run parked
+      // at `converged`, merged by the operator on GitHub) is reconciled against GitHub here.
+      // (Only `converged` is probed: every other live status is advanced by the merge/review passes.)
+      if (r.pr_status !== "merged" && !(r.pr_status === "converged" && deps.isMerged && (await deps.isMerged(r.pr_key)))) continue;
+      // Replay safety: a previous pass claimed this dispatch; if the run it launched exists, the lost
+      // `dispatched_at` stamp is repaired instead of restarting (and duplicating) the follow-up.
+      if (r.dispatch_claimed_at && deps.launchedSince && (await deps.launchedSince(r.followup_issue, r.dispatch_claimed_at))) {
+        stampDispatched(r);
+        dispatched++;
+        continue;
+      }
       data
         .source()
-        .db.run("UPDATE auto_accept_decisions SET dispatched_at = ? WHERE pr_key = ? AND head_sha = ?", [
+        .db.run("UPDATE auto_accept_decisions SET dispatch_claimed_at = ? WHERE pr_key = ? AND head_sha = ?", [
           now.toISOString(),
           r.pr_key,
           r.head_sha,
         ]);
+      await deps.start(r.followup_issue, r.base_branch ?? "main", Number(r.merge_requested ?? 0) === 1);
+      stampDispatched(r);
       dispatched++;
     } catch (err) {
       // Never parked: retried with exponential backoff; the last error stays visible on the row.
       const msg = err instanceof Error ? err.message : String(err);
-      (deps.log ?? ((m: string) => console.warn(m)))(`auto-accept follow-up ${r.followup_issue} (${r.pr_key}) failed to start: ${msg}`);
+      log(`auto-accept follow-up ${r.followup_issue} (${r.pr_key}) failed to start: ${msg}`);
       data
         .source()
         .db.run(
@@ -592,11 +629,28 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
   return dispatched;
 }
 
+/** Pure-ish: did a follow-up feature run for `issueRef` get an engine instance at/after `sinceIso`?
+ *  `startFeature` stamps `updated_at` on every (re-)seed and installs `process_key` once the instance
+ *  exists, so a row with a key and `updated_at >= since` is a run launched by (or after) the claim. */
+export function followUpLaunchedSince(data: DataLayer, issueRef: string, sinceIso: string): boolean {
+  const row = data
+    .source()
+    .db.all<{ process_key: string | null; updated_at: string | null; created_at: string | null }>(
+      "SELECT process_key, updated_at, created_at FROM feature_runs WHERE feature_key = ?",
+      [issueRef],
+    )[0];
+  if (!row || row.process_key == null) return false;
+  const since = Date.parse(sinceIso);
+  const at = Math.max(Date.parse(row.updated_at ?? ""), Date.parse(row.created_at ?? ""));
+  return Number.isFinite(since) && Number.isFinite(at) && at >= since;
+}
+
 /** The production follow-up starter: the canonical admission + `startFeature` (converge on). */
 export function defaultFollowUpStarter(
   data: DataLayer,
   engine: EngineClient,
   admit: (repo: string, baseBranch: string) => Promise<string>,
+  isMerged?: (prKey: string) => Promise<boolean>,
 ): FollowUpDispatchDeps {
   return {
     async start(issueRef, baseBranch, autoMerge) {
@@ -606,5 +660,10 @@ export function defaultFollowUpStarter(
       const result = await startFeature(data, engine, parsed, base, true, autoMerge);
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
     },
+    async launchedSince(issueRef, sinceIso) {
+      const parsed = parseIssue(issueRef);
+      return parsed !== null && followUpLaunchedSince(data, parsed.planKey, sinceIso);
+    },
+    isMerged,
   };
 }

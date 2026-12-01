@@ -2575,6 +2575,34 @@ export async function fetchRepoFile(
   return await r.text();
 }
 
+/** STRICT variant of {@link fetchRepoFile} for safety gates: `null` ONLY when the file is confirmed
+ * absent (HTTP 404); any other failure — no usable transport, auth, rate limit, 5xx, network — THROWS,
+ * so a caller can never mistake an unreadable authoritative descriptor for a missing one. */
+export async function fetchRepoFileStrict(repo: string, path: string, token: string): Promise<string | null> {
+  const apiPath = `repos/${repo}/contents/${path}`;
+  if (await useGh()) {
+    try {
+      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isNotFoundMessage(msg)) return null;
+      throw new Error(`fetchRepoFileStrict ${repo}:${path}: ${msg}`);
+    }
+  }
+  if (!token) throw new Error(`fetchRepoFileStrict ${repo}:${path}: no usable GitHub transport`);
+  const r = await fetch(`https://api.github.com/${apiPath}`, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`fetchRepoFileStrict ${repo}:${path}: HTTP ${r.status}`);
+  return await r.text();
+}
+
+/** Pure: does a `gh api` error message report a confirmed 404 (and nothing else)? */
+export function isNotFoundMessage(msg: string): boolean {
+  return /\(HTTP 404\)/.test(msg);
+}
+
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
  * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops

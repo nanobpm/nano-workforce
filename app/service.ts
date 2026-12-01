@@ -6040,7 +6040,15 @@ export async function pollOnce(
   try {
     await pollAutoAcceptFollowUps(
       data,
-      defaultFollowUpStarter(data, engine, (repo, base) => admitPlan(data, repo, base, token, { confirmDefaultBase: true, allowSharedBase: true })),
+      defaultFollowUpStarter(
+        data,
+        engine,
+        (repo, base) => admitPlan(data, repo, base, token, { confirmDefaultBase: true, allowSharedBase: true }),
+        async (prKey) => {
+          const pr = parsePr(prKey);
+          return pr !== null && (await fetchPrState(pr.repo, pr.number, token))?.merged === true;
+        },
+      ),
     );
   } catch (err) {
     console.error(`[poller] auto-accept follow-ups: ${err instanceof Error ? err.message : String(err)}`);
