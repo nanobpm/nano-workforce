@@ -91,6 +91,9 @@ export function classifyResidualFindings(input: {
   failingCheckNames?: readonly string[];
   /** Bodies + comments of the issues the PR closes (for `nano-scope-in:` lines). */
   issueTexts: readonly string[];
+  /** True when the PR metadata or any closing issue's body/comments could not be read: the scope-in
+   *  check cannot be evaluated, so it fails closed. */
+  issueTextsUnreadable?: boolean;
 }): AutoAcceptClassification {
   const round = typeof input.round === "number" ? input.round : 0;
   if (round < input.afterRounds) {
@@ -121,6 +124,13 @@ export function classifyResidualFindings(input: {
         input.failingChecks === null || input.failingChecks < 0
           ? "the head's required checks could not be read — never auto-accepted (fail closed)"
           : `the head has ${input.failingChecks} failing required check(s)${names ? ` (${names})` : ""} — never auto-accepted`,
+    };
+  }
+  if (input.issueTextsUnreadable === true) {
+    return {
+      decision: "escalate",
+      category: "scoped-in",
+      reason: "the run's issue text could not be read, so its nano-scope-in terms are unknown — never auto-accepted (fail closed)",
     };
   }
   const lower = input.findings.toLowerCase();
@@ -235,6 +245,8 @@ export function recordAutoAcceptDecision(
 export interface AutoAcceptGithub {
   createIssue(repo: string, issue: { title: string; body: string }): Promise<{ number: number; url: string }>;
   comment(repo: string, number: number, body: string): Promise<void>;
+  /** A previously filed issue whose body contains `marker` (crash-recovery dedupe), else null. */
+  findIssueByMarker(repo: string, marker: string): Promise<{ number: number; url: string } | null>;
 }
 
 export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
@@ -243,6 +255,11 @@ export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
     createIssue: (repo, issue) => gh.createIssue(repo, { ...issue, labels: [] }),
     comment: async (repo, number, body) => {
       await gh.comment(repo, number, body);
+    },
+    async findIssueByMarker(repo, marker) {
+      const recent = gh.listRecentIssues ? await gh.listRecentIssues(repo) : [];
+      const hit = recent.find((i) => i.body.includes(marker));
+      return hit ? { number: hit.number, url: hit.url } : null;
     },
   };
 }
@@ -259,6 +276,7 @@ export interface AutoAcceptContext {
   failingChecks: number | null;
   failingCheckNames?: readonly string[];
   issueTexts: readonly string[];
+  issueTextsUnreadable?: boolean;
   baseBranch: string | null;
 }
 
@@ -281,6 +299,7 @@ export async function applyAutoAccept(
           failingChecks: ctx.failingChecks,
           failingCheckNames: ctx.failingCheckNames,
           issueTexts: ctx.issueTexts,
+          issueTextsUnreadable: ctx.issueTextsUnreadable,
         });
   recordAutoAcceptDecision(data, {
     prKey: ctx.prKey,
@@ -303,7 +322,11 @@ export async function applyAutoAccept(
       round,
       findings: ctx.findings,
     });
-    const made = await github.createIssue(ctx.repo, issue);
+    // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
+    // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
+    // the job retries) instead of risking a second follow-up.
+    const made =
+      (await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head))) ?? (await github.createIssue(ctx.repo, issue));
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
     data
       .source()
@@ -347,7 +370,12 @@ export async function applyAutoAccept(
 export interface FollowUpDispatchDeps {
   /** Start the follow-up run (admission + `startFeature`). Injectable for tests. */
   start(issueRef: string, baseBranch: string, autoMerge: boolean): Promise<void>;
+  /** Where a failed start is reported (default: console.warn). */
+  log?(msg: string): void;
 }
+
+/** A follow-up whose start has failed this many times is parked (dispatch_error set, no more retries). */
+export const MAX_FOLLOWUP_DISPATCH_ATTEMPTS = 5;
 
 /** Poller pass: dispatch every auto-accept follow-up whose PR has MERGED and that has not been
  *  dispatched yet. Best-effort per row; a failing start is retried on the next pass. */
@@ -357,7 +385,7 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
     .db.all<{ pr_key: string; head_sha: string; followup_issue: string; base_branch: string | null; merge_requested: number | null }>(
       "SELECT d.pr_key, d.head_sha, d.followup_issue, d.base_branch, p.merge_requested FROM auto_accept_decisions d " +
         "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.followup_issue IS NOT NULL " +
-        "AND d.dispatched_at IS NULL AND p.status = 'merged'",
+        "AND d.dispatched_at IS NULL AND d.dispatch_error IS NULL AND p.status = 'merged'",
     );
   let dispatched = 0;
   for (const r of rows) {
@@ -371,8 +399,21 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
           r.head_sha,
         ]);
       dispatched++;
-    } catch {
-      // Retried on the next pass.
+    } catch (err) {
+      // Retried on the next pass, up to a bound; then parked with the error so it stops retrying.
+      const msg = err instanceof Error ? err.message : String(err);
+      (deps.log ?? ((m: string) => console.warn(m)))(`auto-accept follow-up ${r.followup_issue} (${r.pr_key}) failed to start: ${msg}`);
+      const db = data.source().db;
+      db.run("UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1 WHERE pr_key = ? AND head_sha = ?", [
+        r.pr_key,
+        r.head_sha,
+      ]);
+      db.run("UPDATE auto_accept_decisions SET dispatch_error = ? WHERE pr_key = ? AND head_sha = ? AND dispatch_attempts >= ?", [
+        msg,
+        r.pr_key,
+        r.head_sha,
+        MAX_FOLLOWUP_DISPATCH_ATTEMPTS,
+      ]);
     }
   }
   return dispatched;

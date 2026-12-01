@@ -14,6 +14,7 @@ import {
   classifyResidualFindings,
   followUpIssue,
   parseAutoAcceptAfterRounds,
+  MAX_FOLLOWUP_DISPATCH_ATTEMPTS,
   pollAutoAcceptFollowUps,
   readAutoAcceptDecision,
   readAutoAcceptPolicy,
@@ -141,6 +142,10 @@ function fakeGithub() {
     async comment(repo, n, body) {
       calls.comments.push({ repo, n, body });
     },
+    async findIssueByMarker(_repo, marker) {
+      const i = calls.issues.findIndex((x) => x.body.includes(marker));
+      return i < 0 ? null : { number: 901 + i, url: `https://github.com/o/r/issues/${901 + i}` };
+    },
   };
   return { gh, calls };
 }
@@ -218,5 +223,57 @@ test("#1133 follow-up is dispatched ONLY after the PR has merged, exactly once",
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 1);
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
     assertEquals(started, ["o/r#901@main:true"]);
+  });
+});
+
+test("#1133 classifier: unreadable issue texts fail CLOSED (scoped-in), never accept", () => {
+  const c = classifyResidualFindings({ ...base, findings: BENIGN, issueTextsUnreadable: true });
+  assertEquals([c.decision, c.category], ["escalate", "scoped-in"]);
+  assertStringIncludes(c.reason, "fail closed");
+});
+
+test("#1133 applyAutoAccept: a crash after createIssue does not file a second follow-up on redelivery", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    const crashing: AutoAcceptGithub = {
+      ...gh,
+      async createIssue(repo, issue) {
+        await gh.createIssue(repo, issue);
+        throw new Error("crash before DB update");
+      },
+    };
+    await applyAutoAccept(data, crashing, ctx).then(
+      () => assert(false, "expected crash"),
+      () => undefined,
+    );
+    const out = await applyAutoAccept(data, gh, ctx);
+    assertEquals(calls.issues.length, 1);
+    assertEquals(out.followUpUrl, "https://github.com/o/r/issues/901");
+    assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD)?.followup_issue, "o/r#901");
+  });
+});
+
+test("#1133 follow-up dispatch: failures are logged and parked after a bounded number of attempts", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    const logs: string[] = [];
+    let tries = 0;
+    const deps = {
+      async start() {
+        tries++;
+        throw new Error("boom");
+      },
+      log: (m: string) => logs.push(m),
+    };
+    for (let i = 0; i < MAX_FOLLOWUP_DISPATCH_ATTEMPTS + 3; i++) assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(tries, MAX_FOLLOWUP_DISPATCH_ATTEMPTS);
+    assertEquals(logs.length, MAX_FOLLOWUP_DISPATCH_ATTEMPTS);
+    assertStringIncludes(logs[0], "boom");
+    const row = data.source().db.all<{ dispatch_error: string | null }>("SELECT dispatch_error FROM auto_accept_decisions")[0];
+    assertEquals(row.dispatch_error, "boom");
   });
 });

@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS auto_accept_decisions (
   followup_url   TEXT,
   comment_posted INTEGER NOT NULL DEFAULT 0,
   dispatched_at  TEXT,            -- when the follow-up run was started (after the PR merged)
+  dispatch_attempts INTEGER NOT NULL DEFAULT 0, -- failed follow-up start attempts
+  dispatch_error TEXT,            -- last start error once attempts hit the bound (parked; no more retries)
   created_at     TEXT NOT NULL,
   PRIMARY KEY (pr_key, head_sha)
 );

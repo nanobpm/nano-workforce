@@ -606,6 +606,8 @@ export interface FrictionGithub {
    *  closed finding's fingerprint still dedupes. `more` is true when a further page may exist. */
   listIssuesPage(repo: string, label: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   reopen(repo: string, issueNumber: number): Promise<void>;
+  /** The 100 most recently CREATED issues (any state, any label) — a dedupe scan for a just-filed issue. */
+  listRecentIssues?(repo: string): Promise<FrictionIssue[]>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<{ url: string }>;
 }
@@ -665,6 +667,15 @@ export function frictionGithub(token: string): FrictionGithub {
           if (issue) out.push(issue);
         }
         if (rows.length < 100) break;
+      }
+      return out;
+    },
+    async listRecentIssues(repo) {
+      const res = await api("GET", `repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=100`);
+      const out: FrictionIssue[] = [];
+      for (const r of Array.isArray(res) ? res : []) {
+        const issue = toIssue(r);
+        if (issue) out.push(issue);
       }
       return out;
     },

@@ -396,10 +396,15 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   if (afterRounds === null) return null;
   const state = await fetchPrState(args.repo, args.prNumber, token).catch(() => null);
   const issueTexts: string[] = [];
+  // Fail closed: an unreadable PR meta / issue body / comment list means the scope-in terms are
+  // unknown, so the classifier must escalate rather than auto-accept.
+  let issueTextsUnreadable = meta === null;
   for (const n of closing) {
-    const issue = await fetchIssueBody(args.repo, n, token);
-    if (issue !== null) issueTexts.push(issue);
-    const comments = await listIssueComments(args.repo, n, token);
+    const issue = await fetchIssueBody(args.repo, n, token).catch(() => null);
+    if (issue === null) issueTextsUnreadable = true;
+    else issueTexts.push(issue);
+    const comments = await listIssueComments(args.repo, n, token).catch(() => null);
+    if (comments === null) issueTextsUnreadable = true;
     for (const c of comments ?? []) if (isTrustedAuthor(c.association, c.login)) issueTexts.push(c.body);
   }
   return applyAutoAccept(app.data, defaultAutoAcceptGithub(token), {
@@ -413,6 +418,7 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
     failingChecks: state ? state.failingChecks : null,
     failingCheckNames: state?.failingCheckNames ?? [],
     issueTexts,
+    issueTextsUnreadable,
     baseBranch: meta?.baseRef ?? null,
   });
 };
