@@ -662,15 +662,15 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
   const touched = new Set<string>();
   // Under the PR's dependency lock so a resubmit's replacement is totally ordered with
   // `pollMerges`' read-then-publish of `deps-cleared` (issue #1007 review, round 7).
-  await withDependencyLock(prKey, () => withGraphLock(prKey, async () => {
-    await data.open().tx(async (q) => {
+  await withRewriteLocks(prKey, (held) =>
+    data.open().tx(async (q) => {
       await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ?`, [prKey]);
       for (const depKey of keys) {
         await q.exec(`INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)`, [prKey, depKey, ts]);
       }
-      for (const k of await retireOverlapCycles(q, prKey, keys, lane)) touched.add(k);
-    });
-  }));
+      for (const k of await retireOverlapCycles(q, prKey, keys, lane, held)) touched.add(k);
+    }),
+  );
   await refreshOverlapBodies(data, touched, token);
 }
 
@@ -705,8 +705,8 @@ export async function unionDependencies(
   // ONE transaction under the PR's dependency lock (issue #1007 review, round 6): a live adoption's
   // additions are atomic AND totally ordered with `pollMerges`' read-then-publish of `deps-cleared`,
   // so the poller can never clear a PR from a partial (or pre-addition) prerequisite set.
-  await withDependencyLock(prKey, () => withGraphLock(prKey, async () => {
-    await data.open().tx(async (q) => {
+  await withRewriteLocks(prKey, (held) =>
+    data.open().tx(async (q) => {
       for (const depKey of add) {
         await q.exec(
           `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)
@@ -714,9 +714,9 @@ export async function unionDependencies(
           [prKey, depKey, ts],
         );
       }
-      for (const k of await retireOverlapCycles(q, prKey, add, lane)) touched.add(k);
-    });
-  }));
+      for (const k of await retireOverlapCycles(q, prKey, add, lane, held)) touched.add(k);
+    }),
+  );
   await refreshOverlapBodies(data, touched, token, bodyIo);
 }
 
@@ -735,6 +735,7 @@ async function retireOverlapCycles(
   prKey: string,
   depKeys: readonly string[],
   laneEdges: readonly { pr_key: string; depends_on_key: string }[] = [],
+  held: ReadonlySet<string> = new Set([prKey]),
 ): Promise<Set<string>> {
   const touched = new Set<string>();
   for (const depKey of depKeys) {
@@ -753,7 +754,13 @@ async function retireOverlapCycles(
         e.depends_on_key,
       ]);
     }
-    for (const e of reverseRetiredOverlapEdges(kept, retired)) {
+    const reversed = reverseRetiredOverlapEdges(kept, retired);
+    // A reversal ADDS a prerequisite to e.pr_key, so it must be serialised with THAT PR's land-time
+    // dependency check (#1134 review): if its dependency lock isn't held, abort this transaction and
+    // let withRewriteLocks retry holding it.
+    const missing = reversed.map((e) => e.pr_key).filter((k) => !held.has(k));
+    if (missing.length > 0) throw new NeedDependencyLocks(missing);
+    for (const e of reversed) {
       await q.exec(
         `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, 'overlap')
          ON CONFLICT ("pr_key", "depends_on_key") DO NOTHING`,
@@ -805,6 +812,36 @@ export async function addOverlapDependency(
  * the per-PR dependency lock (consistent order: `deps:` then `graph:`). */
 function withGraphLock<T>(prKey: string, fn: () => Promise<T>): Promise<T> {
   return withMergePolicyLock(`graph:${parsePr(prKey)?.repo ?? prKey}`, fn);
+}
+
+/** Thrown inside a dependency rewrite when it would add an edge to a PR whose dependency lock is not
+ * held; the transaction rolls back and {@link withRewriteLocks} retries with the wider lock set. */
+export class NeedDependencyLocks extends Error {
+  readonly keys: readonly string[];
+  constructor(keys: readonly string[]) {
+    super(`dependency rewrite needs locks for ${keys.join(", ")}`);
+    this.keys = keys;
+  }
+}
+
+/** Run a dependency rewrite for `prKey` holding the dependency lock of EVERY PR it adds a prerequisite
+ * to (#1134 review: a reversal B -> C must not race B's land-time check). Locks are taken in sorted
+ * key order, then the graph lock — the same `deps:` before `graph:` order every writer uses — so two
+ * multi-PR rewrites can never deadlock. Grows the set and retries when the rewrite reports a missing
+ * lock; bounded because the set only grows within one repo's finite graph. */
+export async function withRewriteLocks<T>(prKey: string, fn: (held: ReadonlySet<string>) => Promise<T>): Promise<T> {
+  const held = new Set([prKey]);
+  for (;;) {
+    const ordered = [...held].sort();
+    const run = (i: number): Promise<T> =>
+      i < ordered.length ? withDependencyLock(ordered[i], () => run(i + 1)) : withGraphLock(prKey, () => fn(held));
+    try {
+      return await run(0);
+    } catch (err) {
+      if (!(err instanceof NeedDependencyLocks) || err.keys.every((k) => held.has(k))) throw err;
+      for (const k of err.keys) held.add(k);
+    }
+  }
 }
 
 /** Serialize a PR's dependency-set mutations with the poller's dependency read + `deps-cleared`
@@ -968,8 +1005,13 @@ async function laneSerialisedPairs(
   const cache = new Map<string, Set<string>>([[selfKey, mine]]);
   // Precomputed here (async) so the planner's predicate stays synchronous: the other side's lane is
   // checked too, in case only the peer's task is linked to its PR yet.
-  const all = await prsTracking(data).all();
-  for (const p of all) if (p.pr_key !== selfKey && p.repo === parsePr(selfKey)?.repo) cache.set(p.pr_key, await peersOf(p.pr_key));
+  // Only LIVE PRs (#1134 review): a merged/abandoned PR waits on nothing and gates nothing, so its lane
+  // is irrelevant — and recomputing it for the repo's whole history made enrollment O(history).
+  const repo = parsePr(selfKey)?.repo;
+  const live = (await prsTracking(data).all()).filter(
+    (p) => p.pr_key !== selfKey && p.repo === repo && !TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged",
+  );
+  for (const p of live) cache.set(p.pr_key, await peersOf(p.pr_key));
   // The lane's landing order is decided at merge time (whichever member reaches the lane head), so
   // the cycle check models it conservatively as BOTH directions between every pair of lane peers.
   const edges: { pr_key: string; depends_on_key: string }[] = [];

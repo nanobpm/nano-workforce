@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { renderOverlapSection } from "./prOverlap.ts";
-import { addOverlapDependency, unionDependencies, withOverlapLock } from "./service.ts";
+import { addOverlapDependency, NeedDependencyLocks, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 
@@ -113,4 +113,23 @@ test("concurrent enrollments in one repo run their overlap passes strictly one a
   await Promise.all([withOverlapLock("o/r", pass("a")), withOverlapLock("o/r", pass("b")), withOverlapLock("o/other", pass("c"))]);
   const r = events.filter((e) => !e.startsWith("c"));
   assertEquals(r, ["a:start", "a:end", "b:start", "b:end"]);
+});
+
+test("a dependency rewrite that adds an edge to ANOTHER PR holds that PR's dependency lock (#1134 review)", async () => {
+  const events: string[] = [];
+  let attempts = 0;
+  let landing: Promise<void> | undefined;
+  await withRewriteLocks("o/r#1", async (held) => {
+    attempts++;
+    if (!held.has("o/r#2")) throw new NeedDependencyLocks(["o/r#2"]);
+    // B's land-time dependency check must wait until this rewrite commits.
+    landing = withDependencyLock("o/r#2", async () => {
+      events.push("b-land-check");
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    events.push("rewrite-commit");
+  });
+  await landing;
+  assertEquals(attempts, 2);
+  assertEquals(events, ["rewrite-commit", "b-land-check"]);
 });
