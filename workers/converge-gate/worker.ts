@@ -295,7 +295,12 @@ export function makeHandler(deps: {
         // review-wait cutoff — instead of advancing the sequence and skipping the agent round or the
         // fresh review.
         const replayed = replayCloserLook(closerState, job.jobKey);
-        if (replayed) return replayed;
+        if (replayed) {
+          // The re-review step persists before requesting the review; a crash in between would
+          // replay without ever requesting it, so re-issue the (idempotent) request on replay.
+          if (closerState?.phase === "re-review" && deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
+          return replayed;
+        }
         let step = store ? nextCloserLookStep(closerState, headSha) : "escalate";
         // The agent round rides the bounded ack-only retry (the BPMN bumps ackRetryRound on an
         // ack-only block and escalates once it exceeds ackRetryMax). If that budget is already spent

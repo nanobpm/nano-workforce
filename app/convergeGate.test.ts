@@ -1821,8 +1821,11 @@ test("converge-gate #1145: a redelivered re-review job replays its cutoff instea
   const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem, requested);
   await gate({ ...JOB, jobKey: "J1" }, {} as any);
   const rr = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  // Simulate the worker dying after the persist but before the review request landed.
+  requested.length = 0;
   const again = await gate({ ...JOB, jobKey: "J2" }, {} as any);
   assertEquals([again.convergeBlocked, again.reviewStale, again.reviewWaitCutoff], [false, true, rr.reviewWaitCutoff]);
+  // The replay re-issues the (idempotent) review request so the fresh review is never skipped.
   assertEquals(requested, ["o/r#1"]);
 });
 
