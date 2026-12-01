@@ -13,6 +13,7 @@
 // confirm-default / shared-base rules, with the same typed-error → HTTP mapping.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
+import { parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
 import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
@@ -229,6 +230,14 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       };
     }
   }
+  // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
+  // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
+  const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  if ("error" in autoAccept) {
+    app.log.warn("start-feature rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
+    return { status: 400, body: { error: autoAccept.error } };
+  }
+  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.planKey, autoAccept.value);
   const result = await startFeature(
     app.data,
     app.engine,

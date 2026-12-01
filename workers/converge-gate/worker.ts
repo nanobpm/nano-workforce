@@ -50,15 +50,23 @@
 // letting an unverifiable "converged" through — the opposite of the no-progress guard, because a
 // merge-gating check must escalate-on-uncertainty so #770 cannot recur.
 import type { AppJobHandler } from "@nanobpm/urban";
+import {
+  applyAutoAccept,
+  defaultAutoAcceptGithub,
+  readAutoAcceptPolicy,
+  resolveAutoAcceptAfterRounds,
+} from "../../app/autoAccept.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
   fetchBranchHead,
+  fetchIssueBody,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrMeta,
   fetchPrReviews,
+  fetchPrState,
   fetchReviewThreads,
   isAckThread,
   parseAckedAdvisories,
@@ -69,10 +77,12 @@ import {
 } from "../../app/github.ts";
 import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
   isOperatorThread,
+  isTrustedAuthor,
   type OperatorFeedbackItem,
   parseClosingIssueNumbers,
   renderOperatorFeedbackBrief,
@@ -167,6 +177,9 @@ export function makeHandler(deps: {
   /** Why the GitHub transport is unusable (null when fine). Omitted ⇒ no cause (unit fixtures);
    * the bound default handler wires the shared gh probe. */
   transportProblem?: () => Promise<string | null>;
+  /** Opt-in auto-accept of a residual "Needs a closer look" verdict (issue #1133). Returns null when
+   * auto-accept is OFF for this PR. Omitted ⇒ off (unit fixtures); the bound handler wires the real one. */
+  autoAccept?: AutoAcceptRunner;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -255,7 +268,28 @@ export function makeHandler(deps: {
       // assessment question (escalates to a human, never the ack-only auto-retry path).
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(() => null) : null;
-        if (comments !== null && isAssessmentAccepted(comments, headSha)) {
+        // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
+        // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
+        // must still escalate (security / divergence / failing check / scoped-in). Off by default.
+        let autoNote = "";
+        let autoAccepted = false;
+        if (!(comments !== null && isAssessmentAccepted(comments, headSha)) && deps.autoAccept) {
+          try {
+            const outcome = await deps.autoAccept(app, {
+              prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
+              repo: ghRepo,
+              prNumber: ghNumber,
+              head: headSha,
+              round: typeof job.variables.round === "number" ? job.variables.round : null,
+              reviewBody: review.body,
+            });
+            if (outcome?.decision === "accept") autoAccepted = true;
+            else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
+          } catch (err) {
+            autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
+          }
+        }
+        if (autoAccepted || (comments !== null && isAssessmentAccepted(comments, headSha))) {
           openFindings = [];
         } else {
           return {
@@ -266,7 +300,7 @@ export function makeHandler(deps: {
               head: headSha,
               verdict: reviewVerdictExcerpt(review.body),
               channel: "comment",
-            })} Do NOT dispatch a fix round for this verdict.`,
+            })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
             convergeAckOnly: false,
             reviewStale: false,
           };
@@ -344,7 +378,47 @@ export function makeHandler(deps: {
   };
 }
 
+export type AutoAcceptRunner = (
+  app: Parameters<AppJobHandler<In, Out>>[1],
+  args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
+) => Promise<{ decision: "accept" | "escalate"; category: string | null; reason: string; followUpUrl: string | null } | null>;
+
+/** The production auto-accept runner: resolve the opt-in (per-run policy for the PR or an issue it
+ * closes, else the repo's merge-protocol default), read the classifier's inputs from GitHub, then
+ * classify + record + (on accept) file the follow-up and post the acceptance. */
+export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const meta = await fetchPrMeta(args.repo, args.prNumber, token);
+  const closing = meta ? parseClosingIssueNumbers(`${meta.title ?? ""}\n${meta.body}`, args.repo) : [];
+  const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...closing.map((n) => `${args.repo}#${n}`)]);
+  const repoPolicy = runPolicy === null ? (await loadMergeProtocol(args.repo, token)).autoAcceptAfterRounds : undefined;
+  const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, repoPolicy);
+  if (afterRounds === null) return null;
+  const state = await fetchPrState(args.repo, args.prNumber, token).catch(() => null);
+  const issueTexts: string[] = [];
+  for (const n of closing) {
+    const issue = await fetchIssueBody(args.repo, n, token);
+    if (issue !== null) issueTexts.push(issue);
+    const comments = await listIssueComments(args.repo, n, token);
+    for (const c of comments ?? []) if (isTrustedAuthor(c.association, c.login)) issueTexts.push(c.body);
+  }
+  return applyAutoAccept(app.data, defaultAutoAcceptGithub(token), {
+    prKey: args.prKey,
+    repo: args.repo,
+    prNumber: args.prNumber,
+    head: args.head,
+    round: args.round,
+    findings: args.reviewBody,
+    afterRounds,
+    failingChecks: state ? state.failingChecks : null,
+    failingCheckNames: state?.failingCheckNames ?? [],
+    issueTexts,
+    baseBranch: meta?.baseRef ?? null,
+  });
+};
+
 const handler = makeHandler({
+  autoAccept: defaultAutoAccept,
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,

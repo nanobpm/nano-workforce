@@ -55,6 +55,9 @@ export interface MergeProtocol {
   requiredChecks: RequiredCheck[];
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
+  /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
+   * rounds (issue #1133, app/autoAccept.ts). Absent/0 = off; a per-run setting overrides it. */
+  autoAcceptAfterRounds?: number;
 }
 
 /** Absent-descriptor behaviour = exactly what Merlin did before #43: no synthetic head run, a
@@ -122,6 +125,10 @@ function oneOf<T extends string>(v: unknown, allowed: ReadonlySet<string>): T | 
   return s !== undefined && allowed.has(s) ? (s as T) : undefined;
 }
 
+function autoAcceptField(v: unknown): { autoAcceptAfterRounds?: number } {
+  return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 100 ? { autoAcceptAfterRounds: v } : {};
+}
+
 /** Narrow arbitrary parsed JSON onto a MergeProtocol, defaulting every missing/invalid field.
  * Never throws — an invalid descriptor degrades to the default rather than wedging the merge. */
 export function parseMergeProtocol(raw: unknown): MergeProtocol {
@@ -136,6 +143,7 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     land: comment !== undefined ? { method, comment } : { method },
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
+    ...autoAcceptField(raw.autoAcceptAfterRounds),
   };
 }
 

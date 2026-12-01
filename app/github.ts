@@ -1206,6 +1206,28 @@ export async function fetchIssueTitle(
   }
 }
 
+/** Best-effort read of an issue's body (issue #1133: the auto-accept classifier reads the run's issue
+ * for explicit `nano-scope-in:` lines). Null on any failure — the caller treats a missing body as "no
+ * scope-in terms", and the classifier still fails closed on every other category. */
+export async function fetchIssueBody(repo: string, number: number | string, token: string): Promise<string | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "body"]);
+      const j: unknown = JSON.parse(out);
+      return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
+    }
+    if (!token) return null;
+    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) return null;
+    const j: unknown = await r.json();
+    return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Coalesce best-effort title candidates to a non-blank identity for the title-led grids (issue
  * #248). A candidate that is null/undefined OR blank/whitespace-only is treated as missing —
  * external data (`fetchIssueTitle`/`fetchPrMeta`) can legitimately return `""`, which `??` would

@@ -104,6 +104,10 @@ export function isTrustedAuthor(association: string | null | undefined, login: s
  *  own comment by this marker — never as unacknowledged operator feedback (Copilot review of #1109). */
 export const SCOPE_DECISION_NOTE_MARKER = "<!-- nwf:scope-agent-decision -->";
 
+/** The hidden marker on the app-owned auto-accept PR comment (issue #1133, app/autoAccept.ts) — the
+ *  run's own comment, posted under the operator's credentials, never operator feedback. */
+export const AUTO_ACCEPT_NOTE_MARKER = "<!-- nwf:auto-accept -->";
+
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
  *  The agent posts under the operator's own credentials, so authorship cannot tell these apart — the
  *  content markers do. */
@@ -112,6 +116,7 @@ export function isRunOwnComment(body: string): boolean {
     body.trimStart().startsWith(CLAIM_COMMENT_PREFIX) ||
     body.includes(ISSUE_PR_LINK_MARKER_PREFIX) ||
     body.includes(SCOPE_DECISION_NOTE_MARKER) ||
+    body.includes(AUTO_ACCEPT_NOTE_MARKER) ||
     ackLines(body).length > 0 ||
     // A Copilot-advisory ack thread root (`<verdict>. nano-ack: <path> :: <text>`, app/github.ts).
     /nano-ack:\s*\S+\s+::\s+\S/.test(body)

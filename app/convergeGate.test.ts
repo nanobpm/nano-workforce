@@ -609,9 +609,11 @@ async function makeUnderTest(deps: {
   reviewCommitId?: string | null;
   headSha?: string | null;
   readComments?: (repo: string, n: number) => Promise<any[] | null>;
+  autoAccept?: any;
 }) {
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   return makeHandler({
+    autoAccept: deps.autoAccept,
     readComments: deps.readComments,
     readThreads: deps.readThreads,
     readReview: async (repo, n) => {
@@ -1584,4 +1586,54 @@ test("converge-gate #1037: a trusted nano-assessment accept for THIS head clears
   assertEquals((await run([comment("nano-assessment: accept 1234567")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "NONE")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "MEMBER", "github-actions[bot]")])).convergeBlocked, true);
+});
+
+// ── Opt-in auto-accept after N rounds (issue #1133) ──────────────────────────
+test("converge-gate #1133: an auto-accepted residual verdict converges (the runner gets head + round)", async () => {
+  const seen: any[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+    autoAccept: async (_app: unknown, args: any) => {
+      seen.push(args);
+      return { decision: "accept", category: null, reason: "ok", followUpUrl: "https://github.com/o/r/issues/9" };
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 4 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals([seen[0].head, seen[0].round, seen[0].prKey], [ASSESS_HEAD, 4, "o/r#1"]);
+});
+
+test("converge-gate #1133: an escalating classifier decision still blocks, naming the category", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+    autoAccept: async () => ({ decision: "escalate", category: "security", reason: "secret leak", followUpUrl: null }),
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 4 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeAckOnly, false);
+  assertStringIncludes(out.convergeBlockReason ?? "", "nano-assessment: accept 68de21c");
+  assertStringIncludes(out.convergeBlockReason ?? "", "escalated (security)");
+});
+
+test("converge-gate #1133: auto-accept OFF (null) or a throwing runner keeps the human assessment (fail closed)", async () => {
+  for (const autoAccept of [async () => null, async () => { throw new Error("boom"); }]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => [],
+      readReviewBody: async () => CLOSER_LOOK,
+      reviewCommitId: ASSESS_HEAD,
+      headSha: ASSESS_HEAD,
+      readComments: async () => [],
+      autoAccept,
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 9 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true);
+  }
 });

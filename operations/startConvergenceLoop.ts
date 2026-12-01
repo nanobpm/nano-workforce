@@ -14,6 +14,7 @@
 // JSON schema can't express — an unparseable reference is a 400.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
+import { parseAutoAcceptAfterRounds, setAutoAcceptPolicy } from "../app/autoAccept.ts";
 import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -57,6 +58,14 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   const customInstructions = "customInstructions" in body && typeof body.customInstructions === "string"
     ? body.customInstructions
     : null;
+  // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
+  // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
+  const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  if ("error" in autoAccept) {
+    app.log.warn("start-convergence rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
+    return { status: 400, body: { error: autoAccept.error } };
+  }
+  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
   const result = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions);
   app.log.info("convergence loop started", {
     prKey: parsed.prKey,
