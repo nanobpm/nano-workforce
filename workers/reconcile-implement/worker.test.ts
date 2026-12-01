@@ -73,7 +73,7 @@ test("no open PR on the branch: falls through to escalate (reconciled=false)", a
   globalThis.fetch = (async () => new Response(JSON.stringify([]), { status: 200 })) as typeof fetch;
   try {
     const out = await handler(
-      { jobKey: "j2", variables: { subjectKey: "owner/repo#7", task: { id: "issue-7" }, status: null } } as never,
+      { jobKey: "j2", variables: { subjectKey: "owner/repo#7", task: { id: "issue-7" }, status: null, baseBranch: "main" } } as never,
       fakeApp,
     );
     assertEquals(out, { reconciled: false, status: null, pr: null, retry: false, retryNudge: null, retried: false, deliveryVerified: true, summary: null });
@@ -97,7 +97,7 @@ test("claimed-completion (off-vocabulary status) + no PR → auto-retry once wit
     const out = await handler(
       {
         jobKey: "j4",
-        variables: { subjectKey: "owner/repo#41", task: { id: "issue-41" }, status: "completed" },
+        variables: { subjectKey: "owner/repo#41", task: { id: "issue-41" }, status: "completed", baseBranch: "main" },
       } as never,
       fakeApp,
     );

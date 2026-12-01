@@ -632,3 +632,52 @@ test("reconcileImplement (#1142): a branch that was never pushed is CONFIRMED ab
   assertEquals(res.deliveryVerified, true);
   assertEquals(d.creates.length, 0);
 });
+
+test("reconcileImplement (#1142): delivery I/O wired but NO base → escalate unverified, never auto-retry", async () => {
+  const d = deliverIo(2);
+  const res = await reconcileImplement({ status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5" }, async () => [], "t", d.io);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1142): an unknown create on the REPORTED branch stops recovery — no PR from the fallback", async () => {
+  const creates: string[] = [];
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main", branch: "feat/custom" },
+    async () => [],
+    "t",
+    {
+      branch: async () => "sha1",
+      compare: async () => ({ status: "ahead" as const, aheadBy: 2, behindBy: 0 }),
+      createPr: async (_r: string, head: string) => {
+        creates.push(head);
+        if (head === "feat/custom") throw new Error("lost response");
+        return { number: 901, url: "u" };
+      },
+    },
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+  assertEquals(creates, ["feat/custom"]);
+});
+
+test("reconcileImplement (#1142): an unknown branch read on the REPORTED branch stops recovery before the fallback", async () => {
+  const reads: string[] = [];
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#5", taskId: "issue-5", baseBranch: "main", branch: "feat/custom" },
+    async () => [],
+    "t",
+    {
+      branch: async (_r: string, b: string) => {
+        reads.push(b);
+        throw new Error("502");
+      },
+      compare: async () => ({ status: "ahead" as const, aheadBy: 2, behindBy: 0 }),
+      createPr: async () => ({ number: 901, url: "u" }),
+    },
+  );
+  assertEquals(res.retry, false);
+  assertEquals(reads, ["feat/custom"]);
+});

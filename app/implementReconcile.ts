@@ -328,19 +328,23 @@ async function reconcileImplementCore(
   // without a result) — whatever base any stale PR on it targets (a wrong-base PR is not adoptable, but
   // the pushed branch still delivers onto the run's base, mirroring #967). Open the PR from it and adopt it — never re-run the implementation or escalate
   // work that is already on the remote. Needs the run's base (the PR's target).
+  // With delivery I/O wired but NO known target base (a grandfathered in-flight plan, app/plan.ts), the
+  // pushed branch cannot be checked — so absence is UNVERIFIED and must never consume the auto-retry
+  // (#1142 review): escalate rather than redispatch work that may already be on the remote.
+  if (deliver && !base) return escalate;
   if (deliver && base) {
     // Any branch whose delivery state is UNKNOWN (head/compare read failed, or it is ahead but the
     // create failed / its response was lost) must NOT fall through to the auto-retry: the work may
     // already be pushed or the PR already open, so a redispatch would duplicate it and burn the retry
     // budget (#1142 review). Escalate unverified instead; the next pass re-adopts/re-opens.
-    let unknown = false;
     for (const branch of branches) {
       let head: string | null;
       try {
         head = await deliver.branch(parsed.repo, branch, token);
       } catch {
-        unknown = true;
-        continue;
+        // Stop at the FIRST unknown: trying a lower-priority candidate could open/adopt a second PR
+        // while the first delivery (e.g. a create whose response was lost) stays untracked (#1142).
+        return escalate;
       }
       if (!head) continue; // confirmed: nothing pushed on this branch
       const outcome = await openPrFromAheadBranch(
@@ -363,9 +367,8 @@ async function reconcileImplementCore(
           deliveryVerified: true,
         };
       }
-      if (outcome.kind === "unknown") unknown = true;
+      if (outcome.kind === "unknown") return escalate;
     }
-    if (unknown) return escalate;
   }
   // The lookup SUCCEEDED and confirmed no adoptable PR — delivery is verified (absent), so the
   // escalation reason may say "none was found"; only now may a claimed completion auto-retry.
