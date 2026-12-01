@@ -13,7 +13,7 @@
 // confirm-default / shared-base rules, with the same typed-error → HTTP mapping.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
@@ -239,7 +239,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   }
   // Policy init/cleanup is serialized with admission per feature (issue #1133 review): a concurrent
   // omitted-field request's post-admission clear must not erase another request's explicit opt-out.
-  const result = await withKeyLock(`auto-accept-policy:${parsed.planKey}`, async () => {
+  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
   if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.planKey, autoAccept.value);
   const r = await startFeature(
     app.data,

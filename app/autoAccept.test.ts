@@ -789,3 +789,25 @@ test("#1135 follow-up dispatch: a review-only PR left at converged dispatches on
     assertEquals(started, ["o/r#901"]);
   });
 });
+
+test("autoAcceptPolicyLockKey: case-variant subjects share one lock (matches NOCASE key column)", async () => {
+  const { autoAcceptPolicyLockKey, withKeyLock } = await import("./autoAccept.ts");
+  assertEquals(autoAcceptPolicyLockKey("Owner/Repo#1"), autoAcceptPolicyLockKey("owner/repo#1"));
+  const order: string[] = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const a = withKeyLock(autoAcceptPolicyLockKey("Owner/Repo#1"), async () => {
+    order.push("a-start");
+    await gate;
+    order.push("a-end");
+  });
+  const b = withKeyLock(autoAcceptPolicyLockKey("owner/repo#1"), async () => {
+    order.push("b");
+  });
+  await Promise.resolve();
+  release();
+  await Promise.all([a, b]);
+  assertEquals(order, ["a-start", "a-end", "b"]);
+});

@@ -221,6 +221,13 @@ export function autoAcceptLockKey(prKey: string, head: string): string {
   return `auto-accept:${prKey}@${head}`;
 }
 
+/** The ONE lock key policy init (set/clear) serializes on for a subject. Lower-cased because the
+ *  `auto_accept_policies.subject_key` column is `COLLATE NOCASE` (migration 159): case-variant
+ *  subjects share one row, so they must share one lock too. */
+export function autoAcceptPolicyLockKey(subjectKey: string): string {
+  return `auto-accept-policy:${subjectKey.toLowerCase()}`;
+}
+
 /** Run `fn` exclusively per `key` within this process: overlapping callers for the same key queue
  *  behind each other (a rejection releases the lock for the next caller). Used to serialize the
  *  read→classify→effects sequence of an acceptance per (PR, head), and policy init with admission. */
