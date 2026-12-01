@@ -725,7 +725,54 @@ test("globallyUniqueIssueNumber / commitsReferenceIssue", () => {
   assertEquals(globallyUniqueIssueNumber("t1"), null);
   assertEquals(globallyUniqueIssueNumber("issue-0"), null);
   assertEquals(globallyUniqueIssueNumber("issue-12a"), null);
-  assertEquals(commitsReferenceIssue(["x #12"], 12), true);
-  assertEquals(commitsReferenceIssue(["x #123"], 12), false);
-  assertEquals(commitsReferenceIssue(undefined, 12), false);
+  assertEquals(commitsReferenceIssue(["x #12"], 12, "owner/repo"), true);
+  assertEquals(commitsReferenceIssue(["x #123"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(undefined, 12, "owner/repo"), false);
+});
+
+test("commitsReferenceIssue (#1143): ownership evidence is keyed by owner/repo + issue, never a same-numbered issue elsewhere", () => {
+  assertEquals(commitsReferenceIssue(["fix: thing (other/repo#12)"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["Closes other-org/repo#12"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["Closes owner/repo#12"], 12, "owner/repo"), true);
+  assertEquals(commitsReferenceIssue(["Closes Owner/Repo#12"], 12, "owner/repo"), true);
+  assertEquals(commitsReferenceIssue(["other/repo#12 and also #12"], 12, "owner/repo"), true);
+  assertEquals(commitsReferenceIssue(["see https://x/other/repo#12"], 12, "owner/repo"), false);
+  // URL spans are never issue references, even in a query string (bare or qualified).
+  assertEquals(commitsReferenceIssue(["see https://example.com/?q=#12"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["see https://example.com/search?q=owner/repo#12"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["see <http://example.com/x=#12>"], 12, "owner/repo"), false);
+  assertEquals(commitsReferenceIssue(["see https://example.com/?q=1 then fixes #12"], 12, "owner/repo"), true);
+});
+
+test("reconcileImplement (#1143): a branch whose commits only reference ANOTHER repo's #N is not adopted", async () => {
+  const d = deliverIo(2, { number: 900, url: "u" }, { messages: ["feat: work (other/repo#2186)"] });
+  const res = await reconcileImplement(
+    { status: null, subjectKey: "nanobpm/nano-bpm#2186", taskId: "issue-2186", baseBranch: "main" },
+    async () => [],
+    "t",
+    d.io,
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1143): an epic child's recovered PR is attributed to the CHILD's own issue, not the epic", async () => {
+  const bodies: string[] = [];
+  const d = deliverIo(2, { number: 900, url: "u" }, { messages: ["feat: child work (#55)"] });
+  const io = {
+    ...d.io,
+    createPr: async (r: string, h: string, b: string, title: string, body: string, draft: boolean) => {
+      bodies.push(body);
+      return d.io.createPr(r, h, b, title, body, draft);
+    },
+  };
+  const res = await reconcileImplement(
+    { status: null, subjectKey: "owner/repo#7", taskId: "issue-55", baseBranch: "epic/x" },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, true);
+  assertEquals(d.creates[0].title, "feat: owner/repo#55 issue-55 (recovered delivery)");
+  assertEquals(bodies[0].split("\n").slice(0, 2), ["Refs owner/repo#55", "Part of owner/repo#7"]);
 });

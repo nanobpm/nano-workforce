@@ -1,3 +1,9 @@
+## [0.238.1](https://github.com/nanobpm/nano-workforce/compare/v0.238.0...v0.238.1) (2026-12-01)
+
+### Bug Fixes
+
+* **implement-cell:** key recovery ownership evidence by repo and attribute the child's own issue ([#1144](https://github.com/nanobpm/nano-workforce/issues/1144)) ([f64a559](https://github.com/nanobpm/nano-workforce/commit/f64a55960d9eb05c5a5ac49b25c3f685397e2363)), closes [#1143](https://github.com/nanobpm/nano-workforce/issues/1143)
+
 ## [0.238.0](https://github.com/nanobpm/nano-workforce/compare/v0.237.2...v0.238.0) (2026-12-01)
 
 ### Features
