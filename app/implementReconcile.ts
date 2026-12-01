@@ -234,13 +234,17 @@ export interface BranchDeliveryIo {
 /** Title/body of a PR the implement reconcile opens from a pushed slice branch (issue #1138). A
  *  NON-closing ref: the agent never vouched for the delivery, so the scope classifier must not see a
  *  `Closes` it never claimed. */
-export function recoveredPrTitle(subjectKey: string, taskId: string): string {
-  return `feat: ${subjectKey} ${taskId} (recovered delivery)`;
+export function recoveredPrTitle(issueKey: string, taskId: string): string {
+  return `feat: ${issueKey} ${taskId} (recovered delivery)`;
 }
 
-export function recoveredPrBody(subjectKey: string, branch: string): string {
+/** `issueKey` is the CHILD task's own issue (`owner/repo#<N>` from its `issue-<N>` id), never the run's
+ *  subject: in an epic the subject is the parent epic, and attributing the recovered PR to it would mis-
+ *  link the child's work (issue #1143). When the subject differs it is kept as a `Part of` context ref. */
+export function recoveredPrBody(issueKey: string, branch: string, subjectKey?: string): string {
   return [
-    `Refs ${subjectKey}`,
+    `Refs ${issueKey}`,
+    ...(subjectKey && subjectKey !== issueKey ? [`Part of ${subjectKey}`] : []),
     "",
     `The implementation agent pushed \`${branch}\` but ended without opening a pull request (no`,
     `result, or a crash mid-implementation), so the implement-cell reconcile opened this PR from the`,
@@ -353,14 +357,17 @@ async function reconcileImplementCore(
       // (checked in openPrFromAheadBranch). Any other pushed branch escalates unverified.
       const issueNumber = globallyUniqueIssueNumber(taskId);
       if (issueNumber === null || branch !== implementCellBranch(taskId)) return escalate;
+      // Attribute the CHILD's own issue (issue #1143) — `issue-<N>` names an issue in the run's repo,
+      // which for an epic slice is NOT the epic subject `parsed.prKey`.
+      const issueKey = `${parsed.repo}#${issueNumber}`;
       const outcome = await openPrFromAheadBranch(
         parsed.repo,
         branch,
         base,
         deliver,
         token,
-        recoveredPrTitle(parsed.prKey, taskId),
-        recoveredPrBody(parsed.prKey, branch),
+        recoveredPrTitle(issueKey, taskId),
+        recoveredPrBody(issueKey, branch, parsed.prKey),
         issueNumber,
       );
       if (outcome.kind === "created") {
@@ -448,7 +455,7 @@ export async function openPrFromAheadBranch(
     if (cmp.aheadBy <= 0) return { kind: "notAhead" };
     // Ownership proof (issue #1138): when required, at least one ahead commit must reference `#<N>`;
     // unlisted messages or no reference is unverified — never open someone else's commits.
-    if (requireIssueRef !== undefined && !commitsReferenceIssue(cmp.commitMessages, requireIssueRef)) return { kind: "unknown" };
+    if (requireIssueRef !== undefined && !commitsReferenceIssue(cmp.commitMessages, requireIssueRef, repo)) return { kind: "unknown" };
   } catch {
     return { kind: "unknown" };
   }
@@ -471,9 +478,16 @@ export function globallyUniqueIssueNumber(taskId: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-/** Whether any commit message references issue `#<n>` (word-bounded, so `#11` never matches `#1`). */
-export function commitsReferenceIssue(messages: readonly string[] | undefined, n: number): boolean {
+/** Whether any commit message references issue `#<n>` OF `repo` (word-bounded, so `#11` never matches
+ *  `#1`). Ownership evidence is keyed by owner/repo + issue (issue #1143): a bare `#<n>` resolves to the
+ *  repo the commits live in (`repo`), and a qualified `owner/repo#<n>` counts only when it names `repo`
+ *  (case-insensitive, as GitHub is) — a same-numbered issue in ANOTHER repo is never evidence. */
+export function commitsReferenceIssue(messages: readonly string[] | undefined, n: number, repo: string): boolean {
   if (!messages) return false;
-  const re = new RegExp(`#${n}(?!\\d)`);
-  return messages.some((m) => re.test(m));
+  const want = repo.trim().toLowerCase();
+  const re = new RegExp(`(?<![\\w/.#-])(?:([\\w.-]+/[\\w.-]+))?#${n}(?!\\d)`, "g");
+  // Blank out every URL span first: a `#<n>` inside a URL (fragment or query, e.g. `?q=#12`) is not
+  // an issue reference, so a URL-only message is never ownership evidence (#1144 review).
+  const url = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]*/gi;
+  return messages.some((m) => [...m.replace(url, " ").matchAll(re)].some((hit) => hit[1] === undefined || hit[1].toLowerCase() === want));
 }
