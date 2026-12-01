@@ -1,3 +1,13 @@
+## [0.238.0](https://github.com/nanobpm/nano-workforce/compare/v0.237.2...v0.238.0) (2026-12-01)
+
+### Features
+
+* **converge:** opt-in auto-accept of residual review findings after N rounds ([#1135](https://github.com/nanobpm/nano-workforce/issues/1135)) ([3f44bbc](https://github.com/nanobpm/nano-workforce/commit/3f44bbcbce19d09a55c45bd12874d82ae17a438b)), closes [#1133](https://github.com/nanobpm/nano-workforce/issues/1133) [#1133](https://github.com/nanobpm/nano-workforce/issues/1133) [#1133](https://github.com/nanobpm/nano-workforce/issues/1133)
+
+### Bug Fixes
+
+* **implement-cell:** adopt a pushed slice branch instead of re-running or escalating ([#1142](https://github.com/nanobpm/nano-workforce/issues/1142)) ([03c1811](https://github.com/nanobpm/nano-workforce/commit/03c18110a29e790574721133ba629c8fb8b885fe)), closes [#1138](https://github.com/nanobpm/nano-workforce/issues/1138)
+
 ## [0.237.2](https://github.com/nanobpm/nano-workforce/compare/v0.237.1...v0.237.2) (2026-11-30)
 
 ### Bug Fixes
