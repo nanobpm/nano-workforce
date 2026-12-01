@@ -402,6 +402,19 @@ test("#1133 clearAutoAcceptPolicy: a cleared subject falls back to no per-run ov
   });
 });
 
+test("#1135 auto-accept policy keys are case-insensitive: upsert, clear and read agree across case variants", async () => {
+  await withData(async (data) => {
+    setAutoAcceptPolicy(data, "Org/Repo#12", 3);
+    await clearAutoAcceptPolicy(data, "org/repo#12");
+    assertEquals(readAutoAcceptPolicy(data, ["org/repo#12"]), null);
+    setAutoAcceptPolicy(data, "Org/Repo#12", 3);
+    setAutoAcceptPolicy(data, "org/repo#12", 0);
+    assertEquals(readAutoAcceptPolicy(data, ["ORG/REPO#12"]), 0);
+    const rows = data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM auto_accept_policies", []);
+    assertEquals(Number(rows[0]?.n), 1);
+  });
+});
+
 test("#1135 isAdoptableFollowUp: marker possession alone never adopts an issue (provenance + title required)", () => {
   const marker = followUpMarker("o/r#7", HEAD);
   const good = { body: `${marker}\nx`, title: "Follow-up: residual review findings from o/r#7 (abc)", author: "op", authorAssociation: "OWNER" };

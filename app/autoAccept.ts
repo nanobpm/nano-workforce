@@ -244,6 +244,7 @@ export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise
 /** Clear a subject's per-run opt-in (a NEW run admitted without `autoAcceptAfterRounds` must not
  *  inherit a previous run's threshold). */
 export async function clearAutoAcceptPolicy(data: DataLayer, subjectKey: string): Promise<void> {
+  // The key column is `COLLATE NOCASE` (migration 159), so `subject_key = ?` matches every case variant.
   await data.table("auto_accept_policies", "subject_key").delete(subjectKey);
 }
 

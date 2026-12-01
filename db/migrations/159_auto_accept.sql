@@ -12,7 +12,7 @@
 --
 -- EXPAND only. The runner wraps each file in its own transaction, so no BEGIN/COMMIT here.
 CREATE TABLE IF NOT EXISTS auto_accept_policies (
-  subject_key  TEXT PRIMARY KEY,   -- owner/repo#N (PR or issue)
+  subject_key  TEXT PRIMARY KEY COLLATE NOCASE,   -- owner/repo#N (PR or issue); GitHub owner/name are case-insensitive, so one identity across case variants
   after_rounds INTEGER NOT NULL,   -- 0 = explicitly off for this run
   updated_at   TEXT NOT NULL
 );
