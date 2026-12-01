@@ -120,7 +120,7 @@ components:
           type: array
           description: >-
             Other in-flight PRs in the same repo that change the same files (issue #1134). `waits-on`:
-            this PR merges after that one and is rebased onto its design; `leads`: that PR waits on this one.
+            this PR merges after that one; `leads`: that PR waits on this one.
           items:
             type: object
             additionalProperties: false

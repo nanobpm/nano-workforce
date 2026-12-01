@@ -18,3 +18,8 @@ CREATE TABLE IF NOT EXISTS pr_overlaps (
   PRIMARY KEY (pr_key, other_key)
 );
 CREATE INDEX IF NOT EXISTS ix_pr_overlaps_other ON pr_overlaps (other_key);
+
+-- Dependency provenance (PR #1137 review): 'overlap' marks an edge derived automatically by overlap
+-- detection, which the merge stage may waive once its leader can never land. NULL = an explicit
+-- declaration, which always blocks until it merges (and clears an 'overlap' source when re-declared).
+ALTER TABLE pr_dependencies ADD COLUMN source TEXT;

@@ -40,6 +40,8 @@ function memData(): { data: DataLayer; rows: any[] } {
   return { data, rows };
 }
 
+const auto = (pr_key: string, depends_on_key: string) => ({ pr_key, depends_on_key, source: "overlap" });
+
 const A = { prKey: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", createdAt: "2026-11-30T00:00:00Z" };
 const B = { prKey: "o/r#2", repo: "o/r", number: 2, status: "converging", createdAt: "2026-11-30T01:00:00Z" };
 
@@ -136,9 +138,9 @@ test("isOverlapEdgeMoot: a closed overlap leader no longer blocks; an open one o
   const closed = async () => ({ merged: false, state: "closed" }) as any;
   const open = async () => ({ merged: false, state: "open" }) as any;
   const live = async () => ({ status: "converging" });
-  assertEquals(await isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: closed, fetchLeader: live }), true);
-  assertEquals(await isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: open, fetchLeader: live }), false);
-  assertEquals(await isOverlapEdgeMoot(data, B.prKey, "o/r#9", "", { fetchState: closed, fetchLeader: live }), false);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: closed, fetchLeader: live }), true);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: open, fetchLeader: live }), false);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, "o/r#9"), "", { fetchState: closed, fetchLeader: live }), false);
 });
 
 test("isOverlapEdgeMoot: a leader nwf stopped driving no longer blocks even with its PR still open", async () => {
@@ -146,7 +148,7 @@ test("isOverlapEdgeMoot: a leader nwf stopped driving no longer blocks even with
   const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   const open = async () => ({ merged: false, state: "open" }) as any;
-  const moot = (row: any) => isOverlapEdgeMoot(data, B.prKey, A.prKey, "", { fetchState: open, fetchLeader: async () => row });
+  const moot = (row: any) => isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: open, fetchLeader: async () => row });
   assertEquals(await moot({ status: "abandoned" }), true);
   assertEquals(await moot({ status: "waiting_review", derived_status: "abandoned" }), true);
   assertEquals(await moot({ status: "converged", merge_requested: 0 }), true);
@@ -165,4 +167,16 @@ test("planOverlaps: a transitive chain never closes into a dependency cycle", ()
   assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: a.prKey, other: c.prKey, relation: "waits-on", files: ["src/x.ts"] });
   // Both orders cyclic → no edge.
   assertEquals(planOverlaps(c, [a], files, new Set(["o/r#1->o/r#3", "o/r#3->o/r#1"])), []);
+});
+
+test("isOverlapEdgeMoot: an explicit dependency that also overlaps is never waived (provenance)", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] });
+  await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io);
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  const gone = async () => null;
+  for (const source of [null, undefined, "", "explicit"]) {
+    const dep = { pr_key: B.prKey, depends_on_key: A.prKey, source };
+    assertEquals(await isOverlapEdgeMoot(data, dep, "", { fetchState: closed, fetchLeader: gone }), false);
+  }
 });

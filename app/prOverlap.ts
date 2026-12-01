@@ -9,8 +9,9 @@
 //     (app/mergeExclusion.ts) — the same one the wave conflict-scan uses — not a second one.
 //   • For each overlapping PR, the one CLOSER TO MERGING leads ({@link overlapLeader}); the other
 //     gets a `pr_dependencies` edge on it, so the existing merge-stage dependency wait
-//     (`waiting_deps` → `deps-cleared`) holds it until the leader lands, after which the merge loop
-//     rebases it onto main (the leader's design) as it does for any declared dependency.
+//     (`waiting_deps` → `deps-cleared`) holds it until the leader lands, exactly as for any
+//     declared dependency. (Rebasing/revalidating the follower on the leader's design after it lands
+//     is the follow-up https://github.com/nanobpm/nano-workforce/issues/1136.)
 //   • The pair is recorded in `pr_overlaps` (both directions) for `/status` (`nwf status`) and
 //     written into each PR's body between {@link OVERLAP_BEGIN}/{@link OVERLAP_END} markers.
 //   • An overlap edge whose leader is CLOSED without merging is moot ({@link isOverlapEdgeMoot}) —
@@ -159,7 +160,7 @@ export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[
     const url = parsePr(o.other)?.url ?? o.other;
     lines.push(
       o.relation === "waits-on"
-        ? `- Waits on ${url}: it is closer to merging. This PR merges after it and is rebased onto its design. Shared files: ${shown}${more}`
+        ? `- Waits on ${url}: it is closer to merging. This PR merges after it. Shared files: ${shown}${more}`
         : `- Leads ${url}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
     );
   }
@@ -233,18 +234,23 @@ export interface OverlapLeaderRow {
 /** Whether `depKey` is an automatically derived overlap leader of `prKey` that will never land, so
  * the follower must not keep waiting on it: CLOSED on GitHub without merging, no longer tracked by
  * nwf, abandoned (`nwf cancel` leaves the PR open), or converged without merge intent (a
- * converge-only / autoMerge=false run stops there). Explicit dependencies are unaffected (this
- * returns false for an edge with no `waits-on` overlap row). */
+ * converge-only / autoMerge=false run stops there). Explicit dependencies are unaffected: this
+ * returns false unless the `pr_dependencies` edge's provenance is `overlap` (an explicit
+ * declaration clears it) AND a `waits-on` overlap row exists. */
 export async function isOverlapEdgeMoot(
   data: DataLayer,
-  prKey: string,
-  depKey: string,
+  dep: { pr_key: string; depends_on_key: string; source?: string | null },
   token: string,
   io: {
     fetchState?: typeof fetchPrState;
     fetchLeader?: (prKey: string) => Promise<OverlapLeaderRow | null>;
   } = {},
 ): Promise<boolean> {
+  // Provenance, fail closed: only an edge that is EXCLUSIVELY automatic may be waived. An explicit
+  // dependency (NULL source) — even one that also overlaps — always blocks until it merges.
+  if (dep.source !== "overlap") return false;
+  const prKey = dep.pr_key;
+  const depKey = dep.depends_on_key;
   let rows: OverlapRow[] = [];
   try {
     rows = await overlapTable(data).find({ pr_key: prKey, other_key: depKey });

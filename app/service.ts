@@ -520,6 +520,10 @@ interface PrDependency {
   pr_key: string;
   depends_on_key: string;
   created_at: string;
+  /** Provenance (migration 159): `overlap` = derived automatically by overlap detection (#1134);
+   * NULL = declared explicitly (`Depends-on:`, `dependsOn`, adoption, a recorded dependency). An
+   * explicit declaration always wins: it clears an `overlap` source. */
+  source?: string | null;
 }
 
 interface Escalation {
@@ -641,7 +645,7 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
     await data.open().tx(async (q) => {
       await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ?`, [prKey]);
       for (const depKey of keys) {
-        await q.exec(`INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at") VALUES (?, ?, ?)`, [prKey, depKey, ts]);
+        await q.exec(`INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)`, [prKey, depKey, ts]);
       }
     });
   });
@@ -662,11 +666,28 @@ export async function unionDependencies(data: DataLayer, prKey: string, keys: st
     await data.open().tx(async (q) => {
       for (const depKey of add) {
         await q.exec(
-          `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at") SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ?)`,
-          [prKey, depKey, ts, prKey, depKey],
+          `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)
+           ON CONFLICT ("pr_key", "depends_on_key") DO UPDATE SET "source" = NULL`,
+          [prKey, depKey, ts],
         );
       }
     });
+  });
+}
+
+/** Add an AUTOMATIC overlap edge (issue #1134): `source = 'overlap'`, so the merge stage may waive it
+ * once its leader can never land. Never downgrades an existing (explicit) edge — an edge already
+ * present keeps its provenance. */
+export async function addOverlapDependency(data: DataLayer, prKey: string, depKey: string) {
+  if (depKey === prKey) return;
+  await withDependencyLock(prKey, async () => {
+    await data
+      .open()
+      .exec(
+        `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, 'overlap')
+         ON CONFLICT ("pr_key", "depends_on_key") DO NOTHING`,
+        [prKey, depKey, now()],
+      );
   });
 }
 
@@ -757,6 +778,12 @@ function withPrSubmitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Serialise overlap passes per repository (issue #1134 review): candidate discovery + dependency
+ * planning for one enrollment never interleaves with another enrollment in the same repo. */
+export function withOverlapLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  return withMergePolicyLock(`overlap:${repo}`, fn);
+}
+
 /** Run the overlap pass for a PR being enrolled (issue #1134). Best-effort: any failure is logged
  * and enrollment proceeds. */
 async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string) {
@@ -773,7 +800,7 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
       others,
       existingDeps,
       token,
-      defaultOverlapIo((prKey, depKey) => unionDependencies(data, prKey, [depKey])),
+      defaultOverlapIo((prKey, depKey) => addOverlapDependency(data, prKey, depKey)),
     );
     if (found.length > 0) console.log(`[overlap] ${parsed.prKey}: ${found.length / 2} overlapping PR(s)`);
   } catch (err) {
@@ -1007,9 +1034,6 @@ async function submitPrCritical(
     console.warn(`[submit] ${parsed.prKey} head branch unresolved — agent workspace won't be provisioned`);
   }
   await registerDependencies(data, parsed.prKey, [...depKeys]);
-  // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
-  // in-flight PR in the same repo that changes the same files, and make the overlap visible.
-  await detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? now(), token);
 
   const ts = now();
   // Cooperative abandon check (#76): reuse the PR's existing capability token across re-runs (and
@@ -1084,6 +1108,12 @@ async function submitPrCritical(
       updated_at: ts,
     });
   }
+  // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
+  // in-flight PR in the same repo that changes the same files, and make the overlap visible. Runs
+  // AFTER this PR's row exists, under a per-REPO lock: two overlapping PRs enrolling concurrently are
+  // totally ordered, so the second always sees the first's row (and its edges) — neither can miss
+  // the other and enroll unserialised.
+  await withOverlapLock(parsed.repo, () => detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token));
   const abUrl = abandonUrl(abandonToken);
   // World-restore (issue #324, ADR 0062 Slice 4/5): a re-run of convergence for a PR that already
   // pushed is a resume — carry its last durable push-checkpoint so a replacement activation on a
@@ -3028,7 +3058,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           if (await isDepMerged(data, d.depends_on_key, token)) continue;
           // An automatically derived overlap leader closed without merging can never land (#1134).
           if (
-            await isOverlapEdgeMoot(data, prKey, d.depends_on_key, token, {
+            await isOverlapEdgeMoot(data, d, token, {
               fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
             })
           )

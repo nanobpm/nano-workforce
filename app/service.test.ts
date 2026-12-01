@@ -106,12 +106,12 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
             }
             return { changed };
           }
-          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at"\) VALUES \(\?, \?, \?\)$/.test(sql)) {
+          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at", "source"\) VALUES \(\?, \?, \?, NULL\)$/.test(sql)) {
             stores.pr_dependencies?.rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
             return { changed: 1 };
           }
-          // Adoption's additive union (issue #1007 review, round 6): insert-if-absent, never delete.
-          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at"\) SELECT \?, \?, \? WHERE NOT EXISTS/.test(sql)) {
+          // Adoption's additive union (issue #1007 review, round 6): upsert (explicit wins), never delete.
+          if (/^INSERT INTO "pr_dependencies" \("pr_key", "depends_on_key", "created_at", "source"\) VALUES \(\?, \?, \?, NULL\)\s+ON CONFLICT .* DO UPDATE SET "source" = NULL$/s.test(sql)) {
             const rows = (stores.pr_dependencies ??= { rows: [], key: "id" }).rows;
             if (rows.some((r) => r.pr_key === params[0] && r.depends_on_key === params[1])) return { changed: 0 };
             rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });

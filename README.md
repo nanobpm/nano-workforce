@@ -292,7 +292,9 @@ the UI and the process re-arms and retries.
 Overlapping PRs are serialised automatically (always on). When a PR enrolls, nwf
 compares its changed files with the other in-flight PRs in the same repo. If they
 share files, the PR that is closer to merging goes first and the other waits for it
-(`waiting_deps`), then rebases onto its design. Overlaps show in `nwf status`
+(`waiting_deps`). An explicit `Depends-on:` always blocks; an
+automatic overlap edge is waived if its leader stops (closed, cancelled, or converged
+without merge). Overlaps show in `nwf status`
 (`overlaps`) and in a section of each PR's body.
 
 A single submission can choose its merge behavior explicitly with the positive
