@@ -457,8 +457,9 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol });
 };
 
-/** Policy-dependent half of {@link defaultAutoAccept}. An unreadable merge policy (null) FAILS CLOSED:
- *  it escalates and never auto-accepts, whether or not a per-run threshold opted in. */
+/** Policy-dependent half of {@link defaultAutoAccept}. With no per-run opt-in and no readable merge
+ *  policy, auto-accept is simply not configured (null — the normal human-assessment path, no note).
+ *  With a per-run opt-in, an unreadable merge policy FAILS CLOSED: it escalates, never auto-accepts. */
 export async function autoAcceptWithPolicy(
   app: Parameters<AutoAcceptRunner>[0],
   args: Parameters<AutoAcceptRunner>[1],
@@ -473,6 +474,9 @@ export async function autoAcceptWithPolicy(
 ): ReturnType<AutoAcceptRunner> {
   const { token, meta, issueKeys, runPolicy, protocol } = ctx;
   if (protocol === null) {
+    // No per-run threshold and no descriptor (or an unreadable one): nothing opted in, so there is no
+    // auto-accept decision to make — returning null never accepts, so this stays closed.
+    if (runPolicy === null) return null;
     return {
       decision: "escalate",
       category: "failing-check",

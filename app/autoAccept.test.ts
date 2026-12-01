@@ -529,6 +529,26 @@ test("#1135 autoAcceptWithPolicy: an unreadable merge policy escalates even with
   });
 });
 
+test("#1135 autoAcceptWithPolicy: no per-run opt-in and no readable descriptor means auto-accept is not configured (null, no escalation note)", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    let stateReads = 0;
+    const out = await autoAcceptWithPolicy(
+      // biome-ignore lint/plugin: minimal job-context stub — only `data` is read on this path
+      { data } as unknown as Parameters<typeof autoAcceptWithPolicy>[0],
+      { prKey: "o/r#7", repo: "o/r", prNumber: 7, head: HEAD, round: 9, reviewBody: BENIGN },
+      { token: "", meta: null, issueKeys: [], runPolicy: null, protocol: null },
+      async () => {
+        stateReads++;
+        return null;
+      },
+    );
+    assertEquals(out, null);
+    assertEquals(stateReads, 0);
+    assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD), null);
+  });
+});
+
 test("#1135 applyAutoAccept: a comment that LANDED but whose response was lost is never posted twice (marker dedupe)", async () => {
   await withData(async (data) => {
     await seedPr(data);
