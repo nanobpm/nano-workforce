@@ -48,7 +48,7 @@ export function blockedOnOf(probes: unknown): string[] | null {
     const kind: unknown = Reflect.get(p, "kind");
     const target: unknown = Reflect.get(p, "target");
     if (typeof target !== "string" || target === "") continue;
-    // A desugared `blockedOn` handle (`gh api repos/<o>/<r>/issues/<n> --jq .state`) displays as the
+    // A desugared `blockedOn` handle (`issueStateCommand`) displays as the
     // handle it waits on — its shape is slug/number-constrained, so it carries no secret (issue #1147).
     const handle = typeof kind === "string" && kind.trim() === "command" ? handleOfIssueStateCommand(target) : null;
     if (handle) {

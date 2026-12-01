@@ -12,6 +12,7 @@ import type { AppApi } from "@nanobpm/urban";
 import { resetDefaultBranchCache } from "../app/github.ts";
 import { noopLog } from "../test/log.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
+import { issueStateCommand } from "../app/featureReadiness.ts";
 import startFeature from "./startFeature.ts";
 
 // ── in-memory github model (default branch = main, so `confirmDefaultBase` is required) ───────────
@@ -138,7 +139,7 @@ test("explicit readiness descriptor list → 202 with both bounds threaded to th
       input({
         issue: `${REPO}#577`,
         ...GATED_BASE,
-        readiness: [{ kind: "command", target: "gh api repos/owner/repo/issues/578 --jq .state", match: { stdoutIncludes: "closed" } }],
+        readiness: [{ kind: "command", target: issueStateCommand("owner/repo", 578), match: { stdoutIncludes: "closed" } }],
       }),
       app,
     )) as any;

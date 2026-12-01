@@ -16,7 +16,7 @@
 //     late-binds the resolved `pkg@version` back into the run (`resolvedArtifacts`), so the agent can
 //     bump the consumer dependency to exactly that version.
 //   • Without a `consumerPackage` (no published-artifact edge applies) → a `command` probe that goes
-//     green once the referenced issue/PR is closed/merged (`gh api …/issues/<n> --jq .state`), the
+//     green once the referenced issue/PR is closed/merged (`gh api …/issues/<n>`, merged-PR aware), the
 //     "merged is enough" fallback.
 //
 // The derivation is pure (no I/O, no engine) so it is trivially unit-testable — the seam
@@ -97,8 +97,9 @@ function desugarHandle(handle: string, consumerPackage: string | null): Readines
     };
   }
   // Fallback (no published-artifact edge): "merged is enough". `gh` reads its token from the ambient
-  // env (like the `github-check`/`capability` kinds), and PRs are issues in the REST API, so a single
-  // `/issues/<n>` state check covers both an issue being closed and a PR being merged (→ closed).
+  // env (like the `github-check`/`capability` kinds). PRs are issues in the REST API, but a PR closed
+  // WITHOUT merging is also `closed` — so the probe prints `closed` only for a closed issue or a MERGED
+  // PR, never for an abandoned PR (its code never landed). See {@link issueStateCommand}.
   return {
     kind: "command",
     target: issueStateCommand(parsed.repo, parsed.number),
@@ -110,11 +111,15 @@ function desugarHandle(handle: string, consumerPackage: string | null): Readines
 /** The `command` target the "merged is enough" fallback probes: the issue/PR's REST state. One builder
  * so {@link handleOfIssueStateCommand} can recognise exactly this shape again. */
 export function issueStateCommand(repo: string, number: number): string {
-  return `gh api repos/${repo}/issues/${number} --jq .state`;
+  return `gh api repos/${repo}/issues/${number} --jq ${ISSUE_STATE_JQ}`;
 }
 
+/** Prints `closed` only for a closed ISSUE or a MERGED PR; a PR (open or closed-unmerged) prints
+ * `pending`, so a handle's PR identity survives the `/issues/<n>` read and an abandoned PR never
+ * releases the gate. */
+const ISSUE_STATE_JQ = `'if .pull_request then (if .pull_request.merged_at then "closed" else "pending" end) else .state end'`;
 const ISSUE_STATE_PREFIX = "gh api repos/";
-const ISSUE_STATE_SUFFIX = " --jq .state";
+const ISSUE_STATE_SUFFIX = ` --jq ${ISSUE_STATE_JQ}`;
 
 /** The `owner/repo#N` handle a desugared `blockedOn` command probe waits on, or null for any other
  * command. Safe to display: it is recognised only when the target is EXACTLY what
@@ -236,4 +241,15 @@ export async function blockedOnWithIssueDependencies(
 ): Promise<unknown> {
   const body = await fetchBody(issue.repo, issue.number, token).catch(() => null);
   return mergeBlockedOn(explicit, parseIssueDependencies(body, issue.repo, issue.planKey));
+}
+
+/** The readiness gate for a start with NO explicit intake (e.g. an auto-accept follow-up, issue #1133):
+ * the issue's own declared `Depends on`/`Blocked by` prerequisites through the SAME shared admission step
+ * the HTTP and MCP doors use, so no production starter dispatches past a declared dependency. */
+export async function issueDependencyReadiness(
+  issue: { repo: string; number: number; planKey: string },
+  token: string,
+  fetchBody: (repo: string, number: number, token: string) => Promise<string | null> = fetchIssueBody,
+): Promise<FeatureReadiness> {
+  return parseFeatureReadiness({ blockedOn: await blockedOnWithIssueDependencies(undefined, issue, token, fetchBody) });
 }

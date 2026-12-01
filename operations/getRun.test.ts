@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
+import { issueStateCommand } from "../app/featureReadiness.ts";
 import { noopLog } from "../test/log.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import handler from "./getRun.ts";
@@ -166,7 +167,7 @@ test("issue #1147: a feature parked in its readiness preflight reports what it i
     processInstanceKey: "proc-f",
     scopeKey: "proc-f",
     value: JSON.stringify([
-      { kind: "command", target: "gh api repos/nanobpm/nano-bpm/issues/2005 --jq .state", match: { stdoutIncludes: "closed" } },
+      { kind: "command", target: issueStateCommand("nanobpm/nano-bpm", 2005), match: { stdoutIncludes: "closed" } },
       { kind: "command", target: "curl -H 'Authorization: Bearer TOKEN' x" },
     ]),
   };
@@ -187,8 +188,8 @@ test("issue #1147: a feature parked in its readiness preflight reports what it i
 });
 
 test("issue #1147: a partially completed preflight reports only the probes still unmet", async () => {
-  const a = { kind: "command", target: "gh api repos/o/a/issues/1 --jq .state", match: { stdoutIncludes: "closed" } };
-  const b = { kind: "command", target: "gh api repos/o/b/issues/2 --jq .state", match: { stdoutIncludes: "closed" } };
+  const a = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
+  const b = { kind: "command", target: issueStateCommand("o/b", 2), match: { stdoutIncludes: "closed" } };
   const app = memApp(
     { feature_runs: [feature()] },
     PKS,
