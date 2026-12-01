@@ -171,7 +171,7 @@ function enhanceSection(doc, section, title, kind) {
   }
   pruneSelection(selected, visible);
 
-  let bar = body.querySelector(":scope > .nwf-bulkbar");
+  let bar = body.querySelector(".nwf-bulkbar");
   if (!bar) {
     bar = doc.createElement("div");
     bar.className = "nwf-bulkbar";
@@ -190,9 +190,10 @@ function enhanceSection(doc, section, title, kind) {
     if (table) table.before(bar);
     else body.prepend(bar);
     allBox.addEventListener("change", () => {
-      toggleAll(selected, currentVisible());
-      refreshBoxes();
-      sync();
+      const live = bar._nwf.live;
+      toggleAll(selected, live.currentVisible());
+      live.refreshBoxes();
+      live.sync();
     });
     // Two-step in-page confirm: native confirm() is a no-op in the console's sandboxed iframe (#276).
     let armed = false;
@@ -222,11 +223,14 @@ function enhanceSection(doc, section, title, kind) {
         msg.textContent = String(e?.message ?? e);
       } finally {
         btn.disabled = false;
-        sync();
+        bar._nwf.live.sync();
       }
     });
-    bar._nwf = { allBox, btn, disarm: () => (armed = false) };
+    bar._nwf = { allBox, btn, disarm: () => (armed = false), live: null };
   }
+  // Re-bound on every pass: the grid re-renders its tbody, so the bar's once-wired handlers must
+  // always reach the CURRENT rows, never the tbody captured on the first pass.
+  bar._nwf.live = { currentVisible, refreshBoxes, sync };
   function currentVisible() {
     return [...tbody.querySelectorAll("tr")].map(rowKey).filter((k) => k != null);
   }
