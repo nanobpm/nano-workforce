@@ -422,6 +422,14 @@ contract-registry check, and the Node test suite. Run `npm run layout <file.bpmn
 any BPMN flow change and commit the regenerated diagram — the `layout:check`
 gate fails the build otherwise.
 
+### Fresh clone: `npm ci` first
+
+A fresh clone/agent workspace has no `node_modules`, so run **`npm ci`** before
+`npm run gen`, `npm test`, or any single test file. The checked-in `.npmrc` sets
+`allow-remote=root` so the remote-tarball dependency `bpmn-auto-layout` installs
+even where the host npm config sets `allow-remote=none` (otherwise `npm ci` fails
+with `EALLOWREMOTE`, issue #1148) — no extra flags needed. Don't delete it.
+
 ### Generated facades are gitignored — regenerate before running a single test file
 
 `nano-generated/*` (the materialised Nano SDK facades — `operations.ts`, etc.) is
