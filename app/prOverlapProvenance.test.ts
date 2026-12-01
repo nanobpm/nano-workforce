@@ -20,6 +20,9 @@ function realDeps() {
     async exec(sql: string, params: unknown[] = []) {
       db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
     },
+    async query(sql: string, params: unknown[] = []) {
+      return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
   };
   const data = { open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }) } as unknown as DataLayer;
   const source = (pr: string, dep: string) =>
@@ -47,6 +50,30 @@ test("provenance: an explicit dep declared LATER clears the overlap source", asy
   await addOverlapDependency(data, "o/r#2", "o/r#1");
   await unionDependencies(data, "o/r#2", ["o/r#1"]);
   assertEquals(source("o/r#2", "o/r#1"), null);
+  db.close();
+});
+
+test("explicit beats automatic: declaring A -> B retires the overlap edge B -> A and flips the recorded direction", async () => {
+  const { data, source, db } = realDeps();
+  await addOverlapDependency(data, "o/r#2", "o/r#1"); // enrollment derived B(#2) -> A(#1)
+  db.exec(`INSERT INTO pr_overlaps VALUES ('o/r#2','o/r#1','waits-on','[]','t'), ('o/r#1','o/r#2','leads','[]','t')`);
+  await unionDependencies(data, "o/r#1", ["o/r#2"]); // A then reports waiting-on-pr B
+  assertEquals(source("o/r#2", "o/r#1"), undefined);
+  assertEquals(source("o/r#1", "o/r#2"), null);
+  const rel = (a: string, b: string) =>
+    (db.prepare(`SELECT relation FROM pr_overlaps WHERE pr_key = ? AND other_key = ?`).get(a, b) as { relation: string }).relation;
+  assertEquals(rel("o/r#1", "o/r#2"), "waits-on");
+  assertEquals(rel("o/r#2", "o/r#1"), "leads");
+  db.close();
+});
+
+test("explicit beats automatic: a TRANSITIVE overlap cycle is broken too; explicit edges are kept", async () => {
+  const { data, source, db } = realDeps();
+  await unionDependencies(data, "o/r#3", ["o/r#2"]); // explicit C -> B
+  await addOverlapDependency(data, "o/r#2", "o/r#1"); // overlap B -> A
+  await unionDependencies(data, "o/r#1", ["o/r#3"]); // explicit A -> C closes A -> C -> B -> A
+  assertEquals(source("o/r#2", "o/r#1"), undefined);
+  assertEquals(source("o/r#3", "o/r#2"), null);
   db.close();
 });
 

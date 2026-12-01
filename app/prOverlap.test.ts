@@ -8,6 +8,7 @@ import {
   OVERLAP_BEGIN,
   OVERLAP_END,
   type OverlapIo,
+  overlapEdgesClosingCycle,
   overlapLeader,
   planOverlaps,
   readOverlapsByPr,
@@ -179,4 +180,24 @@ test("isOverlapEdgeMoot: an explicit dependency that also overlaps is never waiv
     const dep = { pr_key: B.prKey, depends_on_key: A.prKey, source };
     assertEquals(await isOverlapEdgeMoot(data, dep, "", { fetchState: closed, fetchLeader: gone }), false);
   }
+});
+
+test("planOverlaps: a pair already ordered by a merge-exclusion lane gets no overlap edge (lane order is canonical)", () => {
+  const files = new Map([
+    [A.prKey, ["src/client.ts"]],
+    [B.prKey, ["src/client.ts"]],
+  ]);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => true), []);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => false).length, 2);
+});
+
+test("overlapEdgesClosingCycle: only overlap-sourced edges on a to ⇝ from path are returned", () => {
+  const edges = [
+    { pr_key: "b", depends_on_key: "a", source: "overlap" },
+    { pr_key: "c", depends_on_key: "b", source: null },
+    { pr_key: "d", depends_on_key: "a", source: "overlap" }, // not on a c ⇝ a path
+  ];
+  assertEquals(overlapEdgesClosingCycle(edges, "a", "c"), [{ pr_key: "b", depends_on_key: "a" }]);
+  assertEquals(overlapEdgesClosingCycle(edges, "a", "x"), []);
+  assertEquals(overlapEdgesClosingCycle([{ pr_key: "b", depends_on_key: "a", source: null }], "a", "b"), []);
 });

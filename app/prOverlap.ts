@@ -87,13 +87,15 @@ export interface PrOverlap {
 /** Pure planner: the overlaps between `self` and `others` given each PR's changed files. Each
  * overlapping pair yields BOTH directions. A pair where the would-be follower is already a declared
  * prerequisite of the would-be leader — directly or transitively, over `existingDeps` (`"<pr>-><dep>"`)
- * plus the edges this pass adds — flips the order rather; if both orders would cycle, no edge is added
- * than create a cycle. */
+ * plus the edges this pass adds — flips the order rather than create a cycle; if both orders would
+ * cycle, no edge is added. A pair `laneSerialised` already orders (same merge-exclusion lane) gets no
+ * edge: the lane order is canonical. */
 export function planOverlaps(
   self: OverlapCandidate,
   others: readonly OverlapCandidate[],
   filesByPr: ReadonlyMap<string, Iterable<string>>,
   existingDeps: ReadonlySet<string> = new Set(),
+  laneSerialised: (a: string, b: string) => boolean = () => false,
 ): PrOverlap[] {
   const selfFiles = filesByPr.get(self.prKey);
   if (!selfFiles) return [];
@@ -124,6 +126,10 @@ export function planOverlaps(
   };
   for (const o of others) {
     if (o.prKey === self.prKey) continue;
+    // Already ordered by a merge-exclusion lane (app/mergeTrain.ts): the lane is the ONE canonical
+    // landing order for that pair. A second, independently derived overlap edge could point the other
+    // way and deadlock `waiting_deps` against `waiting_lane` — so the lane wins and no edge is added.
+    if (laneSerialised(self.prKey, o.prKey)) continue;
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
     const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs)]]));
@@ -275,6 +281,38 @@ const defaultFetchLeader =
     return rows[0] ?? null;
   };
 
+/** The AUTOMATIC (`overlap`-sourced) edges to retire so that adding the explicit edge `from -> to`
+ * cannot close a cycle: every overlap edge `u -> v` lying on some path `to ⇝ from` (i.e. `to` reaches
+ * `u` and `v` reaches `from`). An explicit declaration always outranks a derived ordering. Explicit
+ * edges are never returned — a cycle made only of explicit edges is the declarer's problem. */
+export function overlapEdgesClosingCycle(
+  edges: readonly { pr_key: string; depends_on_key: string; source?: string | null }[],
+  from: string,
+  to: string,
+): { pr_key: string; depends_on_key: string }[] {
+  const fwd = new Map<string, string[]>();
+  const rev = new Map<string, string[]>();
+  for (const e of edges) {
+    fwd.set(e.pr_key, [...(fwd.get(e.pr_key) ?? []), e.depends_on_key]);
+    rev.set(e.depends_on_key, [...(rev.get(e.depends_on_key) ?? []), e.pr_key]);
+  }
+  const closure = (start: string, adj: Map<string, string[]>) => {
+    const seen = new Set<string>();
+    const stack = [start];
+    for (let n = stack.pop(); n !== undefined; n = stack.pop()) {
+      if (seen.has(n)) continue;
+      seen.add(n);
+      for (const m of adj.get(n) ?? []) stack.push(m);
+    }
+    return seen;
+  };
+  const fromTo = closure(to, fwd);
+  const toFrom = closure(from, rev);
+  return edges
+    .filter((e) => e.source === "overlap" && fromTo.has(e.pr_key) && toFrom.has(e.depends_on_key))
+    .map((e) => ({ pr_key: e.pr_key, depends_on_key: e.depends_on_key }));
+}
+
 /** The I/O seams {@link detectPrOverlaps} uses (overridable in tests). */
 export interface OverlapIo {
   fetchFiles: (repo: string, number: number | string, token: string) => Promise<string[] | null>;
@@ -301,6 +339,7 @@ export async function detectPrOverlaps(
   existingDeps: ReadonlySet<string>,
   token: string,
   io: OverlapIo,
+  laneSerialised: (a: string, b: string) => boolean = () => false,
 ): Promise<PrOverlap[]> {
   const peers = others.filter((o) => o.repo === self.repo && o.prKey !== self.prKey);
   if (peers.length === 0) return [];
@@ -316,7 +355,7 @@ export async function detectPrOverlaps(
       console.warn(`[overlap] ${o.prKey} files: ${err}`);
     }
   }
-  const overlaps = planOverlaps(self, peers, filesByPr, existingDeps);
+  const overlaps = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised);
   if (overlaps.length === 0) return [];
   await recordOverlaps(data, overlaps);
   for (const o of overlaps) if (o.relation === "waits-on") await io.addDependency(o.prKey, o.other);

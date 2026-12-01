@@ -90,8 +90,10 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
     // Dependency replacement runs in one transaction (issue #1007 review, round 3) so a
     // `pollMerges` read can never observe the transient empty set. The double applies the same
     // DELETE+INSERTs against the in-memory store, in order.
-    tx: async (fn: (q: { exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) => {
+    tx: async (fn: (q: { query: () => Promise<any[]>; exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) => {
       const q = {
+        // Cycle reconciliation (#1134) reads the edge set back.
+        query: async () => stores.pr_dependencies?.rows ?? [],
         exec: async (sql: string, params: any[] = []) => {
           if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) {
             const store = stores.pr_dependencies;
@@ -564,8 +566,9 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
       // The tx channel is unused here — the submit fails at the adjudication reset, after the
       // dependency registration — but the double must still offer it (registerDependencies runs
       // its DELETE+INSERTs through `tx` since the round-3 atomicity fix).
-      tx: async (fn: (q: { exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
+      tx: async (fn: (q: { query: () => Promise<any[]>; exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
         fn({
+          query: async () => stores.pr_dependencies.rows,
           exec: async (sql: string, params: any[] = []) => {
             if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) return { changed: 0 };
             if (/^INSERT INTO "pr_dependencies"/.test(sql)) {
