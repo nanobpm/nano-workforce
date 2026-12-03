@@ -232,16 +232,18 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
   test("implement-cell (via a feature run): a PT4H per-run SLA does not escalate at 2h, only past 4h (#1160)", async () => {
     await withApp(
       async ({ app, processKey }) => {
+        // #1159: the SLA is activation-anchored — a worker leases the job, so the work budget runs.
+        await observeImplementJob(app, processKey, "e2e-worker");
         // 1.5× the global SLA (3h): the global PT2H would have fired here; the run's PT4H has not.
-        await advancePastTimer(app, PAST_AGENT_SLA_MS);
+        await stepTime(app, PAST_AGENT_SLA_MS);
         let flows = takenFlows(app);
         assert.ok(
           !flows.includes("be_implement_sla->record-escalation-sla"),
           "past the GLOBAL 2h SLA the PT4H run's boundary has NOT fired",
         );
         assert.ok(!(await openEscalationTask(app, processKey)), "no escalation before the run's own SLA");
-        // Another 1.5× (4.5h total) crosses the run's PT4H.
-        await advancePastTimer(app, PAST_AGENT_SLA_MS);
+        // Another 1.5× (4.5h since activation) crosses the run's PT4H.
+        await stepTime(app, PAST_AGENT_SLA_MS);
         flows = takenFlows(app);
         assert.ok(
           flows.includes("be_implement_sla->record-escalation-sla"),
