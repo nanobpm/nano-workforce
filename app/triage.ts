@@ -559,11 +559,15 @@ export async function recordVideo(
 ): Promise<void> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) return;
+  const videoUrl = str(result.videoUrl);
+  // A retried job (response lost after the write) re-delivers the same result while the row is
+  // still parked on its review: don't count it as a new attempt.
+  const replay = row.status === "awaiting_review" && row.video_url === videoUrl && (row.video_attempts ?? 0) > 0;
   await fencedTriageUpdate(data, triageKey, owner, {
     status: "awaiting_review",
-    video_url: str(result.videoUrl),
+    video_url: videoUrl,
     video_summary: str(result.videoSummary),
-    video_attempts: (row.video_attempts ?? 0) + 1,
+    video_attempts: (row.video_attempts ?? 0) + (replay ? 0 : 1),
     review_feedback: str(result.feedback) ?? row.review_feedback,
     updated_at: at.toISOString(),
   });

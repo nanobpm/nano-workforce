@@ -582,6 +582,19 @@ test("recordVideo: the video summary comes only from videoSummary, never the ver
   assertEquals((await triageRuns(app.db).get(ISSUE))?.video_summary, null);
 });
 
+test("recordVideo: a retried job replaying the same result does not count a second attempt", async () => {
+  const { app } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  await start(app);
+  await app.settle();
+  await recordVideo(app.db, ISSUE, { videoUrl: "u1", videoSummary: "s" });
+  await recordVideo(app.db, ISSUE, { videoUrl: "u1", videoSummary: "s" });
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.video_attempts, 1);
+  await recordVideo(app.db, ISSUE, { videoUrl: "u2", videoSummary: "s" });
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.video_attempts, 2, "a genuinely new recording still counts");
+});
+
 test("startTriage: repository casing never admits a second live run (case-insensitive key)", async () => {
   const { app, stub } = await boot();
   await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);

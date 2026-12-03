@@ -30,10 +30,11 @@ tooling installed (see `docs/issue-triage.md` in nano-workforce).
 6. Mux the recording and the narration into one H.264/AAC MP4:
 
    ```sh
-   ffmpeg -y -i recording.webm -i narration.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest before.mp4
+   ffmpeg -y -i recording.webm -i narration.wav -c:v libx264 -pix_fmt yuv420p -af apad -c:a aac -shortest before.mp4
    ```
 
-   If the narration is longer than the recording, pad the video
+   `apad` pads the narration with silence, so `-shortest` ends at the end of the recording and
+   never cuts reproduction footage when the narration is shorter. If the narration is longer than the recording, pad the video
    (`-vf tpad=stop_mode=clone:stop_duration=<seconds>`) instead of cutting the narration.
 
 7. Publish the MP4 where a browser can play it, as an asset on the repository's
