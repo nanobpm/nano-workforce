@@ -17,7 +17,7 @@
 //   the video to the issue; reject: back to the video agent with the reviewer's feedback.
 //   Each agent/decision step has an SLA boundary that ends the run `failed`.
 //
-// One row per issue in `triage_runs` (db/migrations/161_triage_runs.sql), keyed `owner/repo#N`.
+// One row per issue in `triage_runs` (db/migrations/162_triage_runs.sql), keyed `owner/repo#N`.
 // Every GitHub write goes through the injectable {@link TriageGithub}, so tests stub it.
 
 import { randomUUID } from "node:crypto";

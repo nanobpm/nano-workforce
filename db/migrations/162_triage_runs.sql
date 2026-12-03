@@ -1,4 +1,4 @@
--- 161_triage_runs.sql — issue #1157: the issue-triage process (resources/processes/issue-triage.bpmn,
+-- 162_triage_runs.sql — issue #1157: the issue-triage process (resources/processes/issue-triage.bpmn,
 -- app/triage.ts). EXPAND only (one new table + index); nothing is dropped or renamed.
 --
 -- One row per triaged issue, keyed by `owner/repo#N`. A re-triage of a finished issue re-seeds the
