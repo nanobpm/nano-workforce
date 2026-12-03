@@ -13,6 +13,7 @@
 import { test } from "node:test";
 import { assert } from "#test-assert";
 import { readdirSync, readFileSync } from "node:fs";
+import { engineBackedBindings, trackingTargetFor } from "../app/instanceTracking.ts";
 
 // Percent-decode the pathname: `new URL(..).pathname` can contain encoded characters (e.g. a space
 // as `%20`), which `Deno.readDir`/`readTextFile` would fail to resolve. Matches the repo convention
@@ -138,6 +139,14 @@ function loadSchema(): Map<string, Set<string>> {
   files.sort(); // migration order doesn't matter for the union, but keep it deterministic
   for (const f of files) {
     parseSchema(readFileSync(`${ROOT}db/migrations/${f}`, "utf8"), schema);
+  }
+  // Each instance-tracked table also has an urban-managed derived VIEW (`<table>__tracking`, ADR 0065)
+  // re-exporting `base.*` plus the effective status column — derived from the ONE binding registry.
+  for (const b of engineBackedBindings()) {
+    const base = schema.get(b.table);
+    if (!base) continue;
+    const { view, statusColumn } = trackingTargetFor(b.table);
+    schema.set(view, new Set([...base, statusColumn]));
   }
   return schema;
 }

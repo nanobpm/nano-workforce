@@ -269,3 +269,94 @@ test("checks the real repo: all committed agent prompts link to deployed resourc
     assert(res.resolved.includes(t), `expected prompt ${t} to resolve`);
   }
 });
+
+// ── Decision tasks (issue #1157): a protocol="decide" task links decision JSON, not an agent prompt ──
+
+const DECIDE = '<zeebe:properties><zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" /></zeebe:properties>';
+const GOOD_DECISION = JSON.stringify({
+  questions: {
+    has_x: { type: "choice", instructions: "Has X?", criteria: { yes: "it has", no: "it has not" } },
+    p: { type: "noul", instructions: "Probably?" },
+  },
+});
+
+test("a decide task's decision JSON passes without the $AGENT_RESULT_FILE contract", () => {
+  const root = fixture({
+    "nano.app.json": MANIFEST_CONVENTION,
+    "resources/processes/t.bpmn": serviceTask(DECIDE + link("prompts/assess.json")),
+    "resources/prompts/assess.json": GOOD_DECISION,
+  });
+  const res = checkAgentPrompts(root);
+  assertEquals(res.errors, []);
+  assertEquals(res.resolved, ["assess"]);
+});
+
+test("a decide task's prompt that the runtime decision parser rejects fails", () => {
+  const q = (o: Record<string, unknown>) => JSON.stringify({ questions: { a: { type: "choice", instructions: "x", criteria: ["y", "n"], ...o } } });
+  // Each case is an input nano-coder `parseInput` (source/nano/decide.d) rejects — including the ones
+  // a looser gate once let through (both forms, null-as-absent, misplaced criteria/levels, duplicates,
+  // object `levels`, state+context, blank names).
+  for (const [body, expect] of [
+    ["# not json", "is not valid JSON"],
+    ["[]", "is not a JSON object"],
+    [JSON.stringify({ questions: {} }), "non-empty object of named questions"],
+    [JSON.stringify({ questions: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`q${i}`, { type: "noul", instructions: "x" }])) }), "33 questions"],
+    [JSON.stringify({ questions: { a: { type: "vote", instructions: "x" } } }), "`type` must be"],
+    [q({ criteria: ["only"] }), "at least two options"],
+    [q({ criteria: ["Yes", "yes"] }), "duplicate option"],
+    [q({ criteria: ["y", " "] }), "non-empty string"],
+    [q({ criteria: { y: "a", " ": "b" } }), "option name is empty"],
+    [q({ criteria: "y,n" }), "array of names or an object"],
+    [q({ criteria: null }), "needs `criteria`"],
+    [q({ levels: ["a", "b"] }), "only a score question takes `levels`"],
+    [JSON.stringify({ questions: { a: { type: "noul" } } }), "`instructions` must be"],
+    [JSON.stringify({ questions: { a: { type: "noul", instructions: "x", criteria: ["y", "n"] } } }), "noul question takes no"],
+    [JSON.stringify({ questions: { a: { type: "score", instructions: "x", levels: { lo: "a", hi: "b" } } } }), "must be an array"],
+    [JSON.stringify({ questions: { a: { type: "score", instructions: "x", levels: ["lo"] } } }), "2 to 10 levels"],
+    [JSON.stringify({ questions: { a: { type: "score", instructions: "x", levels: ["lo", "LO"] } } }), "duplicate level"],
+    [JSON.stringify({ questions: { a: { type: "score", instructions: "x", levels: ["lo", "hi"], criteria: ["y", "n"] } } }), "not `criteria`"],
+    [JSON.stringify({ questions: { " ": { type: "noul", instructions: "x" } } }), "question name is empty"],
+    [JSON.stringify({ questions: { a: { type: "noul", instructions: "x" } }, options: ["y", "n"] }), "belong inside each question"],
+    [JSON.stringify({ questions: { a: { type: "noul", instructions: "x" } }, question: "Ship?" }), "not both or neither"],
+    [JSON.stringify({ questions: { a: { type: "noul", instructions: "x" } }, state: {}, context: {} }), "both `state` and `context`"],
+    [JSON.stringify({ question: "Ship?", options: ["yes"] }), "at least two options"],
+    [JSON.stringify({ question: "Ship?", options: Array.from({ length: 33 }, (_, i) => `o${i}`) }), "33 options"],
+    [JSON.stringify({ question: " ", options: ["y", "n"] }), "`question` must be a non-empty string"],
+    [JSON.stringify({ question: "Ship?" }), "`options` must be"],
+  ]) {
+    const root = fixture({
+      "nano.app.json": MANIFEST_CONVENTION,
+      "resources/processes/t.bpmn": serviceTask(DECIDE + link("prompts/assess.json")),
+      "resources/prompts/assess.json": body,
+    });
+    const res = checkAgentPrompts(root);
+    assert(!res.ok, body);
+    assert(res.errors.some((e) => e.includes(expect)), `${body} → ${res.errors.join(" | ")}`);
+  }
+});
+
+test("decision JSON the runtime accepts passes (null-as-absent, score levels, shorthand, context)", () => {
+  for (const body of [
+    JSON.stringify({ questions: { a: { type: "noul", instructions: "x", criteria: null } }, state: null, context: {} }),
+    JSON.stringify({ questions: { a: { type: "score", instructions: "x", levels: ["lo", { label: "hi", description: "d" }] } } }),
+    JSON.stringify({ questions: { a: { type: "predicate", instructions: "x" } } }),
+    JSON.stringify({ question: "Ship?", options: { yes: "y", no: "n" }, criteria: "be careful", questions: null }),
+  ]) {
+    const root = fixture({
+      "nano.app.json": MANIFEST_CONVENTION,
+      "resources/processes/t.bpmn": serviceTask(DECIDE + link("prompts/assess.json")),
+      "resources/prompts/assess.json": body,
+    });
+    assertEquals(checkAgentPrompts(root).errors, [], body);
+  }
+});
+
+test("decision JSON linked by a NON-decide task still needs the agent result contract", () => {
+  const root = fixture({
+    "nano.app.json": MANIFEST_CONVENTION,
+    "resources/processes/t.bpmn": serviceTask(link("prompts/assess.json")),
+    "resources/prompts/assess.json": GOOD_DECISION,
+  });
+  const res = checkAgentPrompts(root);
+  assert(res.errors.some((e) => e.includes("AGENT_RESULT_FILE")));
+});

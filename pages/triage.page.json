@@ -1,0 +1,236 @@
+{
+  "schemaVersion": "1.0",
+  "title": "Triage",
+  "nodes": [
+    {
+      "type": "nav",
+      "id": "nav",
+      "props": {
+        "variant": "bar",
+        "title": "Nano Workforce",
+        "items": [
+          {
+            "label": "Overview",
+            "page": "overview"
+          },
+          {
+            "label": "Connect over MCP",
+            "page": "mcp"
+          },
+          {
+            "label": "Lineage",
+            "page": "lineage"
+          },
+          {
+            "label": "Convergence",
+            "page": "home"
+          },
+          {
+            "label": "Epics",
+            "page": "epic"
+          },
+          {
+            "label": "Feature",
+            "page": "feature"
+          },
+          {
+            "label": "Delivery Graphs",
+            "page": "delivery-graphs",
+            "badge": {
+              "source": "app",
+              "table": "delivery_graph_proposals",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "staged"
+                }
+              ],
+              "tone": "ok",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Tasks",
+            "page": "tasks",
+            "badge": {
+              "source": "app",
+              "table": "user_tasks",
+              "filter": [],
+              "tone": "danger",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Auto-resolutions",
+            "page": "auto-resolutions",
+            "badge": {
+              "source": "app",
+              "table": "escalation_auto_resolutions__read_model",
+              "filter": [
+                {
+                  "field": "review_state",
+                  "eq": "pending"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Cockpit",
+            "page": "cockpit"
+          },
+          {
+            "label": "Board",
+            "page": "board"
+          },
+          {
+            "label": "Velocity",
+            "page": "velocity"
+          },
+          {
+            "label": "Friction",
+            "page": "friction"
+          },
+          {
+            "label": "Triage",
+            "page": "triage"
+          }
+        ],
+        "sticky": true
+      }
+    },
+    {
+      "type": "text",
+      "id": "title",
+      "props": {
+        "text": "Issue triage",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "text",
+      "id": "subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Triage one GitHub issue (issue #1157): a triage agent checks it for reproduction steps, expected vs actual behaviour and version/environment. If anything is missing, the app comments asking the author and waits for the reply (a reply re-triages; no reply within NANO_TRIAGE_REPLY_TIMEOUT ends the run as stale). Once complete, a video agent reproduces the bug with Playwright, narrates it with Kokoro TTS and publishes a “before” video. You review it in Tasks: approve posts it to the issue, reject sends it back to the video agent with your feedback."
+      }
+    },
+    {
+      "type": "actionForm",
+      "id": "triage-submit",
+      "props": {
+        "title": "Triage an issue",
+        "submitLabel": "Start triage",
+        "action": {
+          "path": "/app/api/actions/start/triage",
+          "body": "{{form}}",
+          "successLabel": "Triage started — track it below. (A run already live for this issue is rejected, never double-started.)"
+        },
+        "fields": [
+          {
+            "key": "issue",
+            "label": "owner/repo#123 or a GitHub issue URL",
+            "type": "text",
+            "required": true,
+            "requiredMessage": "An issue reference is required (owner/repo#123 or an issue URL)"
+          }
+        ]
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "triage-runs",
+      "props": {
+        "title": "Triage runs",
+        "rowKey": "triage_key",
+        "refreshMs": 5000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "triage_runs_view",
+          "orderBy": {
+            "field": "updated_at",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "title",
+            "template": "{{title}}",
+            "header": "Issue",
+            "subtitleField": "triage_key",
+            "truncate": true,
+            "width": "30%",
+            "linkField": "issue_url"
+          },
+          {
+            "field": "effective_status",
+            "header": "Status",
+            "badge": true
+          },
+          {
+            "field": "reply_count",
+            "header": "Author replies"
+          },
+          {
+            "field": "video_attempts",
+            "header": "Video attempts"
+          },
+          {
+            "field": "video_url",
+            "header": "Before video",
+            "template": "Watch",
+            "linkField": "video_url"
+          },
+          {
+            "field": "posted_url",
+            "header": "Posted",
+            "template": "Comment",
+            "linkField": "posted_url"
+          },
+          {
+            "field": "updated_at",
+            "header": "Updated",
+            "format": "datetime"
+          }
+        ],
+        "detail": {
+          "fields": [
+            {
+              "field": "summary",
+              "label": "Triage summary"
+            },
+            {
+              "field": "missing",
+              "label": "Asked the author for"
+            },
+            {
+              "field": "info_requested_at",
+              "label": "Info requested at"
+            },
+            {
+              "field": "request_url",
+              "label": "Request comment"
+            },
+            {
+              "field": "video_summary",
+              "label": "Video summary"
+            },
+            {
+              "field": "review_feedback",
+              "label": "Last rejection feedback"
+            },
+            {
+              "field": "process_key",
+              "label": "Engine instance"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

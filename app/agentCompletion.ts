@@ -29,6 +29,7 @@ import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
+import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
 import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
 const now = () => new Date().toISOString();
@@ -146,6 +147,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   // Human-only acknowledgement of a friction-sweep summary (issue #1073) — informational, never
   // agent-answerable.
   FRICTION_SUMMARY_ELEMENT,
+  // Human-only review of an issue-triage before-video (issue #1157) — a human must watch it.
+  TRIAGE_REVIEW_ELEMENT,
 ]);
 
 /** Each escalation `elementId` → the `.form` whose contract governs its completion variables (the
@@ -165,6 +168,7 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [READINESS_ESCALATION_TASK_ELEMENT]: "readiness-escalation",
   [PR_MERGE_APPROVAL_ELEMENT]: "merge-approval",
   [FRICTION_SUMMARY_ELEMENT]: FRICTION_SUMMARY_FORM,
+  [TRIAGE_REVIEW_ELEMENT]: TRIAGE_REVIEW_FORM,
   // NOTE: the delivery-graph `human` node (`DELIVERY_HUMAN_ELEMENT`, ADR 0005 S3) is intentionally
   // ABSENT here. Unlike the fixed-form escalations above, ONE `delivery-human-task` element is DESIGNED
   // to render DIFFERENT forms per node (explicit → category → generic → agent-router, `app/deliveryHuman.ts`

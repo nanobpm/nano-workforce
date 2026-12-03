@@ -1,0 +1,36 @@
+{
+  "id": "triage-review",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "label": "Review the before-video",
+      "text": "The video agent reproduced this issue and recorded a narrated \"before\" video. Watch it (link in the decision context and on the [Triage page](./triage)). Approve to post it to the issue, or reject: your feedback goes back to the video agent, which records it again."
+    },
+    {
+      "type": "select",
+      "key": "reviewDecision",
+      "label": "Decision",
+      "values": [
+        { "label": "Approve — post the video to the issue", "value": "approve" },
+        { "label": "Reject — send it back to the video agent", "value": "reject" }
+      ],
+      "validate": {
+        "required": true
+      }
+    },
+    {
+      "type": "textarea",
+      "key": "feedback",
+      "label": "Feedback for the video agent",
+      "description": "What should the video agent change when it records again?",
+      "validate": {
+        "required": true
+      },
+      "conditional": {
+        "hide": "=reviewDecision != \"reject\""
+      }
+    }
+  ]
+}

@@ -1447,6 +1447,33 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
 - **Friction page** (`pages/friction.page.json`): per-sweep window, runs, per-kind counts and
   filed issues, plus the redacted signals, so the trend is visible as fixes land.
 
+## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
+
+Takes one GitHub issue from "reported" to "reproduced on video", started from the **Triage** page
+form or `POST /actions/start/triage` (`GET /triage` reads status). One row per issue in
+`triage_runs` (migration 161), keyed `owner/repo#N`; a live run is never double-started (409).
+
+- **Completeness is a decision task.** `pr.triage-fetch` puts the issue title, body and human
+  comments into `decisionState`; `senior:triage-assess` (marked
+  `io.nanobpm.agentTask.protocol=decide`, so `--auto` coding workers skip it) is answered by a
+  `--protocol decide` worker over `prompts/triage-assess.json` — three yes/no questions
+  (`has_repro_steps`, `has_expected_vs_actual`, `has_version_env`) — into `decision`.
+- **The gateway routes on FEEL** (`gw-assess`): every answer `yes` with `confidence >= 0.7` → video;
+  every answer confident with at least one `no` → `pr.triage-request-info` posts a deterministic
+  request built from the failed questions; anything else (low confidence, refused) → the
+  `senior:triage` coding agent drafts the request (or finds the issue complete), so a hesitant
+  answer never posts a wrong request.
+- **Author reply vs timeout** is an event-based gateway: the poller (`pollTriageReplies`) correlates
+  the author's first post-request comment as `triage-author-reply` (re-reads the issue and
+  re-assesses); `replyTimeout` (`NANO_TRIAGE_REPLY_TIMEOUT`, default `P7D`, per-run override on the
+  API) ends the run `stale`.
+- **Video**: `senior:triage-video` (agents-vm — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
+  MP4 on the repo's `triage-videos` prerelease → `triage-review` user task: approve →
+  `pr.triage-post` comments the video on the issue; reject → back to the video agent with the
+  reviewer's feedback.
+- **Liveness**: every agent/decision step has an `agentSlaTimeout` boundary ending the run `failed`;
+  instance tracking marks a cancelled run `abandoned`. Operator guide: `docs/issue-triage.md`.
+
 ## 14. Open questions / future
 
 - **Provisioning the existing PR branch** — resolved: the `c8ctl` host-git

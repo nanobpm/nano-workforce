@@ -138,6 +138,7 @@ import {
   reviewWaitTimeout,
 } from "./reviewWait.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
+import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
 import {
   buildUserTaskRow,
@@ -5409,7 +5410,7 @@ export async function pollUserTasks(
   // summary for the `conformance-escalation` ack (its instance is tracked on `plan_conformance`, not a
   // delivery aggregate).
   interface Subject {
-    type: "feature" | "plan" | "pr" | "delivery" | "friction";
+    type: "feature" | "plan" | "pr" | "delivery" | "friction" | "triage";
     key: string;
     title?: string | null;
     url?: string | null;
@@ -5425,6 +5426,8 @@ export async function pollUserTasks(
     waitGateLabel?: string | null;
     /** A friction sweep's operator summary (issue #1073). */
     frictionSummary?: string | null;
+    /** An issue-triage run's before-video review context (issue #1157). */
+    triageReview?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
   for (const run of await featureRuns(data).all()) {
@@ -5463,10 +5466,18 @@ export async function pollUserTasks(
     });
   }
 
+  // An issue-triage run's before-video review (issue #1157) parks on the run's own instance.
+  for (const run of await triageRuns(data).all()) {
+    if (run.process_key) {
+      subjectByInstance.set(run.process_key, { type: "triage", key: run.triage_key, title: run.title, url: run.issue_url, triageReview: triageReviewQuestion(run) });
+    }
+  }
+
   // Per-element subject type for an ORPHANED task (no subject row) — the kind implies its aggregate even
   // when tracking is lost, so the fallback row still buckets correctly on the page.
-  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction">> = {
+  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage">> = {
     [FRICTION_SUMMARY_ELEMENT]: "friction",
+    [TRIAGE_REVIEW_ELEMENT]: "triage",
     [FEATURE_ESCALATION_ELEMENT]: "feature",
     [HUMAN_ESCALATION_ELEMENT]: "feature",
     [FEATURE_BLOCKED_ELEMENT]: "feature",
@@ -5538,6 +5549,9 @@ export async function pollUserTasks(
         break;
       case FRICTION_SUMMARY_ELEMENT:
         question = subj?.frictionSummary ?? null;
+        break;
+      case TRIAGE_REVIEW_ELEMENT:
+        question = subj?.triageReview ?? null;
         break;
       case CONFORMANCE_ESCALATION_ELEMENT:
         question = conformanceEscalationQuestion(subj ? { summary: subj.conformanceSummary } : undefined);
@@ -5733,6 +5747,8 @@ export async function pollUserTasks(
     for (const run of await deliveryGraphRuns(data).find({ status: "running" })) await scanInstance(run.process_key);
     // A friction sweep's summary task (issue #1073) parks on the sweep's own instance (`sweep_key`) and
     // auto-closes after 24h, so only a recently filed sweep can still hold one — bound the scan to those.
+    // A triage run's `triage-review` task parks on the run's own instance (issue #1157).
+    for (const run of await triageRuns(data).find({ status: "awaiting_review" })) await scanInstance(run.process_key);
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }
@@ -6094,6 +6110,12 @@ export async function pollOnce(
     await pollFrictionSweep(data, engine);
   } catch (err) {
     console.error(`[poller] friction-sweep tick: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue triage (issue #1157): correlate an issue author's reply to a request for missing info.
+  try {
+    await pollTriageReplies(data, engine, currentTriageGithub());
+  } catch (err) {
+    console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
   }
   await pollEpicPhase(data, engine, engineRest);
   await pollTasklessPlanTermination(data, engine);
