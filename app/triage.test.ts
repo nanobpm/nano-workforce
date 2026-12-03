@@ -780,3 +780,18 @@ test("pre-post fence: a run superseded or cancelled while the poster reads GitHu
     }
   }
 });
+
+test("triage_runs_view (the page read model): a committed operator cancel reads cancelled, like the API", async () => {
+  const { app } = await boot();
+  const db = app.db.source().db;
+  await triageRuns(app.db).insert({ triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "abandoned", process_key: "pk-v", run_id: null, created_at: "t", updated_at: "t" } as never);
+  const read = async () => (await db.all<{ effective_status: string }>("SELECT effective_status FROM triage_runs_view WHERE triage_key = ?", [ISSUE]))[0]?.effective_status;
+  assertEquals(await read(), "abandoned");
+  await recordRunCancellation(app.db, { processKey: "pk-v", cancelledBy: "op" });
+  assertEquals(await read(), "abandoned", "an uncommitted attempt never promotes");
+  await commitRunCancellation(app.db, "pk-v");
+  assertEquals(await read(), "cancelled");
+  const page = JSON.parse(readFileSync(join(APP_ROOT, "pages/triage.page.json"), "utf8")) as { body?: unknown };
+  const text = JSON.stringify(page);
+  assert(text.includes('"table":"triage_runs_view"') && text.includes('"field":"effective_status"'), "the page renders the effective status");
+});
