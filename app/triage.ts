@@ -35,7 +35,7 @@ export const TRIAGE_PROCESS_ID = "issue-triage";
 /** The human review user task's element id (and its `.form`). */
 export const TRIAGE_REVIEW_ELEMENT = "triage-review";
 export const TRIAGE_REVIEW_FORM = "triage-review";
-/** The message the poller publishes when the issue author replies (correlated by `triageKey`). */
+/** The message the poller publishes when the issue author replies (correlated by the per-run id: `triageRunId` / `row.run_id`). */
 export const TRIAGE_REPLY_MESSAGE = "triage-author-reply";
 /** The hidden marker on every comment the app posts, so the reply scan never mistakes its own
  *  comment for the author's reply (the app may post as the issue author's own account). */
