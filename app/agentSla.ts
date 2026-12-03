@@ -123,8 +123,11 @@ export function resolveAgentSla(input: {
   let best: ResolvedAgentSla | null = null;
   for (const raw of input.labels ?? []) {
     const name = raw.trim().toLowerCase();
+    // Own-property lookup only (PR #1163 review): a label like `constructor`/`__proto__` must not
+    // resolve through the prototype chain to a non-string "budget".
+    if (!Object.hasOwn(SIZE_LABEL_AGENT_SLA, name)) continue;
     const timeout = SIZE_LABEL_AGENT_SLA[name];
-    if (timeout === undefined) continue;
+    if (typeof timeout !== "string") continue;
     if (best === null || isoDurationToMs(timeout, "PT0S") > isoDurationToMs(best.timeout, "PT0S")) {
       best = { timeout, source: `label:${name}` };
     }

@@ -1077,13 +1077,17 @@ async function submitPrCritical(
   // the findings — so the hand-off passes the live head SHA it read, and a fresh hand-off restores
   // the CURRENT head. `null` (every other caller) keeps the checkpoint resume.
   const worldSha = headShaOverride ?? (await worldRestoreSha(data, parsed.prKey));
-  // Per-run agent SLA (issue #1160): the door's resolved value wins; otherwise a feature's PR inherits
-  // its originating run's budget (`rootRequestKey`), then this PR's own earlier record, then the
-  // global default. Persisted so `startMerge` re-seeds the same budget and the escalation names it.
+  // Per-run agent SLA (issue #1160): the door's resolved value wins. Otherwise a CONTINUATION of this
+  // PR's run (a merge→convergence hand-off, or a poller re-enrollment resuming the persisted budget —
+  // both pass `handoffFrom`/`PERSISTED_MAX_ROUNDS`) keeps the PR's OWN recorded budget first, so an
+  // explicit restart value survives the hand-off; a FRESH start never reuses a prior run's record —
+  // it inherits the originating feature run's budget (`rootRequestKey`) on initial enrollment, else
+  // the global default (PR #1163 review). Persisted so `startMerge` re-seeds the same budget.
+  const isContinuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
+  const inheritedSla = await getRunAgentSla(data, effectiveRoot !== parsed.prKey ? effectiveRoot : null);
   const agentSla: ResolvedAgentSla =
     agentSlaArg ??
-    (await getRunAgentSla(data, effectiveRoot !== parsed.prKey ? effectiveRoot : null)) ??
-    (await getRunAgentSla(data, parsed.prKey)) ??
+    (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
   const seeded = {

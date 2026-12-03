@@ -78,6 +78,7 @@
           <nano:extend name="customInstructions" type="string" optional="true" />
           <nano:extend name="blockedOn" type="string" list="true" optional="true" />
           <nano:extend name="consumerPackage" type="string" optional="true" />
+          <nano:extend name="agentSlaTimeout" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

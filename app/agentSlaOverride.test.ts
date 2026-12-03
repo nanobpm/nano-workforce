@@ -79,3 +79,10 @@ test("resolveRunAgentSla: shared door resolution — explicit skips labels, labe
   assert.equal(await resolveRunAgentSla(undefined, async () => ["bug"]), null);
   await assert.rejects(resolveRunAgentSla("nope", labels));
 });
+
+test("resolveAgentSla ignores labels that name inherited Object properties (PR #1163 review)", () => {
+  for (const label of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.deepEqual(resolveAgentSla({ labels: [label], fallback: "PT2H" }), { timeout: "PT2H", source: "default" });
+  }
+  assert.deepEqual(resolveAgentSla({ labels: ["constructor", "size:large"] }), { timeout: "PT4H", source: "label:size:large" });
+});

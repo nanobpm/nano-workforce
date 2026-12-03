@@ -199,6 +199,7 @@
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="autoResolveEscalations" type="boolean" optional="true" />
           <nano:extend name="customInstructions" type="string" optional="true" />
+          <nano:extend name="agentSlaTimeout" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

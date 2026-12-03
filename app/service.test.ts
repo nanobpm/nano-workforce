@@ -3522,3 +3522,26 @@ test("submitPr: a feature's PR inherits its run's SLA; no record falls back to t
     assertEquals(vars()?.agentSlaSource, "default");
   });
 });
+
+// PR #1163 review: a fresh start never reuses a prior run's record; a continuation keeps the PR's own.
+test("submitPr: fresh starts re-resolve the SLA; hand-offs/re-enrollments keep the PR's own record (#1160)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, stores, vars } = captureRoot();
+    stores.run_agent_sla = {
+      rows: [
+        { subject_key: "owner/repo#7", timeout: "PT4H", source: "label:size:large", updated_at: "x" },
+        { subject_key: "owner/repo#64", timeout: "PT6H", source: "explicit", updated_at: "x" },
+        { subject_key: "owner/repo#65", timeout: "PT6H", source: "explicit", updated_at: "x" },
+      ],
+      key: "subject_key",
+    };
+    const standalone = { repo: "owner/repo", number: 64, url: "https://github.com/owner/repo/pull/64", prKey: "owner/repo#64" };
+    await submitPr(data, engine, standalone, [], 20, false, null);
+    assertEquals(vars()?.agentSlaTimeout, AGENT_SLA_TIMEOUT, "a fresh restart without override falls back to the default");
+    assertEquals(vars()?.agentSlaSource, "default");
+    const linked = { repo: "owner/repo", number: 65, url: "https://github.com/owner/repo/pull/65", prKey: "owner/repo#65" };
+    await submitPr(data, engine, linked, [], PERSISTED_MAX_ROUNDS, false, "owner/repo#7");
+    assertEquals(vars()?.agentSlaTimeout, "PT6H", "a continuation keeps the PR's own explicit budget over the feature's");
+    assertEquals(vars()?.agentSlaSource, "explicit");
+  });
+});
