@@ -423,6 +423,17 @@ function ownsRun(row: TriageRunRow, owner: string | undefined): boolean {
   return owner === undefined || row.run_id === owner;
 }
 
+/** The pre-post fence (issue #1157 review): a public GitHub comment is an external side effect no DB
+ *  fence can roll back, so it is re-checked IMMEDIATELY before the post — after every awaited GitHub
+ *  read — against the DERIVED row: the job must still own the run AND the run must not have been
+ *  cancelled/terminated out-of-band (`abandoned`). This shrinks the check→post window to the single
+ *  comment call; the residue (a cancel landing during that one call) is inherent to a non-transactional
+ *  remote and is covered by the per-step marker (a retry adopts, never duplicates). */
+export async function mayPostFor(data: DataLayer, triageKey: string, owner: string | undefined): Promise<boolean> {
+  const row = await triageTracking(data).get(triageKey);
+  return row !== null && row !== undefined && ownsRun(row, owner) && row.derived_status !== "abandoned";
+}
+
 /** The fence owner of a triage job: its `triageRunId` variable. Fails closed — a job with no run id
  *  cannot prove ownership, so it fails (incident) rather than writing unfenced. */
 export function triageJobOwner(variables: Record<string, unknown>): string {
@@ -518,6 +529,7 @@ export async function requestInfo(
   }
   const { author } = await github.issue(row.repo, row.issue_number);
   const asks = missingFromDecision(decision) ?? str(missing) ?? row.missing;
+  if (!(await mayPostFor(data, triageKey, owner))) return; // superseded/cancelled while we read GitHub
   const url = await github.comment(row.repo, row.issue_number, `${marker}\n${requestInfoComment(author, asks)}`);
   const requestedAt = at.toISOString();
   await fencedTriageUpdate(data, triageKey, owner, {
@@ -573,6 +585,7 @@ export async function postVideo(data: DataLayer, github: TriageGithub, triageKey
   // Same per-step marker as the info request: a retry after a lost response adopts the comment.
   const marker = triageStepMarker("video", stepKey ?? `${row.process_key ?? "none"}:${row.video_attempts ?? 0}`);
   const prior = ((await github.listComments(row.repo, row.issue_number)) ?? []).find((c) => c.body.includes(marker));
+  if (!prior && !(await mayPostFor(data, triageKey, owner))) return null; // superseded/cancelled while we read GitHub
   const url = prior
     ? `https://github.com/${row.repo}/issues/${row.issue_number}#issuecomment-${prior.id}`
     : await github.comment(row.repo, row.issue_number, `${marker}\n${postVideoComment(row.video_url, row.video_summary)}`);

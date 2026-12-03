@@ -717,3 +717,24 @@ test("startTriage: a start superseded while createInstance is in flight never ov
     if (outcome === "resolve") assert((await first).processInstanceKey !== second, "the stale start did not overwrite process_key");
   }
 });
+
+test("pre-post fence: a run superseded or cancelled while the poster reads GitHub posts nothing", async () => {
+  for (const flip of [{ run_id: "new" }, { status: "abandoned" }]) {
+    for (const step of ["request", "video"] as const) {
+      const { app, stub } = await boot();
+      await triageRuns(app.db).insert({
+        triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_review", process_key: "pk", run_id: "old",
+        missing: "- x", summary: null, issue_author: "alice", info_requested_at: null, request_url: null, request_comment_id: null, reply_count: 0,
+        video_url: "v", video_summary: null, video_attempts: 1, review_feedback: null, posted_url: null, created_at: "t", updated_at: "t",
+      });
+      // The race: ownership holds at entry, then flips during the awaited GitHub read before the post.
+      const github = { ...stub.github, listComments: async () => {
+        await triageRuns(app.db).update(ISSUE, flip);
+        return stub.comments;
+      } };
+      if (step === "request") await requestInfo(app.db, github, ISSUE, "- x", null, new Date(), "job", "old");
+      else assertEquals(await postVideo(app.db, github, ISSUE, new Date(), "job", "old"), null);
+      assertEquals(stub.posted.length, 0, `${step} after ${JSON.stringify(flip)}: nothing posted`);
+    }
+  }
+});
