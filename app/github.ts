@@ -1242,7 +1242,8 @@ export async function fetchIssueBody(
 /** Best-effort read of an issue's (or PR's — a PR is an issue to this endpoint) label names (issue
  * #1160: a `size:*` label requests a longer per-run agent SLA). Empty on any failure — a label read
  * must never block a start; the run then falls back to the global default SLA. Bounded like
- * {@link fetchIssueBody}. */
+ * {@link fetchIssueBody}. Requests `per_page=100` — GitHub caps an issue at 100 labels, so one page
+ * is the complete set (the default 30 could hide a `size:*` label). */
 export async function fetchIssueLabels(
   repo: string,
   number: number | string,
@@ -1257,11 +1258,11 @@ export async function fetchIssueLabels(
       : [];
   try {
     if (await useGh()) {
-      const out = await runGh(["api", `repos/${repo}/issues/${number}/labels`], { timeoutMs });
+      const out = await runGh(["api", `repos/${repo}/issues/${number}/labels?per_page=100`], { timeoutMs });
       return namesOf(JSON.parse(out));
     }
     if (!token) return [];
-    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}/labels`, {
+    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}/labels?per_page=100`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
       signal: AbortSignal.timeout(timeoutMs),
     });

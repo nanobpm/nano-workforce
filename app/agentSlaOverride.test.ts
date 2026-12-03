@@ -1,4 +1,5 @@
 // Issue #1160: per-run agent SLA override — precedence (explicit > label > default), validation and cap.
+import { DEFAULT_AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -51,7 +52,7 @@ test("cap: the maximum is accepted, anything above it is rejected with a clear e
 test("every size label maps to a valid duration within the cap", () => {
   for (const [label, timeout] of Object.entries(SIZE_LABEL_AGENT_SLA)) {
     assert.equal(parseAgentSlaOverride(timeout), timeout, label);
-    assert.ok(isoDurationToMs(timeout, "PT0S") > isoDurationToMs(AGENT_SLA_TIMEOUT, "PT0S"), label);
+    assert.ok(isoDurationToMs(timeout, "PT0S") > isoDurationToMs(DEFAULT_AGENT_SLA_TIMEOUT, "PT0S"), label);
   }
 });
 
