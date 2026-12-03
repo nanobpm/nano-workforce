@@ -316,6 +316,47 @@ const flowBetween = (from: string, to: string): RegExp =>
   new RegExp(
     `<(?:\\w+:)?sequenceFlow\\b(?=[^>]*\\bsourceRef="${escapeRe(from)}")(?=[^>]*\\btargetRef="${escapeRe(to)}")[^>]*>`,
   );
+const SLA_CHECK_STARVED_INPUT = /<(?:\w+:)?input\b[^>]*\bsource="=\s*([A-Za-z_]\w*)[^"]*"[^>]*\btarget="starved"/;
+const START_EVENT_ID = /<(?:\w+:)?startEvent\b[^>]*\bid="([^"]*)"/g;
+const THROW_EVENT = /<(?:\w+:)?intermediateThrowEvent\b[^>]*\bid="([^"]*)"[^>]*>[\s\S]*?<\/(?:\w+:)?intermediateThrowEvent>/g;
+const SEQUENCE_FLOW_TAG = /<(?:\w+:)?sequenceFlow\b[^>]*>/g;
+/** Node ids reachable (inclusive) from `from` over the sequence flows in `body`. */
+const reachableFrom = (body: string, from: string[]): Set<string> => {
+  const edges = new Map<string, string[]>();
+  for (const [tag] of body.matchAll(SEQUENCE_FLOW_TAG)) {
+    const src = tag.match(/\bsourceRef="([^"]*)"/)?.[1];
+    const dst = tag.match(/\btargetRef="([^"]*)"/)?.[1];
+    if (src === undefined || dst === undefined) continue;
+    edges.set(src, [...(edges.get(src) ?? []), dst]);
+  }
+  const seen = new Set<string>(from);
+  const queue = [...from];
+  for (let n = queue.shift(); n !== undefined; n = queue.shift()) {
+    for (const next of edges.get(n) ?? []) {
+      if (seen.has(next)) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return seen;
+};
+/**
+ * The queue-starvation path is CONNECTED (review of #1162): from the scope's start, an
+ * `=agentSlaTimeout` timer is reachable, and from it a throw event that sets `starvedFlag` to true —
+ * the very flag the checker reads as its `starved` input. A disconnected path never marks a
+ * never-activated job starved, so it would wait forever.
+ */
+const starvationWired = (body: string, starvedFlag: string): boolean => {
+  const fromStart = reachableFrom(body, [...body.matchAll(START_EVENT_ID)].map((m) => m[1]));
+  const writer = new RegExp(`<(?:\\w+:)?output\\b[^>]*\\bsource="=\\s*true\\s*"[^>]*\\btarget="${escapeRe(starvedFlag)}"`);
+  const writers = [...body.matchAll(THROW_EVENT)].filter(([b]) => writer.test(b)).map((m) => m[1]);
+  return [...body.matchAll(TIMER_CATCH)]
+    .filter(([b]) => SLA_DURATION.test(b) && fromStart.has(b.match(/\bid="([^"]*)"/)?.[1] ?? ""))
+    .some((m) => {
+      const after = reachableFrom(body, [m[1]]);
+      return writers.some((w) => after.has(w));
+    });
+};
 /** The boundary condition fires exactly on the mapped flag: `=<flag>` or `=<flag> = true`. */
 const conditionWatches = (block: string, flag: string): boolean => {
   const cond = block.match(BOUNDARY_CONDITION)?.[1]?.trim();
@@ -345,12 +386,15 @@ function activationAnchoredSlaTasks(xml: string): string[] {
       .flatMap((b) => {
         const checkId = b.match(SERVICE_TASK_ID)?.[1];
         const flag = b.match(SLA_CHECK_EXPIRY_OUTPUT)?.[1];
-        if (!checkId || !flag) return [];
-        const looped = timers.some((t) => flowBetween(t, checkId).test(body) && flowBetween(checkId, t).test(body));
-        return looped ? [flag] : [];
+        const starved = b.match(SLA_CHECK_STARVED_INPUT)?.[1];
+        if (!checkId || !flag || !starved) return [];
+        const fromStart = reachableFrom(body, [...body.matchAll(START_EVENT_ID)].map((m) => m[1]));
+        const looped = timers.some(
+          (t) => fromStart.has(t) && flowBetween(t, checkId).test(body) && flowBetween(checkId, t).test(body),
+        );
+        return looped && starvationWired(body, starved) ? [flag] : [];
       });
     if (flags.length === 0) continue;
-    if (!SLA_DURATION.test(body)) continue; // the queue-starvation timer chain
     const guarded = [...xml.matchAll(BOUNDARY_EVENT)].some(([block]) => {
       if (!CONDITIONAL_DEFINITION.test(block) || NON_INTERRUPTING.test(block)) return false;
       if (!flags.some((flag) => conditionWatches(block, flag))) return false;
