@@ -491,7 +491,7 @@ test("fetchIssueTitle: token mode with no token is a no-op (null)", async () => 
 // Issue #1160: `fetchIssueLabels` feeds the size-label → agent SLA mapping; best-effort like the title.
 test("fetchIssueLabels: returns the label names on a successful token-transport read", async () => {
   const stub = ((url: string | URL | Request) => {
-    assertEquals(String(url).endsWith("/repos/owner/repo/issues/1160/labels"), true);
+    assertEquals(String(url).endsWith("/repos/owner/repo/issues/1160/labels?per_page=100"), true);
     return Promise.resolve(new Response(JSON.stringify([{ name: "size:large" }, { name: "bug" }, { id: 3 }]), { status: 200 }));
   }) as typeof fetch;
   const labels = await withTitleFetch(stub, "t0ken", () => fetchIssueLabels("owner/repo", 1160, "t0ken"));

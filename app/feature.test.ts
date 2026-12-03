@@ -721,7 +721,7 @@ async function startWithLabels(labels: string[], explicit: string | null) {
   process.env["GITHUB_TOKEN"] = "t0ken";
   globalThis.fetch = ((url: string | URL | Request) => {
     const u = String(url);
-    if (u.endsWith("/repos/owner/repo/issues/42/labels")) {
+    if (u.endsWith("/repos/owner/repo/issues/42/labels?per_page=100")) {
       return Promise.resolve(new Response(JSON.stringify(labels.map((name) => ({ name }))), { status: 200 }));
     }
     return Promise.resolve(new Response("{}", { status: 404 }));
