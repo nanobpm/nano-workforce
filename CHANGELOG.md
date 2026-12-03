@@ -1,3 +1,9 @@
+## [0.241.0](https://github.com/nanobpm/nano-workforce/compare/v0.240.1...v0.241.0) (2026-12-03)
+
+### Features
+
+* per-run agent SLA override (agentSlaTimeout + size label) ([#1163](https://github.com/nanobpm/nano-workforce/issues/1163)) ([9812838](https://github.com/nanobpm/nano-workforce/commit/9812838a5337da68f7917181dde98b41d95ab39e)), closes [#1160](https://github.com/nanobpm/nano-workforce/issues/1160) [#1159](https://github.com/nanobpm/nano-workforce/issues/1159)
+
 ## [0.240.1](https://github.com/nanobpm/nano-workforce/compare/v0.240.0...v0.240.1) (2026-12-03)
 
 ### Bug Fixes
