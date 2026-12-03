@@ -276,7 +276,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("ic_gw_answer->record-implementing") && flows.includes("record-implementing->implement-task"),
+          flows.includes("ic_gw_answer->record-implementing") && flows.includes("record-implementing->implement-sla-arm"),
           `answer routed back to implement-task through the cell reset (flows: ${flows.join(", ")})`,
         );
         assert.ok(
@@ -677,7 +677,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("wait-caps-resolved->implement-cell-call") && flows.includes("slice-branch->implement-task"),
+          flows.includes("wait-caps-resolved->implement-cell-call") && flows.includes("slice-branch->implement-sla-arm"),
           `caps-resolved released the barrier into the implement cell (flows: ${flows.join(", ")})`,
         );
         assert.equal(
@@ -759,7 +759,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         assert.ok(
           answered.includes("w_gw_answer->record-task-implementing") &&
             answered.includes("record-task-implementing->implement-cell-call") &&
-            answered.includes("slice-branch->implement-task"),
+            answered.includes("slice-branch->implement-sla-arm"),
           `answering the caps escalation reset the stale question and released the barrier into the implement cell (flows: ${answered.join(", ")})`,
         );
         assert.equal(featureRan, true, "the agent was dispatched once the operator answered the caps escalation");
@@ -813,7 +813,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         assert.ok(
           entered.includes("w_gw_answer->record-task-implementing") &&
             entered.includes("record-task-implementing->implement-cell-call") &&
-            entered.includes("slice-branch->implement-task"),
+            entered.includes("slice-branch->implement-sla-arm"),
           `answering the caps escalation reset the stale question and released the barrier into the implement cell (flows: ${entered.join(", ")})`,
         );
 
@@ -830,7 +830,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
           `the claimed completion auto-retried through the cell's reset (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          flows.includes("record-implementing->implement-task"),
+          flows.includes("record-implementing->implement-sla-arm"),
           `the retry re-entered the implement task (flows: ${flows.join(", ")})`,
         );
         assert.equal(featureCalls, 2, "the auto-retry re-dispatched the implement agent exactly once");
