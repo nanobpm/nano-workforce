@@ -608,9 +608,9 @@ export function findAuthorReply(comments: readonly IssueComment[], author: strin
  *  subscription open). The reply scan only publishes then: a reply that lands before the BPMN
  *  reaches the wait is kept (the row stays `awaiting_author`) and published on a later pass, and a
  *  reply already correlated (instance moved on) is never re-published. */
-async function awaitingReply(engine: EngineClient, processKey: string, triageKey: string): Promise<boolean> {
+async function awaitingReply(engine: EngineClient, processKey: string, runId: string): Promise<boolean> {
   const waits = await engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "MESSAGE" });
-  return waits.some((w) => w.waitStateType === "MESSAGE" && w.messageName === TRIAGE_REPLY_MESSAGE && (w.correlationKey === undefined || w.correlationKey === triageKey));
+  return waits.some((w) => w.waitStateType === "MESSAGE" && w.messageName === TRIAGE_REPLY_MESSAGE && (w.correlationKey === undefined || w.correlationKey === runId));
 }
 
 /** The poller pass (issue #1157): for every run parked on the author-reply wait, read the issue's
@@ -625,14 +625,16 @@ async function awaitingReply(engine: EngineClient, processKey: string, triageKey
 export async function pollTriageReplies(data: DataLayer, engine: EngineClient, github: TriageGithub, at: Date = new Date()): Promise<number> {
   let published = 0;
   for (const row of await triageTracking(data).find({ derived_status: "awaiting_author" })) {
-    if (!row.info_requested_at || !row.process_key) continue;
+    // Correlate by the per-run id, never the shared issue key: after a cancel + restart a stale
+    // subscription of the superseded instance must never receive the new run's reply.
+    if (!row.info_requested_at || !row.process_key || !row.run_id) continue;
     try {
       const comments = await github.listComments(row.repo, row.issue_number);
       if (!comments) continue;
       const reply = findAuthorReply(comments, row.issue_author, row.info_requested_at, row.request_comment_id ?? null);
       if (!reply) continue;
-      if (!(await awaitingReply(engine, row.process_key, row.triage_key))) continue;
-      await engine.publishMessage({ name: TRIAGE_REPLY_MESSAGE, correlationKey: row.triage_key, variables: { authorReply: reply.body } });
+      if (!(await awaitingReply(engine, row.process_key, row.run_id))) continue;
+      await engine.publishMessage({ name: TRIAGE_REPLY_MESSAGE, correlationKey: row.run_id, variables: { authorReply: reply.body } });
       await data
         .open()
         .exec(

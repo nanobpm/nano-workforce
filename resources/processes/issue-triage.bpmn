@@ -2,7 +2,7 @@
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_issue_triage" targetNamespace="http://nanobpm.io/nano-workforce">
   <bpmn:message id="Message_triageAuthorReply" name="triage-author-reply">
     <bpmn:extensionElements>
-      <zeebe:subscription correlationKey="=triageKey" />
+      <zeebe:subscription correlationKey="=triageRunId" />
       <zeebe:properties>
         <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageReplyIn" />
       </zeebe:properties>

@@ -306,7 +306,19 @@ test("flow: confidently missing → deterministic request (no agent) → author 
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 0);
   // The author replies (after the request) — the poller correlates it exactly once.
   stub.comments.push({ id: 9, login: "alice", body: "v2.3.1 on Linux", association: "NONE", createdAt: new Date(Date.now() + 60_000).toISOString() });
+  const sent: { correlationKey?: string }[] = [];
+  const realPublish = app.engine.publishMessage.bind(app.engine);
+  app.engine.publishMessage = async (m) => {
+    sent.push(m);
+    return realPublish(m);
+  };
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1);
+  app.engine.publishMessage = realPublish;
+  // Correlated by the per-run id, never the shared issue key: a superseded run's stale subscription
+  // (cancel + restart) can never receive the new run's reply.
+  const runId = (await triageRuns(app.db).get(ISSUE))?.run_id;
+  assert(runId, "the run carries an ownership id");
+  assertEquals(sent.map((m) => m.correlationKey), [runId]);
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 0, "never published twice for one reply");
   await app.settle();
 
