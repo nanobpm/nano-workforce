@@ -135,23 +135,90 @@ function enclosingServiceTask(bpmn: string, index: number): string {
 }
 
 const DECISION_QUESTION_TYPES = new Set(["choice", "noul", "predicate", "score"]);
+// Limits of nano-coder `source/nano/decide.d` (`maxInputBytes`, `maxQuestions`, `maxOptions`, `minLevels`/`maxLevels`).
+const MAX_DECISION_INPUT_BYTES = 1 << 20;
 const MAX_DECISION_QUESTIONS = 32;
+const MAX_DECISION_OPTIONS = 32;
+const MIN_DECISION_LEVELS = 2;
+const MAX_DECISION_LEVELS = 10;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-function optionCount(v: unknown): number {
-  if (Array.isArray(v)) return v.length;
-  return isRecord(v) ? Object.keys(v).length : 0;
+/** decide.d `field`: a key whose value is absent OR JSON `null` counts as absent. */
+function field(o: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(o, key) && o[key] !== null ? o[key] : undefined;
 }
 
-/** Validate a decision prompt against the `nano-coder --decide` input schema (nano-coder
- *  docs/decisions.md): named `questions` (1–32; `choice` with 2–32 `criteria`, `noul`/`predicate`,
- *  or `score` with 2–10 `levels`; each with `instructions`), or the single-choice shorthand
- *  `{question, options}`. Returns the problems (empty = valid). A malformed decision prompt fails the
- *  job with `retries: 0` at runtime — this turns it into a build failure instead. */
+function nonBlank(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "";
+}
+
+/** decide.d `withOptions`: an array of non-blank names or an object of name → description; names are
+ *  unique case-insensitively (after trimming); 2–32 of them. */
+function optionsProblem(where: string, v: unknown): string | null {
+  let names: string[];
+  if (Array.isArray(v)) {
+    if (!v.every(nonBlank)) return `${where}every option must be a non-empty string`;
+    names = v.map((o) => o.trim());
+  } else if (isRecord(v)) {
+    names = Object.keys(v).map((k) => k.trim());
+    if (names.some((n) => n === "")) return `${where}an option name is empty`;
+  } else {
+    return `${where}options must be an array of names or an object of name → description`;
+  }
+  if (new Set(names.map((n) => n.toLowerCase())).size !== names.length) return `${where}has a duplicate option`;
+  if (names.length < 2) return `${where}a choice needs at least two options`;
+  if (names.length > MAX_DECISION_OPTIONS) return `${where}has ${names.length} options; the limit is ${MAX_DECISION_OPTIONS}`;
+  return null;
+}
+
+/** decide.d `withLevels`: an ARRAY (lowest first) of non-blank labels or `{label, description}`;
+ *  labels unique case-insensitively; 2–10 of them. */
+function levelsProblem(where: string, v: unknown): string | null {
+  if (!Array.isArray(v)) return `${where}\`levels\` must be an array, lowest first`;
+  const labels: string[] = [];
+  for (const l of v) {
+    const label = typeof l === "string" ? l.trim() : isRecord(l) && typeof field(l, "label") === "string" ? String(l.label).trim() : "";
+    if (!label) return `${where}every level must be a non-empty label or {"label", "description"}`;
+    if (labels.includes(label.toLowerCase())) return `${where}duplicate level "${label}"`;
+    labels.push(label.toLowerCase());
+  }
+  if (labels.length < MIN_DECISION_LEVELS || labels.length > MAX_DECISION_LEVELS) {
+    return `${where}a score needs ${MIN_DECISION_LEVELS} to ${MAX_DECISION_LEVELS} levels; it has ${labels.length}`;
+  }
+  return null;
+}
+
+/** decide.d `parseQuestion`. */
+function questionProblem(name: string, v: unknown): string | null {
+  const where = `question ${JSON.stringify(name)}: `;
+  if (!isRecord(v)) return `${where}must be an object`;
+  const type = field(v, "type");
+  if (typeof type !== "string" || !DECISION_QUESTION_TYPES.has(type)) return `${where}\`type\` must be "choice", "noul" (or "predicate") or "score"`;
+  if (!nonBlank(field(v, "instructions"))) return `${where}\`instructions\` must be a non-empty string`;
+  const criteria = field(v, "criteria");
+  const levels = field(v, "levels");
+  if (type === "noul" || type === "predicate") return criteria !== undefined ? `${where}a noul question takes no \`criteria\`` : null;
+  if (type === "score") {
+    if (criteria !== undefined) return `${where}a score question takes \`levels\`, not \`criteria\``;
+    if (levels === undefined) return `${where}a score question needs \`levels\`, lowest first`;
+    return levelsProblem(where, levels);
+  }
+  if (levels !== undefined) return `${where}only a score question takes \`levels\``;
+  if (criteria === undefined) return `${where}a choice question needs \`criteria\` (its options)`;
+  return optionsProblem(where, criteria);
+}
+
+/** Validate a decision prompt exactly as the runtime parser does — a faithful port of nano-coder
+ *  `parseInput` (source/nano/decide.d, docs/decisions.md), so the build gate accepts precisely the
+ *  inputs `nano-coder --decide` accepts. Like the runtime it reports the FIRST problem. Returns the
+ *  problems (empty = valid). A malformed decision prompt fails the job with `retries: 0` at runtime —
+ *  this turns it into a build failure instead. */
 export function decisionPromptProblems(body: string): string[] {
+  const bytes = Buffer.byteLength(body, "utf8");
+  if (bytes > MAX_DECISION_INPUT_BYTES) return [`is ${bytes} bytes; the limit is ${MAX_DECISION_INPUT_BYTES}`];
   let doc: unknown;
   try {
     doc = JSON.parse(body);
@@ -159,33 +226,33 @@ export function decisionPromptProblems(body: string): string[] {
     return [`is not valid JSON (${e instanceof Error ? e.message : String(e)})`];
   }
   if (!isRecord(doc)) return ["is not a JSON object"];
-  if (typeof doc.question === "string") {
-    const n = optionCount(doc.options);
-    return n >= 2 && n <= 32 ? [] : [`shorthand \`question\` needs 2–32 \`options\` (has ${n})`];
+  const problem = decisionDocProblem(doc);
+  return problem === null ? [] : [problem];
+}
+
+function decisionDocProblem(doc: Record<string, unknown>): string | null {
+  if (field(doc, "state") !== undefined && field(doc, "context") !== undefined) return "gives both `state` and `context` (give one)";
+  const qs = field(doc, "questions");
+  const q1 = field(doc, "question");
+  if ((qs === undefined) === (q1 === undefined)) return "must give `questions` (an object of named questions) or a single `question`, not both or neither";
+  if (q1 !== undefined) {
+    if (!nonBlank(q1)) return "`question` must be a non-empty string";
+    const opts = field(doc, "options");
+    if (opts === undefined) return "`options` must be an array of names or an object of name → description";
+    return optionsProblem(`question "decision": `, opts);
   }
-  if (!isRecord(doc.questions)) return ["has no `questions` object (or `question` + `options` shorthand)"];
-  const names = Object.keys(doc.questions);
-  const problems: string[] = [];
-  if (names.length === 0 || names.length > MAX_DECISION_QUESTIONS) {
-    problems.push(`must have 1–${MAX_DECISION_QUESTIONS} questions (has ${names.length})`);
+  if (field(doc, "options") !== undefined || field(doc, "criteria") !== undefined) {
+    return "`options` and `criteria` belong inside each question when `questions` is given";
   }
+  if (!isRecord(qs) || Object.keys(qs).length === 0) return "`questions` must be a non-empty object of named questions";
+  const names = Object.keys(qs).sort();
+  if (names.length > MAX_DECISION_QUESTIONS) return `has ${names.length} questions; the limit is ${MAX_DECISION_QUESTIONS}`;
   for (const name of names) {
-    const q = doc.questions[name];
-    if (!isRecord(q)) {
-      problems.push(`question "${name}" is not an object`);
-      continue;
-    }
-    const type = typeof q.type === "string" ? q.type : "";
-    if (!DECISION_QUESTION_TYPES.has(type)) problems.push(`question "${name}" has type "${type}" (want choice, noul, predicate or score)`);
-    if (typeof q.instructions !== "string" || q.instructions.trim() === "") problems.push(`question "${name}" has no instructions`);
-    if (type === "choice" && (optionCount(q.criteria) < 2 || optionCount(q.criteria) > 32)) {
-      problems.push(`choice question "${name}" needs 2–32 criteria`);
-    }
-    if (type === "score" && (optionCount(q.levels) < 2 || optionCount(q.levels) > 10)) {
-      problems.push(`score question "${name}" needs 2–10 levels`);
-    }
+    if (name.trim() === "") return "a question name is empty";
+    const p = questionProblem(name, qs[name]);
+    if (p !== null) return p;
   }
-  return problems;
+  return null;
 }
 
 // Extract the `<zeebe:linkedResource linkName="prompt" …>` links from a BPMN source. Each agent

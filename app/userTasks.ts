@@ -24,6 +24,7 @@ import { FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, type FeatureEscala
 import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import type { UserTaskSubjectType } from "./subjectTypes.ts";
 import { TRIAGE_REVIEW_ELEMENT } from "./triage.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
 
@@ -273,7 +274,7 @@ export function userTaskKindLabel(elementId: string): string | undefined {
 export interface UserTaskContext {
   userTaskKey: string;
   elementId: string;
-  subjectType: "feature" | "plan" | "pr" | "delivery" | "agent" | "friction" | "triage";
+  subjectType: UserTaskSubjectType;
   subjectKey: string;
   /** The subject's human-readable title from its own row (`feature_runs`/`plans`/`pull_requests`.
    *  `title`). Optional/blank tolerated — `buildUserTaskRow` coalesces it to `subjectKey` so the

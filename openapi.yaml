@@ -601,7 +601,7 @@ components:
           description: The PR key when this escalation belongs to a PR (review/merge loop); null for feature / plan / delivery / agent subjects.
         subjectType:
           type: string
-          description: The domain subject kind — feature | plan | pr | delivery | agent.
+          description: The domain subject kind — feature | plan | pr | delivery | agent | friction | triage.
         subjectKey:
           type: string
           description: The subject aggregate key (feature_key / plan_key / pr_key).
@@ -5655,7 +5655,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [feature, epic, plan, pr, delivery, agent]
+              enum: [epic, feature, plan, pr, delivery, agent, friction, triage]
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
