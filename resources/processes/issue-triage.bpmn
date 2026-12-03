@@ -46,7 +46,7 @@
         <nano:shape id="TriageVideoIn" name="Record before-video — input">
           <nano:extend name="triageKey" type="string" />
           <nano:extend name="videoUrl" type="string" optional="true" />
-          <nano:extend name="summary" type="string" optional="true" />
+          <nano:extend name="videoSummary" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="TriagePostIn" name="Post approved video — input">
           <nano:extend name="triageKey" type="string" />

@@ -365,8 +365,8 @@ export function requestInfoComment(author: string | null, missing: string | null
  *  On the confident decision path the missing items come deterministically from the decision
  *  answers ({@link missingFromDecision}); on the draft-agent path from the agent's `missing`.
  *  `info_requested_at` is stamped BEFORE the comment is posted, so a reply the author posts within
- *  the same second is never missed by the scan. Idempotent per retry: the comment is re-posted only
- *  when the previous attempt failed before recording its URL. */
+ *  the same second is never missed by the scan. Idempotent per retry: a retry whose earlier attempt
+ *  already recorded the request URL (still awaiting the author) posts nothing. */
 export async function requestInfo(
   data: DataLayer,
   github: TriageGithub,
@@ -377,6 +377,10 @@ export async function requestInfo(
 ): Promise<void> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
+  // A retried job whose earlier attempt already posted this request (URL recorded, still parked on
+  // the reply) must not post a second comment. `request_url` is cleared when a reply is correlated,
+  // so a later reply→re-assess loop posts its own fresh request.
+  if (row.status === "awaiting_author" && row.request_url) return;
   const { author } = await github.issue(row.repo, row.issue_number);
   const requestedAt = at.toISOString();
   const asks = missingFromDecision(decision) ?? str(missing) ?? row.missing;
@@ -401,7 +405,7 @@ export async function setTriageStatus(data: DataLayer, triageKey: string, status
 export async function recordVideo(
   data: DataLayer,
   triageKey: string,
-  result: { videoUrl: unknown; summary: unknown; feedback?: unknown },
+  result: { videoUrl: unknown; videoSummary: unknown; feedback?: unknown },
   at: Date = new Date(),
 ): Promise<void> {
   const row = await triageRuns(data).get(triageKey);
@@ -409,7 +413,7 @@ export async function recordVideo(
   await triageRuns(data).update(triageKey, {
     status: "awaiting_review",
     video_url: str(result.videoUrl),
-    video_summary: str(result.summary),
+    video_summary: str(result.videoSummary),
     video_attempts: (row.video_attempts ?? 0) + 1,
     review_feedback: str(result.feedback) ?? row.review_feedback,
     updated_at: at.toISOString(),
@@ -468,12 +472,24 @@ export async function pollTriageReplies(data: DataLayer, engine: EngineClient, g
       if (!reply) continue;
       const res = data
         .source()
-        .db.run("UPDATE triage_runs SET status = 'triaging', reply_count = reply_count + 1, updated_at = ? WHERE triage_key = ? AND status = 'awaiting_author'", [
+        .db.run("UPDATE triage_runs SET status = 'triaging', reply_count = reply_count + 1, request_url = NULL, updated_at = ? WHERE triage_key = ? AND status = 'awaiting_author'", [
           at.toISOString(),
           row.triage_key,
         ]);
       if (!res || res.changes === 0) continue;
-      await engine.publishMessage({ name: TRIAGE_REPLY_MESSAGE, correlationKey: row.triage_key, variables: { authorReply: reply.body } });
+      try {
+        await engine.publishMessage({ name: TRIAGE_REPLY_MESSAGE, correlationKey: row.triage_key, variables: { authorReply: reply.body } });
+      } catch (err) {
+        // Roll the CAS back so the next pass re-publishes — otherwise the row sits on `triaging`,
+        // which no pass scans, and the reply is lost until the engine's timeout marks it stale.
+        data
+          .source()
+          .db.run(
+            "UPDATE triage_runs SET status = 'awaiting_author', reply_count = reply_count - 1, request_url = ? WHERE triage_key = ? AND status = 'triaging'",
+            [row.request_url ?? null, row.triage_key],
+          );
+        throw err;
+      }
       published += 1;
     } catch (err) {
       console.error(`[poller] triage reply (${row.triage_key}): ${err instanceof Error ? err.message : String(err)}`);

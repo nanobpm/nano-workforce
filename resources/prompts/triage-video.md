@@ -51,7 +51,7 @@ Write every file (recording, WAV, MP4) **inside your job workspace** — nothing
 Do **not** comment on the issue: the app posts the video only after a human approves it.
 
 If you could not reproduce the bug, still record what you saw and say so in the narration
-and the summary; the reviewer decides.
+and the `videoSummary`; the reviewer decides.
 
 ## If the reviewer rejected a previous video
 
@@ -65,12 +65,12 @@ Write a JSON object to the file named by `AGENT_RESULT_FILE`:
 ```json
 {
   "videoUrl": "https://github.com/<owner/repo>/releases/download/triage-videos/issue-123-before.mp4",
-  "summary": "Reproduced: saving an empty form shows a 500 instead of a validation message."
+  "videoSummary": "Reproduced: saving an empty form shows a 500 instead of a validation message."
 }
 ```
 
 - `videoUrl` — the published MP4's download URL.
-- `summary` — one or two sentences: did it reproduce, and what does the video show.
+- `videoSummary` — one or two sentences: did it reproduce, and what does the video show.
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)

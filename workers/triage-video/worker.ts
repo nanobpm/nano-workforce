@@ -6,7 +6,7 @@ import { recordVideo } from "../../app/triage.ts";
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
   const v = job.variables;
   const triageKey = String(v.triageKey ?? "");
-  await recordVideo(app.data, triageKey, { videoUrl: v.videoUrl, summary: v.summary, feedback: v.feedback });
+  await recordVideo(app.data, triageKey, { videoUrl: v.videoUrl, videoSummary: v.videoSummary, feedback: v.feedback });
   app.log.info("triage video recorded", { triageKey });
   return {};
 };

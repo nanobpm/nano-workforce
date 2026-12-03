@@ -21,6 +21,8 @@ import {
   isComplete,
   pollTriageReplies,
   postVideoComment,
+  recordVideo,
+  requestInfo,
   requestInfoComment,
   setTriageGithubFactory,
   startTriage,
@@ -215,7 +217,7 @@ async function state(app: TestApp, key: string): Promise<string | undefined> {
   return pi?.state;
 }
 
-const VIDEO = { videoUrl: "https://github.com/acme/widgets/releases/download/triage-videos/issue-42-before.mp4", summary: "Reproduced the 500." };
+const VIDEO = { videoUrl: "https://github.com/acme/widgets/releases/download/triage-videos/issue-42-before.mp4", videoSummary: "Reproduced the 500." };
 const YES: [string, number] = ["yes", 0.93];
 const NO: [string, number] = ["no", 0.91];
 const COMPLETE = { decision: decisionOf(YES, YES, YES) };
@@ -332,7 +334,7 @@ test("flow: refused answer → draft agent finds it complete → reviewer reject
   const videoPrompts: string[] = [];
   await decide(app, [{ decision: decisionOf(YES, [null, null], YES) }], []);
   await agent(app, "senior:triage", [{ complete: true, summary: "Complete after a closer read." }], draftPrompts);
-  await agent(app, "senior:triage-video", [VIDEO, { ...VIDEO, summary: "Retake, slower." }], videoPrompts);
+  await agent(app, "senior:triage-video", [VIDEO, { ...VIDEO, videoSummary: "Retake, slower." }], videoPrompts);
   const key = await start(app);
   await app.settle();
   assertEquals(draftPrompts.length, 1);
@@ -386,4 +388,52 @@ test("API: start rejects a bad reference (400) and a second start while live (40
   assertEquals(again.status, 409);
   const missing = await app.api.call("getTriage", { query: { issue: "acme/widgets#7" } });
   assertEquals(missing.status, 404);
+});
+
+test("pollTriageReplies: a failed publish rolls the CAS back so the next pass re-publishes the reply", async () => {
+  const { app, stub } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }, COMPLETE], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  await agent(app, "senior:triage-video", [VIDEO], []);
+  await start(app);
+  await app.settle();
+  const before = await triageRuns(app.db).get(ISSUE);
+  assertEquals(before?.status, "awaiting_author");
+  stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date(Date.now() + 60_000).toISOString() });
+  const failing: typeof app.engine = Object.create(app.engine);
+  failing.publishMessage = async () => Promise.reject(new Error("broker down"));
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    assertEquals(await pollTriageReplies(app.db, failing, stub.github), 0);
+  } finally {
+    console.error = errors;
+  }
+  const rolled = await triageRuns(app.db).get(ISSUE);
+  assertEquals(rolled?.status, "awaiting_author", "the reply stays scannable");
+  assertEquals(rolled?.reply_count, before?.reply_count);
+  assertEquals(rolled?.request_url, before?.request_url);
+  assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "the next pass re-publishes");
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.request_url, null, "a correlated reply clears the request URL");
+});
+
+test("requestInfo: a retried job whose request was already posted posts no second comment", async () => {
+  const { app, stub } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  await start(app);
+  await app.settle();
+  assertEquals(stub.posted.length, 1);
+  await requestInfo(app.db, stub.github, ISSUE, "- more", null);
+  assertEquals(stub.posted.length, 1, "no duplicate request comment on retry");
+});
+
+test("recordVideo: the video summary comes only from videoSummary, never the verdict's summary", async () => {
+  const { app } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  await start(app);
+  await app.settle();
+  await recordVideo(app.db, ISSUE, { videoUrl: "u", videoSummary: undefined });
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.video_summary, null);
 });
