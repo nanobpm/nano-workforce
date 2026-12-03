@@ -13,9 +13,11 @@
 // keeps the PR-parse guard because the reference FORMAT (owner/repo#123 or a URL) is app logic the
 // JSON schema can't express — an unparseable reference is a 400.
 
+import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
+import { fetchIssueLabels } from "../app/github.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -65,11 +67,24 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     app.log.warn("start-convergence rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
   }
+  // Per-run agent SLA (issue #1160): explicit > the PR's size label > (inherited/global default, in
+  // submitPr). An invalid / over-cap explicit value is a 400 at the edge.
+  let agentSla: ResolvedAgentSla | null;
+  try {
+    agentSla = await resolveRunAgentSla(Reflect.get(body, "agentSlaTimeout"), () =>
+      fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
+  } catch (err) {
+    if (err instanceof InvalidAgentSlaOverrideError) {
+      app.log.warn("start-convergence rejected: invalid agentSlaTimeout", { message: err.message });
+      return { status: 400, body: { error: err.message } };
+    }
+    throw err;
+  }
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions);
+    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
     // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
     if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);

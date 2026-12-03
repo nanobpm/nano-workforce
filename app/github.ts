@@ -1239,6 +1239,40 @@ export async function fetchIssueBody(
   }
 }
 
+/** Best-effort read of an issue's (or PR's — a PR is an issue to this endpoint) label names (issue
+ * #1160: a `size:*` label requests a longer per-run agent SLA). Empty on any failure — a label read
+ * must never block a start; the run then falls back to the global default SLA. Bounded like
+ * {@link fetchIssueBody}. Requests `per_page=100` — GitHub caps an issue at 100 labels, so one page
+ * is the complete set (the default 30 could hide a `size:*` label). */
+export async function fetchIssueLabels(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<string[]> {
+  const namesOf = (j: unknown): string[] =>
+    Array.isArray(j)
+      ? j.flatMap((l: unknown) =>
+          l !== null && typeof l === "object" && "name" in l && typeof l.name === "string" ? [l.name] : [],
+        )
+      : [];
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", `repos/${repo}/issues/${number}/labels?per_page=100`], { timeoutMs });
+      return namesOf(JSON.parse(out));
+    }
+    if (!token) return [];
+    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}/labels?per_page=100`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return [];
+    return namesOf(await r.json());
+  } catch {
+    return [];
+  }
+}
+
 /** Coalesce best-effort title candidates to a non-blank identity for the title-led grids (issue
  * #248). A candidate that is null/undefined OR blank/whitespace-only is treated as missing —
  * external data (`fetchIssueTitle`/`fetchPrMeta`) can legitimately return `""`, which `??` would

@@ -1,0 +1,38 @@
+// Durable per-run agent SLA (issue #1160) — the `run_agent_sla` row (migration 161) recording the
+// EFFECTIVE `agentSlaTimeout` a run was seeded with and its source. Written once per start by the
+// seeders (`startFeature`, `submitPr`); read by `startMerge` (the merge-loop re-seeds the same
+// budget), by `submitPr` (a feature's PR inherits its run's budget), by the SLA escalation recorders
+// (to name the source) and by the feature page (`feature_read_model.agent_sla`).
+
+import type { DataLayer } from "@nanobpm/urban";
+import type { AgentSlaSource, ResolvedAgentSla } from "./agentSla.ts";
+
+interface RunAgentSlaRow {
+  subject_key: string;
+  timeout: string;
+  source: string;
+  updated_at: string;
+}
+
+const table = (data: DataLayer) => data.table<RunAgentSlaRow>("run_agent_sla", "subject_key");
+
+const asSource = (s: string): AgentSlaSource =>
+  s === "explicit" ? "explicit" : s.startsWith("label:") ? `label:${s.slice("label:".length)}` : "default";
+
+/** Upsert the effective SLA for a run (keyed `owner/repo#N`). */
+export async function recordRunAgentSla(data: DataLayer, subjectKey: string, sla: ResolvedAgentSla): Promise<void> {
+  const t = table(data);
+  const row = { timeout: sla.timeout, source: sla.source, updated_at: new Date().toISOString() };
+  if (await t.get(subjectKey)) await t.update(subjectKey, row);
+  else await t.insert({ subject_key: subjectKey, ...row });
+}
+
+/** The recorded effective SLA for a run, or `null` when none was recorded (a run started before #1160). */
+export async function getRunAgentSla(
+  data: DataLayer,
+  subjectKey: string | null | undefined,
+): Promise<ResolvedAgentSla | null> {
+  if (!subjectKey) return null;
+  const row = await table(data).get(subjectKey);
+  return row ? { timeout: row.timeout, source: asSource(row.source) } : null;
+}

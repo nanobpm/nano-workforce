@@ -34,6 +34,9 @@ export interface EffectiveSettings {
   customInstructions: { present: boolean; length: number };
   /** The base branch the run targets. `null` when not seeded. */
   baseBranch: string | null;
+  /** The run's agent SLA (issue #1160) and where it came from (`explicit` | `label:<name>` | `default`).
+   * `null` when the run kind does not seed one. */
+  agentSla: { timeout: string; source: string } | null;
 }
 
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
@@ -76,6 +79,12 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     autoResolveEscalations: seeded.autoResolveEscalations === true,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
+    agentSla: typeof seeded.agentSlaTimeout === "string" && seeded.agentSlaTimeout !== ""
+      ? {
+          timeout: seeded.agentSlaTimeout,
+          source: typeof seeded.agentSlaSource === "string" ? seeded.agentSlaSource : "default",
+        }
+      : null,
   };
 }
 

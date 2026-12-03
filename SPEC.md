@@ -1007,6 +1007,15 @@ durable, in-process backstop — no external watchdog.
   limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
   activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
   escalates. The other agent cells still use the entry-anchored timer (follow-up #1161).
+- **Per-run override (issue #1160).** A start door (`startFeature`, `startConvergenceLoop`, the
+  `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
+  carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
+  `MAX_AGENT_SLA_OVERRIDE` (`PT8H`; above it is a `400`). Absent, an issue/PR size label
+  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the global default. One resolver
+  (`resolveAgentSla`) owns the precedence explicit > label > default; the effective value and its
+  source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
+  `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
+  SLA** on the feature page, and named in the SLA escalation question.
 - **Pre-seeded, not yet bounded:** the convergence-loop (`review-round` / `adversarial-review` /
   `classify-scope`) and plan-fanout (`plan` / `review-plan`) agent tasks sit on a back-edge loop
   whose boundary the auto-layouter cannot yet route (#867), so their SLA boundaries are

@@ -14,6 +14,8 @@ test("deriveEffectiveSettings: reads every setting from the seeded variables", (
     autoResolveEscalations: true,
     customInstructions: "be terse",
     baseBranch: "epic/x",
+    agentSlaTimeout: "PT4H",
+    agentSlaSource: "label:size:large",
   });
   assertEquals(eff, {
     converge: true,
@@ -24,6 +26,7 @@ test("deriveEffectiveSettings: reads every setting from the seeded variables", (
     autoResolveEscalations: true,
     customInstructions: { present: true, length: 8 },
     baseBranch: "epic/x",
+    agentSla: { timeout: "PT4H", source: "label:size:large" },
   });
 });
 
@@ -37,6 +40,7 @@ test("deriveEffectiveSettings: an unseeded setting is null, never a guessed defa
     autoResolveEscalations: false,
     customInstructions: { present: false, length: 0 },
     baseBranch: null,
+    agentSla: null,
   });
 });
 
