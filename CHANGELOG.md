@@ -1,3 +1,9 @@
+## [0.242.0](https://github.com/nanobpm/nano-workforce/compare/v0.241.0...v0.242.0) (2026-12-03)
+
+### Features
+
+* **triage:** issue-triage process with completeness decision and narrated before-video ([#1158](https://github.com/nanobpm/nano-workforce/issues/1158)) ([21551c1](https://github.com/nanobpm/nano-workforce/commit/21551c1a35cb6c6f029da667864c02b5ede66e8b)), closes [#1157](https://github.com/nanobpm/nano-workforce/issues/1157)
+
 ## [0.241.0](https://github.com/nanobpm/nano-workforce/compare/v0.240.1...v0.241.0) (2026-12-03)
 
 ### Features
