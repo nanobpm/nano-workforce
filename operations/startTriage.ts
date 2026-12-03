@@ -2,16 +2,16 @@
 // issue-triage process (resources/processes/issue-triage.bpmn) for one issue; the domain logic —
 // parse, double-start guard, row seed, instance start — is `startTriage` in app/triage.ts.
 import { currentTriageGithub, startTriage, TriageAlreadyRunningError, TriageInputError } from "../app/triage.ts";
-import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
+//
+// INTENTIONALLY UNGUARDED (no NANO_PR_WEBHOOK_SECRET / x-hook-secret check), like every other start
+// door (startFeature, startPlanFanout, startConvergenceLoop): the Triage page's Start form is a
+// DECLARATIVE actionForm that posts only `{path, body}` and structurally cannot attach a custom
+// header, so a header guard would 401 the page's own form whenever a secret is configured (see the
+// same rationale in operations/saveToLibrary.ts). The double-start guard and input validation still apply.
 
-export default defineOperation("startTriage", async ({ req, body }, app) => {
-  if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
-    app.log.warn("startTriage rejected: missing/invalid shared secret");
-    return { status: 401, body: { error: "unauthorized" } };
-  }
+export default defineOperation("startTriage", async ({ body }, app) => {
   const issue = body && typeof body === "object" && typeof body.issue === "string" ? body.issue : "";
   if (issue.trim() === "") return { status: 400, body: { error: "issue is required (owner/repo#123 or an issue URL)" } };
   const token = process.env.GITHUB_TOKEN ?? "";

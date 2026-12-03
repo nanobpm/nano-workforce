@@ -42,10 +42,13 @@ tooling installed (see `docs/issue-triage.md` in nano-workforce).
    ```sh
    gh release view triage-videos -R <owner/repo> >/dev/null 2>&1 || \
      gh release create triage-videos -R <owner/repo> --prerelease --title "Triage videos" --notes "Before-videos recorded by the issue-triage process."
-   gh release upload triage-videos before.mp4#issue-<number>-before.mp4 -R <owner/repo> --clobber
+   mv before.mp4 issue-<number>-before.mp4
+   gh release upload triage-videos issue-<number>-before.mp4 -R <owner/repo> --clobber
    ```
 
-   Rename the file to `issue-<number>-before.mp4` before uploading, so its URL is stable.
+   Upload the **renamed** file: the asset name is the uploaded file's basename (a `file#label`
+   suffix only sets a display label), so uploading `before.mp4` would miss the
+   `issue-<number>-before.mp4` URL and `--clobber` another issue's asset.
 
 Write every file (recording, WAV, MP4) **inside your job workspace** — nothing outside it.
 Do **not** comment on the issue: the app posts the video only after a human approves it.

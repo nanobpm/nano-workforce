@@ -151,7 +151,7 @@
         "data": {
           "kind": "datasource",
           "source": "app",
-          "table": "triage_runs",
+          "table": "triage_runs__tracking",
           "orderBy": {
             "field": "updated_at",
             "dir": "desc"
@@ -168,7 +168,7 @@
             "linkField": "issue_url"
           },
           {
-            "field": "status",
+            "field": "derived_status",
             "header": "Status",
             "badge": true
           },

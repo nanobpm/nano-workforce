@@ -23,6 +23,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { readEnv } from "./contracts.ts";
 import { fetchDefaultBranch, runGh, useGh } from "./github.ts";
+import { derivedTrackingTable } from "./instanceTracking.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_IO_TIMEOUT_MS, type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { isBotLogin } from "./operatorFeedback.ts";
@@ -62,6 +63,7 @@ export interface TriageRunRow {
   issue_author: string | null;
   info_requested_at: string | null;
   request_url: string | null;
+  request_comment_id: number | null;
   reply_count: number;
   video_url: string | null;
   video_summary: string | null;
@@ -72,7 +74,30 @@ export interface TriageRunRow {
   updated_at: string;
 }
 
+/** The base table — every WRITE goes here. */
 export const triageRuns = (data: DataLayer) => data.table<TriageRunRow>("triage_runs", "triage_key");
+
+/** A row read through the instance-tracking VIEW: `derived_status` folds an out-of-band cancel /
+ *  termination (`abandoned`) over the worker-owned base `status` (ADR 0065). */
+export type TriageTrackedRow = TriageRunRow & { derived_status: string };
+
+/** The derived read model (`triage_runs__tracking`) — every READ that classifies on status
+ *  (admission, the reply scan, the API, the page grid) goes here, so a cancelled run never looks live. */
+export const triageTracking = (data: DataLayer) => derivedTrackingTable<TriageTrackedRow>(data, "triage_runs", "triage_key");
+
+/** Pure: the GitHub comment id an issue-comment URL ends in (`…#issuecomment-123`), or null. */
+export function commentIdFromUrl(url: string | null): number | null {
+  const m = url ? /#issuecomment-(\d+)$/.exec(url.trim()) : null;
+  return m ? Number(m[1]) : null;
+}
+
+/** Pure: the hidden per-step marker a posted comment carries, so a retry finds the comment an earlier
+ *  attempt already posted (response lost / DB write failed) instead of posting a duplicate. Keyed by
+ *  the posting JOB's key (stable across that job's retries, fresh for every later request loop or
+ *  run), falling back to the row's process key + ordinal when called outside a job. */
+export function triageStepMarker(step: "request" | "video", stepKey: string): string {
+  return `<!-- nano-triage:${step}:${stepKey.replace(/[^A-Za-z0-9:._-]/g, "_")} -->`;
+}
 
 // ── GitHub ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -209,8 +234,10 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
   if (!parsed) throw new TriageInputError("could not parse issue (use owner/repo#123 or an issue URL)");
   const triageKey = parsed.planKey;
   const table = triageRuns(deps.data);
-  const existing = await table.get(triageKey);
-  if (existing && TRIAGE_ACTIVE_STATUSES.includes(existing.status)) throw new TriageAlreadyRunningError(triageKey);
+  const existing = await triageTracking(deps.data).get(triageKey);
+  // Admission reads the DERIVED status: a run cancelled out-of-band keeps its transient base status
+  // but derives `abandoned`, and must be restartable.
+  if (existing && TRIAGE_ACTIVE_STATUSES.includes(existing.derived_status)) throw new TriageAlreadyRunningError(triageKey);
   const at = (deps.now ?? (() => new Date()))().toISOString();
   const { title } = await deps.github.issue(parsed.repo, parsed.number);
   const fresh = {
@@ -225,6 +252,7 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
     issue_author: null,
     info_requested_at: null,
     request_url: null,
+    request_comment_id: null,
     reply_count: 0,
     video_url: null,
     video_summary: null,
@@ -233,15 +261,34 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
     posted_url: null,
     updated_at: at,
   };
-  if (existing) await table.update(triageKey, fresh);
-  else await table.insert({ triage_key: triageKey, ...fresh, created_at: at });
+  // Claim the row ATOMICALLY before starting an instance: two concurrent starts both pass the read
+  // above, but only one wins this compare-and-set (keyed on the exact row version it read), so a
+  // finished issue is never re-started twice.
+  const db = deps.data.open();
+  if (existing) {
+    const claimed = await db.exec(
+      "UPDATE triage_runs SET status = 'triaging', process_key = NULL, updated_at = ? WHERE triage_key = ? AND status = ? AND updated_at = ? AND process_key IS ?",
+      [at, triageKey, existing.status, existing.updated_at, existing.process_key],
+    );
+    if (claimed.changed === 0) throw new TriageAlreadyRunningError(triageKey);
+    await table.update(triageKey, fresh);
+  } else {
+    const claimed = await db.exec(
+      "INSERT OR IGNORE INTO triage_runs (triage_key, repo, issue_number, issue_url, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'triaging', ?, ?)",
+      [triageKey, parsed.repo, parsed.number, parsed.url, at, at],
+    );
+    if (claimed.changed === 0) throw new TriageAlreadyRunningError(triageKey);
+    await table.update(triageKey, fresh);
+  }
   let base: string | null = null;
   try {
     base = await deps.github.defaultBranch(parsed.repo);
   } catch {
     base = null;
   }
-  const { processInstanceKey } = await deps.engine.createInstance({
+  let created: Awaited<ReturnType<EngineClient["createInstance"]>>;
+  try {
+    created = await deps.engine.createInstance({
     processDefinitionId: TRIAGE_PROCESS_ID,
     variables: {
     triageKey,
@@ -255,7 +302,14 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
     // The agents work in an isolated clone of the issue's repository (the video agent runs the app).
     ...repoEnvelopeVars(parsed.repo, base ?? "main"),
     },
-  });
+    });
+  } catch (err) {
+    // Release the claim: a `triaging` row with no instance would 409 every later start and no
+    // tracker could ever terminate it. `failed` is terminal, so the issue can simply be re-started.
+    await table.update(triageKey, { status: "failed", summary: `could not start the triage process: ${err instanceof Error ? err.message : String(err)}`, updated_at: at });
+    throw err;
+  }
+  const processInstanceKey = created.processInstanceKey;
   await table.update(triageKey, { process_key: String(processInstanceKey) });
   return { triageKey, processInstanceKey: String(processInstanceKey), status: "triaging" };
 }
@@ -320,8 +374,12 @@ export async function fetchTriageState(data: DataLayer, github: TriageGithub, tr
   if (!row) throw new Error(`no triage run ${triageKey}`);
   const issue = await github.issue(row.repo, row.issue_number);
   const comments = (await github.listComments(row.repo, row.issue_number)) ?? [];
+  // Re-entry after an answered request: count the reply and retire that request, so the next request
+  // in this run carries a fresh step marker (never adopting the answered one).
+  const answered = row.info_requested_at !== null || row.request_comment_id !== null;
   await triageRuns(data).update(triageKey, {
     status: "triaging",
+    ...(answered ? { reply_count: (row.reply_count ?? 0) + 1, info_requested_at: null, request_url: null, request_comment_id: null } : {}),
     title: issue.title ?? row.title,
     issue_author: issue.author ?? row.issue_author,
     updated_at: at.toISOString(),
@@ -364,9 +422,10 @@ export function requestInfoComment(author: string | null, missing: string | null
 /** pr.triage-request-info: ask the author for the missing info and park the run on the reply wait.
  *  On the confident decision path the missing items come deterministically from the decision
  *  answers ({@link missingFromDecision}); on the draft-agent path from the agent's `missing`.
- *  `info_requested_at` is stamped BEFORE the comment is posted, so a reply the author posts within
- *  the same second is never missed by the scan. Idempotent per retry: a retry whose earlier attempt
- *  already recorded the request URL (still awaiting the author) posts nothing. */
+ *  The posted comment's id is the reply cutoff (only later author comments count), never a timestamp.
+ *  Idempotent per retry: the comment carries a per-run/per-request {@link triageStepMarker}, so a
+ *  retry whose earlier attempt already posted (response lost, DB write failed) adopts that comment —
+ *  its id and its original timestamp — instead of posting a duplicate and moving the cutoff. */
 export async function requestInfo(
   data: DataLayer,
   github: TriageGithub,
@@ -374,25 +433,35 @@ export async function requestInfo(
   missing: unknown,
   decision: unknown = null,
   at: Date = new Date(),
+  stepKey?: string,
 ): Promise<void> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
-  // A retried job whose earlier attempt already posted this request (URL recorded, still parked on
-  // the reply) must not post a second comment. `request_url` is cleared when a reply is correlated,
-  // so a later reply→re-assess loop posts its own fresh request.
-  if (row.status === "awaiting_author" && row.request_url) return;
+  const marker = triageStepMarker("request", stepKey ?? `${row.process_key ?? "none"}:${row.reply_count ?? 0}`);
+  const prior = ((await github.listComments(row.repo, row.issue_number)) ?? []).find((c) => c.body.includes(marker));
+  if (prior) {
+    await triageRuns(data).update(triageKey, {
+      status: "awaiting_author",
+      info_requested_at: prior.createdAt,
+      request_comment_id: prior.id,
+      request_url: row.request_url ?? `https://github.com/${row.repo}/issues/${row.issue_number}#issuecomment-${prior.id}`,
+      updated_at: at.toISOString(),
+    });
+    return;
+  }
   const { author } = await github.issue(row.repo, row.issue_number);
-  const requestedAt = at.toISOString();
   const asks = missingFromDecision(decision) ?? str(missing) ?? row.missing;
+  const url = await github.comment(row.repo, row.issue_number, `${marker}\n${requestInfoComment(author, asks)}`);
+  const requestedAt = at.toISOString();
   await triageRuns(data).update(triageKey, {
     status: "awaiting_author",
     issue_author: author ?? row.issue_author,
     info_requested_at: requestedAt,
+    request_url: url,
+    request_comment_id: commentIdFromUrl(url),
     missing: asks,
     updated_at: requestedAt,
   });
-  const url = await github.comment(row.repo, row.issue_number, requestInfoComment(author, asks));
-  await triageRuns(data).update(triageKey, { request_url: url });
 }
 
 /** pr.triage-status: set a terminal status (`stale` / `failed`). */
@@ -428,68 +497,81 @@ export function postVideoComment(videoUrl: string | null, summary: string | null
 
 /** pr.triage-post: post the approved video to the issue. Idempotent: a retried job whose first
  *  attempt already posted (URL recorded) does not post twice. */
-export async function postVideo(data: DataLayer, github: TriageGithub, triageKey: string, at: Date = new Date()): Promise<string | null> {
+export async function postVideo(data: DataLayer, github: TriageGithub, triageKey: string, at: Date = new Date(), stepKey?: string): Promise<string | null> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
   if (row.posted_url) return row.posted_url;
-  const url = await github.comment(row.repo, row.issue_number, postVideoComment(row.video_url, row.video_summary));
+  // Same per-step marker as the info request: a retry after a lost response adopts the comment.
+  const marker = triageStepMarker("video", stepKey ?? `${row.process_key ?? "none"}:${row.video_attempts ?? 0}`);
+  const prior = ((await github.listComments(row.repo, row.issue_number)) ?? []).find((c) => c.body.includes(marker));
+  const url = prior
+    ? `https://github.com/${row.repo}/issues/${row.issue_number}#issuecomment-${prior.id}`
+    : await github.comment(row.repo, row.issue_number, `${marker}\n${postVideoComment(row.video_url, row.video_summary)}`);
   await triageRuns(data).update(triageKey, { status: "posted", posted_url: url, updated_at: at.toISOString() });
   return url;
 }
 
 // ── Poller: correlate the author's reply ─────────────────────────────────────────────────────────
 
-/** Pure: the author's first reply posted at/after the request, or null. Only the issue author's
- *  comments count (never a bot, never the app's own marked comment). With no recorded author, any
- *  non-bot human comment counts. */
-export function findAuthorReply(comments: readonly IssueComment[], author: string | null, sinceIso: string): IssueComment | null {
-  const since = Date.parse(sinceIso);
+/** Pure: the author's first reply AFTER the request, or null. Only the issue author's comments count
+ *  (never a bot, never the app's own marked comment). With no recorded author, any non-bot human
+ *  comment counts. "After" is by comment id when the request's id is known (ids are monotonic; GitHub
+ *  timestamps have only second precision), else by timestamp floored to the second. */
+export function findAuthorReply(comments: readonly IssueComment[], author: string | null, sinceIso: string, sinceCommentId: number | null = null): IssueComment | null {
+  const sinceMs = Date.parse(sinceIso);
+  const since = Number.isFinite(sinceMs) ? Math.floor(sinceMs / 1000) * 1000 : Number.NaN;
   for (const c of comments) {
     if (!c.login || isBotLogin(c.login)) continue;
     if (c.body.includes(TRIAGE_COMMENT_MARKER)) continue;
     if (author && c.login.toLowerCase() !== author.toLowerCase()) continue;
-    const t = Date.parse(c.createdAt);
-    if (!Number.isFinite(t) || (Number.isFinite(since) && t < since)) continue;
+    if (sinceCommentId !== null) {
+      if (c.id <= sinceCommentId) continue;
+    } else {
+      const t = Date.parse(c.createdAt);
+      if (!Number.isFinite(t) || (Number.isFinite(since) && t < since)) continue;
+    }
     return c;
   }
   return null;
 }
 
+/** Whether the run's instance is parked on the author-reply catch RIGHT NOW (its message
+ *  subscription open). The reply scan only publishes then: a reply that lands before the BPMN
+ *  reaches the wait is kept (the row stays `awaiting_author`) and published on a later pass, and a
+ *  reply already correlated (instance moved on) is never re-published. */
+async function awaitingReply(engine: EngineClient, processKey: string, triageKey: string): Promise<boolean> {
+  const waits = await engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "MESSAGE" });
+  return waits.some((w) => w.waitStateType === "MESSAGE" && w.messageName === TRIAGE_REPLY_MESSAGE && (w.correlationKey === undefined || w.correlationKey === triageKey));
+}
+
 /** The poller pass (issue #1157): for every run parked on the author-reply wait, read the issue's
  *  comments and, when the author replied, publish `triage-author-reply` (correlated by the run's key)
- *  carrying the reply, and flip the row back to `triaging`. The status flip is a compare-and-set on
- *  `awaiting_author`, so a pass that overlaps another never publishes twice for one reply. A read
- *  failure on one run never stops the pass. The timeout arm is the engine's timer — no poller-side
- *  timeout. */
+ *  carrying the reply, then flip the row back to `triaging`. Delivery is guarded by ENGINE truth, not
+ *  a pre-publish status flip: the pass publishes only while the instance's reply subscription is open
+ *  ({@link awaitingReply}), and flips the row only AFTER the publish. So a crash/failure before the
+ *  publish leaves the row scannable (retried next pass), a reply posted before the subscription opens
+ *  is retained until it does, and a crash between publish and flip never re-publishes (the instance
+ *  has left the wait; `fetch` sets `triaging` itself). Reads the DERIVED status, so a cancelled run
+ *  is never polled. A failure on one run never stops the pass. The timeout arm is the engine's timer. */
 export async function pollTriageReplies(data: DataLayer, engine: EngineClient, github: TriageGithub, at: Date = new Date()): Promise<number> {
   let published = 0;
-  for (const row of await triageRuns(data).find({ status: "awaiting_author" })) {
-    if (!row.info_requested_at) continue;
+  for (const row of await triageTracking(data).find({ derived_status: "awaiting_author" })) {
+    if (!row.info_requested_at || !row.process_key) continue;
     try {
       const comments = await github.listComments(row.repo, row.issue_number);
       if (!comments) continue;
-      const reply = findAuthorReply(comments, row.issue_author, row.info_requested_at);
+      const reply = findAuthorReply(comments, row.issue_author, row.info_requested_at, row.request_comment_id ?? null);
       if (!reply) continue;
-      const res = data
-        .source()
-        .db.run("UPDATE triage_runs SET status = 'triaging', reply_count = reply_count + 1, request_url = NULL, updated_at = ? WHERE triage_key = ? AND status = 'awaiting_author'", [
-          at.toISOString(),
-          row.triage_key,
-        ]);
-      if (!res || res.changes === 0) continue;
-      try {
-        await engine.publishMessage({ name: TRIAGE_REPLY_MESSAGE, correlationKey: row.triage_key, variables: { authorReply: reply.body } });
-      } catch (err) {
-        // Roll the CAS back so the next pass re-publishes — otherwise the row sits on `triaging`,
-        // which no pass scans, and the reply is lost until the engine's timeout marks it stale.
-        data
-          .source()
-          .db.run(
-            "UPDATE triage_runs SET status = 'awaiting_author', reply_count = reply_count - 1, request_url = ? WHERE triage_key = ? AND status = 'triaging'",
-            [row.request_url ?? null, row.triage_key],
-          );
-        throw err;
-      }
+      if (!(await awaitingReply(engine, row.process_key, row.triage_key))) continue;
+      await engine.publishMessage({ name: TRIAGE_REPLY_MESSAGE, correlationKey: row.triage_key, variables: { authorReply: reply.body } });
+      await data
+        .open()
+        .exec(
+          // Cosmetic flip only (`fetch` sets `triaging` and bumps the reply count itself), guarded on the
+          // exact request it answered so it never clobbers a NEWER request the process already posted.
+          "UPDATE triage_runs SET status = 'triaging', updated_at = ? WHERE triage_key = ? AND status = 'awaiting_author' AND info_requested_at = ? AND request_comment_id IS ?",
+          [at.toISOString(), row.triage_key, row.info_requested_at, row.request_comment_id ?? null],
+        );
       published += 1;
     } catch (err) {
       console.error(`[poller] triage reply (${row.triage_key}): ${err instanceof Error ? err.message : String(err)}`);
@@ -530,14 +612,14 @@ export type TriageView = {
 }
 
 /** Pure: the API projection of one triage row. */
-export function toTriageView(r: TriageRunRow): TriageView {
+export function toTriageView(r: TriageRunRow & { derived_status?: string }): TriageView {
   return {
     triageKey: r.triage_key,
     repo: r.repo,
     issueNumber: r.issue_number,
     issueUrl: r.issue_url,
     title: r.title,
-    status: r.status,
+    status: r.derived_status ?? r.status,
     processInstanceKey: r.process_key,
     missing: r.missing,
     summary: r.summary,

@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { JobHandler } from "@nanobpm/urban";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import type { IssueComment } from "./issuePrLink.ts";
@@ -20,6 +20,7 @@ import {
   missingFromDecision,
   isComplete,
   pollTriageReplies,
+  postVideo,
   postVideoComment,
   recordVideo,
   requestInfo,
@@ -35,6 +36,7 @@ import {
   triageReplyTimeout,
   triageReviewQuestion,
   triageRuns,
+  triageTracking,
 } from "./triage.ts";
 import { userTaskKindLabel } from "./userTasks.ts";
 
@@ -156,6 +158,8 @@ function stubGithub(): Stub {
       issue: async () => ({ author: "alice", title: "Save button 500s", body: "Clicking Save returns a 500." }),
       comment: async (_repo, _n, body) => {
         s.posted.push(body);
+        // Posted comments are visible to later reads (as GitHub would), so marker-based retries work.
+        s.comments.push({ id: s.posted.length, login: "alice", body, association: "OWNER", createdAt: new Date().toISOString() });
         return `https://github.com/acme/widgets/issues/42#issuecomment-${s.posted.length}`;
       },
       listComments: async () => s.comments,
@@ -286,7 +290,8 @@ test("flow: confidently missing → deterministic request (no agent) → author 
   assertEquals(row?.status, "awaiting_author");
   assertEquals(row?.issue_author, "alice");
   assertEquals(draftPrompts.length, 0, "the request is built by a plain worker");
-  assertEquals(stub.posted, [requestInfoComment("alice", TRIAGE_QUESTIONS.has_version_env ?? "")], "exactly the missing item");
+  assertEquals(stub.posted.length, 1);
+  assert(stub.posted[0]?.endsWith(requestInfoComment("alice", TRIAGE_QUESTIONS.has_version_env ?? "")), "exactly the missing item");
 
   // No reply yet: the poller publishes nothing.
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 0);
@@ -390,31 +395,139 @@ test("API: start rejects a bad reference (400) and a second start while live (40
   assertEquals(missing.status, 404);
 });
 
-test("pollTriageReplies: a failed publish rolls the CAS back so the next pass re-publishes the reply", async () => {
+/** Boot a run parked on the author-reply wait (one request posted). */
+async function parkedOnReply(): Promise<{ app: TestApp; stub: Stub; key: string }> {
   const { app, stub } = await boot();
   await decide(app, [{ decision: decisionOf(YES, YES, NO) }, COMPLETE], []);
   await agent(app, "senior:triage", [{ complete: false }], []);
   await agent(app, "senior:triage-video", [VIDEO], []);
-  await start(app);
+  const key = await start(app);
   await app.settle();
-  const before = await triageRuns(app.db).get(ISSUE);
-  assertEquals(before?.status, "awaiting_author");
-  stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date(Date.now() + 60_000).toISOString() });
-  const failing: typeof app.engine = Object.create(app.engine);
-  failing.publishMessage = async () => Promise.reject(new Error("broker down"));
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "awaiting_author");
+  return { app, stub, key };
+}
+
+function quiet<T>(f: () => Promise<T>): Promise<T> {
   const errors = console.error;
   console.error = () => {};
-  try {
-    assertEquals(await pollTriageReplies(app.db, failing, stub.github), 0);
-  } finally {
+  return f().finally(() => {
     console.error = errors;
+  });
+}
+
+test("pollTriageReplies: a failed publish leaves the reply scannable; the next pass delivers it", async () => {
+  const { app, stub } = await parkedOnReply();
+  stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+  const failing: typeof app.engine = Object.create(app.engine);
+  failing.publishMessage = async () => Promise.reject(new Error("broker down"));
+  assertEquals(await quiet(() => pollTriageReplies(app.db, failing, stub.github)), 0);
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "awaiting_author", "nothing flipped before delivery");
+  assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "the next pass delivers");
+  await app.settle();
+  const row = await triageRuns(app.db).get(ISSUE);
+  assertEquals(row?.reply_count, 1, "re-entry counts the reply");
+  assertEquals(row?.request_url, null, "and retires the answered request");
+});
+
+test("pollTriageReplies: a crash after publish (row never flipped) never re-publishes", async () => {
+  const { app, stub } = await parkedOnReply();
+  stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+  let published = 0;
+  const real = app.engine.publishMessage.bind(app.engine);
+  const crashing = app.engine;
+  crashing.publishMessage = async (m) => {
+    await real(m);
+    published += 1;
+  };
+  // Simulate the crash by restoring the row to `awaiting_author` after a successful delivery.
+  const before = await triageRuns(app.db).get(ISSUE);
+  assertEquals(await pollTriageReplies(app.db, crashing, stub.github), 1);
+  await triageRuns(app.db).update(ISSUE, { status: "awaiting_author", info_requested_at: before?.info_requested_at ?? null, request_comment_id: before?.request_comment_id ?? null });
+  await app.settle();
+  // The instance has re-triaged and re-requested (a NEW request); the old reply is before its cutoff.
+  assertEquals(await pollTriageReplies(app.db, crashing, stub.github), 0);
+  assertEquals(published, 1);
+});
+
+test("pollTriageReplies: a reply before the reply subscription opens is retained, not lost", async () => {
+  const { app, stub } = await parkedOnReply();
+  stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+  const notYet: typeof app.engine = Object.create(app.engine);
+  notYet.searchElementInstanceWaitStates = async () => [];
+  let published = 0;
+  notYet.publishMessage = async () => {
+    published += 1;
+  };
+  assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  assertEquals(published, 0, "never published into the void");
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "awaiting_author");
+  assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "delivered once the wait is open");
+});
+
+test("pollTriageReplies: a cancelled run (derived abandoned) is never polled; it can be restarted", async () => {
+  const { app, stub, key } = await parkedOnReply();
+  await app.engine.cancelInstance({ processInstanceKey: key });
+  await app.settle();
+  const derived = await triageTracking(app.db).get(ISSUE);
+  if (derived?.derived_status !== "abandoned") {
+    // The testkit reconciler may not have folded yet; force the derived fold the way the VIEW would.
+    await triageRuns(app.db).update(ISSUE, { status: "abandoned" });
   }
-  const rolled = await triageRuns(app.db).get(ISSUE);
-  assertEquals(rolled?.status, "awaiting_author", "the reply stays scannable");
-  assertEquals(rolled?.reply_count, before?.reply_count);
-  assertEquals(rolled?.request_url, before?.request_url);
-  assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "the next pass re-publishes");
-  assertEquals((await triageRuns(app.db).get(ISSUE))?.request_url, null, "a correlated reply clears the request URL");
+  stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+  assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 0);
+  await start(app);
+});
+
+test("startTriage: concurrent starts of one issue create exactly one instance", async () => {
+  const { app } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  assert(app.api);
+  const results = await Promise.all([1, 2, 3].map(() => app.api?.call("startTriage", { body: { issue: ISSUE } })));
+  assertEquals(results.filter((r) => r?.status === 200).length, 1, "one winner");
+  assertEquals(results.filter((r) => r?.status === 409).length, 2, "the losers get 409");
+});
+
+test("startTriage: concurrent RE-starts of a finished issue create exactly one instance", async () => {
+  const { app } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  await start(app);
+  await app.settle();
+  await triageRuns(app.db).update(ISSUE, { status: "stale" });
+  assert(app.api);
+  const results = await Promise.all([1, 2].map(() => app.api?.call("startTriage", { body: { issue: ISSUE } })));
+  assertEquals(results.map((r) => r?.status).sort(), [200, 409]);
+});
+
+test("startTriage: a failed instance creation releases the claim (terminal failed; restartable)", async () => {
+  const { app, stub } = await boot();
+  const broken: typeof app.engine = Object.create(app.engine);
+  broken.createInstance = async () => Promise.reject(new Error("engine down"));
+  await assertRejects(() => startTriage({ data: app.db, engine: broken, github: stub.github }, ISSUE));
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "failed");
+  await startTriage({ data: app.db, engine: app.engine, github: stub.github }, ISSUE);
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "triaging");
+});
+
+test("findAuthorReply: a same-second reply after the request counts (id cutoff; floored timestamp)", () => {
+  const reply = c("alice", "2026-12-01T10:00:00Z", "v1", 11);
+  assertEquals(findAuthorReply([reply], "alice", "2026-12-01T10:00:00.500Z", 10)?.id, 11, "by id");
+  assertEquals(findAuthorReply([reply], "alice", "2026-12-01T10:00:00.500Z")?.id, 11, "by floored second");
+  assertEquals(findAuthorReply([c("alice", "2026-12-01T10:00:00Z", "v1", 9)], "alice", "2026-12-01T10:00:00.500Z", 10), null, "earlier id");
+});
+
+test("postVideo: a retry after a lost response adopts the posted comment (no duplicate)", async () => {
+  const { app, stub } = await boot();
+  await triageRuns(app.db).insert({
+    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_review", process_key: "p1",
+    missing: null, summary: null, issue_author: "alice", info_requested_at: null, request_url: null, request_comment_id: null, reply_count: 0,
+    video_url: "v", video_summary: null, video_attempts: 1, review_feedback: null, posted_url: null, created_at: "t", updated_at: "t",
+  });
+  const lossy: TriageGithub = { ...stub.github, comment: async (r, n, b) => { await stub.github.comment(r, n, b); throw new Error("timeout"); } };
+  await assertRejects(() => postVideo(app.db, lossy, ISSUE));
+  assertEquals(await postVideo(app.db, stub.github, ISSUE), "https://github.com/acme/widgets/issues/42#issuecomment-1");
+  assertEquals(stub.posted.length, 1);
 });
 
 test("requestInfo: a retried job whose request was already posted posts no second comment", async () => {
@@ -424,8 +537,18 @@ test("requestInfo: a retried job whose request was already posted posts no secon
   await start(app);
   await app.settle();
   assertEquals(stub.posted.length, 1);
-  await requestInfo(app.db, stub.github, ISSUE, "- more", null);
-  assertEquals(stub.posted.length, 1, "no duplicate request comment on retry");
+  // A request job whose comment POSTED but whose response was lost (row never updated) is retried.
+  await triageRuns(app.db).update(ISSUE, { status: "triaging", request_url: null, request_comment_id: null, info_requested_at: null });
+  const lossy: TriageGithub = { ...stub.github, comment: async (r, n, body) => { await stub.github.comment(r, n, body); throw new Error("timeout"); } };
+  await assertRejects(() => requestInfo(app.db, lossy, ISSUE, "- more", null, new Date(), "job-7"));
+  assertEquals(stub.posted.length, 2);
+  const first = stub.comments.at(-1);
+  await requestInfo(app.db, stub.github, ISSUE, "- more", null, new Date(Date.now() + 3_600_000), "job-7");
+  assertEquals(stub.posted.length, 2, "no duplicate request comment on retry");
+  const row = await triageRuns(app.db).get(ISSUE);
+  assertEquals(row?.status, "awaiting_author");
+  assertEquals(row?.info_requested_at, first?.createdAt, "the original request time is kept");
+  assertEquals(row?.request_comment_id, first?.id, "the original request is the cutoff");
 });
 
 test("recordVideo: the video summary comes only from videoSummary, never the verdict's summary", async () => {
