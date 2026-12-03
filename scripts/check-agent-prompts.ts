@@ -160,7 +160,8 @@ export function decisionPromptProblems(body: string): string[] {
   }
   if (!isRecord(doc)) return ["is not a JSON object"];
   if (typeof doc.question === "string") {
-    return optionCount(doc.options) >= 2 ? [] : ["shorthand `question` needs at least 2 `options`"];
+    const n = optionCount(doc.options);
+    return n >= 2 && n <= 32 ? [] : [`shorthand \`question\` needs 2–32 \`options\` (has ${n})`];
   }
   if (!isRecord(doc.questions)) return ["has no `questions` object (or `question` + `options` shorthand)"];
   const names = Object.keys(doc.questions);

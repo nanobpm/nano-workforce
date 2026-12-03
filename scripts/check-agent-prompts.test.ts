@@ -298,7 +298,8 @@ test("a decide task's prompt that is not valid decision JSON fails", () => {
     [JSON.stringify({ questions: { a: { type: "vote", instructions: "x" } } }), 'type "vote"'],
     [JSON.stringify({ questions: { a: { type: "choice", instructions: "x", criteria: ["only"] } } }), "2–32 criteria"],
     [JSON.stringify({ questions: { a: { type: "noul" } } }), "no instructions"],
-    [JSON.stringify({ question: "Ship?", options: ["yes"] }), "at least 2"],
+    [JSON.stringify({ question: "Ship?", options: ["yes"] }), "2–32 `options` (has 1)"],
+    [JSON.stringify({ question: "Ship?", options: Array.from({ length: 33 }, (_, i) => `o${i}`) }), "2–32 `options` (has 33)"],
   ]) {
     const root = fixture({
       "nano.app.json": MANIFEST_CONVENTION,

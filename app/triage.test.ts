@@ -36,6 +36,7 @@ import {
   TRIAGE_QUESTIONS,
   TRIAGE_REVIEW_ELEMENT,
   type TriageGithub,
+  parseTriageIssue,
   triageDecisionState,
   triageReplyTimeout,
   triageReviewQuestion,
@@ -592,4 +593,25 @@ test("videoAssetName: run-unique, so a restart never overwrites an earlier run's
   assertEquals(a, "issue-42-before-20261203120648448.mp4");
   assert(a !== b);
   assert(videoBrief("acme/widgets#42", "acme/widgets", 42, "u", a).includes(a));
+});
+
+test("parseTriageIssue: one canonical lower-cased key for admission and lookup", () => {
+  const a = parseTriageIssue("Acme/Widgets#42");
+  const b = parseTriageIssue("https://github.com/acme/widgets/issues/42");
+  assertEquals(a?.triageKey, "acme/widgets#42");
+  assertEquals(b?.triageKey, a?.triageKey);
+  assertEquals(a?.url, "https://github.com/acme/widgets/issues/42");
+  assertEquals(parseTriageIssue("nonsense"), null);
+});
+
+test("triageDecisionState: an over-budget discussion keeps the latest author reply", () => {
+  const huge = "x".repeat(250_000);
+  const state = triageDecisionState({ author: "alice", title: "T", body: "B" }, [
+    c("alice", "2026-01-01T00:00:00Z", huge, 1),
+    c("alice", "2026-01-02T00:00:00Z", "LATEST-REPLY", 2),
+  ]);
+  assert(state.length <= 200_000, "within budget");
+  assert(state.startsWith("# T"), "head kept");
+  assert(state.includes("LATEST-REPLY"), "latest reply kept");
+  assert(state.includes("truncated"), "marked truncated");
 });

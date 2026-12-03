@@ -5726,6 +5726,8 @@ export async function pollUserTasks(
     for (const run of await deliveryGraphRuns(data).find({ status: "running" })) await scanInstance(run.process_key);
     // A friction sweep's summary task (issue #1073) parks on the sweep's own instance (`sweep_key`) and
     // auto-closes after 24h, so only a recently filed sweep can still hold one — bound the scan to those.
+    // A triage run's `triage-review` task parks on the run's own instance (issue #1157).
+    for (const run of await triageRuns(data).find({ status: "awaiting_review" })) await scanInstance(run.process_key);
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }

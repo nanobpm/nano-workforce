@@ -233,14 +233,20 @@ export interface StartTriageOptions {
   agentSlaTimeout?: string;
 }
 
-export async function startTriage(deps: StartTriageDeps, issueRef: string, opts: StartTriageOptions = {}): Promise<StartedTriage> {
+/** The ONE canonical triage-issue parser (admission AND lookup): GitHub repository names are
+ *  case-insensitive, so the repo is lower-cased and the URL rebuilt — `Acme/W#1` and `acme/w#1` share
+ *  one triage key. Returns null when unparseable. */
+export function parseTriageIssue(issueRef: string): { repo: string; number: number; url: string; triageKey: string } | null {
   const parsed = parseIssue(issueRef);
+  if (!parsed) return null;
+  const repo = parsed.repo.toLowerCase();
+  return { repo, number: parsed.number, url: `https://github.com/${repo}/issues/${parsed.number}`, triageKey: `${repo}#${parsed.number}` };
+}
+
+export async function startTriage(deps: StartTriageDeps, issueRef: string, opts: StartTriageOptions = {}): Promise<StartedTriage> {
+  const parsed = parseTriageIssue(issueRef);
   if (!parsed) throw new TriageInputError("could not parse issue (use owner/repo#123 or an issue URL)");
-  // GitHub repository names are case-insensitive: canonicalise to lower case so `Acme/W#1` and
-  // `acme/w#1` share ONE admission key and cannot both hold a live run.
-  parsed.repo = parsed.repo.toLowerCase();
-  parsed.url = `https://github.com/${parsed.repo}/issues/${parsed.number}`;
-  const triageKey = `${parsed.repo}#${parsed.number}`;
+  const triageKey = parsed.triageKey;
   const table = triageRuns(deps.data);
   const existing = await triageTracking(deps.data).get(triageKey);
   // Admission reads the DERIVED status: a run cancelled out-of-band keeps its transient base status
@@ -373,7 +379,12 @@ export function triageDecisionState(issue: TriageIssue, comments: readonly Issue
     parts.push("", `## Comment by ${c.login} (${c.createdAt})`, "", c.body);
   }
   const text = parts.join("\n");
-  return text.length > DECISION_STATE_MAX_CHARS ? `${text.slice(0, DECISION_STATE_MAX_CHARS)}\n\n[truncated]` : text;
+  if (text.length <= DECISION_STATE_MAX_CHARS) return text;
+  // Keep the head (title/body) AND the tail (the latest replies): trimming only the tail would drop
+  // every new author reply once the discussion is long, so re-triage would see unchanged input.
+  const marker = "\n\n[… earlier discussion truncated …]\n\n";
+  const half = Math.floor((DECISION_STATE_MAX_CHARS - marker.length) / 2);
+  return `${text.slice(0, half)}${marker}${text.slice(text.length - half)}`;
 }
 
 /** pr.triage-fetch: read the issue and its comments into the decision state; marks the run
