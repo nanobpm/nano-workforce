@@ -226,6 +226,54 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
     }, startFeatureRun);
   });
 
+  // Issue #1160: a per-run override (PT4H, explicit) must NOT escalate at the global 2h — the boundary
+  // is armed off the RUN's seeded `agentSlaTimeout`, not the global default — and must still fire once
+  // its own 4h elapses, with the escalation naming where the SLA came from.
+  test("implement-cell (via a feature run): a PT4H per-run SLA does not escalate at 2h, only past 4h (#1160)", async () => {
+    await withApp(
+      async ({ app, processKey }) => {
+        // 1.5× the global SLA (3h): the global PT2H would have fired here; the run's PT4H has not.
+        await advancePastTimer(app, PAST_AGENT_SLA_MS);
+        let flows = takenFlows(app);
+        assert.ok(
+          !flows.includes("be_implement_sla->record-escalation-sla"),
+          "past the GLOBAL 2h SLA the PT4H run's boundary has NOT fired",
+        );
+        assert.ok(!(await openEscalationTask(app, processKey)), "no escalation before the run's own SLA");
+        // Another 1.5× (4.5h total) crosses the run's PT4H.
+        await advancePastTimer(app, PAST_AGENT_SLA_MS);
+        flows = takenFlows(app);
+        assert.ok(
+          flows.includes("be_implement_sla->record-escalation-sla"),
+          `past the run's PT4H the boundary fired (flows: ${flows.join(", ")})`,
+        );
+        const esc = await app.db
+          .table<{ question: string | null }>("feature_escalations", "id")
+          .find({});
+        const question = esc.map((e) => e.question ?? "").join("\n");
+        assert.match(question, /SLA PT4H ≈ 4h, set explicitly for this run/, `the escalation names the SLA source (${question})`);
+        const view = await app.db
+          .table<{ feature_key: string; agent_sla: string | null }>("feature_read_model", "feature_key")
+          .findOne({ feature_key: "owner/repo#8" });
+        assert.equal(view?.agent_sla, "PT4H (explicit)", "the feature page shows the effective SLA + source");
+      },
+      async (app) => {
+        parkAgent(app, "senior:feature");
+        const featureKey = "owner/repo#8";
+        const started = await app.api?.call("startFeature", {
+          body: { issue: featureKey, baseBranch: "epic/e2e", agentSlaTimeout: "PT4H" },
+        });
+        assert.equal(started?.status, 202, "startFeature accepted the issue with a per-run SLA");
+        await settleFully(app);
+        const run = await app.db
+          .table<{ feature_key: string; process_key: string | null }>("feature_runs", "feature_key")
+          .findOne({ feature_key: featureKey });
+        assert.ok(run?.process_key, "the feature_runs row carries the engine process-instance key");
+        return run!.process_key!;
+      },
+    );
+  });
+
   test("implement-cell (via a plan-fanout wave): the parent-mapped agentSlaTimeout arms the child boundary", async () => {
     await withApp(
       async ({ app, processKey }) => {

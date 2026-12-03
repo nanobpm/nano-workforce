@@ -21,6 +21,7 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import { ensurePr, parsePr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -79,6 +80,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
         processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
         jobType: slaJobType,
         sla: nonBlank(job.variables.agentSlaTimeout) ?? "PT2H",
+        // Issue #1160: name where this PR's SLA came from (explicit / size label / default).
+        source: (await getRunAgentSla(app.data, nonBlank(job.variables.prKey)))?.source ?? null,
         recovery: "Reply to retry, or investigate why no capacity was available.",
       })
     : undefined;

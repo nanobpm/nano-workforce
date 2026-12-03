@@ -2375,7 +2375,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla]
       properties:
         converge:
           type: boolean
@@ -2411,6 +2411,17 @@ components:
         baseBranch:
           type: string
           nullable: true
+        agentSla:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [timeout, source]
+          properties:
+            timeout:
+              type: string
+            source:
+              type: string
+              description: explicit | label:<name> | default
     SubmitResult:
       type: object
       required:
@@ -2709,6 +2720,9 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
         autoAcceptAfterRounds:
           type: integer
           minimum: 0
@@ -2745,6 +2759,9 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
         autoAcceptAfterRounds:
           type: integer
           minimum: 0
@@ -4797,6 +4814,9 @@ components:
           description: >-
             Opt in to sharing a custom integration base branch with another already-active epic. See
             `PlanStartByIssue.allowSharedBase`.
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
         autoAcceptAfterRounds:
           type: integer
           minimum: 0
@@ -4874,6 +4894,9 @@ components:
         allowSharedBase:
           type: boolean
           description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
         autoAcceptAfterRounds:
           type: integer
           minimum: 0
@@ -6560,6 +6583,9 @@ paths:
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
                     autoAcceptAfterRounds:
                       type: integer
                       minimum: 0
@@ -6595,6 +6621,9 @@ paths:
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
                     autoAcceptAfterRounds:
                       type: integer
                       minimum: 0
@@ -8385,6 +8414,9 @@ paths:
                     allowSharedBase:
                       type: boolean
                       description: Opt in to sharing a custom integration base branch with another already-active epic. See `PlanStartByIssue.allowSharedBase`.
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
                     autoAcceptAfterRounds:
                       type: integer
                       minimum: 0
@@ -8548,6 +8580,9 @@ paths:
                     allowSharedBase:
                       type: boolean
                       description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
                     autoAcceptAfterRounds:
                       type: integer
                       minimum: 0

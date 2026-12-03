@@ -123,6 +123,7 @@
           { "key": "issue", "label": "owner/repo#123 or a GitHub issue URL", "type": "text", "required": true, "requiredMessage": "An issue reference is required (owner/repo#123 or an issue URL)" },
           { "key": "baseBranch", "label": "Base branch: the branch the PR targets, e.g. main. A missing epic/* branch is auto-created off default HEAD; a non-epic/* branch must already exist.", "type": "text", "required": true, "requiredMessage": "Name the branch the PR targets (e.g. main or epic/agent-protocol)" },
           { "key": "customInstructions", "label": "Custom instructions (optional) \u2014 extra steering appended to the implementation agent's prompt, e.g. \u201cprefer Deno; keep the diff small; add integration tests\u201d", "type": "text" },
+          { "key": "agentSlaTimeout", "label": "Agent SLA (optional) \u2014 ISO-8601 time limit for this run's agent steps, e.g. PT4H (max PT8H). Blank = PT4H for a size:large issue, else the global default", "type": "text" },
           { "key": "converge", "label": "Converge \u2014 hand the raised PR to the review-convergence loop", "type": "checkbox" },
           { "key": "humanApproval", "label": "Human approval before merge \u2014 a converged PR waits in Tasks for you to approve the merge or request changes (only applies when Auto-merge is on)", "type": "checkbox" },
           { "key": "autoMerge", "label": "Auto-merge \u2014 after convergence, drive the merge-loop (only applies when Converge is on)", "type": "checkbox" },
@@ -189,7 +190,8 @@
           "fields": [
             { "field": "base_branch", "label": "Base branch" },
             { "field": "outcome", "label": "Outcome" },
-            { "field": "delivery_label", "label": "Delivery" }
+            { "field": "delivery_label", "label": "Delivery" },
+            { "field": "agent_sla", "label": "Agent SLA" }
           ]
         }
       }

@@ -21,6 +21,7 @@
 // the thin async wrapper that reads the ledger and calls it.
 import type { DataLayer } from "@nanobpm/urban";
 import { type AgentJobActivation, getAgentJobActivation } from "./agentActivationLedger.ts";
+import { describeAgentSlaSource } from "./agentSla.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
 /** The activation facts the builder needs (a slice of the ledger row), or `null` when the poller never
@@ -41,6 +42,8 @@ export interface AgentSlaEscalationInput {
   sla: string;
   /** The activation record for this job, or `null` when the poller never observed it. */
   activation: AgentSlaActivation | null;
+  /** Where the SLA came from (issue #1160): `explicit` | `label:<name>` | `default`. Omitted ⇒ unnamed. */
+  source?: string | null;
   /** The escalation moment (ISO ts) — the elapsed wait is measured against it. */
   now: string;
   /** How the human resumes after answering — appended verbatim so each caller keeps its own
@@ -83,6 +86,7 @@ const elapsedMs = (fromIso: string | null | undefined, toIso: string): number | 
 export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): string {
   const { jobType, sla, activation, now, recovery } = input;
   const slaHuman = humanizeIsoDuration(sla);
+  const slaLabel = `SLA ${sla} ≈ ${slaHuman}${input.source ? `, ${describeAgentSlaSource(input.source)}` : ""}`;
   const activatedAt = activation?.activatedAt ?? null;
 
   if (activatedAt) {
@@ -96,7 +100,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
     const workerClause = activation?.worker ? ` (worker "${activation.worker}")` : "";
     return (
       `The ${jobType} agent started${queuedClause}${workerClause}${ranClause} but exceeded its time budget ` +
-      `(SLA ${sla} ≈ ${slaHuman}) without completing — it may be hung or looping. ${recovery}`
+      `(${slaLabel}) without completing — it may be hung or looping. ${recovery}`
     );
   }
 
@@ -109,7 +113,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
     // ACTIVATION UNKNOWN: the poller never observed the job (e.g. the activation poll was unavailable).
     // Report the ambiguity honestly rather than guessing "hung" or "never started".
     return (
-      `The ${jobType} agent did not complete within its time budget (SLA ${sla} ≈ ${slaHuman}), and no ` +
+      `The ${jobType} agent did not complete within its time budget (${slaLabel}), and no ` +
       `worker-activation was ever recorded for it, so we cannot confirm whether a worker ever picked it ` +
       `up — it may have been starved of capacity for ${jobType}, or started and hung. ${recovery}`
     );
@@ -121,7 +125,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
   // the likely diagnosis (and its capacity fix) without over-claiming certainty.
   return (
     `No worker was ever observed to pick up the ${jobType} agent's job for its entire SLA budget ` +
-    `(SLA ${sla} ≈ ${slaHuman}): it was seen queued for ~${waited}, then the SLA boundary cancelled it. ` +
+    `(${slaLabel}): it was seen queued for ~${waited}, then the SLA boundary cancelled it. ` +
     `This is almost certainly queue starvation (no capacity for ${jobType}) rather than a hung or ` +
     `looping agent, so the likely fix is to add capacity for ${jobType} (enrol a worker that serves it, ` +
     `or reduce concurrent demand) rather than to check a non-existent agent's progress. (If a worker ` +
@@ -141,6 +145,8 @@ export async function agentSlaEscalationQuestion(
     sla: string;
     recovery: string;
     now?: string;
+    /** Where the SLA came from (issue #1160); named in the reason when given. */
+    source?: string | null;
   },
 ): Promise<string> {
   const now = input.now ?? new Date().toISOString();
@@ -168,6 +174,7 @@ export async function agentSlaEscalationQuestion(
     activation,
     now,
     recovery: input.recovery,
+    source: input.source ?? null,
   });
 }
 

@@ -376,7 +376,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_PR_AGENT_SLA_TIMEOUT",
     owner: "app/agentSla.ts",
     semantics:
-      "SLA timeout for an external agent (service) task before its interrupting boundary timer fires and the process escalates for human attention (ISO-8601 duration). Seeded as the `agentSlaTimeout` process variable at every process start that hosts an external agent task (issue #849): convergence-loop (service.ts `submitPr`), merge-loop (service.ts `startMerge`), feature (feature.ts), plan-fanout (plan.ts), retro (retro.ts), and delivery-graph runs (deliveryRunner.ts). A malformed value falls back to the default.",
+      "SLA timeout for an external agent (service) task before its interrupting boundary timer fires and the process escalates for human attention (ISO-8601 duration). Seeded as the `agentSlaTimeout` process variable at every process start that hosts an external agent task (issue #849): convergence-loop (service.ts `submitPr`), merge-loop (service.ts `startMerge`), feature (feature.ts), plan-fanout (plan.ts), retro (retro.ts), and delivery-graph runs (deliveryRunner.ts). A malformed value falls back to the default. This is the GLOBAL default only: a run may override it per start (issue #1160, `agentSlaTimeout` on the start doors, capped at PT8H) or via a size label — resolved by the ONE `resolveAgentSla` (see TYPE_CONTRACTS.ResolvedAgentSla); never read this key to bound a single run directly.",
     default: "PT2H",
   },
   NANO_CAPS_WAIT_TIMEOUT: {
@@ -710,6 +710,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ResolvedAgentSla: {
+    category: "type",
+    name: "ResolvedAgentSla",
+    owner: "app/agentSla.ts",
+    semantics:
+      "A run's EFFECTIVE agent SLA `{ timeout, source }` (issue #1160): `timeout` an ISO-8601 duration seeded as `agentSlaTimeout`, `source` an `AgentSlaSource` (`explicit` | `label:<name>` | `default`) seeded as `agentSlaSource`. Produced ONLY by `resolveAgentSla` (precedence explicit > SIZE_LABEL_AGENT_SLA label > NANO_PR_AGENT_SLA_TIMEOUT; explicit values validated by `parseAgentSlaOverride`, capped at MAX_AGENT_SLA_OVERRIDE), persisted per run in `run_agent_sla` (app/runAgentSla.ts), echoed as `EffectiveSettings.agentSla`, and named in the SLA escalation via `describeAgentSlaSource`. Do not add a second SLA resolver or a synonym source vocabulary.",
+    module: "app/agentSla.ts",
+  },
   AgentFrictionNote: {
     category: "type",
     name: "AgentFrictionNote",

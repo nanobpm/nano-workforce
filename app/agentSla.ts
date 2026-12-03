@@ -26,7 +26,7 @@
 // watchdog required.
 
 import { readEnv } from "./contracts.ts";
-import { isoDuration } from "./reviewWait.ts";
+import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** Default agent-task SLA (ISO-8601 duration): how long an external agent service task may sit
  * without completing before its interrupting timer boundary fires and the process escalates for
@@ -56,3 +56,86 @@ export function agentSlaTimeout(
  * AGENTS.md issue #227) — never `process.env` directly — so a synonym/typo is a compile-time error,
  * not a silent runtime fallback. */
 export const AGENT_SLA_TIMEOUT = agentSlaTimeout(readEnv("NANO_PR_AGENT_SLA_TIMEOUT"));
+
+// ---------------------------------------------------------------------------------------------------
+// Per-run agent SLA override (issue #1160). The global AGENT_SLA_TIMEOUT stays the hang detector for
+// every run; a run KNOWN to be large may ask for a longer budget — explicitly (the start doors'
+// `agentSlaTimeout`) or via an issue/PR size label. Precedence: explicit > label > global default.
+// This is the ONE resolver every start door (feature, convergence loop, MCP) routes through.
+
+/** The longest per-run agent SLA a caller may request. A bigger budget would turn the SLA boundary
+ * from a hang detector into no detector at all, so an explicit value above it is REJECTED (never
+ * clamped — a silent clamp would hide the operator's mistake). */
+export const MAX_AGENT_SLA_OVERRIDE = "PT8H";
+
+/** Issue/PR labels that request a longer agent SLA when no explicit value is given. A label above the
+ * cap would be a configuration bug, guarded by tests. */
+export const SIZE_LABEL_AGENT_SLA: Readonly<Record<string, string>> = Object.freeze({ "size:large": "PT4H" });
+
+/** Where a run's effective agent SLA came from: an explicit request, a size label (`label:<name>`),
+ * or the global default. Shown on the run and named in the SLA escalation text. */
+export type AgentSlaSource = "explicit" | `label:${string}` | "default";
+
+export interface ResolvedAgentSla {
+  readonly timeout: string;
+  readonly source: AgentSlaSource;
+}
+
+/** A requested per-run SLA that is not a well-formed ISO-8601 duration, is zero, or exceeds the cap. */
+export class InvalidAgentSlaOverrideError extends Error {}
+
+/** Validate an explicit per-run SLA request. Absent (`undefined`/`null`) or blank ⇒ `null` (no
+ * override). A present value must be a string ISO-8601 duration accepted by the canonical
+ * {@link agentSlaTimeout} parser, non-zero, and at most {@link MAX_AGENT_SLA_OVERRIDE}; otherwise
+ * {@link InvalidAgentSlaOverrideError} (a 400 at the doors). Returns the normalised duration. */
+export function parseAgentSlaOverride(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new InvalidAgentSlaOverrideError("agentSlaTimeout must be an ISO-8601 duration string (e.g. PT4H)");
+  }
+  if (raw.trim() === "") return null;
+  const parsed = agentSlaTimeout(raw, "");
+  if (parsed === "") {
+    throw new InvalidAgentSlaOverrideError(
+      `agentSlaTimeout "${raw}" is not a valid ISO-8601 duration (e.g. PT4H, PT90M)`,
+    );
+  }
+  const ms = isoDurationToMs(parsed, "PT0S");
+  if (ms <= 0) throw new InvalidAgentSlaOverrideError(`agentSlaTimeout "${raw}" must be longer than zero`);
+  if (ms > isoDurationToMs(MAX_AGENT_SLA_OVERRIDE, MAX_AGENT_SLA_OVERRIDE)) {
+    throw new InvalidAgentSlaOverrideError(
+      `agentSlaTimeout "${raw}" exceeds the maximum per-run agent SLA ${MAX_AGENT_SLA_OVERRIDE}`,
+    );
+  }
+  return parsed;
+}
+
+/** Resolve a run's effective agent SLA: explicit > size label > `fallback` (the global default).
+ * `explicit` is validated through {@link parseAgentSlaOverride} (throws on an invalid value). Label
+ * matching is case-insensitive; when several size labels match, the longest budget wins. */
+export function resolveAgentSla(input: {
+  explicit?: unknown;
+  labels?: readonly string[] | null;
+  fallback?: string;
+}): ResolvedAgentSla {
+  const explicit = parseAgentSlaOverride(input.explicit);
+  if (explicit !== null) return { timeout: explicit, source: "explicit" };
+  let best: ResolvedAgentSla | null = null;
+  for (const raw of input.labels ?? []) {
+    const name = raw.trim().toLowerCase();
+    const timeout = SIZE_LABEL_AGENT_SLA[name];
+    if (timeout === undefined) continue;
+    if (best === null || isoDurationToMs(timeout, "PT0S") > isoDurationToMs(best.timeout, "PT0S")) {
+      best = { timeout, source: `label:${name}` };
+    }
+  }
+  if (best !== null) return best;
+  return { timeout: input.fallback ?? AGENT_SLA_TIMEOUT, source: "default" };
+}
+
+/** Human phrase for a source, used in the SLA escalation text and on the run. */
+export function describeAgentSlaSource(source: string): string {
+  if (source === "explicit") return "set explicitly for this run";
+  if (source.startsWith("label:")) return `from the ${source.slice("label:".length)} label`;
+  return "the global default";
+}

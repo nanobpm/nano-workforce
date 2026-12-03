@@ -11,7 +11,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { abandonClosedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -2097,6 +2097,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       autoResolveEscalations: successorVars.autoResolveEscalations === true,
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,
+      agentSla: { timeout: successorVars.agentSlaTimeout, source: successorVars.agentSlaSource },
     });
     assertEquals(successorVars.customInstructions, "steer me", "the fresh convergence instance is re-seeded with the steering");
     assert(successorVars !== firstVars, "a successor instance was actually created (not the first submission's captured variables)");
@@ -3481,5 +3482,43 @@ test("submitPr handoffFrom: a failed reset restores the prior owner so the hand-
     const retry = await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
     assertEquals((retry as any).alreadyRunning, undefined, "the retried hand-off re-enters convergence");
     assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-2");
+  });
+});
+
+// Issue #1160: the per-run agent SLA — explicit > inherited (feature run) > own record > default — is
+// seeded on the convergence loop, persisted, and re-seeded on the merge loop.
+test("submitPr seeds + persists the per-run agent SLA; startMerge re-seeds it (#1160)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, stores, vars } = captureRoot();
+    stores.run_agent_sla = { rows: [], key: "subject_key" };
+    const parsed = { repo: "owner/repo", number: 61, url: "https://github.com/owner/repo/pull/61", prKey: "owner/repo#61" };
+    await submitPr(data, engine, parsed, [], 20, false, null, false, false, undefined, null, null, null, { timeout: "PT6H", source: "explicit" });
+    assertEquals(vars()?.agentSlaTimeout, "PT6H");
+    assertEquals(vars()?.agentSlaSource, "explicit");
+    assertEquals((stores.run_agent_sla.rows[0] as Record<string, unknown>).timeout, "PT6H");
+    const row = stores.pull_requests.rows[0] as Record<string, unknown>;
+    row.status = "converged";
+    row.current_round = 1;
+    await startMerge(data, engine, { ...parsed, round: 1 });
+    assertEquals(vars()?.agentSlaTimeout, "PT6H", "the merge loop re-seeds the run's SLA");
+    assertEquals(vars()?.agentSlaSource, "explicit");
+  });
+});
+
+test("submitPr: a feature's PR inherits its run's SLA; no record falls back to the global default (#1160)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, stores, vars } = captureRoot();
+    stores.run_agent_sla = {
+      rows: [{ subject_key: "owner/repo#7", timeout: "PT4H", source: "label:size:large", updated_at: "x" }],
+      key: "subject_key",
+    };
+    const pr = { repo: "owner/repo", number: 62, url: "https://github.com/owner/repo/pull/62", prKey: "owner/repo#62" };
+    await submitPr(data, engine, pr, [], 20, false, "owner/repo#7");
+    assertEquals(vars()?.agentSlaTimeout, "PT4H");
+    assertEquals(vars()?.agentSlaSource, "label:size:large");
+    const other = { repo: "owner/repo", number: 63, url: "https://github.com/owner/repo/pull/63", prKey: "owner/repo#63" };
+    await submitPr(data, engine, other, [], 20, false, null);
+    assertEquals(vars()?.agentSlaTimeout, AGENT_SLA_TIMEOUT);
+    assertEquals(vars()?.agentSlaSource, "default");
   });
 });

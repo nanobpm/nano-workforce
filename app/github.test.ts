@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -486,6 +486,27 @@ test("fetchIssueTitle: token mode with no token is a no-op (null)", async () => 
   }) as typeof fetch;
   const title = await withTitleFetch(stub, undefined, () => fetchIssueTitle("owner/repo", 7, ""));
   assertEquals(title, null);
+});
+
+// Issue #1160: `fetchIssueLabels` feeds the size-label → agent SLA mapping; best-effort like the title.
+test("fetchIssueLabels: returns the label names on a successful token-transport read", async () => {
+  const stub = ((url: string | URL | Request) => {
+    assertEquals(String(url).endsWith("/repos/owner/repo/issues/1160/labels"), true);
+    return Promise.resolve(new Response(JSON.stringify([{ name: "size:large" }, { name: "bug" }, { id: 3 }]), { status: 200 }));
+  }) as typeof fetch;
+  const labels = await withTitleFetch(stub, "t0ken", () => fetchIssueLabels("owner/repo", 1160, "t0ken"));
+  assertEquals(labels, ["size:large", "bug"]);
+});
+
+test("fetchIssueLabels: a failed read yields no labels (never throws)", async () => {
+  const notFound = (() => Promise.resolve(new Response("nope", { status: 404 }))) as typeof fetch;
+  assertEquals(await withTitleFetch(notFound, "t0ken", () => fetchIssueLabels("owner/repo", 9, "t0ken")), []);
+  const down = (() => Promise.reject(new Error("network down"))) as typeof fetch;
+  assertEquals(await withTitleFetch(down, "t0ken", () => fetchIssueLabels("owner/repo", 9, "t0ken")), []);
+  const never = (() => {
+    throw new Error("fetch must not be called without a token");
+  }) as typeof fetch;
+  assertEquals(await withTitleFetch(never, undefined, () => fetchIssueLabels("owner/repo", 9, "")), []);
 });
 
 // Issue #248: `coalesceTitle` guarantees a non-blank identity for the title-led grids. A best-effort

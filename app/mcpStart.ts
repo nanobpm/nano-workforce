@@ -22,6 +22,7 @@
 // and THROWS on invalid input — the worker task fails into an engine incident, never a silent
 // blank-variable run.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { parseAgentSlaOverride } from "./agentSla.ts";
 import { type StartFeatureResult, startFeature } from "./feature.ts";
 import { resolveFeatureFlags } from "./featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
@@ -88,6 +89,8 @@ export async function admitFeatureTool(
   });
   const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
   const customInstructions = optionalString(variables, "customInstructions", tool);
+  // Per-run agent SLA (issue #1160): validated by the ONE parser; an invalid/over-cap value throws (→ incident).
+  const agentSlaTimeout = parseAgentSlaOverride(variables.agentSlaTimeout);
   const allowSharedBase = optionalBool(variables, "allowSharedBase", tool) === true;
   const confirmDefaultBase = optionalBool(variables, "confirmDefaultBase", tool) === true;
   // The intake readiness gate desugars `blockedOn` (+ `consumerPackage`) exactly as the API door
@@ -114,6 +117,7 @@ export async function admitFeatureTool(
     { probes: readiness.probes, probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery },
     humanApproval,
     autoResolveEscalations,
+    agentSlaTimeout,
   );
   assertFeatureDispatched(result);
 }

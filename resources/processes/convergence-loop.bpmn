@@ -27,6 +27,7 @@
           <nano:extend name="maxRounds" type="integer" />
           <nano:extend name="reviewWaitTimeout" type="string" />
           <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="agentSlaSource" type="string" optional="true" />
           <nano:extend name="ackRetryRound" type="integer" optional="true" />
           <nano:extend name="ciFixRound" type="integer" optional="true" />
           <nano:extend name="ackRetryMax" type="integer" optional="true" />

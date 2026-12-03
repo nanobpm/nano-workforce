@@ -167,8 +167,12 @@ export const MCP_TOOL_COUNT_BUDGET = 61;
  * RAISE PROVENANCE — 97_000 → 98_000 (#1133): the opt-in `autoAcceptAfterRounds` start option on the
  * convergence-loop and feature start tools (description trimmed to its essentials). Measured 97,823
  * bytes serialized. Deliberate, documented growth of a real new start option — not schema fat.
+ *
+ * RAISE PROVENANCE — 98_000 → 99_000 (#1160): the per-run `agentSlaTimeout` start option on the
+ * convergence-loop and feature start tools plus the echoed `EffectiveSettings.agentSla` (descriptions
+ * trimmed to essentials). Measured 98,463 bytes serialized. Deliberate growth of a real start option.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 98_000;
+export const MCP_SURFACE_BYTES_BUDGET = 99_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

@@ -6,7 +6,8 @@
 // short-circuit on an already-running run, the in-place restart of a settled run, and the seeded
 // process variables (the single `task` slice + the base-branch brief).
 import { after, test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assertEquals, assertRejects } from "#test-assert";
+import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, startFeature } from "./feature.ts";
 
@@ -707,6 +708,66 @@ test("startFeature: `effective` echoes exactly the seeded variables (issue #1059
     autoResolveEscalations: vars.autoResolveEscalations,
     customInstructions: { present: true, length: vars.customInstructions.length },
     baseBranch: vars.baseBranch,
+    agentSla: { timeout: vars.agentSlaTimeout, source: vars.agentSlaSource },
   });
   assertEquals(result.effective?.customInstructions.length, 5);
+});
+
+// Issue #1160: per-run agent SLA precedence on the feature door — explicit > size label > default —
+// seeded on the instance and persisted on `run_agent_sla` (the feature page's "Agent SLA" field).
+async function startWithLabels(labels: string[], explicit: string | null) {
+  const prevTok = process.env["GITHUB_TOKEN"];
+  const prevFetch = globalThis.fetch;
+  process.env["GITHUB_TOKEN"] = "t0ken";
+  globalThis.fetch = ((url: string | URL | Request) => {
+    const u = String(url);
+    if (u.endsWith("/repos/owner/repo/issues/42/labels")) {
+      return Promise.resolve(new Response(JSON.stringify(labels.map((name) => ({ name }))), { status: 200 }));
+    }
+    return Promise.resolve(new Response("{}", { status: 404 }));
+  }) as typeof fetch;
+  try {
+    const stores = {
+      feature_runs: { rows: [] as any[], key: "feature_key" },
+      run_agent_sla: { rows: [] as any[], key: "subject_key" },
+    };
+    let vars: any = null;
+    const engine = {
+      createInstance: (req: any) => {
+        vars = req.variables;
+        return Promise.resolve({ processInstanceKey: "PI-SLA" });
+      },
+    } as any;
+    const result = await startFeature(memData(stores), engine, PARSED, "main", false, false, null, {}, false, false, explicit);
+    return { vars, stores, result };
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevTok === undefined) delete process.env["GITHUB_TOKEN"];
+    else process.env["GITHUB_TOKEN"] = prevTok;
+  }
+}
+
+test("startFeature: a size:large issue gets the label SLA (PT4H) when no explicit value (#1160)", async () => {
+  const { vars, stores, result } = await startWithLabels(["size:large"], null);
+  assertEquals(vars.agentSlaTimeout, "PT4H");
+  assertEquals(vars.agentSlaSource, "label:size:large");
+  assertEquals(stores.run_agent_sla.rows[0].subject_key, PARSED.planKey);
+  assertEquals(stores.run_agent_sla.rows[0].timeout, "PT4H");
+  assertEquals(result.effective?.agentSla, { timeout: "PT4H", source: "label:size:large" });
+});
+
+test("startFeature: an explicit agentSlaTimeout beats the size label (#1160)", async () => {
+  const { vars } = await startWithLabels(["size:large"], "PT6H");
+  assertEquals(vars.agentSlaTimeout, "PT6H");
+  assertEquals(vars.agentSlaSource, "explicit");
+});
+
+test("startFeature: no explicit value and no size label ⇒ the global default (#1160)", async () => {
+  const { vars } = await startWithLabels(["bug"], null);
+  assertEquals(vars.agentSlaTimeout, AGENT_SLA_TIMEOUT);
+  assertEquals(vars.agentSlaSource, "default");
+});
+
+test("startFeature: an over-cap agentSlaTimeout is rejected before anything is written (#1160)", async () => {
+  await assertRejects(() => startWithLabels([], "PT9H"), Error, "PT8H");
 });
