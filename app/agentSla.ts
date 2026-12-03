@@ -139,3 +139,16 @@ export function describeAgentSlaSource(source: string): string {
   if (source.startsWith("label:")) return `from the ${source.slice("label:".length)} label`;
   return "the global default";
 }
+
+/** The ONE run-start resolution shared by every convergence-loop door (HTTP operation and MCP
+ * tool, issue #1160): explicit > the PR's size label > `null` (let submitPr inherit/default). An
+ * invalid explicit value throws {@link InvalidAgentSlaOverrideError}; labels are only fetched when
+ * no explicit override is supplied. */
+export async function resolveRunAgentSla(
+  rawExplicit: unknown,
+  fetchLabels: () => Promise<readonly string[] | null>,
+): Promise<ResolvedAgentSla | null> {
+  const explicit = parseAgentSlaOverride(rawExplicit);
+  const resolved = resolveAgentSla({ explicit, labels: explicit ? [] : await fetchLabels() });
+  return resolved.source === "default" ? null : resolved;
+}

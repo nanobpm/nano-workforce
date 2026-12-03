@@ -13,7 +13,7 @@
 // keeps the PR-parse guard because the reference FORMAT (owner/repo#123 or a URL) is app logic the
 // JSON schema can't express — an unparseable reference is a 400.
 
-import { InvalidAgentSlaOverrideError, parseAgentSlaOverride, type ResolvedAgentSla, resolveAgentSla } from "../app/agentSla.ts";
+import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
@@ -71,12 +71,8 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   // submitPr). An invalid / over-cap explicit value is a 400 at the edge.
   let agentSla: ResolvedAgentSla | null;
   try {
-    const explicit = parseAgentSlaOverride(Reflect.get(body, "agentSlaTimeout"));
-    const resolved = resolveAgentSla({
-      explicit,
-      labels: explicit ? [] : await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
-    });
-    agentSla = resolved.source === "default" ? null : resolved;
+    agentSla = await resolveRunAgentSla(Reflect.get(body, "agentSlaTimeout"), () =>
+      fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
   } catch (err) {
     if (err instanceof InvalidAgentSlaOverrideError) {
       app.log.warn("start-convergence rejected: invalid agentSlaTimeout", { message: err.message });

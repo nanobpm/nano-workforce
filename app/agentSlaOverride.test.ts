@@ -68,3 +68,14 @@ test("the SLA escalation text names the effective SLA's source", async () => {
   assert.match(buildAgentSlaEscalationReason({ ...base, source: "explicit" }), /\(SLA PT4H ≈ 4h, set explicitly for this run\)/);
   assert.match(buildAgentSlaEscalationReason(base), /\(SLA PT4H ≈ 4h\)/);
 });
+
+test("resolveRunAgentSla: shared door resolution — explicit skips labels, label applies, default is null", async () => {
+  const { resolveRunAgentSla } = await import("./agentSla.ts");
+  let fetched = 0;
+  const labels = async () => { fetched++; return ["size:large"]; };
+  assert.deepEqual(await resolveRunAgentSla("PT6H", labels), { timeout: "PT6H", source: "explicit" });
+  assert.equal(fetched, 0);
+  assert.deepEqual(await resolveRunAgentSla(undefined, labels), { timeout: "PT4H", source: "label:size:large" });
+  assert.equal(await resolveRunAgentSla(undefined, async () => ["bug"]), null);
+  await assert.rejects(resolveRunAgentSla("nope", labels));
+});
