@@ -190,20 +190,35 @@ export async function deliveryNodeSlaCheck(
      * never-activated retry with the old worker's facts. `null` (unknown) ⇒ the activation is not
      * provably this attempt's ⇒ never expired (nothing is cancelled; the next check re-reads). */
     currentJobKey: string | null;
+    /** Issue #1159: the separate, longer QUEUE-STARVATION limit has elapsed since the task was entered
+     * (set by the fixed-type cell's starvation branch, e.g. implement-cell's `implementSlaStarved`).
+     * Once starved, a job whose activation is NOT provable for the current attempt (never activated,
+     * not yet observed, or the ledger is unavailable) is reported expired — failing CLOSED, so a
+     * never-activated job still escalates instead of parking forever. A provably-activated job is
+     * still judged only by its work budget since activation. */
+    starved?: boolean;
     now?: string;
   },
 ): Promise<{ expired: boolean; reason: string }> {
   const now = input.now ?? new Date().toISOString();
-  const ledgerRow = input.processInstanceKey.length > 0
-    ? await getAgentJobActivation(data, input.processInstanceKey, input.activationJobType)
-    : undefined;
+  let ledgerRow: AgentJobActivation | undefined;
+  try {
+    ledgerRow = input.processInstanceKey.length > 0
+      ? await getAgentJobActivation(data, input.processInstanceKey, input.activationJobType)
+      : undefined;
+  } catch {
+    // Ledger unavailable ⇒ activation unknown (never expired on the work budget; the starvation limit
+    // still bounds it — see `starved`).
+    ledgerRow = undefined;
+  }
   // Bind to the current attempt — fail closed on a missing/mismatched job key.
   const row = ledgerRow && input.currentJobKey !== null && ledgerRow.job_key === input.currentJobKey
     ? ledgerRow
     : undefined;
   const activatedMs = row?.activated_at ? Date.parse(row.activated_at) : Number.NaN;
   const slaMs = isoDurationToMs(input.sla, "PT0S");
-  const expired = Number.isFinite(activatedMs) && Date.parse(now) - activatedMs >= slaMs;
+  const activated = Number.isFinite(activatedMs);
+  const expired = activated ? Date.parse(now) - activatedMs >= slaMs : input.starved === true;
   const activation: AgentSlaActivation | null = row
     ? { activatedAt: row.activated_at, firstSeenAt: row.first_seen_at, worker: row.worker }
     : null;

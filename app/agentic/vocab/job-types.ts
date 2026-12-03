@@ -296,6 +296,48 @@ const SLA_DURATION = /<(?:\w+:)?timeDuration\b[^>]*>\s*=\s*agentSlaTimeout\s*<\/
 const sequenceFlowFrom = (id: string): RegExp =>
   new RegExp(`<(?:\\w+:)?sequenceFlow\\b[^>]*\\bsourceRef="${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`);
 
+// Issue #1159: the ACTIVATION-anchored agent SLA. The agent task sits in a dedicated work `subProcess`
+// whose serial timer→`pr.agent-sla-check` loop (armed with `nodeTimeout = agentSlaTimeout`) sets a flag
+// once the SLA has elapsed SINCE ACTIVATION, firing an INTERRUPTING CONDITIONAL boundary on the
+// subProcess; a parallel `=agentSlaTimeout` timer chain inside the scope is the longer queue-starvation
+// limit that still bounds a never-activated job. That shape bounds the agent just as a plain timer does.
+const SUBPROCESS_OPEN = /<(?:\w+:)?subProcess\b[^>]*\bid="([^"]*)"[^>]*>/g;
+const SUBPROCESS_CLOSE = /<\/(?:\w+:)?subProcess>/;
+const SLA_CHECK_TASK = /<(?:\w+:)?taskDefinition\b[^>]*\btype="pr\.agent-sla-check"/;
+const SLA_CHECK_TIMEOUT_INPUT = /<(?:\w+:)?input\b[^>]*\bsource="=agentSlaTimeout"[^>]*\btarget="nodeTimeout"/;
+const CONDITIONAL_DEFINITION = /<(?:\w+:)?conditionalEventDefinition\b/;
+
+/** Ids of external agent tasks bounded by the activation-anchored work-SLA scope (issue #1159). */
+function activationAnchoredSlaTasks(xml: string): string[] {
+  const out: string[] = [];
+  for (const open of xml.matchAll(SUBPROCESS_OPEN)) {
+    const scopeId = open[1];
+    const start = (open.index ?? 0) + open[0].length;
+    const rest = xml.slice(start);
+    // The INNERMOST scope: content up to the first close (a nested open before it means it is not innermost).
+    const close = rest.search(SUBPROCESS_CLOSE);
+    if (close < 0) continue;
+    const body = rest.slice(0, close);
+    if (/<(?:\w+:)?subProcess\b/.test(body)) continue;
+    const checks = [...body.matchAll(SERVICE_TASK)].map(([b]) => b).filter((b) => SLA_CHECK_TASK.test(b));
+    if (!checks.some((b) => SLA_CHECK_TIMEOUT_INPUT.test(b))) continue;
+    if (!SLA_DURATION.test(body)) continue; // the queue-starvation timer chain
+    const guarded = [...xml.matchAll(BOUNDARY_EVENT)].some(([block]) => {
+      if (!CONDITIONAL_DEFINITION.test(block) || NON_INTERRUPTING.test(block)) return false;
+      if (block.match(BOUNDARY_ATTACHED_TO)?.[1] !== scopeId) return false;
+      const boundaryId = block.match(BOUNDARY_ID)?.[1];
+      return boundaryId !== undefined && sequenceFlowFrom(boundaryId).test(xml);
+    });
+    if (!guarded) continue;
+    for (const [block] of body.matchAll(SERVICE_TASK)) {
+      if (!EXTERNAL_AGENT_MARKER.test(extensionElementsOf(block))) continue;
+      const id = block.match(SERVICE_TASK_ID)?.[1];
+      if (id) out.push(id);
+    }
+  }
+  return out;
+}
+
 /**
  * DEFECT-CLASS GUARD (issue #849): scan one BPMN document for the ids of EXTERNAL agent service
  * tasks (`<zeebe:agentDefinition agentType="external" />`) that have NO interrupting timer
@@ -309,7 +351,7 @@ const sequenceFlowFrom = (id: string): RegExp =>
  * (empty when every external agent task is bounded).
  */
 export function externalAgentTasksMissingSlaBoundary(xml: string): string[] {
-  const bounded = new Set<string>();
+  const bounded = new Set<string>(activationAnchoredSlaTasks(xml));
   for (const [block] of xml.matchAll(BOUNDARY_EVENT)) {
     // A real SLA bound is an INTERRUPTING TIMER boundary …
     if (!TIMER_DEFINITION.test(block) || NON_INTERRUPTING.test(block)) continue;

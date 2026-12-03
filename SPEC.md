@@ -997,6 +997,16 @@ durable, in-process backstop — no external watchdog.
   (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, and retro's `conformance` / `synthesize`.
   The implement-cell is reached by **both** parents — a standalone `feature` run and a plan-fanout
   wave slice — and each parent's callActivity maps `agentSlaTimeout` into the child explicitly.
+- **Activation-anchored (implement-cell, issue #1159).** A plain timer boundary starts at task ENTRY
+  (job creation), so queue time ate the agent's budget. `implement-task` instead runs inside the
+  `implement-work` subProcess: a serial `PT5M` (`AGENT_SLA_CHECK_MAX_INTERVAL`) timer →
+  `pr.agent-sla-check` loop reads the activation ledger and sets `implementSlaExpired` only once
+  `agentSlaTimeout` has elapsed SINCE ACTIVATION, firing the interrupting conditional boundary
+  `be_implement_sla` into the same `record-escalation-sla` path (same `buildAgentSlaEscalationReason`
+  text). A parallel two-timer chain (`=agentSlaTimeout` ×2) is the separate, longer **queue-starvation
+  limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
+  activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
+  escalates. The other agent cells still use the entry-anchored timer (follow-up #1161).
 - **Pre-seeded, not yet bounded:** the convergence-loop (`review-round` / `adversarial-review` /
   `classify-scope`) and plan-fanout (`plan` / `review-plan`) agent tasks sit on a back-edge loop
   whose boundary the auto-layouter cannot yet route (#867), so their SLA boundaries are

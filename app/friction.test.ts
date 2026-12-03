@@ -1274,7 +1274,8 @@ test("every senior:* agent task with explicit output mappings passes `friction` 
 
 test("implement-cell captures friction on the common post-agent path, before the result gateway", () => {
   const xml = readFileSync(resolve(import.meta.dirname, "../resources/processes/implement-cell.bpmn"), "utf8");
-  assert(xml.includes('sourceRef="implement-task" targetRef="capture-friction"'), "agent -> capture");
+  // Issue #1159: the agent runs inside the activation-anchored `implement-work` scope; capture follows it.
+  assert(xml.includes('sourceRef="implement-work" targetRef="capture-friction"'), "agent work scope -> capture");
   assert(xml.includes('sourceRef="capture-friction" targetRef="ic_gw"'), "capture -> gateway");
   const src = readFileSync(resolve(import.meta.dirname, "../workers/capture-friction/worker.ts"), "utf8");
   assert(src.includes("await captureFrictionFromJob(app.data, job)"));

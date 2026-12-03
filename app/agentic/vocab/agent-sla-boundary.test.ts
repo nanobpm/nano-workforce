@@ -173,3 +173,32 @@ test("DEFECT-CLASS GUARD: every external agent task in a bounded process carries
   // Sanity: the bounded models really do declare external agent tasks (guard is not vacuously green).
   assert(anyAgentTasks, "the bounded models declare external agent tasks");
 });
+
+// Issue #1159: the ACTIVATION-anchored shape (work subProcess + `pr.agent-sla-check` loop + starvation
+// timer + interrupting conditional boundary) bounds the agent; dropping the boundary unbounds it.
+const activationAnchored = (boundary: string) => `
+  <bpmn:subProcess id="work">
+    <bpmn:serviceTask id="agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:feature" />
+        <zeebe:agentDefinition agentType="external" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="chk">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.agent-sla-check" />
+        <zeebe:ioMapping><zeebe:input source="=agentSlaTimeout" target="nodeTimeout" /></zeebe:ioMapping>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="starve"><bpmn:timerEventDefinition><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+  </bpmn:subProcess>
+  ${boundary}`;
+
+test("externalAgentTasksMissingSlaBoundary accepts the activation-anchored work-SLA scope (#1159)", () => {
+  const be = `<bpmn:boundaryEvent id="be" attachedToRef="work"><bpmn:conditionalEventDefinition><bpmn:condition>=x = true</bpmn:condition></bpmn:conditionalEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f" sourceRef="be" targetRef="esc" />`;
+  assertEquals(externalAgentTasksMissingSlaBoundary(activationAnchored(be)), []);
+  assertEquals(externalAgentTasksMissingSlaBoundary(activationAnchored("")), ["agent"]);
+  const nonInterrupting = be.replace('attachedToRef="work"', 'attachedToRef="work" cancelActivity="false"');
+  assertEquals(externalAgentTasksMissingSlaBoundary(activationAnchored(nonInterrupting)), ["agent"]);
+});
