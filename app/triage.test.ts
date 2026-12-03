@@ -18,6 +18,8 @@ import {
   DEFAULT_TRIAGE_REPLY_TIMEOUT,
   fetchTriageState,
   TriageAlreadyRunningError,
+  triageJobOwner,
+  fencedTriageUpdate,
   videoAssetName,
   videoBrief,
   findAuthorReply,
@@ -527,7 +529,7 @@ test("findAuthorReply: a same-second reply after the request counts (id cutoff; 
 test("postVideo: a retry after a lost response adopts the posted comment (no duplicate)", async () => {
   const { app, stub } = await boot();
   await triageRuns(app.db).insert({
-    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_review", process_key: "p1",
+    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_review", process_key: "p1", run_id: "r1",
     missing: null, summary: null, issue_author: "alice", info_requested_at: null, request_url: null, request_comment_id: null, reply_count: 0,
     video_url: "v", video_summary: null, video_attempts: 1, review_feedback: null, posted_url: null, created_at: "t", updated_at: "t",
   });
@@ -621,7 +623,7 @@ test("triageDecisionState: an over-budget discussion keeps the latest author rep
 test("run-ownership fence: a superseded run's late writes never touch the replacement run", async () => {
   const { app, stub } = await boot();
   const live = {
-    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_author", process_key: "new",
+    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_author", process_key: "pk-new", run_id: "new",
     missing: null, summary: null, issue_author: "alice", info_requested_at: "2026-12-03T00:00:00.000Z", request_url: "r", request_comment_id: 7, reply_count: 0,
     video_url: "v", video_summary: null, video_attempts: 1, review_feedback: null, posted_url: null, created_at: "t", updated_at: "t",
   };
@@ -644,4 +646,40 @@ test("run-ownership fence: a superseded run's late writes never touch the replac
   // The owning run's writes land.
   await setTriageStatus(app.db, ISSUE, "stale", new Date(), "new");
   assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "stale");
+});
+
+
+test("run-ownership fence: start mints the run id in the claim itself — no unowned window after a re-claim", async () => {
+  const { app, stub } = await boot();
+  await triageRuns(app.db).insert({
+    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "stale", process_key: "pk-old", run_id: "old",
+    missing: null, summary: null, issue_author: "alice", info_requested_at: null, request_url: null, request_comment_id: null, reply_count: 0,
+    video_url: "v", video_summary: null, video_attempts: 1, review_feedback: null, posted_url: null, created_at: "t", updated_at: "t",
+  });
+  // The engine refuses the start: the claim has already happened, process_key is still NULL — the
+  // window in which a NULL-tolerant fence let the superseded run's late write through.
+  let windowRow: Awaited<ReturnType<ReturnType<typeof triageRuns>["get"]>> = null;
+  const engine = { ...app.engine, createInstance: async () => {
+    windowRow = await triageRuns(app.db).get(ISSUE);
+    assertEquals(await fencedTriageUpdate(app.db, ISSUE, "old", { status: "posted" }), false, "superseded write rejected in the window");
+    assertEquals(await postVideo(app.db, stub.github, ISSUE, new Date(), "job-old", "old"), null, "superseded post refused in the window");
+    throw new Error("boom");
+  } };
+  await assertRejects(() => startTriage({ data: app.db, engine, github: stub.github }, ISSUE));
+  assert(windowRow !== null, "createInstance reached");
+  const w = windowRow as unknown as { process_key: string | null; run_id: string | null };
+  assertEquals(w.process_key, null);
+  assert(w.run_id !== null && w.run_id !== "old", "a fresh run id is minted by the claim");
+  assertEquals(stub.posted.length, 0);
+});
+
+test("triageJobOwner: fails closed on a job with no run id", () => {
+  assertEquals(triageJobOwner({ triageRunId: "r" }), "r");
+  let threw = false;
+  try {
+    triageJobOwner({});
+  } catch {
+    threw = true;
+  }
+  assert(threw, "no run id → throw");
 });

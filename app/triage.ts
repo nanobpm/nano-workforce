@@ -19,6 +19,7 @@
 //
 // One row per issue in `triage_runs` (db/migrations/161_triage_runs.sql), keyed `owner/repo#N`.
 // Every GitHub write goes through the injectable {@link TriageGithub}, so tests stub it.
+import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { readEnv } from "./contracts.ts";
@@ -58,6 +59,8 @@ export interface TriageRunRow {
   title: string | null;
   status: string;
   process_key: string | null;
+  /** The run-ownership fence token (see {@link fencedTriageUpdate}). */
+  run_id: string | null;
   missing: string | null;
   summary: string | null;
   issue_author: string | null;
@@ -255,6 +258,9 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
   const at = (deps.now ?? (() => new Date()))().toISOString();
   // The title is cosmetic at start: a transient read failure must not block admission.
   const title = await deps.github.issue(parsed.repo, parsed.number).then((i) => i.title, () => null);
+  // The run-ownership token, written by the claim statement itself below, so ownership hands over
+  // atomically: no window in which a superseded job's late write could land (fencedTriageUpdate).
+  const runId = randomUUID();
   const fresh = {
     repo: parsed.repo,
     issue_number: parsed.number,
@@ -262,6 +268,7 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
     title: title ?? existing?.title ?? null,
     status: "triaging",
     process_key: null,
+    run_id: runId,
     missing: null,
     summary: null,
     issue_author: null,
@@ -282,15 +289,15 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
   const db = deps.data.open();
   if (existing) {
     const claimed = await db.exec(
-      "UPDATE triage_runs SET status = 'triaging', process_key = NULL, updated_at = ? WHERE triage_key = ? AND status = ? AND updated_at = ? AND process_key IS ?",
-      [at, triageKey, existing.status, existing.updated_at, existing.process_key],
+      "UPDATE triage_runs SET status = 'triaging', process_key = NULL, run_id = ?, updated_at = ? WHERE triage_key = ? AND status = ? AND updated_at = ? AND process_key IS ?",
+      [runId, at, triageKey, existing.status, existing.updated_at, existing.process_key],
     );
     if (claimed.changed === 0) throw new TriageAlreadyRunningError(triageKey);
     await table.update(triageKey, fresh);
   } else {
     const claimed = await db.exec(
-      "INSERT OR IGNORE INTO triage_runs (triage_key, repo, issue_number, issue_url, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'triaging', ?, ?)",
-      [triageKey, parsed.repo, parsed.number, parsed.url, at, at],
+      "INSERT OR IGNORE INTO triage_runs (triage_key, repo, issue_number, issue_url, status, run_id, created_at, updated_at) VALUES (?, ?, ?, ?, 'triaging', ?, ?, ?)",
+      [triageKey, parsed.repo, parsed.number, parsed.url, runId, at, at],
     );
     if (claimed.changed === 0) throw new TriageAlreadyRunningError(triageKey);
     await table.update(triageKey, fresh);
@@ -307,6 +314,7 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
     processDefinitionId: TRIAGE_PROCESS_ID,
     variables: {
     triageKey,
+    triageRunId: runId,
     repo: parsed.repo,
     issueNumber: parsed.number,
     issueUrl: parsed.url,
@@ -387,12 +395,12 @@ export function triageDecisionState(issue: TriageIssue, comments: readonly Issue
   return `${text.slice(0, half)}${marker}${text.slice(text.length - half)}`;
 }
 
-/** The run-ownership fence (issue #1157 review): every job-driven write names the process instance
- *  that issued it, and lands only while that instance still owns the row. A run cancelled and
- *  replaced while its job awaited GitHub thus can never overwrite the replacement's status, reply
- *  cutoff or posted URL. `process_key IS NULL` is the start window (row claimed, instance key not yet
- *  recorded) — owned by nobody else yet. `owner` undefined = an unfenced (test/admin) write.
- *  Returns whether the write landed. */
+/** The run-ownership fence (issue #1157 review): every job-driven write names the run that issued it
+ *  (`owner` = the `triageRunId` process variable) and lands only while that run still owns the row.
+ *  The token is minted and stored by the SAME statement that claims the row in {@link startTriage},
+ *  so ownership hands over atomically: there is no unowned window, and a run cancelled and replaced
+ *  while its job awaited GitHub can never overwrite the replacement's status, reply cutoff or posted
+ *  URL. `owner` undefined = an unfenced (test/admin) write. Returns whether the write landed. */
 export async function fencedTriageUpdate(data: DataLayer, triageKey: string, owner: string | undefined, patch: Partial<TriageRunRow>): Promise<boolean> {
   if (owner === undefined) {
     if (!(await triageRuns(data).get(triageKey))) return false;
@@ -401,7 +409,7 @@ export async function fencedTriageUpdate(data: DataLayer, triageKey: string, own
   }
   const entries = Object.entries(patch);
   const res = await data.open().exec(
-    `UPDATE triage_runs SET ${entries.map(([c]) => `${c} = ?`).join(", ")} WHERE triage_key = ? AND (process_key IS NULL OR process_key = ?)`,
+    `UPDATE triage_runs SET ${entries.map(([c]) => `${c} = ?`).join(", ")} WHERE triage_key = ? AND run_id = ?`,
     [...entries.map(([, v]) => v ?? null), triageKey, owner],
   );
   return res.changed > 0;
@@ -409,7 +417,15 @@ export async function fencedTriageUpdate(data: DataLayer, triageKey: string, own
 
 /** True when `owner` (if given) still owns the run — checked before an irreversible GitHub post. */
 function ownsRun(row: TriageRunRow, owner: string | undefined): boolean {
-  return owner === undefined || row.process_key === null || row.process_key === owner;
+  return owner === undefined || row.run_id === owner;
+}
+
+/** The fence owner of a triage job: its `triageRunId` variable. Fails closed — a job with no run id
+ *  cannot prove ownership, so it fails (incident) rather than writing unfenced. */
+export function triageJobOwner(variables: Record<string, unknown>): string {
+  const id = variables.triageRunId;
+  if (typeof id !== "string" || id === "") throw new Error("triage job has no triageRunId: cannot fence its writes");
+  return id;
 }
 
 /** pr.triage-fetch: read the issue and its comments into the decision state; marks the run

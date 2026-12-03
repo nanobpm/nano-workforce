@@ -13,6 +13,7 @@
       <nano:shapes>
         <nano:shape id="TriageStartIn" name="Issue triage — start input">
           <nano:extend name="triageKey" type="string" />
+          <nano:extend name="triageRunId" type="string" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="issueNumber" type="integer" />
           <nano:extend name="issueUrl" type="string" />
@@ -26,12 +27,14 @@
         </nano:shape>
         <nano:shape id="TriageFetchIn" name="Read the issue — input">
           <nano:extend name="triageKey" type="string" />
+          <nano:extend name="triageRunId" type="string" />
         </nano:shape>
         <nano:shape id="TriageFetchOut" name="Read the issue — output (the decision state)">
           <nano:extend name="decisionState" type="string" />
         </nano:shape>
         <nano:shape id="TriageVerdictIn" name="Record triage verdict — input">
           <nano:extend name="triageKey" type="string" />
+          <nano:extend name="triageRunId" type="string" />
           <nano:extend name="complete" type="boolean" optional="true" />
           <nano:extend name="missing" type="string" optional="true" />
           <nano:extend name="summary" type="string" optional="true" />
@@ -41,15 +44,18 @@
         </nano:shape>
         <nano:shape id="TriageRequestInfoIn" name="Ask the author for missing info — input">
           <nano:extend name="triageKey" type="string" />
+          <nano:extend name="triageRunId" type="string" />
           <nano:extend name="missing" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="TriageVideoIn" name="Record before-video — input">
           <nano:extend name="triageKey" type="string" />
+          <nano:extend name="triageRunId" type="string" />
           <nano:extend name="videoUrl" type="string" optional="true" />
           <nano:extend name="videoSummary" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="TriagePostIn" name="Post approved video — input">
           <nano:extend name="triageKey" type="string" />
+          <nano:extend name="triageRunId" type="string" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

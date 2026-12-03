@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS triage_runs (
   title             TEXT,
   status            TEXT NOT NULL,     -- triaging | awaiting_author | recording | awaiting_review | posted | stale | failed | abandoned
   process_key       TEXT,              -- the issue-triage process-instance key
+  run_id            TEXT,              -- the run-ownership fence: minted in the same statement that claims the row
   missing           TEXT,              -- the triage agent's questions for the author (markdown)
   summary           TEXT,              -- the triage agent's latest summary
   issue_author      TEXT,              -- the issue author's GitHub login (whose reply resumes the run)
