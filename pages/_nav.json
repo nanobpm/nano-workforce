@@ -50,7 +50,8 @@
       { "label": "Cockpit", "page": "cockpit" },
       { "label": "Board", "page": "board" },
       { "label": "Velocity", "page": "velocity" },
-      { "label": "Friction", "page": "friction" }
+      { "label": "Friction", "page": "friction" },
+      { "label": "Triage", "page": "triage" }
     ],
     "sticky": true
   }

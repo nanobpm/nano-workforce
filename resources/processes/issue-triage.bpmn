@@ -1,0 +1,587 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_issue_triage" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:message id="Message_triageAuthorReply" name="triage-author-reply">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=triageKey" />
+      <zeebe:properties>
+        <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageReplyIn" />
+      </zeebe:properties>
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmn:process id="issue-triage" name="Issue triage" isExecutable="true">
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="TriageStartIn" name="Issue triage — start input">
+          <nano:extend name="triageKey" type="string" />
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="issueNumber" type="integer" />
+          <nano:extend name="issueUrl" type="string" />
+          <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="replyTimeout" type="string" />
+          <nano:extend name="triageBrief" type="string" />
+          <nano:extend name="videoBrief" type="string" />
+        </nano:shape>
+        <nano:shape id="TriageReplyIn" name="Author reply (poller-correlated)">
+          <nano:extend name="authorReply" type="string" />
+        </nano:shape>
+        <nano:shape id="TriageFetchIn" name="Read the issue — input">
+          <nano:extend name="triageKey" type="string" />
+        </nano:shape>
+        <nano:shape id="TriageFetchOut" name="Read the issue — output (the decision state)">
+          <nano:extend name="decisionState" type="string" />
+        </nano:shape>
+        <nano:shape id="TriageVerdictIn" name="Record triage verdict — input">
+          <nano:extend name="triageKey" type="string" />
+          <nano:extend name="complete" type="boolean" optional="true" />
+          <nano:extend name="missing" type="string" optional="true" />
+          <nano:extend name="summary" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="TriageVerdictOut" name="Record triage verdict — output">
+          <nano:extend name="triageComplete" type="boolean" />
+        </nano:shape>
+        <nano:shape id="TriageRequestInfoIn" name="Ask the author for missing info — input">
+          <nano:extend name="triageKey" type="string" />
+          <nano:extend name="missing" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="TriageVideoIn" name="Record before-video — input">
+          <nano:extend name="triageKey" type="string" />
+          <nano:extend name="videoUrl" type="string" optional="true" />
+          <nano:extend name="summary" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="TriagePostIn" name="Post approved video — input">
+          <nano:extend name="triageKey" type="string" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Triage requested">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>t_start</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="fetch" name="Read the issue">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-fetch" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageFetchIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="TriageFetchOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_start</bpmn:incoming>
+      <bpmn:incoming>t_replied</bpmn:incoming>
+      <bpmn:outgoing>t_toAssess</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="assess" name="Check completeness (decision)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:triage-assess" />
+        <zeebe:agentDefinition agentType="external" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" />
+        </zeebe:properties>
+        <zeebe:linkedResources>
+          <zeebe:linkedResource resourceId="prompts/triage-assess.json" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
+        </zeebe:linkedResources>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_toAssess</bpmn:incoming>
+      <bpmn:outgoing>t_toAssessed</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="be_assess_sla" name="Decision SLA elapsed" attachedToRef="assess">
+      <bpmn:outgoing>t_assessSla</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_assess_sla">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:exclusiveGateway id="gw-assess" name="every item present with confidence?" default="t_unsure">
+      <bpmn:incoming>t_toAssessed</bpmn:incoming>
+      <bpmn:outgoing>t_assessComplete</bpmn:outgoing>
+      <bpmn:outgoing>t_assessMissing</bpmn:outgoing>
+      <bpmn:outgoing>t_unsure</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="draft" name="Draft the request (agent)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:triage" />
+        <zeebe:agentDefinition agentType="external" />
+        <zeebe:linkedResources>
+          <zeebe:linkedResource resourceId="prompts/triage.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
+        </zeebe:linkedResources>
+        <zeebe:ioMapping>
+          <zeebe:input source="=triageBrief + (if is defined(authorReply) and authorReply != null then &#34;\n\n---\n\nThe author replied to an earlier request for information:\n\n&#34; + authorReply else &#34;&#34;)" target="appendPrompt" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_unsure</bpmn:incoming>
+      <bpmn:outgoing>t_toVerdict</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="be_draft_sla" name="Agent SLA elapsed" attachedToRef="draft">
+      <bpmn:outgoing>t_draftSla</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_draft_sla">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="record-verdict" name="Record verdict">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-verdict" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageVerdictIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="TriageVerdictOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_toVerdict</bpmn:incoming>
+      <bpmn:outgoing>t_toComplete</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-complete" name="issue complete?" default="t_incomplete">
+      <bpmn:incoming>t_toComplete</bpmn:incoming>
+      <bpmn:outgoing>t_complete</bpmn:outgoing>
+      <bpmn:outgoing>t_incomplete</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="request-info" name="Ask author for missing info">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-request-info" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageRequestInfoIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_assessMissing</bpmn:incoming>
+      <bpmn:incoming>t_incomplete</bpmn:incoming>
+      <bpmn:outgoing>t_toWait</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:eventBasedGateway id="gw-reply" name="author reply or timeout?">
+      <bpmn:incoming>t_toWait</bpmn:incoming>
+      <bpmn:outgoing>t_waitReply</bpmn:outgoing>
+      <bpmn:outgoing>t_waitTimeout</bpmn:outgoing>
+    </bpmn:eventBasedGateway>
+    <bpmn:intermediateCatchEvent id="wait-reply" name="Wait: author reply">
+      <bpmn:incoming>t_waitReply</bpmn:incoming>
+      <bpmn:outgoing>t_replied</bpmn:outgoing>
+      <bpmn:messageEventDefinition id="med_triageAuthorReply" messageRef="Message_triageAuthorReply" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="wait-reply-timeout" name="Wait: reply timeout">
+      <bpmn:incoming>t_waitTimeout</bpmn:incoming>
+      <bpmn:outgoing>t_timedOut</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_replyTimeout">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=replyTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="mark-stale" name="Mark stale">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-status" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=&#34;stale&#34;" target="triageStatus" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_timedOut</bpmn:incoming>
+      <bpmn:outgoing>t_toStale</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="end-stale" name="Stale: no author reply">
+      <bpmn:incoming>t_toStale</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="mark-recording" name="Mark recording">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-status" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=&#34;recording&#34;" target="triageStatus" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_assessComplete</bpmn:incoming>
+      <bpmn:incoming>t_complete</bpmn:incoming>
+      <bpmn:incoming>t_rejected</bpmn:incoming>
+      <bpmn:outgoing>t_toVideo</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="video" name="Record before-video (agent)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:triage-video" />
+        <zeebe:agentDefinition agentType="external" />
+        <zeebe:linkedResources>
+          <zeebe:linkedResource resourceId="prompts/triage-video.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
+        </zeebe:linkedResources>
+        <zeebe:ioMapping>
+          <zeebe:input source="=videoBrief + (if is defined(feedback) and feedback != null then &#34;\n\n---\n\nA reviewer REJECTED your previous video. Redo it, addressing this feedback:\n\n&#34; + feedback else &#34;&#34;)" target="appendPrompt" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_toVideo</bpmn:incoming>
+      <bpmn:outgoing>t_toRecordVideo</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="be_video_sla" name="Agent SLA elapsed" attachedToRef="video">
+      <bpmn:outgoing>t_videoSla</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_video_sla">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="record-video" name="Record video">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-video" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageVideoIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_toRecordVideo</bpmn:incoming>
+      <bpmn:outgoing>t_toReview</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:userTask id="triage-review" name="Review before-video">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="triage-review" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="operators" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_toReview</bpmn:incoming>
+      <bpmn:outgoing>t_reviewed</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:exclusiveGateway id="gw-review" name="approved?" default="t_rejected">
+      <bpmn:incoming>t_reviewed</bpmn:incoming>
+      <bpmn:outgoing>t_approved</bpmn:outgoing>
+      <bpmn:outgoing>t_rejected</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="post-video" name="Post video to issue">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-post" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriagePostIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_approved</bpmn:incoming>
+      <bpmn:outgoing>t_toPosted</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="end-posted" name="Video posted">
+      <bpmn:incoming>t_toPosted</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="mark-failed" name="Mark failed (SLA)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.triage-status" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=&#34;failed&#34;" target="triageStatus" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>t_assessSla</bpmn:incoming>
+      <bpmn:incoming>t_draftSla</bpmn:incoming>
+      <bpmn:incoming>t_videoSla</bpmn:incoming>
+      <bpmn:outgoing>t_toFailed</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="end-failed" name="Failed: SLA elapsed">
+      <bpmn:incoming>t_toFailed</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="t_start" sourceRef="Start" targetRef="fetch" />
+    <bpmn:sequenceFlow id="t_toAssess" sourceRef="fetch" targetRef="assess" />
+    <bpmn:sequenceFlow id="t_toAssessed" sourceRef="assess" targetRef="gw-assess" />
+    <bpmn:sequenceFlow id="t_assessComplete" name="all present, confident" sourceRef="gw-assess" targetRef="mark-recording">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=decision.answers.has_repro_steps.choice = "yes" and decision.answers.has_repro_steps.confidence != null and decision.answers.has_repro_steps.confidence &gt;= 0.7 and decision.answers.has_expected_vs_actual.choice = "yes" and decision.answers.has_expected_vs_actual.confidence != null and decision.answers.has_expected_vs_actual.confidence &gt;= 0.7 and decision.answers.has_version_env.choice = "yes" and decision.answers.has_version_env.confidence != null and decision.answers.has_version_env.confidence &gt;= 0.7</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="t_assessMissing" name="missing, confident" sourceRef="gw-assess" targetRef="request-info">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=(decision.answers.has_repro_steps.choice = "yes" or decision.answers.has_repro_steps.choice = "no") and decision.answers.has_repro_steps.confidence != null and decision.answers.has_repro_steps.confidence &gt;= 0.7 and (decision.answers.has_expected_vs_actual.choice = "yes" or decision.answers.has_expected_vs_actual.choice = "no") and decision.answers.has_expected_vs_actual.confidence != null and decision.answers.has_expected_vs_actual.confidence &gt;= 0.7 and (decision.answers.has_version_env.choice = "yes" or decision.answers.has_version_env.choice = "no") and decision.answers.has_version_env.confidence != null and decision.answers.has_version_env.confidence &gt;= 0.7 and not(decision.answers.has_repro_steps.choice = "yes" and decision.answers.has_repro_steps.confidence != null and decision.answers.has_repro_steps.confidence &gt;= 0.7 and decision.answers.has_expected_vs_actual.choice = "yes" and decision.answers.has_expected_vs_actual.confidence != null and decision.answers.has_expected_vs_actual.confidence &gt;= 0.7 and decision.answers.has_version_env.choice = "yes" and decision.answers.has_version_env.confidence != null and decision.answers.has_version_env.confidence &gt;= 0.7)</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="t_unsure" name="low confidence" sourceRef="gw-assess" targetRef="draft" />
+    <bpmn:sequenceFlow id="t_toVerdict" sourceRef="draft" targetRef="record-verdict" />
+    <bpmn:sequenceFlow id="t_toComplete" sourceRef="record-verdict" targetRef="gw-complete" />
+    <bpmn:sequenceFlow id="t_complete" name="complete" sourceRef="gw-complete" targetRef="mark-recording">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=triageComplete = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="t_incomplete" name="incomplete" sourceRef="gw-complete" targetRef="request-info" />
+    <bpmn:sequenceFlow id="t_toWait" sourceRef="request-info" targetRef="gw-reply" />
+    <bpmn:sequenceFlow id="t_waitReply" sourceRef="gw-reply" targetRef="wait-reply" />
+    <bpmn:sequenceFlow id="t_waitTimeout" sourceRef="gw-reply" targetRef="wait-reply-timeout" />
+    <bpmn:sequenceFlow id="t_replied" name="author replied" sourceRef="wait-reply" targetRef="fetch" />
+    <bpmn:sequenceFlow id="t_timedOut" name="no reply" sourceRef="wait-reply-timeout" targetRef="mark-stale" />
+    <bpmn:sequenceFlow id="t_toStale" sourceRef="mark-stale" targetRef="end-stale" />
+    <bpmn:sequenceFlow id="t_toVideo" sourceRef="mark-recording" targetRef="video" />
+    <bpmn:sequenceFlow id="t_toRecordVideo" sourceRef="video" targetRef="record-video" />
+    <bpmn:sequenceFlow id="t_toReview" sourceRef="record-video" targetRef="triage-review" />
+    <bpmn:sequenceFlow id="t_reviewed" sourceRef="triage-review" targetRef="gw-review" />
+    <bpmn:sequenceFlow id="t_approved" name="approve" sourceRef="gw-review" targetRef="post-video">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=reviewDecision = "approve"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="t_rejected" name="reject" sourceRef="gw-review" targetRef="mark-recording" />
+    <bpmn:sequenceFlow id="t_toPosted" sourceRef="post-video" targetRef="end-posted" />
+    <bpmn:sequenceFlow id="t_assessSla" name="decision SLA elapsed" sourceRef="be_assess_sla" targetRef="mark-failed" />
+    <bpmn:sequenceFlow id="t_draftSla" name="draft agent SLA elapsed" sourceRef="be_draft_sla" targetRef="mark-failed" />
+    <bpmn:sequenceFlow id="t_videoSla" name="video agent SLA elapsed" sourceRef="be_video_sla" targetRef="mark-failed" />
+    <bpmn:sequenceFlow id="t_toFailed" sourceRef="mark-failed" targetRef="end-failed" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_issue-triage">
+    <bpmndi:BPMNPlane id="BPMNPlane_issue-triage" bpmnElement="issue-triage">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="65" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fetch" bpmnElement="fetch">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_assess" bpmnElement="assess">
+        <dc:Bounds x="416" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-assess" bpmnElement="gw-assess" isMarkerVisible="true">
+        <dc:Bounds x="616" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="537" y="150" width="88" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_draft" bpmnElement="draft">
+        <dc:Bounds x="766" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record-verdict" bpmnElement="record-verdict">
+        <dc:Bounds x="966" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-complete" bpmnElement="gw-complete" isMarkerVisible="true">
+        <dc:Bounds x="1166" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1156" y="150" width="70" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_request-info" bpmnElement="request-info">
+        <dc:Bounds x="1316" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-reply" bpmnElement="gw-reply" isMarkerVisible="true">
+        <dc:Bounds x="1541" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1524" y="150" width="85" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-reply" bpmnElement="wait-reply">
+        <dc:Bounds x="1748" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1662" y="143" width="89" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-reply-timeout" bpmnElement="wait-reply-timeout">
+        <dc:Bounds x="1748" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1725" y="229" width="82" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_mark-stale" bpmnElement="mark-stale">
+        <dc:Bounds x="1916" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_end-stale" bpmnElement="end-stale">
+        <dc:Bounds x="2123" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2099" y="303" width="85" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_mark-recording" bpmnElement="mark-recording">
+        <dc:Bounds x="1316" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_video" bpmnElement="video">
+        <dc:Bounds x="1516" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record-video" bpmnElement="record-video">
+        <dc:Bounds x="1716" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_triage-review" bpmnElement="triage-review">
+        <dc:Bounds x="1916" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-review" bpmnElement="gw-review" isMarkerVisible="true">
+        <dc:Bounds x="2116" y="415" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2108" y="470" width="67" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_post-video" bpmnElement="post-video">
+        <dc:Bounds x="2266" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_end-posted" bpmnElement="end-posted">
+        <dc:Bounds x="2466" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2441" y="463" width="87" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_mark-failed" bpmnElement="mark-failed">
+        <dc:Bounds x="1716" y="560" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_end-failed" bpmnElement="end-failed">
+        <dc:Bounds x="1948" y="582" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1923" y="623" width="86" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_assess_sla" bpmnElement="be_assess_sla">
+        <dc:Bounds x="448" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="364" y="223" width="84" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_draft_sla" bpmnElement="be_draft_sla">
+        <dc:Bounds x="798" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="720" y="223" width="72" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_video_sla" bpmnElement="be_video_sla">
+        <dc:Bounds x="1548" y="462" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1470" y="503" width="72" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_start" bpmnElement="t_start">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toAssess" bpmnElement="t_toAssess">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toAssessed" bpmnElement="t_toAssessed">
+        <di:waypoint x="516" y="120" />
+        <di:waypoint x="616" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_unsure" bpmnElement="t_unsure">
+        <di:waypoint x="666" y="120" />
+        <di:waypoint x="766" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="679" y="87" width="74" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toVerdict" bpmnElement="t_toVerdict">
+        <di:waypoint x="866" y="120" />
+        <di:waypoint x="966" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toComplete" bpmnElement="t_toComplete">
+        <di:waypoint x="1066" y="120" />
+        <di:waypoint x="1166" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_incomplete" bpmnElement="t_incomplete">
+        <di:waypoint x="1216" y="120" />
+        <di:waypoint x="1316" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1228" y="98" width="77" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toWait" bpmnElement="t_toWait">
+        <di:waypoint x="1416" y="120" />
+        <di:waypoint x="1541" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_waitReply" bpmnElement="t_waitReply">
+        <di:waypoint x="1591" y="120" />
+        <di:waypoint x="1748" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_replied" bpmnElement="t_replied">
+        <di:waypoint x="1766" y="138" />
+        <di:waypoint x="1766" y="200" />
+        <di:waypoint x="266" y="200" />
+        <di:waypoint x="266" y="160" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1460" y="167" width="53" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_approved" bpmnElement="t_approved">
+        <di:waypoint x="2166" y="440" />
+        <di:waypoint x="2266" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2190" y="418" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toPosted" bpmnElement="t_toPosted">
+        <di:waypoint x="2366" y="440" />
+        <di:waypoint x="2466" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_assessComplete" bpmnElement="t_assessComplete">
+        <di:waypoint x="641" y="95" />
+        <di:waypoint x="641" y="75" />
+        <di:waypoint x="1804" y="75" />
+        <di:waypoint x="1804" y="220" />
+        <di:waypoint x="1296" y="220" />
+        <di:waypoint x="1296" y="420" />
+        <di:waypoint x="1316" y="420" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="874" y="42" width="85" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_complete" bpmnElement="t_complete">
+        <di:waypoint x="1191" y="95" />
+        <di:waypoint x="1191" y="75" />
+        <di:waypoint x="1804" y="75" />
+        <di:waypoint x="1804" y="220" />
+        <di:waypoint x="1296" y="220" />
+        <di:waypoint x="1296" y="420" />
+        <di:waypoint x="1316" y="420" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1519" y="228" width="63" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_waitTimeout" bpmnElement="t_waitTimeout">
+        <di:waypoint x="1566" y="95" />
+        <di:waypoint x="1566" y="82" />
+        <di:waypoint x="1836" y="82" />
+        <di:waypoint x="1836" y="280" />
+        <di:waypoint x="1784" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_assessMissing" bpmnElement="t_assessMissing">
+        <di:waypoint x="641" y="145" />
+        <di:waypoint x="641" y="200" />
+        <di:waypoint x="1366" y="200" />
+        <di:waypoint x="1366" y="160" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="646" y="159" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_timedOut" bpmnElement="t_timedOut">
+        <di:waypoint x="1766" y="298" />
+        <di:waypoint x="1766" y="318" />
+        <di:waypoint x="1784" y="318" />
+        <di:waypoint x="1896" y="318" />
+        <di:waypoint x="1896" y="280" />
+        <di:waypoint x="1916" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1812" y="296" width="57" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toStale" bpmnElement="t_toStale">
+        <di:waypoint x="2016" y="280" />
+        <di:waypoint x="2123" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toVideo" bpmnElement="t_toVideo">
+        <di:waypoint x="1416" y="440" />
+        <di:waypoint x="1516" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toRecordVideo" bpmnElement="t_toRecordVideo">
+        <di:waypoint x="1616" y="440" />
+        <di:waypoint x="1716" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toReview" bpmnElement="t_toReview">
+        <di:waypoint x="1816" y="440" />
+        <di:waypoint x="1916" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_reviewed" bpmnElement="t_reviewed">
+        <di:waypoint x="2016" y="440" />
+        <di:waypoint x="2116" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_toFailed" bpmnElement="t_toFailed">
+        <di:waypoint x="1816" y="600" />
+        <di:waypoint x="1948" y="600" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_assessSla" bpmnElement="t_assessSla">
+        <di:waypoint x="466" y="178" />
+        <di:waypoint x="466" y="600" />
+        <di:waypoint x="1716" y="600" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="471" y="375" width="84" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_draftSla" bpmnElement="t_draftSla">
+        <di:waypoint x="816" y="178" />
+        <di:waypoint x="816" y="600" />
+        <di:waypoint x="1716" y="600" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="821" y="375" width="84" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_videoSla" bpmnElement="t_videoSla">
+        <di:waypoint x="1566" y="498" />
+        <di:waypoint x="1566" y="600" />
+        <di:waypoint x="1716" y="600" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1571" y="535" width="84" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_t_rejected" bpmnElement="t_rejected">
+        <di:waypoint x="2141" y="415" />
+        <di:waypoint x="2141" y="380" />
+        <di:waypoint x="1366" y="380" />
+        <di:waypoint x="1366" y="400" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1731" y="358" width="46" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

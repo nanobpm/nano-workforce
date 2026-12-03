@@ -109,6 +109,23 @@
         }
       },
       "pollMs": 5000
+    },
+    {
+      "table": "triage_runs",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "triaging",
+        "awaiting_author",
+        "recording",
+        "awaiting_review"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
     }
   ],
   "workers": [
@@ -311,6 +328,30 @@
     {
       "taskType": "pr.start-convergence-mcp",
       "handler": "workers/start-convergence-mcp/worker.ts"
+    },
+    {
+      "taskType": "pr.triage-fetch",
+      "handler": "workers/triage-fetch/worker.ts"
+    },
+    {
+      "taskType": "pr.triage-verdict",
+      "handler": "workers/triage-verdict/worker.ts"
+    },
+    {
+      "taskType": "pr.triage-request-info",
+      "handler": "workers/triage-request-info/worker.ts"
+    },
+    {
+      "taskType": "pr.triage-status",
+      "handler": "workers/triage-status/worker.ts"
+    },
+    {
+      "taskType": "pr.triage-video",
+      "handler": "workers/triage-video/worker.ts"
+    },
+    {
+      "taskType": "pr.triage-post",
+      "handler": "workers/triage-post/worker.ts"
     }
   ],
   "externalTaskTypes": [
@@ -326,7 +367,10 @@
     "senior:scope-classify",
     "senior:adversarial-review",
     "senior:escalation-steward",
-    "senior:friction-analyst"
+    "senior:friction-analyst",
+    "senior:triage",
+    "senior:triage-assess",
+    "senior:triage-video"
   ],
   "surfaces": {
     "taskInbox": {

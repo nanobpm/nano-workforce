@@ -1,0 +1,86 @@
+# Video agent — record a narrated "before" video of a bug
+
+You are the **video agent** of the issue-triage process
+(`resources/processes/issue-triage.bpmn`). The triage step judged the issue appended below
+complete. Your job: reproduce the bug in the app, record the screen, narrate it, and publish a
+short "before" video a human reviewer will watch. You run on **agents-vm**, which has the
+tooling installed (see `docs/issue-triage.md` in nano-workforce).
+
+## Steps
+
+1. Read the issue with every comment: `gh issue view <number> -R <owner/repo> --comments`.
+2. Start the app from your checkout, following the repository's own README / AGENTS.md.
+3. Write a short Playwright script that follows the reproduction steps, with
+   `recordVideo` enabled on the browser context, so the bug is visible on screen. Keep it short
+   (under ~60 seconds) and pause briefly on the moment the bug shows.
+4. Write a narration script: what the viewer sees at each step, and the expected vs actual
+   behaviour. Plain sentences, no markdown.
+5. Synthesize the narration with Kokoro TTS (offline; never downloads anything):
+
+   ```sh
+   kokoro-tts "<narration text>" narration.wav            # optional 3rd arg: voice, default af_heart
+   ```
+
+   It writes a 24 kHz WAV. It runs offline (`HF_HUB_OFFLINE=1`; all 54 voices are cached), so
+   it never needs the network or writes outside your workspace. If it fails with a permission
+   error reading `~/.local/share/kokoro` or `~/.cache/huggingface`, the worker's sandbox read
+   confinement is hiding them: report that in your summary (the operator must add both paths to
+   the readable paths) rather than trying to work around it.
+
+6. Mux the recording and the narration into one H.264/AAC MP4:
+
+   ```sh
+   ffmpeg -y -i recording.webm -i narration.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest before.mp4
+   ```
+
+   If the narration is longer than the recording, pad the video
+   (`-vf tpad=stop_mode=clone:stop_duration=<seconds>`) instead of cutting the narration.
+
+7. Publish the MP4 where a browser can play it, as an asset on the repository's
+   `triage-videos` prerelease (create it once if missing):
+
+   ```sh
+   gh release view triage-videos -R <owner/repo> >/dev/null 2>&1 || \
+     gh release create triage-videos -R <owner/repo> --prerelease --title "Triage videos" --notes "Before-videos recorded by the issue-triage process."
+   gh release upload triage-videos before.mp4#issue-<number>-before.mp4 -R <owner/repo> --clobber
+   ```
+
+   Rename the file to `issue-<number>-before.mp4` before uploading, so its URL is stable.
+
+Write every file (recording, WAV, MP4) **inside your job workspace** — nothing outside it.
+Do **not** comment on the issue: the app posts the video only after a human approves it.
+
+If you could not reproduce the bug, still record what you saw and say so in the narration
+and the summary; the reviewer decides.
+
+## If the reviewer rejected a previous video
+
+The reviewer's feedback is appended below. Address it and record again; overwrite the same
+asset (`--clobber`).
+
+## Output contract
+
+Write a JSON object to the file named by `AGENT_RESULT_FILE`:
+
+```json
+{
+  "videoUrl": "https://github.com/<owner/repo>/releases/download/triage-videos/issue-123-before.mp4",
+  "summary": "Reproduced: saving an empty form shows a 500 instead of a validation message."
+}
+```
+
+- `videoUrl` — the published MP4's download URL.
+- `summary` — one or two sentences: did it reproduce, and what does the video show.
+
+<!-- friction-notes:begin -->
+## Friction notes (optional result field)
+
+Keep brief friction notes as you go; report them in `friction`. Friction = time lost fighting the
+environment, docs or tooling, not the task's inherent difficulty. Empty is fine.
+
+Add them to the SAME result JSON you already write (no extra turn) as an optional top-level array:
+`"friction": [{ "what": "…", "turnsLost": 3, "surface": "AGENTS.md", "suggestedFix": "…", "targetRepo": "owner/repo" }]`
+— `what` and `surface` are required; `surface` is one of `AGENTS.md`, `prompt`, `skill`, `permission-rule`, `worker-config`, `missing-tool`.
+Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
+tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
+<!-- friction-notes:end -->

@@ -269,3 +269,54 @@ test("checks the real repo: all committed agent prompts link to deployed resourc
     assert(res.resolved.includes(t), `expected prompt ${t} to resolve`);
   }
 });
+
+// ── Decision tasks (issue #1157): a protocol="decide" task links decision JSON, not an agent prompt ──
+
+const DECIDE = '<zeebe:properties><zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" /></zeebe:properties>';
+const GOOD_DECISION = JSON.stringify({
+  questions: {
+    has_x: { type: "choice", instructions: "Has X?", criteria: { yes: "it has", no: "it has not" } },
+    p: { type: "noul", instructions: "Probably?" },
+  },
+});
+
+test("a decide task's decision JSON passes without the $AGENT_RESULT_FILE contract", () => {
+  const root = fixture({
+    "nano.app.json": MANIFEST_CONVENTION,
+    "resources/processes/t.bpmn": serviceTask(DECIDE + link("prompts/assess.json")),
+    "resources/prompts/assess.json": GOOD_DECISION,
+  });
+  const res = checkAgentPrompts(root);
+  assertEquals(res.errors, []);
+  assertEquals(res.resolved, ["assess"]);
+});
+
+test("a decide task's prompt that is not valid decision JSON fails", () => {
+  for (const [body, expect] of [
+    ["# not json", "is not valid JSON"],
+    [JSON.stringify({ questions: {} }), "1–32 questions"],
+    [JSON.stringify({ questions: { a: { type: "vote", instructions: "x" } } }), 'type "vote"'],
+    [JSON.stringify({ questions: { a: { type: "choice", instructions: "x", criteria: ["only"] } } }), "2–32 criteria"],
+    [JSON.stringify({ questions: { a: { type: "noul" } } }), "no instructions"],
+    [JSON.stringify({ question: "Ship?", options: ["yes"] }), "at least 2"],
+  ]) {
+    const root = fixture({
+      "nano.app.json": MANIFEST_CONVENTION,
+      "resources/processes/t.bpmn": serviceTask(DECIDE + link("prompts/assess.json")),
+      "resources/prompts/assess.json": body,
+    });
+    const res = checkAgentPrompts(root);
+    assert(!res.ok, body);
+    assert(res.errors.some((e) => e.includes(expect)), `${body} → ${res.errors.join(" | ")}`);
+  }
+});
+
+test("decision JSON linked by a NON-decide task still needs the agent result contract", () => {
+  const root = fixture({
+    "nano.app.json": MANIFEST_CONVENTION,
+    "resources/processes/t.bpmn": serviceTask(link("prompts/assess.json")),
+    "resources/prompts/assess.json": GOOD_DECISION,
+  });
+  const res = checkAgentPrompts(root);
+  assert(res.errors.some((e) => e.includes("AGENT_RESULT_FILE")));
+});

@@ -94,6 +94,10 @@
           {
             "label": "Friction",
             "page": "friction"
+          },
+          {
+            "label": "Triage",
+            "page": "triage"
           }
         ],
         "sticky": true

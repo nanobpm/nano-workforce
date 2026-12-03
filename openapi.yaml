@@ -42,6 +42,30 @@ components:
       properties:
         error:
           type: string
+    TriageRun:
+      description: One issue-triage run (issue 1157) — the `triage_runs` row projected for the API.
+      type: object
+      required: [triageKey, repo, issueNumber, issueUrl, status, replyCount, videoAttempts, createdAt, updatedAt]
+      properties:
+        triageKey: { type: string, description: "owner/repo#N" }
+        repo: { type: string }
+        issueNumber: { type: integer }
+        issueUrl: { type: string }
+        title: { type: [string, "null"] }
+        status:
+          type: string
+          description: "triaging | awaiting_author | recording | awaiting_review | posted | stale | failed | abandoned"
+        processInstanceKey: { type: [string, "null"] }
+        missing: { type: [string, "null"], description: The triage agent's questions for the author when incomplete. }
+        summary: { type: [string, "null"] }
+        infoRequestedAt: { type: [string, "null"] }
+        replyCount: { type: integer }
+        videoUrl: { type: [string, "null"] }
+        videoSummary: { type: [string, "null"] }
+        videoAttempts: { type: integer }
+        postedUrl: { type: [string, "null"] }
+        createdAt: { type: string }
+        updatedAt: { type: string }
     ValidationError:
       description: >-
         The uniform validation-error contract: a human-readable `error` plus a path-qualified
@@ -799,6 +823,20 @@ components:
         answer:
           type: string
           description: "Notes for the operator"
+    EscalationAnswerTriageReview:
+      title: triage-review
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `triage-review` (see Escalation.formKey / expectedFields)."
+      required: [reviewDecision]
+      properties:
+        reviewDecision:
+          type: string
+          enum: [approve, reject]
+          description: "Decision"
+        feedback:
+          type: string
+          description: "Feedback for the video agent — What should the video agent change when it records again?"
     EscalationAnswerTrialMergeDecision:
       title: trial-merge-decision
       type: object
@@ -3704,6 +3742,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
             - $ref: "#/components/schemas/EscalationAnswerReadinessEscalation"
+            - $ref: "#/components/schemas/EscalationAnswerTriageReview"
             - $ref: "#/components/schemas/EscalationAnswerTrialMergeDecision"
         operator:
           type: string
@@ -8341,6 +8380,121 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /actions/start/triage:
+    post:
+      operationId: startTriage
+      x-cli:
+        command: [triage, start]
+        positional: [issue]
+      summary: Start the issue-triage process for one GitHub issue (issue 1157).
+      description: >-
+        Starts `issue-triage`: a triage agent checks the issue for repro steps, expected vs actual
+        behaviour and version/environment. When something is missing the app comments asking the
+        author and waits for the reply (or ends the run `stale` after `NANO_TRIAGE_REPLY_TIMEOUT`).
+        When complete, a video agent records a Kokoro-narrated "before" video, which a human reviews
+        in Tasks: approve posts it to the issue, reject sends it back with feedback. A second start
+        while a run for the issue is live is a 409; a finished run is restarted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [issue]
+              properties:
+                issue:
+                  type: string
+                  description: "Issue reference: owner/repo#123 or an issue URL."
+                replyTimeout:
+                  type: string
+                  description: "How long to wait for the author's reply to a request for information (ISO-8601 duration, e.g. P3D). Defaults to NANO_TRIAGE_REPLY_TIMEOUT (P7D)."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The triage run was started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [triageKey, processInstanceKey, status]
+                properties:
+                  triageKey: { type: string }
+                  processInstanceKey: { type: string }
+                  status: { type: string }
+        "400":
+          description: Missing or unparseable issue reference.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: A triage run for this issue is already in progress.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /triage:
+    get:
+      operationId: getTriage
+      x-cli:
+        command: [triage, status]
+        positional: [issue]
+      summary: Read issue-triage status (issue 1157) — one run, or every run.
+      description: >-
+        With `issue`, the triage run for that issue (404 when there is none). Without it, every
+        triage run, newest first. Read-only.
+      parameters:
+        - name: issue
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Issue reference: owner/repo#123 or an issue URL."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The run (with `issue`) or `{ runs }` (without).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/TriageRun"
+                  - type: object
+                    required: [runs]
+                    properties:
+                      runs:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/TriageRun"
+        "400":
+          description: Unparseable issue reference.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: No triage run for that issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /actions/start/feature:
     post:
       operationId: startFeature
@@ -8918,6 +9072,18 @@ paths:
                             - acknowledge
                             - abandon
                         answer:
+                          type: string
+                    - title: triage-review
+                      type: object
+                      required:
+                        - reviewDecision
+                      properties:
+                        reviewDecision:
+                          type: string
+                          enum:
+                            - approve
+                            - reject
+                        feedback:
                           type: string
                     - title: trial-merge-decision
                       type: object

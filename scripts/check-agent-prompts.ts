@@ -115,6 +115,76 @@ function deployResourceId(rel: string, byConvention: boolean): string {
 interface PromptLink {
   resourceId: string;
   bindingType: string | null;
+  /** The linking task is a DECISION task (`io.nanobpm.agentTask.protocol` = `decide`, c8ctl-plugin-nano
+   *  `--protocol decide`): its prompt is decision JSON answered by `nano-coder --decide`, not an agent
+   *  prompt, so it is validated as decision JSON instead of for the `$AGENT_RESULT_FILE` contract. */
+  decide: boolean;
+}
+
+// The task property that marks a decision task (issue #1157). A decision worker answers the job with
+// one `nano-coder --decide` run over the linked decision JSON and writes the answers to a variable.
+const DECIDE_PROTOCOL_RE = /<zeebe:property\s[^>]*\bname="io\.nanobpm\.agentTask\.protocol"[^>]*\bvalue="decide"/;
+
+// The enclosing `<bpmn:serviceTask …>…</bpmn:serviceTask>` of the link at `index`, or "" when none.
+function enclosingServiceTask(bpmn: string, index: number): string {
+  const start = bpmn.lastIndexOf("<bpmn:serviceTask", index);
+  if (start < 0) return "";
+  const end = bpmn.indexOf("</bpmn:serviceTask>", start);
+  if (end < 0 || end < index) return "";
+  return bpmn.slice(start, end);
+}
+
+const DECISION_QUESTION_TYPES = new Set(["choice", "noul", "predicate", "score"]);
+const MAX_DECISION_QUESTIONS = 32;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function optionCount(v: unknown): number {
+  if (Array.isArray(v)) return v.length;
+  return isRecord(v) ? Object.keys(v).length : 0;
+}
+
+/** Validate a decision prompt against the `nano-coder --decide` input schema (nano-coder
+ *  docs/decisions.md): named `questions` (1–32; `choice` with 2–32 `criteria`, `noul`/`predicate`,
+ *  or `score` with 2–10 `levels`; each with `instructions`), or the single-choice shorthand
+ *  `{question, options}`. Returns the problems (empty = valid). A malformed decision prompt fails the
+ *  job with `retries: 0` at runtime — this turns it into a build failure instead. */
+export function decisionPromptProblems(body: string): string[] {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(body);
+  } catch (e) {
+    return [`is not valid JSON (${e instanceof Error ? e.message : String(e)})`];
+  }
+  if (!isRecord(doc)) return ["is not a JSON object"];
+  if (typeof doc.question === "string") {
+    return optionCount(doc.options) >= 2 ? [] : ["shorthand `question` needs at least 2 `options`"];
+  }
+  if (!isRecord(doc.questions)) return ["has no `questions` object (or `question` + `options` shorthand)"];
+  const names = Object.keys(doc.questions);
+  const problems: string[] = [];
+  if (names.length === 0 || names.length > MAX_DECISION_QUESTIONS) {
+    problems.push(`must have 1–${MAX_DECISION_QUESTIONS} questions (has ${names.length})`);
+  }
+  for (const name of names) {
+    const q = doc.questions[name];
+    if (!isRecord(q)) {
+      problems.push(`question "${name}" is not an object`);
+      continue;
+    }
+    const type = typeof q.type === "string" ? q.type : "";
+    if (!DECISION_QUESTION_TYPES.has(type)) problems.push(`question "${name}" has type "${type}" (want choice, noul, predicate or score)`);
+    if (typeof q.instructions !== "string" || q.instructions.trim() === "") problems.push(`question "${name}" has no instructions`);
+    if (type === "choice" && (optionCount(q.criteria) < 2 || optionCount(q.criteria) > 32)) {
+      problems.push(`choice question "${name}" needs 2–32 criteria`);
+    }
+    if (type === "score" && (optionCount(q.levels) < 2 || optionCount(q.levels) > 10)) {
+      problems.push(`score question "${name}" needs 2–10 levels`);
+    }
+  }
+  return problems;
 }
 
 // Extract the `<zeebe:linkedResource linkName="prompt" …>` links from a BPMN source. Each agent
@@ -129,7 +199,8 @@ function promptLinks(bpmn: string): PromptLink[] {
     if (linkName === PROMPT_LINK_NAME) {
       const resourceId = /\bresourceId="([^"]*)"/.exec(attrs)?.[1] ?? "";
       const bindingType = /\bbindingType="([^"]*)"/.exec(attrs)?.[1] ?? null;
-      links.push({ resourceId, bindingType });
+      const decide = DECIDE_PROTOCOL_RE.test(enclosingServiceTask(bpmn, m.index));
+      links.push({ resourceId, bindingType, decide });
     }
     m = re.exec(bpmn);
   }
@@ -267,6 +338,13 @@ export function checkAgentPrompts(root: string): CheckResult {
       const stem = basename(deployedRel).replace(/\.[^.]+$/, "");
       if (body.trim() === "") {
         errors.push(`prompt resource "${link.resourceId}" is empty — the agent would run prompt-less`);
+      } else if (link.decide) {
+        for (const problem of decisionPromptProblems(body)) {
+          errors.push(
+            `decision prompt "${link.resourceId}" (linked by a protocol="decide" task in ${rel}) ${problem} — ` +
+              `the decision worker would fail the job`,
+          );
+        }
       } else if (!agentPromptEmitsResult(body)) {
         errors.push(
           `prompt resource "${link.resourceId}" drives an agent but never tells it to write ` +

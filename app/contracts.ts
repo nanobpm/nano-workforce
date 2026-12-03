@@ -209,6 +209,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "The friction sweep's opt-in switch AND target (issue #1073, #1100): the `owner/repo` the sweep (resources/processes/friction-sweep.bpmn) files its deduplicated agent-friction findings into, as issues labelled `friction`. UNSET (or blank) means the sweep is OFF — the poller (`pollFrictionSweep`, app/service.ts) never starts an instance. No default: a deployment must name a repo it owns. Read by the poller (switch), `pr.friction-collect` (open findings to dedupe against) and `pr.friction-file` (every GitHub write).",
   },
+  NANO_TRIAGE_REPLY_TIMEOUT: {
+    category: "env",
+    name: "NANO_TRIAGE_REPLY_TIMEOUT",
+    owner: "app/triage.ts",
+    semantics:
+      "How long the issue-triage process (resources/processes/issue-triage.bpmn, issue #1157) waits for the issue author to reply to a request for missing information before it ends the run as `stale` (ISO-8601 duration). Seeded as `replyTimeout` at start; drives the timer arm of the reply/timeout event-based gateway. A malformed value falls back to the default.",
+    default: "P7D",
+  },
   NANO_FRICTION_INTERVAL: {
     category: "env",
     name: "NANO_FRICTION_INTERVAL",
