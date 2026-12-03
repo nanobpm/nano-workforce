@@ -132,7 +132,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
 
 /** Read the activation ledger for this job and build the escalation reason — the thin async wrapper the
  * recorder workers call. `processInstanceKey` is the instance the agent job AND its SLA recorder share,
- * so the lookup is by (instance, jobType). An absent ledger row ⇒ activation unknown. */
+ * so the lookup is by (instance, jobType). An absent ledger row, or a failed lookup ⇒ activation unknown. */
 export async function agentSlaEscalationQuestion(
   data: DataLayer,
   input: {
@@ -146,11 +146,14 @@ export async function agentSlaEscalationQuestion(
   const now = input.now ?? new Date().toISOString();
   let activation: AgentSlaActivation | null = null;
   if (input.processInstanceKey && input.processInstanceKey.length > 0) {
-    const row: AgentJobActivation | undefined = await getAgentJobActivation(
-      data,
-      input.processInstanceKey,
-      input.jobType,
-    );
+    let row: AgentJobActivation | undefined;
+    try {
+      row = await getAgentJobActivation(data, input.processInstanceKey, input.jobType);
+    } catch {
+      // Ledger unavailable ⇒ activation unknown. The escalation must still open (issue #1159): a
+      // starvation expiry already cancelled the agent, so throwing here would strand the run.
+      row = undefined;
+    }
     if (row) {
       activation = {
         activatedAt: row.activated_at,

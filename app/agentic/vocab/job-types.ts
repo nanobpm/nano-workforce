@@ -306,6 +306,21 @@ const SUBPROCESS_CLOSE = /<\/(?:\w+:)?subProcess>/;
 const SLA_CHECK_TASK = /<(?:\w+:)?taskDefinition\b[^>]*\btype="pr\.agent-sla-check"/;
 const SLA_CHECK_TIMEOUT_INPUT = /<(?:\w+:)?input\b[^>]*\bsource="=agentSlaTimeout"[^>]*\btarget="nodeTimeout"/;
 const CONDITIONAL_DEFINITION = /<(?:\w+:)?conditionalEventDefinition\b/;
+// The checker's verdict must be MAPPED to the flag the boundary watches: an output whose source reads
+// the checker's `agentSlaExpired` result. Without it the boundary can never fire (review of #1162).
+const SLA_CHECK_EXPIRY_OUTPUT = /<(?:\w+:)?output\b[^>]*\bsource="=\s*agentSlaExpired\b[^"]*"[^>]*\btarget="([^"]*)"/;
+const BOUNDARY_CONDITION = /<(?:\w+:)?condition\b[^>]*>([\s\S]*?)<\/(?:\w+:)?condition>/;
+const TIMER_CATCH = /<(?:\w+:)?intermediateCatchEvent\b[^>]*\bid="([^"]*)"[^>]*>[\s\S]*?<\/(?:\w+:)?intermediateCatchEvent>/g;
+const escapeRe = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const flowBetween = (from: string, to: string): RegExp =>
+  new RegExp(
+    `<(?:\\w+:)?sequenceFlow\\b(?=[^>]*\\bsourceRef="${escapeRe(from)}")(?=[^>]*\\btargetRef="${escapeRe(to)}")[^>]*>`,
+  );
+/** The boundary condition fires exactly on the mapped flag: `=<flag>` or `=<flag> = true`. */
+const conditionWatches = (block: string, flag: string): boolean => {
+  const cond = block.match(BOUNDARY_CONDITION)?.[1]?.trim();
+  return cond !== undefined && new RegExp(`^=\\s*${escapeRe(flag)}(?:\\s*=\\s*true)?$`).test(cond);
+};
 
 /** Ids of external agent tasks bounded by the activation-anchored work-SLA scope (issue #1159). */
 function activationAnchoredSlaTasks(xml: string): string[] {
@@ -319,11 +334,26 @@ function activationAnchoredSlaTasks(xml: string): string[] {
     if (close < 0) continue;
     const body = rest.slice(0, close);
     if (/<(?:\w+:)?subProcess\b/.test(body)) continue;
-    const checks = [...body.matchAll(SERVICE_TASK)].map(([b]) => b).filter((b) => SLA_CHECK_TASK.test(b));
-    if (!checks.some((b) => SLA_CHECK_TIMEOUT_INPUT.test(b))) continue;
+    const timers = [...body.matchAll(TIMER_CATCH)]
+      .filter(([b]) => TIMER_DEFINITION.test(b))
+      .map((m) => m[1]);
+    // A wired check: armed with the SLA, its expiry verdict mapped to a flag, and driven by a timer loop
+    // (timer → check → timer) so it actually re-runs. Collect the flags such checks set.
+    const flags = [...body.matchAll(SERVICE_TASK)]
+      .map(([b]) => b)
+      .filter((b) => SLA_CHECK_TASK.test(b) && SLA_CHECK_TIMEOUT_INPUT.test(b))
+      .flatMap((b) => {
+        const checkId = b.match(SERVICE_TASK_ID)?.[1];
+        const flag = b.match(SLA_CHECK_EXPIRY_OUTPUT)?.[1];
+        if (!checkId || !flag) return [];
+        const looped = timers.some((t) => flowBetween(t, checkId).test(body) && flowBetween(checkId, t).test(body));
+        return looped ? [flag] : [];
+      });
+    if (flags.length === 0) continue;
     if (!SLA_DURATION.test(body)) continue; // the queue-starvation timer chain
     const guarded = [...xml.matchAll(BOUNDARY_EVENT)].some(([block]) => {
       if (!CONDITIONAL_DEFINITION.test(block) || NON_INTERRUPTING.test(block)) return false;
+      if (!flags.some((flag) => conditionWatches(block, flag))) return false;
       if (block.match(BOUNDARY_ATTACHED_TO)?.[1] !== scopeId) return false;
       const boundaryId = block.match(BOUNDARY_ID)?.[1];
       return boundaryId !== undefined && sequenceFlowFrom(boundaryId).test(xml);
