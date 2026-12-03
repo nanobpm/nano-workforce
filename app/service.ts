@@ -13,7 +13,7 @@ import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } fr
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_JOB_TYPES, deliveryNodeActivationJobType, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
-import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
+import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
@@ -137,6 +137,7 @@ import {
   reviewWaitReason,
   reviewWaitTimeout,
 } from "./reviewWait.ts";
+import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
 import {
@@ -779,9 +780,10 @@ export async function submitPr(
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
   customInstructions: string | null = null,
+  agentSla: ResolvedAgentSla | null = null,
 ) {
   return withPrSubmitLock(parsed.prKey, () =>
-    submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions),
+    submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla),
   );
 }
 
@@ -799,6 +801,7 @@ async function submitPrCritical(
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
   customInstructions: string | null = null,
+  agentSlaArg: ResolvedAgentSla | null = null,
 ) {
   // Merge intent (issue #916): `autoMerge` is the CANONICAL positive form end to end — the same name
   // the feature/convergence-loop/plan-fanout doors accept. The legacy inverted `convergeOnly`
@@ -1075,6 +1078,19 @@ async function submitPrCritical(
   // the findings — so the hand-off passes the live head SHA it read, and a fresh hand-off restores
   // the CURRENT head. `null` (every other caller) keeps the checkpoint resume.
   const worldSha = headShaOverride ?? (await worldRestoreSha(data, parsed.prKey));
+  // Per-run agent SLA (issue #1160): the door's resolved value wins. Otherwise a CONTINUATION of this
+  // PR's run (a merge→convergence hand-off, or a poller re-enrollment resuming the persisted budget —
+  // both pass `handoffFrom`/`PERSISTED_MAX_ROUNDS`) keeps the PR's OWN recorded budget first, so an
+  // explicit restart value survives the hand-off; a FRESH start never reuses a prior run's record —
+  // it inherits the originating feature run's budget (`rootRequestKey`) on initial enrollment, else
+  // the global default (PR #1163 review). Persisted so `startMerge` re-seeds the same budget.
+  const isContinuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
+  const inheritedSla = await getRunAgentSla(data, effectiveRoot !== parsed.prKey ? effectiveRoot : null);
+  const agentSla: ResolvedAgentSla =
+    agentSlaArg ??
+    (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
+    { timeout: AGENT_SLA_TIMEOUT, source: "default" };
+  await recordRunAgentSla(data, parsed.prKey, agentSla);
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -1088,8 +1104,9 @@ async function submitPrCritical(
     // back-edge loop whose boundary the layouter cannot yet route, so their SLA boundaries are
     // intentionally deferred to #868 (layouter bug #867) — this seed is preparation for that
     // follow-up, not yet an armed bound on this loop. (The merge-loop's rebase / fix-ci, seeded
-    // from the same constant, ARE bounded today.)
-    agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    // from the same per-run value via `startMerge`, ARE bounded today.)
+    agentSlaTimeout: agentSla.timeout,
+    agentSlaSource: agentSla.source,
     // Bounded agent auto-ack (issue #796): the convergence loop re-dispatches the review-round
     // agent up to `ackRetryMax` times to ack suppressed advisories when the converge-gate blocks
     // solely on unacked ones, before escalating to a human. `ackRetryRound` counts those passes.
@@ -1324,6 +1341,9 @@ export async function startMerge(
       ? existing.custom_instructions_text.trim()
       : null;
   const abUrl = abandonUrl(abandonToken);
+  // Per-run agent SLA (issue #1160): re-seed the budget the PR was submitted with (the merge-loop's
+  // fix-ci / rebase boundaries are armed off it); a PR predating #1160 falls back to the default.
+  const agentSla = (await getRunAgentSla(data, pr.prKey)) ?? { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   // Resolve the PR head branch so the merge agents (fix-ci, rebase) get an isolated clone checked
   // out on it (same host-git provisioning path as review-round). Best-effort: an unresolved head
   // means the envelope is omitted and the agent falls back to the worker's launch dir.
@@ -1359,7 +1379,8 @@ export async function startMerge(
       rebaseMax: MAX_REBASE_ROUNDS,
       mergeRetryRound: 0,
       mergeRetryMax: MAX_MERGE_RETRIES,
-      agentSlaTimeout: AGENT_SLA_TIMEOUT,
+      agentSlaTimeout: agentSla.timeout,
+      agentSlaSource: agentSla.source,
       landedWaitTimeout: MERGE_LANDED_WAIT_TIMEOUT,
       mergeableWaitTimeout: MERGEABLE_WAIT_TIMEOUT,
       mergeableRepollInterval: MERGEABLE_REPOLL_INTERVAL,

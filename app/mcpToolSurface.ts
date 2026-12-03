@@ -173,11 +173,16 @@ export const MCP_TOOL_COUNT_BUDGET = 63;
  * convergence-loop and feature start tools (description trimmed to its essentials). Measured 97,823
  * bytes serialized. Deliberate, documented growth of a real new start option — not schema fat.
  *
- * RAISE PROVENANCE — 98_000 → 99_000 (issue 1157): the `startTriage`/`getTriage` doors, the
+ * RAISE PROVENANCE — 98_000 → 99_000 (#1160): the per-run `agentSlaTimeout` start option on the
+ * convergence-loop and feature start tools plus the echoed `EffectiveSettings.agentSla` (descriptions
+ * trimmed to essentials). Measured 98,463 bytes serialized. Deliberate growth of a real start option.
+ *
+ * RAISE PROVENANCE — 99_000 → 100_000 (issue 1157): the `startTriage`/`getTriage` doors, the
  * `triage-review` answer variant on `completeUserTask`, and the `triage` kind on `listEscalations`.
- * Measured 98,864 bytes serialized. Deliberate, documented growth of a new process surface.
+ * Combined with the #1160 growth, measured 99,504 bytes serialized. Deliberate, documented growth
+ * of a new process surface.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 99_000;
+export const MCP_SURFACE_BYTES_BUDGET = 100_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

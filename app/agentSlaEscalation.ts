@@ -21,6 +21,7 @@
 // the thin async wrapper that reads the ledger and calls it.
 import type { DataLayer } from "@nanobpm/urban";
 import { type AgentJobActivation, getAgentJobActivation } from "./agentActivationLedger.ts";
+import { describeAgentSlaSource } from "./agentSla.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
 /** The activation facts the builder needs (a slice of the ledger row), or `null` when the poller never
@@ -41,6 +42,8 @@ export interface AgentSlaEscalationInput {
   sla: string;
   /** The activation record for this job, or `null` when the poller never observed it. */
   activation: AgentSlaActivation | null;
+  /** Where the SLA came from (issue #1160): `explicit` | `label:<name>` | `default`. Omitted ⇒ unnamed. */
+  source?: string | null;
   /** The escalation moment (ISO ts) — the elapsed wait is measured against it. */
   now: string;
   /** How the human resumes after answering — appended verbatim so each caller keeps its own
@@ -83,6 +86,7 @@ const elapsedMs = (fromIso: string | null | undefined, toIso: string): number | 
 export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): string {
   const { jobType, sla, activation, now, recovery } = input;
   const slaHuman = humanizeIsoDuration(sla);
+  const slaLabel = `SLA ${sla} ≈ ${slaHuman}${input.source ? `, ${describeAgentSlaSource(input.source)}` : ""}`;
   const activatedAt = activation?.activatedAt ?? null;
 
   if (activatedAt) {
@@ -96,7 +100,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
     const workerClause = activation?.worker ? ` (worker "${activation.worker}")` : "";
     return (
       `The ${jobType} agent started${queuedClause}${workerClause}${ranClause} but exceeded its time budget ` +
-      `(SLA ${sla} ≈ ${slaHuman}) without completing — it may be hung or looping. ${recovery}`
+      `(${slaLabel}) without completing — it may be hung or looping. ${recovery}`
     );
   }
 
@@ -109,7 +113,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
     // ACTIVATION UNKNOWN: the poller never observed the job (e.g. the activation poll was unavailable).
     // Report the ambiguity honestly rather than guessing "hung" or "never started".
     return (
-      `The ${jobType} agent did not complete within its time budget (SLA ${sla} ≈ ${slaHuman}), and no ` +
+      `The ${jobType} agent did not complete within its time budget (${slaLabel}), and no ` +
       `worker-activation was ever recorded for it, so we cannot confirm whether a worker ever picked it ` +
       `up — it may have been starved of capacity for ${jobType}, or started and hung. ${recovery}`
     );
@@ -121,7 +125,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
   // the likely diagnosis (and its capacity fix) without over-claiming certainty.
   return (
     `No worker was ever observed to pick up the ${jobType} agent's job for its entire SLA budget ` +
-    `(SLA ${sla} ≈ ${slaHuman}): it was seen queued for ~${waited}, then the SLA boundary cancelled it. ` +
+    `(${slaLabel}): it was seen queued for ~${waited}, then the SLA boundary cancelled it. ` +
     `This is almost certainly queue starvation (no capacity for ${jobType}) rather than a hung or ` +
     `looping agent, so the likely fix is to add capacity for ${jobType} (enrol a worker that serves it, ` +
     `or reduce concurrent demand) rather than to check a non-existent agent's progress. (If a worker ` +
@@ -132,7 +136,7 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
 
 /** Read the activation ledger for this job and build the escalation reason — the thin async wrapper the
  * recorder workers call. `processInstanceKey` is the instance the agent job AND its SLA recorder share,
- * so the lookup is by (instance, jobType). An absent ledger row ⇒ activation unknown. */
+ * so the lookup is by (instance, jobType). An absent ledger row, or a failed lookup ⇒ activation unknown. */
 export async function agentSlaEscalationQuestion(
   data: DataLayer,
   input: {
@@ -141,16 +145,21 @@ export async function agentSlaEscalationQuestion(
     sla: string;
     recovery: string;
     now?: string;
+    /** Where the SLA came from (issue #1160); named in the reason when given. */
+    source?: string | null;
   },
 ): Promise<string> {
   const now = input.now ?? new Date().toISOString();
   let activation: AgentSlaActivation | null = null;
   if (input.processInstanceKey && input.processInstanceKey.length > 0) {
-    const row: AgentJobActivation | undefined = await getAgentJobActivation(
-      data,
-      input.processInstanceKey,
-      input.jobType,
-    );
+    let row: AgentJobActivation | undefined;
+    try {
+      row = await getAgentJobActivation(data, input.processInstanceKey, input.jobType);
+    } catch {
+      // Ledger unavailable ⇒ activation unknown. The escalation must still open (issue #1159): a
+      // starvation expiry already cancelled the agent, so throwing here would strand the run.
+      row = undefined;
+    }
     if (row) {
       activation = {
         activatedAt: row.activated_at,
@@ -165,6 +174,7 @@ export async function agentSlaEscalationQuestion(
     activation,
     now,
     recovery: input.recovery,
+    source: input.source ?? null,
   });
 }
 
@@ -190,20 +200,35 @@ export async function deliveryNodeSlaCheck(
      * never-activated retry with the old worker's facts. `null` (unknown) ⇒ the activation is not
      * provably this attempt's ⇒ never expired (nothing is cancelled; the next check re-reads). */
     currentJobKey: string | null;
+    /** Issue #1159: the separate, longer QUEUE-STARVATION limit has elapsed since the task was entered
+     * (set by the fixed-type cell's starvation branch, e.g. implement-cell's `implementSlaStarved`).
+     * Once starved, a job whose activation is NOT provable for the current attempt (never activated,
+     * not yet observed, or the ledger is unavailable) is reported expired — failing CLOSED, so a
+     * never-activated job still escalates instead of parking forever. A provably-activated job is
+     * still judged only by its work budget since activation. */
+    starved?: boolean;
     now?: string;
   },
 ): Promise<{ expired: boolean; reason: string }> {
   const now = input.now ?? new Date().toISOString();
-  const ledgerRow = input.processInstanceKey.length > 0
-    ? await getAgentJobActivation(data, input.processInstanceKey, input.activationJobType)
-    : undefined;
+  let ledgerRow: AgentJobActivation | undefined;
+  try {
+    ledgerRow = input.processInstanceKey.length > 0
+      ? await getAgentJobActivation(data, input.processInstanceKey, input.activationJobType)
+      : undefined;
+  } catch {
+    // Ledger unavailable ⇒ activation unknown (never expired on the work budget; the starvation limit
+    // still bounds it — see `starved`).
+    ledgerRow = undefined;
+  }
   // Bind to the current attempt — fail closed on a missing/mismatched job key.
   const row = ledgerRow && input.currentJobKey !== null && ledgerRow.job_key === input.currentJobKey
     ? ledgerRow
     : undefined;
   const activatedMs = row?.activated_at ? Date.parse(row.activated_at) : Number.NaN;
   const slaMs = isoDurationToMs(input.sla, "PT0S");
-  const expired = Number.isFinite(activatedMs) && Date.parse(now) - activatedMs >= slaMs;
+  const activated = Number.isFinite(activatedMs);
+  const expired = activated ? Date.parse(now) - activatedMs >= slaMs : input.starved === true;
   const activation: AgentSlaActivation | null = row
     ? { activatedAt: row.activated_at, firstSeenAt: row.first_seen_at, worker: row.worker }
     : null;

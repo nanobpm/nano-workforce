@@ -24,7 +24,7 @@
 
 // MUST be the FIRST import: pins `NANO_PR_AGENT_SLA_TIMEOUT` before `app/agentSla.ts` freezes its
 // import-time `AGENT_SLA_TIMEOUT` const, so the suite is isolated from ambient config (see module).
-import { PAST_AGENT_SLA_MS, UNDER_AGENT_SLA_MS } from "./support/pin-agent-sla.ts";
+import { PAST_AGENT_SLA_MS, PINNED_AGENT_SLA_MS, UNDER_AGENT_SLA_MS } from "./support/pin-agent-sla.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +32,9 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { recordAgentJobObservation } from "../app/agentActivationLedger.ts";
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
+import { featureEscalations } from "../app/feature.ts";
 import { DEFAULT_ESCALATION_SLA_TIMEOUT } from "../app/escalationSla.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { advancePastTimer, settleFully } from "./support/time.ts";
@@ -67,6 +69,39 @@ function takenFlows(app: TestApp): string[] {
 /** Park the implementation agent: a mock with a single never-matching clause resolves to
  *  `undefined`, so the dispatch falls through and (with no real `senior:*` handler registered) the
  *  job stays locked — the deterministic stand-in for a hung/looping agent that never completes. */
+const FEATURE_KEY = "owner/repo#7";
+
+/** Advance scheduler + engine together in 5-minute steps (the work-SLA check cadence). */
+async function stepTime(app: TestApp, ms: number): Promise<void> {
+  const step = 5 * 60_000;
+  for (let t = 0; t < ms; t += step) {
+    await app.advanceTime(Math.min(step, ms - t));
+    await app.settle();
+  }
+}
+
+const slaFired = (app: TestApp): boolean => takenFlows(app).includes("be_implement_sla->record-escalation-sla");
+
+/** Play the poller: record the parked `senior:feature` job (queued, or leased by `worker`) on the ledger. */
+async function observeImplementJob(app: TestApp, rootKey: string, worker: string | null): Promise<void> {
+  const jobs = (await app.engine.searchJobs({})).filter((j) => j.type === "senior:feature" && (j.state === "CREATED" || j.state === "ACTIVATED"));
+  assert.equal(jobs.length, 1, `expected one parked senior:feature job under ${rootKey}: ${JSON.stringify(jobs)}`);
+  await recordAgentJobObservation(app.db, {
+    processInstanceKey: String(jobs[0].processInstanceKey),
+    jobType: "senior:feature",
+    worker,
+    jobKey: jobs[0].jobKey,
+    now: new Date(app.now()).toISOString(),
+  });
+}
+
+async function latestQuestion(app: TestApp): Promise<string> {
+  const rows = await featureEscalations(app.db).find({ feature_key: FEATURE_KEY });
+  const q = rows.sort((a, b) => b.id - a.id)[0]?.question;
+  assert.ok(q, "the SLA recorder wrote the escalation question");
+  return q;
+}
+
 function parkAgent(app: TestApp, jobType: string): void {
   app.engine.mockWorker(jobType).when(() => false).completeWith({});
 }
@@ -122,41 +157,115 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
     }
   }
 
-  test("implement-cell (via a feature run): a hung agent hits its SLA boundary and escalates to a human", async () => {
+  // Issue #1159: the implement-cell's agent SLA is ACTIVATION-anchored. The testkit boots no poller, so each
+  // scenario plays the poller's role on the activation ledger (`observeImplementJob`). Time moves via
+  // `app.advanceTime` (scheduler + engine in lockstep) because the SLA check compares the ledger against
+  // the app's injected clock, which an engine-only jump would not move.
+
+  async function startFeatureRun(app: TestApp): Promise<string> {
+    parkAgent(app, "senior:feature");
+    const started = await app.api?.call("startFeature", { body: { issue: FEATURE_KEY, baseBranch: "epic/e2e" } });
+    assert.equal(started?.status, 202, "startFeature accepted the issue");
+    await settleFully(app);
+    const run = await app.db
+      .table<{ feature_key: string; process_key: string | null }>("feature_runs", "feature_key")
+      .findOne({ feature_key: FEATURE_KEY });
+    assert.ok(run?.process_key, "the feature_runs row carries the engine process-instance key");
+    return run!.process_key!;
+  }
+
+  test("#1159: a job queued LONGER than the SLA that then runs LESS than the SLA does not escalate", async () => {
+    await withApp(async ({ app, processKey }) => {
+      await observeImplementJob(app, processKey, null); // seen queued
+      await stepTime(app, PINNED_AGENT_SLA_MS * 1.25); // queue time alone exceeds the SLA
+      assert.equal(slaFired(app), false, "queue time never counts against the agent's work budget");
+      await observeImplementJob(app, processKey, "e2e-worker"); // a worker leases it
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.9); // runs under the SLA — crossing the starvation limit too
+      assert.equal(slaFired(app), false, "an activated job within its work budget does not escalate, even once starved");
+      assert.ok(!(await openEscalationTask(app, processKey)), "no human-escalation task");
+    }, startFeatureRun);
+  });
+
+  test("#1159: a job that runs LONGER than the SLA after activation escalates with the started-but-exceeded reason", async () => {
+    await withApp(async ({ app, processKey }) => {
+      await observeImplementJob(app, processKey, null);
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.5);
+      await observeImplementJob(app, processKey, "e2e-worker");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.9);
+      assert.equal(slaFired(app), false, "still within the work budget since activation");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.2);
+      assert.equal(slaFired(app), true, `the work SLA since activation escalated (flows: ${takenFlows(app).join(", ")})`);
+      assert.ok(takenFlows(app).includes("record-escalation-sla->escalate"), "handed off to the human-escalation cell");
+      assert.ok((await openEscalationTask(app, processKey))?.userTaskKey, "a completable escalation task parked");
+      const q = await latestQuestion(app);
+      assert.match(q, /agent started/, q);
+      assert.match(q, /e2e-worker/, q);
+    }, startFeatureRun);
+  });
+
+  test("#1159: a never-activated job escalates through the longer queue-starvation limit", async () => {
+    await withApp(async ({ app, processKey }) => {
+      await observeImplementJob(app, processKey, null); // seen queued, never leased
+      await stepTime(app, PINNED_AGENT_SLA_MS * 1.75);
+      assert.equal(slaFired(app), false, "past the SLA but before the starvation limit (2× SLA): no escalation");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.5);
+      assert.equal(slaFired(app), true, "the starvation limit escalated the never-activated job");
+      assert.ok((await openEscalationTask(app, processKey))?.userTaskKey, "a completable escalation task parked");
+      assert.match(await latestQuestion(app), /No worker was ever observed/);
+    }, startFeatureRun);
+  });
+
+  test("#1159: an unavailable activation ledger fails closed — escalates at the starvation limit", async () => {
+    await withApp(async ({ app, processKey }) => {
+      // No ledger row at all (the poller never observed the job): activation is unprovable.
+      await stepTime(app, PINNED_AGENT_SLA_MS * 1.75);
+      assert.equal(slaFired(app), false, "an unprovable activation never expires on the work budget");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.5);
+      assert.equal(slaFired(app), true, "…but the starvation limit still bounds it (fail closed)");
+      assert.match(await latestQuestion(app), /no worker-activation was ever recorded/);
+    }, startFeatureRun);
+  });
+
+  // Issue #1160: a per-run override (PT4H, explicit) must NOT escalate at the global 2h — the boundary
+  // is armed off the RUN's seeded `agentSlaTimeout`, not the global default — and must still fire once
+  // its own 4h elapses, with the escalation naming where the SLA came from.
+  test("implement-cell (via a feature run): a PT4H per-run SLA does not escalate at 2h, only past 4h (#1160)", async () => {
     await withApp(
       async ({ app, processKey }) => {
-        // Under the SLA the agent is still parked: no boundary flow, no escalation task yet.
-        await advancePastTimer(app, UNDER_AGENT_SLA_MS);
+        // #1159: the SLA is activation-anchored — a worker leases the job, so the work budget runs.
+        await observeImplementJob(app, processKey, "e2e-worker");
+        // 1.5× the global SLA (3h): the global PT2H would have fired here; the run's PT4H has not.
+        await stepTime(app, PAST_AGENT_SLA_MS);
         let flows = takenFlows(app);
         assert.ok(
           !flows.includes("be_implement_sla->record-escalation-sla"),
-          "under the SLA the agent boundary has NOT fired",
+          "past the GLOBAL 2h SLA the PT4H run's boundary has NOT fired",
         );
-        assert.ok(
-          !(await openEscalationTask(app, processKey)),
-          "no human-escalation task before the SLA elapses",
-        );
-
-        // Past the SLA the interrupting boundary cancels the parked agent job and routes through the
-        // SLA recorder to the shared human-escalation cell.
-        await advancePastTimer(app, PAST_AGENT_SLA_MS);
+        assert.ok(!(await openEscalationTask(app, processKey)), "no escalation before the run's own SLA");
+        // Another 1.5× (4.5h since activation) crosses the run's PT4H.
+        await stepTime(app, PAST_AGENT_SLA_MS);
         flows = takenFlows(app);
         assert.ok(
           flows.includes("be_implement_sla->record-escalation-sla"),
-          `the agent SLA boundary fired into the SLA recorder (flows: ${flows.join(", ")})`,
+          `past the run's PT4H the boundary fired (flows: ${flows.join(", ")})`,
         );
-        assert.ok(
-          flows.includes("record-escalation-sla->escalate"),
-          "the SLA recorder handed off to the human-escalation cell",
-        );
-        const task = await openEscalationTask(app, processKey);
-        assert.ok(task?.userTaskKey, "the human-escalation cell parked a completable escalation task");
+        const esc = await app.db
+          .table<{ question: string | null }>("feature_escalations", "id")
+          .find({});
+        const question = esc.map((e) => e.question ?? "").join("\n");
+        assert.match(question, /SLA PT4H ≈ 4h, set explicitly for this run/, `the escalation names the SLA source (${question})`);
+        const view = await app.db
+          .table<{ feature_key: string; agent_sla: string | null }>("feature_read_model", "feature_key")
+          .findOne({ feature_key: "owner/repo#8" });
+        assert.equal(view?.agent_sla, "PT4H (explicit)", "the feature page shows the effective SLA + source");
       },
       async (app) => {
         parkAgent(app, "senior:feature");
-        const featureKey = "owner/repo#7";
-        const started = await app.api?.call("startFeature", { body: { issue: featureKey, baseBranch: "epic/e2e" } });
-        assert.equal(started?.status, 202, "startFeature accepted the issue");
+        const featureKey = "owner/repo#8";
+        const started = await app.api?.call("startFeature", {
+          body: { issue: featureKey, baseBranch: "epic/e2e", agentSlaTimeout: "PT4H" },
+        });
+        assert.equal(started?.status, 202, "startFeature accepted the issue with a per-run SLA");
         await settleFully(app);
         const run = await app.db
           .table<{ feature_key: string; process_key: string | null }>("feature_runs", "feature_key")
@@ -170,7 +279,8 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
   test("implement-cell (via a plan-fanout wave): the parent-mapped agentSlaTimeout arms the child boundary", async () => {
     await withApp(
       async ({ app, processKey }) => {
-        await advancePastTimer(app, PAST_AGENT_SLA_MS);
+        // Never activated (no poller in the testkit) → the queue-starvation limit (2× the mapped SLA) fires.
+        await stepTime(app, PINNED_AGENT_SLA_MS * 2.25);
         const flows = takenFlows(app);
         // The slice's implement-task is in the implement-cell child spawned by plan-fanout's MI body;
         // the boundary fires only because the parent now maps `agentSlaTimeout` into the call activity.

@@ -88,6 +88,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       autoMerge: opt("boolean"),
       autoResolveEscalations: opt("boolean"),
       customInstructions: opt("string"),
+      agentSlaTimeout: opt("string"),
     },
   },
   {
@@ -108,6 +109,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       customInstructions: opt("string"),
       blockedOn: optList("string"),
       consumerPackage: opt("string"),
+      agentSlaTimeout: opt("string"),
     },
   },
   {

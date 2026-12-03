@@ -27,6 +27,7 @@ import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
 import { implementEscalationQuestion, NO_RESULT_QUESTION } from "../../app/implementEscalationReason.ts";
+import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordEscalationIn` in implement-cell.bpmn) — ADR 0040.
@@ -81,6 +82,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
         processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
         jobType: slaJobType,
         sla: str(job.variables.agentSlaTimeout) ?? "PT2H",
+        // Issue #1160: name where this run's SLA came from (explicit / size label / default).
+        source: (await getRunAgentSla(app.data, str(job.variables.subjectKey)))?.source ?? null,
         recovery:
           "Answer to resume (the run continues on its deterministic feat/<task.id> branch), or abandon it.",
       })

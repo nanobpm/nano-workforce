@@ -12,6 +12,7 @@
 // a feature run's PR is admitted through the same required+explicit / create-if-missing /
 // confirm-default / shared-base rules, with the same typed-error → HTTP mapping.
 
+import { InvalidAgentSlaOverrideError, parseAgentSlaOverride } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import {
@@ -239,6 +240,19 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       };
     }
   }
+  // Per-run agent SLA (issue #1160): an explicit `agentSlaTimeout` is validated (ISO-8601, > 0, at most
+  // MAX_AGENT_SLA_OVERRIDE) at the EDGE so a bad value is a 400, never a half-started run. Absent ⇒ the
+  // issue's size label, else the global default (resolved in `startFeature`).
+  let agentSlaTimeout: string | null;
+  try {
+    agentSlaTimeout = parseAgentSlaOverride(Reflect.get(body, "agentSlaTimeout"));
+  } catch (err) {
+    if (err instanceof InvalidAgentSlaOverrideError) {
+      app.log.warn("start-feature rejected: invalid agentSlaTimeout", { message: err.message });
+      return { status: 400, body: { error: err.message } };
+    }
+    throw err;
+  }
   // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
   // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
   const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
@@ -261,6 +275,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     { probes: readiness.probes, probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery },
     humanApproval,
     autoResolveEscalations,
+    agentSlaTimeout,
   );
   // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
   // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.

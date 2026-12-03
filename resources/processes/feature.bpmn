@@ -30,6 +30,7 @@
           <nano:extend name="escalationSlaTimeout" type="string" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="agentSlaSource" type="string" optional="true" />
           <nano:extend name="baseBranch" type="string" />
           <nano:extend name="baseBranchBrief" type="string" optional="true" />
           <nano:extend name="customInstructions" type="string" optional="true" />
@@ -77,6 +78,7 @@
           <nano:extend name="customInstructions" type="string" optional="true" />
           <nano:extend name="blockedOn" type="string" list="true" optional="true" />
           <nano:extend name="consumerPackage" type="string" optional="true" />
+          <nano:extend name="agentSlaTimeout" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

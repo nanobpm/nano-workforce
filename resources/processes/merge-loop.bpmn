@@ -39,6 +39,7 @@
           <nano:extend name="mergeRetryRound" type="integer" optional="true" />
           <nano:extend name="mergeRetryMax" type="integer" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="agentSlaSource" type="string" optional="true" />
           <nano:extend name="landedWaitTimeout" type="string" />
           <nano:extend name="mergeableWaitTimeout" type="string" />
           <nano:extend name="mergeableRepollInterval" type="string" />
