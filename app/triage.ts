@@ -19,6 +19,7 @@
 //
 // One row per issue in `triage_runs` (db/migrations/161_triage_runs.sql), keyed `owner/repo#N`.
 // Every GitHub write goes through the injectable {@link TriageGithub}, so tests stub it.
+
 import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
@@ -30,6 +31,7 @@ import { ISSUE_PR_LINK_IO_TIMEOUT_MS, type IssueComment, listIssueComments } fro
 import { isBotLogin } from "./operatorFeedback.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { isoDuration } from "./reviewWait.ts";
+import { effectiveTerminalStatus, RUN_TERMINAL_STATUS, readRunCancellation } from "./runTerminal.ts";
 
 export const TRIAGE_PROCESS_ID = "issue-triage";
 /** The human review user task's element id (and its `.form`). */
@@ -543,9 +545,16 @@ export async function requestInfo(
   });
 }
 
-/** pr.triage-status: set a terminal status (`stale` / `failed`). */
+/** pr.triage-status: set a status (`recording`, or a terminal `stale` / `failed`). Entering
+ *  `recording` (first recording, or a re-record after a REJECTED review) retires the previous video:
+ *  a rejected recording must never linger on the row, where a later post or review could reuse it. */
 export async function setTriageStatus(data: DataLayer, triageKey: string, status: string, at: Date = new Date(), owner?: string): Promise<void> {
-  await fencedTriageUpdate(data, triageKey, owner, { status, updated_at: at.toISOString() });
+  const patch: Partial<TriageRunRow> = { status, updated_at: at.toISOString() };
+  if (status === "recording") {
+    patch.video_url = null;
+    patch.video_summary = null;
+  }
+  await fencedTriageUpdate(data, triageKey, owner, patch);
 }
 
 /** pr.triage-video: persist the video agent's result and park on the human review. Also records the
@@ -697,6 +706,16 @@ export type TriageView = {
   postedUrl: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** The API projection with the run's EFFECTIVE status: an out-of-band terminate (`abandoned`) is
+ *  promoted to `cancelled` when an operator cancel was committed for its instance — the one shared
+ *  rule (`effectiveTerminalStatus`), so a deliberate cancel never reports as `abandoned`. */
+export async function toEffectiveTriageView(data: DataLayer, r: TriageTrackedRow): Promise<TriageView> {
+  const view = toTriageView(r);
+  if (view.status !== RUN_TERMINAL_STATUS.outOfBandTerminate || !r.process_key) return view;
+  const cx = await readRunCancellation(data, r.process_key).catch(() => undefined);
+  return { ...view, status: effectiveTerminalStatus(view.status, cx?.cancelled_at, cx?.committed === 1) };
 }
 
 /** Pure: the API projection of one triage row. */

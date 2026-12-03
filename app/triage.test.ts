@@ -31,6 +31,8 @@ import {
   recordVerdict,
   recordVideo,
   setTriageStatus,
+  type TriageTrackedRow,
+  toEffectiveTriageView,
   requestInfo,
   requestInfoComment,
   setTriageGithubFactory,
@@ -47,6 +49,7 @@ import {
   triageRuns,
   triageTracking,
 } from "./triage.ts";
+import { commitRunCancellation, recordRunCancellation } from "./runTerminal.ts";
 import { userTaskKindLabel } from "./userTasks.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -593,6 +596,32 @@ test("recordVideo: a retried job replaying the same result does not count a seco
   assertEquals((await triageRuns(app.db).get(ISSUE))?.video_attempts, 1);
   await recordVideo(app.db, ISSUE, { videoUrl: "u2", videoSummary: "s" });
   assertEquals((await triageRuns(app.db).get(ISSUE))?.video_attempts, 2, "a genuinely new recording still counts");
+});
+
+test("setTriageStatus: re-entering recording (after a rejection) retires the rejected video", async () => {
+  const { app } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  await start(app);
+  await app.settle();
+  await recordVideo(app.db, ISSUE, { videoUrl: "rejected", videoSummary: "old" });
+  await setTriageStatus(app.db, ISSUE, "recording");
+  const row = await triageRuns(app.db).get(ISSUE);
+  assertEquals(row?.video_url, null);
+  assertEquals(row?.video_summary, null);
+  assertEquals(row?.video_attempts, 1, "the attempt count survives");
+  await setTriageStatus(app.db, ISSUE, "stale");
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "stale");
+});
+
+test("toEffectiveTriageView: a committed operator cancel reads cancelled, a bare terminate abandoned", async () => {
+  const { app } = await boot();
+  const row = { triage_key: ISSUE, repo: "o/r", issue_number: 1, issue_url: "u", title: null, status: "triaging", derived_status: "abandoned", process_key: "pk-1", created_at: "t", updated_at: "t" } as unknown as TriageTrackedRow;
+  assertEquals((await toEffectiveTriageView(app.db, row)).status, "abandoned");
+  await recordRunCancellation(app.db, { processKey: "pk-1", cancelledBy: "op" });
+  assertEquals((await toEffectiveTriageView(app.db, row)).status, "abandoned", "an uncommitted attempt never promotes");
+  await commitRunCancellation(app.db, "pk-1");
+  assertEquals((await toEffectiveTriageView(app.db, row)).status, "cancelled");
 });
 
 test("startTriage: repository casing never admits a second live run (case-insensitive key)", async () => {
