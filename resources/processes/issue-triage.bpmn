@@ -192,6 +192,9 @@
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="senior:triage-video" />
         <zeebe:agentDefinition agentType="external" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.agentTask.autoSubscribe" value="false" />
+        </zeebe:properties>
         <zeebe:linkedResources>
           <zeebe:linkedResource resourceId="prompts/triage-video.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>

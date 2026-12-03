@@ -138,8 +138,9 @@ export function triageGithub(token: string): TriageGithub {
     return await r.json();
   };
   return {
+    // A transport failure THROWS (never an empty issue): an "empty" issue would be assessed as missing
+    // every detail and trigger a public request for information the issue already has.
     async issue(repo, issueNumber) {
-      try {
         const j: unknown = (await useGh())
           ? JSON.parse(await runGh(["api", `repos/${repo}/issues/${issueNumber}`], { timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS }))
           : await rest("GET", `repos/${repo}/issues/${issueNumber}`);
@@ -148,9 +149,6 @@ export function triageGithub(token: string): TriageGithub {
         const title = "title" in j ? str(j.title) : null;
         const body = "body" in j ? str(j.body) : null;
         return { author: user, title, body };
-      } catch {
-        return { author: null, title: null, body: null };
-      }
     },
     async comment(repo, issueNumber, body) {
       if (await useGh()) {
@@ -202,8 +200,14 @@ export function triageBrief(triageKey: string, repo: string, issueNumber: number
 }
 
 /** The brief appended to the video agent's prompt. */
-export function videoBrief(triageKey: string, repo: string, issueNumber: number, issueUrl: string): string {
-  return `\n\n---\n\nIssue to reproduce on video: ${triageKey} (${issueUrl}). Repository: ${repo} (checked out in your workspace). Read it with \`gh issue view ${issueNumber} -R ${repo} --comments\`. Publish the MP4 as \`issue-${issueNumber}-before.mp4\` on the \`triage-videos\` prerelease of ${repo}.`;
+/** The run-unique, immutable asset name of a run's before-video. A restarted triage never overwrites
+ *  the asset an earlier run's approved comment links to. */
+export function videoAssetName(issueNumber: number, runStartedAt: string): string {
+  return `issue-${issueNumber}-before-${runStartedAt.replace(/[^0-9]/g, "").slice(0, 17)}.mp4`;
+}
+
+export function videoBrief(triageKey: string, repo: string, issueNumber: number, issueUrl: string, assetName: string = `issue-${issueNumber}-before.mp4`): string {
+  return `\n\n---\n\nIssue to reproduce on video: ${triageKey} (${issueUrl}). Repository: ${repo} (checked out in your workspace). Read it with \`gh issue view ${issueNumber} -R ${repo} --comments\`. Publish the MP4 as \`${assetName}\` (this run's own asset name — never reuse another run's) on the \`triage-videos\` prerelease of ${repo}.`;
 }
 
 export interface StartTriageDeps {
@@ -232,14 +236,19 @@ export interface StartTriageOptions {
 export async function startTriage(deps: StartTriageDeps, issueRef: string, opts: StartTriageOptions = {}): Promise<StartedTriage> {
   const parsed = parseIssue(issueRef);
   if (!parsed) throw new TriageInputError("could not parse issue (use owner/repo#123 or an issue URL)");
-  const triageKey = parsed.planKey;
+  // GitHub repository names are case-insensitive: canonicalise to lower case so `Acme/W#1` and
+  // `acme/w#1` share ONE admission key and cannot both hold a live run.
+  parsed.repo = parsed.repo.toLowerCase();
+  parsed.url = `https://github.com/${parsed.repo}/issues/${parsed.number}`;
+  const triageKey = `${parsed.repo}#${parsed.number}`;
   const table = triageRuns(deps.data);
   const existing = await triageTracking(deps.data).get(triageKey);
   // Admission reads the DERIVED status: a run cancelled out-of-band keeps its transient base status
   // but derives `abandoned`, and must be restartable.
   if (existing && TRIAGE_ACTIVE_STATUSES.includes(existing.derived_status)) throw new TriageAlreadyRunningError(triageKey);
   const at = (deps.now ?? (() => new Date()))().toISOString();
-  const { title } = await deps.github.issue(parsed.repo, parsed.number);
+  // The title is cosmetic at start: a transient read failure must not block admission.
+  const title = await deps.github.issue(parsed.repo, parsed.number).then((i) => i.title, () => null);
   const fresh = {
     repo: parsed.repo,
     issue_number: parsed.number,
@@ -298,7 +307,7 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
     agentSlaTimeout: isoDuration(opts.agentSlaTimeout, AGENT_SLA_TIMEOUT),
     replyTimeout: opts.replyTimeout ? isoDuration(opts.replyTimeout, triageReplyTimeout()) : triageReplyTimeout(),
     triageBrief: triageBrief(triageKey, parsed.repo, parsed.number, parsed.url),
-    videoBrief: videoBrief(triageKey, parsed.repo, parsed.number, parsed.url),
+    videoBrief: videoBrief(triageKey, parsed.repo, parsed.number, parsed.url, videoAssetName(parsed.number, at)),
     // The agents work in an isolated clone of the issue's repository (the video agent runs the app).
     ...repoEnvelopeVars(parsed.repo, base ?? "main"),
     },
@@ -373,7 +382,9 @@ export async function fetchTriageState(data: DataLayer, github: TriageGithub, tr
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
   const issue = await github.issue(row.repo, row.issue_number);
-  const comments = (await github.listComments(row.repo, row.issue_number)) ?? [];
+  const comments = await github.listComments(row.repo, row.issue_number);
+  // Fail the job (engine retry) rather than assess an issue whose comments could not be read.
+  if (comments === null) throw new Error(`could not read the comments of ${triageKey}`);
   // Re-entry after an answered request: count the reply and retire that request, so the next request
   // in this run carries a fresh step marker (never adopting the answered one).
   const answered = row.info_requested_at !== null || row.request_comment_id !== null;

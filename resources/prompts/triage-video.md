@@ -42,13 +42,15 @@ tooling installed (see `docs/issue-triage.md` in nano-workforce).
    ```sh
    gh release view triage-videos -R <owner/repo> >/dev/null 2>&1 || \
      gh release create triage-videos -R <owner/repo> --prerelease --title "Triage videos" --notes "Before-videos recorded by the issue-triage process."
-   mv before.mp4 issue-<number>-before.mp4
-   gh release upload triage-videos issue-<number>-before.mp4 -R <owner/repo> --clobber
+   mv before.mp4 <asset-name>
+   gh release upload triage-videos <asset-name> -R <owner/repo> --clobber
    ```
 
-   Upload the **renamed** file: the asset name is the uploaded file's basename (a `file#label`
-   suffix only sets a display label), so uploading `before.mp4` would miss the
-   `issue-<number>-before.mp4` URL and `--clobber` another issue's asset.
+   `<asset-name>` is the run-specific name given in the brief below (e.g.
+   `issue-123-before-20261203120648123.mp4`). Use exactly that name: it is unique to this triage
+   run, so you never overwrite a video an earlier run already posted. Upload the **renamed** file:
+   the asset name is the uploaded file's basename (a `file#label` suffix only sets a display
+   label), so uploading `before.mp4` would miss the URL. Return that exact asset URL as `videoUrl`.
 
 Write every file (recording, WAV, MP4) **inside your job workspace** — nothing outside it.
 Do **not** comment on the issue: the app posts the video only after a human approves it.
@@ -58,8 +60,8 @@ and the `videoSummary`; the reviewer decides.
 
 ## If the reviewer rejected a previous video
 
-The reviewer's feedback is appended below. Address it and record again; overwrite the same
-asset (`--clobber`).
+The reviewer's feedback is appended below. Address it and record again; overwrite this run's same
+asset (`--clobber`) — never another run's.
 
 ## Output contract
 
@@ -67,7 +69,7 @@ Write a JSON object to the file named by `AGENT_RESULT_FILE`:
 
 ```json
 {
-  "videoUrl": "https://github.com/<owner/repo>/releases/download/triage-videos/issue-123-before.mp4",
+  "videoUrl": "https://github.com/<owner/repo>/releases/download/triage-videos/issue-123-before-20261203120648123.mp4",
   "videoSummary": "Reproduced: saving an empty form shows a 500 instead of a validation message."
 }
 ```

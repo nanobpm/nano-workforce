@@ -52,7 +52,7 @@ The poller (`pollTriageReplies` in `app/triage.ts`, run on every poll pass) watc
 | `pr.triage-*` | in-app workers | the app itself |
 | `senior:triage-assess` | **decision task** (`--protocol decide`) | any host with nano-coder ≥ the `--decide` release |
 | `senior:triage` | coding agent (draft the request when the decision was unsure) | any fleet worker |
-| `senior:triage-video` | coding agent (record the video) | **agents-vm** (needs the tooling below) |
+| `senior:triage-video` | coding agent (record the video) | **agents-vm** only (needs the tooling below); opted out of `--auto`, so subscribe explicitly with `--job-type senior:triage-video` |
 
 ### The completeness decision (`--protocol decide`)
 

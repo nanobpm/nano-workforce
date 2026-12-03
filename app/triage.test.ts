@@ -16,6 +16,10 @@ import type { IssueComment } from "./issuePrLink.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import {
   DEFAULT_TRIAGE_REPLY_TIMEOUT,
+  fetchTriageState,
+  TriageAlreadyRunningError,
+  videoAssetName,
+  videoBrief,
   findAuthorReply,
   missingFromDecision,
   isComplete,
@@ -252,7 +256,7 @@ test("flow: confident complete → narrated video → reviewer approves → post
 
   assert(states[0]?.includes("Clicking Save returns a 500."), "the decision is made on the issue text");
   assertEquals(draftPrompts.length, 0, "a confident decision needs no coding agent");
-  assert(videoPrompts[0]?.includes("issue-42-before.mp4"), "the video agent is told where to publish");
+  assert(videoPrompts[0]?.match(/issue-42-before-\d{17}\.mp4/), "the video agent is told where to publish");
   const row = await triageRuns(app.db).get(ISSUE);
   assertEquals(row?.status, "awaiting_review");
   assertEquals(row?.video_url, VIDEO.videoUrl);
@@ -559,4 +563,33 @@ test("recordVideo: the video summary comes only from videoSummary, never the ver
   await app.settle();
   await recordVideo(app.db, ISSUE, { videoUrl: "u", videoSummary: undefined });
   assertEquals((await triageRuns(app.db).get(ISSUE))?.video_summary, null);
+});
+
+test("startTriage: repository casing never admits a second live run (case-insensitive key)", async () => {
+  const { app, stub } = await boot();
+  await decide(app, [{ decision: decisionOf(YES, YES, NO) }], []);
+  await agent(app, "senior:triage", [{ complete: false }], []);
+  const first = await startTriage({ data: app.db, engine: app.engine, github: stub.github }, "Acme/Widgets#42");
+  assertEquals(first.triageKey, "acme/widgets#42");
+  await assertRejects(() => startTriage({ data: app.db, engine: app.engine, github: stub.github }, "acme/widgets#42"), TriageAlreadyRunningError);
+  await assertRejects(() => startTriage({ data: app.db, engine: app.engine, github: stub.github }, "https://github.com/ACME/widgets/issues/42"), TriageAlreadyRunningError);
+});
+
+test("fetchTriageState: an unreadable issue or comment list fails the job, never assesses an empty issue", async () => {
+  const { app, stub } = await boot();
+  const parked: typeof app.engine = Object.create(app.engine);
+  parked.createInstance = async () => Promise.reject(new Error("no instance needed"));
+  await assertRejects(() => startTriage({ data: app.db, engine: parked, github: stub.github }, ISSUE));
+  const issueDown: TriageGithub = { ...stub.github, issue: async () => Promise.reject(new Error("GitHub 502")) };
+  await assertRejects(() => fetchTriageState(app.db, issueDown, ISSUE));
+  const commentsDown: TriageGithub = { ...stub.github, listComments: async () => null };
+  await assertRejects(() => fetchTriageState(app.db, commentsDown, ISSUE));
+});
+
+test("videoAssetName: run-unique, so a restart never overwrites an earlier run's posted video", () => {
+  const a = videoAssetName(42, "2026-12-03T12:06:48.448Z");
+  const b = videoAssetName(42, "2026-12-04T09:00:00.000Z");
+  assertEquals(a, "issue-42-before-20261203120648448.mp4");
+  assert(a !== b);
+  assert(videoBrief("acme/widgets#42", "acme/widgets", 42, "u", a).includes(a));
 });
