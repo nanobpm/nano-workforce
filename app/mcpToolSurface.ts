@@ -92,7 +92,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * `listEscalations`) stays on the surface per the `x-mcp` convention that read/orient doors are
  * exposed; its operator-only remedy `retryIncident` is excluded. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 61;
+/*
+ * RAISE PROVENANCE — 61 → 63 (issue 1157): the `startTriage` start door and its `getTriage` status
+ * read for the issue-triage process. Agents start/inspect triage like any other run (the x-mcp
+ * convention keeps start and read/orient doors exposed). Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 63;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -167,8 +172,12 @@ export const MCP_TOOL_COUNT_BUDGET = 61;
  * RAISE PROVENANCE — 97_000 → 98_000 (#1133): the opt-in `autoAcceptAfterRounds` start option on the
  * convergence-loop and feature start tools (description trimmed to its essentials). Measured 97,823
  * bytes serialized. Deliberate, documented growth of a real new start option — not schema fat.
+ *
+ * RAISE PROVENANCE — 98_000 → 99_000 (issue 1157): the `startTriage`/`getTriage` doors, the
+ * `triage-review` answer variant on `completeUserTask`, and the `triage` kind on `listEscalations`.
+ * Measured 98,864 bytes serialized. Deliberate, documented growth of a new process surface.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 98_000;
+export const MCP_SURFACE_BYTES_BUDGET = 99_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
