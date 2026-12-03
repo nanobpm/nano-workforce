@@ -26,7 +26,9 @@ import {
   pollTriageReplies,
   postVideo,
   postVideoComment,
+  recordVerdict,
   recordVideo,
+  setTriageStatus,
   requestInfo,
   requestInfoComment,
   setTriageGithubFactory,
@@ -614,4 +616,32 @@ test("triageDecisionState: an over-budget discussion keeps the latest author rep
   assert(state.startsWith("# T"), "head kept");
   assert(state.includes("LATEST-REPLY"), "latest reply kept");
   assert(state.includes("truncated"), "marked truncated");
+});
+
+test("run-ownership fence: a superseded run's late writes never touch the replacement run", async () => {
+  const { app, stub } = await boot();
+  const live = {
+    triage_key: ISSUE, repo: "acme/widgets", issue_number: 42, issue_url: "u", title: null, status: "awaiting_author", process_key: "new",
+    missing: null, summary: null, issue_author: "alice", info_requested_at: "2026-12-03T00:00:00.000Z", request_url: "r", request_comment_id: 7, reply_count: 0,
+    video_url: "v", video_summary: null, video_attempts: 1, review_feedback: null, posted_url: null, created_at: "t", updated_at: "t",
+  };
+  await triageRuns(app.db).insert(live);
+  const old = "old";
+  await fetchTriageState(app.db, stub.github, ISSUE, new Date(), old);
+  await recordVerdict(app.db, ISSUE, { complete: true, missing: null, summary: "s" }, new Date(), old);
+  await requestInfo(app.db, stub.github, ISSUE, "- more", null, new Date(), "job-old", old);
+  await setTriageStatus(app.db, ISSUE, "stale", new Date(), old);
+  await recordVideo(app.db, ISSUE, { videoUrl: "x", videoSummary: "y" }, new Date(), old);
+  assertEquals(await postVideo(app.db, stub.github, ISSUE, new Date(), "job-old2", old), null);
+  assertEquals(stub.posted.length, 0, "a superseded run posts nothing");
+  const row = await triageRuns(app.db).get(ISSUE);
+  assertEquals(row?.status, "awaiting_author");
+  assertEquals(row?.request_comment_id, 7);
+  assertEquals(row?.info_requested_at, live.info_requested_at);
+  assertEquals(row?.reply_count, 0);
+  assertEquals(row?.video_url, "v");
+  assertEquals(row?.posted_url, null);
+  // The owning run's writes land.
+  await setTriageStatus(app.db, ISSUE, "stale", new Date(), "new");
+  assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "stale");
 });

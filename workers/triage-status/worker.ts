@@ -5,9 +5,10 @@ import { setTriageStatus } from "../../app/triage.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
   const triageKey = String(job.variables.triageKey ?? "");
+  const owner = job.processInstanceKey != null ? String(job.processInstanceKey) : undefined;
   const status = String(job.variables.triageStatus ?? "");
   if (status === "") throw new Error("pr.triage-status: missing triageStatus");
-  await setTriageStatus(app.data, triageKey, status);
+  await setTriageStatus(app.data, triageKey, status, new Date(), owner);
   app.log.info("triage status", { triageKey, status });
   return {};
 };

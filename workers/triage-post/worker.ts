@@ -4,7 +4,8 @@ import { currentTriageGithub, postVideo } from "../../app/triage.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
   const triageKey = String(job.variables.triageKey ?? "");
-  const url = await postVideo(app.data, currentTriageGithub(), triageKey, new Date(), job.jobKey);
+  const owner = job.processInstanceKey != null ? String(job.processInstanceKey) : undefined;
+  const url = await postVideo(app.data, currentTriageGithub(), triageKey, new Date(), job.jobKey, owner);
   app.log.info("triage video posted", { triageKey, url });
   return {};
 };

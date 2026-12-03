@@ -387,9 +387,34 @@ export function triageDecisionState(issue: TriageIssue, comments: readonly Issue
   return `${text.slice(0, half)}${marker}${text.slice(text.length - half)}`;
 }
 
+/** The run-ownership fence (issue #1157 review): every job-driven write names the process instance
+ *  that issued it, and lands only while that instance still owns the row. A run cancelled and
+ *  replaced while its job awaited GitHub thus can never overwrite the replacement's status, reply
+ *  cutoff or posted URL. `process_key IS NULL` is the start window (row claimed, instance key not yet
+ *  recorded) — owned by nobody else yet. `owner` undefined = an unfenced (test/admin) write.
+ *  Returns whether the write landed. */
+export async function fencedTriageUpdate(data: DataLayer, triageKey: string, owner: string | undefined, patch: Partial<TriageRunRow>): Promise<boolean> {
+  if (owner === undefined) {
+    if (!(await triageRuns(data).get(triageKey))) return false;
+    await triageRuns(data).update(triageKey, patch);
+    return true;
+  }
+  const entries = Object.entries(patch);
+  const res = await data.open().exec(
+    `UPDATE triage_runs SET ${entries.map(([c]) => `${c} = ?`).join(", ")} WHERE triage_key = ? AND (process_key IS NULL OR process_key = ?)`,
+    [...entries.map(([, v]) => v ?? null), triageKey, owner],
+  );
+  return res.changed > 0;
+}
+
+/** True when `owner` (if given) still owns the run — checked before an irreversible GitHub post. */
+function ownsRun(row: TriageRunRow, owner: string | undefined): boolean {
+  return owner === undefined || row.process_key === null || row.process_key === owner;
+}
+
 /** pr.triage-fetch: read the issue and its comments into the decision state; marks the run
  *  `triaging` (also on a re-triage after the author replied). */
-export async function fetchTriageState(data: DataLayer, github: TriageGithub, triageKey: string, at: Date = new Date()): Promise<string> {
+export async function fetchTriageState(data: DataLayer, github: TriageGithub, triageKey: string, at: Date = new Date(), owner?: string): Promise<string> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
   const issue = await github.issue(row.repo, row.issue_number);
@@ -399,7 +424,7 @@ export async function fetchTriageState(data: DataLayer, github: TriageGithub, tr
   // Re-entry after an answered request: count the reply and retire that request, so the next request
   // in this run carries a fresh step marker (never adopting the answered one).
   const answered = row.info_requested_at !== null || row.request_comment_id !== null;
-  await triageRuns(data).update(triageKey, {
+  await fencedTriageUpdate(data, triageKey, owner, {
     status: "triaging",
     ...(answered ? { reply_count: (row.reply_count ?? 0) + 1, info_requested_at: null, request_url: null, request_comment_id: null } : {}),
     title: issue.title ?? row.title,
@@ -421,16 +446,15 @@ export async function recordVerdict(
   triageKey: string,
   verdict: { complete: unknown; missing: unknown; summary: unknown },
   at: Date = new Date(),
+  owner?: string,
 ): Promise<boolean> {
   const complete = isComplete(verdict.complete);
-  if (await triageRuns(data).get(triageKey)) {
-    await triageRuns(data).update(triageKey, {
-      status: complete ? "recording" : "triaging",
-      missing: complete ? null : str(verdict.missing),
-      summary: str(verdict.summary),
-      updated_at: at.toISOString(),
-    });
-  }
+  await fencedTriageUpdate(data, triageKey, owner, {
+    status: complete ? "recording" : "triaging",
+    missing: complete ? null : str(verdict.missing),
+    summary: str(verdict.summary),
+    updated_at: at.toISOString(),
+  });
   return complete;
 }
 
@@ -456,13 +480,15 @@ export async function requestInfo(
   decision: unknown = null,
   at: Date = new Date(),
   stepKey?: string,
+  owner?: string,
 ): Promise<void> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
+  if (!ownsRun(row, owner)) return; // superseded run: never post on the replacement's behalf
   const marker = triageStepMarker("request", stepKey ?? `${row.process_key ?? "none"}:${row.reply_count ?? 0}`);
   const prior = ((await github.listComments(row.repo, row.issue_number)) ?? []).find((c) => c.body.includes(marker));
   if (prior) {
-    await triageRuns(data).update(triageKey, {
+    await fencedTriageUpdate(data, triageKey, owner, {
       status: "awaiting_author",
       info_requested_at: prior.createdAt,
       request_comment_id: prior.id,
@@ -475,7 +501,7 @@ export async function requestInfo(
   const asks = missingFromDecision(decision) ?? str(missing) ?? row.missing;
   const url = await github.comment(row.repo, row.issue_number, `${marker}\n${requestInfoComment(author, asks)}`);
   const requestedAt = at.toISOString();
-  await triageRuns(data).update(triageKey, {
+  await fencedTriageUpdate(data, triageKey, owner, {
     status: "awaiting_author",
     issue_author: author ?? row.issue_author,
     info_requested_at: requestedAt,
@@ -487,8 +513,8 @@ export async function requestInfo(
 }
 
 /** pr.triage-status: set a terminal status (`stale` / `failed`). */
-export async function setTriageStatus(data: DataLayer, triageKey: string, status: string, at: Date = new Date()): Promise<void> {
-  if (await triageRuns(data).get(triageKey)) await triageRuns(data).update(triageKey, { status, updated_at: at.toISOString() });
+export async function setTriageStatus(data: DataLayer, triageKey: string, status: string, at: Date = new Date(), owner?: string): Promise<void> {
+  await fencedTriageUpdate(data, triageKey, owner, { status, updated_at: at.toISOString() });
 }
 
 /** pr.triage-video: persist the video agent's result and park on the human review. Also records the
@@ -498,10 +524,11 @@ export async function recordVideo(
   triageKey: string,
   result: { videoUrl: unknown; videoSummary: unknown; feedback?: unknown },
   at: Date = new Date(),
+  owner?: string,
 ): Promise<void> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) return;
-  await triageRuns(data).update(triageKey, {
+  await fencedTriageUpdate(data, triageKey, owner, {
     status: "awaiting_review",
     video_url: str(result.videoUrl),
     video_summary: str(result.videoSummary),
@@ -519,9 +546,10 @@ export function postVideoComment(videoUrl: string | null, summary: string | null
 
 /** pr.triage-post: post the approved video to the issue. Idempotent: a retried job whose first
  *  attempt already posted (URL recorded) does not post twice. */
-export async function postVideo(data: DataLayer, github: TriageGithub, triageKey: string, at: Date = new Date(), stepKey?: string): Promise<string | null> {
+export async function postVideo(data: DataLayer, github: TriageGithub, triageKey: string, at: Date = new Date(), stepKey?: string, owner?: string): Promise<string | null> {
   const row = await triageRuns(data).get(triageKey);
   if (!row) throw new Error(`no triage run ${triageKey}`);
+  if (!ownsRun(row, owner)) return null; // superseded run: never post on the replacement's behalf
   if (row.posted_url) return row.posted_url;
   // Same per-step marker as the info request: a retry after a lost response adopts the comment.
   const marker = triageStepMarker("video", stepKey ?? `${row.process_key ?? "none"}:${row.video_attempts ?? 0}`);
@@ -529,7 +557,7 @@ export async function postVideo(data: DataLayer, github: TriageGithub, triageKey
   const url = prior
     ? `https://github.com/${row.repo}/issues/${row.issue_number}#issuecomment-${prior.id}`
     : await github.comment(row.repo, row.issue_number, `${marker}\n${postVideoComment(row.video_url, row.video_summary)}`);
-  await triageRuns(data).update(triageKey, { status: "posted", posted_url: url, updated_at: at.toISOString() });
+  await fencedTriageUpdate(data, triageKey, owner, { status: "posted", posted_url: url, updated_at: at.toISOString() });
   return url;
 }
 

@@ -6,7 +6,8 @@ import { recordVerdict } from "../../app/triage.ts";
 const handler: AppJobHandler<Record<string, unknown>, { triageComplete: boolean }> = async (job, app) => {
   const v = job.variables;
   const triageKey = String(v.triageKey ?? "");
-  const triageComplete = await recordVerdict(app.data, triageKey, { complete: v.complete, missing: v.missing, summary: v.summary });
+  const owner = job.processInstanceKey != null ? String(job.processInstanceKey) : undefined;
+  const triageComplete = await recordVerdict(app.data, triageKey, { complete: v.complete, missing: v.missing, summary: v.summary }, new Date(), owner);
   app.log.info("triage verdict", { triageKey, triageComplete });
   return { triageComplete };
 };

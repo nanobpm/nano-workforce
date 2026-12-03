@@ -5,7 +5,8 @@ import { currentTriageGithub, requestInfo } from "../../app/triage.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
   const triageKey = String(job.variables.triageKey ?? "");
-  await requestInfo(app.data, currentTriageGithub(), triageKey, job.variables.missing, job.variables.decision, new Date(), job.jobKey);
+  const owner = job.processInstanceKey != null ? String(job.processInstanceKey) : undefined;
+  await requestInfo(app.data, currentTriageGithub(), triageKey, job.variables.missing, job.variables.decision, new Date(), job.jobKey, owner);
   app.log.info("triage info requested", { triageKey });
   return {};
 };
