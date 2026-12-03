@@ -683,3 +683,25 @@ test("triageJobOwner: fails closed on a job with no run id", () => {
   }
   assert(threw, "no run id → throw");
 });
+
+test("startTriage: a start superseded while createInstance is in flight never overwrites the new run (late process_key / failed writes are fenced)", async () => {
+  for (const outcome of ["resolve", "reject"] as const) {
+    const { app, stub } = await boot();
+    const slow: typeof app.engine = Object.create(app.engine);
+    slow.createInstance = async (req) => {
+      // Re-claim the row as a second run while this start's createInstance is still in flight.
+      await triageRuns(app.db).update(ISSUE, { status: "stale" });
+      await startTriage({ data: app.db, engine: app.engine, github: stub.github }, ISSUE);
+      if (outcome === "reject") throw new Error("engine down");
+      return app.engine.createInstance(req);
+    };
+    const first = startTriage({ data: app.db, engine: slow, github: stub.github }, ISSUE);
+    if (outcome === "reject") await assertRejects(() => first);
+    else await first;
+    const row = await triageRuns(app.db).get(ISSUE);
+    assertEquals(row?.status, "triaging", `${outcome}: the new run is not marked failed`);
+    const second = row?.process_key;
+    assert(second, `${outcome}: the new run keeps its process_key`);
+    if (outcome === "resolve") assert((await first).processInstanceKey !== second, "the stale start did not overwrite process_key");
+  }
+});

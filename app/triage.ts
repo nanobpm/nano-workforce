@@ -250,7 +250,6 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
   const parsed = parseTriageIssue(issueRef);
   if (!parsed) throw new TriageInputError("could not parse issue (use owner/repo#123 or an issue URL)");
   const triageKey = parsed.triageKey;
-  const table = triageRuns(deps.data);
   const existing = await triageTracking(deps.data).get(triageKey);
   // Admission reads the DERIVED status: a run cancelled out-of-band keeps its transient base status
   // but derives `abandoned`, and must be restartable.
@@ -293,14 +292,18 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
       [runId, at, triageKey, existing.status, existing.updated_at, existing.process_key],
     );
     if (claimed.changed === 0) throw new TriageAlreadyRunningError(triageKey);
-    await table.update(triageKey, fresh);
+    // Every write after the claim is fenced on this start's run id: a start superseded by a re-claim
+    // (cancel + restart) while it awaited GitHub/the engine must never touch the new run's row.
+    if (!(await fencedTriageUpdate(deps.data, triageKey, runId, fresh))) throw new TriageAlreadyRunningError(triageKey);
   } else {
     const claimed = await db.exec(
       "INSERT OR IGNORE INTO triage_runs (triage_key, repo, issue_number, issue_url, status, run_id, created_at, updated_at) VALUES (?, ?, ?, ?, 'triaging', ?, ?, ?)",
       [triageKey, parsed.repo, parsed.number, parsed.url, runId, at, at],
     );
     if (claimed.changed === 0) throw new TriageAlreadyRunningError(triageKey);
-    await table.update(triageKey, fresh);
+    // Every write after the claim is fenced on this start's run id: a start superseded by a re-claim
+    // (cancel + restart) while it awaited GitHub/the engine must never touch the new run's row.
+    if (!(await fencedTriageUpdate(deps.data, triageKey, runId, fresh))) throw new TriageAlreadyRunningError(triageKey);
   }
   let base: string | null = null;
   try {
@@ -329,11 +332,11 @@ export async function startTriage(deps: StartTriageDeps, issueRef: string, opts:
   } catch (err) {
     // Release the claim: a `triaging` row with no instance would 409 every later start and no
     // tracker could ever terminate it. `failed` is terminal, so the issue can simply be re-started.
-    await table.update(triageKey, { status: "failed", summary: `could not start the triage process: ${err instanceof Error ? err.message : String(err)}`, updated_at: at });
+    await fencedTriageUpdate(deps.data, triageKey, runId, { status: "failed", summary: `could not start the triage process: ${err instanceof Error ? err.message : String(err)}`, updated_at: at });
     throw err;
   }
   const processInstanceKey = created.processInstanceKey;
-  await table.update(triageKey, { process_key: String(processInstanceKey) });
+  await fencedTriageUpdate(deps.data, triageKey, runId, { process_key: String(processInstanceKey) });
   return { triageKey, processInstanceKey: String(processInstanceKey), status: "triaging" };
 }
 
