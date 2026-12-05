@@ -25,11 +25,32 @@ export function isMergifyBot(login: string): boolean {
   return /^mergify(\[bot\])?$/i.test(login.trim());
 }
 
-// Mergify's reply to a `queue` command: a 🛑 / "cancelled" / "failed" / "not allowed" / "dequeued"
-// reply means the command did NOT enqueue the PR; "queue requested" / "queued" / "waiting for" /
-// "merged" mean it did.
-const REJECTED = /🛑|cancel+ed|\bfailed\b|not allowed|\berror\b|"state":\s*"dequeued"|has been dequeued/i;
-const CONFIRMED = /queue requested|"state":\s*"(queued|waiting|merged|running|checks)|\bqueued\b|waiting for|merged/i;
+// Mergify's reply to a `queue` command. Its status comments embed the queue conditions — check
+// NAMES like `check-success = error handling` — so the WHOLE body must never be prose-matched (a
+// successful enqueue would read as `rejected`). Classify from (1) the structured queue `"state"`
+// when present, else (2) only the command-result headline (the first line of prose).
+const REJECTED_STATES = /^(dequeued|cancel+ed|failed|error)$/i;
+const CONFIRMED_STATES = /^(queued|waiting.*|merged|running|checks.*|pending)$/i;
+const REJECTED = /🛑|cancel+ed|\bfailed\b|not allowed|\berror\b|has been dequeued/i;
+const CONFIRMED = /queue requested|\bqueued\b|waiting for|merged/i;
+
+/** Pure: the verdict carried by ONE Mergify comment body, or `null` when it is not decisive. */
+export function classifyMergifyReply(body: string): "confirmed" | "rejected" | null {
+  const state = /"state"\s*:\s*"([^"]*)"/i.exec(body)?.[1];
+  if (state !== undefined) {
+    if (REJECTED_STATES.test(state)) return "rejected";
+    if (CONFIRMED_STATES.test(state)) return "confirmed";
+  }
+  const headline =
+    body
+      .replace(/<!--[\s\S]*?-->/g, "\n")
+      .split("\n")
+      .map((l) => l.replace(/^[#>\s]+/, "").trim())
+      .find((l) => l !== "") ?? "";
+  if (REJECTED.test(headline)) return "rejected";
+  if (CONFIRMED.test(headline)) return "confirmed";
+  return null;
+}
 
 function excerpt(body: string): string {
   return body.replace(/<!--[\s\S]*?-->/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
@@ -44,8 +65,8 @@ export function classifyMergifyEnqueue(comments: readonly IssueComment[], posted
     .filter((c) => isMergifyBot(c.login) && Number.isFinite(Date.parse(c.createdAt)) && Date.parse(c.createdAt) >= since)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id);
   for (const c of replies) {
-    if (REJECTED.test(c.body)) return { kind: "rejected", detail: excerpt(c.body) };
-    if (CONFIRMED.test(c.body)) return { kind: "confirmed", detail: excerpt(c.body) };
+    const v = classifyMergifyReply(c.body);
+    if (v !== null) return { kind: v, detail: excerpt(c.body) };
   }
   return { kind: "pending" };
 }

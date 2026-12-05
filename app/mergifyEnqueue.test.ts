@@ -46,3 +46,12 @@ test("awaitMergifyEnqueue: the deadline bounds a slow comment read (escalates on
   assertEquals(u.kind, "unconfirmed");
   assertEquals(Date.now() - started < 1000, true);
 });
+
+test("classifyMergifyEnqueue #1165: check NAMES in a successful status never read as a rejection", () => {
+  const body = 'Queue requested\n\n- [X] `check-success = error handling`\n- [X] `check-success = failed-build-guard`';
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", body, "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
+  const structured = '<!-- {"state": "queued"} -->\n### Waiting\n- `check-success = error handling`';
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", structured, "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
+  const dequeued = '<!-- {"state": "dequeued"} -->\nThe pull request has been dequeued';
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", dequeued, "2026-12-05T06:27:57Z")], posted).kind, "rejected");
+});

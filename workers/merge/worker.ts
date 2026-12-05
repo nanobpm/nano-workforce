@@ -404,7 +404,9 @@ export function makeHandler(deps: {
       const priorEnqueue = [...prior]
         .filter(
           (r) =>
-            String(r.outcome ?? "") === "queued" &&
+            // `enqueue-posted` is written BEFORE confirmation, so an attempt whose reply arrived only
+            // after the confirm bound (row then `blocked`) is still reconciled before re-posting.
+            ["queued", "enqueue-posted"].includes(String(r.outcome ?? "")) &&
             String(r.method ?? "") === "queue-comment" &&
             // Only a row that actually POSTED the command anchors the reply window: an
             // `already enqueued` replay row carries a later `at` that would exclude the original
@@ -423,7 +425,11 @@ export function makeHandler(deps: {
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
       const headAfterLookup =
         priorEnqueue !== undefined ? await readHeadSha(repo, prNumber).catch(() => null) : headNow;
-      if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
+      if (priorEnqueue !== undefined && priorComments === null) {
+        // A prior same-head enqueue exists but its replies are unreadable: never re-post blind.
+        outcome = "retry";
+        detail = `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`;
+      } else if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
         outcome = "retry";
         detail =
           headAfterLookup === null
@@ -435,6 +441,16 @@ export function makeHandler(deps: {
       } else {
         const postedAt = new Date().toISOString();
         const ok = await enqueueViaComment(repo, prNumber, token, comment);
+        if (ok) {
+          // Persist the attempt (head + post time) independently of the confirmation outcome.
+          await app.data.table("merges", "id").insert({
+            pr_key: prKey,
+            outcome: "enqueue-posted",
+            method: "queue-comment",
+            detail: `posted "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+            at: postedAt,
+          });
+        }
         if (!ok) {
           outcome = "blocked";
           detail = `failed to post enqueue comment "${comment}"`;

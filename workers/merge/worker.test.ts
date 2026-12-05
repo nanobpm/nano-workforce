@@ -188,7 +188,7 @@ test("pr.merge #1165: an enqueue Mergify never acknowledges escalates now with t
     )) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(/did not acknowledge the enqueue command/.test(String(out.question)), true);
-    assertEquals(stores.merges[0].outcome, "blocked");
+    assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-posted", "blocked"]);
     assertEquals(stores.pull_requests.find((r) => r.pr_key === "acme/widgets#7")?.status === "queued", false);
   });
 });
@@ -293,9 +293,8 @@ test("pr.merge routes a mergify-queue repo through the queued branch (enqueue co
       assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
 
       // Audit row records the queue-comment land, and the PR row is flipped to `queued`.
-      assertEquals(stores.merges.length, 1);
-      assertEquals(stores.merges[0].outcome, "queued");
-      assertEquals(stores.merges[0].method, "queue-comment");
+      assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-posted", "queued"]);
+      assertEquals(stores.merges[1].method, "queue-comment");
       assertEquals(stores.pull_requests.find((r) => r.pr_key === "acme/widgets#7")?.status, "queued");
     },
   );
@@ -897,5 +896,42 @@ test("pr.merge #1037: a verified acceptance for this head survives a landing ret
     });
     const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
+  });
+});
+
+test("pr.merge #1165: a prior same-head enqueue whose replies cannot be read retries without re-posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    let fail = false;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        if (fail) throw new Error("transport down");
+        return [mergifyReply("Queue requested")];
+      },
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    });
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    fail = true;
+    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: an enqueue acknowledged only after the confirm bound is reconciled, not re-posted", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let replies: any[] = [];
+    const h = mergifyHandler(() => replies);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals((await h(job, app)).mergeStatus, "blocked");
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), true);
+    replies = [mergifyReply("Queue requested")]; // the late acknowledgement
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
   });
 });
