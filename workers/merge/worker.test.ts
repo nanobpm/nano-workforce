@@ -277,6 +277,42 @@ test("pr.merge #1165: a push during the prior-enqueue comment lookup retries ins
   });
 });
 
+test("pr.merge #1165: a push landing while the write-ahead row is reserved retries and never posts for the new head", async () => {
+  for (const moved of ["fffffff0000000", null] as const) {
+    await withGithub(mergifyRoutes, async (calls) => {
+      const { app, stores } = fakeApp();
+      let head: string | null = "abcdef1234567";
+      const table = app.data.table.bind(app.data);
+      (app.data as any).table = (name: string, key: string) => {
+        const t = table(name, key);
+        if (name !== "merges") return t;
+        return {
+          ...t,
+          insert: async (row: any) => {
+            const id = await t.insert(row);
+            if (row.outcome === "enqueue-posted") head = moved; // push (or unreadable head) mid-insert
+            return id;
+          },
+        };
+      };
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => {
+          if (head === null) throw new Error("unreadable");
+          return head;
+        },
+        readComments: async () => [mergifyReply("Queue requested")],
+        enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      });
+      const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+      assertEquals(await h(job, app), { mergeStatus: "retry" });
+      const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+      assertEquals(posts.length, 0);
+      assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
+    });
+  }
+});
+
 test("pr.merge routes a mergify-queue repo through the queued branch (enqueue comment, status=queued)", async () => {
   // AGENTS.md publishes a mergify-queue land protocol, so the worker enqueues via a comment rather
   // than issuing a direct merge; the queued arm of `matchTags` marks the PR `queued` and returns.

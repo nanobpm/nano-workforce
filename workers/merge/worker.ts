@@ -500,47 +500,66 @@ export function makeHandler(deps: {
         // fails or the worker dies, a retry still finds this row and reconciles Mergify's reply
         // (text-anchored from `postedAt`) instead of posting a duplicate queue command.
         const enqueueRowId = await app.data.table("merges", "id").insert(enqueueRow(""));
-        const posted = await enqueueViaComment(repo, prNumber, token, comment);
-        const ok = posted !== null;
-        if (posted !== null && posted.id !== null) {
-          // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
-          // non-fatal — the row still anchors the reply by text from `postedAt`.
-          await app.data
-            .table("merges", "id")
-            .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
-            .catch(() => undefined);
-        }
-        if (!ok) {
-          // Correct the write-ahead row: the command was never posted, so it must neither audit as
-          // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
+        // The reservation write can be slow: re-read the head AFTER it and immediately before the
+        // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
+        // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
+        const headBeforePost = await readHeadSha(repo, prNumber).catch(() => null);
+        if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
           await app.data
             .table("merges", "id")
             .update(Number(enqueueRowId), {
-              outcome: "enqueue-failed",
-              detail: `post failed: "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+              outcome: "enqueue-abandoned",
+              detail: `not posted: head ${headBeforePost === null ? "unreadable" : `moved to ${headBeforePost}`} after reserving "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
             })
             .catch(() => undefined);
-          outcome = "blocked";
-          detail = `failed to post enqueue comment "${comment}"`;
+          outcome = "retry";
+          detail =
+            headBeforePost === null
+              ? `head could not be re-read before posting the enqueue command; re-verifying before enqueue`
+              : `head moved from ${verifiedHead} to ${headBeforePost} before posting the enqueue command; re-verifying before enqueue`;
         } else {
-          // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
-          // with the specific reason now rather than after the 1 h landing timeout.
-          const v = await awaitMergifyEnqueue({
-            readComments: () => readComments(repo, prNumber),
-            postedAt,
-            command: comment,
-            commandId: posted?.id ?? null,
-            ...deps.enqueueConfirm,
-          });
-          if (v.kind === "confirmed") {
-            outcome = "queued";
-            detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-          } else {
+          const posted = await enqueueViaComment(repo, prNumber, token, comment);
+          const ok = posted !== null;
+          if (posted !== null && posted.id !== null) {
+            // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
+            // non-fatal — the row still anchors the reply by text from `postedAt`.
+            await app.data
+              .table("merges", "id")
+              .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
+              .catch(() => undefined);
+          }
+          if (!ok) {
+            // Correct the write-ahead row: the command was never posted, so it must neither audit as
+            // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
+            await app.data
+              .table("merges", "id")
+              .update(Number(enqueueRowId), {
+                outcome: "enqueue-failed",
+                detail: `post failed: "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+              })
+              .catch(() => undefined);
             outcome = "blocked";
-            detail =
-              v.kind === "rejected"
-                ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+            detail = `failed to post enqueue comment "${comment}"`;
+          } else {
+            // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
+            // with the specific reason now rather than after the 1 h landing timeout.
+            const v = await awaitMergifyEnqueue({
+              readComments: () => readComments(repo, prNumber),
+              postedAt,
+              command: comment,
+              commandId: posted?.id ?? null,
+              ...deps.enqueueConfirm,
+            });
+            if (v.kind === "confirmed") {
+              outcome = "queued";
+              detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+            } else {
+              outcome = "blocked";
+              detail =
+                v.kind === "rejected"
+                  ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
+                  : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+            }
           }
         }
       }
