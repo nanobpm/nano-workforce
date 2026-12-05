@@ -163,7 +163,8 @@
     },
     {
       "taskType": "pr.merge",
-      "handler": "workers/merge/worker.ts"
+      "handler": "workers/merge/worker.ts",
+      "timeoutMs": 600000
     },
     {
       "taskType": "pr.request-review",

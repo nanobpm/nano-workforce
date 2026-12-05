@@ -1,0 +1,100 @@
+import { test } from "node:test";
+import { assertEquals } from "../test/assert.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply } from "./mergifyEnqueue.ts";
+
+const posted = "2026-12-05T06:27:47Z";
+const c = (login: string, body: string, createdAt: string, id = 1) => ({ id, login, body, association: "NONE", createdAt });
+
+test("classifyMergifyEnqueue: no Mergify reply after the post is pending", () => {
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", "Queue requested", "2026-12-05T04:45:54Z")], posted).kind, "pending");
+  assertEquals(classifyMergifyEnqueue([c("jwulf", "@mergifyio queue", "2026-12-05T06:27:47Z")], posted).kind, "pending");
+});
+
+test("classifyMergifyEnqueue: confirmed / rejected replies (newest wins)", () => {
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", "Queue requested — status below", "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", "### 🛑 Queue command cancelled", "2026-12-05T06:28:00Z")], posted).kind, "rejected");
+  assertEquals(
+    classifyMergifyEnqueue(
+      [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:57Z", 1), c("mergify[bot]", "🛑 The queue request has been cancelled", "2026-12-05T06:30:00Z", 2)],
+      posted,
+    ).kind,
+    "rejected",
+  );
+});
+
+test("awaitMergifyEnqueue: polls until a reply, and reports unconfirmed on timeout", async () => {
+  let n = 0;
+  const v = await awaitMergifyEnqueue({
+    postedAt: posted,
+    readComments: async () => (++n < 3 ? [] : [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:57Z")]),
+    timeoutMs: 1000,
+    pollMs: 1,
+  });
+  assertEquals(v.kind, "confirmed");
+  const u = await awaitMergifyEnqueue({ postedAt: posted, readComments: async () => null, timeoutMs: 5, pollMs: 1 });
+  assertEquals(u.kind, "unconfirmed");
+});
+
+test("awaitMergifyEnqueue: the deadline bounds a slow comment read (escalates on time)", async () => {
+  const started = Date.now();
+  const u = await awaitMergifyEnqueue({
+    postedAt: posted,
+    readComments: () => new Promise(() => {}), // never resolves
+    timeoutMs: 50,
+    pollMs: 1,
+  });
+  assertEquals(u.kind, "unconfirmed");
+  assertEquals(Date.now() - started < 1000, true);
+});
+
+test("classifyMergifyEnqueue #1165: check NAMES in a successful status never read as a rejection", () => {
+  const body = 'Queue requested\n\n- [X] `check-success = error handling`\n- [X] `check-success = failed-build-guard`';
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", body, "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
+  const structured = '<!-- {"state": "queued"} -->\n### Waiting\n- `check-success = error handling`';
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", structured, "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
+  const dequeued = '<!-- {"state": "dequeued"} -->\nThe pull request has been dequeued';
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", dequeued, "2026-12-05T06:27:57Z")], posted).kind, "rejected");
+});
+
+test("classifyMergifyReply #1165: a quoted command echo is never the result headline", () => {
+  // Mergify's real cancellation reply (nano-bpm#2507) starts with a `> \`queue\`` echo.
+  const cancelled =
+    "> `queue`\n\n#### 🛑 The queue request has been cancelled: new commits were pushed\n\n<details>\n\n@jwulf pushed after `queue` was requested.\n\n</details>\n";
+  assertEquals(classifyMergifyReply(cancelled), "rejected");
+  assertEquals(classifyMergifyReply("> `queue`\n\n## Queue requested\n"), "confirmed");
+  assertEquals(classifyMergifyReply("> `queue`\n"), null);
+});
+
+test("classifyMergifyEnqueue #1165: a prior command's reply inside the skew window never answers the new command", () => {
+  // Old reply (id 10) lands in the same second as the new post; the new command is id 11.
+  const comments = [
+    c("jwulf", "@mergifyio queue", "2026-12-05T06:27:46Z", 9),
+    c("mergify[bot]", "### 🛑 Queue command cancelled", "2026-12-05T06:27:47Z", 10),
+    c("jwulf", "@mergifyio queue", "2026-12-05T06:27:47Z", 11),
+  ];
+  assertEquals(classifyMergifyEnqueue(comments, posted, "@mergifyio queue").kind, "pending");
+  const confirmed = [...comments, c("mergify[bot]", "Queue requested", "2026-12-05T06:27:48Z", 12)];
+  assertEquals(classifyMergifyEnqueue(confirmed, posted, "@mergifyio queue").kind, "confirmed");
+  // A confirmation for the old command never confirms the new one either.
+  const oldOk = [comments[0], c("mergify[bot]", "Queue requested", "2026-12-05T06:27:47Z", 10), comments[2]];
+  assertEquals(classifyMergifyEnqueue(oldOk, posted, "@mergifyio queue").kind, "pending");
+});
+
+test("classifyMergifyEnqueue #1165: the saved command id anchors replies, so a LATER identical command never hides our confirmation", () => {
+  const comments = [
+    c("jwulf", "@mergifyio queue", "2026-12-05T06:27:47Z", 100),
+    c("mergify[bot]", "Queue requested", "2026-12-05T06:27:50Z", 101),
+    c("maintainer", "@mergifyio queue", "2026-12-05T06:30:00Z", 102),
+  ];
+  // Text-only anchoring picks #102 and loses #101 (the defect); the saved id keeps it.
+  assertEquals(classifyMergifyEnqueue(comments, posted, "@mergifyio queue", 100).kind, "confirmed");
+});
+
+test("an unposted command (no saved id, no matching command comment) is never confirmed by an older ack", () => {
+  const posted = "2026-12-05T06:27:56Z";
+  // A prior attempt's ack lands inside the skew window, but OUR command was never posted (crash after
+  // the write-ahead reservation): without an anchor it must stay pending, not confirm.
+  const stale = [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:56Z")];
+  assertEquals(classifyMergifyEnqueue(stale, posted, "@mergifyio queue").kind, "pending");
+  assertEquals(classifyMergifyEnqueue(stale, posted, "@mergifyio queue", null).kind, "pending");
+});

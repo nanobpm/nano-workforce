@@ -2744,17 +2744,20 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
-): Promise<boolean> {
+): Promise<{ id: number | null } | null> {
+  // Returns the posted comment's id (null when the transport answered without a readable one), or
+  // `null` when the post failed. The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
     try {
-      await runGh(["pr", "comment", n, "--repo", repo, "--body", comment]);
-      return true;
+      const out = await runGh(["api", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`, "--jq", ".id"]);
+      const id = Number(out.trim());
+      return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
     } catch {
-      return false;
+      return null;
     }
   }
-  if (!token) return false;
+  if (!token) return null;
   const r = await fetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
     method: "POST",
     headers: {
@@ -2764,7 +2767,10 @@ export async function enqueueViaComment(
     },
     body: JSON.stringify({ body: comment }),
   });
-  return r.ok;
+  if (!r.ok) return null;
+  const j: unknown = await r.json().catch(() => null);
+  const id = j !== null && typeof j === "object" && "id" in j ? Number(j.id) : Number.NaN;
+  return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
 }
 
 // ── Epic base-branch admission (ADR 0003, rule 2) ───────────────────────────

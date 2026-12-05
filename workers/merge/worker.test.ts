@@ -158,6 +158,161 @@ function withGithub(
   });
 }
 
+// Issue #1165: a mergify-queue enqueue is only `queued` once Mergify ACKNOWLEDGES the command.
+function mergifyReply(body: string, at = new Date(Date.now() + 1000).toISOString()) {
+  return { id: 99, body, login: "mergify[bot]", association: "NONE", createdAt: at };
+}
+function mergifyHandler(replies: () => any[]) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+    readHeadSha: async () => "abcdef1234567",
+    readComments: async () => replies(),
+    enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+  });
+}
+const MERGIFY_PROTOCOL =
+  "# repo\n\n```merge-protocol\n{ \"land\": { \"method\": \"mergify-queue\", \"comment\": \"@mergifyio queue\" } }\n```\n";
+function mergifyRoutes(url: string): Response | null {
+  if (/\/contents\/AGENTS\.md$/.test(url)) return new Response(MERGIFY_PROTOCOL);
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+  if (/\/issues\/\d+\/comments$/.test(url)) return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+  return null;
+}
+
+test("pr.merge #1165: an enqueue Mergify never acknowledges escalates now with that reason (not after the landing timeout)", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const out = (await mergifyHandler(() => [])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/did not acknowledge the enqueue command/.test(String(out.question)), true);
+    assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-posted", "blocked"]);
+    assertEquals(stores.pull_requests.find((r) => r.pr_key === "acme/widgets#7")?.status === "queued", false);
+  });
+});
+
+test("pr.merge #1165: an enqueue Mergify cancels escalates with Mergify's reason", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await mergifyHandler(() => [mergifyReply("### 🛑 Queue command cancelled")])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/Mergify rejected the enqueue command/.test(String(out.question)), true);
+  });
+});
+
+test("pr.merge #1165: an enqueue already confirmed for this head is not re-posted", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const h = mergifyHandler(() => [mergifyReply("Queue requested")]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+    assertEquals(stores.merges.filter((r) => r.outcome === "queued").length, 2);
+  });
+});
+
+test("pr.merge #1165: a LATER identical command never hides the saved attempt's confirmation (no duplicate post)", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const dup = { id: 150, body: "@mergifyio queue", login: "maintainer", association: "MEMBER", createdAt: new Date(Date.now() + 2000).toISOString() };
+    const h = mergifyHandler(() => [mergifyReply("Queue requested"), dup]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    assertEquals(/comment-id=1\b/.test(String(stores.merges[0].detail)), true);
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: an `already enqueued` replay row never becomes the reply-window anchor (no re-post on a 3rd invocation)", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const replyAt = new Date(Date.now() + 1000).toISOString(); // FIXED reply timestamp
+    const h = mergifyHandler(() => [mergifyReply("Queue requested", replyAt)]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    // Advance the clock: the replay row is now well after Mergify's (fixed) reply.
+    for (const r of stores.merges) {
+      if (String(r.detail).startsWith("already enqueued")) r.at = new Date(Date.now() + 3_600_000).toISOString();
+    }
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: a push during the prior-enqueue comment lookup retries instead of enqueueing the new head", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    let head = "abcdef1234567";
+    let second = false;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => head,
+      readComments: async () => {
+        if (second) {
+          // second invocation's lookup: the prior enqueue was dequeued and a push lands mid-read
+          head = "fffffff0000000";
+          return [mergifyReply("### 🛑 has been dequeued", new Date(Date.now() + 2000).toISOString())];
+        }
+        return [mergifyReply("Queue requested")];
+      },
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    });
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    second = true;
+    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: a push landing while the write-ahead row is reserved retries and never posts for the new head", async () => {
+  for (const moved of ["fffffff0000000", null] as const) {
+    await withGithub(mergifyRoutes, async (calls) => {
+      const { app, stores } = fakeApp();
+      let head: string | null = "abcdef1234567";
+      const table = app.data.table.bind(app.data);
+      (app.data as any).table = (name: string, key: string) => {
+        const t = table(name, key);
+        if (name !== "merges") return t;
+        return {
+          ...t,
+          insert: async (row: any) => {
+            const id = await t.insert(row);
+            if (row.outcome === "enqueue-posted") head = moved; // push (or unreadable head) mid-insert
+            return id;
+          },
+        };
+      };
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => {
+          if (head === null) throw new Error("unreadable");
+          return head;
+        },
+        readComments: async () => [mergifyReply("Queue requested")],
+        enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      });
+      const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+      assertEquals(await h(job, app), { mergeStatus: "retry" });
+      const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+      assertEquals(posts.length, 0);
+      assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
+    });
+  }
+});
+
 test("pr.merge routes a mergify-queue repo through the queued branch (enqueue comment, status=queued)", async () => {
   // AGENTS.md publishes a mergify-queue land protocol, so the worker enqueues via a comment rather
   // than issuing a direct merge; the queued arm of `matchTags` marks the PR `queued` and returns.
@@ -172,7 +327,7 @@ test("pr.merge routes a mergify-queue repo through the queued branch (enqueue co
     },
     async (calls) => {
       const { app, stores } = fakeApp();
-      const out = (await reviewedHandler(
+      const out = (await mergifyHandler(() => [mergifyReply("Queue requested — the merge queue status continues below")])(
         { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
         app,
       )) as Record<string, unknown>;
@@ -188,9 +343,8 @@ test("pr.merge routes a mergify-queue repo through the queued branch (enqueue co
       assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
 
       // Audit row records the queue-comment land, and the PR row is flipped to `queued`.
-      assertEquals(stores.merges.length, 1);
-      assertEquals(stores.merges[0].outcome, "queued");
-      assertEquals(stores.merges[0].method, "queue-comment");
+      assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-posted", "queued"]);
+      assertEquals(stores.merges[1].method, "queue-comment");
       assertEquals(stores.pull_requests.find((r) => r.pr_key === "acme/widgets#7")?.status, "queued");
     },
   );
@@ -792,5 +946,169 @@ test("pr.merge #1037: a verified acceptance for this head survives a landing ret
     });
     const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
+  });
+});
+
+test("pr.merge #1165: a prior same-head enqueue whose replies cannot be read retries without re-posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    let fail = false;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        if (fail) throw new Error("transport down");
+        return [mergifyReply("Queue requested")];
+      },
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    });
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    fail = true;
+    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: an enqueue acknowledged only after the confirm bound is reconciled, not re-posted", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let replies: any[] = [];
+    const h = mergifyHandler(() => replies);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals((await h(job, app)).mergeStatus, "blocked");
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), true);
+    replies = [mergifyReply("Queue requested")]; // the late acknowledgement
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: an unreadable merge audit history retries without posting an enqueue (fail closed)", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    const table = app.data.table.bind(app.data);
+    app.data.table = (name: string, key: string) => {
+      const t = table(name, key);
+      return name === "merges" ? { ...t, find: () => Promise.reject(new Error("db down")) } : t;
+    };
+    const out = (await mergifyHandler(() => [mergifyReply("Queue requested")])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 0);
+  });
+});
+
+test("pr.merge #1165: the enqueue attempt is persisted BEFORE the command is posted (no duplicate on a crash after posting)", async () => {
+  const { app, stores } = fakeApp();
+  let rowsAtPost: unknown[] | null = null;
+  await withGithub(
+    (url) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && rowsAtPost === null) {
+        rowsAtPost = stores.merges.map((r) => r.outcome);
+      }
+      return mergifyRoutes(url);
+    },
+    async () => {
+      await mergifyHandler(() => [])(
+        { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+        app,
+      );
+    },
+  );
+  assertEquals(rowsAtPost, ["enqueue-posted"]);
+  assertEquals(/comment-id=1\b/.test(String(stores.merges[0]?.detail)), true);
+});
+
+test("pr.merge #1165: a failed queue-command POST corrects the write-ahead row (never audits a post that did not happen)", async () => {
+  const routes = (url: string): Response | null =>
+    /\/issues\/\d+\/comments$/.test(url) ? new Response("boom", { status: 500 }) : mergifyRoutes(url);
+  await withGithub(routes, async () => {
+    const { app, stores } = fakeApp();
+    const out = (await mergifyHandler(() => [])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
+    assertEquals(stores.merges.some((r) => /^posted /.test(String(r.detail))), false);
+    assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-failed", "blocked"]);
+  });
+});
+
+test("pr.merge #1165: crash redelivery while the prior command's ack is still pending awaits it instead of re-posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    // First delivery posts the command, then "dies" before Mergify answers (modelled as no reply).
+    await mergifyHandler(() => [])(job, app);
+    // Redelivery within the confirm bound: Mergify's ack lands on the 2nd poll.
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => (++reads >= 2 ? [mergifyReply("Queue requested")] : []),
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+    });
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: a redelivery whose prior-reply lookup overruns the window retries without re-posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    await mergifyHandler(() => [])(job, app);
+    // Only 30ms of the window remains on a FIXED injected clock (no wall-clock skew can push the
+    // budget past the window); the lookup hangs forever.
+    const postedAt = Date.parse(String(stores.merges.find((r) => r.outcome === "enqueue-posted")?.at));
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: () => new Promise(() => {}),
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5, now: () => postedAt + 59_970 },
+    });
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: a replayed await is bounded by what is LEFT of the prior command's confirm window", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    await mergifyHandler(() => [])(job, app);
+    // Controlled clock shared by the replay decision and the confirm poll: the prior post is 59s
+    // old, so 1s of a 60s window remains; time advances only through the injected sleep.
+    const postedAt = Date.parse(String(stores.merges.find((r) => r.outcome === "enqueue-posted")?.at));
+    let fake = postedAt + 59_000;
+    let slept = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      enqueueConfirm: {
+        timeoutMs: 60_000,
+        pollMs: 250,
+        now: () => fake,
+        sleep: async (ms) => {
+          slept += ms;
+          fake += ms;
+        },
+      },
+    });
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    // Replayed (no re-post) and waited only the 1s remainder, never a fresh 60s window.
+    assertEquals(slept, 1_000);
   });
 });
