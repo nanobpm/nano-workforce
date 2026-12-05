@@ -476,6 +476,10 @@ export function makeHandler(deps: {
           command: comment,
           commandId: priorAnchorId,
           ...deps.enqueueConfirm,
+          // Replay waits only for what is LEFT of the original command's confirm bound, never a
+          // fresh full window: the deadline is anchored to the prior post, so a redelivery cannot
+          // stretch the confirmation (or the job lease) past the advertised bound.
+          timeoutMs: Math.max(0, priorAt + confirmBoundMs - Date.now()),
         });
         if (v.kind === "confirmed") {
           outcome = "queued";

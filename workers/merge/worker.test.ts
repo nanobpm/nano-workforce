@@ -1060,3 +1060,24 @@ test("pr.merge #1165: crash redelivery while the prior command's ack is still pe
     assertEquals(posts.length, 1);
   });
 });
+
+test("pr.merge #1165: a replayed await is bounded by what is LEFT of the prior command's confirm window", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    await mergifyHandler(() => [])(job, app);
+    // Age the prior post so only ~50ms of a 60s confirm window remains.
+    for (const r of stores.merges) if (r.outcome === "enqueue-posted") r.at = new Date(Date.now() - 59_950).toISOString();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+    });
+    const started = Date.now();
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    // A fresh full window would wait 60s; the remainder is ~50ms.
+    assertEquals(Date.now() - started < 5_000, true);
+  });
+});
