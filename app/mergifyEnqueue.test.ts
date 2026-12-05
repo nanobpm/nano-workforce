@@ -1,0 +1,36 @@
+import { test } from "node:test";
+import { assertEquals } from "../test/assert.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue } from "./mergifyEnqueue.ts";
+
+const posted = "2026-12-05T06:27:47Z";
+const c = (login: string, body: string, createdAt: string, id = 1) => ({ id, login, body, association: "NONE", createdAt });
+
+test("classifyMergifyEnqueue: no Mergify reply after the post is pending", () => {
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", "Queue requested", "2026-12-05T04:45:54Z")], posted).kind, "pending");
+  assertEquals(classifyMergifyEnqueue([c("jwulf", "@mergifyio queue", "2026-12-05T06:27:47Z")], posted).kind, "pending");
+});
+
+test("classifyMergifyEnqueue: confirmed / rejected replies (newest wins)", () => {
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", "Queue requested — status below", "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
+  assertEquals(classifyMergifyEnqueue([c("mergify[bot]", "### 🛑 Queue command cancelled", "2026-12-05T06:28:00Z")], posted).kind, "rejected");
+  assertEquals(
+    classifyMergifyEnqueue(
+      [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:57Z", 1), c("mergify[bot]", "🛑 The queue request has been cancelled", "2026-12-05T06:30:00Z", 2)],
+      posted,
+    ).kind,
+    "rejected",
+  );
+});
+
+test("awaitMergifyEnqueue: polls until a reply, and reports unconfirmed on timeout", async () => {
+  let n = 0;
+  const v = await awaitMergifyEnqueue({
+    postedAt: posted,
+    readComments: async () => (++n < 3 ? [] : [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:57Z")]),
+    timeoutMs: 1000,
+    pollMs: 1,
+  });
+  assertEquals(v.kind, "confirmed");
+  const u = await awaitMergifyEnqueue({ postedAt: posted, readComments: async () => null, timeoutMs: 5, pollMs: 1 });
+  assertEquals(u.kind, "unconfirmed");
+});

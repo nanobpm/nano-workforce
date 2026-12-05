@@ -1,0 +1,83 @@
+// Mergify enqueue CONFIRMATION (issue #1165). On a `mergify-queue` repo (e.g. nanobpm/nano-bpm,
+// auto-merge OFF, no rule auto-queues) the merge loop lands a PR by posting `@Mergifyio queue`. The
+// old path reported `queued` the moment the comment POST succeeded and parked on `wait-landed` — so
+// a command Mergify cancelled / rejected (or never answered) left the PR sitting CLEAN until the 1 h
+// landing timeout. This module is the ONE classifier of Mergify's reply to an enqueue command, plus
+// the bounded poll the merge worker runs right after posting: `confirmed` → park on the landing wait,
+// `rejected` / `unconfirmed` → escalate now with that specific reason.
+//
+// Pure apart from the injected reader/clock/sleep, so the whole matrix is unit-testable.
+
+import type { IssueComment } from "./issuePrLink.ts";
+
+/** How long the merge worker waits for Mergify to acknowledge an enqueue command before escalating. */
+export const MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS = 3 * 60_000;
+/** Poll cadence while waiting for the acknowledgement. */
+export const MERGIFY_ENQUEUE_CONFIRM_POLL_MS = 15_000;
+
+export type MergifyEnqueueVerdict =
+  | { kind: "confirmed"; detail: string }
+  | { kind: "rejected"; detail: string }
+  | { kind: "pending" };
+
+/** True for a comment authored by the Mergify app. */
+export function isMergifyBot(login: string): boolean {
+  return /^mergify(\[bot\])?$/i.test(login.trim());
+}
+
+// Mergify's reply to a `queue` command: a 🛑 / "cancelled" / "failed" / "not allowed" / "dequeued"
+// reply means the command did NOT enqueue the PR; "queue requested" / "queued" / "waiting for" /
+// "merged" mean it did.
+const REJECTED = /🛑|cancel+ed|\bfailed\b|not allowed|\berror\b|"state":\s*"dequeued"|has been dequeued/i;
+const CONFIRMED = /queue requested|"state":\s*"(queued|waiting|merged|running|checks)|\bqueued\b|waiting for|merged/i;
+
+function excerpt(body: string): string {
+  return body.replace(/<!--[\s\S]*?-->/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/** Pure: Mergify's verdict on an enqueue command posted at `postedAt` (ISO). Only Mergify comments
+ * created at/after the post are considered (GitHub timestamps are second-granular, so allow 1 s of
+ * skew); the NEWEST decisive reply wins. */
+export function classifyMergifyEnqueue(comments: readonly IssueComment[], postedAt: string): MergifyEnqueueVerdict {
+  const since = Date.parse(postedAt) - 1000;
+  const replies = comments
+    .filter((c) => isMergifyBot(c.login) && Number.isFinite(Date.parse(c.createdAt)) && Date.parse(c.createdAt) >= since)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id);
+  for (const c of replies) {
+    if (REJECTED.test(c.body)) return { kind: "rejected", detail: excerpt(c.body) };
+    if (CONFIRMED.test(c.body)) return { kind: "confirmed", detail: excerpt(c.body) };
+  }
+  return { kind: "pending" };
+}
+
+export interface AwaitEnqueueDeps {
+  readComments: () => Promise<IssueComment[] | null>;
+  postedAt: string;
+  timeoutMs?: number;
+  pollMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Poll Mergify's reply until it is decisive or the bound elapses. Returns `unconfirmed` (never
+ * `pending`) on timeout; an unreadable comment list just counts as "no reply yet". */
+export async function awaitMergifyEnqueue(
+  deps: AwaitEnqueueDeps,
+): Promise<{ kind: "confirmed" | "rejected" | "unconfirmed"; detail: string }> {
+  const timeoutMs = deps.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
+  const pollMs = deps.pollMs ?? MERGIFY_ENQUEUE_CONFIRM_POLL_MS;
+  const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    const comments = await deps.readComments().catch(() => null);
+    const v = comments === null ? { kind: "pending" as const } : classifyMergifyEnqueue(comments, deps.postedAt);
+    if (v.kind !== "pending") return v;
+    if (now() >= deadline) break;
+    await sleep(Math.max(0, Math.min(pollMs, deadline - now())));
+  }
+  return {
+    kind: "unconfirmed",
+    detail: `Mergify did not acknowledge the enqueue command within ${Math.round(timeoutMs / 1000)}s`,
+  };
+}

@@ -52,6 +52,7 @@ import {
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue } from "../../app/mergifyEnqueue.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import { abandonClosedPr, ensurePr, MERGE_ADMIN, MERGE_METHOD } from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -105,6 +106,8 @@ export function makeHandler(deps: {
   readHeadSha: HeadReader;
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
+  /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
+  enqueueConfirm?: { timeoutMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> };
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
   const readThreads = deps.readThreads ?? defaultReadThreads;
@@ -396,9 +399,51 @@ export function makeHandler(deps: {
           ? `head could not be re-read after the review backstop; re-verifying before enqueue`
           : `head moved from ${verifiedHead} to ${headNow} after the review backstop; re-verifying before enqueue`;
     } else {
-      const ok = await enqueueViaComment(repo, prNumber, token, comment);
-      outcome = ok ? "queued" : "blocked";
-      detail = ok ? `enqueued via "${comment}"` : `failed to post enqueue comment "${comment}"`;
+      // Idempotent per head SHA (issue #1165): an enqueue already posted AND confirmed for THIS head
+      // is not re-posted (a duplicate command would re-trigger Mergify for nothing).
+      const priorEnqueue = [...prior]
+        .filter(
+          (r) =>
+            String(r.outcome ?? "") === "queued" &&
+            String(r.method ?? "") === "queue-comment" &&
+            parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
+        )
+        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
+      const priorComments =
+        priorEnqueue !== undefined ? await readComments(repo, prNumber).catch(() => null) : null;
+      const alreadyQueued =
+        priorEnqueue !== undefined &&
+        priorComments !== null &&
+        classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? "")).kind === "confirmed";
+      if (alreadyQueued) {
+        outcome = "queued";
+        detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
+      } else {
+        const postedAt = new Date().toISOString();
+        const ok = await enqueueViaComment(repo, prNumber, token, comment);
+        if (!ok) {
+          outcome = "blocked";
+          detail = `failed to post enqueue comment "${comment}"`;
+        } else {
+          // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
+          // with the specific reason now rather than after the 1 h landing timeout.
+          const v = await awaitMergifyEnqueue({
+            readComments: () => readComments(repo, prNumber),
+            postedAt,
+            ...deps.enqueueConfirm,
+          });
+          if (v.kind === "confirmed") {
+            outcome = "queued";
+            detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+          } else {
+            outcome = "blocked";
+            detail =
+              v.kind === "rejected"
+                ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
+                : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+          }
+        }
+      }
     }
     auditMethod = "queue-comment";
   } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {

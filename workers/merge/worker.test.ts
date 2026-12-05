@@ -158,6 +158,66 @@ function withGithub(
   });
 }
 
+// Issue #1165: a mergify-queue enqueue is only `queued` once Mergify ACKNOWLEDGES the command.
+function mergifyReply(body: string, at = new Date(Date.now() + 1000).toISOString()) {
+  return { id: 99, body, login: "mergify[bot]", association: "NONE", createdAt: at };
+}
+function mergifyHandler(replies: () => any[]) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+    readHeadSha: async () => "abcdef1234567",
+    readComments: async () => replies(),
+    enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+  });
+}
+const MERGIFY_PROTOCOL =
+  "# repo\n\n```merge-protocol\n{ \"land\": { \"method\": \"mergify-queue\", \"comment\": \"@mergifyio queue\" } }\n```\n";
+function mergifyRoutes(url: string): Response | null {
+  if (/\/contents\/AGENTS\.md$/.test(url)) return new Response(MERGIFY_PROTOCOL);
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+  if (/\/issues\/\d+\/comments$/.test(url)) return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+  return null;
+}
+
+test("pr.merge #1165: an enqueue Mergify never acknowledges escalates now with that reason (not after the landing timeout)", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const out = (await mergifyHandler(() => [])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/did not acknowledge the enqueue command/.test(String(out.question)), true);
+    assertEquals(stores.merges[0].outcome, "blocked");
+    assertEquals(stores.pull_requests.find((r) => r.pr_key === "acme/widgets#7")?.status === "queued", false);
+  });
+});
+
+test("pr.merge #1165: an enqueue Mergify cancels escalates with Mergify's reason", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await mergifyHandler(() => [mergifyReply("### 🛑 Queue command cancelled")])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/Mergify rejected the enqueue command/.test(String(out.question)), true);
+  });
+});
+
+test("pr.merge #1165: an enqueue already confirmed for this head is not re-posted", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const h = mergifyHandler(() => [mergifyReply("Queue requested")]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+    assertEquals(stores.merges.filter((r) => r.outcome === "queued").length, 2);
+  });
+});
+
 test("pr.merge routes a mergify-queue repo through the queued branch (enqueue comment, status=queued)", async () => {
   // AGENTS.md publishes a mergify-queue land protocol, so the worker enqueues via a comment rather
   // than issuing a direct merge; the queued arm of `matchTags` marks the PR `queued` and returns.
@@ -172,7 +232,7 @@ test("pr.merge routes a mergify-queue repo through the queued branch (enqueue co
     },
     async (calls) => {
       const { app, stores } = fakeApp();
-      const out = (await reviewedHandler(
+      const out = (await mergifyHandler(() => [mergifyReply("Queue requested — the merge queue status continues below")])(
         { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
         app,
       )) as Record<string, unknown>;
