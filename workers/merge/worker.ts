@@ -430,7 +430,7 @@ export function makeHandler(deps: {
       const alreadyQueued =
         priorEnqueue !== undefined &&
         priorComments !== null &&
-        classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? "")).kind === "confirmed";
+        classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? ""), comment).kind === "confirmed";
       // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
       const headAfterLookup =
@@ -470,6 +470,7 @@ export function makeHandler(deps: {
           const v = await awaitMergifyEnqueue({
             readComments: () => readComments(repo, prNumber),
             postedAt,
+            command: comment,
             ...deps.enqueueConfirm,
           });
           if (v.kind === "confirmed") {

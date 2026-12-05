@@ -61,10 +61,25 @@ function excerpt(body: string): string {
 /** Pure: Mergify's verdict on an enqueue command posted at `postedAt` (ISO). Only Mergify comments
  * created at/after the post are considered (GitHub timestamps are second-granular, so allow 1 s of
  * skew); the NEWEST decisive reply wins. */
-export function classifyMergifyEnqueue(comments: readonly IssueComment[], postedAt: string): MergifyEnqueueVerdict {
+export function classifyMergifyEnqueue(
+  comments: readonly IssueComment[],
+  postedAt: string,
+  command?: string,
+): MergifyEnqueueVerdict {
   const since = Date.parse(postedAt) - 1000;
+  const inWindow = (c: IssueComment) => Number.isFinite(Date.parse(c.createdAt)) && Date.parse(c.createdAt) >= since;
+  // Anchor on OUR command comment's id when visible (GitHub comment ids are monotonic): the 1 s skew
+  // window alone would let a PRIOR command's reply posted in the same second confirm/reject this one.
+  const anchorId = command
+    ? Math.max(
+        -1,
+        ...comments
+          .filter((c) => !isMergifyBot(c.login) && c.body.trim() === command.trim() && inWindow(c))
+          .map((c) => c.id),
+      )
+    : -1;
   const replies = comments
-    .filter((c) => isMergifyBot(c.login) && Number.isFinite(Date.parse(c.createdAt)) && Date.parse(c.createdAt) >= since)
+    .filter((c) => isMergifyBot(c.login) && inWindow(c) && c.id > anchorId)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id);
   for (const c of replies) {
     const v = classifyMergifyReply(c.body);
@@ -76,6 +91,8 @@ export function classifyMergifyEnqueue(comments: readonly IssueComment[], posted
 export interface AwaitEnqueueDeps {
   readComments: () => Promise<IssueComment[] | null>;
   postedAt: string;
+  /** The posted command text; anchors replies to comments newer than it. */
+  command?: string;
   timeoutMs?: number;
   pollMs?: number;
   now?: () => number;
@@ -105,7 +122,7 @@ export async function awaitMergifyEnqueue(
       clearTimeout(timer),
     );
     if (comments === "expired") break;
-    const v = comments === null ? { kind: "pending" as const } : classifyMergifyEnqueue(comments, deps.postedAt);
+    const v = comments === null ? { kind: "pending" as const } : classifyMergifyEnqueue(comments, deps.postedAt, deps.command);
     if (v.kind !== "pending") return v;
     if (now() >= deadline) break;
     await sleep(Math.max(0, Math.min(pollMs, deadline - now())));

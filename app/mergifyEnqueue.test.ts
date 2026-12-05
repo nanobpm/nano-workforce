@@ -64,3 +64,18 @@ test("classifyMergifyReply #1165: a quoted command echo is never the result head
   assertEquals(classifyMergifyReply("> `queue`\n\n## Queue requested\n"), "confirmed");
   assertEquals(classifyMergifyReply("> `queue`\n"), null);
 });
+
+test("classifyMergifyEnqueue #1165: a prior command's reply inside the skew window never answers the new command", () => {
+  // Old reply (id 10) lands in the same second as the new post; the new command is id 11.
+  const comments = [
+    c("jwulf", "@mergifyio queue", "2026-12-05T06:27:46Z", 9),
+    c("mergify[bot]", "### 🛑 Queue command cancelled", "2026-12-05T06:27:47Z", 10),
+    c("jwulf", "@mergifyio queue", "2026-12-05T06:27:47Z", 11),
+  ];
+  assertEquals(classifyMergifyEnqueue(comments, posted, "@mergifyio queue").kind, "pending");
+  const confirmed = [...comments, c("mergify[bot]", "Queue requested", "2026-12-05T06:27:48Z", 12)];
+  assertEquals(classifyMergifyEnqueue(confirmed, posted, "@mergifyio queue").kind, "confirmed");
+  // A confirmation for the old command never confirms the new one either.
+  const oldOk = [comments[0], c("mergify[bot]", "Queue requested", "2026-12-05T06:27:47Z", 10), comments[2]];
+  assertEquals(classifyMergifyEnqueue(oldOk, posted, "@mergifyio queue").kind, "pending");
+});
