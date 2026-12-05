@@ -1,3 +1,9 @@
+## [0.242.1](https://github.com/nanobpm/nano-workforce/compare/v0.242.0...v0.242.1) (2026-12-05)
+
+### Bug Fixes
+
+* **merge:** confirm the Mergify enqueue and escalate when it is not acknowledged ([#1166](https://github.com/nanobpm/nano-workforce/issues/1166)) ([ac37c36](https://github.com/nanobpm/nano-workforce/commit/ac37c3671580bcfc6c60698fba6c90b075a73fec)), closes [#1165](https://github.com/nanobpm/nano-workforce/issues/1165)
+
 ## [0.242.0](https://github.com/nanobpm/nano-workforce/compare/v0.241.0...v0.242.0) (2026-12-03)
 
 ### Features
