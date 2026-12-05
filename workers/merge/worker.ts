@@ -114,7 +114,12 @@ export function makeHandler(deps: {
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
-  enqueueConfirm?: { timeoutMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> };
+  enqueueConfirm?: {
+    timeoutMs?: number;
+    pollMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  };
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
   const readThreads = deps.readThreads ?? defaultReadThreads;
@@ -434,8 +439,18 @@ export function makeHandler(deps: {
             parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
         )
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
+      const clock = deps.enqueueConfirm?.now ?? Date.now;
+      const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
+      const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
+      // The preliminary reply lookup is paginated and can be slow: bound it by what is left of the
+      // prior command's confirm window (or one full bound once that has elapsed), so a redelivery
+      // can never stretch past the confirmation bound or the job lease. A timed-out lookup is
+      // treated as unreadable → retry without re-posting (fail closed).
+      const windowLeft = Number.isFinite(priorAt) ? priorAt + confirmBoundMs - clock() : 0;
       const priorComments =
-        priorEnqueue !== undefined ? await readComments(repo, prNumber).catch(() => null) : null;
+        priorEnqueue !== undefined
+          ? await boundedRead(() => readComments(repo, prNumber), windowLeft > 0 ? windowLeft : confirmBoundMs)
+          : null;
       const priorAnchorId = parseCommentId(
         typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
       );
@@ -448,10 +463,8 @@ export function makeHandler(deps: {
       // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
       // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
       // still-unanswered command treated as lost and re-posted.
-      const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
-      const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
       const priorAckPending =
-        priorVerdict === "pending" && Number.isFinite(priorAt) && Date.now() - priorAt < confirmBoundMs;
+        priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
       // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
       const headAfterLookup =
@@ -479,7 +492,7 @@ export function makeHandler(deps: {
           // Replay waits only for what is LEFT of the original command's confirm bound, never a
           // fresh full window: the deadline is anchored to the prior post, so a redelivery cannot
           // stretch the confirmation (or the job lease) past the advertised bound.
-          timeoutMs: Math.max(0, priorAt + confirmBoundMs - Date.now()),
+          timeoutMs: Math.max(0, priorAt + confirmBoundMs - clock()),
         });
         if (v.kind === "confirmed") {
           outcome = "queued";
@@ -622,3 +635,12 @@ export function makeHandler(deps: {
 
 const handler = makeHandler({ readReview: defaultReadReview, readHeadSha: defaultReadHead });
 export default handler;
+
+/** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */
+async function boundedRead<T>(read: () => Promise<T>, budgetMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((r) => {
+    timer = setTimeout(() => r(null), Math.max(0, budgetMs));
+  });
+  return await Promise.race([read().catch(() => null), expired]).finally(() => clearTimeout(timer));
+}

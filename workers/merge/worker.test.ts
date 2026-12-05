@@ -1061,23 +1061,53 @@ test("pr.merge #1165: crash redelivery while the prior command's ack is still pe
   });
 });
 
+test("pr.merge #1165: a redelivery whose prior-reply lookup overruns the window retries without re-posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    await mergifyHandler(() => [])(job, app);
+    // Only ~30ms of the window remains; the lookup hangs forever.
+    for (const r of stores.merges) if (r.outcome === "enqueue-posted") r.at = new Date(Date.now() - 59_970).toISOString();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: () => new Promise(() => {}),
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+    });
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
 test("pr.merge #1165: a replayed await is bounded by what is LEFT of the prior command's confirm window", async () => {
   await withGithub(mergifyRoutes, async () => {
     const { app, stores } = fakeApp();
     const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
     await mergifyHandler(() => [])(job, app);
-    // Age the prior post so only ~50ms of a 60s confirm window remains.
-    for (const r of stores.merges) if (r.outcome === "enqueue-posted") r.at = new Date(Date.now() - 59_950).toISOString();
+    // Controlled clock shared by the replay decision and the confirm poll: the prior post is 59s
+    // old, so 1s of a 60s window remains; time advances only through the injected sleep.
+    const postedAt = Date.parse(String(stores.merges.find((r) => r.outcome === "enqueue-posted")?.at));
+    let fake = postedAt + 59_000;
+    let slept = 0;
     const h = makeHandler({
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       readComments: async () => [],
-      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+      enqueueConfirm: {
+        timeoutMs: 60_000,
+        pollMs: 250,
+        now: () => fake,
+        sleep: async (ms) => {
+          slept += ms;
+          fake += ms;
+        },
+      },
     });
-    const started = Date.now();
     const out = (await h(job, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
-    // A fresh full window would wait 60s; the remainder is ~50ms.
-    assertEquals(Date.now() - started < 5_000, true);
+    // Replayed (no re-post) and waited only the 1s remainder, never a fresh 60s window.
+    assertEquals(slept, 1_000);
   });
 });
