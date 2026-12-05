@@ -1004,3 +1004,23 @@ test("pr.merge #1165: a failed queue-command POST corrects the write-ahead row (
     assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-failed", "blocked"]);
   });
 });
+
+test("pr.merge #1165: crash redelivery while the prior command's ack is still pending awaits it instead of re-posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    // First delivery posts the command, then "dies" before Mergify answers (modelled as no reply).
+    await mergifyHandler(() => [])(job, app);
+    // Redelivery within the confirm bound: Mergify's ack lands on the 2nd poll.
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => (++reads >= 2 ? [mergifyReply("Queue requested")] : []),
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+    });
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});

@@ -52,7 +52,7 @@ import {
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
-import { awaitMergifyEnqueue, classifyMergifyEnqueue } from "../../app/mergifyEnqueue.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
 function parseCommentId(detail: string | null): number | null {
@@ -436,15 +436,22 @@ export function makeHandler(deps: {
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
       const priorComments =
         priorEnqueue !== undefined ? await readComments(repo, prNumber).catch(() => null) : null;
-      const alreadyQueued =
-        priorEnqueue !== undefined &&
-        priorComments !== null &&
-        classifyMergifyEnqueue(
-          priorComments,
-          String(priorEnqueue.at ?? ""),
-          comment,
-          parseCommentId(typeof priorEnqueue.detail === "string" ? priorEnqueue.detail : null),
-        ).kind === "confirmed";
+      const priorAnchorId = parseCommentId(
+        typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
+      );
+      const priorVerdict =
+        priorEnqueue !== undefined && priorComments !== null
+          ? classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? ""), comment, priorAnchorId).kind
+          : null;
+      const alreadyQueued = priorVerdict === "confirmed";
+      // Crash redelivery: a same-head command was posted (or write-ahead recorded) recently and
+      // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
+      // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
+      // still-unanswered command treated as lost and re-posted.
+      const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
+      const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
+      const priorAckPending =
+        priorVerdict === "pending" && Number.isFinite(priorAt) && Date.now() - priorAt < confirmBoundMs;
       // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
       const headAfterLookup =
@@ -462,6 +469,24 @@ export function makeHandler(deps: {
       } else if (alreadyQueued) {
         outcome = "queued";
         detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
+      } else if (priorAckPending) {
+        const v = await awaitMergifyEnqueue({
+          readComments: () => readComments(repo, prNumber),
+          postedAt: String(priorEnqueue?.at ?? ""),
+          command: comment,
+          commandId: priorAnchorId,
+          ...deps.enqueueConfirm,
+        });
+        if (v.kind === "confirmed") {
+          outcome = "queued";
+          detail = `already enqueued for this head (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+        } else {
+          outcome = "blocked";
+          detail =
+            v.kind === "rejected"
+              ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
+              : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+        }
       } else {
         const postedAt = new Date().toISOString();
         const enqueueRow = (idPart: string) => ({
