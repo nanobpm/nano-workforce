@@ -245,7 +245,14 @@ export function makeHandler(deps: {
   // trusted `nano-assessment: accept <sha>` PR comment) lands it; a `fix: …` answer re-enters
   // convergence carrying the answer; otherwise park on exactly ONE escalation (the model's blocked
   // arm opens it and the token waits on the human — no further `pr.merge` attempt until answered).
-  const prior = await app.data.table("merges", "id").find({ pr_key: prKey }).catch(() => []);
+  // Fail CLOSED: an unreadable audit history is NOT "no history" — `priorUnreadable` stops the
+  // mergify-queue enqueue below from posting a duplicate command over an already-confirmed one.
+  const priorRead = await app.data
+    .table("merges", "id")
+    .find({ pr_key: prKey })
+    .catch(() => null);
+  const priorUnreadable = priorRead === null;
+  const prior = priorRead ?? [];
   // The re-arm after an answer stamps a `review-wait-ended` row; skip it to find the parked row.
   const ordered = [...prior]
     .filter((r) => String(r.outcome ?? "") !== REVIEW_WAIT_ENDED_OUTCOME)
@@ -392,7 +399,10 @@ export function makeHandler(deps: {
     // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
     // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
     const headNow = await readHeadSha(repo, prNumber).catch(() => null);
-    if (headNow === null || headNow.trim() !== verifiedHead) {
+    if (priorUnreadable) {
+      outcome = "retry";
+      detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
+    } else if (headNow === null || headNow.trim() !== verifiedHead) {
       outcome = "retry";
       detail =
         headNow === null

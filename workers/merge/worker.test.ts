@@ -935,3 +935,21 @@ test("pr.merge #1165: an enqueue acknowledged only after the confirm bound is re
     assertEquals(posts.length, 1);
   });
 });
+
+test("pr.merge #1165: an unreadable merge audit history retries without posting an enqueue (fail closed)", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    const table = app.data.table.bind(app.data);
+    app.data.table = (name: string, key: string) => {
+      const t = table(name, key);
+      return name === "merges" ? { ...t, find: () => Promise.reject(new Error("db down")) } : t;
+    };
+    const out = (await mergifyHandler(() => [mergifyReply("Queue requested")])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 0);
+  });
+});
