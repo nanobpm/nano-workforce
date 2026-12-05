@@ -464,17 +464,26 @@ export function makeHandler(deps: {
         detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
       } else {
         const postedAt = new Date().toISOString();
+        const enqueueRow = (idPart: string) => ({
+          pr_key: prKey,
+          outcome: "enqueue-posted",
+          method: "queue-comment",
+          detail: `posted "${comment}"${idPart} ${reviewHeadToken(verifiedHead ?? "")}`,
+          at: postedAt,
+        });
+        // Persist the attempt BEFORE posting (write-ahead): if the post succeeds but a later write
+        // fails or the worker dies, a retry still finds this row and reconciles Mergify's reply
+        // (text-anchored from `postedAt`) instead of posting a duplicate queue command.
+        const enqueueRowId = await app.data.table("merges", "id").insert(enqueueRow(""));
         const posted = await enqueueViaComment(repo, prNumber, token, comment);
         const ok = posted !== null;
-        if (posted !== null) {
-          // Persist the attempt (head + post time) independently of the confirmation outcome.
-          await app.data.table("merges", "id").insert({
-            pr_key: prKey,
-            outcome: "enqueue-posted",
-            method: "queue-comment",
-            detail: `posted "${comment}"${posted.id !== null ? ` comment-id=${posted.id}` : ""} ${reviewHeadToken(verifiedHead ?? "")}`,
-            at: postedAt,
-          });
+        if (posted !== null && posted.id !== null) {
+          // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
+          // non-fatal — the row still anchors the reply by text from `postedAt`.
+          await app.data
+            .table("merges", "id")
+            .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
+            .catch(() => undefined);
         }
         if (!ok) {
           outcome = "blocked";

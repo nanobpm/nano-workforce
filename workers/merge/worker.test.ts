@@ -967,3 +967,24 @@ test("pr.merge #1165: an unreadable merge audit history retries without posting 
     assertEquals(posts.length, 0);
   });
 });
+
+test("pr.merge #1165: the enqueue attempt is persisted BEFORE the command is posted (no duplicate on a crash after posting)", async () => {
+  const { app, stores } = fakeApp();
+  let rowsAtPost: unknown[] | null = null;
+  await withGithub(
+    (url) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && rowsAtPost === null) {
+        rowsAtPost = stores.merges.map((r) => r.outcome);
+      }
+      return mergifyRoutes(url);
+    },
+    async () => {
+      await mergifyHandler(() => [])(
+        { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+        app,
+      );
+    },
+  );
+  assertEquals(rowsAtPost, ["enqueue-posted"]);
+  assertEquals(/comment-id=1\b/.test(String(stores.merges[0]?.detail)), true);
+});
