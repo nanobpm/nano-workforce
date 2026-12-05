@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "../test/assert.ts";
-import { awaitMergifyEnqueue, classifyMergifyEnqueue } from "./mergifyEnqueue.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply } from "./mergifyEnqueue.ts";
 
 const posted = "2026-12-05T06:27:47Z";
 const c = (login: string, body: string, createdAt: string, id = 1) => ({ id, login, body, association: "NONE", createdAt });
@@ -54,4 +54,13 @@ test("classifyMergifyEnqueue #1165: check NAMES in a successful status never rea
   assertEquals(classifyMergifyEnqueue([c("mergify[bot]", structured, "2026-12-05T06:27:57Z")], posted).kind, "confirmed");
   const dequeued = '<!-- {"state": "dequeued"} -->\nThe pull request has been dequeued';
   assertEquals(classifyMergifyEnqueue([c("mergify[bot]", dequeued, "2026-12-05T06:27:57Z")], posted).kind, "rejected");
+});
+
+test("classifyMergifyReply #1165: a quoted command echo is never the result headline", () => {
+  // Mergify's real cancellation reply (nano-bpm#2507) starts with a `> \`queue\`` echo.
+  const cancelled =
+    "> `queue`\n\n#### 🛑 The queue request has been cancelled: new commits were pushed\n\n<details>\n\n@jwulf pushed after `queue` was requested.\n\n</details>\n";
+  assertEquals(classifyMergifyReply(cancelled), "rejected");
+  assertEquals(classifyMergifyReply("> `queue`\n\n## Queue requested\n"), "confirmed");
+  assertEquals(classifyMergifyReply("> `queue`\n"), null);
 });

@@ -45,7 +45,9 @@ export function classifyMergifyReply(body: string): "confirmed" | "rejected" | n
     body
       .replace(/<!--[\s\S]*?-->/g, "\n")
       .split("\n")
-      .map((l) => l.replace(/^[#>\s]+/, "").trim())
+      // A `>`-quoted line is Mergify echoing the command (e.g. "> `queue`"), never the result.
+      .filter((l) => !/^\s*>/.test(l))
+      .map((l) => l.replace(/^[#\s]+/, "").trim())
       .find((l) => l !== "") ?? "";
   if (REJECTED.test(headline)) return "rejected";
   if (CONFIRMED.test(headline)) return "confirmed";
