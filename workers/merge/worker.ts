@@ -406,6 +406,10 @@ export function makeHandler(deps: {
           (r) =>
             String(r.outcome ?? "") === "queued" &&
             String(r.method ?? "") === "queue-comment" &&
+            // Only a row that actually POSTED the command anchors the reply window: an
+            // `already enqueued` replay row carries a later `at` that would exclude the original
+            // acknowledgement and trigger a duplicate post on the next invocation.
+            !String(r.detail ?? "").startsWith("already enqueued") &&
             parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
         )
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
@@ -415,7 +419,17 @@ export function makeHandler(deps: {
         priorEnqueue !== undefined &&
         priorComments !== null &&
         classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? "")).kind === "confirmed";
-      if (alreadyQueued) {
+      // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
+      // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
+      const headAfterLookup =
+        priorEnqueue !== undefined ? await readHeadSha(repo, prNumber).catch(() => null) : headNow;
+      if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
+        outcome = "retry";
+        detail =
+          headAfterLookup === null
+            ? `head could not be re-read after the enqueue lookup; re-verifying before enqueue`
+            : `head moved from ${verifiedHead} to ${headAfterLookup} during the enqueue lookup; re-verifying before enqueue`;
+      } else if (alreadyQueued) {
         outcome = "queued";
         detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
       } else {

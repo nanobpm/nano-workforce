@@ -34,3 +34,15 @@ test("awaitMergifyEnqueue: polls until a reply, and reports unconfirmed on timeo
   const u = await awaitMergifyEnqueue({ postedAt: posted, readComments: async () => null, timeoutMs: 5, pollMs: 1 });
   assertEquals(u.kind, "unconfirmed");
 });
+
+test("awaitMergifyEnqueue: the deadline bounds a slow comment read (escalates on time)", async () => {
+  const started = Date.now();
+  const u = await awaitMergifyEnqueue({
+    postedAt: posted,
+    readComments: () => new Promise(() => {}), // never resolves
+    timeoutMs: 50,
+    pollMs: 1,
+  });
+  assertEquals(u.kind, "unconfirmed");
+  assertEquals(Date.now() - started < 1000, true);
+});

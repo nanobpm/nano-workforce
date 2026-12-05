@@ -218,6 +218,51 @@ test("pr.merge #1165: an enqueue already confirmed for this head is not re-poste
   });
 });
 
+test("pr.merge #1165: an `already enqueued` replay row never becomes the reply-window anchor (no re-post on a 3rd invocation)", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const replyAt = new Date(Date.now() + 1000).toISOString(); // FIXED reply timestamp
+    const h = mergifyHandler(() => [mergifyReply("Queue requested", replyAt)]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    // Advance the clock: the replay row is now well after Mergify's (fixed) reply.
+    for (const r of stores.merges) {
+      if (String(r.detail).startsWith("already enqueued")) r.at = new Date(Date.now() + 3_600_000).toISOString();
+    }
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
+test("pr.merge #1165: a push during the prior-enqueue comment lookup retries instead of enqueueing the new head", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    let head = "abcdef1234567";
+    let second = false;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => head,
+      readComments: async () => {
+        if (second) {
+          // second invocation's lookup: the prior enqueue was dequeued and a push lands mid-read
+          head = "fffffff0000000";
+          return [mergifyReply("### 🛑 has been dequeued", new Date(Date.now() + 2000).toISOString())];
+        }
+        return [mergifyReply("Queue requested")];
+      },
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    });
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    second = true;
+    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
 test("pr.merge routes a mergify-queue repo through the queued branch (enqueue comment, status=queued)", async () => {
   // AGENTS.md publishes a mergify-queue land protocol, so the worker enqueues via a comment rather
   // than issuing a direct merge; the queued arm of `matchTags` marks the PR `queued` and returns.

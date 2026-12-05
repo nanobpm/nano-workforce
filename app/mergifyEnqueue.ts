@@ -69,8 +69,19 @@ export async function awaitMergifyEnqueue(
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const deadline = now() + timeoutMs;
-  for (;;) {
-    const comments = await deps.readComments().catch(() => null);
+  // The deadline bounds the WHOLE wait, including each (possibly paginated, slow) comment read: a
+  // read is only started while budget remains, and is raced against the remaining budget so a slow
+  // transport can never stretch the escalation past the advertised bound.
+  while (now() < deadline) {
+    const remaining = deadline - now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"expired">((r) => {
+      timer = setTimeout(() => r("expired"), remaining);
+    });
+    const comments = await Promise.race([deps.readComments().catch(() => null), expired]).finally(() =>
+      clearTimeout(timer),
+    );
+    if (comments === "expired") break;
     const v = comments === null ? { kind: "pending" as const } : classifyMergifyEnqueue(comments, deps.postedAt);
     if (v.kind !== "pending") return v;
     if (now() >= deadline) break;
