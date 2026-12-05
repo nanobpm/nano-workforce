@@ -84,6 +84,10 @@ export function classifyMergifyEnqueue(
           .map((c) => c.id),
       )
     : -1;
+  // Fail closed: a command was supplied but neither its saved id nor a matching posted comment is
+  // visible (e.g. a crash between the write-ahead reservation and the POST). Without an anchor, an
+  // OLDER command's acknowledgement inside the skew window could falsely confirm an unposted one.
+  if (command && anchorId === -1) return { kind: "pending" };
   const replies = comments
     .filter((c) => isMergifyBot(c.login) && inWindow(c) && c.id > anchorId)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id);

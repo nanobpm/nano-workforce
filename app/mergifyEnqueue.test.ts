@@ -89,3 +89,12 @@ test("classifyMergifyEnqueue #1165: the saved command id anchors replies, so a L
   // Text-only anchoring picks #102 and loses #101 (the defect); the saved id keeps it.
   assertEquals(classifyMergifyEnqueue(comments, posted, "@mergifyio queue", 100).kind, "confirmed");
 });
+
+test("an unposted command (no saved id, no matching command comment) is never confirmed by an older ack", () => {
+  const posted = "2026-12-05T06:27:56Z";
+  // A prior attempt's ack lands inside the skew window, but OUR command was never posted (crash after
+  // the write-ahead reservation): without an anchor it must stay pending, not confirm.
+  const stale = [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:56Z")];
+  assertEquals(classifyMergifyEnqueue(stale, posted, "@mergifyio queue").kind, "pending");
+  assertEquals(classifyMergifyEnqueue(stale, posted, "@mergifyio queue", null).kind, "pending");
+});
