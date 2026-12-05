@@ -988,3 +988,19 @@ test("pr.merge #1165: the enqueue attempt is persisted BEFORE the command is pos
   assertEquals(rowsAtPost, ["enqueue-posted"]);
   assertEquals(/comment-id=1\b/.test(String(stores.merges[0]?.detail)), true);
 });
+
+test("pr.merge #1165: a failed queue-command POST corrects the write-ahead row (never audits a post that did not happen)", async () => {
+  const routes = (url: string): Response | null =>
+    /\/issues\/\d+\/comments$/.test(url) ? new Response("boom", { status: 500 }) : mergifyRoutes(url);
+  await withGithub(routes, async () => {
+    const { app, stores } = fakeApp();
+    const out = (await mergifyHandler(() => [])(
+      { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any,
+      app,
+    )) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
+    assertEquals(stores.merges.some((r) => /^posted /.test(String(r.detail))), false);
+    assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-failed", "blocked"]);
+  });
+});

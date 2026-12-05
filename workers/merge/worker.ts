@@ -486,6 +486,15 @@ export function makeHandler(deps: {
             .catch(() => undefined);
         }
         if (!ok) {
+          // Correct the write-ahead row: the command was never posted, so it must neither audit as
+          // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
+          await app.data
+            .table("merges", "id")
+            .update(Number(enqueueRowId), {
+              outcome: "enqueue-failed",
+              detail: `post failed: "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+            })
+            .catch(() => undefined);
           outcome = "blocked";
           detail = `failed to post enqueue comment "${comment}"`;
         } else {
