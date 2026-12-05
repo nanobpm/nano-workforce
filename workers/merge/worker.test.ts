@@ -1066,13 +1066,14 @@ test("pr.merge #1165: a redelivery whose prior-reply lookup overruns the window 
     const { app, stores } = fakeApp();
     const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
     await mergifyHandler(() => [])(job, app);
-    // Only ~30ms of the window remains; the lookup hangs forever.
-    for (const r of stores.merges) if (r.outcome === "enqueue-posted") r.at = new Date(Date.now() - 59_970).toISOString();
+    // Only 30ms of the window remains on a FIXED injected clock (no wall-clock skew can push the
+    // budget past the window); the lookup hangs forever.
+    const postedAt = Date.parse(String(stores.merges.find((r) => r.outcome === "enqueue-posted")?.at));
     const h = makeHandler({
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       readComments: () => new Promise(() => {}),
-      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5, now: () => postedAt + 59_970 },
     });
     const out = (await h(job, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "retry");
