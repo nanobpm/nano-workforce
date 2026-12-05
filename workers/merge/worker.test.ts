@@ -218,6 +218,20 @@ test("pr.merge #1165: an enqueue already confirmed for this head is not re-poste
   });
 });
 
+test("pr.merge #1165: a LATER identical command never hides the saved attempt's confirmation (no duplicate post)", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const dup = { id: 150, body: "@mergifyio queue", login: "maintainer", association: "MEMBER", createdAt: new Date(Date.now() + 2000).toISOString() };
+    const h = mergifyHandler(() => [mergifyReply("Queue requested"), dup]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    assertEquals(/comment-id=1\b/.test(String(stores.merges[0].detail)), true);
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
 test("pr.merge #1165: an `already enqueued` replay row never becomes the reply-window anchor (no re-post on a 3rd invocation)", async () => {
   await withGithub(mergifyRoutes, async (calls) => {
     const { app, stores } = fakeApp();

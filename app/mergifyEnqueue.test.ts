@@ -79,3 +79,13 @@ test("classifyMergifyEnqueue #1165: a prior command's reply inside the skew wind
   const oldOk = [comments[0], c("mergify[bot]", "Queue requested", "2026-12-05T06:27:47Z", 10), comments[2]];
   assertEquals(classifyMergifyEnqueue(oldOk, posted, "@mergifyio queue").kind, "pending");
 });
+
+test("classifyMergifyEnqueue #1165: the saved command id anchors replies, so a LATER identical command never hides our confirmation", () => {
+  const comments = [
+    c("jwulf", "@mergifyio queue", "2026-12-05T06:27:47Z", 100),
+    c("mergify[bot]", "Queue requested", "2026-12-05T06:27:50Z", 101),
+    c("maintainer", "@mergifyio queue", "2026-12-05T06:30:00Z", 102),
+  ];
+  // Text-only anchoring picks #102 and loses #101 (the defect); the saved id keeps it.
+  assertEquals(classifyMergifyEnqueue(comments, posted, "@mergifyio queue", 100).kind, "confirmed");
+});

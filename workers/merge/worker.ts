@@ -53,6 +53,13 @@ import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue } from "../../app/mergifyEnqueue.ts";
+
+/** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
+function parseCommentId(detail: string | null): number | null {
+  const m = /\bcomment-id=(\d+)\b/.exec(detail ?? "");
+  return m ? Number(m[1]) : null;
+}
+
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import { abandonClosedPr, ensurePr, MERGE_ADMIN, MERGE_METHOD } from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -414,9 +421,11 @@ export function makeHandler(deps: {
       const priorEnqueue = [...prior]
         .filter(
           (r) =>
-            // `enqueue-posted` is written BEFORE confirmation, so an attempt whose reply arrived only
-            // after the confirm bound (row then `blocked`) is still reconciled before re-posting.
-            ["queued", "enqueue-posted"].includes(String(r.outcome ?? "")) &&
+            // `enqueue-posted` is written BEFORE confirmation (so an attempt whose reply arrived only
+            // after the confirm bound is still reconciled) and is the ONLY row carrying the posted
+            // command's comment id + exact post time — the reply anchor. A later `queued` row would
+            // drop the id and fall back to text anchoring a later duplicate command could hijack.
+            String(r.outcome ?? "") === "enqueue-posted" &&
             String(r.method ?? "") === "queue-comment" &&
             // Only a row that actually POSTED the command anchors the reply window: an
             // `already enqueued` replay row carries a later `at` that would exclude the original
@@ -430,7 +439,12 @@ export function makeHandler(deps: {
       const alreadyQueued =
         priorEnqueue !== undefined &&
         priorComments !== null &&
-        classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? ""), comment).kind === "confirmed";
+        classifyMergifyEnqueue(
+          priorComments,
+          String(priorEnqueue.at ?? ""),
+          comment,
+          parseCommentId(typeof priorEnqueue.detail === "string" ? priorEnqueue.detail : null),
+        ).kind === "confirmed";
       // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
       const headAfterLookup =
@@ -450,14 +464,15 @@ export function makeHandler(deps: {
         detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
       } else {
         const postedAt = new Date().toISOString();
-        const ok = await enqueueViaComment(repo, prNumber, token, comment);
-        if (ok) {
+        const posted = await enqueueViaComment(repo, prNumber, token, comment);
+        const ok = posted !== null;
+        if (posted !== null) {
           // Persist the attempt (head + post time) independently of the confirmation outcome.
           await app.data.table("merges", "id").insert({
             pr_key: prKey,
             outcome: "enqueue-posted",
             method: "queue-comment",
-            detail: `posted "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+            detail: `posted "${comment}"${posted.id !== null ? ` comment-id=${posted.id}` : ""} ${reviewHeadToken(verifiedHead ?? "")}`,
             at: postedAt,
           });
         }
@@ -471,6 +486,7 @@ export function makeHandler(deps: {
             readComments: () => readComments(repo, prNumber),
             postedAt,
             command: comment,
+            commandId: posted?.id ?? null,
             ...deps.enqueueConfirm,
           });
           if (v.kind === "confirmed") {

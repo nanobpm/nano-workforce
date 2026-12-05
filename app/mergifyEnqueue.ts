@@ -65,12 +65,18 @@ export function classifyMergifyEnqueue(
   comments: readonly IssueComment[],
   postedAt: string,
   command?: string,
+  commandId?: number | null,
 ): MergifyEnqueueVerdict {
   const since = Date.parse(postedAt) - 1000;
   const inWindow = (c: IssueComment) => Number.isFinite(Date.parse(c.createdAt)) && Date.parse(c.createdAt) >= since;
   // Anchor on OUR command comment's id when visible (GitHub comment ids are monotonic): the 1 s skew
   // window alone would let a PRIOR command's reply posted in the same second confirm/reject this one.
-  const anchorId = command
+  // The exact id of OUR posted command (returned by the POST) is authoritative: a LATER identical
+  // command (e.g. a maintainer re-posting it) must never become the anchor and hide our reply. The
+  // text match is only a fallback for an attempt recorded without its id.
+  const anchorId = typeof commandId === "number" && commandId > 0
+    ? commandId
+    : command
     ? Math.max(
         -1,
         ...comments
@@ -93,6 +99,8 @@ export interface AwaitEnqueueDeps {
   postedAt: string;
   /** The posted command text; anchors replies to comments newer than it. */
   command?: string;
+  /** The posted command comment's id (authoritative anchor when known). */
+  commandId?: number | null;
   timeoutMs?: number;
   pollMs?: number;
   now?: () => number;
@@ -122,7 +130,7 @@ export async function awaitMergifyEnqueue(
       clearTimeout(timer),
     );
     if (comments === "expired") break;
-    const v = comments === null ? { kind: "pending" as const } : classifyMergifyEnqueue(comments, deps.postedAt, deps.command);
+    const v = comments === null ? { kind: "pending" as const } : classifyMergifyEnqueue(comments, deps.postedAt, deps.command, deps.commandId);
     if (v.kind !== "pending") return v;
     if (now() >= deadline) break;
     await sleep(Math.max(0, Math.min(pollMs, deadline - now())));
