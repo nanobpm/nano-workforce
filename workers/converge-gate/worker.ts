@@ -60,7 +60,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { CLOSER_LOOK_BRIEF, type CloserLookStore, dbCloserLookStore, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { type CloserLookStore, dbCloserLookStore, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
@@ -78,7 +78,6 @@ import {
   parseSuppressedAdvisories,
   type ReviewThread,
   reconcileReviewOpenFindings,
-  requestCopilotReview,
   requiredChecksVerdict,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
@@ -190,12 +189,9 @@ export function makeHandler(deps: {
   /** Opt-in auto-accept of a residual "Needs a closer look" verdict (issue #1133). Returns null when
    * auto-accept is OFF for this PR. Omitted ⇒ off (unit fixtures); the bound handler wires the real one. */
   autoAccept?: AutoAcceptRunner;
-  /** The per-PR closer-look sequence state (issue #1145: agent round → one re-review → human).
-   * Omitted ⇒ no sequence, straight to the human assessment (unit fixtures); the bound handler wires
-   * the DB-backed store. */
+  /** The per-PR closer-look escalation record (issue #1176: one human escalation per head).
+   * Omitted ⇒ no dedupe (unit fixtures); the bound handler wires the DB-backed store. */
   closerLook?: (app: Parameters<AppJobHandler<In, Out>>[1]) => CloserLookStore;
-  /** Re-request the Copilot review on the PR (issue #1145 re-review step). Best-effort. */
-  requestReview?: (repo: string, prNumber: number) => Promise<unknown>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -291,63 +287,19 @@ export function makeHandler(deps: {
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(() => null) : null;
         const accepted = comments !== null && isAssessmentAccepted(comments, headSha);
-        // AGENT FIRST, ONE RE-REVIEW, THEN HUMAN (issue #1145): before the human assessment, the round
-        // agent answers the verdict (fix or evidence comment), then the review is re-requested once.
+        // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
+        // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
+        // the escalation nor dispatches an agent round — it parks on the review wait until a new
+        // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
         const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
         const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
         const closerState = store ? store.read(closerKey) : null;
-        // REDELIVERY (issue #1145 review): the phase and the result it produced are persisted in ONE
-        // write, keyed by this job. If this is that same job redelivered (the worker died after the
-        // write, before completion was accepted), replay the original result — including its
-        // review-wait cutoff — instead of advancing the sequence and skipping the agent round or the
-        // fresh review.
+        // REDELIVERY: the escalation result is persisted with the head in ONE write, keyed by this
+        // job. A redelivery of that same job replays it instead of being read as "already escalated".
         const replayed = replayCloserLook(closerState, job.jobKey);
-        if (replayed) {
-          // The re-review step persists before requesting the review; a crash in between would
-          // replay without ever requesting it, so re-issue the (idempotent) request on replay.
-          if (closerState?.phase === "re-review" && deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
-          return replayed;
-        }
-        let step = store ? nextCloserLookStep(closerState, headSha) : "escalate";
-        // The agent round rides the bounded ack-only retry (the BPMN bumps ackRetryRound on an
-        // ack-only block and escalates once it exceeds ackRetryMax). If that budget is already spent
-        // the agent round could never run, so escalate plainly instead of claiming it will.
-        const ackRound = job.variables.ackRetryRound;
-        const ackMax = job.variables.ackRetryMax;
-        if (step === "agent-round" && typeof ackRound === "number" && typeof ackMax === "number" && ackRound + 1 > ackMax) step = "escalate";
-        if (store && step === "agent-round") {
-          // Carry any pending operator feedback into the same round (it must not be dropped).
-          let feedbackBrief = "";
-          if (deps.readOperatorFeedback) {
-            const read = await deps.readOperatorFeedback(ghRepo, ghNumber, threadsRead);
-            if (read === null) return await nullReadBlock();
-            feedbackBrief = renderOperatorFeedbackBrief(read);
-          }
-          const verdict = reviewVerdictExcerpt(review.body);
-          const out = {
-            convergeBlocked: true,
-            convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
-              repo: ghRepo,
-              prNumber: ghNumber,
-              head: headSha,
-              verdict,
-              channel: "comment",
-            })} The round agent is answering the verdict first (fix or evidence), then the review is re-requested once.`,
-            // Recoverable: re-enters the review-round agent (bounded by ackRetryMax) with the brief.
-            convergeAckOnly: true,
-            reviewStale: false,
-            operatorFeedbackBrief: feedbackBrief ? `${feedbackBrief}\n\n${CLOSER_LOOK_BRIEF}` : CLOSER_LOOK_BRIEF,
-          };
-          store.write(closerKey, { phase: "agent-round", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
-          return out;
-        }
-        if (store && step === "re-review") {
-          const cutoff = new Date().toISOString();
-          // Park on the review wait: only a review submitted after the cutoff releases it.
-          const out = { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: cutoff, operatorFeedbackBrief: "" };
-          store.write(closerKey, { phase: "re-review", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
-          if (deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
-          return out;
+        if (replayed) return replayed;
+        if (store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
+          return { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: new Date().toISOString(), operatorFeedbackBrief: "" };
         }
         // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
         // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
@@ -382,7 +334,7 @@ export function makeHandler(deps: {
           }
           openFindings = [];
         } else {
-          return {
+          const out = {
             convergeBlocked: true,
             convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
               repo: ghRepo,
@@ -394,6 +346,8 @@ export function makeHandler(deps: {
             convergeAckOnly: false,
             reviewStale: false,
           };
+          store?.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          return out;
         }
       }
       if (openFindings.length > 0) {
@@ -631,7 +585,6 @@ export async function autoAcceptWithPolicy(
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   closerLook: (app) => dbCloserLookStore(app.data),
-  requestReview: (repo, prNumber) => requestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,

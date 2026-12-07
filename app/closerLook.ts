@@ -1,26 +1,22 @@
-// "Needs a closer look" with no open thread: agent answers first, one re-review, then a human
-// (issue #1145).
+// "Needs a closer look" with no open thread: ONE human assessment request per head, never an agent
+// fix round (issue #1176, superseding the agent-round/re-review sequence of issue #1145).
 //
-// Issue #1037 sent every head-current 🔵 "Needs a closer look" verdict with no open thread straight to
-// a human. That became the most frequent escalation. The verdict usually names a concern in the
-// review body that the round agent can fix or answer with evidence. So the converge-gate now walks a
-// fixed sequence per PR, and this module is the ONE place that decides the next step:
+// A head-current 🔵 "Needs a closer look" verdict with no open thread and no open-issue count is a
+// request for a HUMAN assessment (issue #1037). No agent push can clear it — every new head gets a
+// fresh review free to say the same thing — so dispatching agent rounds for it only burned turns on
+// replies that changed nothing (jwulf/friction#20). This module is the ONE place that decides, per
+// PR, whether the converge-gate raises the assessment escalation for a head:
 //
-//   1. agent-round — first closer-look verdict: block as a recoverable (ack-only) round and inject
-//      {@link CLOSER_LOOK_BRIEF} into the review-round prompt. The agent fixes the concern or posts a
-//      PR comment answering it with evidence.
-//   2. re-review — the agent answered without pushing (same head): re-request the Copilot review once
-//      on that head and wait for the fresh verdict. (If the agent PUSHED, the new head's review is
-//      already the fresh verdict, so this step is skipped.)
-//   3. escalate — the fresh verdict still says "Needs a closer look": the existing single human
-//      assessment (`nano-assessment: accept <sha>` stays the escape hatch).
+//   - escalate          — no escalation was raised for this head yet: raise exactly one, asking for
+//                         `nano-assessment: accept <sha>`, and record the head.
+//   - already-escalated — this head was already escalated: do NOT re-raise and do NOT dispatch a fix
+//                         round; park on the review wait until a new head/verdict or the human's
+//                         acceptance moves the PR on.
 //
-// A clean pass of the gate clears the row, so a later, unrelated closer-look verdict gets the whole
-// sequence again. The human escalation happens at most once per head: the escalate step only fires
-// after a fresh verdict, and the human's answer is what moves the PR on.
+// A clean pass of the gate clears the row, so a later, unrelated closer-look verdict is escalated again.
 import type { DataLayer } from "@nanobpm/urban";
 
-export type CloserLookPhase = "agent-round" | "re-review";
+export type CloserLookPhase = "escalated";
 
 export interface CloserLookState {
   phase: CloserLookPhase;
@@ -78,14 +74,11 @@ export function replayCloserLook(state: CloserLookState | null, jobKey: string |
   return out;
 }
 
-export type CloserLookStep = "agent-round" | "re-review" | "escalate";
+export type CloserLookStep = "escalate" | "already-escalated";
 
 /** Pure: the next step for a closer-look verdict on `head`, given the PR's recorded state. */
 export function nextCloserLookStep(state: CloserLookState | null, head: string): CloserLookStep {
-  if (state === null) return "agent-round";
-  if (state.phase === "agent-round" && sameHead(state.head, head)) return "re-review";
-  // agent-round + a new head: the agent pushed, and this verdict is the re-review of its push.
-  // re-review: the fresh verdict on the re-requested head is still closer-look.
+  if (state !== null && state.phase === "escalated" && sameHead(state.head, head)) return "already-escalated";
   return "escalate";
 }
 
@@ -95,32 +88,6 @@ function sameHead(a: string, b: string): boolean {
   return x !== "" && y !== "" && (x.startsWith(y) || y.startsWith(x));
 }
 
-/** The prompt text injected into the review-round agent for the agent-round step. */
-export const CLOSER_LOOK_BRIEF = [
-  "",
-  "",
-  "---",
-  "",
-  '## Copilot says "Needs a closer look" — answer it (issue #1145)',
-  "",
-  'The latest Copilot review of the current head has the overall verdict **"Needs a closer look"**, but',
-  "no open review thread. Copilot often puts its concerns in the review BODY (the overview) without inline",
-  "threads, so:",
-  "",
-  "1. Read the latest Copilot review body in full (`gh api repos/<repo>/pulls/<n>/reviews` — the newest",
-  "   review by Copilot) and list each concern it states.",
-  "2. For each concern, either FIX it in code (commit with `git commit -s` and push), or post ONE PR",
-  "   comment (`gh pr comment`) that answers every concern with evidence: tests you ran and their result,",
-  "   your reasoning, and links to the code that handles it.",
-  "3. If a concern needs a product or design decision you cannot make, say so in that comment and",
-  "   finish with `status: \"needs_input\"` and the question.",
-  "4. If you only answered with evidence (no push), finish with `status: \"converged\"`. If you pushed,",
-  "   finish with `status: \"addressed\"`.",
-  "",
-  "Do NOT request a Copilot review yourself: the app re-requests it once on the current head. If the",
-  "fresh verdict still says \"Needs a closer look\", the PR goes to one human assessment.",
-].join("\n");
-
 /** Read the PR's closer-look state (null when absent or unreadable). */
 export function readCloserLook(data: DataLayer, prKey: string): CloserLookState | null {
   try {
@@ -128,7 +95,8 @@ export function readCloserLook(data: DataLayer, prKey: string): CloserLookState 
       .source()
       .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null }>("SELECT phase, head_sha, job_key, result FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
     if (!row) return null;
-    if (row.phase !== "agent-round" && row.phase !== "re-review") return null;
+    // Rows from the retired #1145 sequence ('agent-round' / 're-review') read as absent.
+    if (row.phase !== "escalated") return null;
     const state: CloserLookState = { phase: row.phase, head: row.head_sha };
     if (row.job_key) state.jobKey = row.job_key;
     if (row.result) state.result = row.result;
