@@ -76,6 +76,11 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
    * cross-correlate. Pass an explicit `runKey` only when you need a reproducible/externally-owned gate
    * scope. */
   runKey?: string;
+  /** The token generated agent branches are scoped by (issue #1175). Defaults to `runKey`. The dispatch
+   * door passes a FRESH scope when it relaunches a run that already finished (`done`/`abandoned`), so the
+   * new execution never reuses the earlier execution's (possibly merged) branches, while a retry of
+   * unfinished work keeps the same scope and so its WIP branch. */
+  branchScope?: string;
   /** OPTIONAL run-level `owner/repo` DEFAULT for `agent` nodes that do not declare their own
    * `repository`. Per issue #739 the repository-provisioning envelope
    * (`io.nanobpm.agentTask.repository`) is seeded PER agent cell from that node's own declared
@@ -191,7 +196,7 @@ export async function prepareDeliveryGraph(
   const runKey = options.runKey?.trim() || randomUUID();
   // The agent cells' `branch.create` is suffixed with this run's key (issue #1175) so a later run of
   // the same graph never collides with a branch an earlier run left on the remote.
-  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, runKey);
+  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, options.branchScope?.trim() || runKey);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
   // isoDuration canonicalizes case and falls back to the default on a malformed/blank value.

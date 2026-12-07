@@ -15,7 +15,7 @@ import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
 import { prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
-import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope } from "./repoEnvelope.ts";
+import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope, runScopedBranch } from "./repoEnvelope.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const GRAPH: DeliveryGraph = {
@@ -350,7 +350,7 @@ test("wait gateKeys default to a fresh per-run token so concurrent runs of one g
   // The deployable definition (id + bpmn) stays deterministic regardless of the per-run gate scope.
   assertEquals(a.processDefinitionId, b.processDefinitionId);
   // The BPMN differs only by the run-scoped agent branch suffix (issue #1175).
-  const unscoped = (x: string) => x.replace(/(branch\.create" value="feat\/[^"]*?)-[a-z0-9]{8}"/g, '$1"');
+  const unscoped = (x: string) => x.replace(/(branch\.create" value="feat\/[^"]*?)-[0-9a-f]{12}"/g, '$1"');
   assertEquals(unscoped(a.bpmn), unscoped(b.bpmn));
 
   // An explicit runKey is honoured verbatim (reproducible seed).
@@ -860,7 +860,9 @@ test("two runs of the same graph get DISTINCT agent branches; a relaunch of one 
   const r1 = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f" });
   const r2 = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f" });
   assertEquals(branchOf(r1.bpmn), branchOf(r2.bpmn));
-  assert(branchOf(r1.bpmn)!.includes('value="feat/open-b-0a1b2c3d"'), `got ${branchOf(r1.bpmn)}`);
+  const scoped = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f", branchScope: "0a1b2c3d-4e5f:42" });
+  assert(branchOf(scoped.bpmn)!.includes(`value="${runScopedBranch("feat/open-b", "0a1b2c3d-4e5f:42")}"`), "an explicit branchScope overrides the run key");
+  assert(branchOf(r1.bpmn)!.includes(`value="${runScopedBranch("feat/open-b", "0a1b2c3d-4e5f")}"`), `got ${branchOf(r1.bpmn)}`);
 });
 
 test("runDeliveryGraph serialises deploy+createInstance per definition so a concurrent run cannot start on another run's deploy (#1175)", async () => {
@@ -875,7 +877,7 @@ test("runDeliveryGraph serialises deploy+createInstance per definition so a conc
     },
     async createInstance() {
       await new Promise((r) => setTimeout(r, 5));
-      log.push(`create:${latest.match(/feat\/open-b-([a-z0-9]{8})/)?.[1]}`);
+      log.push(`create:${["aaaaaaaa", "bbbbbbbb"].find((k) => latest.includes(runScopedBranch("feat/open-b", k)))}`);
       return { processInstanceKey: "1" };
     },
   };

@@ -551,3 +551,18 @@ test("#1111 review dispatchDeliveryGraphRun: a fresh claim that loses the approv
   );
   assertEquals(released, 1);
 });
+
+test("deliveryBranchScope: a finished run's relaunch gets a fresh branch scope; unfinished work keeps the run key (#1175)", async () => {
+  const { deliveryBranchScope } = await import("./deliveryGraphDispatch.ts");
+  const { runScopedBranch } = await import("./repoEnvelope.ts");
+  assertEquals(deliveryBranchScope("rk", null), "rk");
+  assertEquals(deliveryBranchScope("rk", { status: "running", process_key: "1" }), "rk");
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "1" }), "rk");
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: null }), "rk");
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "1" }), "rk:1");
+  assertEquals(deliveryBranchScope("rk", { status: "abandoned", process_key: "2" }), "rk:2");
+  const first = runScopedBranch("feat/x", deliveryBranchScope("rk", null));
+  const second = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "1" }));
+  const third = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "7" }));
+  assertEquals(new Set([first, second, third]).size, 3);
+});

@@ -235,6 +235,12 @@ export async function dispatchDeliveryGraphRun(
   // RECLAIMABLE stale claim (see `revertToStaleClaim`). Captured as a value (not read back off
   // `existing` after the CAS) because the CAS refreshes `updated_at` in place.
   const staleClaimUpdatedAt = existing?.updated_at;
+  // Branch scope (issue #1175 review — thread deliveryRunner.ts:194): a relaunch of a run that already
+  // FINISHED (`done`/`abandoned`) is a new execution whose earlier branches may be merged/left on the
+  // remote, so scope its generated branches by the finished instance too (its process key is unique per
+  // execution, hence deterministic per relaunch). A fresh run, a stale re-claim, or a `failed` re-run is
+  // unfinished work and keeps the run-key scope so WIP branches are restored.
+  const branchScope = deliveryBranchScope(runKey, existing);
   if (existing && existing.status === "running" && !reclaimingStaleClaim) {
     app.log.info("dispatch-delivery-graph short-circuit: already running", { runKey });
     return {
@@ -404,6 +410,7 @@ export async function dispatchDeliveryGraphRun(
     // node's seeded `nodeInputs` (absent → the runner's PT1H/PT30M/P1D defaults).
     launched = await runDeliveryGraph(app.engine, typedGraph, {
       runKey,
+      branchScope,
       nodeTimeout: options.nodeTimeout,
       probeTimeout: options.probeTimeout,
       escalationSlaTimeout: options.escalationSlaTimeout,
@@ -468,4 +475,13 @@ export async function dispatchDeliveryGraphRun(
     effective: launched.handle.effective,
   };
   }
+}
+
+/** The generated-branch scope for a launch of `runKey` given its pre-claim row (issue #1175). Exported for
+ * tests. A finished (`done`/`abandoned`) row with a recorded instance yields `<runKey>:<processKey>`, so
+ * each relaunch of a completed run gets branches no earlier execution used; anything else reuses `runKey`. */
+export function deliveryBranchScope(runKey: string, existing: { status: string; process_key?: string | null } | null | undefined): string {
+  const finished = existing != null && (existing.status === "done" || existing.status === "abandoned");
+  const prior = typeof existing?.process_key === "string" ? existing.process_key.trim() : "";
+  return finished && prior !== "" ? `${runKey}:${prior}` : runKey;
 }
