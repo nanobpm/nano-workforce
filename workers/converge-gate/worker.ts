@@ -192,16 +192,16 @@ export function makeHandler(deps: {
   /** The per-PR closer-look escalation record (issue #1176: one human escalation per head).
    * Omitted ⇒ no dedupe (unit fixtures); the bound handler wires the DB-backed store. */
   closerLook?: (app: Parameters<AppJobHandler<In, Out>>[1]) => CloserLookStore;
-  /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
-   * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
-   * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
-   * `processInstanceKey` no longer owns the PR row — a superseded run's gate must not park the
-   * replacement run's row nor persist an 'awaiting' record for it. Omitted ⇒ no-op, parked (unit fixtures). */
   /** Ownership fence for EVERY closer-look mutation (issue #1176 review): true while
    * `processInstanceKey` still owns the PR row (`pull_requests.process_key`). A superseded run's
    * delayed gate job must not demote, escalate, park or clear the replacement run's record. Checked
    * immediately before each write (after the GitHub reads). Omitted ⇒ owned (unit fixtures). */
   ownsRun?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
+  /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
+   * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
+   * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
+   * `processInstanceKey` no longer owns the PR row — a superseded run's gate must not park the
+   * replacement run's row nor persist an 'awaiting' record for it. Omitted ⇒ no-op, parked (unit fixtures). */
   parkForAssessment?: (
     app: Parameters<AppJobHandler<In, Out>>[1],
     prKey: string,
