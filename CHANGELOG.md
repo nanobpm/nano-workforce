@@ -1,3 +1,9 @@
+## [0.242.3](https://github.com/nanobpm/nano-workforce/compare/v0.242.2...v0.242.3) (2026-12-07)
+
+### Bug Fixes
+
+* **converge:** never count agent-authored comments as operator feedback ([#1173](https://github.com/nanobpm/nano-workforce/issues/1173)) ([d8e0385](https://github.com/nanobpm/nano-workforce/commit/d8e0385aafe5cf3de642496af3a89b64fc4ae5e7)), closes [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156) [#1156](https://github.com/nanobpm/nano-workforce/issues/1156)
+
 ## [0.242.2](https://github.com/nanobpm/nano-workforce/compare/v0.242.1...v0.242.2) (2026-12-07)
 
 ### Bug Fixes
