@@ -1,3 +1,9 @@
+## [0.242.5](https://github.com/nanobpm/nano-workforce/compare/v0.242.4...v0.242.5) (2026-12-07)
+
+### Bug Fixes
+
+* **converge:** escalate a thread-less 'Needs a closer look' once per head, with no agent fix rounds ([#1177](https://github.com/nanobpm/nano-workforce/issues/1177)) ([bc4e3c4](https://github.com/nanobpm/nano-workforce/commit/bc4e3c454abb63d51b04d0d4f4ef511857c7987f)), closes [#1176](https://github.com/nanobpm/nano-workforce/issues/1176)
+
 ## [0.242.4](https://github.com/nanobpm/nano-workforce/compare/v0.242.3...v0.242.4) (2026-12-07)
 
 ### Bug Fixes
