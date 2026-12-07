@@ -14,6 +14,7 @@ import {
   feedbackAckMarker,
   IMPLEMENT_FEEDBACK_CHECKPOINTS,
   issueReadCommand,
+  isRunOwnComment,
   parseClosingIssueNumbers,
   renderOperatorFeedbackBrief,
   reviewAckMarker,
@@ -358,4 +359,14 @@ test("a non-accept nano-assessment marker (reject/hold/bare) stays operator feed
   for (const [id, body] of [[74, "nano-assessment: reject"], [75, "nano-assessment: hold"], [76, "nano-assessment:"], [77, "nano-assessment: no 68de21c"]] as const) {
     assertEquals(derive([], [c(id, "jwulf", "OWNER", "2026-11-21T10:05:00Z", body)]).length, 1, body);
   }
+});
+
+// Copilot review of #1173: the existing `<!-- nano-agent-attribution -->` header is recognised, and the
+// marker only counts as a dedicated line — a quoted or inline mention never hides operator feedback.
+test("agent attribution is a dedicated marker line, incl. the nano-agent-attribution header (#1156)", () => {
+  assertEquals(isRunOwnComment("<!-- nano-agent-attribution -->\n**Agent note**: did X"), true);
+  assertEquals(isRunOwnComment(`Fixed.\n\n  ${NANO_AGENT_COMMENT_MARKER}  `), true);
+  assertEquals(isRunOwnComment(`> ${NANO_AGENT_COMMENT_MARKER}\nThe timeout is still missing`), false);
+  assertEquals(isRunOwnComment(`Why does your reply say ${NANO_AGENT_COMMENT_MARKER}? The timeout is still missing`), false);
+  assertEquals(isRunOwnComment("> <!-- nano-agent-attribution -->\nstill wrong"), false);
 });

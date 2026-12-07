@@ -114,6 +114,20 @@ export const AUTO_ACCEPT_NOTE_MARKER = "<!-- nwf:auto-accept -->";
  *  The agent prompts that post comments instruct it (guarded by app/operatorFeedback.test.ts). */
 export const NANO_AGENT_COMMENT_MARKER = "<!-- nano-agent -->";
 
+/** The pre-existing agent-attribution header some agents already emit (e.g. agent notes on linked
+ *  issues/PRs) — recognised as the same attribution (Copilot review of #1173). */
+export const NANO_AGENT_ATTRIBUTION_MARKER = "<!-- nano-agent-attribution -->";
+
+/** True when a line of `body` is exactly an agent-attribution marker (whitespace-trimmed). A quoted
+ *  (`> <!-- nano-agent -->`) or inline mention does NOT count, so an operator quoting the marker in a
+ *  correction never hides that correction from the feedback gate. */
+export function hasAgentAttributionLine(body: string): boolean {
+  return body.split(/\r?\n/).some((l) => {
+    const t = l.trim();
+    return t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER;
+  });
+}
+
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
  *  The agent posts under the operator's own credentials, so authorship cannot tell these apart — the
  *  content markers do. */
@@ -123,7 +137,7 @@ export function isRunOwnComment(body: string): boolean {
     body.includes(ISSUE_PR_LINK_MARKER_PREFIX) ||
     body.includes(SCOPE_DECISION_NOTE_MARKER) ||
     body.includes(AUTO_ACCEPT_NOTE_MARKER) ||
-    body.includes(NANO_AGENT_COMMENT_MARKER) ||
+    hasAgentAttributionLine(body) ||
     ackLines(body).length > 0 ||
     // A Copilot-advisory ack thread root (`<verdict>. nano-ack: <path> :: <text>`, app/github.ts).
     /nano-ack:\s*\S+\s+::\s+\S/.test(body)
