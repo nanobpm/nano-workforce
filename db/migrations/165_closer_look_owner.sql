@@ -1,4 +1,4 @@
--- 164_closer_look_owner.sql — issue #1176: an 'awaiting' closer-look row records the run (engine
+-- 165_closer_look_owner.sql — issue #1176: an 'awaiting' closer-look row records the run (engine
 -- process instance) that parked it. Every read checks that owner, so a row left behind by a
 -- cancelled or replaced run can never be mistaken for the current run's assessment wait.
 --
