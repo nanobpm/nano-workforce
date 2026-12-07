@@ -95,6 +95,20 @@ export function sameHead(a: string, b: string): boolean {
   return x !== "" && y !== "" && (x.startsWith(y) || y.startsWith(x));
 }
 
+/** Prefix of the poller's new-head release trigger (issue #1176). */
+export const NEW_HEAD_TRIGGER = "new head ";
+
+/** Pure: the closer-look state to persist after the poller releases an 'awaiting' row on `trigger`.
+ *  A NEW-HEAD release demotes the row to 'escalated' (dropping the replay fields): the gate on the
+ *  new head may return early as reviewStale without touching the row, and a row left 'awaiting' on
+ *  the old head would make every later poll pass re-release on the same "new head" — hot-looping
+ *  the gate instead of waiting for a fresh review. An accept release keeps the row (the gate clears
+ *  it on its clean pass). Returns null when no write is needed. */
+export function afterAssessmentRelease(state: CloserLookState, trigger: string): CloserLookState | null {
+  if (state.phase !== "awaiting" || !trigger.startsWith(NEW_HEAD_TRIGGER)) return null;
+  return { phase: "escalated", head: state.head };
+}
+
 /** Read the PR's closer-look state (null when absent or unreadable). */
 export function readCloserLook(data: DataLayer, prKey: string): CloserLookState | null {
   try {

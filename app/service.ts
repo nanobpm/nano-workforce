@@ -26,7 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
-import { readCloserLook, sameHead } from "./closerLook.ts";
+import { afterAssessmentRelease, NEW_HEAD_TRIGGER, readCloserLook, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -2053,6 +2053,8 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       if (assessment !== null) {
         const trigger = await assessmentTrigger(repo, number, token, assessment.head);
         if (trigger !== null) {
+          const demoted = afterAssessmentRelease(assessment, trigger);
+          if (demoted !== null) writeCloserLook(data, prKey, demoted);
           await prs(data).update(prKey, { status: "converging", updated_at: now() });
           await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: prKey, variables: { ready: true, detail: trigger } });
           console.log(`[poller] assessment ${trigger} -> ${prKey}`);
@@ -2136,7 +2138,7 @@ export async function assessmentTrigger(
   const readComments = deps.readComments ?? listIssueComments;
   const head = await readHead(repo, number, token).catch(() => null);
   if (!head) return null;
-  if (!sameHead(head, escalatedHead)) return `new head ${head.slice(0, 7)}`;
+  if (!sameHead(head, escalatedHead)) return `${NEW_HEAD_TRIGGER}${head.slice(0, 7)}`;
   const comments = await readComments(repo, number, token).catch(() => null);
   if (comments !== null && isAssessmentAccepted(comments, head)) return `assessment accepted ${head.slice(0, 7)}`;
   return null;

@@ -8,6 +8,7 @@ import { assert } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assessmentTrigger } from "./service.ts";
+import { afterAssessmentRelease } from "./closerLook.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 
@@ -139,4 +140,19 @@ test("#1176 poller: an accept comment for the escalated head releases the assess
 test("#1176 poller: no change (or an unreadable head) keeps waiting", async () => {
   assert((await assessmentTrigger("o/r", 1, "", H, { readHead: async () => H, readComments: async () => [] })) === null);
   assert((await assessmentTrigger("o/r", 1, "", H, { readHead: async () => null, readComments: async () => accept })) === null);
+});
+
+test("#1176 poller: a new-head release demotes the awaiting row so the next pass does not re-release", async () => {
+  const awaiting = { phase: "awaiting" as const, head: H, jobKey: "7", result: "{}" };
+  const t = await assessmentTrigger("o/r", 1, "", awaiting.head, { readHead: async () => "99de21c0aaaa", readComments: async () => [] });
+  assert(t !== null);
+  const next = afterAssessmentRelease(awaiting, t);
+  assert(next !== null && next.phase === "escalated" && next.head === H, JSON.stringify(next));
+  assert(next.jobKey === undefined && next.result === undefined, "replay fields must be dropped");
+  // The poller only releases an 'awaiting' row, so the stale gate's early return can no longer re-trigger.
+  assert(afterAssessmentRelease(next, t) === null);
+});
+
+test("#1176 poller: an accept release leaves the row for the gate to clear", () => {
+  assert(afterAssessmentRelease({ phase: "awaiting", head: H }, "assessment accepted 68de21c") === null);
 });
