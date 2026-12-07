@@ -73,3 +73,11 @@ test("contract: an envelope with NO branch round-trips to undefined (the consume
   const vars = repoEnvelopeVars("owner/repo", "main", null, null, null);
   assertEquals(harnessReadsBranchCreate({}, vars), undefined);
 });
+
+test("runScopedBranch suffixes a generated branch with the run key; blank key leaves it unchanged (#1175)", async () => {
+  const { runScopedBranch } = await import("./repoEnvelope.ts");
+  assertEquals(runScopedBranch("feat/adopt-nage", "F9F80B06-1234-5678"), "feat/adopt-nage-f9f80b06");
+  assert(runScopedBranch("feat/x", "run-1") !== runScopedBranch("feat/x", "run-2"));
+  assertEquals(runScopedBranch("feat/x", ""), "feat/x");
+  assertEquals(runScopedBranch("feat/x", null), "feat/x");
+});

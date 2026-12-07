@@ -72,6 +72,20 @@ export function sliceBranchCreate(taskId: string | null | undefined): string | n
   return isPlausibleBranchName(branch) ? branch : null;
 }
 
+/** The ONE canonical run-scoped suffix for a generated branch name (issue #1175). A fixed,
+ * graph-derived branch (`feat/<node.id>`, e.g. `feat/adopt-nage`) is reused by EVERY run of the same
+ * graph, so a branch left on the remote by an earlier run (its PR merged/closed, the branch not
+ * deleted) makes the next run's push non-fast-forward or `gh pr create` report the branch as not
+ * pushed. Suffixing with the run key scopes the branch to ONE run: a retry/relaunch of the SAME run
+ * (same `runKey`) re-derives the same branch (so WIP restore still matches), while a fresh run never
+ * collides with an earlier run's branch. The suffix is the first 8 alphanumerics of the key (a UUID's
+ * leading hex block) — short, ref-safe, and unique enough per graph. Returns `branch` unchanged for a
+ * blank/unusable key. */
+export function runScopedBranch(branch: string, runKey: string | null | undefined): string {
+  const suffix = (typeof runKey === "string" ? runKey : "").replace(/[^A-Za-z0-9]/g, "").slice(0, 8).toLowerCase();
+  return suffix === "" ? branch : `${branch}-${suffix}`;
+}
+
 /** Flatten a repository-isolation envelope object (as built by {@link repoEnvelopeVars} —
  * `{ "io.nanobpm.agentTask": { repository: { … } } }`) into the FLAT, dotted `io.nanobpm.agentTask.*`
  * key → string-value pairs the c8ctl worker harness reads from a service task's `<zeebe:taskHeaders>`

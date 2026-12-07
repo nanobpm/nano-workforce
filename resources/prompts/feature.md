@@ -81,7 +81,7 @@ Branch off — and open your PR against — the repository's **default branch**,
 UNLESS your appended task context carries a **"Base branch (authoritative)"**
 note pinning an epic integration branch. When it does, that branch wins
 everywhere below: branch off `origin/<that branch>`, read the epic's latest
-landed state there, and pass `gh pr create --base <that branch>`. A PR opened
+landed state there, and pass `gh pr create --base <that branch> --head feat/<task.id>`. A PR opened
 against the wrong base will not be merged into the epic.
 
 ## What to do
@@ -99,7 +99,9 @@ against the wrong base will not be merged into the epic.
 5. Run the last operator-feedback checkpoint (**before-pr-open**). If it surfaces
    feedback that requires code changes, make those changes, commit (`git commit
    -s`), and push again before continuing.
-6. Open a pull request with `gh pr create` describing the slice and linking the
+6. Open a pull request with `gh pr create --head feat/<task.id>` (**always pass
+   `--head`** — without it `gh` infers the head from local state and can report
+   the branch as not pushed) describing the slice and linking the
    parent issue with a **non-blocking** ref — `Refs #N` / `Part of #N`,
    or `Closes #N` when you delivered its full scope (but read the scope-split rule
    below before you reach for `Closes`). **Never link a parent issue with
@@ -231,7 +233,7 @@ choice you can't make alone, a blocking external dependency), **do not** silentl
 give up. Instead:
 
 1. **Preserve your work first.** Commit what you have (`git commit -s`), push
-   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft`) if one does
+   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`) if one does
    not exist yet. This is what lets a resumed agent (possibly on a different
    machine) pick up exactly where you left off — your context lives in git, not in
    this process.

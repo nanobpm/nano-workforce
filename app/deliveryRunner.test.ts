@@ -349,7 +349,9 @@ test("wait gateKeys default to a fresh per-run token so concurrent runs of one g
   assert(!gateKeyOf(a)?.startsWith(a.processDefinitionId.slice(-12)), "default gateKey is not the graph digest");
   // The deployable definition (id + bpmn) stays deterministic regardless of the per-run gate scope.
   assertEquals(a.processDefinitionId, b.processDefinitionId);
-  assertEquals(a.bpmn, b.bpmn);
+  // The BPMN differs only by the run-scoped agent branch suffix (issue #1175).
+  const unscoped = (x: string) => x.replace(/(branch\.create" value="feat\/[^"]*?)-[a-z0-9]{8}"/g, '$1"');
+  assertEquals(unscoped(a.bpmn), unscoped(b.bpmn));
 
   // An explicit runKey is honoured verbatim (reproducible seed).
   const seeded = await prepareOk(GRAPH, { runKey: "run-7" });
@@ -554,7 +556,7 @@ test("prepareDeliveryGraph injects the repository envelope PER agent cell from t
   assert(headers.some((h) => h.includes('task.allowPr" value="true"')), `expected a task.allowPr header, got ${JSON.stringify(headers)}`);
   // The deterministic per-node isolation branch (issue #776): the harness cuts `feat/<node.id>` itself,
   // so the agent can never be left committing on the base branch (a non-ff push that strands the run).
-  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/open-b"')), `expected a per-node branch.create header, got ${JSON.stringify(headers)}`);
+  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/open-b-')), `expected a per-node branch.create header, got ${JSON.stringify(headers)}`);
   // No `__repoSpec` marker survives injection — it is the compiler's digest-stable anchor only.
   assert(!p.bpmn.includes("__repoSpec"), "the __repoSpec marker is fully replaced");
   // No run-root `io.nanobpm.agentTask` variable — the envelope rides headers now, not a run variable.
@@ -611,7 +613,7 @@ test("a declared repository WITHOUT a base branch omits ref/baseRef — the harn
   assert(!headers.some((h) => h.includes("repository.baseRef")), "no baseRef either");
   // Even without a known base, the deterministic isolation branch is still emitted (issue #776): the
   // harness cuts `feat/<node.id>` off the cloned default tip, so the agent never commits on the default.
-  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/a"')), `expected branch.create even without a base, got ${JSON.stringify(headers)}`);
+  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/a-')), `expected branch.create even without a base, got ${JSON.stringify(headers)}`);
 });
 
 test("each agent cell gets its OWN deterministic feat/<node.id> branch.create — never a shared branch (#776)", async () => {
@@ -626,8 +628,8 @@ test("each agent cell gets its OWN deterministic feat/<node.id> branch.create �
   const p = await prepareOk(graph, {});
   const branches = agentHeaders(p.bpmn).filter((h) => h.includes("io.nanobpm.agentTask.branch.create"));
   // Two distinct cells → two distinct per-node branches, so no two agents can collide on one branch.
-  assert(branches.some((h) => h.includes('value="feat/impl-a"')), `expected feat/impl-a, got ${JSON.stringify(branches)}`);
-  assert(branches.some((h) => h.includes('value="feat/impl-b"')), `expected feat/impl-b, got ${JSON.stringify(branches)}`);
+  assert(branches.some((h) => h.includes('value="feat/impl-a-')), `expected feat/impl-a, got ${JSON.stringify(branches)}`);
+  assert(branches.some((h) => h.includes('value="feat/impl-b-')), `expected feat/impl-b, got ${JSON.stringify(branches)}`);
   assertEquals(branches.length, 2, "exactly one branch.create per agent cell");
 });
 
@@ -655,7 +657,7 @@ test("a node id that derives an invalid git ref degrades to NO branch.create —
   // Only the valid-id cell keeps a branch.create; the two invalid-ref ids emit none (their agents still
   // provision an isolated clone, they just cut their own branch inside it — the pre-#776 fallback).
   assertEquals(branches.length, 1, `only the valid id keeps a branch.create, got ${JSON.stringify(branches)}`);
-  assert(branches[0].includes('value="feat/ok"'), `expected feat/ok, got ${JSON.stringify(branches)}`);
+  assert(branches[0].includes('value="feat/ok-'), `expected feat/ok, got ${JSON.stringify(branches)}`);
 });
 
 test("agentNodeRepoEnvelope emits branch.create off the base when known, off the default when not, and omits it when blank (#776)", () => {
@@ -847,4 +849,39 @@ test("#1059 runDeliveryGraph echoes `effective` derived from the EXACT seeded va
     assertEquals(r.handle.effective.autoResolveEscalations, autoResolveEscalations === true);
     assertEquals(captured.autoResolveEscalations, autoResolveEscalations === true);
   }
+});
+
+test("two runs of the same graph get DISTINCT agent branches; a relaunch of one run re-derives the SAME branch (#1175)", async () => {
+  const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
+  const a = await prepareOk(GRAPH);
+  const b = await prepareOk(GRAPH);
+  assert(branchOf(a.bpmn) && branchOf(b.bpmn), "each run emits a branch.create");
+  assert(branchOf(a.bpmn) !== branchOf(b.bpmn), "an earlier run's leftover branch can never collide with a later run's");
+  const r1 = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f" });
+  const r2 = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f" });
+  assertEquals(branchOf(r1.bpmn), branchOf(r2.bpmn));
+  assert(branchOf(r1.bpmn)!.includes('value="feat/open-b-0a1b2c3d"'), `got ${branchOf(r1.bpmn)}`);
+});
+
+test("runDeliveryGraph serialises deploy+createInstance per definition so a concurrent run cannot start on another run's deploy (#1175)", async () => {
+  const log: string[] = [];
+  let latest = "";
+  const engine = {
+    async deployResources(rs: { content: string }[]) {
+      await new Promise((r) => setTimeout(r, 5));
+      latest = rs[0].content;
+      log.push("deploy");
+      return { deployed: 1 };
+    },
+    async createInstance() {
+      await new Promise((r) => setTimeout(r, 5));
+      log.push(`create:${latest.match(/feat\/open-b-([a-z0-9]{8})/)?.[1]}`);
+      return { processInstanceKey: "1" };
+    },
+  };
+  const opts = { repository: "owner/repo", baseBranch: "main" };
+  await Promise.all([runDeliveryGraph(engine, GRAPH, { ...opts, runKey: "aaaaaaaa" }), runDeliveryGraph(engine, GRAPH, { ...opts, runKey: "bbbbbbbb" })]);
+  // Either run may take the lock first, but each create must immediately follow its OWN deploy.
+  assertEquals([log[0], log[2]], ["deploy", "deploy"]);
+  assertEquals([log[1], log[3]].sort(), ["create:aaaaaaaa", "create:bbbbbbbb"]);
 });

@@ -27,7 +27,7 @@ import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLa
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import { DEFAULT_EVERY_MS, msToIsoDuration, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
-import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError } from "./repoEnvelope.ts";
+import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** The content digest of a compiled graph — `sha256(semanticBpmn)[:12]` — the single source of truth
@@ -188,9 +188,10 @@ export async function prepareDeliveryGraph(
   // so the env-dependent `cloneTimeoutMs` and the run-level fallback never enter the content address).
   // Throws `RepoEnvelopeUnresolvedError` when some agent cell resolves to NO repository and the run is
   // not `repoless` — a loud launch failure, never a silent launch-dir share (#684/#729).
-  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options);
-
   const runKey = options.runKey?.trim() || randomUUID();
+  // The agent cells' `branch.create` is suffixed with this run's key (issue #1175) so a later run of
+  // the same graph never collides with a branch an earlier run left on the remote.
+  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, runKey);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
   // isoDuration canonicalizes case and falls back to the default on a malformed/blank value.
@@ -230,8 +231,39 @@ export async function runDeliveryGraph(
 ): Promise<RunDeliveryResult> {
   const prep = await prepareDeliveryGraph(graph, options);
   if (!prep.ok) return prep;
-  const { processDefinitionId, bpmn, nodeInputs, runKey, runNodeTimeout, layout } = prep.prepared;
+  const { processDefinitionId } = prep.prepared;
+  // The deployed BPMN carries this run's key in each agent cell's `branch.create` (issue #1175), and
+  // `createInstance` starts the LATEST version of the definition — so deploy+create are serialised per
+  // definition id: a concurrent run of the same graph can never slip its deploy in between ours and
+  // start our instance on its branch names.
+  return withDefinitionLock(processDefinitionId, () => deployAndStart(engine, prep.prepared, options));
+}
 
+const definitionLocks = new Map<string, Promise<unknown>>();
+
+/** Run `fn` exclusively per process-definition id (an in-process promise chain), so a deploy and the
+ * `createInstance` that must start THAT deployed version are atomic w.r.t. sibling runs (issue #1175). */
+async function withDefinitionLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = definitionLocks.get(id) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  definitionLocks.set(id, settled);
+  try {
+    return await next;
+  } finally {
+    if (definitionLocks.get(id) === settled) definitionLocks.delete(id);
+  }
+}
+
+async function deployAndStart(
+  engine: Pick<EngineClient, "deployResources" | "createInstance">,
+  prepared: PreparedDeliveryGraph,
+  options: DeliveryRunOptions,
+): Promise<RunDeliveryResult> {
+  const { processDefinitionId, bpmn, nodeInputs, runKey, runNodeTimeout, layout } = prepared;
   await engine.deployResources([{ name: `${processDefinitionId}.bpmn`, content: bpmn, contentType: "application/xml" }]);
   // Per-node repository isolation (#739): the `io.nanobpm.agentTask.repository` envelope is now seeded
   // PER agent cell as a task header (injected into `bpmn` by `prepareDeliveryGraph` →
@@ -370,7 +402,7 @@ function xmlAttr(value: string): string {
  *   • On a non-`repoless` run, ANY agent cell that resolves to no repository throws
  *     `RepoEnvelopeUnresolvedError` (never a silent launch-dir share).
  * On a `repoless` run every marker is stripped (no envelope — the conscious checkout-less opt-out). */
-function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions): string {
+function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions, runKey: string): string {
   const repoless = options.repoless === true;
   const runRepo = trimOrNull(options.repository);
   const runBase = trimOrNull(options.baseBranch);
@@ -416,7 +448,9 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     // than emit an unusable branch.create.
     const nodeId = trimOrNull(declared.nodeId);
     const derivedBranch = nodeId ? `feat/${nodeId}` : null;
-    const branchCreate = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? derivedBranch : null;
+    // Validate the node-derived ref, then scope it to this run (issue #1175).
+    const scoped = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? runScopedBranch(derivedBranch, runKey) : null;
+    const branchCreate = scoped !== null && isPlausibleBranchName(scoped) ? scoped : null;
     // The unresolved invariant above guarantees a resolvable repo here on a non-repoless run.
     const envelope = agentNodeRepoEnvelope(effRepo ?? "", effBase, branchCreate);
     const flat = flattenAgentTaskEnvelope(envelope);
