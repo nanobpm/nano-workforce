@@ -33,8 +33,10 @@ import {
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
-import { deliveryGraphDigest, runDeliveryGraph } from "./deliveryRunner.ts";
+import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+
+export { freshBranchScope };
 
 /** The outcome of a dispatch attempt — mirrors the retained run lifecycle. `ok:false` carries the
  * path-qualified compile/validation errors (a staged graph should always recompile, but a corrupt
@@ -529,10 +531,3 @@ export function deliveryBranchScope(
   return stored !== "" ? stored : freshBranchScope(runKey);
 }
 
-/** A fresh (never-relaunched) run's branch scope (issue #1175). The run key verbatim — unless it starts with
- * `[`, in which case it is wrapped as the ONE-element JSON array `JSON.stringify([runKey])`. Relaunch scopes
- * are always TWO-element arrays and fresh scopes never otherwise start with `[`, so the two domains are
- * disjoint: an explicit key like `["rk","1"]` can never collide with the relaunch of `rk` from `1`. */
-export function freshBranchScope(runKey: string): string {
-  return runKey.startsWith("[") ? JSON.stringify([runKey]) : runKey;
-}

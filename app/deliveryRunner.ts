@@ -199,7 +199,7 @@ export async function prepareDeliveryGraph(
   // The execution scope (issue #1175): the run key for a fresh/unfinished run, a fresh scope for a
   // relaunch of a finished run. Generated branches AND agent enrollment dedupe keys derive from it, so a
   // finished run's relaunch never collides with the earlier execution's branch or delivered ledger row.
-  const executionScope = options.branchScope?.trim() || runKey;
+  const executionScope = options.branchScope?.trim() || freshBranchScope(runKey);
   const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
@@ -889,4 +889,12 @@ export function agentSlaCheckEvery(timeout: string): string {
   return ms > 0 && ms <= isoDurationToMs(AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_SLA_CHECK_MAX_INTERVAL)
     ? timeout
     : AGENT_SLA_CHECK_MAX_INTERVAL;
+}
+
+/** A fresh (never-relaunched) run's branch scope (issue #1175). The run key verbatim — unless it starts with
+ * `[`, in which case it is wrapped as the ONE-element JSON array `JSON.stringify([runKey])`. Relaunch scopes
+ * are always TWO-element arrays and fresh scopes never otherwise start with `[`, so the two domains are
+ * disjoint: an explicit key like `["rk","1"]` can never collide with the relaunch of `rk` from `1`. */
+export function freshBranchScope(runKey: string): string {
+  return runKey.startsWith("[") ? JSON.stringify([runKey]) : runKey;
 }

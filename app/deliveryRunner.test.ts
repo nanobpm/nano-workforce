@@ -12,7 +12,8 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
-import { prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
+import { relaunchBranchScope } from "./deliveryGraphDispatch.ts";
+import { freshBranchScope, prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope, runScopedBranch } from "./repoEnvelope.ts";
@@ -884,6 +885,16 @@ test("two runs of the same graph get DISTINCT agent branches; a relaunch of one 
   const scoped = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f", branchScope: "0a1b2c3d-4e5f:42" });
   assert(branchOf(scoped.bpmn)!.includes(`value="${runScopedBranch("feat/open-b", "0a1b2c3d-4e5f:42")}"`), "an explicit branchScope overrides the run key");
   assert(branchOf(r1.bpmn)!.includes(`value="${runScopedBranch("feat/open-b", "0a1b2c3d-4e5f")}"`), `got ${branchOf(r1.bpmn)}`);
+});
+
+test("a direct run with a '['-prefixed runKey gets the SAME fresh scope as dispatch, never a relaunch's (#1175)", async () => {
+  const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
+  const forged = '["rk","1"]';
+  const direct = await prepareOk(GRAPH, { runKey: forged });
+  const viaDispatch = await prepareOk(GRAPH, { runKey: forged, branchScope: freshBranchScope(forged) });
+  const relaunch = await prepareOk(GRAPH, { runKey: "rk", branchScope: relaunchBranchScope("rk", "1") });
+  assertEquals(branchOf(direct.bpmn), branchOf(viaDispatch.bpmn));
+  assert(branchOf(direct.bpmn) !== branchOf(relaunch.bpmn), "a direct fresh run must never share a relaunch's branch");
 });
 
 test("runDeliveryGraph serialises deploy+createInstance per definition so a concurrent run cannot start on another run's deploy (#1175)", async () => {
