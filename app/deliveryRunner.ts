@@ -196,7 +196,11 @@ export async function prepareDeliveryGraph(
   const runKey = options.runKey?.trim() || randomUUID();
   // The agent cells' `branch.create` is suffixed with this run's key (issue #1175) so a later run of
   // the same graph never collides with a branch an earlier run left on the remote.
-  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, options.branchScope?.trim() || runKey);
+  // The execution scope (issue #1175): the run key for a fresh/unfinished run, a fresh scope for a
+  // relaunch of a finished run. Generated branches AND agent enrollment dedupe keys derive from it, so a
+  // finished run's relaunch never collides with the earlier execution's branch or delivered ledger row.
+  const executionScope = options.branchScope?.trim() || runKey;
+  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
   // isoDuration canonicalizes case and falls back to the default on a malformed/blank value.
@@ -217,7 +221,7 @@ export async function prepareDeliveryGraph(
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
+    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
   }
   return {
     ok: true,
@@ -674,7 +678,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -701,12 +705,12 @@ function buildNodeInput(
       // that task reads — the SAME `target`/`dedupeKey` names an authored connector node seeds — with
       // the target DERIVED from the ONE canonical flag→target mapping ({@link agentEnrollmentTarget},
       // shared with the compiler so seed and element can never drift) and a run-unique dedupe key
-      // (`<runKey>:<element>:enrollment`), so a re-run of the same content-addressed graph enrolls
+      // (`<executionScope>:<element>:enrollment` — the run key, or a finished run relaunch's fresh scope), so a re-run of the same content-addressed graph enrolls
       // afresh while an at-least-once job redelivery collapses onto the one ledger row. The enrollment
       // inherits the run's escalation-steward opt-in the same way an authored converge connector does
       // (the worker resolves it from the durable `delivery_graph_runs` row, issue #889).
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
-      const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.runKey}:${ctx.element}:enrollment` } } : {};
+      const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
       return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
     }

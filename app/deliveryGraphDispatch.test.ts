@@ -664,3 +664,36 @@ test("#1175 review dispatchDeliveryGraphRun: done → relaunch → failed → re
   assertEquals(scopes().length, 1);
   assertEquals(scopes()[0]?.branch_scope, `${runKey}:PI-1`);
 });
+
+test("#1175 review dispatchDeliveryGraphRun: a claim lost to a concurrent NON-running row change rejects (never reports alreadyRunning)", async () => {
+  const instanceStates = new Map<string, string>();
+  const { app, started, runs } = makeApp({ instanceStates });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  instanceStates.set("PI-1", "COMPLETED");
+  // Interleave a dismissal (bumps `updated_at`, stays `done`) between the pre-claim read and the claim.
+  const realTable = app.data.table.bind(app.data);
+  let bumped = false;
+  Object.assign(app.data, {
+    table: (name: string, key: string) => {
+      const t = realTable(name, key);
+      if (name !== "delivery_graph_run_branch_scope") return t;
+      return {
+        ...t,
+        get: (k: unknown) => {
+          const row = runs()[0];
+          if (!bumped && row && row.status === "done") {
+            bumped = true;
+            runs()[0] = { ...row, updated_at: "9999-01-01T00:00:00.000Z" };
+          }
+          return t.get(k);
+        },
+      };
+    },
+  });
+  const res = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true, launchFence: { acquire: () => Promise.resolve(true), release: () => Promise.resolve() } });
+  assert(bumped, "the interleaving fired");
+  assert(!res.ok, "a lost claim against a non-running row must not report success");
+  assertEquals(started.length, 1);
+  assertEquals(runs()[0].status, "done");
+});

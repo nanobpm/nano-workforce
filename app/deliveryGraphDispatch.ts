@@ -295,6 +295,17 @@ export async function dispatchDeliveryGraphRun(
   const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim, branchScope, preClaimRow ?? undefined);
   if (!wonClaim) {
     const won = await runs.get(runKey);
+    // Only a concurrent RUNNING claim is "already running". A lost snapshot guard against a row that is
+    // NOT running (e.g. a dismissed `done` run whose `updated_at` moved) launched nothing, so reporting
+    // success would let the caller consume a staged proposal without a launch. Reject instead, so the
+    // caller keeps the proposal and can retry from fresh state (issue #1175 review).
+    if (won?.status !== "running") {
+      app.log.warn("dispatch-delivery-graph refused: the run row changed concurrently and no launch is running", { runKey, status: won?.status });
+      return {
+        ok: false,
+        errors: [{ path: "runKey", message: "the run changed concurrently while launching and nothing was launched; retry the dispatch" }],
+      };
+    }
     app.log.info("dispatch-delivery-graph short-circuit: launch claim raced a concurrent dispatch", { runKey });
     return {
       ok: true,

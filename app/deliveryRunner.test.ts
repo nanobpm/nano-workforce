@@ -813,6 +813,11 @@ test("#962 nodeInputs seeds the lowered enrollment config (target + run-unique d
   // A distinct runKey re-keys the enrollment (a fresh run re-enrolls; the SAME run's redelivery dedupes).
   const rerun = await prepareOk(graph, { runKey: "run-963" });
   assertEquals(rerun.nodeInputs.n0 && (rerun.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-963:n0:enrollment" }, "the dedupe key tracks the run key");
+  // A terminal relaunch (fresh branchScope, same runKey) re-keys enrollment too, so the earlier
+  // execution's delivered ledger row never skips the new PR's submit (issue #1175 review).
+  const relaunch = await prepareOk(graph, { runKey: "run-962", branchScope: "run-962:proc-7" });
+  assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment" }, "a terminal relaunch's enrollment follows its execution scope");
+  assertEquals((relaunch.nodeInputs.n0 as Record<string, unknown>).gateKey ?? undefined, (p.nodeInputs.n0 as Record<string, unknown>).gateKey ?? undefined, "gate keys stay run-keyed");
 });
 
 test("#962 a policy node with no fact-qualified outgoing edge still renders pr as REQUIRED in its prompt (compiler/runner share one derivation)", async () => {
