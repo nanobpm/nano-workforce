@@ -1835,3 +1835,24 @@ test("convergence-loop #1145: the review round consumes the closer-look brief (c
   const round = xml.slice(xml.indexOf('<bpmn:serviceTask id="review-round"'), xml.indexOf("</bpmn:serviceTask>", xml.indexOf('<bpmn:serviceTask id="review-round"')));
   assertStringIncludes(round, '<zeebe:output source="=null" target="operatorFeedbackBrief" />');
 });
+
+test("converge-gate #1156: an unresolved thread rooted by an attributed agent comment is not substantive", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  for (const marker of ["<!-- nano-agent -->", "<!-- nano-agent-attribution -->"]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: [`Fixed in abc123.\n${marker}`] }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, false, marker);
+  }
+  // A quoted marker is NOT agent attribution (it stays an operator thread); an untrusted root
+  // carrying the marker still blocks as substantive.
+  const { isAgentAttributedThread } = await import("./operatorFeedback.ts");
+  assertEquals(isAgentAttributedThread({ ...agentRoot, bodies: ["> <!-- nano-agent -->\nplease fix this"] }), false);
+  for (const t of [{ ...agentRoot, rootLogin: "rando", rootAssociation: "NONE", bodies: ["<!-- nano-agent -->"] }]) {
+    const handler = await makeUnderTest({ readThreads: async () => [t], readReviewBody: async () => "" });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+  }
+});

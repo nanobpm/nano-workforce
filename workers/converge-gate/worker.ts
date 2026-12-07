@@ -89,6 +89,7 @@ import { loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProt
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
+  isAgentAttributedThread,
   isOperatorThread,
   isTrustedAuthor,
   type OperatorFeedbackItem,
@@ -429,8 +430,10 @@ export function makeHandler(deps: {
       const unresolved = threadsRead.filter((t) => !t.isResolved);
       const unresolvedAckThreadCount = unresolved.filter((t) => isAckThread(t)).length;
       // An operator thread is counted ONCE, as operator feedback (recoverable), never also substantive.
-      const unresolvedThreadCount = unresolved.length - unresolvedAckThreadCount - unresolved.filter((t) => !isAckThread(t) && isOperatorThread(t)).length;
-      // (`isOperatorThread` excludes `nano-ack:`-rooted threads, so the two counts never overlap.)
+      // A thread the run itself rooted (attributed agent comment) is neither operator feedback nor a
+      // reviewer finding, so it is not substantive either (it would otherwise escalate to a human).
+      const unresolvedThreadCount = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t)).length;
+      // (`isOperatorThread`/`isAgentAttributedThread` are disjoint and exclude ack roots.)
       const advisories = parseSuppressedAdvisories(review.body);
       result = evaluateConvergeGate({
         unresolvedThreadCount,

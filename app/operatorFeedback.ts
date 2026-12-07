@@ -202,6 +202,14 @@ export function isOperatorThread(t: FeedbackThread): boolean {
   return !t.isResolved && isTrustedAuthor(t.rootAssociation, t.rootLogin) && !isRunOwnComment(t.bodies[0] ?? "");
 }
 
+/** An UNRESOLVED review thread the run itself rooted (trusted author + a dedicated agent-attribution
+ *  marker line). It is neither operator feedback nor a reviewer finding, so the converge gate must
+ *  not count it as substantive. `nano-ack:` roots are excluded: they keep their own ack-only route. */
+export function isAgentAttributedThread(t: FeedbackThread): boolean {
+  const root = t.bodies[0] ?? "";
+  return !t.isResolved && isTrustedAuthor(t.rootAssociation, t.rootLogin) && hasAgentAttributionLine(root) && !/nano-ack:\s*\S+\s+::\s+\S/.test(root);
+}
+
 /** A submitted PR review (`GET /pulls/{n}/reviews`) as the feedback derivation needs it. */
 export interface FeedbackReview {
   id: number;
