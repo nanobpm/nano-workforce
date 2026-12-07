@@ -7,6 +7,7 @@ import {
   abandonStatusForToken,
   abandonTokenFromUrl,
   abandonUrl,
+  FENCE_CHECK_COMMAND,
   isAbandoned,
   mintAbandonToken,
   prKeyForAbandonToken,
@@ -86,7 +87,7 @@ test("renderAbandonBrief embeds the concrete URL and the stop contract", () => {
 test("renderAbandonBrief makes the worker fence primary and the URL non-gating (issue #981)", () => {
   const brief = renderAbandonBrief("https://host/app/api/hooks/abandon?token=tok");
   // Fence first, via the plugin's contract (c8ctl-plugin-nano#320): fence-check exit codes + $NANO_FENCE.
-  assertEquals(brief.indexOf("fence-check") < brief.indexOf("https://host/app/api/hooks/abandon"), true);
+  assertEquals(brief.indexOf(FENCE_CHECK_COMMAND) < brief.indexOf("https://host/app/api/hooks/abandon"), true);
   assertEquals(/exit \*\*1\*\*[^\n]*\*\*abort\*\*/.test(brief), true, "lost lease aborts");
   assertEquals(brief.includes("exit **75**"), true, "transient fence result is defined");
   assertEquals(brief.includes("$NANO_FENCE"), true);
