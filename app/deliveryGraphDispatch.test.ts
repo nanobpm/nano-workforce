@@ -140,7 +140,7 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
     },
     log: noopLog(),
   } as unknown as AppApi;
-  return { app, started, cancelled, runs: () => tables.get("delivery_graph_runs") ?? [] };
+  return { app, started, cancelled, runs: () => tables.get("delivery_graph_runs") ?? [], scopes: () => tables.get("delivery_graph_run_branch_scope") ?? [] };
 }
 
 const HUMAN_ONLY = {
@@ -561,8 +561,34 @@ test("deliveryBranchScope: a finished run's relaunch gets a fresh branch scope; 
   assertEquals(deliveryBranchScope("rk", { status: "done", process_key: null }), "rk");
   assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "1" }), "rk:1");
   assertEquals(deliveryBranchScope("rk", { status: "abandoned", process_key: "2" }), "rk:2");
+  // done → relaunch (scope rk:1, instance 2) → failed / stale-running → re-run keeps rk:1, not rk.
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, "rk:1"), "rk:1");
+  assertEquals(deliveryBranchScope("rk", { status: "running", process_key: null }, "rk:1"), "rk:1");
+  // …and a finished relaunch gets a fresh scope off its own instance.
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "2" }, "rk:1"), "rk:2");
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, "  "), "rk");
   const first = runScopedBranch("feat/x", deliveryBranchScope("rk", null));
   const second = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "1" }));
   const third = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "7" }));
   assertEquals(new Set([first, second, third]).size, 3);
+});
+
+test("#1175 review dispatchDeliveryGraphRun: done → relaunch → failed → re-run keeps the relaunch's persisted branch scope", async () => {
+  const instanceStates = new Map<string, string>();
+  const { app, runs, scopes } = makeApp({ instanceStates });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  if (!first.ok) return;
+  const runKey = first.runKey;
+  assertEquals(scopes()[0]?.branch_scope, runKey, "a fresh run is scoped by its run key");
+  instanceStates.set("PI-1", "COMPLETED");
+  const relaunch = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(relaunch.ok && !relaunch.alreadyRunning);
+  assertEquals(scopes()[0]?.branch_scope, `${runKey}:PI-1`, "a finished run's relaunch gets a fresh scope");
+  // The relaunch fails; a re-run must keep `<runKey>:PI-1`, not fall back to the merged run-key branches.
+  runs()[0].status = "failed";
+  const retry = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(retry.ok && !retry.alreadyRunning);
+  assertEquals(scopes().length, 1);
+  assertEquals(scopes()[0]?.branch_scope, `${runKey}:PI-1`);
 });

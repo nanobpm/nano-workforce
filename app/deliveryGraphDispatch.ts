@@ -22,7 +22,9 @@ import {
   claimRunForLaunch,
   computeRunKey,
   DELIVERY_PHASE,
+  type DeliveryGraphRunBranchScope,
   type DeliveryGraphRunIdentity,
+  deliveryGraphRunBranchScopes,
   deliveryGraphRunIdentities,
   deliveryGraphRuns,
   isStaleLaunchClaim,
@@ -96,6 +98,14 @@ async function upsertRunIdentity(
     if (!(err instanceof Error) || !/UNIQUE constraint failed/i.test(err.message)) throw err;
     await identities.update(row.run_key, { graph_fingerprint: row.graph_fingerprint });
   }
+}
+
+async function upsertBranchScope(
+  scopes: ReturnType<typeof deliveryGraphRunBranchScopes>,
+  row: DeliveryGraphRunBranchScope,
+): Promise<void> {
+  if ((await scopes.get(row.run_key)) == null) await scopes.insert(row);
+  else await scopes.update(row.run_key, { branch_scope: row.branch_scope, updated_at: row.updated_at });
 }
 
 /** Dispatch a delivery graph as a running engine-native process — the operator action. Re-validates
@@ -239,8 +249,10 @@ export async function dispatchDeliveryGraphRun(
   // FINISHED (`done`/`abandoned`) is a new execution whose earlier branches may be merged/left on the
   // remote, so scope its generated branches by the finished instance too (its process key is unique per
   // execution, hence deterministic per relaunch). A fresh run, a stale re-claim, or a `failed` re-run is
-  // unfinished work and keeps the run-key scope so WIP branches are restored.
-  const branchScope = deliveryBranchScope(runKey, existing);
+  // unfinished work and keeps the scope PERSISTED on the row (`branch_scope`, else the run key) so WIP
+  // branches are restored — never the bare run key of an earlier, already-merged execution.
+  const branchScopes = deliveryGraphRunBranchScopes(app.data);
+  const branchScope = deliveryBranchScope(runKey, existing, (await branchScopes.get(runKey))?.branch_scope);
   if (existing && existing.status === "running" && !reclaimingStaleClaim) {
     app.log.info("dispatch-delivery-graph short-circuit: already running", { runKey });
     return {
@@ -393,6 +405,8 @@ export async function dispatchDeliveryGraphRun(
   // rethrowing so the phantom self-heals (issue #778 review — thread deliveryGraphDispatch.ts:229).
   try {
     await upsertRunIdentity(identities, { run_key: runKey, graph_fingerprint: graphFingerprint, created_at: claim.created_at });
+    // Persist the chosen branch scope BEFORE launch so a failed/stale re-run of this execution reuses it.
+    await upsertBranchScope(branchScopes, { run_key: runKey, branch_scope: branchScope, updated_at: claim.updated_at });
     if (existing) {
       const { run_key, created_at, ...patch } = claim;
       await runs.update(runKey, patch);
@@ -479,9 +493,16 @@ export async function dispatchDeliveryGraphRun(
 
 /** The generated-branch scope for a launch of `runKey` given its pre-claim row (issue #1175). Exported for
  * tests. A finished (`done`/`abandoned`) row with a recorded instance yields `<runKey>:<processKey>`, so
- * each relaunch of a completed run gets branches no earlier execution used; anything else reuses `runKey`. */
-export function deliveryBranchScope(runKey: string, existing: { status: string; process_key?: string | null } | null | undefined): string {
+ * each relaunch of a completed run gets branches no earlier execution used; an unfinished (failed/stale) row
+ * reuses its persisted `branch_scope` (so a retried relaunch keeps ITS branches), else `runKey`. */
+export function deliveryBranchScope(
+  runKey: string,
+  existing: { status: string; process_key?: string | null } | null | undefined,
+  storedScope?: string | null,
+): string {
   const finished = existing != null && (existing.status === "done" || existing.status === "abandoned");
   const prior = typeof existing?.process_key === "string" ? existing.process_key.trim() : "";
-  return finished && prior !== "" ? `${runKey}:${prior}` : runKey;
+  if (finished && prior !== "") return `${runKey}:${prior}`;
+  const stored = existing != null && typeof storedScope === "string" ? storedScope.trim() : "";
+  return stored !== "" ? stored : runKey;
 }

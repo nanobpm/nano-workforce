@@ -143,6 +143,19 @@ export interface DeliveryGraphRunIdentity {
 export const deliveryGraphRunIdentities = (data: DataLayer) =>
   data.table<DeliveryGraphRunIdentity>("delivery_graph_run_identity", "run_key");
 
+/** One row of the `delivery_graph_run_branch_scope` SIDE table (migration 164, issue #1175) — the
+ * generated-branch scope the run's latest launch used, so a failed/stale re-run of a relaunch keeps ITS
+ * branches instead of falling back to the run key. Kept off `delivery_graph_runs` like the identity. */
+export interface DeliveryGraphRunBranchScope {
+  run_key: string;
+  branch_scope: string;
+  updated_at: string;
+}
+
+/** The `delivery_graph_run_branch_scope` side-table accessor, keyed by `run_key`. */
+export const deliveryGraphRunBranchScopes = (data: DataLayer) =>
+  data.table<DeliveryGraphRunBranchScope>("delivery_graph_run_branch_scope", "run_key");
+
 /** How long a launch claim (`running` with no `process_key` yet) may stay unlaunched before it is
  * presumed dead (issue #852). A dispatch claims the row BEFORE the CPU-bound layout + deploy; a large
  * graph legitimately spends minutes there (54 nodes ≈ 105 s on merlin), but a process that dies
