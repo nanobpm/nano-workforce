@@ -817,7 +817,23 @@ test("#962 nodeInputs seeds the lowered enrollment config (target + run-unique d
   // execution's delivered ledger row never skips the new PR's submit (issue #1175 review).
   const relaunch = await prepareOk(graph, { runKey: "run-962", branchScope: "run-962:proc-7" });
   assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment" }, "a terminal relaunch's enrollment follows its execution scope");
-  assertEquals((relaunch.nodeInputs.n0 as Record<string, unknown>).gateKey ?? undefined, (p.nodeInputs.n0 as Record<string, unknown>).gateKey ?? undefined, "gate keys stay run-keyed");
+});
+
+test("#1175 a terminal relaunch (fresh branchScope) keeps a real wait node's gateKey run-keyed", async () => {
+  const graph: DeliveryGraph = {
+    nodes: [
+      { id: "open", kind: "agent", agent: { jobType: "senior:feature", converge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "open.pr", match: { prState: "merged" }, onTimeout: "escalate" } },
+    ],
+    edges: [{ from: "open.pr", to: "merged" }],
+  };
+  const gateKeyOf = (p: Awaited<ReturnType<typeof prepareOk>>) =>
+    (Object.values(p.nodeInputs).find((v) => "gateKey" in v) as { gateKey?: string } | undefined)?.gateKey;
+  const first = await prepareOk(graph, { runKey: "run-1175" });
+  const relaunch = await prepareOk(graph, { runKey: "run-1175", branchScope: "run-1175:proc-7" });
+  const firstKey = gateKeyOf(first);
+  assert(typeof firstKey === "string" && firstKey.startsWith("run-1175:"), `a wait node seeds a run-keyed gateKey, got ${String(firstKey)}`);
+  assertEquals(gateKeyOf(relaunch), firstKey, "a terminal relaunch's wait gateKey stays run-keyed (not branch-scoped)");
 });
 
 test("#962 a policy node with no fact-qualified outgoing edge still renders pr as REQUIRED in its prompt (compiler/runner share one derivation)", async () => {
