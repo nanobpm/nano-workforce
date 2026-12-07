@@ -1,3 +1,9 @@
+## [0.242.2](https://github.com/nanobpm/nano-workforce/compare/v0.242.1...v0.242.2) (2026-12-07)
+
+### Bug Fixes
+
+* **prompts:** name the fence check by one exact command (node "$NANO_FENCE_CHECK") ([#1171](https://github.com/nanobpm/nano-workforce/issues/1171)) ([a3c7322](https://github.com/nanobpm/nano-workforce/commit/a3c73225b28cd3ad82187de9106b6536283f28e9)), closes [#1170](https://github.com/nanobpm/nano-workforce/issues/1170)
+
 ## [0.242.1](https://github.com/nanobpm/nano-workforce/compare/v0.242.0...v0.242.1) (2026-12-05)
 
 ### Bug Fixes
