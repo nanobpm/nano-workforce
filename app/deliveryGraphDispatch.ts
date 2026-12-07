@@ -507,6 +507,13 @@ export async function dispatchDeliveryGraphRun(
  * tests. A finished (`done`/`abandoned`) row with a recorded instance yields `<runKey>:<processKey>`, so
  * each relaunch of a completed run gets branches no earlier execution used; an unfinished (failed/stale) row
  * reuses its persisted `branch_scope` (so a retried relaunch keeps ITS branches), else `runKey`. */
+/** A finished run's relaunch scope. Joined with a NUL separator — a character a (trimmed, HTTP/JSON-supplied)
+ * run key never carries — so a relaunch scope can never equal another run's plain run-key scope (e.g. an
+ * explicit run key `rk:1` vs. the relaunch of `rk` from instance `1`), which would collide their branches. */
+export function relaunchBranchScope(runKey: string, processKey: string): string {
+  return `${runKey}\u0000${processKey}`;
+}
+
 export function deliveryBranchScope(
   runKey: string,
   existing: { status: string; process_key?: string | null } | null | undefined,
@@ -514,7 +521,7 @@ export function deliveryBranchScope(
 ): string {
   const finished = existing != null && (existing.status === "done" || existing.status === "abandoned");
   const prior = typeof existing?.process_key === "string" ? existing.process_key.trim() : "";
-  if (finished && prior !== "") return `${runKey}:${prior}`;
+  if (finished && prior !== "") return relaunchBranchScope(runKey, prior);
   const stored = existing != null && typeof storedScope === "string" ? storedScope.trim() : "";
   return stored !== "" ? stored : runKey;
 }

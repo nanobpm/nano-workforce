@@ -631,14 +631,16 @@ test("deliveryBranchScope: a finished run's relaunch gets a fresh branch scope; 
   assertEquals(deliveryBranchScope("rk", { status: "running", process_key: "1" }), "rk");
   assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "1" }), "rk");
   assertEquals(deliveryBranchScope("rk", { status: "done", process_key: null }), "rk");
-  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "1" }), "rk:1");
-  assertEquals(deliveryBranchScope("rk", { status: "abandoned", process_key: "2" }), "rk:2");
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "1" }), "rk\u00001");
+  assertEquals(deliveryBranchScope("rk", { status: "abandoned", process_key: "2" }), "rk\u00002");
   // done → relaunch (scope rk:1, instance 2) → failed / stale-running → re-run keeps rk:1, not rk.
-  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, "rk:1"), "rk:1");
-  assertEquals(deliveryBranchScope("rk", { status: "running", process_key: null }, "rk:1"), "rk:1");
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, "rk\u00001"), "rk\u00001");
+  assertEquals(deliveryBranchScope("rk", { status: "running", process_key: null }, "rk\u00001"), "rk\u00001");
   // …and a finished relaunch gets a fresh scope off its own instance.
-  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "2" }, "rk:1"), "rk:2");
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "2" }, "rk\u00001"), "rk\u00002");
   assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, "  "), "rk");
+  // A relaunch scope never collides with a fresh run whose explicit key looks like `<rk>:<pk>`.
+  assert(deliveryBranchScope("rk", { status: "done", process_key: "1" }) !== deliveryBranchScope("rk:1", null));
   const first = runScopedBranch("feat/x", deliveryBranchScope("rk", null));
   const second = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "1" }));
   const third = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "7" }));
@@ -656,13 +658,13 @@ test("#1175 review dispatchDeliveryGraphRun: done → relaunch → failed → re
   instanceStates.set("PI-1", "COMPLETED");
   const relaunch = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
   assert(relaunch.ok && !relaunch.alreadyRunning);
-  assertEquals(scopes()[0]?.branch_scope, `${runKey}:PI-1`, "a finished run's relaunch gets a fresh scope");
+  assertEquals(scopes()[0]?.branch_scope, `${runKey}\u0000PI-1`, "a finished run's relaunch gets a fresh scope");
   // The relaunch fails; a re-run must keep `<runKey>:PI-1`, not fall back to the merged run-key branches.
   runs()[0].status = "failed";
   const retry = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
   assert(retry.ok && !retry.alreadyRunning);
   assertEquals(scopes().length, 1);
-  assertEquals(scopes()[0]?.branch_scope, `${runKey}:PI-1`);
+  assertEquals(scopes()[0]?.branch_scope, `${runKey}\u0000PI-1`);
 });
 
 test("#1175 review dispatchDeliveryGraphRun: a claim lost to a concurrent NON-running row change rejects (never reports alreadyRunning)", async () => {
