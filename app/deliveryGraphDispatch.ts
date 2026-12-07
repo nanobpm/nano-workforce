@@ -503,17 +503,20 @@ export async function dispatchDeliveryGraphRun(
   }
 }
 
-/** The generated-branch scope for a launch of `runKey` given its pre-claim row (issue #1175). Exported for
- * tests. A finished (`done`/`abandoned`) row with a recorded instance yields `<runKey>:<processKey>`, so
- * each relaunch of a completed run gets branches no earlier execution used; an unfinished (failed/stale) row
- * reuses its persisted `branch_scope` (so a retried relaunch keeps ITS branches), else `runKey`. */
-/** A finished run's relaunch scope. Joined with a NUL separator — a character a (trimmed, HTTP/JSON-supplied)
- * run key never carries — so a relaunch scope can never equal another run's plain run-key scope (e.g. an
- * explicit run key `rk:1` vs. the relaunch of `rk` from instance `1`), which would collide their branches. */
+/** A finished run's relaunch scope (issue #1175). Encoded as `JSON.stringify([runKey, processKey])` — an
+ * injective encoding: a JSON array literal is unambiguous for ANY pair of strings (control characters such
+ * as NUL included), and a plain run-key scope would have to be that exact JSON text to collide. Unlike a
+ * bare separator, no explicit run key (e.g. `rk:1` or `rk\u00001`) can forge the relaunch of `rk` from
+ * instance `1`, so their generated branches can never collide. */
 export function relaunchBranchScope(runKey: string, processKey: string): string {
-  return `${runKey}\u0000${processKey}`;
+  return JSON.stringify([runKey, processKey]);
 }
 
+/** The generated-branch scope for a launch of `runKey` given its pre-claim row (issue #1175). Exported for
+ * tests. A finished (`done`/`abandoned`) row with a recorded instance yields
+ * {@link relaunchBranchScope}`(runKey, processKey)`, so each relaunch of a completed run gets branches no
+ * earlier execution used; an unfinished (failed/stale) row reuses its persisted `branch_scope` (so a retried
+ * relaunch keeps ITS branches), else `runKey`. */
 export function deliveryBranchScope(
   runKey: string,
   existing: { status: string; process_key?: string | null } | null | undefined,
