@@ -19,6 +19,7 @@ import {
   computeRunKey,
   deriveDeliveryPhase,
   DELIVERY_PHASE,
+  deliveryGraphRunBranchScopes,
   deliveryGraphRunIdentities,
   deliveryGraphRuns,
   humanTaskElementId,
@@ -87,6 +88,18 @@ test("claimRunForLaunch: a TERMINAL row re-runs — the CAS flips it to running,
     assertEquals(await claimRunForLaunch(data, true, claim), true); // re-run: failed <> running → flips
     assertEquals(await claimRunForLaunch(data, true, claim), false); // now running → no second launch
     assertEquals((await runs.get("rk"))?.status, "running");
+  });
+});
+
+test("claimRunForLaunch: a relaunch of a finished run persists its new branch scope IN the claim transaction, so a crash before any later write cannot reuse the completed execution's branches", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), status: "done", process_key: "111" });
+    await deliveryGraphRunBranchScopes(data).insert({ run_key: "rk", branch_scope: "rk", updated_at: "2020-01-01T00:00:00.000Z" });
+    assertEquals(await claimRunForLaunch(data, true, claimRow("running"), "rk:111"), true);
+    // No further dispatch write happens (simulated crash): the claimed row lost process_key, yet the scope survives.
+    assertEquals((await runs.get("rk"))?.process_key, null);
+    assertEquals((await deliveryGraphRunBranchScopes(data).get("rk"))?.branch_scope, "rk:111");
   });
 });
 

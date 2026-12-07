@@ -289,7 +289,9 @@ export async function dispatchDeliveryGraphRun(
   // A value snapshot of the pre-claim row (the claim may refresh a cached row object in place), so a lost
   // approval fence can restore it exactly.
   const preClaimRow = existing ? { ...existing } : null;
-  const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim);
+  const preClaimScope = await branchScopes.get(runKey);
+  const preClaimScopeRow = preClaimScope ? { ...preClaimScope } : null;
+  const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim, branchScope);
   if (!wonClaim) {
     const won = await runs.get(runKey);
     app.log.info("dispatch-delivery-graph short-circuit: launch claim raced a concurrent dispatch", { runKey });
@@ -323,6 +325,9 @@ export async function dispatchDeliveryGraphRun(
       } else {
         await runs.delete(runKey);
       }
+      // Restore the pre-claim branch scope too: the claim persisted this launch's scope atomically.
+      if (preClaimScopeRow) await upsertBranchScope(branchScopes, preClaimScopeRow);
+      else if (await branchScopes.get(runKey)) await branchScopes.delete(runKey);
       app.log.warn("dispatch-delivery-graph refused: approval already consumed by a concurrent dispatch", { runKey });
       return {
         ok: false,
@@ -405,8 +410,9 @@ export async function dispatchDeliveryGraphRun(
   // rethrowing so the phantom self-heals (issue #778 review — thread deliveryGraphDispatch.ts:229).
   try {
     await upsertRunIdentity(identities, { run_key: runKey, graph_fingerprint: graphFingerprint, created_at: claim.created_at });
-    // Persist the chosen branch scope BEFORE launch so a failed/stale re-run of this execution reuses it.
-    await upsertBranchScope(branchScopes, { run_key: runKey, branch_scope: branchScope, updated_at: claim.updated_at });
+    // A relaunch's branch scope was persisted atomically with the launch claim (`claimRunForLaunch`); a
+    // fresh run's scope is its run key (the same value a retry derives with no side-row), recorded here.
+    if (!existing) await upsertBranchScope(branchScopes, { run_key: runKey, branch_scope: branchScope, updated_at: claim.updated_at });
     if (existing) {
       const { run_key, created_at, ...patch } = claim;
       await runs.update(runKey, patch);

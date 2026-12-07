@@ -205,15 +205,18 @@ export async function claimRunForLaunch(
   data: DataLayer,
   existing: boolean,
   claim: DeliveryGraphRun,
+  branchScope?: string,
 ): Promise<boolean> {
   if (!existing) {
     try {
       await deliveryGraphRuns(data).insert(claim);
-      return true;
     } catch (err) {
       if (!isUniqueConstraintFence(err)) throw err;
       return false;
     }
+    // A fresh run has no prior execution: its scope is the run key, which is also what a retry derives
+    // when no scope side-row exists, so no write is needed inside this fence.
+    return true;
   }
   const res = await data.open().tx(async (t) => {
     const flip = await t.exec(
@@ -242,6 +245,16 @@ export async function claimRunForLaunch(
     // status flip — the same "no stale side-state observable on a claimed row" invariant the instance-key
     // clear above enforces (issue #778 review — thread deliveryGraphDispatch.ts:180).
     await t.exec(`DELETE FROM "delivery_graph_run_identity" WHERE "run_key" = ?`, [claim.run_key]);
+    // Persist the relaunch's branch scope IN THE SAME transaction as the flip (issue #1175 review): the
+    // flip clears the finished instance's `process_key`, which is what the scope derives from, so a
+    // separate later write would leave a crash window where a retry reuses the completed execution's
+    // branches.
+    if (branchScope != null) {
+      await t.exec(
+        `INSERT INTO "delivery_graph_run_branch_scope" ("run_key", "branch_scope", "updated_at") VALUES (?, ?, ?) ON CONFLICT("run_key") DO UPDATE SET "branch_scope" = excluded."branch_scope", "updated_at" = excluded."updated_at"`,
+        [claim.run_key, branchScope, claim.updated_at],
+      );
+    }
     return true;
   });
   return res;

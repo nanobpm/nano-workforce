@@ -75,6 +75,16 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
               Object.assign(row, { status, phase, phase_node_id: null, updated_at: updatedAt });
               return { changed: 1 };
             }
+            // The branch-scope upsert the claim CAS runs in the same transaction (issue #1175 review).
+            if (sql.startsWith('INSERT INTO "delivery_graph_run_branch_scope"')) {
+              const [run_key, branch_scope, updated_at] = params;
+              const scopeRows = tables.get("delivery_graph_run_branch_scope") ?? [];
+              tables.set("delivery_graph_run_branch_scope", scopeRows);
+              const hit = scopeRows.find((r) => r["run_key"] === run_key);
+              if (hit) Object.assign(hit, { branch_scope, updated_at });
+              else scopeRows.push({ run_key, branch_scope, updated_at });
+              return { changed: 1 };
+            }
             const cols = [...sql.matchAll(/"(\w+)"\s*=\s*\?/g)].map((m) => m[1]);
             // The claim CAS (claimRunForLaunch) ends `… WHERE "run_key" = ? AND ("status" <> 'running'
             // OR ("process_key" IS NULL AND "updated_at" < ?))` — the run_key is the 2nd-to-last param,
