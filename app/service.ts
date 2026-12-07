@@ -26,7 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
-import { afterAssessmentRelease, NEW_HEAD_TRIGGER, readCloserLook, sameHead, writeCloserLook } from "./closerLook.ts";
+import { afterAssessmentRelease, isSameAssessmentWait, NEW_HEAD_TRIGGER, readCloserLook, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -2052,6 +2052,14 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       const assessment = closer?.phase === "awaiting" ? closer : null;
       if (assessment !== null) {
         const trigger = await assessmentTrigger(repo, number, token, assessment.head);
+        // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
+        // require the PR row to still be parked (a gate re-entry flips it to converging / re-parks it).
+        const current = trigger === null ? null : readCloserLook(data, prKey);
+        const row = trigger === null ? null : await prs(data).get(prKey);
+        if (trigger !== null && (!isSameAssessmentWait(assessment, current) || row?.status !== "waiting_review" || row?.waiting_since !== pr.waiting_since)) {
+          console.log(`[poller] assessment ${trigger} for ${prKey} superseded by a gate re-entry -> not released`);
+          continue;
+        }
         if (trigger !== null) {
           const demoted = afterAssessmentRelease(assessment, trigger);
           if (demoted !== null) writeCloserLook(data, prKey, demoted);

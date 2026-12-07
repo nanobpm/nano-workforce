@@ -1843,6 +1843,50 @@ test("converge-gate #1176: a superseded run's same-head pass persists no 'awaiti
   assertEquals(mem.rows.get("o/r#1").phase, "escalated");
 });
 
+test("converge-gate #1176: a superseded run's delayed job never demotes the replacement's 'awaiting' record", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "R1", result: "{}" });
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: "99de21c0aaaa" }),
+    readHeadSha: async () => "99de21c0aaaa",
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async (_app, _k, pik) => pik === "200", // the replacement run owns the row
+  });
+  await gate({ ...JOB, jobKey: "OLD", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(mem.rows.get("o/r#1"), { phase: "awaiting", head: ASSESS_HEAD, jobKey: "R1", result: "{}" });
+});
+
+test("converge-gate #1176: a superseded run's escalation write never overwrites the replacement's record", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async (_app, _k, pik) => pik === "200",
+  });
+  const res = await gate({ ...JOB, jobKey: "OLD", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(isEscalation(res), true);
+  assertEquals(mem.rows.size, 0);
+  // A clean pass of the old run must not clear the replacement's record either.
+  mem.rows.set("o/r#1", { phase: "escalated", head: ASSESS_HEAD });
+  const clean = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLEAN_REVIEW, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async (_app, _k, pik) => pik === "200",
+  });
+  await clean({ ...JOB, jobKey: "OLD2", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(mem.rows.get("o/r#1")?.phase, "escalated");
+});
+
 for (const [name, view] of [
   ["re-check timer → reviewStale (new head, no review yet)", { body: CLOSER_LOOK, commit: ASSESS_HEAD, head: "99de21c0aaaa" }],
   ["new verdict (clean review)", { body: CLEAN_REVIEW, commit: ASSESS_HEAD, head: ASSESS_HEAD }],

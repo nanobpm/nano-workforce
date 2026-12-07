@@ -119,6 +119,15 @@ export function endAssessmentWait(state: CloserLookState | null, jobKey: string 
   return { phase: "escalated", head: state.head };
 }
 
+/** Pure: is `current` still the SAME assessment wait the poller sampled as `sampled` (issue #1176
+ *  review)? The poller's GitHub reads are async; if the re-check timer fires meanwhile, the gate
+ *  re-enters, demotes the row and may park on an ORDINARY review wait. A release computed from the
+ *  stale sample must then publish nothing, or the shared `readiness-ready` would release that
+ *  ordinary wait without a fresh review. Same phase 'awaiting', head and parking job ⇒ still ours. */
+export function isSameAssessmentWait(sampled: CloserLookState, current: CloserLookState | null): boolean {
+  return current !== null && current.phase === "awaiting" && sampled.phase === "awaiting" && current.head === sampled.head && (current.jobKey ?? null) === (sampled.jobKey ?? null);
+}
+
 /** Read the PR's closer-look state (null when absent or unreadable). */
 export function readCloserLook(data: DataLayer, prKey: string): CloserLookState | null {
   try {

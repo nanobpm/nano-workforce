@@ -197,6 +197,11 @@ export function makeHandler(deps: {
    * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
    * `processInstanceKey` no longer owns the PR row — a superseded run's gate must not park the
    * replacement run's row nor persist an 'awaiting' record for it. Omitted ⇒ no-op, parked (unit fixtures). */
+  /** Ownership fence for EVERY closer-look mutation (issue #1176 review): true while
+   * `processInstanceKey` still owns the PR row (`pull_requests.process_key`). A superseded run's
+   * delayed gate job must not demote, escalate, park or clear the replacement run's record. Checked
+   * immediately before each write (after the GitHub reads). Omitted ⇒ owned (unit fixtures). */
+  ownsRun?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
   parkForAssessment?: (
     app: Parameters<AppJobHandler<In, Out>>[1],
     prKey: string,
@@ -213,6 +218,9 @@ export function makeHandler(deps: {
     reviewStale: false,
   });
   return async (job, app) => {
+    const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+    // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
+    const owns = async (key: string) => (deps.ownsRun ? await deps.ownsRun(app, key, pik).catch(() => false) : true);
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
     const { prKey, repo, prNumber } = job.variables;
@@ -235,7 +243,7 @@ export function makeHandler(deps: {
       const entryStore = deps.closerLook(app);
       const entryState = entryStore.read(entryKey);
       const exit = endAssessmentWait(entryState, job.jobKey);
-      if (exit !== null) entryStore.write(entryKey, exit);
+      if (exit !== null && (await owns(entryKey))) entryStore.write(entryKey, exit);
     }
 
     let result: ConvergeGateResult;
@@ -361,7 +369,6 @@ export function makeHandler(deps: {
           };
           // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
           // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-          const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
           const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
           // Superseded run: touch nothing durable — its token lives in a terminated instance.
           if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
@@ -391,7 +398,7 @@ export function makeHandler(deps: {
             convergeAckOnly: false,
             reviewStale: false,
           };
-          store?.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
           return out;
         }
       }
@@ -461,7 +468,8 @@ export function makeHandler(deps: {
     if (!result.convergeBlocked && deps.closerLook) {
       // A clean pass ends any closer-look sequence, so a later verdict gets the full sequence again.
       try {
-        deps.closerLook(app).clear(typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`);
+        const clearKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+        if (await owns(clearKey)) deps.closerLook(app).clear(clearKey);
       } catch {
         // Best-effort.
       }
@@ -630,6 +638,11 @@ export async function autoAcceptWithPolicy(
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   closerLook: (app) => dbCloserLookStore(app.data),
+  ownsRun: async (app, prKey, processInstanceKey) => {
+    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
+    const owner = (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
+    return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
+  },
   parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
     const prs = app.data.table<{
       pr_key: string;

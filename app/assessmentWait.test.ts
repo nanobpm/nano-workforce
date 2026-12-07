@@ -8,7 +8,7 @@ import { assert } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assessmentTrigger } from "./service.ts";
-import { afterAssessmentRelease } from "./closerLook.ts";
+import { afterAssessmentRelease, endAssessmentWait, isSameAssessmentWait } from "./closerLook.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 
@@ -155,4 +155,17 @@ test("#1176 poller: a new-head release demotes the awaiting row so the next pass
 
 test("#1176 poller: an accept release leaves the row for the gate to clear", () => {
   assert(afterAssessmentRelease({ phase: "awaiting", head: H }, "assessment accepted 68de21c") === null);
+});
+
+test("#1176 poller: a timer-driven gate re-entry during the trigger read voids the stale release", async () => {
+  const sampled = { phase: "awaiting" as const, head: H, jobKey: "7", result: "{}" };
+  // While assessmentTrigger awaited GitHub, the re-check timer re-entered the gate (job 8), which demoted the row.
+  const t = await assessmentTrigger("o/r", 1, "", sampled.head, { readHead: async () => "99de21c0aaaa", readComments: async () => [] });
+  assert(t !== null);
+  const afterTimer = endAssessmentWait(sampled, "8");
+  assert(!isSameAssessmentWait(sampled, afterTimer), "a demoted row must void the release");
+  // ...or re-parked on a fresh assessment wait (new parking job): still not the wait we sampled.
+  assert(!isSameAssessmentWait(sampled, { phase: "awaiting", head: H, jobKey: "9", result: "{}" }));
+  assert(!isSameAssessmentWait(sampled, null));
+  assert(isSameAssessmentWait(sampled, { ...sampled }));
 });
