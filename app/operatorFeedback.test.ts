@@ -7,6 +7,7 @@ import { evaluateConvergeGate } from "./convergeGate.ts";
 import { fetchPrReviews } from "./github.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import {
+  NANO_AGENT_COMMENT_MARKER,
   CLAIM_COMMENT_PREFIX,
   deriveOperatorFeedback,
   type FeedbackReview,
@@ -320,5 +321,35 @@ test("pagination: PR reviews beyond the first page (GitHub default 30) are read"
     globalThis.fetch = prevF;
     if (prevT === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevT;
+  }
+});
+
+// Issue #1156: agents post under the operator's credentials, so their own replies (e.g. to Copilot
+// verdicts) carry the nano-agent attribution marker and are never counted as operator feedback.
+test("agent-attributed comments, replies and review bodies are not operator feedback (#1156)", () => {
+  const agentReply = `Fixed in abc123 — the helper now validates input.\n\n${NANO_AGENT_COMMENT_MARKER}`;
+  assertEquals(derive([c(70, "jwulf", "OWNER", "2026-11-21T10:05:00Z", agentReply)], [c(71, "jwulf", "OWNER", "2026-11-21T10:06:00Z", agentReply)]), []);
+  const items = deriveOperatorFeedback({
+    repo: "o/r",
+    issues: [],
+    prComments: [],
+    threads: [{ isResolved: false, path: "a.ts", bodies: [agentReply], rootLogin: "jwulf", rootAssociation: "OWNER" }],
+    reviews: [{ id: 9, login: "jwulf", association: "OWNER", state: "COMMENTED", body: agentReply, submittedAt: "2026-11-21T10:07:00Z", url: null }],
+    reviewsSince: START,
+  });
+  assertEquals(items, []);
+  // A free-form operator comment without the marker still gates.
+  assertEquals(derive([], [c(72, "jwulf", "OWNER", "2026-11-21T10:08:00Z", "please also add docs")]).map((i) => i.id), [72]);
+});
+
+test("a bare nano-assessment marker comment (no sha) is not operator feedback (#1156)", () => {
+  assertEquals(derive([], [c(73, "jwulf", "OWNER", "2026-11-21T10:05:00Z", "nano-assessment: accept")]), []);
+});
+
+test("every prompt that posts GitHub comments instructs the nano-agent attribution marker (#1156)", () => {
+  for (const f of readdirSync("resources/prompts")) {
+    const md = readFileSync(`resources/prompts/${f}`, "utf8");
+    if (!/gh (pr|issue) comment|gh pr review|Reply in-thread/.test(md)) continue;
+    assertStringIncludes(md, NANO_AGENT_COMMENT_MARKER, `${f} must instruct the nano-agent attribution marker`);
   }
 });

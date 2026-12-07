@@ -108,6 +108,12 @@ export const SCOPE_DECISION_NOTE_MARKER = "<!-- nwf:scope-agent-decision -->";
  *  run's own comment, posted under the operator's credentials, never operator feedback. */
 export const AUTO_ACCEPT_NOTE_MARKER = "<!-- nwf:auto-accept -->";
 
+/** The hidden attribution marker every agent puts in each GitHub comment, reply or review body it
+ *  posts (issue #1156). Agents post under the operator's own gh credentials, so authorship cannot tell
+ *  an agent's reply (e.g. to a Copilot verdict) from free-form operator feedback — this marker does.
+ *  The agent prompts that post comments instruct it (guarded by app/operatorFeedback.test.ts). */
+export const NANO_AGENT_COMMENT_MARKER = "<!-- nano-agent -->";
+
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
  *  The agent posts under the operator's own credentials, so authorship cannot tell these apart — the
  *  content markers do. */
@@ -117,6 +123,7 @@ export function isRunOwnComment(body: string): boolean {
     body.includes(ISSUE_PR_LINK_MARKER_PREFIX) ||
     body.includes(SCOPE_DECISION_NOTE_MARKER) ||
     body.includes(AUTO_ACCEPT_NOTE_MARKER) ||
+    body.includes(NANO_AGENT_COMMENT_MARKER) ||
     ackLines(body).length > 0 ||
     // A Copilot-advisory ack thread root (`<verdict>. nano-ack: <path> :: <text>`, app/github.ts).
     /nano-ack:\s*\S+\s+::\s+\S/.test(body)
@@ -239,12 +246,17 @@ export interface OperatorFeedbackInput {
  * The ONE pattern both the assessment reader (app/humanAssessment.ts) and the feedback derivation use. */
 export const ASSESSMENT_ACCEPT_LINE_RE = /^nano-assessment:[ \t]+accept[ \t]+([0-9a-f]{7,64})\b/i;
 
+/** Any line-start `nano-assessment:` marker line with nothing but a verb/sha after it (e.g. a bare
+ *  `nano-assessment: accept`) — an instruction to the assessment gate, never agent feedback (#1156). */
+const ASSESSMENT_MARKER_ONLY_LINE_RE = /^nano-assessment:[ \t]*[a-z-]*[ \t]*[0-9a-f]{0,64}[ \t]*[.]?[ \t]*$/i;
+
 /** Pure: a comment body with its consumed assessment-acceptance marker lines removed. Any OTHER
  * instruction in the same comment — including text after the marker on the same line — is preserved and still counts as operator feedback. */
 export function stripAssessmentMarkers(body: string): string {
   return body
     .split(/\r?\n/)
     .flatMap((line) => {
+      if (ASSESSMENT_MARKER_ONLY_LINE_RE.test(line.trim())) return [];
       if (!ASSESSMENT_ACCEPT_LINE_RE.test(line)) return [line];
       const rest = line.replace(ASSESSMENT_ACCEPT_LINE_RE, "").replace(/^[ \t]*[;,:.-]?[ \t]*/, "");
       return rest.trim() === "" ? [] : [rest];

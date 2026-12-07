@@ -394,3 +394,17 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
+
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account, so the app cannot tell your comments from
+the operator's by author. End **every** comment, in-thread reply, and review body you post
+(`gh pr comment`, `gh issue comment`, `gh pr review`, review-thread replies) with this hidden
+marker on its own line:
+
+```
+<!-- nano-agent -->
+```
+
+Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
+convergence. Never add it to text a human wrote.
