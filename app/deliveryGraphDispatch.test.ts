@@ -75,6 +75,30 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
               Object.assign(row, { status, phase, phase_node_id: null, updated_at: updatedAt });
               return { changed: 1 };
             }
+            // The lost-fence rollback (releaseLostLaunchClaim, issue #1175 review): a CAS on the exact
+            // claim (`running`, NULL process_key, the claim's updated_at) — the run_key and updated_at are
+            // the last two params.
+            if (sql.includes("/*release-claim*/")) {
+              const [key, claimedAt] = params.slice(-2);
+              const rows = tables.get("delivery_graph_runs") ?? [];
+              const i = rows.findIndex((r) => r["run_key"] === key);
+              const row = rows[i];
+              if (!row || row["status"] !== "running" || row["process_key"] != null || row["updated_at"] !== claimedAt) return { changed: 0 };
+              if (sql.startsWith("DELETE")) rows.splice(i, 1);
+              else {
+                const setCols = [...sql.slice(0, sql.indexOf(" WHERE ")).matchAll(/"(\w+)"\s*=\s*\?/g)].map((m) => m[1]);
+                setCols.forEach((c, j) => {
+                  row[c] = params[j];
+                });
+              }
+              return { changed: 1 };
+            }
+            if (sql.startsWith('DELETE FROM "delivery_graph_run_branch_scope"')) {
+              const scopeRows = tables.get("delivery_graph_run_branch_scope") ?? [];
+              const i = scopeRows.findIndex((r) => r["run_key"] === params[0]);
+              if (i >= 0) scopeRows.splice(i, 1);
+              return { changed: i >= 0 ? 1 : 0 };
+            }
             // The branch-scope upsert the claim CAS runs in the same transaction (issue #1175 review).
             if (sql.startsWith('INSERT INTO "delivery_graph_run_branch_scope"')) {
               const [run_key, branch_scope, updated_at] = params;
@@ -546,6 +570,37 @@ test("#1111 review dispatchDeliveryGraphRun: a relaunch of an ENDED run is fence
   assertEquals(started.length, 1);
   assertEquals(runs()[0].status, "done", "the settled row is restored, not left claimed");
   assertEquals(runs()[0].process_key, "PI-1");
+});
+
+test("#1175 review dispatchDeliveryGraphRun: a lost approval fence restores the run row AND branch scope together, and never clobbers a concurrent re-claim", async () => {
+  const instanceStates = new Map<string, string>();
+  const { app, runs, scopes } = makeApp({ instanceStates });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  if (!first.ok) return;
+  const runKey = first.runKey;
+  instanceStates.set("PI-1", "COMPLETED");
+  // Variant 1: plain lost fence — the row is restored to `done` and the scope back to the run key.
+  const lost = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true, launchFence: { acquire: () => Promise.resolve(false), release: () => Promise.resolve() } });
+  assert(!lost.ok && lost.fenced === true);
+  assertEquals(runs()[0].status, "done");
+  assertEquals(scopes()[0]?.branch_scope, runKey, "the pre-claim scope is restored with the row");
+  // Variant 2: a concurrent dispatch takes the row over before the rollback runs — the rollback must
+  // leave the winner's row and scope untouched (no interleaved scope clobber).
+  const raced = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, {
+    repoless: true,
+    launchFence: {
+      acquire: () => {
+        Object.assign(runs()[0], { updated_at: "9999-01-01T00:00:00.000Z" });
+        scopes()[0].branch_scope = "winner-scope";
+        return Promise.resolve(false);
+      },
+      release: () => Promise.resolve(),
+    },
+  });
+  assert(!raced.ok && raced.fenced === true);
+  assertEquals(runs()[0].status, "running", "the winner's claim is not rolled back");
+  assertEquals(scopes()[0]?.branch_scope, "winner-scope", "the winner's scope is not overwritten");
 });
 
 test("#1111 review dispatchDeliveryGraphRun: a fresh claim that loses the approval fence drops its claim row; a failed launch releases the approval", async () => {

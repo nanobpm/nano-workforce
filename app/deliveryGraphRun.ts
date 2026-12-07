@@ -260,6 +260,45 @@ export async function claimRunForLaunch(
   return res;
 }
 
+/** Undo a won launch claim whose approval fence was lost (issue #1175 review): restore the pre-claim
+ * run row (or drop a fresh claim) AND its branch-scope side-row in ONE transaction. Restoring them as two
+ * separate writes lets a concurrent dispatch re-claim the just-restored terminal row between them, after
+ * which the scope restore would clobber the winner's freshly persisted scope. The row write is a CAS on
+ * the exact claim this caller wrote (`running`, NULL `process_key`, its `updated_at`); if anyone else has
+ * since taken the row, nothing is touched and `false` is returned. */
+export async function releaseLostLaunchClaim(
+  data: DataLayer,
+  claim: DeliveryGraphRun,
+  preClaimRow: DeliveryGraphRun | null,
+  preClaimScope: DeliveryGraphRunBranchScope | null,
+): Promise<boolean> {
+  const guard = `"run_key" = ? AND "status" = 'running' AND "process_key" IS NULL AND "updated_at" = ?`;
+  return data.open().tx(async (t) => {
+    let changed: number;
+    if (preClaimRow) {
+      const cols = Object.keys(preClaimRow).filter((c) => c !== "run_key");
+      const res = await t.exec(
+        `UPDATE "delivery_graph_runs" SET ${cols.map((c) => `"${c}" = ?`).join(", ")} WHERE /*release-claim*/ ${guard}`,
+        [...cols.map((c) => Reflect.get(preClaimRow, c)), claim.run_key, claim.updated_at],
+      );
+      changed = res.changed;
+    } else {
+      const res = await t.exec(`DELETE FROM "delivery_graph_runs" WHERE /*release-claim*/ ${guard}`, [claim.run_key, claim.updated_at]);
+      changed = res.changed;
+    }
+    if (changed !== 1) return false;
+    if (preClaimScope) {
+      await t.exec(
+        `INSERT INTO "delivery_graph_run_branch_scope" ("run_key", "branch_scope", "updated_at") VALUES (?, ?, ?) ON CONFLICT("run_key") DO UPDATE SET "branch_scope" = excluded."branch_scope", "updated_at" = excluded."updated_at"`,
+        [preClaimScope.run_key, preClaimScope.branch_scope, preClaimScope.updated_at],
+      );
+    } else {
+      await t.exec(`DELETE FROM "delivery_graph_run_branch_scope" WHERE "run_key" = ?`, [claim.run_key]);
+    }
+    return true;
+  });
+}
+
 /** Atomically reconcile a STALE launch claim to `failed` — the poller's mirror of
  * {@link claimRunForLaunch}, and the single canonical writer of that transition (the poller calls ONLY
  * this; it does not run its own unconditional update). A stale claim (`running`, NULL `process_key`,

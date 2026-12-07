@@ -29,6 +29,7 @@ import {
   deliveryGraphRuns,
   isStaleLaunchClaim,
   reconcileOriginalInstanceBeforeRelaunch,
+  releaseLostLaunchClaim,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
@@ -319,15 +320,9 @@ export async function dispatchDeliveryGraphRun(
       app.log.error("dispatch-delivery-graph launch fence threw", { runKey, error: String(err) });
     }
     if (!acquired) {
-      if (preClaimRow) {
-        const { run_key, ...restore } = preClaimRow;
-        await runs.update(runKey, restore);
-      } else {
-        await runs.delete(runKey);
-      }
-      // Restore the pre-claim branch scope too: the claim persisted this launch's scope atomically.
-      if (preClaimScopeRow) await upsertBranchScope(branchScopes, preClaimScopeRow);
-      else if (await branchScopes.get(runKey)) await branchScopes.delete(runKey);
+      // Restore the pre-claim row AND branch scope in ONE guarded transaction, so a concurrent dispatch
+      // can never re-claim the restored row between the two writes and have its scope clobbered.
+      await releaseLostLaunchClaim(app.data, claim, preClaimRow, preClaimScopeRow);
       app.log.warn("dispatch-delivery-graph refused: approval already consumed by a concurrent dispatch", { runKey });
       return {
         ok: false,
