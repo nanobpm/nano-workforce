@@ -298,9 +298,6 @@ export function makeHandler(deps: {
         // job. A redelivery of that same job replays it instead of being read as "already escalated".
         const replayed = replayCloserLook(closerState, job.jobKey);
         if (replayed) return replayed;
-        if (store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
-          return { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: new Date().toISOString(), operatorFeedbackBrief: "" };
-        }
         // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
         // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
         // must still escalate (security / divergence / failing check / scoped-in). Off by default.
@@ -321,6 +318,11 @@ export function makeHandler(deps: {
           } catch (err) {
             autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
           }
+        }
+        // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
+        // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
+        if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
+          return { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: new Date().toISOString(), operatorFeedbackBrief: "" };
         }
         if (autoAccepted || accepted) {
           // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's

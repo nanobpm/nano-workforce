@@ -1780,6 +1780,27 @@ test("converge-gate #1176: a redelivered escalation job replays its result inste
   assertEquals(await gate(job, {} as any), first);
 });
 
+test("converge-gate #1176: a same-head pass retries auto-accept before deduping the escalation", async () => {
+  const mem = memoryCloserLookStore();
+  let calls = 0;
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    autoAccept: async () => {
+      calls++;
+      if (calls === 1) throw new Error("comment write failed");
+      return { decision: "accept", category: null, reason: "ok", followUpUrl: null };
+    },
+  });
+  assertEquals(isEscalation(await gate({ ...JOB, jobKey: "J1" }, {} as any)), true);
+  const second = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals([calls, second.convergeBlocked, second.reviewStale], [2, false, false]);
+});
+
 test("convergence-loop: the review round consumes the operator-feedback brief (cleared on completion)", async () => {
   const { readFileSync } = await import("node:fs");
   const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
