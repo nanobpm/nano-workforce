@@ -103,6 +103,24 @@ test("claimRunForLaunch: a relaunch of a finished run persists its new branch sc
   });
 });
 
+test("claimRunForLaunch: a delayed dispatch whose snapshot (done/PI-1) was overtaken by a concurrent relaunch that finished as PI-2 loses the claim and never persists the stale rk:PI-1 scope", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), status: "done", process_key: "PI-1", updated_at: "2020-01-01T00:00:00.000Z" });
+    const snapshot = { ...(await runs.get("rk"))! };
+    // Concurrent dispatch relaunches and finishes as PI-2 with scope rk:PI-1.
+    assertEquals(await claimRunForLaunch(data, true, claimRow("running"), "rk:PI-1", snapshot), true);
+    await runs.update("rk", { status: "done", process_key: "PI-2", updated_at: "2020-01-02T00:00:00.000Z" });
+    // The delayed dispatch still holds the done/PI-1 snapshot and its derived stale scope.
+    assertEquals(await claimRunForLaunch(data, true, claimRow("running"), "rk:PI-1", snapshot), false);
+    assertEquals((await runs.get("rk"))?.process_key, "PI-2");
+    // A dispatch with the fresh snapshot claims and records the PI-2 scope.
+    const fresh = { ...(await runs.get("rk"))! };
+    assertEquals(await claimRunForLaunch(data, true, claimRow("running"), "rk:PI-2", fresh), true);
+    assertEquals((await deliveryGraphRunBranchScopes(data).get("rk"))?.branch_scope, "rk:PI-2");
+  });
+});
+
 test("claimRunForLaunch: re-running a terminal row clears the PRIOR instance key in the SAME atomic flip — a claimed `running` row is never visible pointing at a stale process_key", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);

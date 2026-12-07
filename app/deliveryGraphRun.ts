@@ -206,6 +206,7 @@ export async function claimRunForLaunch(
   existing: boolean,
   claim: DeliveryGraphRun,
   branchScope?: string,
+  observed?: Pick<DeliveryGraphRun, "status" | "process_key" | "updated_at">,
 ): Promise<boolean> {
   if (!existing) {
     try {
@@ -218,9 +219,16 @@ export async function claimRunForLaunch(
     // when no scope side-row exists, so no write is needed inside this fence.
     return true;
   }
+  // Snapshot guard (issue #1175 review): the caller derived `branchScope` (and its rollback snapshot) from
+  // the row it READ. If a concurrent dispatch relaunched and finished the run since (`done/PI-1` →
+  // `done/PI-2`), the row still passes the status predicate, so an unguarded flip would persist the
+  // stale `rk:PI-1` scope and reuse PI-2's completed branches. Requiring the row to still be exactly
+  // the observed one makes a moved row lose the claim instead.
+  const snapshotGuard = observed ? ` AND "status" = ? AND "process_key" IS ? AND "updated_at" = ?` : "";
+  const snapshotArgs = observed ? [observed.status, observed.process_key, observed.updated_at] : [];
   const res = await data.open().tx(async (t) => {
     const flip = await t.exec(
-      `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))`,
+      `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))${snapshotGuard}`,
       [
         claim.status,
         claim.process_key,
@@ -231,6 +239,7 @@ export async function claimRunForLaunch(
         claim.run_key,
         // #852: a stale launch claim (running, never got an instance key) is re-claimable.
         new Date(Date.now() - LAUNCH_CLAIM_TTL_MS).toISOString(),
+        ...snapshotArgs,
       ],
     );
     if (flip.changed !== 1) return false;

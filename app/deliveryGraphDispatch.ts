@@ -292,7 +292,7 @@ export async function dispatchDeliveryGraphRun(
   const preClaimRow = existing ? { ...existing } : null;
   const preClaimScope = await branchScopes.get(runKey);
   const preClaimScopeRow = preClaimScope ? { ...preClaimScope } : null;
-  const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim, branchScope);
+  const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim, branchScope, preClaimRow ?? undefined);
   if (!wonClaim) {
     const won = await runs.get(runKey);
     app.log.info("dispatch-delivery-graph short-circuit: launch claim raced a concurrent dispatch", { runKey });

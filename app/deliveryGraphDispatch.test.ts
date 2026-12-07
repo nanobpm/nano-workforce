@@ -114,14 +114,21 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
             // OR ("process_key" IS NULL AND "updated_at" < ?))` — the run_key is the 2nd-to-last param,
             // the stale-TTL threshold the last. Model BOTH branches so a stale re-claim wins.
             const isClaimCas = sql.includes('OR ("process_key" IS NULL AND "updated_at" < ?)');
-            const runKey = isClaimCas ? params[params.length - 2] : params[params.length - 1];
-            const staleBefore = isClaimCas ? (params[params.length - 1] as string) : null;
+            // The claim CAS may append a snapshot guard (status, process_key, updated_at) — issue #1175 review.
+            const hasSnapshot = isClaimCas && sql.includes('AND "status" = ? AND "process_key" IS ? AND "updated_at" = ?');
+            const tail = hasSnapshot ? 3 : 0;
+            const snap = hasSnapshot ? params.slice(params.length - 3) : null;
+            const runKey = isClaimCas ? params[params.length - 2 - tail] : params[params.length - 1];
+            const staleBefore = isClaimCas ? (params[params.length - 1 - tail] as string) : null;
             const rows = tables.get("delivery_graph_runs") ?? [];
             const row = rows.find((r) => r["run_key"] === runKey);
             const staleReclaimable =
               isClaimCas && row && row["status"] === "running" && (row["process_key"] == null) && typeof staleBefore === "string" && (row["updated_at"] as string) < staleBefore;
-            if (row && (row["status"] !== "running" || staleReclaimable)) {
-              for (let i = 0; i < cols.length - 1; i++) row[cols[i]] = params[i];
+            const snapshotHolds = !snap || (row && row["status"] === snap[0] && (row["process_key"] ?? null) === (snap[1] ?? null) && row["updated_at"] === snap[2]);
+            if (row && snapshotHolds && (row["status"] !== "running" || staleReclaimable)) {
+              // The claim CAS SETs exactly 6 columns; the rest of its `"col" = ?` matches are WHERE guards.
+              const setCount = isClaimCas ? 6 : cols.length - 1;
+              for (let i = 0; i < setCount; i++) row[cols[i]] = params[i];
               return { changed: 1 };
             }
             return { changed: 0 };
