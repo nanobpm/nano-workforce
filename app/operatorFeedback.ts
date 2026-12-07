@@ -246,9 +246,11 @@ export interface OperatorFeedbackInput {
  * The ONE pattern both the assessment reader (app/humanAssessment.ts) and the feedback derivation use. */
 export const ASSESSMENT_ACCEPT_LINE_RE = /^nano-assessment:[ \t]+accept[ \t]+([0-9a-f]{7,64})\b/i;
 
-/** Any line-start `nano-assessment:` marker line with nothing but a verb/sha after it (e.g. a bare
- *  `nano-assessment: accept`) — an instruction to the assessment gate, never agent feedback (#1156). */
-const ASSESSMENT_MARKER_ONLY_LINE_RE = /^nano-assessment:[ \t]*[a-z-]*[ \t]*[0-9a-f]{0,64}[ \t]*[.]?[ \t]*$/i;
+/** A line-start `nano-assessment: accept` marker line with nothing but an optional sha after it (e.g.
+ *  a bare `nano-assessment: accept`) — an instruction to the assessment gate, never agent feedback
+ *  (#1156). ONLY the `accept` verb is consumed: any other verb (`reject`, `hold`, …) or a bare
+ *  `nano-assessment:` is a human instruction the gate does not honour, so it stays operator feedback. */
+const ASSESSMENT_MARKER_ONLY_LINE_RE = /^nano-assessment:[ \t]+accept(?:[ \t]+[0-9a-f]{7,64})?[ \t]*[.]?[ \t]*$/i;
 
 /** Pure: a comment body with its consumed assessment-acceptance marker lines removed. Any OTHER
  * instruction in the same comment — including text after the marker on the same line — is preserved and still counts as operator feedback. */

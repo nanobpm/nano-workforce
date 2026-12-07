@@ -353,3 +353,9 @@ test("every prompt that posts GitHub comments instructs the nano-agent attributi
     assertStringIncludes(md, NANO_AGENT_COMMENT_MARKER, `${f} must instruct the nano-agent attribution marker`);
   }
 });
+
+test("a non-accept nano-assessment marker (reject/hold/bare) stays operator feedback (#1156)", () => {
+  for (const [id, body] of [[74, "nano-assessment: reject"], [75, "nano-assessment: hold"], [76, "nano-assessment:"], [77, "nano-assessment: no 68de21c"]] as const) {
+    assertEquals(derive([], [c(id, "jwulf", "OWNER", "2026-11-21T10:05:00Z", body)]).length, 1, body);
+  }
+});
