@@ -256,22 +256,11 @@ gh api repos/OWNER/REPO/pulls/PR/comments -f commit_id="$CID" -f path="PATH" -F 
 
 ## "Needs a closer look" with no open thread
 
-Sometimes the latest Copilot review's overall verdict is **"Needs a closer look"**
-but there is no open review thread. Copilot then states its concerns in the review
-**body** (the overview). When the process sends you such a round, your appended
-context carries a *Copilot says "Needs a closer look"* section. Then:
-
-1. Read the newest Copilot review body in full and list each concern it states.
-2. Fix each concern in code (commit, push), **or** post one PR comment
-   (`gh pr comment`) that answers every concern with evidence: tests you ran and
-   their result, your reasoning, and links to the code.
-3. If a concern needs a product or design decision, say so in that comment and
-   return `needs_input` with the question.
-4. Evidence only (no push): return `converged`. Pushed: return `addressed`.
-
-Do not request a review yourself (step 6 above still applies). The process
-re-requests the Copilot review once; if the fresh verdict still says "Needs a
-closer look", the PR goes to one human assessment.
+A Copilot verdict of **"Needs a closer look"** with no open review thread and no
+open-issue count asks for a **human** assessment. No push can clear it, so the
+process never sends you a fix round for it: it raises one escalation per head asking
+a human for `nano-assessment: accept <sha>`. Do not write replies to it, do not
+re-request a review for it, and do not treat it alone as a reason to keep working.
 
 ## Convergence / stop condition
 

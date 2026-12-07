@@ -60,7 +60,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { CLOSER_LOOK_BRIEF, type CloserLookStore, dbCloserLookStore, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
@@ -78,7 +78,6 @@ import {
   parseSuppressedAdvisories,
   type ReviewThread,
   reconcileReviewOpenFindings,
-  requestCopilotReview,
   requiredChecksVerdict,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
@@ -190,12 +189,30 @@ export function makeHandler(deps: {
   /** Opt-in auto-accept of a residual "Needs a closer look" verdict (issue #1133). Returns null when
    * auto-accept is OFF for this PR. Omitted ⇒ off (unit fixtures); the bound handler wires the real one. */
   autoAccept?: AutoAcceptRunner;
-  /** The per-PR closer-look sequence state (issue #1145: agent round → one re-review → human).
-   * Omitted ⇒ no sequence, straight to the human assessment (unit fixtures); the bound handler wires
-   * the DB-backed store. */
+  /** The per-PR closer-look escalation record (issue #1176: one human escalation per head).
+   * Omitted ⇒ no dedupe (unit fixtures); the bound handler wires the DB-backed store. */
   closerLook?: (app: Parameters<AppJobHandler<In, Out>>[1]) => CloserLookStore;
-  /** Re-request the Copilot review on the PR (issue #1145 re-review step). Best-effort. */
-  requestReview?: (repo: string, prNumber: number) => Promise<unknown>;
+  /** Ownership fence for EVERY closer-look mutation (issue #1176 review): true while
+   * `processInstanceKey` still owns the PR row (`pull_requests.process_key`). A superseded run's
+   * delayed gate job must not demote, escalate, park or clear the replacement run's record. Checked
+   * immediately before each write (after the GitHub reads). Omitted ⇒ owned (unit fixtures). */
+  ownsRun?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
+  /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
+   * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
+   * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
+   * `processInstanceKey` no longer owns the PR row — a superseded run's gate must not park the
+   * replacement run's row nor persist an 'awaiting' record for it. Omitted ⇒ no-op, parked (unit fixtures). */
+  parkForAssessment?: (
+    app: Parameters<AppJobHandler<In, Out>>[1],
+    prKey: string,
+    cutoff: string,
+    processInstanceKey: string | null,
+  ) => Promise<boolean>;
+  /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
+   * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
+   * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
+   * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
+  endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -206,6 +223,9 @@ export function makeHandler(deps: {
     reviewStale: false,
   });
   return async (job, app) => {
+    const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+    // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
+    const owns = async (key: string) => (deps.ownsRun ? await deps.ownsRun(app, key, pik).catch(() => false) : true);
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
     const { prKey, repo, prNumber } = job.variables;
@@ -216,6 +236,31 @@ export function makeHandler(deps: {
     const ghNumber = typeof prNumber === "number" ? prNumber : parsed?.number;
     if (!ghRepo || typeof ghNumber !== "number") {
       return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+    }
+    // EVERY exit of the assessment wait (accept, new head, new verdict, re-check timer) re-enters this
+    // gate, so this is the ONE place the 'awaiting' phase ends (issue #1176): demote it to 'escalated'
+    // (keeping the per-head record) before anything else, so no path out of this pass — reviewStale,
+    // an operator-feedback fix round, an escalation — leaves a stale 'awaiting' row that would make
+    // the poller release an ordinary review wait. Only a same-head re-park below writes it back.
+    // A redelivery of the parking job itself is excluded: it must still replay its stored result.
+    if (deps.closerLook) {
+      const entryKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+      const entryStore = deps.closerLook(app);
+      const entryState = entryStore.read(entryKey);
+      // REDELIVERY REPLAY FIRST (issue #1176 review): a redelivery of the job that persisted this
+      // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
+      // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
+      const replayed = replayCloserLook(entryState, job.jobKey, pik);
+      if (replayed) return replayed;
+      const exit = endAssessmentWait(entryState, job.jobKey);
+      if (exit !== null && (await owns(entryKey))) {
+        // Row cleanup FIRST (idempotent), then demote the record (issue #1176 review): if the cleanup
+        // throws or the worker stops in between, the record is still 'awaiting', so the redelivery
+        // re-derives `exit` and finishes the transition. The reverse order would strand the row on
+        // `waiting_review` behind an already-'escalated' record no retry ever revisits.
+        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik);
+        if (await owns(entryKey)) entryStore.write(entryKey, exit);
+      }
     }
 
     let result: ConvergeGateResult;
@@ -228,6 +273,10 @@ export function makeHandler(deps: {
       if (threadsRead === null) {
         return await nullReadBlock();
       }
+      // Captured BEFORE the review read (issue #1176 review): any verdict submitted after this instant
+      // is one this pass did not evaluate, so both the stale-review and the assessment park use it as
+      // `waiting_since` — a verdict landing mid-pass then satisfies the wait instead of predating it.
+      const readCutoff = new Date().toISOString();
       const review = await deps.readReview(ghRepo, ghNumber);
       // A null review read is an unverifiable read (no usable transport) — fail closed, same as a
       // null threads read. (A `{ body: "", commitId: null }` result is a verified "no Copilot
@@ -267,7 +316,7 @@ export function makeHandler(deps: {
           convergeBlockReason: "",
           convergeAckOnly: false,
           reviewStale: true,
-          reviewWaitCutoff: new Date().toISOString(),
+          reviewWaitCutoff: readCutoff,
         };
       }
       // VERDICT GATE (issue #923 §2): a head-current review whose OWN summary reports open,
@@ -291,64 +340,14 @@ export function makeHandler(deps: {
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(() => null) : null;
         const accepted = comments !== null && isAssessmentAccepted(comments, headSha);
-        // AGENT FIRST, ONE RE-REVIEW, THEN HUMAN (issue #1145): before the human assessment, the round
-        // agent answers the verdict (fix or evidence comment), then the review is re-requested once.
+        // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
+        // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
+        // the escalation nor dispatches an agent round — it parks on the review wait until a new
+        // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
         const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
         const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
         const closerState = store ? store.read(closerKey) : null;
-        // REDELIVERY (issue #1145 review): the phase and the result it produced are persisted in ONE
-        // write, keyed by this job. If this is that same job redelivered (the worker died after the
-        // write, before completion was accepted), replay the original result — including its
-        // review-wait cutoff — instead of advancing the sequence and skipping the agent round or the
-        // fresh review.
-        const replayed = replayCloserLook(closerState, job.jobKey);
-        if (replayed) {
-          // The re-review step persists before requesting the review; a crash in between would
-          // replay without ever requesting it, so re-issue the (idempotent) request on replay.
-          if (closerState?.phase === "re-review" && deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
-          return replayed;
-        }
-        let step = store ? nextCloserLookStep(closerState, headSha) : "escalate";
-        // The agent round rides the bounded ack-only retry (the BPMN bumps ackRetryRound on an
-        // ack-only block and escalates once it exceeds ackRetryMax). If that budget is already spent
-        // the agent round could never run, so escalate plainly instead of claiming it will.
-        const ackRound = job.variables.ackRetryRound;
-        const ackMax = job.variables.ackRetryMax;
-        if (step === "agent-round" && typeof ackRound === "number" && typeof ackMax === "number" && ackRound + 1 > ackMax) step = "escalate";
-        if (store && step === "agent-round") {
-          // Carry any pending operator feedback into the same round (it must not be dropped).
-          let feedbackBrief = "";
-          if (deps.readOperatorFeedback) {
-            const read = await deps.readOperatorFeedback(ghRepo, ghNumber, threadsRead);
-            if (read === null) return await nullReadBlock();
-            feedbackBrief = renderOperatorFeedbackBrief(read);
-          }
-          const verdict = reviewVerdictExcerpt(review.body);
-          const out = {
-            convergeBlocked: true,
-            convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
-              repo: ghRepo,
-              prNumber: ghNumber,
-              head: headSha,
-              verdict,
-              channel: "comment",
-            })} The round agent is answering the verdict first (fix or evidence), then the review is re-requested once.`,
-            // Recoverable: re-enters the review-round agent (bounded by ackRetryMax) with the brief.
-            convergeAckOnly: true,
-            reviewStale: false,
-            operatorFeedbackBrief: feedbackBrief ? `${feedbackBrief}\n\n${CLOSER_LOOK_BRIEF}` : CLOSER_LOOK_BRIEF,
-          };
-          store.write(closerKey, { phase: "agent-round", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
-          return out;
-        }
-        if (store && step === "re-review") {
-          const cutoff = new Date().toISOString();
-          // Park on the review wait: only a review submitted after the cutoff releases it.
-          const out = { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: cutoff, operatorFeedbackBrief: "" };
-          store.write(closerKey, { phase: "re-review", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
-          if (deps.requestReview) await deps.requestReview(ghRepo, ghNumber).catch(() => null);
-          return out;
-        }
+        // REDELIVERY of the job that persisted the record was already replayed at entry (above).
         // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
         // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
         // must still escalate (security / divergence / failing check / scoped-in). Off by default.
@@ -370,6 +369,29 @@ export function makeHandler(deps: {
             autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
           }
         }
+        // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
+        // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
+        // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
+        // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
+        // agent round.
+        if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
+          const cutoff = readCutoff;
+          const out = {
+            convergeBlocked: false,
+            convergeBlockReason: "",
+            convergeAckOnly: false,
+            reviewStale: false,
+            assessmentPending: true,
+            reviewWaitCutoff: cutoff,
+            operatorFeedbackBrief: "",
+          };
+          // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
+          // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
+          const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+          // Superseded run: touch nothing durable — its token lives in a terminated instance.
+          if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
+          return out;
+        }
         if (autoAccepted || accepted) {
           // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
           // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
@@ -382,7 +404,7 @@ export function makeHandler(deps: {
           }
           openFindings = [];
         } else {
-          return {
+          const out = {
             convergeBlocked: true,
             convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
               repo: ghRepo,
@@ -394,6 +416,8 @@ export function makeHandler(deps: {
             convergeAckOnly: false,
             reviewStale: false,
           };
+          if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          return out;
         }
       }
       if (openFindings.length > 0) {
@@ -462,7 +486,8 @@ export function makeHandler(deps: {
     if (!result.convergeBlocked && deps.closerLook) {
       // A clean pass ends any closer-look sequence, so a later verdict gets the full sequence again.
       try {
-        deps.closerLook(app).clear(typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`);
+        const clearKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+        if (await owns(clearKey)) deps.closerLook(app).clear(clearKey);
       } catch {
         // Best-effort.
       }
@@ -631,7 +656,32 @@ export async function autoAcceptWithPolicy(
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   closerLook: (app) => dbCloserLookStore(app.data),
-  requestReview: (repo, prNumber) => requestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  ownsRun: async (app, prKey, processInstanceKey) => {
+    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
+    const owner = (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
+    return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
+  },
+  parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
+    const prs = app.data.table<{
+      pr_key: string;
+      status: string | null;
+      waiting_since: string | null;
+      updated_at: string | null;
+      process_key: string | null;
+    }>("pull_requests", "pr_key");
+    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
+    const owner = (await prs.get(prKey))?.process_key ?? null;
+    if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
+    await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
+    return true;
+  },
+  endAssessmentRow: async (app, prKey, processInstanceKey) => {
+    const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");
+    const row = await prs.get(prKey);
+    const owner = row?.process_key ?? null;
+    if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
+    if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
+  },
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,

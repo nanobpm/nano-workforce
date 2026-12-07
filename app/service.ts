@@ -26,6 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
+import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -77,7 +78,7 @@ import {
   runGh,
   useGh,
 } from "./github.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
@@ -1272,6 +1273,9 @@ async function submitPrCritical(
       // #704/#497); publish its `process_key` now that the instance exists.
       await table.update(parsed.prKey, { process_key: processKey });
     }
+    // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
+    // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
+    retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
     // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
     // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
     // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
@@ -2044,6 +2048,32 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // review round. `null` → handled-but-not-finalized (cancel failed): skip this pass, stay pollable.
       const retired = await retireTerminalReviewWait(data, engine, pr, token);
       if (retired !== false) continue;
+      // ASSESSMENT-AWARE WAIT (issue #1176): a PR parked on an already-escalated "Needs a closer look"
+      // is released STRAIGHT back to the converge-gate by an accept comment or a new head (a new
+      // verdict is the fresh-review path below). No review nudge: the PR waits on a human, not Copilot.
+      // OWNER-CHECKED (issue #1176): only a row parked by THIS row's current run is its assessment
+      // wait. A stale 'awaiting' row (cancelled / replaced run) is retired here and the PR is treated
+      // as an ordinary review wait — never released without a fresh review.
+      const closer = readCloserLook(data, prKey);
+      const assessment = ownedAssessmentWait(closer, pr.process_key);
+      if (assessment === null && closer?.phase === "awaiting") retireAssessmentWait(data, prKey, pr.process_key == null ? null : String(pr.process_key));
+      if (assessment !== null) {
+        const trigger = await assessmentTrigger(repo, number, token, assessment.head);
+        // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
+        // require the PR row to still be parked (a gate re-entry flips it to converging / re-parks it).
+        if (trigger !== null && !(await assessmentWaitHeld(data, prKey, assessment, pr.waiting_since))) {
+          console.log(`[poller] assessment ${trigger} for ${prKey} superseded by a gate re-entry -> not released`);
+          continue;
+        }
+        if (trigger !== null) {
+          const demoted = afterAssessmentRelease(assessment, trigger);
+          if (demoted !== null) writeCloserLook(data, prKey, demoted);
+          await prs(data).update(prKey, { status: "converging", updated_at: now() });
+          await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: prKey, variables: { ready: true, detail: trigger } });
+          console.log(`[poller] assessment ${trigger} -> ${prKey}`);
+          continue;
+        }
+      }
       const reviews = await fetchPrReviews(repo, number, token);
       if (reviews === null) return; // no usable transport (no gh, no token) → idle
       const fresh = reviews
@@ -2053,6 +2083,7 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         .sort((a, b) => a.id - b.id)
         .pop();
       if (!fresh) {
+        if (assessment !== null) continue; // awaiting a human assessment — don't nudge Copilot
         // No fresh review yet. Copilot won't re-review a round with no new commit and dismisses
         // re-requests, so actively (re-)solicit the next review — throttled to one attempt per
         // REVIEW_NUDGE_MS window. The process's timer arm is the backstop if this never lands.
@@ -2083,8 +2114,18 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // credential so the stale guard sees the real head.
       const headSha = await readCurrentHead(repo, number, token).catch(() => null);
       if (isReviewStale(fresh.commit_id, headSha)) {
+        // Awaiting a human assessment: a late review of an older commit must not nudge Copilot either.
+        if (assessment !== null) continue;
         console.log(`[poller] review ${fresh.id} is stale (predates HEAD) -> re-soliciting ${prKey}`);
         await maybeRerequestReview(data, pr, token);
+        continue;
+      }
+      // A new verdict on a PR sampled as parked on an assessment wait: re-validate that wait after the
+      // async GitHub reads above, exactly like the explicit triggers — a re-check timer may have
+      // re-entered (and finalized) the gate meanwhile, and this pass must neither overwrite that row
+      // nor publish to an exited wait (issue #1176 review).
+      if (assessment !== null && !(await assessmentWaitHeld(data, prKey, assessment, pr.waiting_since))) {
+        console.log(`[poller] review ${fresh.id} for ${prKey} superseded by a gate re-entry -> not released`);
         continue;
       }
       await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
@@ -2101,6 +2142,38 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       console.error(`[poller] ${prKey}: ${err}`);
     }
   }
+}
+
+/** Is the sampled assessment wait still the live one? Re-reads the closer-look record and the PR row
+ * (after the caller's async GitHub reads): a gate re-entry demotes/re-parks the record or moves the row
+ * off `waiting_review`, voiding any release this poll pass computed (issue #1176). */
+async function assessmentWaitHeld(data: DataLayer, prKey: string, sampled: CloserLookState, waitingSince: string | null | undefined): Promise<boolean> {
+  if (!isSameAssessmentWait(sampled, readCloserLook(data, prKey))) return false;
+  const row = await prs(data).get(prKey);
+  return row?.status === "waiting_review" && row?.waiting_since === waitingSince;
+}
+
+/** Did an already-escalated closer-look assessment change (issue #1176)? Returns the trigger
+ * (`"new head …"` / `"assessment accepted …"`) or null. Unreadable reads fail to null (keep waiting;
+ * the process's re-check timer is the backstop). Exported for tests. */
+export async function assessmentTrigger(
+  repo: string,
+  number: number,
+  token: string,
+  escalatedHead: string,
+  deps: {
+    readHead?: (repo: string, number: number, token: string) => Promise<string | null>;
+    readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
+  } = {},
+): Promise<string | null> {
+  const readHead = deps.readHead ?? readCurrentHead;
+  const readComments = deps.readComments ?? listIssueComments;
+  const head = await readHead(repo, number, token).catch(() => null);
+  if (!head) return null;
+  if (!sameHead(head, escalatedHead)) return `${NEW_HEAD_TRIGGER}${head.slice(0, 7)}`;
+  const comments = await readComments(repo, number, token).catch(() => null);
+  if (comments !== null && isAssessmentAccepted(comments, head)) return `assessment accepted ${head.slice(0, 7)}`;
+  return null;
 }
 
 /** Marker embedded in the termination reason of an out-of-band terminal-PR retirement — the
@@ -2811,6 +2884,9 @@ export async function recordTerminationProvenance(
 ): Promise<boolean> {
   const row = await prs(data).get(prKey);
   if (!row || row.process_key == null || String(row.process_key) !== String(processKey)) return false;
+  // The terminated run's assessment wait ends with it (issue #1176): retire its 'awaiting' row so a
+  // resubmitted run never inherits it.
+  retireAssessmentWait(data, prKey, null);
   await prs(data).update(prKey, {
     termination_reason: reason,
     termination_process_key: String(processKey),

@@ -1,26 +1,25 @@
-// "Needs a closer look" with no open thread: agent answers first, one re-review, then a human
-// (issue #1145).
+// "Needs a closer look" with no open thread: ONE human assessment request per head, never an agent
+// fix round (issue #1176, superseding the agent-round/re-review sequence of issue #1145).
 //
-// Issue #1037 sent every head-current 🔵 "Needs a closer look" verdict with no open thread straight to
-// a human. That became the most frequent escalation. The verdict usually names a concern in the
-// review body that the round agent can fix or answer with evidence. So the converge-gate now walks a
-// fixed sequence per PR, and this module is the ONE place that decides the next step:
+// A head-current 🔵 "Needs a closer look" verdict with no open thread and no open-issue count is a
+// request for a HUMAN assessment (issue #1037). No agent push can clear it — every new head gets a
+// fresh review free to say the same thing — so dispatching agent rounds for it only burned turns on
+// replies that changed nothing (jwulf/friction#20). This module is the ONE place that decides, per
+// PR, whether the converge-gate raises the assessment escalation for a head:
 //
-//   1. agent-round — first closer-look verdict: block as a recoverable (ack-only) round and inject
-//      {@link CLOSER_LOOK_BRIEF} into the review-round prompt. The agent fixes the concern or posts a
-//      PR comment answering it with evidence.
-//   2. re-review — the agent answered without pushing (same head): re-request the Copilot review once
-//      on that head and wait for the fresh verdict. (If the agent PUSHED, the new head's review is
-//      already the fresh verdict, so this step is skipped.)
-//   3. escalate — the fresh verdict still says "Needs a closer look": the existing single human
-//      assessment (`nano-assessment: accept <sha>` stays the escape hatch).
+//   - escalate          — no escalation was raised for this head yet: raise exactly one, asking for
+//                         `nano-assessment: accept <sha>`, and record the head.
+//   - already-escalated — this head was already escalated: do NOT re-raise and do NOT dispatch a fix
+//                         round; park on the review wait until a new head/verdict or the human's
+//                         acceptance moves the PR on.
 //
-// A clean pass of the gate clears the row, so a later, unrelated closer-look verdict gets the whole
-// sequence again. The human escalation happens at most once per head: the escalate step only fires
-// after a fresh verdict, and the human's answer is what moves the PR on.
+// A clean pass of the gate clears the row, so a later, unrelated closer-look verdict is escalated again.
 import type { DataLayer } from "@nanobpm/urban";
 
-export type CloserLookPhase = "agent-round" | "re-review";
+// 'escalated' — the human assessment was raised for `head` (the token is on the escalation path).
+// 'awaiting'  — a later same-head pass parked the token on `gw-assessment-wait`; ONLY in this phase
+//               does the poller release it on an accept comment or a new head (issue #1176).
+export type CloserLookPhase = "escalated" | "awaiting";
 
 export interface CloserLookState {
   phase: CloserLookPhase;
@@ -30,6 +29,10 @@ export interface CloserLookState {
    *  replays the original result instead of advancing the sequence a second time. */
   jobKey?: string;
   result?: string;
+  /** The run (engine process instance key) that parked an 'awaiting' row. Every read of the
+   *  'awaiting' phase checks it against the PR's current run ({@link ownedAssessmentWait}); a row
+   *  without an owner, or owned by another instance, is never an assessment wait. */
+  owner?: string;
 }
 
 /** The converge-gate result shape a closer-look step persists and replays. */
@@ -40,12 +43,15 @@ export interface CloserLookResult {
   reviewStale?: boolean;
   reviewWaitCutoff?: string;
   operatorFeedbackBrief?: string;
+  assessmentPending?: boolean;
 }
 
 /** Pure: the persisted result to replay when `jobKey` is a redelivery of the job that wrote `state`
  *  (null when it is not, or the stored result is unreadable — then the sequence proceeds normally). */
-export function replayCloserLook(state: CloserLookState | null, jobKey: string | undefined): CloserLookResult | null {
+export function replayCloserLook(state: CloserLookState | null, jobKey: string | undefined, owner?: string | null): CloserLookResult | null {
   if (!state?.result || !jobKey || state.jobKey !== jobKey) return null;
+  // A row owned by another run is never replayed for this one (job keys are per-instance anyway).
+  if (owner != null && state.owner !== undefined && state.owner !== owner) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(state.result);
@@ -75,63 +81,82 @@ export function replayCloserLook(state: CloserLookState | null, jobKey: string |
   if (cutoff !== undefined) out.reviewWaitCutoff = cutoff;
   const brief = str("operatorFeedbackBrief");
   if (brief !== undefined) out.operatorFeedbackBrief = brief;
+  const pending = bool("assessmentPending");
+  if (pending !== undefined) out.assessmentPending = pending;
   return out;
 }
 
-export type CloserLookStep = "agent-round" | "re-review" | "escalate";
+export type CloserLookStep = "escalate" | "already-escalated";
 
 /** Pure: the next step for a closer-look verdict on `head`, given the PR's recorded state. */
 export function nextCloserLookStep(state: CloserLookState | null, head: string): CloserLookStep {
-  if (state === null) return "agent-round";
-  if (state.phase === "agent-round" && sameHead(state.head, head)) return "re-review";
-  // agent-round + a new head: the agent pushed, and this verdict is the re-review of its push.
-  // re-review: the fresh verdict on the re-requested head is still closer-look.
+  if (state !== null && sameHead(state.head, head)) return "already-escalated";
   return "escalate";
 }
 
-function sameHead(a: string, b: string): boolean {
+/** Same commit, tolerating an abbreviated SHA on either side; blank never matches. */
+export function sameHead(a: string, b: string): boolean {
   const x = a.trim().toLowerCase();
   const y = b.trim().toLowerCase();
   return x !== "" && y !== "" && (x.startsWith(y) || y.startsWith(x));
 }
 
-/** The prompt text injected into the review-round agent for the agent-round step. */
-export const CLOSER_LOOK_BRIEF = [
-  "",
-  "",
-  "---",
-  "",
-  '## Copilot says "Needs a closer look" — answer it (issue #1145)',
-  "",
-  'The latest Copilot review of the current head has the overall verdict **"Needs a closer look"**, but',
-  "no open review thread. Copilot often puts its concerns in the review BODY (the overview) without inline",
-  "threads, so:",
-  "",
-  "1. Read the latest Copilot review body in full (`gh api repos/<repo>/pulls/<n>/reviews` — the newest",
-  "   review by Copilot) and list each concern it states.",
-  "2. For each concern, either FIX it in code (commit with `git commit -s` and push), or post ONE PR",
-  "   comment (`gh pr comment`) that answers every concern with evidence: tests you ran and their result,",
-  "   your reasoning, and links to the code that handles it.",
-  "3. If a concern needs a product or design decision you cannot make, say so in that comment and",
-  "   finish with `status: \"needs_input\"` and the question.",
-  "4. If you only answered with evidence (no push), finish with `status: \"converged\"`. If you pushed,",
-  "   finish with `status: \"addressed\"`.",
-  "",
-  "Do NOT request a Copilot review yourself: the app re-requests it once on the current head. If the",
-  "fresh verdict still says \"Needs a closer look\", the PR goes to one human assessment.",
-].join("\n");
+/** Prefix of the poller's new-head release trigger (issue #1176). */
+export const NEW_HEAD_TRIGGER = "new head ";
+
+/** Pure: the 'awaiting' row as the assessment wait of run `owner` (the PR row's current
+ *  `process_key`), or null. Fails closed: an ownerless row (pre-#1176-owner data), a row parked by
+ *  another instance (a cancelled or replaced run), or an unknown current run is NOT a wait. */
+export function ownedAssessmentWait(state: CloserLookState | null, owner: string | null | undefined): CloserLookState | null {
+  if (state === null || state.phase !== "awaiting") return null;
+  if (state.owner === undefined || owner == null || state.owner !== String(owner)) return null;
+  return state;
+}
+
+/** Pure: the closer-look state to persist after the poller releases an 'awaiting' row on `trigger`.
+ *  A NEW-HEAD release demotes the row to 'escalated' (KEEPING the replay fields, so a redelivery of
+ *  the parking job whose completion was not yet accepted still replays `assessmentPending`): the gate on the
+ *  new head may return early as reviewStale without touching the row, and a row left 'awaiting' on
+ *  the old head would make every later poll pass re-release on the same "new head" — hot-looping
+ *  the gate instead of waiting for a fresh review. An accept release keeps the row (the gate clears
+ *  it on its clean pass). Returns null when no write is needed. */
+export function afterAssessmentRelease(state: CloserLookState, trigger: string): CloserLookState | null {
+  if (state.phase !== "awaiting" || !trigger.startsWith(NEW_HEAD_TRIGGER)) return null;
+  return { ...state, phase: "escalated" };
+}
+
+/** Pure: the state to persist when a converge-gate pass (job `jobKey`) starts while the row may be
+ *  'awaiting' — any gate entry means the assessment wait has exited, so demote it to 'escalated'
+ *  (head kept, replay fields dropped). Null when no write is needed: not awaiting, or `jobKey` is a
+ *  redelivery of the very job that parked (it must replay its stored result). */
+export function endAssessmentWait(state: CloserLookState | null, jobKey: string | undefined): CloserLookState | null {
+  if (state === null || state.phase !== "awaiting") return null;
+  if (jobKey !== undefined && state.jobKey === jobKey) return null;
+  return { phase: "escalated", head: state.head };
+}
+
+/** Pure: is `current` still the SAME assessment wait the poller sampled as `sampled` (issue #1176
+ *  review)? The poller's GitHub reads are async; if the re-check timer fires meanwhile, the gate
+ *  re-enters, demotes the row and may park on an ORDINARY review wait. A release computed from the
+ *  stale sample must then publish nothing, or the shared `readiness-ready` would release that
+ *  ordinary wait without a fresh review. Same phase 'awaiting', head and parking job ⇒ still ours. */
+export function isSameAssessmentWait(sampled: CloserLookState, current: CloserLookState | null): boolean {
+  return current !== null && current.phase === "awaiting" && sampled.phase === "awaiting" && current.head === sampled.head && (current.jobKey ?? null) === (sampled.jobKey ?? null) && (current.owner ?? null) === (sampled.owner ?? null);
+}
 
 /** Read the PR's closer-look state (null when absent or unreadable). */
 export function readCloserLook(data: DataLayer, prKey: string): CloserLookState | null {
   try {
     const row = data
       .source()
-      .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null }>("SELECT phase, head_sha, job_key, result FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
+      .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null; process_key: string | null }>("SELECT phase, head_sha, job_key, result, process_key FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
     if (!row) return null;
-    if (row.phase !== "agent-round" && row.phase !== "re-review") return null;
+    // Rows from the retired #1145 sequence ('agent-round' / 're-review') read as absent.
+    if (row.phase !== "escalated" && row.phase !== "awaiting") return null;
     const state: CloserLookState = { phase: row.phase, head: row.head_sha };
     if (row.job_key) state.jobKey = row.job_key;
     if (row.result) state.result = row.result;
+    if (row.process_key) state.owner = row.process_key;
     return state;
   } catch {
     return null;
@@ -143,10 +168,27 @@ export function writeCloserLook(data: DataLayer, prKey: string, state: CloserLoo
   data
     .source()
     .db.run(
-      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, updated_at = excluded.updated_at",
-      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, new Date().toISOString()],
+      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, process_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, process_key = excluded.process_key, updated_at = excluded.updated_at",
+      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString()],
     );
+}
+
+/** Retire the PR's 'awaiting' row unless it is owned by `keepOwner` (issue #1176): demote it to
+ *  'escalated' (keeping the head, so the per-head escalation dedupe survives) and drop its owner.
+ *  Called on cancel (`keepOwner` null: retire whatever is parked) and on resubmit (`keepOwner` = the
+ *  new run). Best-effort: no table ⇒ nothing to retire. */
+export function retireAssessmentWait(data: DataLayer, prKey: string, keepOwner: string | null): void {
+  try {
+    data
+      .source()
+      .db.run(
+        "UPDATE closer_look_rounds SET phase = 'escalated', process_key = NULL, updated_at = ? WHERE pr_key = ? AND phase = 'awaiting' AND (? IS NULL OR process_key IS NULL OR process_key <> ?)",
+        [new Date().toISOString(), prKey, keepOwner, keepOwner],
+      );
+  } catch {
+    // No table/row: nothing to retire.
+  }
 }
 
 /** Forget the PR's closer-look state (the gate passed). */
