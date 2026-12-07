@@ -31,6 +31,7 @@
 // convergence (a single epic comment cannot sensibly block N unrelated slices; an operator who needs
 // a slice to change comments on its PR, which IS gated).
 
+import { isAckThread } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
 
@@ -206,8 +207,15 @@ export function isOperatorThread(t: FeedbackThread): boolean {
  *  marker line). It is neither operator feedback nor a reviewer finding, so the converge gate must
  *  not count it as substantive. `nano-ack:` roots are excluded: they keep their own ack-only route. */
 export function isAgentAttributedThread(t: FeedbackThread): boolean {
-  const root = t.bodies[0] ?? "";
-  return !t.isResolved && isTrustedAuthor(t.rootAssociation, t.rootLogin) && hasAgentAttributionLine(root) && !/nano-ack:\s*\S+\s+::\s+\S/.test(root);
+  // EVERY body must be run-own: a human (operator/reviewer) reply inside an agent-rooted thread is
+  // pushback that must still block, so one non-attributed body keeps the thread substantive.
+  return (
+    !t.isResolved &&
+    t.bodies.length > 0 &&
+    isTrustedAuthor(t.rootAssociation, t.rootLogin) &&
+    t.bodies.every((b) => hasAgentAttributionLine(b)) &&
+    !isAckThread({ isResolved: t.isResolved, path: t.path, bodies: t.bodies })
+  );
 }
 
 /** A submitted PR review (`GET /pulls/{n}/reviews`) as the feedback derivation needs it. */

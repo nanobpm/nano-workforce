@@ -433,7 +433,7 @@ export function makeHandler(deps: {
       // A thread the run itself rooted (attributed agent comment) is neither operator feedback nor a
       // reviewer finding, so it is not substantive either (it would otherwise escalate to a human).
       const unresolvedThreadCount = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t)).length;
-      // (`isOperatorThread`/`isAgentAttributedThread` are disjoint and exclude ack roots.)
+      // (Disjoint; exclude ack roots. An agent-rooted thread with ANY non-run reply stays substantive.)
       const advisories = parseSuppressedAdvisories(review.body);
       result = evaluateConvergeGate({
         unresolvedThreadCount,

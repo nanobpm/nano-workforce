@@ -1850,6 +1850,15 @@ test("converge-gate #1156: an unresolved thread rooted by an attributed agent co
   // carrying the marker still blocks as substantive.
   const { isAgentAttributedThread } = await import("./operatorFeedback.ts");
   assertEquals(isAgentAttributedThread({ ...agentRoot, bodies: ["> <!-- nano-agent -->\nplease fix this"] }), false);
+  // A human reply inside an agent-rooted thread is pushback: the thread stays substantive and blocks.
+  {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->", "no, this fix is wrong"] }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true);
+  }
   for (const t of [{ ...agentRoot, rootLogin: "rando", rootAssociation: "NONE", bodies: ["<!-- nano-agent -->"] }]) {
     const handler = await makeUnderTest({ readThreads: async () => [t], readReviewBody: async () => "" });
     const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
