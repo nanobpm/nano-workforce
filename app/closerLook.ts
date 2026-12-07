@@ -109,6 +109,16 @@ export function afterAssessmentRelease(state: CloserLookState, trigger: string):
   return { phase: "escalated", head: state.head };
 }
 
+/** Pure: the state to persist when a converge-gate pass (job `jobKey`) starts while the row may be
+ *  'awaiting' — any gate entry means the assessment wait has exited, so demote it to 'escalated'
+ *  (head kept, replay fields dropped). Null when no write is needed: not awaiting, or `jobKey` is a
+ *  redelivery of the very job that parked (it must replay its stored result). */
+export function endAssessmentWait(state: CloserLookState | null, jobKey: string | undefined): CloserLookState | null {
+  if (state === null || state.phase !== "awaiting") return null;
+  if (jobKey !== undefined && state.jobKey === jobKey) return null;
+  return { phase: "escalated", head: state.head };
+}
+
 /** Read the PR's closer-look state (null when absent or unreadable). */
 export function readCloserLook(data: DataLayer, prKey: string): CloserLookState | null {
   try {

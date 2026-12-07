@@ -2101,6 +2101,8 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // credential so the stale guard sees the real head.
       const headSha = await readCurrentHead(repo, number, token).catch(() => null);
       if (isReviewStale(fresh.commit_id, headSha)) {
+        // Awaiting a human assessment: a late review of an older commit must not nudge Copilot either.
+        if (assessment !== null) continue;
         console.log(`[poller] review ${fresh.id} is stale (predates HEAD) -> re-soliciting ${prKey}`);
         await maybeRerequestReview(data, pr, token);
         continue;

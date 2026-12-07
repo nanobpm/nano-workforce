@@ -60,7 +60,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { type CloserLookStore, dbCloserLookStore, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
@@ -194,8 +194,15 @@ export function makeHandler(deps: {
   closerLook?: (app: Parameters<AppJobHandler<In, Out>>[1]) => CloserLookStore;
   /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
    * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
-   * comment, a new head, or a new verdict. Omitted ⇒ no-op (unit fixtures). */
-  parkForAssessment?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, cutoff: string) => Promise<void>;
+   * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
+   * `processInstanceKey` no longer owns the PR row — a superseded run's gate must not park the
+   * replacement run's row nor persist an 'awaiting' record for it. Omitted ⇒ no-op, parked (unit fixtures). */
+  parkForAssessment?: (
+    app: Parameters<AppJobHandler<In, Out>>[1],
+    prKey: string,
+    cutoff: string,
+    processInstanceKey: string | null,
+  ) => Promise<boolean>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -216,6 +223,19 @@ export function makeHandler(deps: {
     const ghNumber = typeof prNumber === "number" ? prNumber : parsed?.number;
     if (!ghRepo || typeof ghNumber !== "number") {
       return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
+    }
+    // EVERY exit of the assessment wait (accept, new head, new verdict, re-check timer) re-enters this
+    // gate, so this is the ONE place the 'awaiting' phase ends (issue #1176): demote it to 'escalated'
+    // (keeping the per-head record) before anything else, so no path out of this pass — reviewStale,
+    // an operator-feedback fix round, an escalation — leaves a stale 'awaiting' row that would make
+    // the poller release an ordinary review wait. Only a same-head re-park below writes it back.
+    // A redelivery of the parking job itself is excluded: it must still replay its stored result.
+    if (deps.closerLook) {
+      const entryKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+      const entryStore = deps.closerLook(app);
+      const entryState = entryStore.read(entryKey);
+      const exit = endAssessmentWait(entryState, job.jobKey);
+      if (exit !== null) entryStore.write(entryKey, exit);
     }
 
     let result: ConvergeGateResult;
@@ -341,8 +361,10 @@ export function makeHandler(deps: {
           };
           // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
           // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-          if (deps.parkForAssessment) await deps.parkForAssessment(app, closerKey, cutoff);
-          store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+          const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+          // Superseded run: touch nothing durable — its token lives in a terminated instance.
+          if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
           return out;
         }
         if (autoAccepted || accepted) {
@@ -608,10 +630,19 @@ export async function autoAcceptWithPolicy(
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   closerLook: (app) => dbCloserLookStore(app.data),
-  parkForAssessment: async (app, prKey, cutoff) => {
-    await app.data
-      .table<{ pr_key: string; status: string | null; waiting_since: string | null; updated_at: string | null }>("pull_requests", "pr_key")
-      .update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
+  parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
+    const prs = app.data.table<{
+      pr_key: string;
+      status: string | null;
+      waiting_since: string | null;
+      updated_at: string | null;
+      process_key: string | null;
+    }>("pull_requests", "pr_key");
+    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
+    const owner = (await prs.get(prKey))?.process_key ?? null;
+    if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
+    await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
+    return true;
   },
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
