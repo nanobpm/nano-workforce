@@ -118,6 +118,7 @@
           <nano:extend name="reviewStale" type="boolean" optional="true" />
           <nano:extend name="reviewWaitCutoff" type="string" optional="true" />
           <nano:extend name="operatorFeedbackBrief" type="string" optional="true" />
+          <nano:extend name="assessmentPending" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="EscalationIn" name="Record escalation — input">
           <nano:extend name="prKey" type="string" />
@@ -800,19 +801,50 @@
           <zeebe:output source="=reviewStale" target="reviewStale" />
           <zeebe:output source="=reviewWaitCutoff" target="reviewWaitCutoff" />
           <zeebe:output source="=operatorFeedbackBrief" target="operatorFeedbackBrief" />
+          <zeebe:output source="=if assessmentPending = true then true else false" target="assessmentPending" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_converged</bpmn:incoming>
       <bpmn:incoming>f_convergedHead</bpmn:incoming>
       <bpmn:incoming>f_assessmentResume</bpmn:incoming>
+      <bpmn:incoming>f_assessmentChanged</bpmn:incoming>
+      <bpmn:incoming>f_assessmentRecheck</bpmn:incoming>
       <bpmn:outgoing>f_toConvergeGate</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:exclusiveGateway id="gw-converge-gate" name="comments addressed?" default="f_convergeOk">
       <bpmn:incoming>f_toConvergeGate</bpmn:incoming>
       <bpmn:outgoing>f_convergeBlocked</bpmn:outgoing>
       <bpmn:outgoing>f_convergeStale</bpmn:outgoing>
+      <bpmn:outgoing>f_assessmentWait</bpmn:outgoing>
       <bpmn:outgoing>f_convergeOk</bpmn:outgoing>
     </bpmn:exclusiveGateway>
+    <bpmn:eventBasedGateway id="gw-assessment-wait" name="assessment accepted, new head / verdict, or re-check?">
+      <bpmn:incoming>f_assessmentWait</bpmn:incoming>
+      <bpmn:outgoing>f_toAssessmentChange</bpmn:outgoing>
+      <bpmn:outgoing>f_toAssessmentTimer</bpmn:outgoing>
+    </bpmn:eventBasedGateway>
+    <bpmn:intermediateCatchEvent id="wait-assessment" name="Wait: accept / new head / new verdict">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:output source="=false" target="assessmentPending" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_toAssessmentChange</bpmn:incoming>
+      <bpmn:outgoing>f_assessmentChanged</bpmn:outgoing>
+      <bpmn:messageEventDefinition id="med_assessmentReady" messageRef="Message_readinessReady" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="wait-assessment-recheck" name="Wait: assessment re-check">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:output source="=false" target="assessmentPending" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_toAssessmentTimer</bpmn:incoming>
+      <bpmn:outgoing>f_assessmentRecheck</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_assessmentRecheck">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=reviewWaitTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
     <bpmn:exclusiveGateway id="gw-ack-retry" name="auto-ack within budget?" default="f_ackEscalate">
       <bpmn:incoming>f_convergeBlocked</bpmn:incoming>
       <bpmn:outgoing>f_ackRetry</bpmn:outgoing>
@@ -981,6 +1013,13 @@
     <bpmn:sequenceFlow id="f_convergeStale" name="review stale" sourceRef="gw-converge-gate" targetRef="persist-round">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=reviewStale = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_assessmentWait" name="assessment already escalated — wait, no agent round" sourceRef="gw-converge-gate" targetRef="gw-assessment-wait">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=assessmentPending = true and convergeBlocked != true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_toAssessmentChange" sourceRef="gw-assessment-wait" targetRef="wait-assessment" />
+    <bpmn:sequenceFlow id="f_toAssessmentTimer" sourceRef="gw-assessment-wait" targetRef="wait-assessment-recheck" />
+    <bpmn:sequenceFlow id="f_assessmentChanged" name="accepted / new head / new verdict" sourceRef="wait-assessment" targetRef="check-converge" />
+    <bpmn:sequenceFlow id="f_assessmentRecheck" name="re-check backstop" sourceRef="wait-assessment-recheck" targetRef="check-converge" />
     <bpmn:sequenceFlow id="f_convergeOk" name="addressed / default" sourceRef="gw-converge-gate" targetRef="liveness-scope" />
     <bpmn:sequenceFlow id="f_toScopeGate" sourceRef="classify-scope" targetRef="gw-scope-gate" />
     <bpmn:sequenceFlow id="f_scopeBlocked" name="scope under-delivered" sourceRef="gw-scope-gate" targetRef="persist-escalation-scope">
@@ -1189,7 +1228,7 @@
       <bpmndi:BPMNShape id="BPMNShape_EndPrGone" bpmnElement="EndPrGone">
         <dc:Bounds x="6159" y="982" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6200" y="979" width="82" height="42" />
+          <dc:Bounds x="6176" y="1043" width="82" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_persist-escalation-noprogress" bpmnElement="persist-escalation-noprogress">
@@ -1267,6 +1306,24 @@
           <dc:Bounds x="4840" y="462" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-assessment-wait" bpmnElement="gw-assessment-wait" isMarkerVisible="true">
+        <dc:Bounds x="5027" y="815" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4953" y="910" width="78" height="70" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-assessment" bpmnElement="wait-assessment">
+        <dc:Bounds x="5234" y="822" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="5208" y="775" width="89" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-assessment-recheck" bpmnElement="wait-assessment-recheck">
+        <dc:Bounds x="5234" y="1142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="5214" y="1095" width="77" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-ack-retry" bpmnElement="gw-ack-retry" isMarkerVisible="true">
         <dc:Bounds x="5027" y="655" width="50" height="50" />
         <bpmndi:BPMNLabel>
@@ -1291,7 +1348,7 @@
       <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
         <dc:Bounds x="6502" y="502" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6486" y="543" width="69" height="14" />
+          <dc:Bounds x="6466" y="543" width="69" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_f_start" bpmnElement="f_start">
@@ -1405,11 +1462,28 @@
           <dc:Bounds x="2990" y="1127" width="53" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toConvergeGate" bpmnElement="f_toConvergeGate">
+        <di:waypoint x="4752" y="520" />
+        <di:waypoint x="4852" y="520" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ackEscalate" bpmnElement="f_ackEscalate">
         <di:waypoint x="5077" y="680" />
         <di:waypoint x="5202" y="680" />
         <bpmndi:BPMNLabel>
           <dc:Bounds x="5106" y="633" width="67" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toAssessmentChange" bpmnElement="f_toAssessmentChange">
+        <di:waypoint x="5077" y="840" />
+        <di:waypoint x="5234" y="840" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_assessmentChanged" bpmnElement="f_assessmentChanged">
+        <di:waypoint x="5252" y="858" />
+        <di:waypoint x="5252" y="885" />
+        <di:waypoint x="4702" y="885" />
+        <di:waypoint x="4702" y="560" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4777" y="838" width="81" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_convergeOk" bpmnElement="f_convergeOk">
@@ -1510,13 +1584,13 @@
         <di:waypoint x="641" y="335" />
         <di:waypoint x="641" y="180" />
         <di:waypoint x="4022" y="180" />
-        <di:waypoint x="4022" y="780" />
-        <di:waypoint x="6159" y="780" />
+        <di:waypoint x="4022" y="900" />
+        <di:waypoint x="6159" y="900" />
         <di:waypoint x="6159" y="962" />
         <di:waypoint x="6177" y="962" />
         <di:waypoint x="6177" y="982" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5050" y="747" width="82" height="28" />
+          <dc:Bounds x="5940" y="867" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_advGone" bpmnElement="f_advGone">
@@ -1570,24 +1644,36 @@
         <di:waypoint x="4877" y="680" />
         <di:waypoint x="5027" y="680" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4882" y="616" width="81" height="28" />
+          <dc:Bounds x="4912" y="647" width="81" height="28" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_assessmentWait" bpmnElement="f_assessmentWait">
+        <di:waypoint x="4877" y="545" />
+        <di:waypoint x="4877" y="840" />
+        <di:waypoint x="5027" y="840" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4882" y="745" width="78" height="70" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toAssessmentTimer" bpmnElement="f_toAssessmentTimer">
+        <di:waypoint x="5052" y="865" />
+        <di:waypoint x="5052" y="1160" />
+        <di:waypoint x="5234" y="1160" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_scopeBlocked" bpmnElement="f_scopeBlocked">
         <di:waypoint x="5627" y="545" />
         <di:waypoint x="5627" y="840" />
         <di:waypoint x="5752" y="840" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5534" y="672" width="88" height="42" />
+          <dc:Bounds x="5632" y="672" width="88" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_scopeFix" bpmnElement="f_scopeFix">
-        <di:waypoint x="5652" y="520" />
-        <di:waypoint x="5732" y="520" />
-        <di:waypoint x="5732" y="1000" />
+        <di:waypoint x="5627" y="545" />
+        <di:waypoint x="5627" y="1000" />
         <di:waypoint x="5752" y="1000" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5639" y="652" width="88" height="56" />
+          <dc:Bounds x="5632" y="912" width="88" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_scopeUnsure" bpmnElement="f_scopeUnsure">
@@ -1595,7 +1681,7 @@
         <di:waypoint x="5627" y="840" />
         <di:waypoint x="5752" y="840" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5632" y="732" width="71" height="42" />
+          <dc:Bounds x="5551" y="672" width="71" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_needApproval" bpmnElement="f_needApproval">
@@ -1679,14 +1765,11 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_prGone" bpmnElement="f_prGone">
         <di:waypoint x="2441" y="335" />
         <di:waypoint x="2441" y="82" />
-        <di:waypoint x="4772" y="82" />
-        <di:waypoint x="4772" y="1380" />
-        <di:waypoint x="6159" y="1380" />
-        <di:waypoint x="6159" y="1038" />
-        <di:waypoint x="6177" y="1038" />
-        <di:waypoint x="6177" y="1018" />
+        <di:waypoint x="6558" y="82" />
+        <di:waypoint x="6558" y="1000" />
+        <di:waypoint x="6195" y="1000" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5425" y="1347" width="82" height="28" />
+          <dc:Bounds x="4459" y="49" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toReviewTimeout" bpmnElement="f_toReviewTimeout">
@@ -1712,10 +1795,6 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_toFixCiLive" bpmnElement="f_toFixCiLive">
         <di:waypoint x="2816" y="1160" />
         <di:waypoint x="2916" y="1160" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toConvergeGate" bpmnElement="f_toConvergeGate">
-        <di:waypoint x="4752" y="520" />
-        <di:waypoint x="4852" y="520" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toApproved" bpmnElement="f_toApproved">
         <di:waypoint x="6052" y="680" />
@@ -1786,6 +1865,15 @@
         <di:waypoint x="2066" y="400" />
         <bpmndi:BPMNLabel>
           <dc:Bounds x="3428" y="558" width="88" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_assessmentRecheck" bpmnElement="f_assessmentRecheck">
+        <di:waypoint x="5252" y="1178" />
+        <di:waypoint x="5252" y="1198" />
+        <di:waypoint x="4702" y="1198" />
+        <di:waypoint x="4702" y="560" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4947" y="1165" width="60" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_scopeEscGate" bpmnElement="f_scopeEscGate">

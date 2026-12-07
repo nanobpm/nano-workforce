@@ -16,7 +16,10 @@
 // A clean pass of the gate clears the row, so a later, unrelated closer-look verdict is escalated again.
 import type { DataLayer } from "@nanobpm/urban";
 
-export type CloserLookPhase = "escalated";
+// 'escalated' — the human assessment was raised for `head` (the token is on the escalation path).
+// 'awaiting'  — a later same-head pass parked the token on `gw-assessment-wait`; ONLY in this phase
+//               does the poller release it on an accept comment or a new head (issue #1176).
+export type CloserLookPhase = "escalated" | "awaiting";
 
 export interface CloserLookState {
   phase: CloserLookPhase;
@@ -36,6 +39,7 @@ export interface CloserLookResult {
   reviewStale?: boolean;
   reviewWaitCutoff?: string;
   operatorFeedbackBrief?: string;
+  assessmentPending?: boolean;
 }
 
 /** Pure: the persisted result to replay when `jobKey` is a redelivery of the job that wrote `state`
@@ -71,6 +75,8 @@ export function replayCloserLook(state: CloserLookState | null, jobKey: string |
   if (cutoff !== undefined) out.reviewWaitCutoff = cutoff;
   const brief = str("operatorFeedbackBrief");
   if (brief !== undefined) out.operatorFeedbackBrief = brief;
+  const pending = bool("assessmentPending");
+  if (pending !== undefined) out.assessmentPending = pending;
   return out;
 }
 
@@ -78,11 +84,12 @@ export type CloserLookStep = "escalate" | "already-escalated";
 
 /** Pure: the next step for a closer-look verdict on `head`, given the PR's recorded state. */
 export function nextCloserLookStep(state: CloserLookState | null, head: string): CloserLookStep {
-  if (state !== null && state.phase === "escalated" && sameHead(state.head, head)) return "already-escalated";
+  if (state !== null && sameHead(state.head, head)) return "already-escalated";
   return "escalate";
 }
 
-function sameHead(a: string, b: string): boolean {
+/** Same commit, tolerating an abbreviated SHA on either side; blank never matches. */
+export function sameHead(a: string, b: string): boolean {
   const x = a.trim().toLowerCase();
   const y = b.trim().toLowerCase();
   return x !== "" && y !== "" && (x.startsWith(y) || y.startsWith(x));
@@ -96,7 +103,7 @@ export function readCloserLook(data: DataLayer, prKey: string): CloserLookState 
       .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null }>("SELECT phase, head_sha, job_key, result FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
     if (!row) return null;
     // Rows from the retired #1145 sequence ('agent-round' / 're-review') read as absent.
-    if (row.phase !== "escalated") return null;
+    if (row.phase !== "escalated" && row.phase !== "awaiting") return null;
     const state: CloserLookState = { phase: row.phase, head: row.head_sha };
     if (row.job_key) state.jobKey = row.job_key;
     if (row.result) state.result = row.result;

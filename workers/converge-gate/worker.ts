@@ -192,6 +192,10 @@ export function makeHandler(deps: {
   /** The per-PR closer-look escalation record (issue #1176: one human escalation per head).
    * Omitted ⇒ no dedupe (unit fixtures); the bound handler wires the DB-backed store. */
   closerLook?: (app: Parameters<AppJobHandler<In, Out>>[1]) => CloserLookStore;
+  /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
+   * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
+   * comment, a new head, or a new verdict. Omitted ⇒ no-op (unit fixtures). */
+  parkForAssessment?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, cutoff: string) => Promise<void>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -321,8 +325,25 @@ export function makeHandler(deps: {
         }
         // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
         // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
+        // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
+        // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
+        // agent round.
         if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
-          return { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true, reviewWaitCutoff: new Date().toISOString(), operatorFeedbackBrief: "" };
+          const cutoff = new Date().toISOString();
+          const out = {
+            convergeBlocked: false,
+            convergeBlockReason: "",
+            convergeAckOnly: false,
+            reviewStale: false,
+            assessmentPending: true,
+            reviewWaitCutoff: cutoff,
+            operatorFeedbackBrief: "",
+          };
+          // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
+          // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
+          if (deps.parkForAssessment) await deps.parkForAssessment(app, closerKey, cutoff);
+          store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          return out;
         }
         if (autoAccepted || accepted) {
           // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
@@ -587,6 +608,11 @@ export async function autoAcceptWithPolicy(
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   closerLook: (app) => dbCloserLookStore(app.data),
+  parkForAssessment: async (app, prKey, cutoff) => {
+    await app.data
+      .table<{ pr_key: string; status: string | null; waiting_since: string | null; updated_at: string | null }>("pull_requests", "pr_key")
+      .update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
+  },
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,

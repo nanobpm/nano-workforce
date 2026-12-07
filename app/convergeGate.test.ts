@@ -1718,8 +1718,8 @@ test("converge-gate #1176: a thread-less closer-look yields exactly one escalati
   assertEquals(results.filter(isFixRound).length, 0);
   assertStringIncludes(results[0].convergeBlockReason ?? "", "nano-assessment: accept 68de21c");
   assertStringIncludes(results[0].convergeBlockReason ?? "", "Do NOT dispatch a fix round");
-  // Later passes on the same head park on the review wait — no re-raise, no agent round.
-  for (const r of results.slice(1)) assertEquals([r.convergeBlocked, r.reviewStale, r.operatorFeedbackBrief], [false, true, ""]);
+  // Later passes on the same head park on the assessment-aware wait — no re-raise, no agent round.
+  for (const r of results.slice(1)) assertEquals([r.convergeBlocked, r.reviewStale, r.assessmentPending, r.operatorFeedbackBrief], [false, false, true, ""]);
 });
 
 test("converge-gate #1176: a new head gets its own single escalation", async () => {
@@ -1732,7 +1732,7 @@ test("converge-gate #1176: a new head gets its own single escalation", async () 
   const esc = await gate({ ...JOB, jobKey: "J2" }, {} as any);
   assertEquals(isEscalation(esc), true);
   assertStringIncludes(esc.convergeBlockReason ?? "", "nano-assessment: accept 99de21c");
-  assertEquals((await gate({ ...JOB, jobKey: "J3" }, {} as any)).reviewStale, true);
+  assertEquals((await gate({ ...JOB, jobKey: "J3" }, {} as any)).assessmentPending, true);
 });
 
 test("converge-gate #1176: the first closer-look escalates even when operator feedback is pending (no agent round)", async () => {
@@ -1770,6 +1770,26 @@ test("converge-gate #1176: the nano-assessment accept escape hatch clears the ve
     closerLook: () => mem.store,
   });
   assertEquals((await accepted(JOB, {} as any)).convergeBlocked, false);
+});
+
+test("converge-gate #1176: an already-escalated pass parks the PR row for the poller (waiting_review at the cutoff)", async () => {
+  const mem = memoryCloserLookStore();
+  const parked: [string, string][] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    parkForAssessment: async (_app, prKey, cutoff) => {
+      parked.push([prKey, cutoff]);
+    },
+  });
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  assertEquals(parked.length, 0);
+  const second = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(parked, [["o/r#1", second.reviewWaitCutoff]]);
 });
 
 test("converge-gate #1176: a redelivered escalation job replays its result instead of parking", async () => {

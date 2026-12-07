@@ -9,4 +9,6 @@ test("nextCloserLookStep: escalate once per head (issue #1176)", () => {
   assert.equal(nextCloserLookStep({ phase: "escalated", head: H }, H), "already-escalated");
   assert.equal(nextCloserLookStep({ phase: "escalated", head: "68de21c" }, H), "already-escalated");
   assert.equal(nextCloserLookStep({ phase: "escalated", head: "1111111aaaa" }, H), "escalate");
+  assert.equal(nextCloserLookStep({ phase: "awaiting", head: H }, H), "already-escalated");
+  assert.equal(nextCloserLookStep({ phase: "awaiting", head: "1111111aaaa" }, H), "escalate");
 });

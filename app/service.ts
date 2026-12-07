@@ -26,6 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
+import { readCloserLook, sameHead } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -77,7 +78,7 @@ import {
   runGh,
   useGh,
 } from "./github.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
@@ -2044,6 +2045,20 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // review round. `null` → handled-but-not-finalized (cancel failed): skip this pass, stay pollable.
       const retired = await retireTerminalReviewWait(data, engine, pr, token);
       if (retired !== false) continue;
+      // ASSESSMENT-AWARE WAIT (issue #1176): a PR parked on an already-escalated "Needs a closer look"
+      // is released STRAIGHT back to the converge-gate by an accept comment or a new head (a new
+      // verdict is the fresh-review path below). No review nudge: the PR waits on a human, not Copilot.
+      const closer = readCloserLook(data, prKey);
+      const assessment = closer?.phase === "awaiting" ? closer : null;
+      if (assessment !== null) {
+        const trigger = await assessmentTrigger(repo, number, token, assessment.head);
+        if (trigger !== null) {
+          await prs(data).update(prKey, { status: "converging", updated_at: now() });
+          await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: prKey, variables: { ready: true, detail: trigger } });
+          console.log(`[poller] assessment ${trigger} -> ${prKey}`);
+          continue;
+        }
+      }
       const reviews = await fetchPrReviews(repo, number, token);
       if (reviews === null) return; // no usable transport (no gh, no token) → idle
       const fresh = reviews
@@ -2053,6 +2068,7 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         .sort((a, b) => a.id - b.id)
         .pop();
       if (!fresh) {
+        if (assessment !== null) continue; // awaiting a human assessment — don't nudge Copilot
         // No fresh review yet. Copilot won't re-review a round with no new commit and dismisses
         // re-requests, so actively (re-)solicit the next review — throttled to one attempt per
         // REVIEW_NUDGE_MS window. The process's timer arm is the backstop if this never lands.
@@ -2101,6 +2117,29 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       console.error(`[poller] ${prKey}: ${err}`);
     }
   }
+}
+
+/** Did an already-escalated closer-look assessment change (issue #1176)? Returns the trigger
+ * (`"new head …"` / `"assessment accepted …"`) or null. Unreadable reads fail to null (keep waiting;
+ * the process's re-check timer is the backstop). Exported for tests. */
+export async function assessmentTrigger(
+  repo: string,
+  number: number,
+  token: string,
+  escalatedHead: string,
+  deps: {
+    readHead?: (repo: string, number: number, token: string) => Promise<string | null>;
+    readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
+  } = {},
+): Promise<string | null> {
+  const readHead = deps.readHead ?? readCurrentHead;
+  const readComments = deps.readComments ?? listIssueComments;
+  const head = await readHead(repo, number, token).catch(() => null);
+  if (!head) return null;
+  if (!sameHead(head, escalatedHead)) return `new head ${head.slice(0, 7)}`;
+  const comments = await readComments(repo, number, token).catch(() => null);
+  if (comments !== null && isAssessmentAccepted(comments, head)) return `assessment accepted ${head.slice(0, 7)}`;
+  return null;
 }
 
 /** Marker embedded in the termination reason of an out-of-band terminal-PR retirement — the
