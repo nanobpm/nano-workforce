@@ -2007,3 +2007,60 @@ test("parseReviewThreadsPage #1156: flags a thread whose comments connection has
   });
   assertEquals(page?.threads.map((t) => t.commentsTruncated === true), [true, false]);
 });
+
+test("converge-gate #1176 review: a redelivered parking job replays even after a push made the review stale", async () => {
+  const mem = memoryCloserLookStore();
+  let head = ASSESS_HEAD;
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => head }, mem);
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  const parked = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(mem.rows.get("o/r#1").phase, "awaiting");
+  head = "99de21c0aaaabbbbccccddddeeeeffff00001111"; // a push lands before the redelivery
+  const again = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(again, parked);
+  assertEquals(again.reviewStale, false);
+});
+
+test("converge-gate #1176 review: ending the assessment wait takes the PR row off waiting_review (fenced)", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: "{}" });
+  const ended: (string | null)[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    readOperatorFeedback: async () => [{ source: "pr", id: 77, login: "jwulf", body: "also update the docs", label: "PR comment 77" }],
+    closerLook: () => mem.store,
+    ownsRun: async (_a, _k, pik) => pik === "100",
+    endAssessmentRow: async (_a, _k, pik) => {
+      ended.push(pik);
+    },
+  });
+  await gate({ ...JOB, jobKey: "T1", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(ended, ["100"]);
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: "{}" });
+  await gate({ ...JOB, jobKey: "T2", processInstanceKey: "999" } as any, {} as any);
+  assertEquals(ended, ["100"]);
+});
+
+test("converge-gate #1176 review: the park cutoff predates the review read (a verdict landing mid-pass still counts)", async () => {
+  const mem = memoryCloserLookStore();
+  let readAt = "";
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      readAt = new Date().toISOString();
+      return { body: CLOSER_LOOK, commitId: ASSESS_HEAD };
+    },
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+  });
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  const parked = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals((parked.reviewWaitCutoff ?? "") < readAt, true);
+});

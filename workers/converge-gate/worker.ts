@@ -208,6 +208,11 @@ export function makeHandler(deps: {
     cutoff: string,
     processInstanceKey: string | null,
   ) => Promise<boolean>;
+  /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
+   * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
+   * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
+   * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
+  endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -242,8 +247,16 @@ export function makeHandler(deps: {
       const entryKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
       const entryStore = deps.closerLook(app);
       const entryState = entryStore.read(entryKey);
+      // REDELIVERY REPLAY FIRST (issue #1176 review): a redelivery of the job that persisted this
+      // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
+      // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
+      const replayed = replayCloserLook(entryState, job.jobKey);
+      if (replayed) return replayed;
       const exit = endAssessmentWait(entryState, job.jobKey);
-      if (exit !== null && (await owns(entryKey))) entryStore.write(entryKey, exit);
+      if (exit !== null && (await owns(entryKey))) {
+        entryStore.write(entryKey, exit);
+        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik);
+      }
     }
 
     let result: ConvergeGateResult;
@@ -256,6 +269,10 @@ export function makeHandler(deps: {
       if (threadsRead === null) {
         return await nullReadBlock();
       }
+      // Captured BEFORE the review read (issue #1176 review): any verdict submitted after this instant
+      // is one this pass did not evaluate, so both the stale-review and the assessment park use it as
+      // `waiting_since` — a verdict landing mid-pass then satisfies the wait instead of predating it.
+      const readCutoff = new Date().toISOString();
       const review = await deps.readReview(ghRepo, ghNumber);
       // A null review read is an unverifiable read (no usable transport) — fail closed, same as a
       // null threads read. (A `{ body: "", commitId: null }` result is a verified "no Copilot
@@ -295,7 +312,7 @@ export function makeHandler(deps: {
           convergeBlockReason: "",
           convergeAckOnly: false,
           reviewStale: true,
-          reviewWaitCutoff: new Date().toISOString(),
+          reviewWaitCutoff: readCutoff,
         };
       }
       // VERDICT GATE (issue #923 §2): a head-current review whose OWN summary reports open,
@@ -326,10 +343,7 @@ export function makeHandler(deps: {
         const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
         const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
         const closerState = store ? store.read(closerKey) : null;
-        // REDELIVERY: the escalation result is persisted with the head in ONE write, keyed by this
-        // job. A redelivery of that same job replays it instead of being read as "already escalated".
-        const replayed = replayCloserLook(closerState, job.jobKey);
-        if (replayed) return replayed;
+        // REDELIVERY of the job that persisted the record was already replayed at entry (above).
         // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
         // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
         // must still escalate (security / divergence / failing check / scoped-in). Off by default.
@@ -357,7 +371,7 @@ export function makeHandler(deps: {
         // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
         // agent round.
         if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
-          const cutoff = new Date().toISOString();
+          const cutoff = readCutoff;
           const out = {
             convergeBlocked: false,
             convergeBlockReason: "",
@@ -656,6 +670,13 @@ const handler = makeHandler({
     if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
     await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
     return true;
+  },
+  endAssessmentRow: async (app, prKey, processInstanceKey) => {
+    const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");
+    const row = await prs.get(prKey);
+    const owner = row?.process_key ?? null;
+    if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
+    if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
   },
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
