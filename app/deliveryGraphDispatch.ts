@@ -516,7 +516,7 @@ export function relaunchBranchScope(runKey: string, processKey: string): string 
  * tests. A finished (`done`/`abandoned`) row with a recorded instance yields
  * {@link relaunchBranchScope}`(runKey, processKey)`, so each relaunch of a completed run gets branches no
  * earlier execution used; an unfinished (failed/stale) row reuses its persisted `branch_scope` (so a retried
- * relaunch keeps ITS branches), else `runKey`. */
+ * relaunch keeps ITS branches), else {@link freshBranchScope}`(runKey)`. */
 export function deliveryBranchScope(
   runKey: string,
   existing: { status: string; process_key?: string | null } | null | undefined,
@@ -526,5 +526,13 @@ export function deliveryBranchScope(
   const prior = typeof existing?.process_key === "string" ? existing.process_key.trim() : "";
   if (finished && prior !== "") return relaunchBranchScope(runKey, prior);
   const stored = existing != null && typeof storedScope === "string" ? storedScope.trim() : "";
-  return stored !== "" ? stored : runKey;
+  return stored !== "" ? stored : freshBranchScope(runKey);
+}
+
+/** A fresh (never-relaunched) run's branch scope (issue #1175). The run key verbatim — unless it starts with
+ * `[`, in which case it is wrapped as the ONE-element JSON array `JSON.stringify([runKey])`. Relaunch scopes
+ * are always TWO-element arrays and fresh scopes never otherwise start with `[`, so the two domains are
+ * disjoint: an explicit key like `["rk","1"]` can never collide with the relaunch of `rk` from `1`. */
+export function freshBranchScope(runKey: string): string {
+  return runKey.startsWith("[") ? JSON.stringify([runKey]) : runKey;
 }

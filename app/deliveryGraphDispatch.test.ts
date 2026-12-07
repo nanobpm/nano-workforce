@@ -628,6 +628,11 @@ test("deliveryBranchScope: a finished run's relaunch gets a fresh branch scope; 
   const { deliveryBranchScope } = await import("./deliveryGraphDispatch.ts");
   const { runScopedBranch } = await import("./repoEnvelope.ts");
   assertEquals(deliveryBranchScope("rk", null), "rk");
+  // A fresh JSON-text key can never forge a relaunch scope (disjoint tagged domains).
+  const forged = JSON.stringify(["rk", "1"]);
+  assertEquals(deliveryBranchScope(forged, null) === relaunchBranchScope("rk", "1"), false);
+  assertEquals(deliveryBranchScope(forged, { status: "failed", process_key: "9" }) === relaunchBranchScope("rk", "1"), false);
+  assertEquals(deliveryBranchScope(forged, null), JSON.stringify([forged]));
   assertEquals(deliveryBranchScope("rk", { status: "running", process_key: "1" }), "rk");
   assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "1" }), "rk");
   assertEquals(deliveryBranchScope("rk", { status: "done", process_key: null }), "rk");
