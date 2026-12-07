@@ -370,3 +370,13 @@ test("agent attribution is a dedicated marker line, incl. the nano-agent-attribu
   assertEquals(isRunOwnComment(`Why does your reply say ${NANO_AGENT_COMMENT_MARKER}? The timeout is still missing`), false);
   assertEquals(isRunOwnComment("> <!-- nano-agent-attribution -->\nstill wrong"), false);
 });
+
+test("#1156: an attribution marker inside fenced or indented Markdown code is an example, not run-owned", () => {
+  const m = NANO_AGENT_COMMENT_MARKER;
+  assertEquals(isRunOwnComment(`Please stop doing X.\n\n\`\`\`html\n${m}\n\`\`\``), false);
+  assertEquals(isRunOwnComment(`Please stop doing X.\n\n~~~\n${m}\n~~~`), false);
+  assertEquals(isRunOwnComment(`Please stop doing X, e.g.\n\n    ${m}`), false);
+  assertEquals(isRunOwnComment(`Please stop doing X, e.g.\n\n\t${m}`), false);
+  // A real attribution line after a closed fence still counts.
+  assertEquals(isRunOwnComment(`\`\`\`\nexample\n\`\`\`\n${m}`), true);
+});

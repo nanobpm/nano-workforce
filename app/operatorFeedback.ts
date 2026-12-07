@@ -123,10 +123,25 @@ export const NANO_AGENT_ATTRIBUTION_MARKER = "<!-- nano-agent-attribution -->";
  *  (`> <!-- nano-agent -->`) or inline mention does NOT count, so an operator quoting the marker in a
  *  correction never hides that correction from the feedback gate. */
 export function hasAgentAttributionLine(body: string): boolean {
-  return body.split(/\r?\n/).some((l) => {
+  // Markdown code is an example, not an attribution: skip fenced blocks (``` / ~~~) and indented
+  // code lines (4+ spaces or a tab), so an operator illustrating the marker in a correction is never
+  // classified as run-owned (Copilot review of #1173).
+  let fence: string | null = null;
+  for (const l of body.split(/\r?\n/)) {
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(l);
+    if (fence !== null) {
+      if (open && open[1][0] === fence[0] && open[1].length >= fence.length && l.trim() === open[1]) fence = null;
+      continue;
+    }
+    if (open) {
+      fence = open[1];
+      continue;
+    }
+    if (/^( {4}|\t)/.test(l)) continue;
     const t = l.trim();
-    return t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER;
-  });
+    if (t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER) return true;
+  }
+  return false;
 }
 
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
