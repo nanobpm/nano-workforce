@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
-import { dispatchDeliveryGraphRun } from "./deliveryGraphDispatch.ts";
+import { dispatchDeliveryGraphRun, relaunchBranchScope } from "./deliveryGraphDispatch.ts";
 import { isStaleLaunchClaim } from "./deliveryGraphRun.ts";
 import { noopLog } from "../test/log.ts";
 
@@ -75,19 +75,60 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
               Object.assign(row, { status, phase, phase_node_id: null, updated_at: updatedAt });
               return { changed: 1 };
             }
+            // The lost-fence rollback (releaseLostLaunchClaim, issue #1175 review): a CAS on the exact
+            // claim (`running`, NULL process_key, the claim's updated_at) — the run_key and updated_at are
+            // the last two params.
+            if (sql.includes("/*release-claim*/")) {
+              const [key, claimedAt] = params.slice(-2);
+              const rows = tables.get("delivery_graph_runs") ?? [];
+              const i = rows.findIndex((r) => r["run_key"] === key);
+              const row = rows[i];
+              if (!row || row["status"] !== "running" || row["process_key"] != null || row["updated_at"] !== claimedAt) return { changed: 0 };
+              if (sql.startsWith("DELETE")) rows.splice(i, 1);
+              else {
+                const setCols = [...sql.slice(0, sql.indexOf(" WHERE ")).matchAll(/"(\w+)"\s*=\s*\?/g)].map((m) => m[1]);
+                setCols.forEach((c, j) => {
+                  row[c] = params[j];
+                });
+              }
+              return { changed: 1 };
+            }
+            if (sql.startsWith('DELETE FROM "delivery_graph_run_branch_scope"')) {
+              const scopeRows = tables.get("delivery_graph_run_branch_scope") ?? [];
+              const i = scopeRows.findIndex((r) => r["run_key"] === params[0]);
+              if (i >= 0) scopeRows.splice(i, 1);
+              return { changed: i >= 0 ? 1 : 0 };
+            }
+            // The branch-scope upsert the claim CAS runs in the same transaction (issue #1175 review).
+            if (sql.startsWith('INSERT INTO "delivery_graph_run_branch_scope"')) {
+              const [run_key, branch_scope, updated_at] = params;
+              const scopeRows = tables.get("delivery_graph_run_branch_scope") ?? [];
+              tables.set("delivery_graph_run_branch_scope", scopeRows);
+              const hit = scopeRows.find((r) => r["run_key"] === run_key);
+              if (hit) Object.assign(hit, { branch_scope, updated_at });
+              else scopeRows.push({ run_key, branch_scope, updated_at });
+              return { changed: 1 };
+            }
             const cols = [...sql.matchAll(/"(\w+)"\s*=\s*\?/g)].map((m) => m[1]);
             // The claim CAS (claimRunForLaunch) ends `… WHERE "run_key" = ? AND ("status" <> 'running'
             // OR ("process_key" IS NULL AND "updated_at" < ?))` — the run_key is the 2nd-to-last param,
             // the stale-TTL threshold the last. Model BOTH branches so a stale re-claim wins.
             const isClaimCas = sql.includes('OR ("process_key" IS NULL AND "updated_at" < ?)');
-            const runKey = isClaimCas ? params[params.length - 2] : params[params.length - 1];
-            const staleBefore = isClaimCas ? (params[params.length - 1] as string) : null;
+            // The claim CAS may append a snapshot guard (status, process_key, updated_at) — issue #1175 review.
+            const hasSnapshot = isClaimCas && sql.includes('AND "status" = ? AND "process_key" IS ? AND "updated_at" = ?');
+            const tail = hasSnapshot ? 3 : 0;
+            const snap = hasSnapshot ? params.slice(params.length - 3) : null;
+            const runKey = isClaimCas ? params[params.length - 2 - tail] : params[params.length - 1];
+            const staleBefore = isClaimCas ? (params[params.length - 1 - tail] as string) : null;
             const rows = tables.get("delivery_graph_runs") ?? [];
             const row = rows.find((r) => r["run_key"] === runKey);
             const staleReclaimable =
               isClaimCas && row && row["status"] === "running" && (row["process_key"] == null) && typeof staleBefore === "string" && (row["updated_at"] as string) < staleBefore;
-            if (row && (row["status"] !== "running" || staleReclaimable)) {
-              for (let i = 0; i < cols.length - 1; i++) row[cols[i]] = params[i];
+            const snapshotHolds = !snap || (row && row["status"] === snap[0] && (row["process_key"] ?? null) === (snap[1] ?? null) && row["updated_at"] === snap[2]);
+            if (row && snapshotHolds && (row["status"] !== "running" || staleReclaimable)) {
+              // The claim CAS SETs exactly 6 columns; the rest of its `"col" = ?` matches are WHERE guards.
+              const setCount = isClaimCas ? 6 : cols.length - 1;
+              for (let i = 0; i < setCount; i++) row[cols[i]] = params[i];
               return { changed: 1 };
             }
             return { changed: 0 };
@@ -140,7 +181,7 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
     },
     log: noopLog(),
   } as unknown as AppApi;
-  return { app, started, cancelled, runs: () => tables.get("delivery_graph_runs") ?? [] };
+  return { app, started, cancelled, runs: () => tables.get("delivery_graph_runs") ?? [], scopes: () => tables.get("delivery_graph_run_branch_scope") ?? [] };
 }
 
 const HUMAN_ONLY = {
@@ -538,6 +579,37 @@ test("#1111 review dispatchDeliveryGraphRun: a relaunch of an ENDED run is fence
   assertEquals(runs()[0].process_key, "PI-1");
 });
 
+test("#1175 review dispatchDeliveryGraphRun: a lost approval fence restores the run row AND branch scope together, and never clobbers a concurrent re-claim", async () => {
+  const instanceStates = new Map<string, string>();
+  const { app, runs, scopes } = makeApp({ instanceStates });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  if (!first.ok) return;
+  const runKey = first.runKey;
+  instanceStates.set("PI-1", "COMPLETED");
+  // Variant 1: plain lost fence — the row is restored to `done` and the scope back to the run key.
+  const lost = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true, launchFence: { acquire: () => Promise.resolve(false), release: () => Promise.resolve() } });
+  assert(!lost.ok && lost.fenced === true);
+  assertEquals(runs()[0].status, "done");
+  assertEquals(scopes()[0]?.branch_scope, runKey, "the pre-claim scope is restored with the row");
+  // Variant 2: a concurrent dispatch takes the row over before the rollback runs — the rollback must
+  // leave the winner's row and scope untouched (no interleaved scope clobber).
+  const raced = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, {
+    repoless: true,
+    launchFence: {
+      acquire: () => {
+        Object.assign(runs()[0], { updated_at: "9999-01-01T00:00:00.000Z" });
+        scopes()[0].branch_scope = "winner-scope";
+        return Promise.resolve(false);
+      },
+      release: () => Promise.resolve(),
+    },
+  });
+  assert(!raced.ok && raced.fenced === true);
+  assertEquals(runs()[0].status, "running", "the winner's claim is not rolled back");
+  assertEquals(scopes()[0]?.branch_scope, "winner-scope", "the winner's scope is not overwritten");
+});
+
 test("#1111 review dispatchDeliveryGraphRun: a fresh claim that loses the approval fence drops its claim row; a failed launch releases the approval", async () => {
   const { app, started, runs } = makeApp();
   const lost = await dispatchDeliveryGraphRun(app, HUMAN_ONLY, { repoless: true, launchFence: { acquire: () => Promise.resolve(false), release: () => Promise.resolve() } });
@@ -550,4 +622,89 @@ test("#1111 review dispatchDeliveryGraphRun: a fresh claim that loses the approv
     dispatchDeliveryGraphRun(app, HUMAN_ONLY, { repoless: true, launchFence: { acquire: () => Promise.resolve(true), release: () => Promise.resolve(void released++) } }),
   );
   assertEquals(released, 1);
+});
+
+test("deliveryBranchScope: a finished run's relaunch gets a fresh branch scope; unfinished work keeps the run key (#1175)", async () => {
+  const { deliveryBranchScope } = await import("./deliveryGraphDispatch.ts");
+  const { runScopedBranch } = await import("./repoEnvelope.ts");
+  assertEquals(deliveryBranchScope("rk", null), "rk");
+  // A fresh JSON-text key can never forge a relaunch scope (disjoint tagged domains).
+  const forged = JSON.stringify(["rk", "1"]);
+  assertEquals(deliveryBranchScope(forged, null) === relaunchBranchScope("rk", "1"), false);
+  assertEquals(deliveryBranchScope(forged, { status: "failed", process_key: "9" }) === relaunchBranchScope("rk", "1"), false);
+  assertEquals(deliveryBranchScope(forged, null), JSON.stringify([forged]));
+  assertEquals(deliveryBranchScope("rk", { status: "running", process_key: "1" }), "rk");
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "1" }), "rk");
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: null }), "rk");
+  assertEquals(relaunchBranchScope("rk", "1"), "[\"rk\",\"1\"]");
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "1" }), relaunchBranchScope("rk", "1"));
+  assertEquals(deliveryBranchScope("rk", { status: "abandoned", process_key: "2" }), relaunchBranchScope("rk", "2"));
+  // done → relaunch (scope [rk,1], instance 2) → failed / stale-running → re-run keeps [rk,1], not rk.
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, relaunchBranchScope("rk", "1")), relaunchBranchScope("rk", "1"));
+  assertEquals(deliveryBranchScope("rk", { status: "running", process_key: null }, relaunchBranchScope("rk", "1")), relaunchBranchScope("rk", "1"));
+  // …and a finished relaunch gets a fresh scope off its own instance.
+  assertEquals(deliveryBranchScope("rk", { status: "done", process_key: "2" }, relaunchBranchScope("rk", "1")), relaunchBranchScope("rk", "2"));
+  assertEquals(deliveryBranchScope("rk", { status: "failed", process_key: "2" }, "  "), "rk");
+  // A relaunch scope never collides with a fresh run whose explicit key looks like `<rk>:<pk>`.
+  assert(deliveryBranchScope("rk", { status: "done", process_key: "1" }) !== deliveryBranchScope("rk:1", null));
+  // An explicit key carrying a control character (JSON can carry \u0000) must not forge a relaunch scope.
+  assert(deliveryBranchScope("rk", { status: "done", process_key: "1" }) !== deliveryBranchScope("rk\u00001", null));
+  assert(relaunchBranchScope("a\u0000b", "c") !== relaunchBranchScope("a", "b\u0000c"));
+  const first = runScopedBranch("feat/x", deliveryBranchScope("rk", null));
+  const second = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "1" }));
+  const third = runScopedBranch("feat/x", deliveryBranchScope("rk", { status: "done", process_key: "7" }));
+  assertEquals(new Set([first, second, third]).size, 3);
+});
+
+test("#1175 review dispatchDeliveryGraphRun: done → relaunch → failed → re-run keeps the relaunch's persisted branch scope", async () => {
+  const instanceStates = new Map<string, string>();
+  const { app, runs, scopes } = makeApp({ instanceStates });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  if (!first.ok) return;
+  const runKey = first.runKey;
+  assertEquals(scopes()[0]?.branch_scope, runKey, "a fresh run is scoped by its run key");
+  instanceStates.set("PI-1", "COMPLETED");
+  const relaunch = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(relaunch.ok && !relaunch.alreadyRunning);
+  assertEquals(scopes()[0]?.branch_scope, relaunchBranchScope(runKey, "PI-1"), "a finished run's relaunch gets a fresh scope");
+  // The relaunch fails; a re-run must keep the [runKey, PI-1] relaunch scope, not fall back to the merged run-key branches.
+  runs()[0].status = "failed";
+  const retry = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(retry.ok && !retry.alreadyRunning);
+  assertEquals(scopes().length, 1);
+  assertEquals(scopes()[0]?.branch_scope, relaunchBranchScope(runKey, "PI-1"));
+});
+
+test("#1175 review dispatchDeliveryGraphRun: a claim lost to a concurrent NON-running row change rejects (never reports alreadyRunning)", async () => {
+  const instanceStates = new Map<string, string>();
+  const { app, started, runs } = makeApp({ instanceStates });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  instanceStates.set("PI-1", "COMPLETED");
+  // Interleave a dismissal (bumps `updated_at`, stays `done`) between the pre-claim read and the claim.
+  const realTable = app.data.table.bind(app.data);
+  let bumped = false;
+  Object.assign(app.data, {
+    table: (name: string, key: string) => {
+      const t = realTable(name, key);
+      if (name !== "delivery_graph_run_branch_scope") return t;
+      return {
+        ...t,
+        get: (k: unknown) => {
+          const row = runs()[0];
+          if (!bumped && row && row.status === "done") {
+            bumped = true;
+            runs()[0] = { ...row, updated_at: "9999-01-01T00:00:00.000Z" };
+          }
+          return t.get(k);
+        },
+      };
+    },
+  });
+  const res = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true, launchFence: { acquire: () => Promise.resolve(true), release: () => Promise.resolve() } });
+  assert(bumped, "the interleaving fired");
+  assert(!res.ok, "a lost claim against a non-running row must not report success");
+  assertEquals(started.length, 1);
+  assertEquals(runs()[0].status, "done");
 });

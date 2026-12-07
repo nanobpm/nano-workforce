@@ -27,7 +27,7 @@ import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLa
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import { DEFAULT_EVERY_MS, msToIsoDuration, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
-import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError } from "./repoEnvelope.ts";
+import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** The content digest of a compiled graph — `sha256(semanticBpmn)[:12]` — the single source of truth
@@ -76,6 +76,11 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
    * cross-correlate. Pass an explicit `runKey` only when you need a reproducible/externally-owned gate
    * scope. */
   runKey?: string;
+  /** The token generated agent branches are scoped by (issue #1175). Defaults to `runKey`. The dispatch
+   * door passes a FRESH scope when it relaunches a run that already finished (`done`/`abandoned`), so the
+   * new execution never reuses the earlier execution's (possibly merged) branches, while a retry of
+   * unfinished work keeps the same scope and so its WIP branch. */
+  branchScope?: string;
   /** OPTIONAL run-level `owner/repo` DEFAULT for `agent` nodes that do not declare their own
    * `repository`. Per issue #739 the repository-provisioning envelope
    * (`io.nanobpm.agentTask.repository`) is seeded PER agent cell from that node's own declared
@@ -188,9 +193,14 @@ export async function prepareDeliveryGraph(
   // so the env-dependent `cloneTimeoutMs` and the run-level fallback never enter the content address).
   // Throws `RepoEnvelopeUnresolvedError` when some agent cell resolves to NO repository and the run is
   // not `repoless` — a loud launch failure, never a silent launch-dir share (#684/#729).
-  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options);
-
   const runKey = options.runKey?.trim() || randomUUID();
+  // The agent cells' `branch.create` is suffixed with this run's key (issue #1175) so a later run of
+  // the same graph never collides with a branch an earlier run left on the remote.
+  // The execution scope (issue #1175): the run key for a fresh/unfinished run, a fresh scope for a
+  // relaunch of a finished run. Generated branches AND agent enrollment dedupe keys derive from it, so a
+  // finished run's relaunch never collides with the earlier execution's branch or delivered ledger row.
+  const executionScope = options.branchScope?.trim() || freshBranchScope(runKey);
+  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
   // isoDuration canonicalizes case and falls back to the default on a malformed/blank value.
@@ -211,7 +221,7 @@ export async function prepareDeliveryGraph(
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
+    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
   }
   return {
     ok: true,
@@ -230,8 +240,39 @@ export async function runDeliveryGraph(
 ): Promise<RunDeliveryResult> {
   const prep = await prepareDeliveryGraph(graph, options);
   if (!prep.ok) return prep;
-  const { processDefinitionId, bpmn, nodeInputs, runKey, runNodeTimeout, layout } = prep.prepared;
+  const { processDefinitionId } = prep.prepared;
+  // The deployed BPMN carries this run's key in each agent cell's `branch.create` (issue #1175), and
+  // `createInstance` starts the LATEST version of the definition — so deploy+create are serialised per
+  // definition id: a concurrent run of the same graph can never slip its deploy in between ours and
+  // start our instance on its branch names.
+  return withDefinitionLock(processDefinitionId, () => deployAndStart(engine, prep.prepared, options));
+}
 
+const definitionLocks = new Map<string, Promise<unknown>>();
+
+/** Run `fn` exclusively per process-definition id (an in-process promise chain), so a deploy and the
+ * `createInstance` that must start THAT deployed version are atomic w.r.t. sibling runs (issue #1175). */
+async function withDefinitionLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = definitionLocks.get(id) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  definitionLocks.set(id, settled);
+  try {
+    return await next;
+  } finally {
+    if (definitionLocks.get(id) === settled) definitionLocks.delete(id);
+  }
+}
+
+async function deployAndStart(
+  engine: Pick<EngineClient, "deployResources" | "createInstance">,
+  prepared: PreparedDeliveryGraph,
+  options: DeliveryRunOptions,
+): Promise<RunDeliveryResult> {
+  const { processDefinitionId, bpmn, nodeInputs, runKey, runNodeTimeout, layout } = prepared;
   await engine.deployResources([{ name: `${processDefinitionId}.bpmn`, content: bpmn, contentType: "application/xml" }]);
   // Per-node repository isolation (#739): the `io.nanobpm.agentTask.repository` envelope is now seeded
   // PER agent cell as a task header (injected into `bpmn` by `prepareDeliveryGraph` →
@@ -370,7 +411,7 @@ function xmlAttr(value: string): string {
  *   • On a non-`repoless` run, ANY agent cell that resolves to no repository throws
  *     `RepoEnvelopeUnresolvedError` (never a silent launch-dir share).
  * On a `repoless` run every marker is stripped (no envelope — the conscious checkout-less opt-out). */
-function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions): string {
+function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions, runKey: string): string {
   const repoless = options.repoless === true;
   const runRepo = trimOrNull(options.repository);
   const runBase = trimOrNull(options.baseBranch);
@@ -416,7 +457,9 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     // than emit an unusable branch.create.
     const nodeId = trimOrNull(declared.nodeId);
     const derivedBranch = nodeId ? `feat/${nodeId}` : null;
-    const branchCreate = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? derivedBranch : null;
+    // Validate the node-derived ref, then scope it to this run (issue #1175).
+    const scoped = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? runScopedBranch(derivedBranch, runKey) : null;
+    const branchCreate = scoped !== null && isPlausibleBranchName(scoped) ? scoped : null;
     // The unresolved invariant above guarantees a resolvable repo here on a non-repoless run.
     const envelope = agentNodeRepoEnvelope(effRepo ?? "", effBase, branchCreate);
     const flat = flattenAgentTaskEnvelope(envelope);
@@ -635,7 +678,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -662,12 +705,12 @@ function buildNodeInput(
       // that task reads — the SAME `target`/`dedupeKey` names an authored connector node seeds — with
       // the target DERIVED from the ONE canonical flag→target mapping ({@link agentEnrollmentTarget},
       // shared with the compiler so seed and element can never drift) and a run-unique dedupe key
-      // (`<runKey>:<element>:enrollment`), so a re-run of the same content-addressed graph enrolls
+      // (`<executionScope>:<element>:enrollment` — the run key, or a finished run relaunch's fresh scope), so a re-run of the same content-addressed graph enrolls
       // afresh while an at-least-once job redelivery collapses onto the one ledger row. The enrollment
       // inherits the run's escalation-steward opt-in the same way an authored converge connector does
       // (the worker resolves it from the durable `delivery_graph_runs` row, issue #889).
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
-      const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.runKey}:${ctx.element}:enrollment` } } : {};
+      const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
       return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
     }
@@ -846,4 +889,12 @@ export function agentSlaCheckEvery(timeout: string): string {
   return ms > 0 && ms <= isoDurationToMs(AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_SLA_CHECK_MAX_INTERVAL)
     ? timeout
     : AGENT_SLA_CHECK_MAX_INTERVAL;
+}
+
+/** A fresh (never-relaunched) run's branch scope (issue #1175). The run key verbatim — unless it starts with
+ * `[`, in which case it is wrapped as the ONE-element JSON array `JSON.stringify([runKey])`. Relaunch scopes
+ * are always TWO-element arrays and fresh scopes never otherwise start with `[`, so the two domains are
+ * disjoint: an explicit key like `["rk","1"]` can never collide with the relaunch of `rk` from `1`. */
+export function freshBranchScope(runKey: string): string {
+  return runKey.startsWith("[") ? JSON.stringify([runKey]) : runKey;
 }

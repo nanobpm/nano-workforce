@@ -12,10 +12,11 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
-import { prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
+import { relaunchBranchScope } from "./deliveryGraphDispatch.ts";
+import { freshBranchScope, prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
-import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope } from "./repoEnvelope.ts";
+import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope, runScopedBranch } from "./repoEnvelope.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const GRAPH: DeliveryGraph = {
@@ -349,7 +350,9 @@ test("wait gateKeys default to a fresh per-run token so concurrent runs of one g
   assert(!gateKeyOf(a)?.startsWith(a.processDefinitionId.slice(-12)), "default gateKey is not the graph digest");
   // The deployable definition (id + bpmn) stays deterministic regardless of the per-run gate scope.
   assertEquals(a.processDefinitionId, b.processDefinitionId);
-  assertEquals(a.bpmn, b.bpmn);
+  // The BPMN differs only by the run-scoped agent branch suffix (issue #1175).
+  const unscoped = (x: string) => x.replace(/(branch\.create" value="feat\/[^"]*?)-[0-9a-f]{12}"/g, '$1"');
+  assertEquals(unscoped(a.bpmn), unscoped(b.bpmn));
 
   // An explicit runKey is honoured verbatim (reproducible seed).
   const seeded = await prepareOk(GRAPH, { runKey: "run-7" });
@@ -554,7 +557,7 @@ test("prepareDeliveryGraph injects the repository envelope PER agent cell from t
   assert(headers.some((h) => h.includes('task.allowPr" value="true"')), `expected a task.allowPr header, got ${JSON.stringify(headers)}`);
   // The deterministic per-node isolation branch (issue #776): the harness cuts `feat/<node.id>` itself,
   // so the agent can never be left committing on the base branch (a non-ff push that strands the run).
-  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/open-b"')), `expected a per-node branch.create header, got ${JSON.stringify(headers)}`);
+  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/open-b-')), `expected a per-node branch.create header, got ${JSON.stringify(headers)}`);
   // No `__repoSpec` marker survives injection — it is the compiler's digest-stable anchor only.
   assert(!p.bpmn.includes("__repoSpec"), "the __repoSpec marker is fully replaced");
   // No run-root `io.nanobpm.agentTask` variable — the envelope rides headers now, not a run variable.
@@ -611,7 +614,7 @@ test("a declared repository WITHOUT a base branch omits ref/baseRef — the harn
   assert(!headers.some((h) => h.includes("repository.baseRef")), "no baseRef either");
   // Even without a known base, the deterministic isolation branch is still emitted (issue #776): the
   // harness cuts `feat/<node.id>` off the cloned default tip, so the agent never commits on the default.
-  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/a"')), `expected branch.create even without a base, got ${JSON.stringify(headers)}`);
+  assert(headers.some((h) => h.includes('io.nanobpm.agentTask.branch.create" value="feat/a-')), `expected branch.create even without a base, got ${JSON.stringify(headers)}`);
 });
 
 test("each agent cell gets its OWN deterministic feat/<node.id> branch.create — never a shared branch (#776)", async () => {
@@ -626,8 +629,8 @@ test("each agent cell gets its OWN deterministic feat/<node.id> branch.create �
   const p = await prepareOk(graph, {});
   const branches = agentHeaders(p.bpmn).filter((h) => h.includes("io.nanobpm.agentTask.branch.create"));
   // Two distinct cells → two distinct per-node branches, so no two agents can collide on one branch.
-  assert(branches.some((h) => h.includes('value="feat/impl-a"')), `expected feat/impl-a, got ${JSON.stringify(branches)}`);
-  assert(branches.some((h) => h.includes('value="feat/impl-b"')), `expected feat/impl-b, got ${JSON.stringify(branches)}`);
+  assert(branches.some((h) => h.includes('value="feat/impl-a-')), `expected feat/impl-a, got ${JSON.stringify(branches)}`);
+  assert(branches.some((h) => h.includes('value="feat/impl-b-')), `expected feat/impl-b, got ${JSON.stringify(branches)}`);
   assertEquals(branches.length, 2, "exactly one branch.create per agent cell");
 });
 
@@ -655,7 +658,7 @@ test("a node id that derives an invalid git ref degrades to NO branch.create —
   // Only the valid-id cell keeps a branch.create; the two invalid-ref ids emit none (their agents still
   // provision an isolated clone, they just cut their own branch inside it — the pre-#776 fallback).
   assertEquals(branches.length, 1, `only the valid id keeps a branch.create, got ${JSON.stringify(branches)}`);
-  assert(branches[0].includes('value="feat/ok"'), `expected feat/ok, got ${JSON.stringify(branches)}`);
+  assert(branches[0].includes('value="feat/ok-'), `expected feat/ok, got ${JSON.stringify(branches)}`);
 });
 
 test("agentNodeRepoEnvelope emits branch.create off the base when known, off the default when not, and omits it when blank (#776)", () => {
@@ -811,6 +814,27 @@ test("#962 nodeInputs seeds the lowered enrollment config (target + run-unique d
   // A distinct runKey re-keys the enrollment (a fresh run re-enrolls; the SAME run's redelivery dedupes).
   const rerun = await prepareOk(graph, { runKey: "run-963" });
   assertEquals(rerun.nodeInputs.n0 && (rerun.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-963:n0:enrollment" }, "the dedupe key tracks the run key");
+  // A terminal relaunch (fresh branchScope, same runKey) re-keys enrollment too, so the earlier
+  // execution's delivered ledger row never skips the new PR's submit (issue #1175 review).
+  const relaunch = await prepareOk(graph, { runKey: "run-962", branchScope: "run-962:proc-7" });
+  assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment" }, "a terminal relaunch's enrollment follows its execution scope");
+});
+
+test("#1175 a terminal relaunch (fresh branchScope) keeps a real wait node's gateKey run-keyed", async () => {
+  const graph: DeliveryGraph = {
+    nodes: [
+      { id: "open", kind: "agent", agent: { jobType: "senior:feature", converge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "open.pr", match: { prState: "merged" }, onTimeout: "escalate" } },
+    ],
+    edges: [{ from: "open.pr", to: "merged" }],
+  };
+  const gateKeyOf = (p: Awaited<ReturnType<typeof prepareOk>>) =>
+    (Object.values(p.nodeInputs).find((v) => "gateKey" in v) as { gateKey?: string } | undefined)?.gateKey;
+  const first = await prepareOk(graph, { runKey: "run-1175" });
+  const relaunch = await prepareOk(graph, { runKey: "run-1175", branchScope: "run-1175:proc-7" });
+  const firstKey = gateKeyOf(first);
+  assert(typeof firstKey === "string" && firstKey.startsWith("run-1175:"), `a wait node seeds a run-keyed gateKey, got ${String(firstKey)}`);
+  assertEquals(gateKeyOf(relaunch), firstKey, "a terminal relaunch's wait gateKey stays run-keyed (not branch-scoped)");
 });
 
 test("#962 a policy node with no fact-qualified outgoing edge still renders pr as REQUIRED in its prompt (compiler/runner share one derivation)", async () => {
@@ -847,4 +871,51 @@ test("#1059 runDeliveryGraph echoes `effective` derived from the EXACT seeded va
     assertEquals(r.handle.effective.autoResolveEscalations, autoResolveEscalations === true);
     assertEquals(captured.autoResolveEscalations, autoResolveEscalations === true);
   }
+});
+
+test("two runs of the same graph get DISTINCT agent branches; a relaunch of one run re-derives the SAME branch (#1175)", async () => {
+  const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
+  const a = await prepareOk(GRAPH);
+  const b = await prepareOk(GRAPH);
+  assert(branchOf(a.bpmn) && branchOf(b.bpmn), "each run emits a branch.create");
+  assert(branchOf(a.bpmn) !== branchOf(b.bpmn), "an earlier run's leftover branch can never collide with a later run's");
+  const r1 = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f" });
+  const r2 = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f" });
+  assertEquals(branchOf(r1.bpmn), branchOf(r2.bpmn));
+  const scoped = await prepareOk(GRAPH, { runKey: "0a1b2c3d-4e5f", branchScope: "0a1b2c3d-4e5f:42" });
+  assert(branchOf(scoped.bpmn)!.includes(`value="${runScopedBranch("feat/open-b", "0a1b2c3d-4e5f:42")}"`), "an explicit branchScope overrides the run key");
+  assert(branchOf(r1.bpmn)!.includes(`value="${runScopedBranch("feat/open-b", "0a1b2c3d-4e5f")}"`), `got ${branchOf(r1.bpmn)}`);
+});
+
+test("a direct run with a '['-prefixed runKey gets the SAME fresh scope as dispatch, never a relaunch's (#1175)", async () => {
+  const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
+  const forged = '["rk","1"]';
+  const direct = await prepareOk(GRAPH, { runKey: forged });
+  const viaDispatch = await prepareOk(GRAPH, { runKey: forged, branchScope: freshBranchScope(forged) });
+  const relaunch = await prepareOk(GRAPH, { runKey: "rk", branchScope: relaunchBranchScope("rk", "1") });
+  assertEquals(branchOf(direct.bpmn), branchOf(viaDispatch.bpmn));
+  assert(branchOf(direct.bpmn) !== branchOf(relaunch.bpmn), "a direct fresh run must never share a relaunch's branch");
+});
+
+test("runDeliveryGraph serialises deploy+createInstance per definition so a concurrent run cannot start on another run's deploy (#1175)", async () => {
+  const log: string[] = [];
+  let latest = "";
+  const engine = {
+    async deployResources(rs: { content: string }[]) {
+      await new Promise((r) => setTimeout(r, 5));
+      latest = rs[0].content;
+      log.push("deploy");
+      return { deployed: 1 };
+    },
+    async createInstance() {
+      await new Promise((r) => setTimeout(r, 5));
+      log.push(`create:${["aaaaaaaa", "bbbbbbbb"].find((k) => latest.includes(runScopedBranch("feat/open-b", k)))}`);
+      return { processInstanceKey: "1" };
+    },
+  };
+  const opts = { repository: "owner/repo", baseBranch: "main" };
+  await Promise.all([runDeliveryGraph(engine, GRAPH, { ...opts, runKey: "aaaaaaaa" }), runDeliveryGraph(engine, GRAPH, { ...opts, runKey: "bbbbbbbb" })]);
+  // Either run may take the lock first, but each create must immediately follow its OWN deploy.
+  assertEquals([log[0], log[2]], ["deploy", "deploy"]);
+  assertEquals([log[1], log[3]].sort(), ["create:aaaaaaaa", "create:bbbbbbbb"]);
 });

@@ -73,3 +73,15 @@ test("contract: an envelope with NO branch round-trips to undefined (the consume
   const vars = repoEnvelopeVars("owner/repo", "main", null, null, null);
   assertEquals(harnessReadsBranchCreate({}, vars), undefined);
 });
+
+test("runScopedBranch suffixes a generated branch with the run key; blank key leaves it unchanged (#1175)", async () => {
+  const { runScopedBranch } = await import("./repoEnvelope.ts");
+  assert(/^feat\/adopt-nage-[0-9a-f]{12}$/.test(runScopedBranch("feat/adopt-nage", "F9F80B06-1234-5678")));
+  assertEquals(runScopedBranch("feat/x", "run-1"), runScopedBranch("feat/x", " run-1 "));
+  // Shared-prefix keys must not collapse to one suffix (review thread repoEnvelope.ts:85).
+  assert(runScopedBranch("feat/x", "deploy-2024-06-a") !== runScopedBranch("feat/x", "deploy-2024-06-b"));
+  assert(runScopedBranch("feat/x", "staged-ab12cd34") !== runScopedBranch("feat/x", "staged-ab99ffff"));
+  assert(runScopedBranch("feat/x", "run-1") !== runScopedBranch("feat/x", "run-2"));
+  assertEquals(runScopedBranch("feat/x", ""), "feat/x");
+  assertEquals(runScopedBranch("feat/x", null), "feat/x");
+});

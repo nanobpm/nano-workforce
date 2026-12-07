@@ -8,6 +8,7 @@
 // rebase) and the PRE-PR implementation dispatch (`feature.ts`: `startFeature`; `plan.ts`:
 // `startPlan` → the epic's `implement-cell`) derive from this single implementation without a
 // `plan.ts ↔ service.ts` import cycle (AGENTS.md "derivation over duplication — no drift surfaces").
+import { createHash } from "node:crypto";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { readEnvOr } from "./contracts.ts";
 import { isCommitSha } from "./world/index.ts";
@@ -70,6 +71,22 @@ export function sliceBranchCreate(taskId: string | null | undefined): string | n
   if (id === "") return null;
   const branch = `feat/${id}`;
   return isPlausibleBranchName(branch) ? branch : null;
+}
+
+/** The ONE canonical run-scoped suffix for a generated branch name (issue #1175). A fixed,
+ * graph-derived branch (`feat/<node.id>`, e.g. `feat/adopt-nage`) is reused by EVERY run of the same
+ * graph, so a branch left on the remote by an earlier run (its PR merged/closed, the branch not
+ * deleted) makes the next run's push non-fast-forward or `gh pr create` report the branch as not
+ * pushed. Suffixing with the run key scopes the branch to ONE run: a retry/relaunch of the SAME run
+ * (same `runKey`) re-derives the same branch (so WIP restore still matches), while a fresh run never
+ * collides with an earlier run's branch. The suffix is the first 12 hex chars of a SHA-256 over the
+ * WHOLE key (not a prefix of the key itself: shared-prefix keys like `deploy-2024-06-a`/`-b` or the
+ * server's `staged-<hash>` keys must never collapse to one suffix) — short, ref-safe, 48 bits of
+ * spread. Returns `branch` unchanged for a blank key. */
+export function runScopedBranch(branch: string, runKey: string | null | undefined): string {
+  const key = typeof runKey === "string" ? runKey.trim() : "";
+  if (key === "") return branch;
+  return `${branch}-${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
 }
 
 /** Flatten a repository-isolation envelope object (as built by {@link repoEnvelopeVars} —
