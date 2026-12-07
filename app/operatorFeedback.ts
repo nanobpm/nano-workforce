@@ -128,7 +128,10 @@ export function hasAgentAttributionLine(body: string): boolean {
   // classified as run-owned (Copilot review of #1173).
   let fence: string | null = null;
   for (const l of body.split(/\r?\n/)) {
-    const open = /^ {0,3}(`{3,}|~{3,})/.exec(l);
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    // CommonMark: a backtick fence's info string may not contain a backtick — "```x``` …" is an
+    // inline code span, not a fence opener (Copilot review of #1173).
+    const open = m && !(m[1][0] === "`" && m[2].includes("`")) ? m : null;
     if (fence !== null) {
       if (open && open[1][0] === fence[0] && open[1].length >= fence.length && l.trim() === open[1]) fence = null;
       continue;

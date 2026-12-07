@@ -1878,6 +1878,30 @@ test("converge-gate #1156: an unresolved agent-rooted thread is not substantive 
   }
 });
 
+test("converge-gate #1156: resolved itemised findings + an open agent thread → ack-only, not a stale summary block", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  const handler = await makeUnderTest({
+    readThreads: async () => [
+      thread(true, [11]),
+      thread(true, [22]),
+      { ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->"], commentIds: ["33"] },
+    ],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+});
+
+test("hasAgentAttributionLine #1156: a leading triple-backtick inline code span is not a fence", async () => {
+  const { hasAgentAttributionLine, isRunOwnComment } = await import("./operatorFeedback.ts");
+  const body = "```foo``` is now renamed.\n<!-- nano-agent -->";
+  assertEquals(hasAgentAttributionLine(body), true);
+  assertEquals(isRunOwnComment(body), true);
+  // A real fence still hides an illustrated marker.
+  assertEquals(hasAgentAttributionLine("```md\n<!-- nano-agent -->\n```\nplease fix"), false);
+});
+
 test("parseReviewThreadsPage #1156: flags a thread whose comments connection has more pages", () => {
   const page = parseReviewThreadsPage({
     data: {

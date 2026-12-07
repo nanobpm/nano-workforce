@@ -276,7 +276,13 @@ export function makeHandler(deps: {
       // (a review can carry findings as summary-only, as #1443's 7-finding review did). This block
       // is NOT ack-only: the findings need the round agent's code/reply work, so it escalates to a
       // human rather than entering the bounded auto-ack path.
-      let openFindings = reconcileReviewOpenFindings(review.body, threadsRead);
+      // An agent-attributed thread (#1156) is no reviewer finding: exclude it from summary
+      // reconciliation so it can't pin a stale summary open — it still counts in the final gate
+      // below and gets its bounded ack-only resolution attempt.
+      let openFindings = reconcileReviewOpenFindings(
+        review.body,
+        threadsRead.filter((t) => !isAgentAttributedThread(t)),
+      );
       // HUMAN ASSESSMENT (issue #1037): a 🔵 "Needs a closer look" verdict with no open thread and no
       // open-issue count is a request for a HUMAN — never a fix round (an agent push cannot clear it:
       // every new head gets a fresh review free to say the same thing). A trusted
