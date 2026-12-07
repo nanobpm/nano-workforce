@@ -29,6 +29,10 @@ export interface CloserLookState {
    *  replays the original result instead of advancing the sequence a second time. */
   jobKey?: string;
   result?: string;
+  /** The run (engine process instance key) that parked an 'awaiting' row. Every read of the
+   *  'awaiting' phase checks it against the PR's current run ({@link ownedAssessmentWait}); a row
+   *  without an owner, or owned by another instance, is never an assessment wait. */
+  owner?: string;
 }
 
 /** The converge-gate result shape a closer-look step persists and replays. */
@@ -44,8 +48,10 @@ export interface CloserLookResult {
 
 /** Pure: the persisted result to replay when `jobKey` is a redelivery of the job that wrote `state`
  *  (null when it is not, or the stored result is unreadable — then the sequence proceeds normally). */
-export function replayCloserLook(state: CloserLookState | null, jobKey: string | undefined): CloserLookResult | null {
+export function replayCloserLook(state: CloserLookState | null, jobKey: string | undefined, owner?: string | null): CloserLookResult | null {
   if (!state?.result || !jobKey || state.jobKey !== jobKey) return null;
+  // A row owned by another run is never replayed for this one (job keys are per-instance anyway).
+  if (owner != null && state.owner !== undefined && state.owner !== owner) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(state.result);
@@ -98,15 +104,25 @@ export function sameHead(a: string, b: string): boolean {
 /** Prefix of the poller's new-head release trigger (issue #1176). */
 export const NEW_HEAD_TRIGGER = "new head ";
 
+/** Pure: the 'awaiting' row as the assessment wait of run `owner` (the PR row's current
+ *  `process_key`), or null. Fails closed: an ownerless row (pre-#1176-owner data), a row parked by
+ *  another instance (a cancelled or replaced run), or an unknown current run is NOT a wait. */
+export function ownedAssessmentWait(state: CloserLookState | null, owner: string | null | undefined): CloserLookState | null {
+  if (state === null || state.phase !== "awaiting") return null;
+  if (state.owner === undefined || owner == null || state.owner !== String(owner)) return null;
+  return state;
+}
+
 /** Pure: the closer-look state to persist after the poller releases an 'awaiting' row on `trigger`.
- *  A NEW-HEAD release demotes the row to 'escalated' (dropping the replay fields): the gate on the
+ *  A NEW-HEAD release demotes the row to 'escalated' (KEEPING the replay fields, so a redelivery of
+ *  the parking job whose completion was not yet accepted still replays `assessmentPending`): the gate on the
  *  new head may return early as reviewStale without touching the row, and a row left 'awaiting' on
  *  the old head would make every later poll pass re-release on the same "new head" — hot-looping
  *  the gate instead of waiting for a fresh review. An accept release keeps the row (the gate clears
  *  it on its clean pass). Returns null when no write is needed. */
 export function afterAssessmentRelease(state: CloserLookState, trigger: string): CloserLookState | null {
   if (state.phase !== "awaiting" || !trigger.startsWith(NEW_HEAD_TRIGGER)) return null;
-  return { phase: "escalated", head: state.head };
+  return { ...state, phase: "escalated" };
 }
 
 /** Pure: the state to persist when a converge-gate pass (job `jobKey`) starts while the row may be
@@ -125,7 +141,7 @@ export function endAssessmentWait(state: CloserLookState | null, jobKey: string 
  *  stale sample must then publish nothing, or the shared `readiness-ready` would release that
  *  ordinary wait without a fresh review. Same phase 'awaiting', head and parking job ⇒ still ours. */
 export function isSameAssessmentWait(sampled: CloserLookState, current: CloserLookState | null): boolean {
-  return current !== null && current.phase === "awaiting" && sampled.phase === "awaiting" && current.head === sampled.head && (current.jobKey ?? null) === (sampled.jobKey ?? null);
+  return current !== null && current.phase === "awaiting" && sampled.phase === "awaiting" && current.head === sampled.head && (current.jobKey ?? null) === (sampled.jobKey ?? null) && (current.owner ?? null) === (sampled.owner ?? null);
 }
 
 /** Read the PR's closer-look state (null when absent or unreadable). */
@@ -133,13 +149,14 @@ export function readCloserLook(data: DataLayer, prKey: string): CloserLookState 
   try {
     const row = data
       .source()
-      .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null }>("SELECT phase, head_sha, job_key, result FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
+      .db.all<{ phase: string; head_sha: string; job_key: string | null; result: string | null; process_key: string | null }>("SELECT phase, head_sha, job_key, result, process_key FROM closer_look_rounds WHERE pr_key = ?", [prKey])[0];
     if (!row) return null;
     // Rows from the retired #1145 sequence ('agent-round' / 're-review') read as absent.
     if (row.phase !== "escalated" && row.phase !== "awaiting") return null;
     const state: CloserLookState = { phase: row.phase, head: row.head_sha };
     if (row.job_key) state.jobKey = row.job_key;
     if (row.result) state.result = row.result;
+    if (row.process_key) state.owner = row.process_key;
     return state;
   } catch {
     return null;
@@ -151,10 +168,27 @@ export function writeCloserLook(data: DataLayer, prKey: string, state: CloserLoo
   data
     .source()
     .db.run(
-      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, updated_at = excluded.updated_at",
-      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, new Date().toISOString()],
+      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, process_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, process_key = excluded.process_key, updated_at = excluded.updated_at",
+      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString()],
     );
+}
+
+/** Retire the PR's 'awaiting' row unless it is owned by `keepOwner` (issue #1176): demote it to
+ *  'escalated' (keeping the head, so the per-head escalation dedupe survives) and drop its owner.
+ *  Called on cancel (`keepOwner` null: retire whatever is parked) and on resubmit (`keepOwner` = the
+ *  new run). Best-effort: no table ⇒ nothing to retire. */
+export function retireAssessmentWait(data: DataLayer, prKey: string, keepOwner: string | null): void {
+  try {
+    data
+      .source()
+      .db.run(
+        "UPDATE closer_look_rounds SET phase = 'escalated', process_key = NULL, updated_at = ? WHERE pr_key = ? AND phase = 'awaiting' AND (? IS NULL OR process_key IS NULL OR process_key <> ?)",
+        [new Date().toISOString(), prKey, keepOwner, keepOwner],
+      );
+  } catch {
+    // No table/row: nothing to retire.
+  }
 }
 
 /** Forget the PR's closer-look state (the gate passed). */

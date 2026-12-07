@@ -250,7 +250,7 @@ export function makeHandler(deps: {
       // REDELIVERY REPLAY FIRST (issue #1176 review): a redelivery of the job that persisted this
       // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
       // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
-      const replayed = replayCloserLook(entryState, job.jobKey);
+      const replayed = replayCloserLook(entryState, job.jobKey, pik);
       if (replayed) return replayed;
       const exit = endAssessmentWait(entryState, job.jobKey);
       if (exit !== null && (await owns(entryKey))) {
@@ -389,7 +389,7 @@ export function makeHandler(deps: {
           // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
           const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
           // Superseded run: touch nothing durable — its token lives in a terminated instance.
-          if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+          if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
           return out;
         }
         if (autoAccepted || accepted) {

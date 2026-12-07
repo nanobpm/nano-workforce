@@ -148,7 +148,7 @@ test("#1176 poller: a new-head release demotes the awaiting row so the next pass
   assert(t !== null);
   const next = afterAssessmentRelease(awaiting, t);
   assert(next !== null && next.phase === "escalated" && next.head === H, JSON.stringify(next));
-  assert(next.jobKey === undefined && next.result === undefined, "replay fields must be dropped");
+  assert(next.jobKey === "7" && next.result === "{}", "replay fields must survive for a parking-job redelivery");
   // The poller only releases an 'awaiting' row, so the stale gate's early return can no longer re-trigger.
   assert(afterAssessmentRelease(next, t) === null);
 });

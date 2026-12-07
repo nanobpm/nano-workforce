@@ -187,13 +187,14 @@ test("pollReviews: a CURRENT-head review (control) resumes the loop and publishe
 });
 
 test("pollReviews #1176 review: a new verdict does not release an assessment wait a gate re-entry ended mid-pass", async () => {
-  const row = prRow();
+  // The wait is owned by the PR row's current run (issue #1176: every read checks the owner).
+  const row = { ...prRow(), process_key: "RUN1" };
   const stores: Record<string, { rows: unknown[]; key: string }> = {
     pull_requests: { rows: [row], key: "pr_key" },
   };
   let phase = "awaiting";
   const db = {
-    all: () => [{ phase, head_sha: "SHA_NEW", job_key: "P1", result: "{}" }],
+    all: () => [{ phase, head_sha: "SHA_NEW", job_key: "P1", result: "{}", process_key: "RUN1" }],
     run: () => undefined,
   };
   const data = {

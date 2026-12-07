@@ -26,7 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
-import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, readCloserLook, sameHead, writeCloserLook } from "./closerLook.ts";
+import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -1273,6 +1273,9 @@ async function submitPrCritical(
       // #704/#497); publish its `process_key` now that the instance exists.
       await table.update(parsed.prKey, { process_key: processKey });
     }
+    // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
+    // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
+    retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
     // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
     // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
     // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
@@ -2048,8 +2051,12 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // ASSESSMENT-AWARE WAIT (issue #1176): a PR parked on an already-escalated "Needs a closer look"
       // is released STRAIGHT back to the converge-gate by an accept comment or a new head (a new
       // verdict is the fresh-review path below). No review nudge: the PR waits on a human, not Copilot.
+      // OWNER-CHECKED (issue #1176): only a row parked by THIS row's current run is its assessment
+      // wait. A stale 'awaiting' row (cancelled / replaced run) is retired here and the PR is treated
+      // as an ordinary review wait — never released without a fresh review.
       const closer = readCloserLook(data, prKey);
-      const assessment = closer?.phase === "awaiting" ? closer : null;
+      const assessment = ownedAssessmentWait(closer, pr.process_key);
+      if (assessment === null && closer?.phase === "awaiting") retireAssessmentWait(data, prKey, pr.process_key == null ? null : String(pr.process_key));
       if (assessment !== null) {
         const trigger = await assessmentTrigger(repo, number, token, assessment.head);
         // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
@@ -2877,6 +2884,9 @@ export async function recordTerminationProvenance(
 ): Promise<boolean> {
   const row = await prs(data).get(prKey);
   if (!row || row.process_key == null || String(row.process_key) !== String(processKey)) return false;
+  // The terminated run's assessment wait ends with it (issue #1176): retire its 'awaiting' row so a
+  // resubmitted run never inherits it.
+  retireAssessmentWait(data, prKey, null);
   await prs(data).update(prKey, {
     termination_reason: reason,
     termination_process_key: String(processKey),
