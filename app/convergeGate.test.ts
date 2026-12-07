@@ -2064,3 +2064,27 @@ test("converge-gate #1176 review: the park cutoff predates the review read (a ve
   const parked = await gate({ ...JOB, jobKey: "J2" }, {} as any);
   assertEquals((parked.reviewWaitCutoff ?? "") < readAt, true);
 });
+
+test("converge-gate #1176 review: a failed row cleanup leaves the record 'awaiting' so the redelivery finishes the transition", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: "{}" });
+  let fail = true;
+  const ended: string[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    endAssessmentRow: async () => {
+      if (fail) throw new Error("db down");
+      ended.push("ok");
+    },
+  });
+  await gate({ ...JOB, jobKey: "T1" }, {} as any).catch(() => undefined);
+  assertEquals(mem.rows.get("o/r#1").phase, "awaiting");
+  fail = false;
+  await gate({ ...JOB, jobKey: "T1" }, {} as any);
+  assertEquals(ended, ["ok"]);
+});

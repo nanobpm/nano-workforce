@@ -254,8 +254,12 @@ export function makeHandler(deps: {
       if (replayed) return replayed;
       const exit = endAssessmentWait(entryState, job.jobKey);
       if (exit !== null && (await owns(entryKey))) {
-        entryStore.write(entryKey, exit);
+        // Row cleanup FIRST (idempotent), then demote the record (issue #1176 review): if the cleanup
+        // throws or the worker stops in between, the record is still 'awaiting', so the redelivery
+        // re-derives `exit` and finishes the transition. The reverse order would strand the row on
+        // `waiting_review` behind an already-'escalated' record no retry ever revisits.
         if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik);
+        if (await owns(entryKey)) entryStore.write(entryKey, exit);
       }
     }
 

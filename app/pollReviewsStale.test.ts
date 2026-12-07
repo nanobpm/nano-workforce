@@ -185,3 +185,46 @@ test("pollReviews: a CURRENT-head review (control) resumes the loop and publishe
   assertEquals(row.status, "converging", "the loop resumes (status flips to converging)");
   assertEquals(posts.length, 0, "a current-head review resumes directly — no re-solicitation nudge");
 });
+
+test("pollReviews #1176 review: a new verdict does not release an assessment wait a gate re-entry ended mid-pass", async () => {
+  const row = prRow();
+  const stores: Record<string, { rows: unknown[]; key: string }> = {
+    pull_requests: { rows: [row], key: "pr_key" },
+  };
+  let phase = "awaiting";
+  const db = {
+    all: () => [{ phase, head_sha: "SHA_NEW", job_key: "P1", result: "{}" }],
+    run: () => undefined,
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) =>
+      memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
+    ),
+    source: () => ({ db }),
+  } as any;
+  const { engine, published } = makeEngine();
+  const posts: string[] = [];
+  const base = reviewFetch({ reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", posts });
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.includes(`/issues/${NUMBER}/comments`)) return Promise.resolve(new Response("[]", { status: 200 }));
+      if (u.includes(`/pulls/${NUMBER}/reviews`)) {
+        // The re-check timer re-enters the gate while the reviews read is in flight: it demotes the
+        // record and finalizes the row.
+        phase = "escalated";
+        row.status = "converged";
+      }
+      return base(url, init);
+    }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+  assertEquals(published.length, 0, "no readiness-ready is published to the exited wait");
+  assertEquals(row.status, "converged", "the finalized row is not overwritten with converging");
+  assertEquals(row.last_review_id, 0);
+});

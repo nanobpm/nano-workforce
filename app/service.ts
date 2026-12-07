@@ -26,7 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
-import { afterAssessmentRelease, isSameAssessmentWait, NEW_HEAD_TRIGGER, readCloserLook, sameHead, writeCloserLook } from "./closerLook.ts";
+import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, readCloserLook, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -2054,9 +2054,7 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         const trigger = await assessmentTrigger(repo, number, token, assessment.head);
         // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
         // require the PR row to still be parked (a gate re-entry flips it to converging / re-parks it).
-        const current = trigger === null ? null : readCloserLook(data, prKey);
-        const row = trigger === null ? null : await prs(data).get(prKey);
-        if (trigger !== null && (!isSameAssessmentWait(assessment, current) || row?.status !== "waiting_review" || row?.waiting_since !== pr.waiting_since)) {
+        if (trigger !== null && !(await assessmentWaitHeld(data, prKey, assessment, pr.waiting_since))) {
           console.log(`[poller] assessment ${trigger} for ${prKey} superseded by a gate re-entry -> not released`);
           continue;
         }
@@ -2115,6 +2113,14 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         await maybeRerequestReview(data, pr, token);
         continue;
       }
+      // A new verdict on a PR sampled as parked on an assessment wait: re-validate that wait after the
+      // async GitHub reads above, exactly like the explicit triggers — a re-check timer may have
+      // re-entered (and finalized) the gate meanwhile, and this pass must neither overwrite that row
+      // nor publish to an exited wait (issue #1176 review).
+      if (assessment !== null && !(await assessmentWaitHeld(data, prKey, assessment, pr.waiting_since))) {
+        console.log(`[poller] review ${fresh.id} for ${prKey} superseded by a gate re-entry -> not released`);
+        continue;
+      }
       await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
       await engine.publishMessage({
         name: READINESS_READY_MESSAGE,
@@ -2129,6 +2135,15 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       console.error(`[poller] ${prKey}: ${err}`);
     }
   }
+}
+
+/** Is the sampled assessment wait still the live one? Re-reads the closer-look record and the PR row
+ * (after the caller's async GitHub reads): a gate re-entry demotes/re-parks the record or moves the row
+ * off `waiting_review`, voiding any release this poll pass computed (issue #1176). */
+async function assessmentWaitHeld(data: DataLayer, prKey: string, sampled: CloserLookState, waitingSince: string | null | undefined): Promise<boolean> {
+  if (!isSameAssessmentWait(sampled, readCloserLook(data, prKey))) return false;
+  const row = await prs(data).get(prKey);
+  return row?.status === "waiting_review" && row?.waiting_since === waitingSince;
 }
 
 /** Did an already-escalated closer-look assessment change (issue #1176)? Returns the trigger
