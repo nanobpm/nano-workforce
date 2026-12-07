@@ -33,6 +33,13 @@ export interface ConvergeGateInput {
    * the bounded retry cannot ack a non-advisory, so it escalates to a human on exhaustion. Optional
    * (defaults to 0) so the pure function stays total for callers that only track substantive threads. */
   unresolvedAckThreadCount?: number;
+  /** Count of unresolved threads the run ITSELF rooted (issue #1156: `isAgentAttributedThread` — a
+   * trusted root whose every comment carries the agent-attribution marker line). Neither a reviewer
+   * finding nor operator feedback, so it never escalates to a human on its own — but it is still a
+   * genuinely-open GitHub thread that the merge stage, the summary reconciliation and the assessment
+   * check all count, so it BLOCKS here too (one consistent view across stages) on the RECOVERABLE
+   * ack-only route: the bounded round agent resolves its own thread. Optional (defaults to 0). */
+  unresolvedAgentThreadCount?: number;
   /** Copilot's suppressed advisories (latest review body), each with its line-stable key + label. */
   suppressedAdvisories: { key: string; label: string }[];
   /** Acknowledged line-stable keys (`<path>#<fp>`) from RESOLVED `nano-ack:` threads. An advisory is
@@ -71,6 +78,7 @@ export function evaluateConvergeGate(input: ConvergeGateInput): ConvergeGateResu
   // advisory re-emitted at the same line (a false-OPEN this gate exists to prevent).
   const unacked = input.suppressedAdvisories.filter((a) => !acked.has(a.key));
   const unresolvedAck = input.unresolvedAckThreadCount ?? 0;
+  const unresolvedAgent = input.unresolvedAgentThreadCount ?? 0;
   const feedback = input.operatorFeedback ?? [];
   const reasons: string[] = [];
   if (input.unresolvedThreadCount > 0) {
@@ -79,6 +87,9 @@ export function evaluateConvergeGate(input: ConvergeGateInput): ConvergeGateResu
   }
   if (unresolvedAck > 0) {
     reasons.push(`${unresolvedAck} unresolved acknowledgement thread${unresolvedAck === 1 ? "" : "s"}`);
+  }
+  if (unresolvedAgent > 0) {
+    reasons.push(`${unresolvedAgent} unresolved agent-authored thread${unresolvedAgent === 1 ? "" : "s"} (resolve the run's own thread)`);
   }
   if (unacked.length > 0) {
     const noun = unacked.length === 1 ? "advisory" : "advisories";
@@ -100,6 +111,6 @@ export function evaluateConvergeGate(input: ConvergeGateInput): ConvergeGateResu
     // recoverable by re-dispatching the review-round agent (#796): unacked suppressed advisories
     // and/or a partially-completed (unresolved) ack thread it can re-post and resolve. A substantive
     // unresolved thread needs the round agent's code/reply work and escalates to a human.
-    ackOnly: input.unresolvedThreadCount === 0 && (unacked.length > 0 || unresolvedAck > 0 || feedback.length > 0),
+    ackOnly: input.unresolvedThreadCount === 0 && (unacked.length > 0 || unresolvedAck > 0 || unresolvedAgent > 0 || feedback.length > 0),
   };
 }

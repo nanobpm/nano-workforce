@@ -431,13 +431,18 @@ export function makeHandler(deps: {
       const unresolvedAckThreadCount = unresolved.filter((t) => isAckThread(t)).length;
       // An operator thread is counted ONCE, as operator feedback (recoverable), never also substantive.
       // A thread the run itself rooted (attributed agent comment) is neither operator feedback nor a
-      // reviewer finding, so it is not substantive either (it would otherwise escalate to a human).
+      // reviewer finding, so it is not substantive (it would otherwise escalate to a human) — but it
+      // still BLOCKS on the recoverable ack-only route: every later stage (merge readiness, summary
+      // reconciliation, assessment) counts it as unresolved, so passing it here would bounce a green PR
+      // back to convergence without clearing it. The bounded round agent resolves its own thread.
+      // (Disjoint; ack roots excluded. An agent-rooted thread with ANY non-run reply stays substantive.)
+      const unresolvedAgentThreadCount = unresolved.filter((t) => isAgentAttributedThread(t)).length;
       const unresolvedThreadCount = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t)).length;
-      // (Disjoint; exclude ack roots. An agent-rooted thread with ANY non-run reply stays substantive.)
       const advisories = parseSuppressedAdvisories(review.body);
       result = evaluateConvergeGate({
         unresolvedThreadCount,
         unresolvedAckThreadCount,
+        unresolvedAgentThreadCount,
         suppressedAdvisories: advisories.map((a) => ({ key: a.key, label: a.label })),
         acknowledgedKeys: parseAckedAdvisories(threadsRead),
         operatorFeedback: feedback.map((f) => ({ label: f.label })),

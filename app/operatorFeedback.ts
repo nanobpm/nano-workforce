@@ -195,6 +195,9 @@ export interface FeedbackThread {
   bodies: string[];
   rootLogin?: string | null;
   rootAssociation?: string | null;
+  /** True when the read could NOT see every comment (GraphQL `comments(first:100)` reported
+   * `hasNextPage`). An omitted reply may be human pushback, so exemptions fail CLOSED on it. */
+  commentsTruncated?: boolean;
 }
 
 /** An UNRESOLVED review thread rooted by a trusted human (not a bot such as Copilot) — operator
@@ -211,6 +214,8 @@ export function isAgentAttributedThread(t: FeedbackThread): boolean {
   // pushback that must still block, so one non-attributed body keeps the thread substantive.
   return (
     !t.isResolved &&
+    // Fail CLOSED on a partial comment read: an omitted later reply could be human pushback.
+    t.commentsTruncated !== true &&
     t.bodies.length > 0 &&
     isTrustedAuthor(t.rootAssociation, t.rootLogin) &&
     t.bodies.every((b) => hasAgentAttributionLine(b)) &&

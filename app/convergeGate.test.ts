@@ -1836,7 +1836,7 @@ test("convergence-loop #1145: the review round consumes the closer-look brief (c
   assertStringIncludes(round, '<zeebe:output source="=null" target="operatorFeedbackBrief" />');
 });
 
-test("converge-gate #1156: an unresolved thread rooted by an attributed agent comment is not substantive", async () => {
+test("converge-gate #1156: an unresolved agent-rooted thread is not substantive but still blocks (ack-only)", async () => {
   const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
   for (const marker of ["<!-- nano-agent -->", "<!-- nano-agent-attribution -->"]) {
     const handler = await makeUnderTest({
@@ -1844,7 +1844,19 @@ test("converge-gate #1156: an unresolved thread rooted by an attributed agent co
       readReviewBody: async () => "",
     });
     const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-    assertEquals(out.convergeBlocked, false, marker);
+    // Never passes with an open thread (the merge stage would bounce it back), never escalates to a
+    // human either: the bounded round agent resolves its own thread.
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true], marker);
+    assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+  }
+  // A partially-read thread (more comments than fetched) fails CLOSED: an omitted reply may be pushback.
+  {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: ["Fixed.\n<!-- nano-agent -->"], commentsTruncated: true }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
   }
   // A quoted marker is NOT agent attribution (it stays an operator thread); an untrusted root
   // carrying the marker still blocks as substantive.
@@ -1864,4 +1876,23 @@ test("converge-gate #1156: an unresolved thread rooted by an attributed agent co
     const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
     assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
   }
+});
+
+test("parseReviewThreadsPage #1156: flags a thread whose comments connection has more pages", () => {
+  const page = parseReviewThreadsPage({
+    data: {
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              { isResolved: false, path: "a.ts", comments: { pageInfo: { hasNextPage: true }, nodes: [{ body: "x" }] } },
+              { isResolved: false, path: "b.ts", comments: { pageInfo: { hasNextPage: false }, nodes: [{ body: "y" }] } },
+            ],
+          },
+        },
+      },
+    },
+  });
+  assertEquals(page?.threads.map((t) => t.commentsTruncated === true), [true, false]);
 });
