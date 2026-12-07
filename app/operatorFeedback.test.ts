@@ -7,12 +7,14 @@ import { evaluateConvergeGate } from "./convergeGate.ts";
 import { fetchPrReviews } from "./github.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import {
+  NANO_AGENT_COMMENT_MARKER,
   CLAIM_COMMENT_PREFIX,
   deriveOperatorFeedback,
   type FeedbackReview,
   feedbackAckMarker,
   IMPLEMENT_FEEDBACK_CHECKPOINTS,
   issueReadCommand,
+  isRunOwnComment,
   parseClosingIssueNumbers,
   renderOperatorFeedbackBrief,
   reviewAckMarker,
@@ -321,4 +323,60 @@ test("pagination: PR reviews beyond the first page (GitHub default 30) are read"
     if (prevT === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevT;
   }
+});
+
+// Issue #1156: agents post under the operator's credentials, so their own replies (e.g. to Copilot
+// verdicts) carry the nano-agent attribution marker and are never counted as operator feedback.
+test("agent-attributed comments, replies and review bodies are not operator feedback (#1156)", () => {
+  const agentReply = `Fixed in abc123 — the helper now validates input.\n\n${NANO_AGENT_COMMENT_MARKER}`;
+  assertEquals(derive([c(70, "jwulf", "OWNER", "2026-11-21T10:05:00Z", agentReply)], [c(71, "jwulf", "OWNER", "2026-11-21T10:06:00Z", agentReply)]), []);
+  const items = deriveOperatorFeedback({
+    repo: "o/r",
+    issues: [],
+    prComments: [],
+    threads: [{ isResolved: false, path: "a.ts", bodies: [agentReply], rootLogin: "jwulf", rootAssociation: "OWNER" }],
+    reviews: [{ id: 9, login: "jwulf", association: "OWNER", state: "COMMENTED", body: agentReply, submittedAt: "2026-11-21T10:07:00Z", url: null }],
+    reviewsSince: START,
+  });
+  assertEquals(items, []);
+  // A free-form operator comment without the marker still gates.
+  assertEquals(derive([], [c(72, "jwulf", "OWNER", "2026-11-21T10:08:00Z", "please also add docs")]).map((i) => i.id), [72]);
+});
+
+test("a bare nano-assessment marker comment (no sha) is not operator feedback (#1156)", () => {
+  assertEquals(derive([], [c(73, "jwulf", "OWNER", "2026-11-21T10:05:00Z", "nano-assessment: accept")]), []);
+});
+
+test("every prompt that posts GitHub comments instructs the nano-agent attribution marker (#1156)", () => {
+  for (const f of readdirSync("resources/prompts")) {
+    const md = readFileSync(`resources/prompts/${f}`, "utf8");
+    if (!/gh (pr|issue) comment|gh pr review|Reply in-thread/.test(md)) continue;
+    assertStringIncludes(md, NANO_AGENT_COMMENT_MARKER, `${f} must instruct the nano-agent attribution marker`);
+  }
+});
+
+test("a non-accept nano-assessment marker (reject/hold/bare) stays operator feedback (#1156)", () => {
+  for (const [id, body] of [[74, "nano-assessment: reject"], [75, "nano-assessment: hold"], [76, "nano-assessment:"], [77, "nano-assessment: no 68de21c"]] as const) {
+    assertEquals(derive([], [c(id, "jwulf", "OWNER", "2026-11-21T10:05:00Z", body)]).length, 1, body);
+  }
+});
+
+// Copilot review of #1173: the existing `<!-- nano-agent-attribution -->` header is recognised, and the
+// marker only counts as a dedicated line — a quoted or inline mention never hides operator feedback.
+test("agent attribution is a dedicated marker line, incl. the nano-agent-attribution header (#1156)", () => {
+  assertEquals(isRunOwnComment("<!-- nano-agent-attribution -->\n**Agent note**: did X"), true);
+  assertEquals(isRunOwnComment(`Fixed.\n\n  ${NANO_AGENT_COMMENT_MARKER}  `), true);
+  assertEquals(isRunOwnComment(`> ${NANO_AGENT_COMMENT_MARKER}\nThe timeout is still missing`), false);
+  assertEquals(isRunOwnComment(`Why does your reply say ${NANO_AGENT_COMMENT_MARKER}? The timeout is still missing`), false);
+  assertEquals(isRunOwnComment("> <!-- nano-agent-attribution -->\nstill wrong"), false);
+});
+
+test("#1156: an attribution marker inside fenced or indented Markdown code is an example, not run-owned", () => {
+  const m = NANO_AGENT_COMMENT_MARKER;
+  assertEquals(isRunOwnComment(`Please stop doing X.\n\n\`\`\`html\n${m}\n\`\`\``), false);
+  assertEquals(isRunOwnComment(`Please stop doing X.\n\n~~~\n${m}\n~~~`), false);
+  assertEquals(isRunOwnComment(`Please stop doing X, e.g.\n\n    ${m}`), false);
+  assertEquals(isRunOwnComment(`Please stop doing X, e.g.\n\n\t${m}`), false);
+  // A real attribution line after a closed fence still counts.
+  assertEquals(isRunOwnComment(`\`\`\`\nexample\n\`\`\`\n${m}`), true);
 });

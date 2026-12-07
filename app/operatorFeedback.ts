@@ -31,6 +31,7 @@
 // convergence (a single epic comment cannot sensibly block N unrelated slices; an operator who needs
 // a slice to change comments on its PR, which IS gated).
 
+import { isAckThread } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
 
@@ -108,6 +109,44 @@ export const SCOPE_DECISION_NOTE_MARKER = "<!-- nwf:scope-agent-decision -->";
  *  run's own comment, posted under the operator's credentials, never operator feedback. */
 export const AUTO_ACCEPT_NOTE_MARKER = "<!-- nwf:auto-accept -->";
 
+/** The hidden attribution marker every agent puts in each GitHub comment, reply or review body it
+ *  posts (issue #1156). Agents post under the operator's own gh credentials, so authorship cannot tell
+ *  an agent's reply (e.g. to a Copilot verdict) from free-form operator feedback — this marker does.
+ *  The agent prompts that post comments instruct it (guarded by app/operatorFeedback.test.ts). */
+export const NANO_AGENT_COMMENT_MARKER = "<!-- nano-agent -->";
+
+/** The pre-existing agent-attribution header some agents already emit (e.g. agent notes on linked
+ *  issues/PRs) — recognised as the same attribution (Copilot review of #1173). */
+export const NANO_AGENT_ATTRIBUTION_MARKER = "<!-- nano-agent-attribution -->";
+
+/** True when a line of `body` is exactly an agent-attribution marker (whitespace-trimmed). A quoted
+ *  (`> <!-- nano-agent -->`) or inline mention does NOT count, so an operator quoting the marker in a
+ *  correction never hides that correction from the feedback gate. */
+export function hasAgentAttributionLine(body: string): boolean {
+  // Markdown code is an example, not an attribution: skip fenced blocks (``` / ~~~) and indented
+  // code lines (4+ spaces or a tab), so an operator illustrating the marker in a correction is never
+  // classified as run-owned (Copilot review of #1173).
+  let fence: string | null = null;
+  for (const l of body.split(/\r?\n/)) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    // CommonMark: a backtick fence's info string may not contain a backtick — "```x``` …" is an
+    // inline code span, not a fence opener (Copilot review of #1173).
+    const open = m && !(m[1][0] === "`" && m[2].includes("`")) ? m : null;
+    if (fence !== null) {
+      if (open && open[1][0] === fence[0] && open[1].length >= fence.length && l.trim() === open[1]) fence = null;
+      continue;
+    }
+    if (open) {
+      fence = open[1];
+      continue;
+    }
+    if (/^( {4}|\t)/.test(l)) continue;
+    const t = l.trim();
+    if (t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER) return true;
+  }
+  return false;
+}
+
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
  *  The agent posts under the operator's own credentials, so authorship cannot tell these apart — the
  *  content markers do. */
@@ -117,6 +156,7 @@ export function isRunOwnComment(body: string): boolean {
     body.includes(ISSUE_PR_LINK_MARKER_PREFIX) ||
     body.includes(SCOPE_DECISION_NOTE_MARKER) ||
     body.includes(AUTO_ACCEPT_NOTE_MARKER) ||
+    hasAgentAttributionLine(body) ||
     ackLines(body).length > 0 ||
     // A Copilot-advisory ack thread root (`<verdict>. nano-ack: <path> :: <text>`, app/github.ts).
     /nano-ack:\s*\S+\s+::\s+\S/.test(body)
@@ -173,12 +213,32 @@ export interface FeedbackThread {
   bodies: string[];
   rootLogin?: string | null;
   rootAssociation?: string | null;
+  /** True when the read could NOT see every comment (GraphQL `comments(first:100)` reported
+   * `hasNextPage`). An omitted reply may be human pushback, so exemptions fail CLOSED on it. */
+  commentsTruncated?: boolean;
 }
 
 /** An UNRESOLVED review thread rooted by a trusted human (not a bot such as Copilot) — operator
  *  feedback, acknowledged by resolving it. Shared by the derivation and the gate's thread split. */
 export function isOperatorThread(t: FeedbackThread): boolean {
   return !t.isResolved && isTrustedAuthor(t.rootAssociation, t.rootLogin) && !isRunOwnComment(t.bodies[0] ?? "");
+}
+
+/** An UNRESOLVED review thread the run itself rooted (trusted author + a dedicated agent-attribution
+ *  marker line). It is neither operator feedback nor a reviewer finding, so the converge gate must
+ *  not count it as substantive. `nano-ack:` roots are excluded: they keep their own ack-only route. */
+export function isAgentAttributedThread(t: FeedbackThread): boolean {
+  // EVERY body must be run-own: a human (operator/reviewer) reply inside an agent-rooted thread is
+  // pushback that must still block, so one non-attributed body keeps the thread substantive.
+  return (
+    !t.isResolved &&
+    // Fail CLOSED on a partial comment read: an omitted later reply could be human pushback.
+    t.commentsTruncated !== true &&
+    t.bodies.length > 0 &&
+    isTrustedAuthor(t.rootAssociation, t.rootLogin) &&
+    t.bodies.every((b) => hasAgentAttributionLine(b)) &&
+    !isAckThread({ isResolved: t.isResolved, path: t.path, bodies: t.bodies })
+  );
 }
 
 /** A submitted PR review (`GET /pulls/{n}/reviews`) as the feedback derivation needs it. */
@@ -239,12 +299,19 @@ export interface OperatorFeedbackInput {
  * The ONE pattern both the assessment reader (app/humanAssessment.ts) and the feedback derivation use. */
 export const ASSESSMENT_ACCEPT_LINE_RE = /^nano-assessment:[ \t]+accept[ \t]+([0-9a-f]{7,64})\b/i;
 
+/** A line-start `nano-assessment: accept` marker line with nothing but an optional sha after it (e.g.
+ *  a bare `nano-assessment: accept`) — an instruction to the assessment gate, never agent feedback
+ *  (#1156). ONLY the `accept` verb is consumed: any other verb (`reject`, `hold`, …) or a bare
+ *  `nano-assessment:` is a human instruction the gate does not honour, so it stays operator feedback. */
+const ASSESSMENT_MARKER_ONLY_LINE_RE = /^nano-assessment:[ \t]+accept(?:[ \t]+[0-9a-f]{7,64})?[ \t]*[.]?[ \t]*$/i;
+
 /** Pure: a comment body with its consumed assessment-acceptance marker lines removed. Any OTHER
  * instruction in the same comment — including text after the marker on the same line — is preserved and still counts as operator feedback. */
 export function stripAssessmentMarkers(body: string): string {
   return body
     .split(/\r?\n/)
     .flatMap((line) => {
+      if (ASSESSMENT_MARKER_ONLY_LINE_RE.test(line.trim())) return [];
       if (!ASSESSMENT_ACCEPT_LINE_RE.test(line)) return [line];
       const rest = line.replace(ASSESSMENT_ACCEPT_LINE_RE, "").replace(/^[ \t]*[;,:.-]?[ \t]*/, "");
       return rest.trim() === "" ? [] : [rest];

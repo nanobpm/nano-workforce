@@ -1835,3 +1835,88 @@ test("convergence-loop #1145: the review round consumes the closer-look brief (c
   const round = xml.slice(xml.indexOf('<bpmn:serviceTask id="review-round"'), xml.indexOf("</bpmn:serviceTask>", xml.indexOf('<bpmn:serviceTask id="review-round"')));
   assertStringIncludes(round, '<zeebe:output source="=null" target="operatorFeedbackBrief" />');
 });
+
+test("converge-gate #1156: an unresolved agent-rooted thread is not substantive but still blocks (ack-only)", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  for (const marker of ["<!-- nano-agent -->", "<!-- nano-agent-attribution -->"]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: [`Fixed in abc123.\n${marker}`] }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    // Never passes with an open thread (the merge stage would bounce it back), never escalates to a
+    // human either: the bounded round agent resolves its own thread.
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true], marker);
+    assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+  }
+  // A partially-read thread (more comments than fetched) fails CLOSED: an omitted reply may be pushback.
+  {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: ["Fixed.\n<!-- nano-agent -->"], commentsTruncated: true }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+  }
+  // A quoted marker is NOT agent attribution (it stays an operator thread); an untrusted root
+  // carrying the marker still blocks as substantive.
+  const { isAgentAttributedThread } = await import("./operatorFeedback.ts");
+  assertEquals(isAgentAttributedThread({ ...agentRoot, bodies: ["> <!-- nano-agent -->\nplease fix this"] }), false);
+  // A human reply inside an agent-rooted thread is pushback: the thread stays substantive and blocks.
+  {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->", "no, this fix is wrong"] }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true);
+  }
+  for (const t of [{ ...agentRoot, rootLogin: "rando", rootAssociation: "NONE", bodies: ["<!-- nano-agent -->"] }]) {
+    const handler = await makeUnderTest({ readThreads: async () => [t], readReviewBody: async () => "" });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+  }
+});
+
+test("converge-gate #1156: resolved itemised findings + an open agent thread → ack-only, not a stale summary block", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  const handler = await makeUnderTest({
+    readThreads: async () => [
+      thread(true, [11]),
+      thread(true, [22]),
+      { ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->"], commentIds: ["33"] },
+    ],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+});
+
+test("hasAgentAttributionLine #1156: a leading triple-backtick inline code span is not a fence", async () => {
+  const { hasAgentAttributionLine, isRunOwnComment } = await import("./operatorFeedback.ts");
+  const body = "```foo``` is now renamed.\n<!-- nano-agent -->";
+  assertEquals(hasAgentAttributionLine(body), true);
+  assertEquals(isRunOwnComment(body), true);
+  // A real fence still hides an illustrated marker.
+  assertEquals(hasAgentAttributionLine("```md\n<!-- nano-agent -->\n```\nplease fix"), false);
+});
+
+test("parseReviewThreadsPage #1156: flags a thread whose comments connection has more pages", () => {
+  const page = parseReviewThreadsPage({
+    data: {
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              { isResolved: false, path: "a.ts", comments: { pageInfo: { hasNextPage: true }, nodes: [{ body: "x" }] } },
+              { isResolved: false, path: "b.ts", comments: { pageInfo: { hasNextPage: false }, nodes: [{ body: "y" }] } },
+            ],
+          },
+        },
+      },
+    },
+  });
+  assertEquals(page?.threads.map((t) => t.commentsTruncated === true), [true, false]);
+});

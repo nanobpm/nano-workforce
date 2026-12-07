@@ -242,6 +242,9 @@ export interface ReviewThread {
    * `fullDatabaseId` (a BigInt scalar) so ids above 2^31-1 — which the deprecated `Int` `databaseId`
    * cannot represent — still match. Optional — absent on fixtures that don't carry it. */
   commentIds?: string[];
+  /** True when GitHub reported MORE comments than this read fetched (`comments.pageInfo.hasNextPage`)
+   * — `bodies` is then incomplete, so any classification that needs every reply must fail closed. */
+  commentsTruncated?: boolean;
 }
 
 /** A suppressed / low-confidence Copilot advisory parsed out of a review body. Its `key` is the
@@ -757,7 +760,7 @@ export interface ReviewThreadsResponse {
           nodes?: {
             isResolved?: boolean;
             path?: string | null;
-            comments?: { nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
+            comments?: { pageInfo?: { hasNextPage?: boolean } | null; nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
           }[];
         };
       };
@@ -802,6 +805,7 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
         })(),
         ...(root?.author?.login ? { rootLogin: root.author.login } : {}),
         ...(root?.authorAssociation ? { rootAssociation: root.authorAssociation } : {}),
+        ...(t.comments?.pageInfo?.hasNextPage === true ? { commentsTruncated: true } : {}),
       };
     }),
     hasNextPage: block.pageInfo.hasNextPage,
@@ -825,7 +829,7 @@ export async function fetchReviewThreads(
   const [owner, name] = repo.split("/");
   const query =
     "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
-    "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}";
+    "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}";
   const mode = githubTransport();
   const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
   if (!useGh && !token) return null;
