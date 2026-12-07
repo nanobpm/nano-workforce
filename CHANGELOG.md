@@ -1,3 +1,9 @@
+## [0.242.4](https://github.com/nanobpm/nano-workforce/compare/v0.242.3...v0.242.4) (2026-12-07)
+
+### Bug Fixes
+
+* suffix generated agent branches with the run key and always pass --head to gh pr create ([#1178](https://github.com/nanobpm/nano-workforce/issues/1178)) ([118cc2f](https://github.com/nanobpm/nano-workforce/commit/118cc2fdc12cedd008ce7e67b33c0fa52059011e)), closes [#1175](https://github.com/nanobpm/nano-workforce/issues/1175) [#1175](https://github.com/nanobpm/nano-workforce/issues/1175)
+
 ## [0.242.3](https://github.com/nanobpm/nano-workforce/compare/v0.242.2...v0.242.3) (2026-12-07)
 
 ### Bug Fixes
