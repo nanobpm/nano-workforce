@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Velocity — merged per day (App View embed)</title>
+    <link rel="stylesheet" href="./velocity.css" />
+    <style>
+      html, body { margin: 0; background: #0b0f14; }
+    </style>
+  </head>
+  <body>
+    <!-- Velocity line chart (issue #1187): an App View because Urban has no chart page-node (#346). -->
+    <main id="velocity-root"></main>
+    <script type="module">
+      import { mountVelocity } from "./mount.js";
+
+      const cfg = window.__NANO_APP_VIEW__ ?? {};
+      mountVelocity(cfg.host ?? document.getElementById("velocity-root"), { dataUrl: cfg.dataUrl });
+    </script>
+  </body>
+</html>

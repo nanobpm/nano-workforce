@@ -1,0 +1,47 @@
+:root {
+  color-scheme: dark;
+}
+
+.velocity {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  color: #d7e0ea;
+  background: #0b0f14;
+  padding: 16px;
+}
+
+.velocity .muted {
+  color: #8a99aa;
+  margin: 0 0 8px;
+}
+
+.velocity .err {
+  color: #ff6b6b;
+}
+
+.velocity-chart {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.velocity-chart .grid {
+  stroke: #1f2a36;
+  stroke-width: 1;
+}
+
+.velocity-chart .ytick,
+.velocity-chart .xtick {
+  fill: #8a99aa;
+  font-size: 11px;
+}
+
+.velocity-chart .line {
+  fill: none;
+  stroke: #4ea1ff;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.velocity-chart .pt {
+  fill: #4ea1ff;
+}

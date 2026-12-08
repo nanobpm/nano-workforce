@@ -1,0 +1,57 @@
+// Velocity line chart (issue #1187): the Velocity page draws merged-per-day as an SVG line chart via an
+// App View, reading the canonical `merges_per_day_view` read model.
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { readFileSync } from "node:fs";
+import { buildChartModel, renderChartSvg } from "../pages/velocity/mount.js";
+
+const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
+const MOUNT_JS = readFileSync(`${ROOT}pages/velocity/mount.js`, "utf8");
+const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
+
+test("velocity page mounts the line-chart App View", () => {
+  const node = PAGE.nodes.find((n: { id: string }) => n.id === "merges-per-day");
+  assertEquals(node.type, "appView");
+  assertEquals(node.props.embed, "./velocity/embed.html");
+});
+
+test("data door is module-anchored onto <appMount>/app/data (#279/#467)", () => {
+  const m = MOUNT_JS.match(/new URL\(\s*"([^"]*)"\s*,\s*import\.meta\.url\s*\)/);
+  assert(m, "mount.js must anchor its default data URL to import.meta.url");
+  const spec = m![1];
+  assertEquals(
+    new URL(spec, "http://studio:8080/console/app-view/Workforce/velocity/mount.js").href,
+    "http://studio:8080/console/app-view/Workforce/app/data/app/merges_per_day_view?order=day%3Aasc",
+  );
+  assertEquals(
+    new URL(spec, "http://127.0.0.1:3000/velocity/mount.js").href,
+    "http://127.0.0.1:3000/app/data/app/merges_per_day_view?order=day%3Aasc",
+  );
+});
+
+test("buildChartModel fills quiet days with zero so the line doesn't interpolate across them", () => {
+  const series = buildChartModel([
+    { day: "2026-12-03", merged: 2 },
+    { day: "2026-11-30", merged: 4 },
+    { day: "bogus", merged: 9 },
+  ]);
+  assertEquals(series, [
+    { day: "2026-11-30", merged: 4 },
+    { day: "2026-12-01", merged: 0 },
+    { day: "2026-12-02", merged: 0 },
+    { day: "2026-12-03", merged: 2 },
+  ]);
+  assertEquals(buildChartModel([]), []);
+});
+
+test("renderChartSvg draws one polyline with a point per day, busiest day highest", () => {
+  const svg = renderChartSvg(buildChartModel([
+    { day: "2026-12-01", merged: 1 },
+    { day: "2026-12-02", merged: 5 },
+  ]));
+  assertEquals((svg.match(/<polyline /g) ?? []).length, 1);
+  assertEquals((svg.match(/<circle /g) ?? []).length, 2);
+  const ys = [...svg.matchAll(/cy="([\d.]+)"/g)].map((m) => Number(m[1]));
+  assert(ys[1] < ys[0], "the busier day plots higher (smaller y)");
+  assert(svg.includes("<title>2026-12-02: 5 merged</title>"));
+});
