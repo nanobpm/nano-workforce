@@ -2,6 +2,8 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
+  fetchOpenIntermittentIssues,
+  INTERMITTENT_TEST_LABEL,
   intermittentReport,
   lastSeenRun,
   parseIssuesPayload,
@@ -197,4 +199,80 @@ test("onlyMissing (request path): a cached repo is served at once, never waits o
   assertEquals(done, true);
   release();
   await Promise.all([slow, req]);
+});
+
+// --- production token reader (fetchOpenIntermittentIssues): pagination + failure guards ---
+
+type FetchCall = { url: string; signal: AbortSignal | null };
+
+function issuesFetch(
+  pages: unknown[][],
+  calls: FetchCall[],
+  opts: { failPage?: number; endless?: boolean } = {},
+): typeof fetch {
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    calls.push({ url, signal: init?.signal ?? null });
+    const page = Number(new URL(url).searchParams.get("page"));
+    if (page === opts.failPage) return new Response("rate limited", { status: 403, statusText: "Forbidden" });
+    const headers = new Headers({ "content-type": "application/json" });
+    if (opts.endless || page < pages.length) headers.set("link", `<${url.replace(/page=\d+/, `page=${page + 1}`)}>; rel="next"`);
+    return new Response(JSON.stringify(pages[page - 1] ?? []), { status: 200, headers });
+  };
+}
+
+async function withTokenTransport<T>(fetchImpl: typeof fetch, fn: () => Promise<T>): Promise<T> {
+  const keys = ["NANO_PR_GITHUB_TRANSPORT", "GITHUB_TOKEN"];
+  const prev = keys.map((k) => process.env[k]);
+  const prevFetch = globalThis.fetch;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "t0ken";
+  globalThis.fetch = fetchImpl;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = prevFetch;
+    keys.forEach((k, i) => {
+      if (prev[i] === undefined) delete process.env[k];
+      else process.env[k] = prev[i];
+    });
+  }
+}
+
+const tokIssue = (n: number) => issue(n, "2026-12-01T00:00:00Z");
+
+test("token reader: reads every page, sharing one abort signal across pages", async () => {
+  const calls: FetchCall[] = [];
+  const got = await withTokenTransport(issuesFetch([[tokIssue(1), tokIssue(2)], [tokIssue(3)]], calls), () =>
+    fetchOpenIntermittentIssues("o/r"),
+  );
+  assertEquals(
+    got.map((i) => i.number),
+    [1, 2, 3],
+  );
+  assertEquals(calls.length, 2);
+  assertEquals(calls[0].signal !== null && calls[0].signal === calls[1].signal, true);
+  assertEquals(calls[0].url.includes(`labels=${INTERMITTENT_TEST_LABEL}`), true);
+});
+
+test("token reader: a later-page failure fails the lookup (never a partial count)", async () => {
+  const calls: FetchCall[] = [];
+  let err = "";
+  await withTokenTransport(issuesFetch([[tokIssue(1)], [tokIssue(2)]], calls, { failPage: 2 }), () =>
+    fetchOpenIntermittentIssues("o/r").catch((e: unknown) => {
+      err = String(e);
+    }),
+  );
+  assertEquals(err.includes("github 403"), true);
+});
+
+test("token reader: exhausting the page cap fails the lookup", async () => {
+  const calls: FetchCall[] = [];
+  let err = "";
+  await withTokenTransport(issuesFetch([], calls, { endless: true }), () =>
+    fetchOpenIntermittentIssues("o/r").catch((e: unknown) => {
+      err = String(e);
+    }),
+  );
+  assertEquals([err.includes("incomplete lookup"), calls.length], [true, 20]);
 });
