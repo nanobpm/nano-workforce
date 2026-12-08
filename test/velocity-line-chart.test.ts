@@ -98,11 +98,14 @@ test("mountVelocity never overlaps polls and stops rendering after cleanup", asy
 
 test("mountVelocity preserves an expanded daily-counts disclosure and its focus across polls", async () => {
   let calls = 0;
-  const fakeFetch = async () => {
+  const pending: Array<(merged: number) => void> = [];
+  const fakeFetch = () => {
     calls++;
-    const merged = calls < 3 ? 1 : calls; // first polls unchanged, later ones change the data
-    return { ok: true, json: async () => ({ rows: [{ day: "2026-12-01", merged }] }) };
+    return new Promise((resolve) => {
+      pending.push((merged) => resolve({ ok: true, json: async () => ({ rows: [{ day: "2026-12-01", merged }] }) }));
+    });
   };
+  const tick = () => new Promise((r) => setTimeout(r, 10));
   const summary = { focused: false, focus() { this.focused = true; } };
   const doc = { activeElement: null as unknown };
   let writes = 0;
@@ -118,17 +121,23 @@ test("mountVelocity preserves an expanded daily-counts disclosure and its focus 
     querySelector: () => details,
   };
   const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x" });
-  await new Promise((r) => setTimeout(r, 10));
+  await tick();
+  pending.shift()!(1);
+  await tick();
   assert(details, "table rendered");
   details!.open = true;
   doc.activeElement = summary;
   const before = writes;
-  while (calls < 2) await new Promise((r) => setTimeout(r, 2));
-  await new Promise((r) => setTimeout(r, 1));
-  if (calls === 2) assertEquals(writes, before, "unchanged data does not rewrite the DOM");
-  while (calls < 4) await new Promise((r) => setTimeout(r, 2));
+  assertEquals(calls, 2, "second poll is pending");
+  pending.shift()!(1); // unchanged data
+  await tick();
+  assertEquals(writes, before, "unchanged data does not rewrite the DOM");
+  assertEquals(calls, 3, "third poll is pending");
+  pending.shift()!(7); // changed data
+  await tick();
   stop();
-  assert(writes > before, "changed data re-renders");
+  pending.splice(0).forEach((r) => r(9));
+  assertEquals(writes, before + 1, "changed data re-renders once");
   assertEquals(details!.open, true, "disclosure stays expanded");
   assert(summary.focused, "summary focus restored");
 });
