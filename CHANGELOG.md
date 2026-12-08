@@ -1,3 +1,9 @@
+## [0.245.0](https://github.com/nanobpm/nano-workforce/compare/v0.244.0...v0.245.0) (2026-12-08)
+
+### Features
+
+* **velocity:** display merged-per-day velocity as a line chart ([#1188](https://github.com/nanobpm/nano-workforce/issues/1188)) ([900b6d3](https://github.com/nanobpm/nano-workforce/commit/900b6d345ba12dbb0e4de3e7e3ce5f137c5e525d)), closes [#1187](https://github.com/nanobpm/nano-workforce/issues/1187)
+
 ## [0.244.0](https://github.com/nanobpm/nano-workforce/compare/v0.243.0...v0.244.0) (2026-12-08)
 
 ### Features
