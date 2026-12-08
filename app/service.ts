@@ -6130,25 +6130,8 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
   lastFrictionTick = nowMs;
 }
 
-/** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and
- * (when the engine REST endpoint is supplied) the job-activation visibility pass and the
- * technical-incident surfacing pass. Called on the self-scheduling loop in `main.ts`.
- *
- * The wave-merge barrier is now level-triggered and probes the engine's message-subscription state
- * over the same raw-REST search surface, so it runs only when `engineRest` is supplied (as in
- * production — `main.ts` always passes it). */
-export async function pollOnce(
-  data: DataLayer,
-  engine: EngineClient,
-  token: string,
-  engineRest?: EngineRest,
-) {
-  await pollReviews(data, engine, token);
-  await pollMerges(data, engine, token);
-  await pollWaitGate(data);
-  await reconcileMissingPrRows(data, token, { engine });
-  await pollPromotion(data, engine, token);
-  await pollFeatureDelivery(data, engine);
+/** The GitHub-consuming follow-up stages of {@link pollOnce} (quota-paced with the others). */
+async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token: string): Promise<void> {
   // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
   // the accepted code on the base branch).
   try {
@@ -6170,8 +6153,38 @@ export async function pollOnce(
   }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);
+}
+
+/** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and
+ * (when the engine REST endpoint is supplied) the job-activation visibility pass and the
+ * technical-incident surfacing pass. Called on the self-scheduling loop in `main.ts`.
+ *
+ * The wave-merge barrier is now level-triggered and probes the engine's message-subscription state
+ * over the same raw-REST search surface, so it runs only when `engineRest` is supplied (as in
+ * production — `main.ts` always passes it). */
+export async function pollOnce(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest?: EngineRest,
+  opts: { github?: boolean } = {},
+) {
+  // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
+  // the local/engine reconciliation stages still run on the base cadence.
+  const github = opts.github !== false;
+  if (github) {
+    await pollReviews(data, engine, token);
+    await pollMerges(data, engine, token);
+  }
+  await pollWaitGate(data);
+  if (github) {
+    await reconcileMissingPrRows(data, token, { engine });
+    await pollPromotion(data, engine, token);
+  }
+  await pollFeatureDelivery(data, engine);
+  if (github) await pollGithubFollowUps(data, engine, token);
   await pollLineage(data);
-  await pollUserTasks(data, engine, engineRest, { githubToken: token });
+  await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or
   // instance-start error) must never reject `pollOnce` and starve the unrelated epic / taskless-plan /
   // delivery-graph reconciliation passes that follow it. Catch + log it independently so the canonical
@@ -6188,10 +6201,12 @@ export async function pollOnce(
     console.error(`[poller] friction-sweep tick: ${err instanceof Error ? err.message : String(err)}`);
   }
   // Issue triage (issue #1157): correlate an issue author's reply to a request for missing info.
-  try {
-    await pollTriageReplies(data, engine, currentTriageGithub());
-  } catch (err) {
-    console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+  if (github) {
+    try {
+      await pollTriageReplies(data, engine, currentTriageGithub());
+    } catch (err) {
+      console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   await pollEpicPhase(data, engine, engineRest);
   await pollTasklessPlanTermination(data, engine);

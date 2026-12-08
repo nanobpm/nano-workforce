@@ -307,3 +307,14 @@ test("classify: a mid-stream disconnect (TypeError: terminated, socket error in 
   assertEquals(classifyGithubError(thrown).cause, "network");
   resetGithubBudgetForTests();
 });
+
+test("pacing: the GitHub-stage gate defers only GitHub passes to the quota deadline", async () => {
+  resetGithubBudgetForTests();
+  const { githubPassDue, scheduleNextGithubPass } = await import("./githubTransient.ts");
+  assertEquals(githubPassDue(NOW), true);
+  scheduleNextGithubPass(1_805_000, NOW);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 60_000)), false);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 1_805_000)), true);
+  resetGithubBudgetForTests();
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 60_000)), true);
+});

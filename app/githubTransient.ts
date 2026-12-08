@@ -382,6 +382,20 @@ export function pollDelayForQuota(baseMs: number, q: GithubQuota, now: Date = ne
   return Math.min(maxMs, untilReset + 5000, Math.max(baseMs, Math.round(baseMs * stretch)));
 }
 
+/** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
+ * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
+let nextGithubPassAt: number | null = null;
+
+/** True when the quota-paced GitHub stages are due this pass. */
+export function githubPassDue(now: Date = new Date()): boolean {
+  return nextGithubPassAt === null || now.getTime() >= nextGithubPassAt;
+}
+
+/** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
+export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
+  nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
+}
+
 interface CachedGet {
   etag: string;
   body: string;
@@ -396,6 +410,7 @@ const etagCache = new Map<string, CachedGet>();
 export function resetGithubBudgetForTests(): void {
   pools.clear();
   passStart = null;
+  nextGithubPassAt = null;
   etagCache.clear();
 }
 
