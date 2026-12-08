@@ -119,6 +119,8 @@ export function toIssue(raw: RawIssue, nowMs: number): IntermittentIssue {
 }
 
 /** Read every open intermittent-test issue of `repo` over the ONE gh/token transport (all pages). */
+const MAX_PAGES = 20;
+
 export async function fetchOpenIntermittentIssues(repo: string): Promise<RawIssue[]> {
   const path = `repos/${repo}/issues?state=open&labels=${INTERMITTENT_TEST_LABEL}&per_page=100`;
   if (await useGh()) {
@@ -130,7 +132,8 @@ export async function fetchOpenIntermittentIssues(repo: string): Promise<RawIssu
   const token = readEnv("GITHUB_TOKEN");
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
   const all: unknown[] = [];
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; ; page++) {
+    if (page > MAX_PAGES) throw new Error(`incomplete lookup: more than ${MAX_PAGES} pages of issues`);
     const r = await fetch(`https://api.github.com/${path}&page=${page}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
       signal: AbortSignal.timeout(60_000),
@@ -187,6 +190,8 @@ export async function refreshIntermittentTests(deps: RefreshDeps = {}): Promise<
   const backoff = deps.backoffMs ?? INTERMITTENT_RETRY_BACKOFF_MS;
   const work: Promise<void>[] = [];
   for (const repo of deps.repos ?? watchedRepos()) {
+    // The request path serves any cached entry at once — never wait on a refresh of a cached repo.
+    if (deps.onlyMissing && cache.has(repo)) continue;
     const running = inFlight.get(repo);
     if (running) {
       work.push(running);

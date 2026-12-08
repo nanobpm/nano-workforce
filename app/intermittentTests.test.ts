@@ -173,3 +173,28 @@ test("onlyMissing (request path): reads an unread repo, never re-reads a cached 
   await refreshIntermittentTests({ ...opts, now: () => NOW + 10 * DAY });
   assertEquals(calls, 1);
 });
+
+test("onlyMissing (request path): a cached repo is served at once, never waits on an in-flight refresh", async () => {
+  resetIntermittentCacheForTests();
+  await refreshIntermittentTests({ repos: ["o/r"], now: () => NOW, fetch: async () => [] });
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const slow = refreshIntermittentTests({
+    repos: ["o/r"],
+    now: () => NOW + 10 * DAY,
+    fetch: async () => {
+      await gate;
+      return [];
+    },
+  });
+  let done = false;
+  const req = refreshIntermittentTests({ repos: ["o/r"], now: () => NOW, onlyMissing: true }).then(() => {
+    done = true;
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assertEquals(done, true);
+  release();
+  await Promise.all([slow, req]);
+});
