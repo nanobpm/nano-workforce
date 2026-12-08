@@ -112,6 +112,7 @@
           <nano:extend name="ackRetryMax" type="integer" optional="true" />
           <nano:extend name="transientRetryRound" type="integer" optional="true" />
           <nano:extend name="transientRetryMax" type="integer" optional="true" />
+          <nano:extend name="transientRetryCapable" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="PrConvergeGateOut" name="Converge gate — result">
           <nano:extend name="convergeBlocked" type="boolean" />
@@ -798,6 +799,7 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrConvergeGateOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
+          <zeebe:input source="=true" target="transientRetryCapable" />
           <zeebe:output source="=if convergeBlocked = true and convergeAckOnly = true then ackRetryRound + 1 else ackRetryRound" target="ackRetryRound" />
           <zeebe:output source="=null" target="assessmentResume" />
           <zeebe:output source="=convergeBlocked" target="convergeBlocked" />

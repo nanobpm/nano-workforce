@@ -362,7 +362,7 @@ export function makeHandler(deps: {
       // `nano-assessment: accept <sha>` PR comment for THIS head clears it; otherwise block with an
       // assessment question (escalates to a human, never the ack-only auto-retry path).
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
-        const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(() => null) : null;
+        const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
         const accepted = comments !== null && isAssessmentAccepted(comments, headSha);
         // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
         // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
@@ -390,6 +390,8 @@ export function makeHandler(deps: {
             if (outcome?.decision === "accept") autoAccepted = true;
             else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
           } catch (err) {
+            // A transient failure reaches the gate's retry handler, never a human escalation (#1183).
+            if (classifyGithubError(err).transient) throw err;
             autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
           }
         }
@@ -509,7 +511,11 @@ export function makeHandler(deps: {
       const failure = classifyGithubError(err);
       const attempt = typeof job.variables.transientRetryRound === "number" ? job.variables.transientRetryRound : 0;
       const max = typeof job.variables.transientRetryMax === "number" ? job.variables.transientRetryMax : TRANSIENT_RETRY_MAX;
-      if (failure.transient && attempt < max) {
+      // LEGACY-DEFINITION GUARD: only a process definition with the transient-retry gateway arm
+      // seeds the `transientRetryCapable` marker. An older in-flight instance has no such arm, so a
+      // retry result there would fall to its default (convergence) path — fail CLOSED instead.
+      const capable = job.variables.transientRetryCapable === true;
+      if (capable && failure.transient && attempt < max) {
         return {
           convergeBlocked: false,
           convergeBlockReason: "",
@@ -608,6 +614,13 @@ export function requiredChecksGate<T extends Parameters<typeof requiredChecksVer
   return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };
 }
 
+/** Fail-closed read fallback that still lets a TRANSIENT GitHub failure propagate to the gate's
+ * bounded retry handler (issue #1183): permanent failures degrade to null as before. */
+export function nullUnlessTransient(err: unknown): null {
+  if (classifyGithubError(err).transient) throw err;
+  return null;
+}
+
 export type AutoAcceptRunner = (
   app: Parameters<AppJobHandler<In, Out>>[1],
   args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
@@ -678,7 +691,7 @@ export async function autoAcceptWithPolicy(
   }
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
   if (afterRounds === null) return null;
-  const fetched = await fetchState(args.repo, args.prNumber, token).catch(() => null);
+  const fetched = await fetchState(args.repo, args.prNumber, token).catch(nullUnlessTransient);
   // The check rollup must belong to the head being accepted: the PR projection's headRefOid can lag a
   // push, so a green rollup for an OLDER head must not authorise this one — treat it as unreadable.
   const state = requiredChecksGate(checkStateForHead(fetched, args.head), protocol);
@@ -687,10 +700,10 @@ export async function autoAcceptWithPolicy(
   // unknown, so the classifier must escalate rather than auto-accept.
   let issueTextsUnreadable = meta === null;
   for (const { repo, number: n } of issueKeys) {
-    const issue = await fetchIssueBody(repo, n, token).catch(() => null);
+    const issue = await fetchIssueBody(repo, n, token).catch(nullUnlessTransient);
     if (issue === null) issueTextsUnreadable = true;
     else issueTexts.push(issue);
-    const comments = await listIssueComments(repo, n, token).catch(() => null);
+    const comments = await listIssueComments(repo, n, token).catch(nullUnlessTransient);
     if (comments === null) issueTextsUnreadable = true;
     for (const c of comments ?? []) if (isTrustedAuthor(c.association, c.login)) issueTexts.push(c.body);
   }

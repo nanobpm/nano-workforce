@@ -65,6 +65,8 @@ test("classify: 5xx, network errors and timeouts are transient", () => {
     new GithubReadError("github fetch failed: ECONNRESET"),
     new GithubReadError("killed", { timedOut: true }),
     new Error("Post \"https://api.github.com/graphql\": context deadline exceeded"),
+    new Error("Get \"https://api.github.com/graphql\": dial tcp: lookup api.github.com on 127.0.0.53:53: no such host"),
+    new Error("Post \"https://api.github.com/graphql\": dial tcp 140.82.112.6:443: connect: connection refused"),
   ]) {
     assertEquals(classifyGithubError(e).transient, true, String(e));
   }
@@ -113,6 +115,23 @@ test("budget: an unchanged GET is served from the ETag cache via a free 304", as
   // A different token never shares the cached body.
   await githubFetch(url, { headers: { authorization: "Bearer other" } }, fake);
   assertEquals(seen[2], null);
+});
+
+test("budget: a 304 carrying a fresh Link header replaces the cached pagination metadata", async () => {
+  resetGithubBudgetForTests();
+  let n = 0;
+  const fake = async () => {
+    n++;
+    if (n === 1) return new Response("[]", { status: 200, headers: { etag: '"v1"' } });
+    return new Response(null, { status: 304, headers: { link: '<https://api.github.com/x?page=2>; rel="next"' } });
+  };
+  const url = "https://api.github.com/repos/o/r/issues/1/timeline?per_page=100";
+  await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake);
+  const b = await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake);
+  assertStringIncludes(b.headers.get("link") ?? "", 'rel="next"');
+  const fake304NoLink = async () => new Response(null, { status: 304 });
+  const c = await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake304NoLink);
+  assertStringIncludes(c.headers.get("link") ?? "", 'rel="next"');
 });
 
 test("budget: quota is recorded and polling stretches as the budget runs low", () => {

@@ -16,6 +16,7 @@
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
 import { fetchRepoFile, fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
+import { classifyGithubError } from "./githubTransient.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -255,7 +256,10 @@ export async function loadMergeProtocolStrict(
     if (block !== null) return parseMergeProtocolStrict(parseJsonLoose(block));
     const json = await fetchFile(repo, ".github/merge-protocol.json", token);
     return json !== null ? parseMergeProtocolStrict(parseJsonLoose(json)) : null;
-  } catch {
+  } catch (err) {
+    // A TRANSIENT read failure (rate limit / 5xx / network) is rethrown so the caller can retry it
+    // (issue #1183); only a permanent failure degrades to the fail-closed null.
+    if (classifyGithubError(err).transient) throw err;
     return null;
   }
 }

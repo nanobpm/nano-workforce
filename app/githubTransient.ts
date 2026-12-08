@@ -92,7 +92,7 @@ const SECONDARY_RE = /secondary rate limit|abuse detection/i;
 const PRIMARY_RE = /api rate limit exceeded|rate limit exceeded|RATE_LIMITED|x-ratelimit-remaining:\s*0|\bHTTP 429\b|\bgithub 429\b|Too Many Requests/i;
 const TIMEOUT_RE = /\btimed? ?out\b|ETIMEDOUT|ESOCKETTIMEDOUT|deadline exceeded|context deadline/i;
 const NETWORK_RE =
-  /^terminated\b|\bterminated \(cause|UND_ERR_SOCKET|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|network is unreachable|connection reset|TLS handshake|unexpected EOF|could not resolve host|error connecting to/i;
+  /^terminated\b|\bterminated \(cause|UND_ERR_SOCKET|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|network is unreachable|connection reset|TLS handshake|unexpected EOF|could not resolve host|error connecting to|dial tcp|no such host|connection refused|broken pipe|network is down|no route to host/i;
 const SERVER_RE = /\bHTTP 5\d\d\b|\bgithub 5\d\d\b|\b(502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out|500 Internal Server Error)\b|server error/i;
 const NOT_FOUND_RE = /\bHTTP 404\b|\bgithub 404\b|Not Found|Could not resolve to a/i;
 const AUTH_RE = /\bHTTP 401\b|\bgithub 401\b|Bad credentials|requires authentication|Resource not accessible|\bHTTP 403\b|\bgithub 403\b|must have admin rights|SAML/i;
@@ -445,6 +445,10 @@ export async function githubFetch(url: string, init: RequestInit = {}, fetchImpl
   }
   recordGithubQuota(r.headers);
   if (cached && r.status === 304) {
+    // A 304 may carry CURRENT pagination metadata (a new page appeared): prefer its Link over the
+    // cached one and retain it, so a reader never stops paging early on a stale `rel="next"`.
+    const freshLink = r.headers.get("link");
+    if (freshLink !== null) cached.link = freshLink;
     const h = new Headers({ "content-type": cached.contentType, etag: cached.etag });
     if (cached.link !== null) h.set("link", cached.link);
     return new Response(cached.body, { status: cached.status, headers: h });
