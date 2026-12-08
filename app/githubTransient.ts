@@ -1,0 +1,481 @@
+// The ONE classifier for GitHub read failures (issue #1183).
+//
+// A converge gate that read GitHub during a rate-limit spike used to escalate EVERY loop to a human
+// at once ("could not verify the PR's review comments"), even though the token recovered minutes
+// later. Every GitHub read path in app/github.ts now raises a {@link GithubReadError} (token
+// transport: the HTTP status + rate-limit headers; gh transport: gh's stderr + exit info), and every
+// worker that has to decide "retry or escalate?" asks {@link classifyGithubError} — a single source
+// of truth for what counts as transient (rate limit, secondary rate limit, 5xx, network, timeout)
+// vs permanent (non-rate-limit auth, 404, malformed output).
+//
+// The same module owns the token-budget side (issue #1183 operator comment): it tracks the token's
+// remaining quota from every response, serves REST GETs through an ETag conditional-request cache
+// (a `304 Not Modified` does not count against the primary rate limit, so an unchanged review list /
+// PR head re-read every tick is free), and derives how far to space the poll loop from the remaining
+// quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
+
+export type GithubFailureCause =
+  | "rate-limit"
+  | "secondary-rate-limit"
+  | "server"
+  | "network"
+  | "timeout"
+  | "auth"
+  | "not-found"
+  | "malformed"
+  | "unknown";
+
+export interface GithubFailure {
+  transient: boolean;
+  cause: GithubFailureCause;
+  /** When the token/endpoint is expected to accept requests again (rate-limit reset / retry-after). */
+  retryAt: Date | null;
+  detail: string;
+}
+
+/** A GitHub read failure carrying whatever structured signal the transport had. */
+export class GithubReadError extends Error {
+  readonly status: number | null;
+  readonly retryAt: Date | null;
+  readonly rateLimitRemaining: number | null;
+  readonly timedOut: boolean;
+  constructor(
+    message: string,
+    opts: { status?: number | null; retryAt?: Date | null; rateLimitRemaining?: number | null; timedOut?: boolean } = {},
+  ) {
+    super(message);
+    this.name = "GithubReadError";
+    this.status = opts.status ?? null;
+    this.retryAt = opts.retryAt ?? null;
+    this.rateLimitRemaining = opts.rateLimitRemaining ?? null;
+    this.timedOut = opts.timedOut ?? false;
+  }
+}
+
+interface HeaderBag {
+  get(name: string): string | null;
+}
+
+/** The reset instant advertised by `retry-after` (seconds), else — ONLY when the primary quota is
+ * exhausted (`x-ratelimit-remaining: 0`, or the caller knows it is) — `x-ratelimit-reset` (epoch
+ * seconds). The quota reset describes the primary window, not recovery from a 5xx or a secondary
+ * limit, so using it for every failure would park a retry for up to an hour on a healthy token. */
+export function retryAtFromHeaders(headers: HeaderBag, now: Date = new Date(), quotaExhausted = false): Date | null {
+  const retryAfter = Number(headers.get("retry-after") ?? "");
+  if (Number.isFinite(retryAfter) && retryAfter > 0 && (headers.get("retry-after") ?? "").trim() !== "") {
+    return new Date(now.getTime() + retryAfter * 1000);
+  }
+  const remRaw = (headers.get("x-ratelimit-remaining") ?? "").trim();
+  if (!quotaExhausted && !(remRaw !== "" && Number(remRaw) === 0)) return null;
+  const reset = Number(headers.get("x-ratelimit-reset") ?? "");
+  if (Number.isFinite(reset) && reset > 0) return new Date(reset * 1000);
+  return null;
+}
+
+/** Build the {@link GithubReadError} for a non-OK token-transport response. */
+export function githubHttpError(
+  r: { status: number; statusText: string; headers: HeaderBag },
+  bodyText = "",
+  now: Date = new Date(),
+): GithubReadError {
+  const remainingRaw = r.headers.get("x-ratelimit-remaining");
+  const remaining = remainingRaw === null || remainingRaw.trim() === "" ? null : Number(remainingRaw);
+  const body = bodyText.slice(0, 300);
+  return new GithubReadError(`github ${r.status} ${r.statusText}${body ? `: ${body}` : ""}`.trim(), {
+    status: r.status,
+    retryAt: retryAtFromHeaders(r.headers, now),
+    rateLimitRemaining: Number.isFinite(remaining) ? remaining : null,
+  });
+}
+
+const SECONDARY_RE = /secondary rate limit|abuse detection/i;
+const PRIMARY_RE = /api rate limit exceeded|rate limit exceeded|RATE_LIMITED|x-ratelimit-remaining:\s*0|\bHTTP 429\b|\bgithub 429\b|Too Many Requests/i;
+const TIMEOUT_RE = /\btimed? ?out\b|ETIMEDOUT|ESOCKETTIMEDOUT|deadline exceeded|context deadline/i;
+const NETWORK_RE =
+  /^terminated\b|\bterminated \(cause|UND_ERR_SOCKET|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|network is unreachable|connection reset|TLS handshake|unexpected EOF|could not resolve host|error connecting to|dial tcp|no such host|connection refused|broken pipe|network is down|no route to host/i;
+const SERVER_RE = /\bHTTP 5\d\d\b|\bgithub 5\d\d\b|\b(502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out|500 Internal Server Error)\b|server error/i;
+const NOT_FOUND_RE = /\bHTTP 404\b|\bgithub 404\b|Not Found|Could not resolve to a/i;
+const AUTH_RE = /\bHTTP 401\b|\bgithub 401\b|Bad credentials|requires authentication|Resource not accessible|\bHTTP 403\b|\bgithub 403\b|must have admin rights|SAML/i;
+const MALFORMED_RE = /Unexpected token|JSON|unknown flag|unknown command/i;
+const RESET_RE = /(?:reset(?:s)?(?: at)?|retry after)\s*[:=]?\s*(\d{9,11})/i;
+
+/** Build the {@link GithubReadError} for a non-OK response, CONSUMING its body first: a secondary
+ * rate limit is a 403 with healthy primary quota whose only marker is the JSON `message`, so an error
+ * built without the body would classify as a permanent auth failure. Every read path uses this. */
+export async function githubHttpErrorFrom(
+  r: { status: number; statusText: string; headers: HeaderBag; text(): Promise<string> },
+  now: Date = new Date(),
+): Promise<GithubReadError> {
+  let body = "";
+  try {
+    body = await r.text();
+  } catch {
+    // An unreadable body still yields the status/header-based error.
+  }
+  return githubHttpError(r, body, now);
+}
+
+/** Throw a structured {@link GithubReadError} when a GraphQL response (HTTP 200) carries `errors`
+ * — GitHub reports a GraphQL rate limit (`type: "RATE_LIMITED"`) that way, so a reader that only
+ * looks for a missing `data` block would treat a transient limit as a permanent unverifiable read. */
+export function throwOnGraphqlErrors(payload: unknown, headers: HeaderBag | null = null, now: Date = new Date()): void {
+  if (payload === null || typeof payload !== "object") return;
+  const errors = Reflect.get(payload, "errors");
+  if (!Array.isArray(errors) || errors.length === 0) return;
+  const parts = errors.map((e) => {
+    if (e === null || typeof e !== "object") return String(e);
+    const type = Reflect.get(e, "type");
+    const msg = Reflect.get(e, "message");
+    return `${typeof type === "string" ? `${type}: ` : ""}${typeof msg === "string" ? msg : ""}`;
+  });
+  const rateLimited = errors.some((e) => e !== null && typeof e === "object" && Reflect.get(e, "type") === "RATE_LIMITED");
+  const remainingRaw = headers?.get("x-ratelimit-remaining") ?? null;
+  const remaining = remainingRaw === null || remainingRaw.trim() === "" ? null : Number(remainingRaw);
+  throw new GithubReadError(`github graphql error: ${rateLimited ? "rate limit exceeded; " : ""}${parts.join("; ")}`.slice(0, 500), {
+    retryAt: headers ? retryAtFromHeaders(headers, now, rateLimited) : null,
+    rateLimitRemaining: rateLimited ? 0 : Number.isFinite(remaining) ? remaining : null,
+  });
+}
+
+/** An error's message plus its `cause` chain (undici reports a mid-stream disconnect as
+ * `TypeError: terminated` with the socket error only in `cause`). */
+function errorText(err: unknown, depth = 0): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = Reflect.get(err, "cause");
+  if (depth >= 3 || cause === undefined || cause === null) return err.message;
+  const code = typeof cause === "object" ? Reflect.get(cause, "code") : undefined;
+  return `${err.message} (cause: ${typeof code === "string" ? `${code} ` : ""}${errorText(cause, depth + 1)})`;
+}
+
+/** Classify any thrown GitHub read failure as transient (retry later) or permanent (escalate). */
+export function classifyGithubError(err: unknown): GithubFailure {
+  const detail = errorText(err).trim().slice(0, 500);
+  const structured = err instanceof GithubReadError ? err : null;
+  const status = structured?.status ?? null;
+  let retryAt = structured?.retryAt ?? null;
+  const t = (cause: GithubFailureCause): GithubFailure => ({ transient: true, cause, retryAt, detail });
+  const p = (cause: GithubFailureCause): GithubFailure => ({ transient: false, cause, retryAt: null, detail });
+  // Rate limits first: GitHub reports them as 403 OR 429, so they must win over the 403 auth branch.
+  // An explicit reset in the error TEXT is honoured for either limit kind (it is advertised for it).
+  const textReset = (): Date | null => {
+    const m = RESET_RE.exec(detail);
+    return m ? new Date(Number(m[1]) * 1000) : null;
+  };
+  if (SECONDARY_RE.test(detail)) {
+    retryAt ??= textReset();
+    return t("secondary-rate-limit");
+  }
+  if (status === 429 || PRIMARY_RE.test(detail) || ((status === 403 || status === 429) && structured?.rateLimitRemaining === 0)) {
+    // A primary limit's recovery is the quota reset: from the error itself, else the text, else the
+    // most recently OBSERVED exhausted pool (a `gh` CLI error carries no headers, but the poller's
+    // `gh api rate_limit` sample does) — so the gate's backoff outlasts the window instead of
+    // exhausting its retries minutes before the token recovers.
+    retryAt ??= textReset() ?? observedExhaustedReset();
+    return t("rate-limit");
+  }
+  // A native abort/timeout (e.g. an AbortSignal.timeout firing while a body is still streaming, after
+  // the transport's own try/catch) carries only its error NAME — recognise it as a timeout too.
+  const nativeTimeout = err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+  if (structured?.timedOut || nativeTimeout || TIMEOUT_RE.test(detail) || /operation was aborted/i.test(detail)) return t("timeout");
+  if ((status !== null && status >= 500 && status <= 599) || SERVER_RE.test(detail)) return t("server");
+  if (NETWORK_RE.test(detail)) return t("network");
+  if (status === 404 || NOT_FOUND_RE.test(detail)) return p("not-found");
+  if (status === 401 || status === 403 || AUTH_RE.test(detail)) return p("auth");
+  if (err instanceof SyntaxError || MALFORMED_RE.test(detail)) return p("malformed");
+  return p("unknown");
+}
+
+/** The bounded retry delay (seconds) for a transient failure on attempt `attempt` (0-based): wait for
+ * the advertised reset when there is one (plus a small margin), else exponential backoff with jitter.
+ * Clamped to [30s, 1h] so a bogus reset can neither hot-loop nor park a loop for longer than the
+ * whole retry budget. */
+export function transientRetryDelaySeconds(f: GithubFailure, attempt: number, now: Date = new Date(), rand: () => number = Math.random): number {
+  const MIN = 30;
+  const MAX = 3600;
+  let secs: number;
+  if (f.retryAt !== null) {
+    secs = Math.ceil((f.retryAt.getTime() - now.getTime()) / 1000) + 5;
+  } else {
+    const base = 60 * 2 ** Math.max(0, attempt);
+    secs = Math.round(base * (0.75 + 0.5 * rand()));
+  }
+  return Math.min(MAX, Math.max(MIN, secs));
+}
+
+/** Seconds → ISO-8601 duration for a FEEL-driven BPMN timer (`PT<n>S`). */
+export function isoSeconds(secs: number): string {
+  return `PT${Math.max(1, Math.round(secs))}S`;
+}
+
+/** A human-readable cause line for an escalation once the retry budget is exhausted. */
+export function describeGithubFailure(f: GithubFailure): string {
+  const what: Record<GithubFailureCause, string> = {
+    "rate-limit": "GitHub API rate limit exceeded",
+    "secondary-rate-limit": "GitHub secondary rate limit",
+    server: "GitHub server error (5xx)",
+    network: "network error reaching GitHub",
+    timeout: "GitHub request timed out",
+    auth: "GitHub authentication/authorisation failure",
+    "not-found": "GitHub resource not found (404)",
+    malformed: "malformed GitHub output",
+    unknown: "GitHub read error",
+  };
+  const reset = f.retryAt ? ` The token resets at ${f.retryAt.toISOString()}.` : "";
+  return `${what[f.cause]}${f.transient ? " (transient)" : ""}.${reset}`;
+}
+
+// ── Token budget: quota tracking, conditional requests, poll pacing ─────────────────────────
+
+export interface GithubQuota {
+  /** The rate-limit pool (`core`, `graphql`, …) this observation belongs to. */
+  resource: string;
+  limit: number | null;
+  remaining: number | null;
+  resetAt: Date | null;
+  observedAt: Date | null;
+  /** Charged requests the last complete poll pass spent from this pool (null until measured). */
+  passCost: number | null;
+  /** Whether polling is known to SPEND from this pool: a real response was served from it, or a
+   * measured pass drew on it. `core`/`graphql` (what the readers use) count by default; a pool merely
+   * sampled from `gh api rate_limit` (e.g. `search`) never throttles polling on its own. */
+  consumed: boolean;
+}
+
+const POLLING_POOLS = new Set(["core", "graphql"]);
+
+// REST `core` and GraphQL have SEPARATE quota pools; one last-response value would let a healthy REST
+// pool mask an exhausted GraphQL one. Track each pool and pace on the most constrained.
+const pools = new Map<string, GithubQuota>();
+let passStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+
+function emptyPool(resource: string): GithubQuota {
+  return { resource, limit: null, remaining: null, resetAt: null, observedAt: null, passCost: null, consumed: POLLING_POOLS.has(resource) };
+}
+
+/** Record the rate-limit headers of any GitHub response (no-op when absent). The pool comes from
+ * `x-ratelimit-resource` (GitHub sends it on every response), defaulting to `core`. */
+export function recordGithubQuota(headers: HeaderBag, now: Date = new Date(), sampled = false): void {
+  const rem = headers.get("x-ratelimit-remaining");
+  if (rem === null || rem.trim() === "") return;
+  const remaining = Number(rem);
+  if (!Number.isFinite(remaining)) return;
+  const resource = (headers.get("x-ratelimit-resource") ?? "").trim() || "core";
+  const prev = pools.get(resource) ?? emptyPool(resource);
+  const limit = Number(headers.get("x-ratelimit-limit") ?? "");
+  const reset = Number(headers.get("x-ratelimit-reset") ?? "");
+  const resetAt = Number.isFinite(reset) && reset > 0 ? new Date(reset * 1000) : prev.resetAt;
+  // Concurrent reads can deliver headers OUT OF ORDER. A response from an OLDER reset window is stale
+  // and ignored; within the SAME window GitHub's remaining count only ever falls, so a late response
+  // carrying a higher count must never restore capacity (e.g. un-exhaust a pool). Only a NEWER window
+  // (a real reset) may raise it.
+  const prevReset = prev.resetAt?.getTime() ?? null;
+  const nextReset = resetAt?.getTime() ?? null;
+  if (prev.remaining !== null && prevReset !== null && nextReset !== null && nextReset < prevReset) return;
+  const sameWindow = prev.remaining !== null && prevReset !== null && prevReset === nextReset;
+  pools.set(resource, {
+    ...prev,
+    limit: Number.isFinite(limit) && limit > 0 ? limit : prev.limit,
+    remaining: sameWindow && prev.remaining !== null ? Math.min(prev.remaining, remaining) : remaining,
+    resetAt,
+    observedAt: now,
+    consumed: prev.consumed || !sampled,
+  });
+}
+
+/** Record quota from a `GET /rate_limit` body (`{resources:{core:{…},graphql:{…}}}`), the
+ * gh-transport feed: `gh` hides response headers, so in gh mode the poller samples `gh api rate_limit`
+ * (which does not itself count against the quota). EVERY pool in the body is recorded — `gh pr view`
+ * and the thread reader spend GraphQL, not core. Ignores malformed bodies/pools. */
+export function recordGithubQuotaFromRateLimit(body: unknown, now: Date = new Date()): void {
+  const field = (o: unknown, k: string): unknown => (o !== null && typeof o === "object" ? Reflect.get(o, k) : undefined);
+  const resources = field(body, "resources");
+  if (resources === null || typeof resources !== "object") return;
+  for (const name of Object.keys(resources)) {
+    const pool = field(resources, name);
+    const remaining = field(pool, "remaining");
+    if (typeof remaining !== "number") continue;
+    const h = new Map<string, string>([
+      ["x-ratelimit-resource", name],
+      ["x-ratelimit-remaining", String(remaining)],
+      ["x-ratelimit-limit", String(field(pool, "limit") ?? "")],
+      ["x-ratelimit-reset", String(field(pool, "reset") ?? "")],
+    ]);
+    recordGithubQuota({ get: (k: string) => h.get(k.toLowerCase()) ?? null }, now, true);
+  }
+}
+
+/** Snapshot every pool at the start of a poll pass, so {@link endGithubQuotaPass} can measure what
+ * the pass actually cost. */
+export function beginGithubQuotaPass(): void {
+  passStart = new Map();
+  for (const [k, q] of pools) {
+    if (q.remaining !== null) passStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
+  }
+}
+
+/** Measure each pool's spend since {@link beginGithubQuotaPass} (skipped across a reset, where the
+ * delta is meaningless) and keep it as that pool's per-pass cost. */
+export function endGithubQuotaPass(): void {
+  if (passStart === null) return;
+  for (const [k, q] of pools) {
+    const start = passStart.get(k);
+    if (!start || q.remaining === null) continue;
+    if ((q.resetAt?.getTime() ?? null) !== start.resetAt) continue;
+    const spent = start.remaining - q.remaining;
+    if (spent >= 0) pools.set(k, { ...q, passCost: spent, consumed: q.consumed || spent > 0 });
+  }
+  passStart = null;
+}
+
+/** The latest future reset among consumed pools observed exhausted (null when none is). */
+function observedExhaustedReset(now: Date = new Date()): Date | null {
+  let best: Date | null = null;
+  for (const q of pools.values()) {
+    if (!q.consumed || q.remaining !== 0 || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
+    if (best === null || q.resetAt.getTime() > best.getTime()) best = q.resetAt;
+  }
+  return best;
+}
+
+/** Every observed quota pool. */
+export function githubQuotaPools(): GithubQuota[] {
+  return [...pools.values()].map((q) => ({ ...q }));
+}
+
+/** The most constrained observed pool (the one demanding the longest poll delay at `baseMs`), or an
+ * all-null `core` observation until a response was seen. */
+export function githubQuota(baseMs = 60_000, now: Date = new Date()): GithubQuota {
+  let worst: GithubQuota | null = null;
+  let worstDelay = -1;
+  for (const q of pools.values()) {
+    if (!q.consumed) continue;
+    const d = pollDelayForQuota(baseMs, q, now);
+    if (d > worstDelay) {
+      worst = q;
+      worstDelay = d;
+    }
+  }
+  return worst ? { ...worst } : emptyPool("core");
+}
+
+/** The poll delay across EVERY pool: the longest any single pool demands. */
+export function pollDelayForQuotas(baseMs: number, qs: GithubQuota[], now: Date = new Date(), opts: { lowWater?: number; maxMs?: number } = {}): number {
+  return qs.filter((q) => q.consumed).reduce((d, q) => Math.max(d, pollDelayForQuota(baseMs, q, now, opts)), baseMs);
+}
+
+/** The poll interval for one pool. When the per-pass cost has been MEASURED, the interval is derived
+ * from it: a pass may start only as often as `remaining / passCost` passes fit before the reset, and
+ * once `remaining` cannot fund another pass the loop waits for the reset. Before a cost is measured,
+ * fall back to stretching the interval once the pool drops below `lowWater` of its limit (that
+ * heuristic alone is capped at `maxMs`). Never later than the reset (+ margin). */
+export function pollDelayForQuota(baseMs: number, q: GithubQuota, now: Date = new Date(), opts: { lowWater?: number; maxMs?: number } = {}): number {
+  const lowWater = opts.lowWater ?? 0.2;
+  const maxMs = opts.maxMs ?? 15 * 60_000;
+  if (q.remaining === null || q.resetAt === null) return baseMs;
+  const untilReset = q.resetAt.getTime() - now.getTime();
+  if (untilReset <= 0) return baseMs;
+  // Quota-REQUIRED waits are never truncated by `maxMs`: a pass started before the pool can fund it
+  // just fails (and burns secondary-limit goodwill). `maxMs` only caps the unmeasured heuristic.
+  const waitForReset = Math.max(baseMs, untilReset + 5000);
+  if (q.remaining <= 0) return waitForReset;
+  const cost = q.passCost ?? null;
+  if (cost !== null && cost > 0) {
+    if (q.remaining < cost) return waitForReset;
+    const passes = Math.floor(q.remaining / cost);
+    return Math.min(untilReset + 5000, Math.max(baseMs, Math.ceil(untilReset / passes)));
+  }
+  const limit = q.limit ?? 5000;
+  if (q.remaining > limit * lowWater) return baseMs;
+  // Spread what's left: the fraction of budget remaining scales the interval inversely.
+  const stretch = (limit * lowWater) / Math.max(1, q.remaining);
+  return Math.min(maxMs, untilReset + 5000, Math.max(baseMs, Math.round(baseMs * stretch)));
+}
+
+/** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
+ * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
+let nextGithubPassAt: number | null = null;
+
+/** True when the quota-paced GitHub stages are due this pass. */
+export function githubPassDue(now: Date = new Date()): boolean {
+  return nextGithubPassAt === null || now.getTime() >= nextGithubPassAt;
+}
+
+/** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
+export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
+  nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
+}
+
+interface CachedGet {
+  etag: string;
+  body: string;
+  status: number;
+  contentType: string;
+  link: string | null;
+}
+const ETAG_CACHE_MAX = 2000;
+const etagCache = new Map<string, CachedGet>();
+
+/** Test hook: reset quota + ETag cache. */
+export function resetGithubBudgetForTests(): void {
+  pools.clear();
+  passStart = null;
+  nextGithubPassAt = null;
+  etagCache.clear();
+}
+
+type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+
+/** The ONE token-transport fetch for api.github.com: records quota from every response and serves
+ * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
+ * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
+export async function githubFetch(url: string, init: RequestInit = {}, fetchImpl: FetchFn = fetch): Promise<Response> {
+  const method = (init.method ?? "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  const cacheable = method === "GET";
+  const key = `${headers.get("authorization") ?? ""} ${url}`;
+  const cached = cacheable ? etagCache.get(key) : undefined;
+  if (cached) headers.set("if-none-match", cached.etag);
+  let r: Response;
+  try {
+    r = await fetchImpl(url, { ...init, headers });
+  } catch (err) {
+    throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
+      timedOut: err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
+    });
+  }
+  recordGithubQuota(r.headers);
+  if (cached && r.status === 304) {
+    // A 304 may carry CURRENT pagination metadata (a new page appeared): prefer its Link over the
+    // cached one and retain it, so a reader never stops paging early on a stale `rel="next"`.
+    const freshLink = r.headers.get("link");
+    if (freshLink !== null) cached.link = freshLink;
+    const h = new Headers({ "content-type": cached.contentType, etag: cached.etag });
+    if (cached.link !== null) h.set("link", cached.link);
+    return new Response(cached.body, { status: cached.status, headers: h });
+  }
+  const etag = r.headers.get("etag");
+  if (cacheable && r.ok && etag) {
+    let body: string;
+    try {
+      body = await r.text();
+    } catch (err) {
+      // A body-read failure (e.g. the request's timeout firing mid-stream) is a transport failure too.
+      throw new GithubReadError(`github body read failed: ${errorText(err)}`, {
+        timedOut: err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
+      });
+    }
+    if (etagCache.size >= ETAG_CACHE_MAX) {
+      const oldest = etagCache.keys().next().value;
+      if (oldest !== undefined) etagCache.delete(oldest);
+    }
+    etagCache.set(key, {
+      etag,
+      body,
+      status: r.status,
+      contentType: r.headers.get("content-type") ?? "application/json",
+      link: r.headers.get("link"),
+    });
+    return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
+  }
+  return r;
+}

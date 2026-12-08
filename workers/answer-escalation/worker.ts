@@ -20,6 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { runGh, useGh } from "../../app/github.ts";
+import { githubFetch, githubHttpError } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -70,12 +71,12 @@ const GH_TIMEOUT_MS = 30_000;
 async function tokenApi(path: string, init: { method?: string; body?: string } = {}): Promise<Response> {
   const token = process.env.GITHUB_TOKEN ?? "";
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
-  const r = await fetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, {
     ...init,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     signal: AbortSignal.timeout(GH_TIMEOUT_MS),
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw githubHttpError(r);
   return r;
 }
 const ghScopeNoteDeps: ScopeNoteDeps = {

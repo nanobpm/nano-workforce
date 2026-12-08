@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootTestApp } from "@nanobpm/urban-testkit";
 import {
@@ -511,10 +511,16 @@ test("#1135 loadMergeProtocolStrict: a missing descriptor or a read failure is n
   assertEquals(await loadMergeProtocolStrict("o/r", "", async () => null), null, "missing files");
   assertEquals(
     await loadMergeProtocolStrict("o/r", "", async () => {
-      throw new Error("HTTP 502");
+      throw new Error("HTTP 401: Bad credentials");
     }),
     null,
-    "API error",
+    "permanent API error",
+  );
+  // A TRANSIENT failure propagates so the converge-gate retries it instead of escalating (#1183).
+  await assertRejects(() =>
+    loadMergeProtocolStrict("o/r", "", async () => {
+      throw new Error("HTTP 502");
+    }),
   );
   const json = JSON.stringify({ requiredChecks: [{ name: "build" }] });
   const got = await loadMergeProtocolStrict("o/r", "", async (_r, path) => (path.endsWith("merge-protocol.json") ? json : null));
@@ -694,10 +700,17 @@ test("#1135 readAutoAcceptPolicy: a subject key matches regardless of owner/repo
 test("#1135 loadMergeProtocolStrict: a FAILED AGENTS.md read never falls back to the weaker merge-protocol.json", async () => {
   const json = JSON.stringify({ requiredChecks: ["lint"] });
   const got = await loadMergeProtocolStrict("o/r", "", async (_r, p) => {
-    if (p === "AGENTS.md") throw new Error("HTTP 502");
+    if (p === "AGENTS.md") throw new Error("HTTP 401: Bad credentials");
     return json;
   });
   assertEquals(got, null);
+  // A transient AGENTS.md failure also never falls back: it rejects (retried by the gate).
+  await assertRejects(() =>
+    loadMergeProtocolStrict("o/r", "", async (_r, p) => {
+      if (p === "AGENTS.md") throw new Error("HTTP 502");
+      return json;
+    }),
+  );
   // A CONFIRMED-absent AGENTS.md (null) still falls back to the json descriptor.
   const ok = await loadMergeProtocolStrict("o/r", "", async (_r, p) => (p === "AGENTS.md" ? null : json));
   assertEquals(ok?.requiredChecks.map((c) => c.name), ["lint"]);

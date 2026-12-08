@@ -43,6 +43,7 @@
 import type { DataLayer } from "@nanobpm/urban";
 import { featureRuns } from "./feature.ts";
 import { fetchPrMeta, runGh, useGh } from "./github.ts";
+import { githubFetch, githubHttpErrorFrom } from "./githubTransient.ts";
 import { parsePr } from "./prParse.ts";
 
 /** The hidden per-PR dedupe marker prefix carried by every PR-opened comment. The full marker is
@@ -134,11 +135,11 @@ export async function listIssueComments(
     if (ghMode) {
       arr = JSON.parse(await runGh(["api", path], { timeoutMs }));
     } else {
-      const r = await fetch(`https://api.github.com/${path}`, {
+      const r = await githubFetch(`https://api.github.com/${path}`, {
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+      if (!r.ok) throw await githubHttpErrorFrom(r);
       arr = await r.json();
     }
     if (!Array.isArray(arr)) throw new Error("github: unexpected comments payload");
@@ -174,7 +175,7 @@ async function postIssueComment(
       return true;
     }
     if (!token) return false;
-    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,

@@ -24,7 +24,8 @@ import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
-import { checkGhTransportAtStartup } from "./app/github.ts";
+import { checkGhTransportAtStartup, sampleGhQuota } from "./app/github.ts";
+import { beginGithubQuotaPass, endGithubQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { MAX_ROUNDS, pollOnce } from "./app/service.ts";
@@ -195,10 +196,25 @@ await checkGhTransportAtStartup((m) => app.log.error(m)).catch(() => null);
 let shuttingDown = false;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 async function pollLoop(): Promise<void> {
+  // Local/engine reconciliation (user tasks, incidents, job activation, …) runs every POLL_MS; only
+  // the GitHub-consuming stages are paced by the token's quota (issue #1183), so an exhausted pool
+  // never delays surfacing new human tasks or incidents.
+  const github = githubPassDue();
+  if (github) {
+    // Measure what this pass spends from each quota pool so pacing derives from the real cost.
+    await sampleGhQuota();
+    beginGithubQuotaPass();
+  }
   try {
-    if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress });
+    if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github });
   } catch (err) {
     console.error("poll error:", err);
+  }
+  if (github) {
+    // gh mode hides response headers, so sample the quota explicitly there.
+    await sampleGhQuota();
+    endGithubQuotaPass();
+    scheduleNextGithubPass(pollDelayForQuotas(POLL_MS, githubQuotaPools()));
   }
   if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), POLL_MS);
 }

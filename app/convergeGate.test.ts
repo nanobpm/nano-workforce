@@ -630,7 +630,7 @@ test("converge-gate: a clean PR is allowed to converge", async () => {
     readReviewBody: async () => "## Overview\nNo suppressed block.",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: an unresolved thread blocks convergence", async () => {
@@ -675,7 +675,7 @@ test("converge-gate: an acknowledged advisory (resolved ack thread) is allowed",
     readReviewBody: async () => SAMPLE_REVIEW_BODY,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // WIRING regression guard (through makeHandler, not a local re-implementation of the filter): an
@@ -795,7 +795,7 @@ test("converge-gate: a non-string prKey does not throw — resolves from repo/pr
     readReviewBody: async () => "",
   });
   const out = await handler({ variables: { repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: FAILS CLOSED (no throw) when prKey is non-string and repo/prNumber are absent", async () => {
@@ -936,7 +936,7 @@ test("converge-gate #923: a missing review with an UNREADABLE head still fails s
     headSha: null,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Structural guard over the committed BPMN (no engine) ─────────────────────
@@ -1397,7 +1397,7 @@ test("converge-gate #923: a head-current CLEAN review with no findings still con
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Live reconciliation of the frozen review summary (issue #1018) ───────────
@@ -1450,7 +1450,7 @@ test("converge-gate #1018: a head-current 'Changes recommended' review whose fin
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate #1018: the same review with one finding's thread still open blocks", async () => {
@@ -2087,4 +2087,128 @@ test("converge-gate #1176 review: a failed row cleanup leaves the record 'awaiti
   fail = false;
   await gate({ ...JOB, jobKey: "T1" }, {} as any);
   assertEquals(ended, ["ok"]);
+});
+
+// ── Transient GitHub read failures back off and retry (issue #1183) ─────────
+
+const rateLimited = async (): Promise<never> => {
+  throw new Error("gh: API rate limit exceeded for user ID 406975. (HTTP 403)");
+};
+
+test("converge-gate: a primary rate-limit 403 retries after backoff instead of escalating", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals(out.convergeTransient, true);
+  assertEquals(out.transientRetryRound, 1);
+  assert(/^PT\d+S$/.test(out.transientRetryDelay), out.transientRetryDelay);
+});
+
+test("converge-gate: a secondary rate limit waits for the advertised reset", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 900;
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error(`You have exceeded a secondary rate limit; resets at ${reset}`);
+    },
+    readReviewBody: async () => "",
+  });
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeTransient, true);
+  const secs = Number(/^PT(\d+)S$/.exec(out.transientRetryDelay)?.[1]);
+  assert(secs >= 890 && secs <= 910, `expected ~905s, got ${secs}`);
+});
+
+test("converge-gate: a 5xx / timeout retries a bounded number of times, then escalates with the cause", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error("HTTP 502: Bad Gateway (https://api.github.com/graphql)");
+    },
+    readReviewBody: async () => "",
+  });
+  const mid: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 2 } } as any, {} as any);
+  assertEquals(mid.convergeTransient, true);
+  assertEquals(mid.transientRetryRound, 3);
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 3 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeTransient, false);
+  assertStringIncludes(out.convergeBlockReason, "could not verify");
+  assertStringIncludes(out.convergeBlockReason, "GitHub server error (5xx)");
+  assertStringIncludes(out.convergeBlockReason, "Retried 3 time(s)");
+});
+
+test("converge-gate: an exhausted rate-limit retry budget escalates naming the rate limit", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 3 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertStringIncludes(out.convergeBlockReason, "rate limit");
+});
+
+test("converge-gate: a 404 or auth failure escalates immediately, as before", async () => {
+  for (const msg of ["HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls/1)", "HTTP 401: Bad credentials"]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => {
+        throw new Error(msg);
+      },
+      readReviewBody: async () => "",
+    });
+    const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true, msg);
+    assertEquals(out.convergeTransient, false, msg);
+    assertStringIncludes(out.convergeBlockReason, "could not verify");
+  }
+});
+
+test("convergence-loop.bpmn: a transient gate result parks on a FEEL timer and re-enters the gate", () => {
+  const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+  assert(/id="f_convergeTransient"[^>]*sourceRef="gw-converge-gate"[^>]*targetRef="wait-transient-retry"/.test(xml));
+  assertStringIncludes(xml, "=convergeTransient = true");
+  assertStringIncludes(xml, '<bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=transientRetryDelay</bpmn:timeDuration>');
+  assert(/id="f_transientRetry"[^>]*sourceRef="wait-transient-retry"[^>]*targetRef="check-converge"/.test(xml));
+  // The retry counter resets on any non-transient gate result.
+  assertStringIncludes(xml, '=if convergeTransient = true then transientRetryRound else 0" target="transientRetryRound"');
+  // The capability marker only the retry-aware definition seeds (legacy instances fail closed).
+  assertStringIncludes(xml, '<zeebe:input source="=true" target="transientRetryCapable" />');
+});
+
+test("converge-gate: a legacy definition without the retry arm fails CLOSED on a transient error", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeTransient, false);
+});
+
+test("converge-gate: nullUnlessTransient rethrows transient failures and nulls permanent ones", async () => {
+  const { nullUnlessTransient } = await import("../workers/converge-gate/worker.ts");
+  assertEquals(nullUnlessTransient(new Error("HTTP 404: Not Found")), null);
+  for (const msg of ["API rate limit exceeded", "HTTP 502: Bad Gateway", "dial tcp: lookup api.github.com: no such host"]) {
+    let threw = false;
+    try {
+      nullUnlessTransient(new Error(msg));
+    } catch {
+      threw = true;
+    }
+    assert(threw, msg);
+  }
+});
+
+test("converge-gate: a successful re-check after a transient retry CLEARS the transient state (no stale timer loop)", async () => {
+  // Process scope still carries convergeTransient=true / transientRetryRound=2 from the earlier retry.
+  const stale = { prKey: "o/r#1", repo: "o/r", prNumber: 1, convergeTransient: true, transientRetryRound: 2 };
+  const ok = await makeUnderTest({ readThreads: async () => [], readReviewBody: async () => "" });
+  const out: any = await ok({ variables: stale } as any, {} as any);
+  assertEquals(out.convergeTransient, false);
+  assertEquals(out.transientRetryRound, 0);
+  // An early-return path (unparseable target) clears it too.
+  const early: any = await ok({ variables: { ...stale, prKey: "bad", repo: undefined, prNumber: undefined } } as any, {} as any);
+  assertEquals(early.convergeTransient, false);
+  assertEquals(early.transientRetryRound, 0);
+});
+
+test("converge-gate: clearTransientUnlessSet keeps a transient result and clears every other one", async () => {
+  const { clearTransientUnlessSet } = await import("../workers/converge-gate/worker.ts");
+  const base = { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false };
+  assertEquals(clearTransientUnlessSet({ ...base, convergeTransient: true, transientRetryRound: 2 } as any).transientRetryRound, 2);
+  const cleared: any = clearTransientUnlessSet(base as any);
+  assertEquals(cleared.convergeTransient, false);
+  assertEquals(cleared.transientRetryRound, 0);
 });

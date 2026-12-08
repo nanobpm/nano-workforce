@@ -4795,8 +4795,11 @@ export async function pollFeatureDelivery(
   // Full `EngineClient`: edge (1) re-enrolls a converging run whose PR row is still missing via
   // `submitPr` (which needs `createInstance`), not just the `searchProcessInstances` the fold edges use.
   engine: EngineClient,
-  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string> } = {},
+  // `github: false` (issue #1183): the re-enroll edge calls `submitPr`, which reads GitHub metadata, so
+  // it is withheld while quota pacing defers GitHub passes; the engine-only fold edges still run.
+  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string>; github?: boolean } = {},
 ) {
+  const githubAllowed = opts.github !== false;
   const notFound = opts.missingPrNotFound ?? missingPrNotFound;
   const unverified = opts.missingPrUnverified ?? missingPrUnverified;
   // Preload every PR status once per pass (mirrors pollDelivery — avoids an N+1 `prs(data).get`).
@@ -4841,7 +4844,7 @@ export async function pollFeatureDelivery(
       // failure verdict. The reconciler clears the verdict the moment GitHub reports it again.
       // Likewise a key whose last lookup was UNKNOWN: re-enrollment waits for a positive GitHub answer.
       const verifiedAbsent = prStatus === null && (notFound.has(run.pr_key) || unverified.has(run.pr_key));
-      if ((prStatus === null && !verifiedAbsent) || partiallyEnrolled) {
+      if (githubAllowed && ((prStatus === null && !verifiedAbsent) || partiallyEnrolled)) {
         const parsed = parsePr(run.pr_key);
         if (parsed) {
           await submitPr(
@@ -6131,25 +6134,8 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
   lastFrictionTick = nowMs;
 }
 
-/** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and
- * (when the engine REST endpoint is supplied) the job-activation visibility pass and the
- * technical-incident surfacing pass. Called on the self-scheduling loop in `main.ts`.
- *
- * The wave-merge barrier is now level-triggered and probes the engine's message-subscription state
- * over the same raw-REST search surface, so it runs only when `engineRest` is supplied (as in
- * production — `main.ts` always passes it). */
-export async function pollOnce(
-  data: DataLayer,
-  engine: EngineClient,
-  token: string,
-  engineRest?: EngineRest,
-) {
-  await pollReviews(data, engine, token);
-  await pollMerges(data, engine, token);
-  await pollWaitGate(data);
-  await reconcileMissingPrRows(data, token, { engine });
-  await pollPromotion(data, engine, token);
-  await pollFeatureDelivery(data, engine);
+/** The GitHub-consuming follow-up stages of {@link pollOnce} (quota-paced with the others). */
+async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token: string): Promise<void> {
   // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
   // the accepted code on the base branch).
   try {
@@ -6171,8 +6157,38 @@ export async function pollOnce(
   }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);
+}
+
+/** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and
+ * (when the engine REST endpoint is supplied) the job-activation visibility pass and the
+ * technical-incident surfacing pass. Called on the self-scheduling loop in `main.ts`.
+ *
+ * The wave-merge barrier is now level-triggered and probes the engine's message-subscription state
+ * over the same raw-REST search surface, so it runs only when `engineRest` is supplied (as in
+ * production — `main.ts` always passes it). */
+export async function pollOnce(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest?: EngineRest,
+  opts: { github?: boolean } = {},
+) {
+  // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
+  // the local/engine reconciliation stages still run on the base cadence.
+  const github = opts.github !== false;
+  if (github) {
+    await pollReviews(data, engine, token);
+    await pollMerges(data, engine, token);
+  }
+  await pollWaitGate(data);
+  if (github) {
+    await reconcileMissingPrRows(data, token, { engine });
+    await pollPromotion(data, engine, token);
+  }
+  await pollFeatureDelivery(data, engine, { github });
+  if (github) await pollGithubFollowUps(data, engine, token);
   await pollLineage(data);
-  await pollUserTasks(data, engine, engineRest, { githubToken: token });
+  await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or
   // instance-start error) must never reject `pollOnce` and starve the unrelated epic / taskless-plan /
   // delivery-graph reconciliation passes that follow it. Catch + log it independently so the canonical
@@ -6192,10 +6208,12 @@ export async function pollOnce(
   // never throws; in-flight reads are shared) so a slow or rate-limited GitHub never stalls the poll.
   void refreshIntermittentTests();
   // Issue triage (issue #1157): correlate an issue author's reply to a request for missing info.
-  try {
-    await pollTriageReplies(data, engine, currentTriageGithub());
-  } catch (err) {
-    console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+  if (github) {
+    try {
+      await pollTriageReplies(data, engine, currentTriageGithub());
+    } catch (err) {
+      console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   await pollEpicPhase(data, engine, engineRest);
   await pollTasklessPlanTermination(data, engine);
@@ -6204,13 +6222,23 @@ export async function pollOnce(
   if (engineRest) {
     const base = engineRest.restAddress.replace(/\/+$/, "");
     const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
-    await pollWaveGatesImpl(data, engine, token, base, headers);
+    const plan = engineStagePlan(github, engine, token);
+    if (plan.waveGates) await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
     await pollJobActivation(data, engineRest);
     await pollAgentActivations(data, engineRest);
-    await pollIncidents(data, engineRest, {
-      engine,
-      token,
-    });
+    await pollIncidents(data, engineRest, plan.incidentFinisher);
   }
+}
+
+/** Which GitHub-consuming parts of `pollOnce`'s engine-REST block run this pass (issue #1183).
+ * The wave-gate barrier classifies each armed target via GitHub (`fetchPrState`), and the incident
+ * pass's finisher retires/finalizes finished PRs via GitHub — so both are withheld while the quota
+ * deadline defers GitHub passes; the incident MIRROR (engine-only) still runs on the base cadence. */
+export function engineStagePlan(
+  github: boolean,
+  engine: EngineClient,
+  token: string,
+): { waveGates: boolean; incidentFinisher: IncidentPrFinisher | undefined } {
+  return github ? { waveGates: true, incidentFinisher: { engine, token } } : { waveGates: false, incidentFinisher: undefined };
 }
