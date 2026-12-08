@@ -11,6 +11,7 @@ import {
   githubQuota,
   pollDelayForQuota,
   recordGithubQuota,
+  recordGithubQuotaFromRateLimit,
   resetGithubBudgetForTests,
   transientRetryDelaySeconds,
 } from "./githubTransient.ts";
@@ -150,4 +151,18 @@ test("guard: workers never call GitHub directly — they go through app/ readers
     if (!/api\.github\.com/.test(src)) continue;
     assertStringIncludes(src, "githubFetch", `workers/${dir.name}/worker.ts calls api.github.com without githubFetch`);
   }
+});
+
+test("budget: gh-transport quota feed (`gh api rate_limit` body) drives poll pacing", () => {
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuotaFromRateLimit({ resources: { core: { limit: 5000, remaining: 100, reset } } }, NOW);
+  assertEquals(githubQuota().remaining, 100);
+  assert(pollDelayForQuota(60_000, githubQuota(), NOW) > 60_000 * 5);
+  // Malformed bodies leave the last observation untouched.
+  recordGithubQuotaFromRateLimit({ resources: {} }, NOW);
+  recordGithubQuotaFromRateLimit(null, NOW);
+  recordGithubQuotaFromRateLimit({ resources: { core: { remaining: "x" } } }, NOW);
+  assertEquals(githubQuota().remaining, 100);
+  resetGithubBudgetForTests();
 });

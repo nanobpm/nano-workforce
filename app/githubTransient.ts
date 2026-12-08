@@ -186,6 +186,22 @@ export function recordGithubQuota(headers: HeaderBag, now: Date = new Date()): v
   };
 }
 
+/** Record quota from a `GET /rate_limit` body (`{resources:{core:{limit,remaining,reset}}}`), the
+ * gh-transport feed: `gh` hides response headers, so in gh mode the poller samples `gh api rate_limit`
+ * (which does not itself count against the quota) once per pass. Ignores malformed bodies. */
+export function recordGithubQuotaFromRateLimit(body: unknown, now: Date = new Date()): void {
+  const field = (o: unknown, k: string): unknown => (o !== null && typeof o === "object" ? Reflect.get(o, k) : undefined);
+  const core = field(field(body, "resources"), "core");
+  const remaining = field(core, "remaining");
+  if (typeof remaining !== "number") return;
+  const h = new Map<string, string>([
+    ["x-ratelimit-remaining", String(remaining)],
+    ["x-ratelimit-limit", String(field(core, "limit") ?? "")],
+    ["x-ratelimit-reset", String(field(core, "reset") ?? "")],
+  ]);
+  recordGithubQuota({ get: (k: string) => h.get(k.toLowerCase()) ?? null }, now);
+}
+
 /** The last observed token quota (all-null until a token-transport response was seen). */
 export function githubQuota(): GithubQuota {
   return { ...quota };

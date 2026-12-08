@@ -12,7 +12,7 @@
 // Cross-runtime: runs under Node (`node:child_process`).
 
 import { createHash } from "node:crypto";
-import { GithubReadError, githubFetch, githubHttpError } from "./githubTransient.ts";
+import { GithubReadError, githubFetch, githubHttpError, recordGithubQuotaFromRateLimit } from "./githubTransient.ts";
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -1115,6 +1115,19 @@ export async function removeCopilotReviewer(
 export async function useGh(): Promise<boolean> {
   const mode = githubTransport();
   return mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+}
+
+/** Feed the quota tracker on the gh transport (issue #1183): `gh` hides response headers, so the
+ * token transport's per-response `recordGithubQuota` never sees gh traffic. Sample `gh api
+ * rate_limit` (free — it does not count against the quota) so poll pacing works in gh mode too.
+ * Best-effort: a failure leaves the last observation in place. No-op on the token transport. */
+export async function sampleGhQuota(): Promise<void> {
+  if (!(await useGh())) return;
+  try {
+    recordGithubQuotaFromRateLimit(JSON.parse(await runGh(["api", "rate_limit"], { timeoutMs: 15_000 })));
+  } catch {
+    // best-effort
+  }
 }
 
 /** PR metadata we read once at submit: the title (to label the row) and the body (to scan for a
