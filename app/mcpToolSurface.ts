@@ -97,7 +97,11 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * read for the issue-triage process. Agents start/inspect triage like any other run (the x-mcp
  * convention keeps start and read/orient doors exposed). Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 63;
+/*
+ * RAISE PROVENANCE — 63 → 64 (issue 1182): the read-only `listIntermittentTests` operator-report
+ * door. Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 64;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
