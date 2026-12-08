@@ -6215,13 +6215,23 @@ export async function pollOnce(
   if (engineRest) {
     const base = engineRest.restAddress.replace(/\/+$/, "");
     const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
-    await pollWaveGatesImpl(data, engine, token, base, headers);
+    const plan = engineStagePlan(github, engine, token);
+    if (plan.waveGates) await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
     await pollJobActivation(data, engineRest);
     await pollAgentActivations(data, engineRest);
-    await pollIncidents(data, engineRest, {
-      engine,
-      token,
-    });
+    await pollIncidents(data, engineRest, plan.incidentFinisher);
   }
+}
+
+/** Which GitHub-consuming parts of `pollOnce`'s engine-REST block run this pass (issue #1183).
+ * The wave-gate barrier classifies each armed target via GitHub (`fetchPrState`), and the incident
+ * pass's finisher retires/finalizes finished PRs via GitHub — so both are withheld while the quota
+ * deadline defers GitHub passes; the incident MIRROR (engine-only) still runs on the base cadence. */
+export function engineStagePlan(
+  github: boolean,
+  engine: EngineClient,
+  token: string,
+): { waveGates: boolean; incidentFinisher: IncidentPrFinisher | undefined } {
+  return github ? { waveGates: true, incidentFinisher: { engine, token } } : { waveGates: false, incidentFinisher: undefined };
 }

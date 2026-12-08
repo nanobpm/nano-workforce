@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { pollIncidentsImpl } from "./service.ts";
+import { engineStagePlan, pollIncidentsImpl } from "./service.ts";
 
 const REPO = "owner/repo";
 const NUMBER = 226;
@@ -161,4 +161,22 @@ test("#1023 review: an operator-cancelled row (no retirement intent) is left alo
   });
   assertEquals(row.status, "converging");
   assertEquals(row.merged_at, undefined);
+});
+
+// #1183: while the quota deadline defers GitHub passes (`pollOnce(..., { github: false })`), the
+// engine-REST block must not drain GitHub: no wave-gate classification and no incident finisher.
+test("#1183: engineStagePlan withholds every GitHub-consuming engine stage when github is deferred", () => {
+  const engine = {} as any;
+  const off = engineStagePlan(false, engine, "t");
+  assertEquals(off.waveGates, false);
+  assertEquals(off.incidentFinisher, undefined);
+  const on = engineStagePlan(true, engine, "t");
+  assertEquals(on.waveGates, true);
+  assertEquals(on.incidentFinisher?.token, "t");
+});
+
+test("#1183: with github deferred the incident pass makes NO GitHub call, even for a merged PR", async () => {
+  const { row, cancelled } = await run({ merged: true, state: "closed" }, engineStagePlan(false, {} as any, "t").incidentFinisher !== undefined);
+  assertEquals(cancelled, []);
+  assertEquals(row.incident_key, "INC-1");
 });
