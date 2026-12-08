@@ -252,6 +252,30 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   overlapping instance records itself as `skipped`, and an expired or orphaned lease is taken over.
 - **Turn it off** by unsetting `NANO_FRICTION_REPO`; no new sweep starts.
 
+### Open intermittent-test issues (the hourly sweep)
+
+The operator's hourly stalled-PR sweep should also list the open `intermittent-test` issues of every
+watched repo (count per repo, each issue's age and link), so an intermittently failing test is never
+forgotten (issue #1182, hub nanobpm/nano-bpm#2531).
+
+- **Configure** `NANO_WORKFORCE_WATCHED_REPOS=<owner>/<name>,<owner>/<name>` (comma-separated; unset
+  or empty = no repos). The poller refreshes each repo's open `intermittent-test` issues through the
+  app's GitHub transport (`gh`, or `GITHUB_TOKEN`), all pages, into a 10-minute cache.
+- **Read** it in the sweep:
+
+  ```bash
+  curl -s -H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET" "$NWF/app/api/intermittent-tests" \
+    | jq -r '.items[] | "\(.repo): \(.count // "LOOKUP FAILED: \(.error)")\(if .stale then " (stale)" else "" end)",
+                        (.issues[] | "  #\(.number) \(.ageDays)d \(.title) \(.url)")'
+  ```
+
+  (or `d8ctl nwf intermittent-tests`). Each item carries `repo`, `count`, `issues[]` (`number`,
+  `title`, `url`, `labels`, `createdAt`, `ageDays`, `lastSeenRun` — the last Actions run link the
+  watcher recorded in the issue, else null), `fetchedAt`, `stale` and `error`.
+- **Failures are reported, never a silent zero.** A repo whose lookup failed with no earlier data
+  has `count: null` and an `error`. When earlier data exists (e.g. a GitHub rate limit), the endpoint
+  returns it with `stale: true` and the `error` — it never answers 500. Report both in the sweep.
+
 ---
 
 ## 4. The lifecycle & statuses (so you can reason about state)

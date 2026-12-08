@@ -209,6 +209,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "The friction sweep's opt-in switch AND target (issue #1073, #1100): the `owner/repo` the sweep (resources/processes/friction-sweep.bpmn) files its deduplicated agent-friction findings into, as issues labelled `friction`. UNSET (or blank) means the sweep is OFF — the poller (`pollFrictionSweep`, app/service.ts) never starts an instance. No default: a deployment must name a repo it owns. Read by the poller (switch), `pr.friction-collect` (open findings to dedupe against) and `pr.friction-file` (every GitHub write).",
   },
+  NANO_WORKFORCE_WATCHED_REPOS: {
+    category: "env",
+    name: "NANO_WORKFORCE_WATCHED_REPOS",
+    owner: "app/intermittentTests.ts",
+    semantics:
+      "Comma-separated `owner/name` repos whose open `intermittent-test` issues the app lists for the operator's hourly sweep (issue #1182): refreshed by the poller (`refreshIntermittentTests`) and served by GET /app/api/intermittent-tests. Empty/unset means none.",
+    default: "",
+  },
   NANO_TRIAGE_REPLY_TIMEOUT: {
     category: "env",
     name: "NANO_TRIAGE_REPLY_TIMEOUT",
