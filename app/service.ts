@@ -80,6 +80,7 @@ import {
 } from "./github.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
@@ -6187,6 +6188,9 @@ export async function pollOnce(
   } catch (err) {
     console.error(`[poller] friction-sweep tick: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // Issue #1182: refresh the open intermittent-test issue cache in the background (best-effort,
+  // never throws; in-flight reads are shared) so a slow or rate-limited GitHub never stalls the poll.
+  void refreshIntermittentTests();
   // Issue triage (issue #1157): correlate an issue author's reply to a request for missing info.
   try {
     await pollTriageReplies(data, engine, currentTriageGithub());

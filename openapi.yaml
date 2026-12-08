@@ -2129,6 +2129,62 @@ components:
             - $ref: "#/components/schemas/AgentInstance"
           description: The owning instance summary (rolled-up metrics + lifecycle), when the engine still
             reports it. Absent when the instance is unknown/aged out.
+    IntermittentTestsList:
+      type: object
+      required: [items, page, generatedAt]
+      properties:
+        generatedAt:
+          type: string
+        page:
+          type: object
+          required: [totalItems]
+          properties:
+            totalItems:
+              type: integer
+        items:
+          type: array
+          items:
+            type: object
+            required: [repo, count, issues, fetchedAt, stale, error]
+            properties:
+              repo:
+                type: string
+              count:
+                type: integer
+                nullable: true
+                description: Open intermittent-test issues; null when the lookup failed and no earlier data exists.
+              fetchedAt:
+                type: string
+                nullable: true
+              stale:
+                type: boolean
+                description: True when the data predates the cache TTL because the latest refresh failed.
+              error:
+                type: string
+                nullable: true
+              issues:
+                type: array
+                items:
+                  type: object
+                  required: [number, title, url, labels, createdAt, ageDays, lastSeenRun]
+                  properties:
+                    number:
+                      type: integer
+                    title:
+                      type: string
+                    url:
+                      type: string
+                    labels:
+                      type: array
+                      items:
+                        type: string
+                    createdAt:
+                      type: string
+                    ageDays:
+                      type: integer
+                    lastSeenRun:
+                      type: string
+                      nullable: true
     VersionInfo:
       type: object
       description: The running app's identity (which code is actually live).
@@ -6434,6 +6490,32 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "503":
           description: The app has no data source configured, so there is nothing to reconcile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /intermittent-tests:
+    get:
+      operationId: listIntermittentTests
+      x-cli:
+        command: [intermittent-tests]
+      summary: Open intermittent-test issues per watched repo (NANO_WORKFORCE_WATCHED_REPOS) for the operator's hourly sweep (issue 1182).
+      description: >-
+        Served from a 10-minute cache the poller refreshes. A repo whose lookup failed reports `error`
+        and `count: null` (never a silent zero); when earlier data exists it is returned with
+        `stale: true` (e.g. on a GitHub rate limit) instead of failing the request.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: One item per watched repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntermittentTestsList"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
             application/json:
               schema:
