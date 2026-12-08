@@ -112,26 +112,16 @@
       "type": "text",
       "id": "subtitle",
       "props": {
-        "text": "Merged-per-day throughput \u2014 how many PRs the fleet landed each calendar day, derived directly from the merge audit trail. Each row is one day: the bar is scaled against the busiest day, the header shows that day's merged count and the running burn-up total.",
+        "text": "Merged-per-day throughput \u2014 how many PRs the fleet landed each calendar day (local time), derived directly from the merge audit trail. Days with no merges plot as zero.",
         "variant": "sub"
       }
     },
     {
-      "type": "prose",
+      "type": "appView",
       "id": "merges-per-day",
       "props": {
         "title": "PRs merged per day",
-        "refreshMs": 5000,
-        "measure": 60,
-        "empty": "No merges recorded yet.",
-        "data": {
-          "kind": "datasource",
-          "source": "app",
-          "table": "merges_per_day_view",
-          "orderBy": { "field": "day", "dir": "asc" }
-        },
-        "header": "{{day}} \u00b7 {{merged}} merged \u00b7 \u03a3 {{cumulative}}",
-        "body": "bar"
+        "embed": "./velocity/embed.html"
       }
     }
   ]
