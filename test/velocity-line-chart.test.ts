@@ -95,3 +95,40 @@ test("mountVelocity never overlaps polls and stops rendering after cleanup", asy
   await new Promise((r) => setTimeout(r, 20));
   assert(!host.innerHTML.includes("2 merged"), "no render after cleanup");
 });
+
+test("mountVelocity preserves an expanded daily-counts disclosure and its focus across polls", async () => {
+  let calls = 0;
+  const fakeFetch = async () => {
+    calls++;
+    const merged = calls < 3 ? 1 : calls; // first polls unchanged, later ones change the data
+    return { ok: true, json: async () => ({ rows: [{ day: "2026-12-01", merged }] }) };
+  };
+  const summary = { focused: false, focus() { this.focused = true; } };
+  const doc = { activeElement: null as unknown };
+  let writes = 0;
+  let details: { open: boolean; querySelector: (s: string) => unknown } | null = null;
+  const host = {
+    ownerDocument: doc,
+    get innerHTML() { return ""; },
+    set innerHTML(html: string) {
+      writes++;
+      summary.focused = false;
+      details = html.includes("velocity-table") ? { open: false, querySelector: () => summary } : null;
+    },
+    querySelector: () => details,
+  };
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert(details, "table rendered");
+  details!.open = true;
+  doc.activeElement = summary;
+  const before = writes;
+  while (calls < 2) await new Promise((r) => setTimeout(r, 2));
+  await new Promise((r) => setTimeout(r, 1));
+  if (calls === 2) assertEquals(writes, before, "unchanged data does not rewrite the DOM");
+  while (calls < 4) await new Promise((r) => setTimeout(r, 2));
+  stop();
+  assert(writes > before, "changed data re-renders");
+  assertEquals(details!.open, true, "disclosure stays expanded");
+  assert(summary.focused, "summary focus restored");
+});

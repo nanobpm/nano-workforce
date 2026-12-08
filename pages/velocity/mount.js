@@ -119,8 +119,22 @@ export function mountVelocity(host, opts = {}) {
   const pollMs = opts.pollMs ?? POLL_MS;
   let disposed = false;
   let timer;
+  let last;
   function render(html) {
-    if (!disposed) host.innerHTML = html;
+    // Unchanged data → leave the DOM alone, so an expanded table and keyboard focus survive the poll.
+    if (disposed || html === last) return;
+    last = html;
+    // Changed data → carry the "Daily counts" disclosure's open state and summary focus across the swap.
+    const prev = host.querySelector?.(".velocity-table");
+    const wasOpen = !!prev?.open;
+    const doc = host.ownerDocument;
+    const hadFocus = !!prev && doc?.activeElement != null && prev.querySelector?.("summary") === doc.activeElement;
+    host.innerHTML = html;
+    const next = host.querySelector?.(".velocity-table");
+    if (next) {
+      if (wasOpen) next.open = true;
+      if (hadFocus) next.querySelector?.("summary")?.focus?.();
+    }
   }
   async function refresh() {
     try {
