@@ -1,3 +1,9 @@
+## [0.243.0](https://github.com/nanobpm/nano-workforce/compare/v0.242.6...v0.243.0) (2026-12-08)
+
+### Features
+
+* **operator:** list open intermittent-test issues per watched repo ([#1185](https://github.com/nanobpm/nano-workforce/issues/1185)) ([1d9d50d](https://github.com/nanobpm/nano-workforce/commit/1d9d50dc4e692c70a7015a2b15f3be584208cafd)), closes [#1182](https://github.com/nanobpm/nano-workforce/issues/1182)
+
 ## [0.242.6](https://github.com/nanobpm/nano-workforce/compare/v0.242.5...v0.242.6) (2026-12-07)
 
 ### Bug Fixes
