@@ -630,7 +630,7 @@ test("converge-gate: a clean PR is allowed to converge", async () => {
     readReviewBody: async () => "## Overview\nNo suppressed block.",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: an unresolved thread blocks convergence", async () => {
@@ -675,7 +675,7 @@ test("converge-gate: an acknowledged advisory (resolved ack thread) is allowed",
     readReviewBody: async () => SAMPLE_REVIEW_BODY,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // WIRING regression guard (through makeHandler, not a local re-implementation of the filter): an
@@ -795,7 +795,7 @@ test("converge-gate: a non-string prKey does not throw — resolves from repo/pr
     readReviewBody: async () => "",
   });
   const out = await handler({ variables: { repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: FAILS CLOSED (no throw) when prKey is non-string and repo/prNumber are absent", async () => {
@@ -936,7 +936,7 @@ test("converge-gate #923: a missing review with an UNREADABLE head still fails s
     headSha: null,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Structural guard over the committed BPMN (no engine) ─────────────────────
@@ -1397,7 +1397,7 @@ test("converge-gate #923: a head-current CLEAN review with no findings still con
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Live reconciliation of the frozen review summary (issue #1018) ───────────
@@ -1450,7 +1450,7 @@ test("converge-gate #1018: a head-current 'Changes recommended' review whose fin
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate #1018: the same review with one finding's thread still open blocks", async () => {
@@ -2166,4 +2166,26 @@ test("convergence-loop.bpmn: a transient gate result parks on a FEEL timer and r
   assert(/id="f_transientRetry"[^>]*sourceRef="wait-transient-retry"[^>]*targetRef="check-converge"/.test(xml));
   // The retry counter resets on any non-transient gate result.
   assertStringIncludes(xml, '=if convergeTransient = true then transientRetryRound else 0" target="transientRetryRound"');
+});
+
+test("converge-gate: a successful re-check after a transient retry CLEARS the transient state (no stale timer loop)", async () => {
+  // Process scope still carries convergeTransient=true / transientRetryRound=2 from the earlier retry.
+  const stale = { prKey: "o/r#1", repo: "o/r", prNumber: 1, convergeTransient: true, transientRetryRound: 2 };
+  const ok = await makeUnderTest({ readThreads: async () => [], readReviewBody: async () => "" });
+  const out: any = await ok({ variables: stale } as any, {} as any);
+  assertEquals(out.convergeTransient, false);
+  assertEquals(out.transientRetryRound, 0);
+  // An early-return path (unparseable target) clears it too.
+  const early: any = await ok({ variables: { ...stale, prKey: "bad", repo: undefined, prNumber: undefined } } as any, {} as any);
+  assertEquals(early.convergeTransient, false);
+  assertEquals(early.transientRetryRound, 0);
+});
+
+test("converge-gate: clearTransientUnlessSet keeps a transient result and clears every other one", async () => {
+  const { clearTransientUnlessSet } = await import("../workers/converge-gate/worker.ts");
+  const base = { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false };
+  assertEquals(clearTransientUnlessSet({ ...base, convergeTransient: true, transientRetryRound: 2 } as any).transientRetryRound, 2);
+  const cleared: any = clearTransientUnlessSet(base as any);
+  assertEquals(cleared.convergeTransient, false);
+  assertEquals(cleared.transientRetryRound, 0);
 });

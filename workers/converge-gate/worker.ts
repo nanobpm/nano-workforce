@@ -242,7 +242,11 @@ export function makeHandler(deps: {
     convergeAckOnly: false,
     reviewStale: false,
   });
-  return async (job, app) => {
+  // EVERY result (including replays and early returns) is normalised by `clearTransientUnlessSet`:
+  // a non-transient result explicitly clears `convergeTransient`/`transientRetryRound`, so a stale
+  // process-scope `true` left by an earlier transient retry can never route a successful re-check
+  // back to the retry timer.
+  const inner: AppJobHandler<In, Out> = async (job, app) => {
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
     const owns = async (key: string) => (deps.ownsRun ? await deps.ownsRun(app, key, pik).catch(() => false) : true);
@@ -551,6 +555,14 @@ export function makeHandler(deps: {
       ...(operatorFeedbackBrief !== "" || deps.readOperatorFeedback ? { operatorFeedbackBrief } : {}),
     };
   };
+  return async (job, app) => clearTransientUnlessSet((await inner(job, app)) ?? undefined);
+}
+
+/** Normalise a gate result: unless it is itself a transient-retry result, explicitly clear the
+ * transient-retry state (issue #1183) so it never leaks from an earlier retry. */
+export function clearTransientUnlessSet(out: Out | undefined): Out | undefined {
+  if (!out || out.convergeTransient === true) return out;
+  return { ...out, convergeTransient: false, transientRetryRound: 0 };
 }
 
 /** The run's durable lineage root (`pull_requests.root_request_key`), or null when absent/unreadable. */

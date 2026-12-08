@@ -8,7 +8,13 @@ import {
   GithubReadError,
   githubFetch,
   githubHttpError,
+  beginGithubQuotaPass,
+  endGithubQuotaPass,
+  githubHttpErrorFrom,
   githubQuota,
+  githubQuotaPools,
+  pollDelayForQuotas,
+  throwOnGraphqlErrors,
   pollDelayForQuota,
   recordGithubQuota,
   recordGithubQuotaFromRateLimit,
@@ -123,9 +129,17 @@ test("budget: quota is recorded and polling stretches as the budget runs low", (
   // 27 loops polling once a minute: when the remaining budget can't cover them until the reset, the
   // paced interval must keep total spend within what's left.
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "500", "x-ratelimit-reset": String(reset) }), NOW);
+  // 27 PRs × 3 REST reads each = 81 charged requests per pass, MEASURED rather than assumed.
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "419", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(githubQuota().passCost, 81);
   const paced = pollDelayForQuota(60_000, githubQuota(), NOW);
-  const passesUntilReset = 1_800_000 / paced;
-  assert(passesUntilReset * 27 <= 500 * 1.1 || paced >= 1_800_000, `27 loops × ${passesUntilReset} passes overspend 500`);
+  const passesUntilReset = Math.floor(1_800_000 / paced);
+  assert(passesUntilReset * 81 <= 419, `${passesUntilReset} passes × 81 overspend 419`);
+  // When the remaining budget cannot fund one more pass, wait for the reset.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "50", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 15 * 60_000);
   resetGithubBudgetForTests();
 });
 
@@ -165,4 +179,56 @@ test("budget: gh-transport quota feed (`gh api rate_limit` body) drives poll pac
   recordGithubQuotaFromRateLimit({ resources: { core: { remaining: "x" } } }, NOW);
   assertEquals(githubQuota().remaining, 100);
   resetGithubBudgetForTests();
+});
+
+test("pools: REST core and GraphQL are tracked separately; healthy core cannot mask exhausted graphql", () => {
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuotaFromRateLimit({ resources: { core: { limit: 5000, remaining: 4000, reset }, graphql: { limit: 5000, remaining: 0, reset } } }, NOW);
+  assertEquals(githubQuotaPools().length, 2);
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 15 * 60_000);
+  assertEquals(githubQuota(60_000, NOW).resource, "graphql");
+  // Token mode: the x-ratelimit-resource header routes a response to its pool.
+  resetGithubBudgetForTests();
+  recordGithubQuota(hdrs({ "x-ratelimit-resource": "graphql", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
+  recordGithubQuota(hdrs({ "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 15 * 60_000);
+  resetGithubBudgetForTests();
+});
+
+test("classifier: textual CLI 429, native abort and GraphQL RATE_LIMITED are transient", () => {
+  assertEquals(classifyGithubError(new Error("HTTP 429: Too Many Requests (https://api.github.com/graphql)")).cause, "rate-limit");
+  const abort = new Error("The operation was aborted.");
+  abort.name = "AbortError";
+  assertEquals(classifyGithubError(abort).cause, "timeout");
+  const timeout = new Error("signal timed out");
+  timeout.name = "TimeoutError";
+  assertEquals(classifyGithubError(timeout).transient, true);
+  let thrown: unknown = null;
+  try {
+    throwOnGraphqlErrors({ data: null, errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded for user" }] });
+  } catch (e) {
+    thrown = e;
+  }
+  assert(thrown instanceof GithubReadError);
+  assertEquals(classifyGithubError(thrown).cause, "rate-limit");
+  // A payload without errors passes through.
+  throwOnGraphqlErrors({ data: {} });
+});
+
+test("githubHttpErrorFrom: a secondary-limit 403 with healthy primary quota is transient (body consumed)", async () => {
+  const r = new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+    status: 403,
+    statusText: "Forbidden",
+    headers: { "x-ratelimit-remaining": "4000" },
+  });
+  const f = classifyGithubError(await githubHttpErrorFrom(r));
+  assertEquals(f.cause, "secondary-rate-limit");
+  assertEquals(f.transient, true);
+});
+
+test("guard: issuePrLink routes its GitHub HTTP through githubFetch and githubHttpErrorFrom", () => {
+  const src = readFileSync(new URL("./issuePrLink.ts", import.meta.url), "utf8");
+  assertEquals(/[^A-Za-z]fetch\(/.test(src.replace(/githubFetch\(/g, "")), false, "raw fetch( in app/issuePrLink.ts");
+  assertEquals(/new Error\(`github \$\{r\.status\}/.test(src), false, "ad-hoc HTTP error in app/issuePrLink.ts");
 });

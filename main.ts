@@ -25,7 +25,7 @@ import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirec
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup, sampleGhQuota } from "./app/github.ts";
-import { githubQuota, pollDelayForQuota } from "./app/githubTransient.ts";
+import { beginGithubQuotaPass, endGithubQuotaPass, githubQuotaPools, pollDelayForQuotas } from "./app/githubTransient.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { MAX_ROUNDS, pollOnce } from "./app/service.ts";
@@ -196,6 +196,10 @@ await checkGhTransportAtStartup((m) => app.log.error(m)).catch(() => null);
 let shuttingDown = false;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 async function pollLoop(): Promise<void> {
+  // Measure what this pass actually spends from each quota pool (REST core, GraphQL, …) so pacing
+  // is derived from the real per-pass cost, not a one-read-per-PR guess (issue #1183).
+  await sampleGhQuota();
+  beginGithubQuotaPass();
   try {
     if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress });
   } catch (err) {
@@ -206,7 +210,8 @@ async function pollLoop(): Promise<void> {
   // outrun the hourly limit and trip a rate-limit escalation storm.
   // gh mode hides response headers, so sample the quota explicitly there.
   await sampleGhQuota();
-  if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), pollDelayForQuota(POLL_MS, githubQuota()));
+  endGithubQuotaPass();
+  if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), pollDelayForQuotas(POLL_MS, githubQuotaPools()));
 }
 // Run the first pass immediately at boot (not after POLL_MS) so the read-model pollers (delivery,
 // wait-gate, promotion, lineage) reconcile before the UI is relied upon rather than after up to

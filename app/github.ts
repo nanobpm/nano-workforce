@@ -12,7 +12,7 @@
 // Cross-runtime: runs under Node (`node:child_process`).
 
 import { createHash } from "node:crypto";
-import { GithubReadError, githubFetch, githubHttpError, recordGithubQuotaFromRateLimit } from "./githubTransient.ts";
+import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, throwOnGraphqlErrors } from "./githubTransient.ts";
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -188,7 +188,7 @@ export async function fetchPrReviews(
     const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw githubHttpError(r);
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const batch = (await r.json()) as GhReview[];
     reviews.push(...batch);
@@ -740,7 +740,7 @@ export async function fetchLatestCopilotReview(
     const r = await githubFetch(`https://api.github.com/${basePath}&page=${page}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw githubHttpError(r);
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const batch = (await r.json()) as Review[];
     reviews.push(...batch);
@@ -844,8 +844,10 @@ export async function fetchReviewThreads(
       const args = ["api", "graphql", "-f", `query=${query}`, "-F", `o=${owner}`, "-F", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-F", `after=${after}`);
       const out = await runGh(args);
+      const payload: unknown = JSON.parse(out);
+      throwOnGraphqlErrors(payload);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      return JSON.parse(out) as ReviewThreadsResponse;
+      return payload as ReviewThreadsResponse;
     }
     const variables: Record<string, unknown> = { o: owner, r: name, n: Number(number) };
     if (after !== null) variables.after = after;
@@ -854,9 +856,11 @@ export async function fetchReviewThreads(
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query, variables }),
     });
-    if (!r.ok) throw githubHttpError(r);
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    const payload: unknown = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    return (await r.json()) as ReviewThreadsResponse;
+    return payload as ReviewThreadsResponse;
   };
 
   const all: ReviewThread[] = [];
@@ -914,7 +918,7 @@ export async function hasPendingCopilotReviewer(
     const r = await githubFetch(`https://api.github.com/${path}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw githubHttpError(r);
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     users = ((await r.json()) as { users?: { login?: string }[] }).users ?? [];
   }
@@ -961,7 +965,7 @@ export async function requestCopilotReview(
   });
   if (r.ok) return "requested";
   if (r.status === 422) return "unavailable";
-  throw githubHttpError(r, await r.text());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** Whether Copilot has STARTED working on a review request since `sinceIso` — a
@@ -1103,7 +1107,7 @@ export async function removeCopilotReviewer(
     body: JSON.stringify({ reviewers: [COPILOT_REVIEWER] }),
   });
   if (r.ok) return "removed";
-  throw githubHttpError(r, await r.text());
+  throw await githubHttpErrorFrom(r);
 }
 
 // ── Merge stage (SPEC §11) ──────────────────────────────────────────────────
@@ -1179,7 +1183,7 @@ export async function fetchPrMeta(
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   });
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as {
     title?: string;
@@ -1964,7 +1968,7 @@ export async function fetchPrState(
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as {
     merged?: boolean;
@@ -2077,7 +2081,7 @@ export async function fetchPrFiles(
       `https://api.github.com/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`,
       { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
     );
-    if (!r.ok) throw githubHttpError(r);
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const batch = (await r.json()) as { filename?: string }[];
     for (const f of batch) if (f.filename) paths.push(f.filename);
@@ -2121,7 +2125,7 @@ export async function fetchPrHead(
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null } };
   return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null };
@@ -2166,7 +2170,7 @@ export async function fetchPrBase(
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { base?: { ref?: string } };
   return j.base?.ref ?? null;
@@ -2191,7 +2195,7 @@ export async function fetchDefaultBranch(repo: string, token: string): Promise<s
     const r = await githubFetch(`https://api.github.com/repos/${repo}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw githubHttpError(r);
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = (await r.json()) as { default_branch?: string };
     name = j.default_branch ?? null;
@@ -2246,7 +2250,7 @@ export async function baseBranchLanded(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=20`,
     { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
   );
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const arr = (await r.json()) as { state?: string; merged_at?: string | null }[];
   if (arr.some((p) => p.merged_at || (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
@@ -2661,7 +2665,10 @@ export async function fetchRepoFileStrict(repo: string, path: string, token: str
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
   });
   if (r.status === 404) return null;
-  if (!r.ok) throw githubHttpError(r, `fetchRepoFileStrict ${repo}:${path}`);
+  if (!r.ok) {
+    const e = await githubHttpErrorFrom(r);
+    throw new GithubReadError(`fetchRepoFileStrict ${repo}:${path}: ${e.message}`, e);
+  }
   return await r.text();
 }
 
@@ -2852,7 +2859,7 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (r.status === 404) return null;
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { object?: { sha?: string } };
   return requireRefSha(j, apiPath);
@@ -2936,7 +2943,7 @@ export async function compareCommits(
   const r = await githubFetch(`https://api.github.com/${apiPath}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   return parse(await r.text());
 }
 
@@ -2999,7 +3006,7 @@ export async function updateBranchRef(
   });
   if (r.ok) return true;
   if (r.status === 422) return false; // non-fast-forward — refused, as intended
-  throw githubHttpError(r, await r.text());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** Create `refs/heads/<branch>` pointing at `sha`. Idempotent: a concurrent create / re-plan
@@ -3035,7 +3042,7 @@ async function createBranchRef(
   });
   if (r.ok) return true;
   if (r.status === 422) return false; // reference already exists — idempotent
-  throw githubHttpError(r, await r.text());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** The outcome of `ensureBaseBranch`: the branch was already present (`exists`, a no-op) or was
@@ -3126,7 +3133,7 @@ export async function listPrsForHead(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${headBranch}`)}&per_page=20`,
     { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
   );
-  if (!r.ok) throw githubHttpError(r);
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const arr = (await r.json()) as { number?: number; html_url?: string; state?: string; base?: { ref?: string | null } }[];
   return arr.map((p) => ({
@@ -3192,7 +3199,7 @@ export async function createPullRequest(
     },
     body: JSON.stringify({ title, head: headBranch, base: baseBranch, body, ...(draft ? { draft: true } : {}) }),
   });
-  if (!r.ok) throw githubHttpError(r, await r.text());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { number?: number; html_url?: string };
   return { number: Number(j.number), url: j.html_url ?? "" };
