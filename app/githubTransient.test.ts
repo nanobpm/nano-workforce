@@ -125,7 +125,7 @@ test("budget: quota is recorded and polling stretches as the budget runs low", (
   const low = pollDelayForQuota(60_000, githubQuota(), NOW);
   assert(low > 60_000 * 5, `expected stretched interval, got ${low}`);
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
-  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 15 * 60_000);
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_805_000);
   // 27 loops polling once a minute: when the remaining budget can't cover them until the reset, the
   // paced interval must keep total spend within what's left.
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "500", "x-ratelimit-reset": String(reset) }), NOW);
@@ -139,7 +139,7 @@ test("budget: quota is recorded and polling stretches as the budget runs low", (
   assert(passesUntilReset * 81 <= 419, `${passesUntilReset} passes × 81 overspend 419`);
   // When the remaining budget cannot fund one more pass, wait for the reset.
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "50", "x-ratelimit-reset": String(reset) }), NOW);
-  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 15 * 60_000);
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_805_000);
   resetGithubBudgetForTests();
 });
 
@@ -186,13 +186,13 @@ test("pools: REST core and GraphQL are tracked separately; healthy core cannot m
   const reset = Math.floor(NOW.getTime() / 1000) + 1800;
   recordGithubQuotaFromRateLimit({ resources: { core: { limit: 5000, remaining: 4000, reset }, graphql: { limit: 5000, remaining: 0, reset } } }, NOW);
   assertEquals(githubQuotaPools().length, 2);
-  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 15 * 60_000);
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 1_805_000);
   assertEquals(githubQuota(60_000, NOW).resource, "graphql");
   // Token mode: the x-ratelimit-resource header routes a response to its pool.
   resetGithubBudgetForTests();
   recordGithubQuota(hdrs({ "x-ratelimit-resource": "graphql", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
   recordGithubQuota(hdrs({ "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String(reset) }), NOW);
-  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 15 * 60_000);
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 1_805_000);
   resetGithubBudgetForTests();
 });
 
@@ -231,4 +231,79 @@ test("guard: issuePrLink routes its GitHub HTTP through githubFetch and githubHt
   const src = readFileSync(new URL("./issuePrLink.ts", import.meta.url), "utf8");
   assertEquals(/[^A-Za-z]fetch\(/.test(src.replace(/githubFetch\(/g, "")), false, "raw fetch( in app/issuePrLink.ts");
   assertEquals(/new Error\(`github \$\{r\.status\}/.test(src), false, "ad-hoc HTTP error in app/issuePrLink.ts");
+});
+
+// ── Round 3 (PR 1184 review) ───────────────────────────────────────────────
+
+test("pacing: a quota-required wait is NOT truncated by maxMs (cost 81, 50 left, reset in 1h)", () => {
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 3600;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "131", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "50", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 3_605_000);
+  // Budget-safe interval above maxMs is honoured too: 2 passes affordable over 1h -> 30 min.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "162", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_800_000);
+  resetGithubBudgetForTests();
+});
+
+test("retryAt: the quota reset applies only to an exhausted primary quota, not a 5xx / secondary limit", () => {
+  const reset = String(Math.floor(NOW.getTime() / 1000) + 2700);
+  const e502 = githubHttpError({ status: 502, statusText: "Bad Gateway", headers: hdrs({ "x-ratelimit-remaining": "4000", "x-ratelimit-reset": reset }) }, "", NOW);
+  assertEquals(e502.retryAt, null);
+  const sec = githubHttpError({ status: 403, statusText: "Forbidden", headers: hdrs({ "x-ratelimit-remaining": "4000", "x-ratelimit-reset": reset }) }, "You have exceeded a secondary rate limit", NOW);
+  assertEquals(sec.retryAt, null);
+  assert(transientRetryDelaySeconds(classifyGithubError(e502), 0, NOW, () => 0.5) <= 120);
+  const prim = githubHttpError({ status: 403, statusText: "Forbidden", headers: hdrs({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset }) }, "", NOW);
+  assertEquals(prim.retryAt?.getTime(), Number(reset) * 1000);
+  const ra = githubHttpError({ status: 403, statusText: "Forbidden", headers: hdrs({ "retry-after": "60", "x-ratelimit-remaining": "4000" }) }, "secondary rate limit", NOW);
+  assertEquals(ra.retryAt?.getTime(), NOW.getTime() + 60_000);
+});
+
+test("classify: a gh CLI primary limit (no headers) uses the observed exhausted pool's reset", () => {
+  resetGithubBudgetForTests();
+  const reset = Math.floor(Date.now() / 1000) + 1800;
+  recordGithubQuotaFromRateLimit({ resources: { graphql: { limit: 5000, remaining: 0, reset }, core: { limit: 5000, remaining: 4000, reset: reset + 99 } } });
+  const f = classifyGithubError(new GithubReadError("gh: API rate limit exceeded for user ID 1. (HTTP 403)"));
+  assertEquals(f.retryAt?.getTime(), reset * 1000);
+  // A non-rate-limit failure never inherits the quota reset.
+  assertEquals(classifyGithubError(new GithubReadError("HTTP 502 Bad Gateway")).retryAt, null);
+  resetGithubBudgetForTests();
+});
+
+test("pools: a sampled-but-unused pool (search) never throttles polling", () => {
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuotaFromRateLimit({ resources: { core: { limit: 5000, remaining: 4000, reset }, graphql: { limit: 5000, remaining: 4000, reset }, search: { limit: 30, remaining: 0, reset } } }, NOW);
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 60_000);
+  assertEquals(githubQuota(60_000, NOW).resource === "search", false);
+  // ...but a pool a measured pass actually drew on does.
+  resetGithubBudgetForTests();
+  recordGithubQuotaFromRateLimit({ resources: { search: { limit: 30, remaining: 10, reset } } }, NOW);
+  beginGithubQuotaPass();
+  recordGithubQuotaFromRateLimit({ resources: { search: { limit: 30, remaining: 0, reset } } }, NOW);
+  endGithubQuotaPass();
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 1_805_000);
+  resetGithubBudgetForTests();
+});
+
+test("classify: a mid-stream disconnect (TypeError: terminated, socket error in cause) is a transient network failure", async () => {
+  const sock = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+  const raw = new TypeError("terminated", { cause: sock });
+  assertEquals(classifyGithubError(raw).transient, true);
+  assertEquals(classifyGithubError(raw).cause, "network");
+  // Through githubFetch's ETag body read.
+  resetGithubBudgetForTests();
+  const body = new ReadableStream({ pull(c) { c.error(raw); } });
+  const fake = async () => new Response(body, { status: 200, headers: { etag: '"x"' } });
+  let thrown: unknown;
+  try {
+    await githubFetch("https://api.github.com/x", {}, fake);
+  } catch (e) {
+    thrown = e;
+  }
+  assertEquals(classifyGithubError(thrown).cause, "network");
+  resetGithubBudgetForTests();
 });
