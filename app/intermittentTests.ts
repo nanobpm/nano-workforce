@@ -132,11 +132,13 @@ export async function fetchOpenIntermittentIssues(repo: string): Promise<RawIssu
   const token = readEnv("GITHUB_TOKEN");
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
   const all: unknown[] = [];
+  // ONE deadline for the whole paginated lookup (matches the gh path's single 60s budget).
+  const signal = AbortSignal.timeout(60_000);
   for (let page = 1; ; page++) {
     if (page > MAX_PAGES) throw new Error(`incomplete lookup: more than ${MAX_PAGES} pages of issues`);
     const r = await fetch(`https://api.github.com/${path}&page=${page}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-      signal: AbortSignal.timeout(60_000),
+      signal,
     });
     if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
     const batch: unknown = await r.json();
