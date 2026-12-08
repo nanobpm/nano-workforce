@@ -81,6 +81,13 @@ import {
   requiredChecksVerdict,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
+import {
+  classifyGithubError,
+  describeGithubFailure,
+  type GithubFailure,
+  isoSeconds,
+  transientRetryDelaySeconds,
+} from "../../app/githubTransient.ts";
 import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
@@ -165,6 +172,19 @@ const BLOCK_UNVERIFIABLE =
 export function unverifiableReason(err: unknown): string {
   const detail = (err instanceof Error ? err.message : String(err)).trim().slice(0, 500);
   return detail ? `${BLOCK_UNVERIFIABLE} Underlying GitHub read error: ${detail}` : BLOCK_UNVERIFIABLE;
+}
+
+/** Consecutive transient-failure retries (each waits for the reset / a bounded backoff of up to 1h)
+ * before a transient GitHub read failure escalates (issue #1183). Overridable per run via the
+ * `transientRetryMax` process variable. */
+export const TRANSIENT_RETRY_MAX = 3;
+
+/** The escalation reason for a read that THREW: the classified cause (rate limit + reset time, 5xx,
+ * …) and, for a transient failure, how many retries were spent before giving up. */
+export function transientAwareReason(err: unknown, failure: GithubFailure, attempts: number): string {
+  const base = unverifiableReason(err);
+  if (!failure.transient) return `${base} Cause: ${describeGithubFailure(failure)}`;
+  return `${base} Cause: ${describeGithubFailure(failure)} Retried ${attempts} time(s) with backoff before escalating.`;
 }
 
 /** The fail-closed block reason for a read that returned NULL (no usable transport), carrying the
@@ -478,9 +498,34 @@ export function makeHandler(deps: {
         operatorFeedback: feedback.map((f) => ({ label: f.label })),
       });
     } catch (err) {
+      // TRANSIENT READ FAILURE (issue #1183): a rate limit / 5xx / network blip / timeout is not a
+      // human decision. Within the retry budget, park on the process's FEEL-driven retry timer (wait
+      // for the advertised reset, else bounded backoff) and re-enter this gate; only an exhausted
+      // budget — or a PERMANENT failure (non-rate-limit auth, 404, malformed output) — escalates.
+      const failure = classifyGithubError(err);
+      const attempt = typeof job.variables.transientRetryRound === "number" ? job.variables.transientRetryRound : 0;
+      const max = typeof job.variables.transientRetryMax === "number" ? job.variables.transientRetryMax : TRANSIENT_RETRY_MAX;
+      if (failure.transient && attempt < max) {
+        return {
+          convergeBlocked: false,
+          convergeBlockReason: "",
+          convergeAckOnly: false,
+          reviewStale: false,
+          convergeTransient: true,
+          transientRetryDelay: isoSeconds(transientRetryDelaySeconds(failure, attempt)),
+          transientRetryRound: attempt + 1,
+        };
+      }
       // Surface the underlying transport error (issue #1123) so the human sees the REAL cause (e.g.
       // `unknown flag: --slurp` from a too-old gh) rather than only the generic review-thread prompt.
-      return { convergeBlocked: true, convergeBlockReason: unverifiableReason(err), convergeAckOnly: false, reviewStale: false };
+      return {
+        convergeBlocked: true,
+        convergeBlockReason: transientAwareReason(err, failure, attempt),
+        convergeAckOnly: false,
+        reviewStale: false,
+        convergeTransient: false,
+        transientRetryRound: 0,
+      };
     }
 
     if (!result.convergeBlocked && deps.closerLook) {

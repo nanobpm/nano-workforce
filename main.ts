@@ -25,6 +25,7 @@ import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirec
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup } from "./app/github.ts";
+import { githubQuota, pollDelayForQuota } from "./app/githubTransient.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { MAX_ROUNDS, pollOnce } from "./app/service.ts";
@@ -200,7 +201,10 @@ async function pollLoop(): Promise<void> {
   } catch (err) {
     console.error("poll error:", err);
   }
-  if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), POLL_MS);
+  // Space the next pass by the token's remaining quota (issue #1183): the base interval while the
+  // budget is healthy, stretched toward the reset once it runs low, so the loops on one token can't
+  // outrun the hourly limit and trip a rate-limit escalation storm.
+  if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), pollDelayForQuota(POLL_MS, githubQuota()));
 }
 // Run the first pass immediately at boot (not after POLL_MS) so the read-model pollers (delivery,
 // wait-gate, promotion, lineage) reconcile before the UI is relied upon rather than after up to

@@ -2088,3 +2088,82 @@ test("converge-gate #1176 review: a failed row cleanup leaves the record 'awaiti
   await gate({ ...JOB, jobKey: "T1" }, {} as any);
   assertEquals(ended, ["ok"]);
 });
+
+// ── Transient GitHub read failures back off and retry (issue #1183) ─────────
+
+const rateLimited = async (): Promise<never> => {
+  throw new Error("gh: API rate limit exceeded for user ID 406975. (HTTP 403)");
+};
+
+test("converge-gate: a primary rate-limit 403 retries after backoff instead of escalating", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals(out.convergeTransient, true);
+  assertEquals(out.transientRetryRound, 1);
+  assert(/^PT\d+S$/.test(out.transientRetryDelay), out.transientRetryDelay);
+});
+
+test("converge-gate: a secondary rate limit waits for the advertised reset", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 900;
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error(`You have exceeded a secondary rate limit; resets at ${reset}`);
+    },
+    readReviewBody: async () => "",
+  });
+  const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeTransient, true);
+  const secs = Number(/^PT(\d+)S$/.exec(out.transientRetryDelay)?.[1]);
+  assert(secs >= 890 && secs <= 910, `expected ~905s, got ${secs}`);
+});
+
+test("converge-gate: a 5xx / timeout retries a bounded number of times, then escalates with the cause", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error("HTTP 502: Bad Gateway (https://api.github.com/graphql)");
+    },
+    readReviewBody: async () => "",
+  });
+  const mid: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 2 } } as any, {} as any);
+  assertEquals(mid.convergeTransient, true);
+  assertEquals(mid.transientRetryRound, 3);
+  const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 3 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeTransient, false);
+  assertStringIncludes(out.convergeBlockReason, "could not verify");
+  assertStringIncludes(out.convergeBlockReason, "GitHub server error (5xx)");
+  assertStringIncludes(out.convergeBlockReason, "Retried 3 time(s)");
+});
+
+test("converge-gate: an exhausted rate-limit retry budget escalates naming the rate limit", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 3 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertStringIncludes(out.convergeBlockReason, "rate limit");
+});
+
+test("converge-gate: a 404 or auth failure escalates immediately, as before", async () => {
+  for (const msg of ["HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls/1)", "HTTP 401: Bad credentials"]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => {
+        throw new Error(msg);
+      },
+      readReviewBody: async () => "",
+    });
+    const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true, msg);
+    assertEquals(out.convergeTransient, false, msg);
+    assertStringIncludes(out.convergeBlockReason, "could not verify");
+  }
+});
+
+test("convergence-loop.bpmn: a transient gate result parks on a FEEL timer and re-enters the gate", () => {
+  const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+  assert(/id="f_convergeTransient"[^>]*sourceRef="gw-converge-gate"[^>]*targetRef="wait-transient-retry"/.test(xml));
+  assertStringIncludes(xml, "=convergeTransient = true");
+  assertStringIncludes(xml, '<bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=transientRetryDelay</bpmn:timeDuration>');
+  assert(/id="f_transientRetry"[^>]*sourceRef="wait-transient-retry"[^>]*targetRef="check-converge"/.test(xml));
+  // The retry counter resets on any non-transient gate result.
+  assertStringIncludes(xml, '=if convergeTransient = true then transientRetryRound else 0" target="transientRetryRound"');
+});
