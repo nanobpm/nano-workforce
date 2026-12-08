@@ -263,11 +263,20 @@ export function recordGithubQuota(headers: HeaderBag, now: Date = new Date(), sa
   const prev = pools.get(resource) ?? emptyPool(resource);
   const limit = Number(headers.get("x-ratelimit-limit") ?? "");
   const reset = Number(headers.get("x-ratelimit-reset") ?? "");
+  const resetAt = Number.isFinite(reset) && reset > 0 ? new Date(reset * 1000) : prev.resetAt;
+  // Concurrent reads can deliver headers OUT OF ORDER. A response from an OLDER reset window is stale
+  // and ignored; within the SAME window GitHub's remaining count only ever falls, so a late response
+  // carrying a higher count must never restore capacity (e.g. un-exhaust a pool). Only a NEWER window
+  // (a real reset) may raise it.
+  const prevReset = prev.resetAt?.getTime() ?? null;
+  const nextReset = resetAt?.getTime() ?? null;
+  if (prev.remaining !== null && prevReset !== null && nextReset !== null && nextReset < prevReset) return;
+  const sameWindow = prev.remaining !== null && prevReset !== null && prevReset === nextReset;
   pools.set(resource, {
     ...prev,
     limit: Number.isFinite(limit) && limit > 0 ? limit : prev.limit,
-    remaining,
-    resetAt: Number.isFinite(reset) && reset > 0 ? new Date(reset * 1000) : prev.resetAt,
+    remaining: sameWindow && prev.remaining !== null ? Math.min(prev.remaining, remaining) : remaining,
+    resetAt,
     observedAt: now,
     consumed: prev.consumed || !sampled,
   });

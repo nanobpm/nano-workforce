@@ -4794,8 +4794,11 @@ export async function pollFeatureDelivery(
   // Full `EngineClient`: edge (1) re-enrolls a converging run whose PR row is still missing via
   // `submitPr` (which needs `createInstance`), not just the `searchProcessInstances` the fold edges use.
   engine: EngineClient,
-  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string> } = {},
+  // `github: false` (issue #1183): the re-enroll edge calls `submitPr`, which reads GitHub metadata, so
+  // it is withheld while quota pacing defers GitHub passes; the engine-only fold edges still run.
+  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string>; github?: boolean } = {},
 ) {
+  const githubAllowed = opts.github !== false;
   const notFound = opts.missingPrNotFound ?? missingPrNotFound;
   const unverified = opts.missingPrUnverified ?? missingPrUnverified;
   // Preload every PR status once per pass (mirrors pollDelivery — avoids an N+1 `prs(data).get`).
@@ -4840,7 +4843,7 @@ export async function pollFeatureDelivery(
       // failure verdict. The reconciler clears the verdict the moment GitHub reports it again.
       // Likewise a key whose last lookup was UNKNOWN: re-enrollment waits for a positive GitHub answer.
       const verifiedAbsent = prStatus === null && (notFound.has(run.pr_key) || unverified.has(run.pr_key));
-      if ((prStatus === null && !verifiedAbsent) || partiallyEnrolled) {
+      if (githubAllowed && ((prStatus === null && !verifiedAbsent) || partiallyEnrolled)) {
         const parsed = parsePr(run.pr_key);
         if (parsed) {
           await submitPr(
@@ -6181,7 +6184,7 @@ export async function pollOnce(
     await reconcileMissingPrRows(data, token, { engine });
     await pollPromotion(data, engine, token);
   }
-  await pollFeatureDelivery(data, engine);
+  await pollFeatureDelivery(data, engine, { github });
   if (github) await pollGithubFollowUps(data, engine, token);
   await pollLineage(data);
   await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});

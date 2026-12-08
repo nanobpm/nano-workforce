@@ -221,6 +221,30 @@ test("pollFeatureDelivery: a converging run whose PR row is MISSING is re-enroll
   assertEquals(stores.feature_runs[0].delivery_label, "PR record missing");
 });
 
+test("pollFeatureDelivery: { github: false } withholds the GitHub-reading re-enroll edge (issue #1183)", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [
+    { feature_key: "o/r#6", status: "converging", pr_key: "o/r#404", auto_merge: 0, delivery_label: null },
+  ];
+  stores.pull_requests = [];
+  let created = 0;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async () => {
+      created++;
+      return { processInstanceKey: "pi-404" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(data, engine, { github: false });
+  assertEquals(created, 0, "no submitPr (GitHub metadata read) while GitHub passes are deferred");
+  assertEquals(stores.pull_requests.length, 0);
+  assertEquals(stores.feature_runs[0].status, "converging");
+
+  await pollFeatureDelivery(data, engine);
+  assertEquals(created, 1, "the next GitHub-enabled pass re-enrolls");
+});
+
 test("pollFeatureDelivery: the re-enroll keeps the run's human approval gate (issue #826)", async () => {
   const { data, stores } = memData();
   stores.feature_runs = [

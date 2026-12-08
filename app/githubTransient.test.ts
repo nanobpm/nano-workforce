@@ -117,7 +117,7 @@ test("budget: an unchanged GET is served from the ETag cache via a free 304", as
 
 test("budget: quota is recorded and polling stretches as the budget runs low", () => {
   resetGithubBudgetForTests();
-  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  let reset = Math.floor(NOW.getTime() / 1000) + 1800;
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String(reset) }), NOW);
   assertEquals(githubQuota().remaining, 4000);
   assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 60_000);
@@ -128,6 +128,8 @@ test("budget: quota is recorded and polling stretches as the budget runs low", (
   assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_805_000);
   // 27 loops polling once a minute: when the remaining budget can't cover them until the reset, the
   // paced interval must keep total spend within what's left.
+  // (A fresh window: within one window remaining never rises, so the refill rides a newer reset.)
+  reset += 1;
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "500", "x-ratelimit-reset": String(reset) }), NOW);
   // 27 PRs × 3 REST reads each = 81 charged requests per pass, MEASURED rather than assumed.
   beginGithubQuotaPass();
@@ -139,7 +141,25 @@ test("budget: quota is recorded and polling stretches as the budget runs low", (
   assert(passesUntilReset * 81 <= 419, `${passesUntilReset} passes × 81 overspend 419`);
   // When the remaining budget cannot fund one more pass, wait for the reset.
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "50", "x-ratelimit-reset": String(reset) }), NOW);
-  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_805_000);
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_806_000);
+  resetGithubBudgetForTests();
+});
+
+test("pools: out-of-order responses never restore exhausted capacity (stale higher count / older window ignored)", () => {
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
+  // A late response from earlier in the SAME window carries a higher count: must not un-exhaust.
+  recordGithubQuota(hdrs({ "x-ratelimit-remaining": "300", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(githubQuota().remaining, 0);
+  assertEquals(pollDelayForQuotas(60_000, githubQuotaPools(), NOW), 1_805_000);
+  // A response from an OLDER window is stale and ignored entirely.
+  recordGithubQuota(hdrs({ "x-ratelimit-remaining": "4999", "x-ratelimit-reset": String(reset - 3600) }), NOW);
+  assertEquals(githubQuota().remaining, 0);
+  assertEquals(githubQuota().resetAt?.getTime(), reset * 1000);
+  // A NEWER window (a real reset) does refill.
+  recordGithubQuota(hdrs({ "x-ratelimit-remaining": "4999", "x-ratelimit-reset": String(reset + 3600) }), NOW);
+  assertEquals(githubQuota().remaining, 4999);
   resetGithubBudgetForTests();
 });
 
@@ -243,9 +263,10 @@ test("pacing: a quota-required wait is NOT truncated by maxMs (cost 81, 50 left,
   recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "50", "x-ratelimit-reset": String(reset) }), NOW);
   endGithubQuotaPass();
   assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 3_605_000);
-  // Budget-safe interval above maxMs is honoured too: 2 passes affordable over 1h -> 30 min.
-  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "162", "x-ratelimit-reset": String(reset) }), NOW);
-  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_800_000);
+  // Budget-safe interval above maxMs is honoured too: 2 passes affordable over 1h -> 30 min. (A
+  // newer window: within one window remaining never rises — out-of-order guard.)
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "162", "x-ratelimit-reset": String(reset + 1) }), NOW);
+  assertEquals(pollDelayForQuota(60_000, githubQuota(), NOW), 1_800_500);
   resetGithubBudgetForTests();
 });
 
