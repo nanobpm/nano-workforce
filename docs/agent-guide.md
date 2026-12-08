@@ -265,7 +265,7 @@ forgotten (issue #1182, hub nanobpm/nano-bpm#2531).
 
   ```bash
   curl -s -H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET" "$NWF/app/api/intermittent-tests" \
-    | jq -r '.items[] | "\(.repo): \(.count // "LOOKUP FAILED: \(.error)")\(if .stale then " (stale)" else "" end)",
+    | jq -r '.items[] | "\(.repo): \(.count // "LOOKUP FAILED")\(if .stale then " (STALE)" else "" end)\(if .error then " — refresh error: \(.error)" else "" end)",
                         (.issues[] | "  #\(.number) \(.ageDays)d \(.title) \(.url)")'
   ```
 
