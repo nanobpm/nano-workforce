@@ -1,3 +1,9 @@
+## [0.244.0](https://github.com/nanobpm/nano-workforce/compare/v0.243.0...v0.244.0) (2026-12-08)
+
+### Features
+
+* **converge-gate:** back off and retry transient GitHub read failures instead of escalating ([#1184](https://github.com/nanobpm/nano-workforce/issues/1184)) ([b6ab2b6](https://github.com/nanobpm/nano-workforce/commit/b6ab2b6ac9f15cc752324747e85a1a031b02b37b)), closes [#1183](https://github.com/nanobpm/nano-workforce/issues/1183)
+
 ## [0.243.0](https://github.com/nanobpm/nano-workforce/compare/v0.242.6...v0.243.0) (2026-12-08)
 
 ### Features
