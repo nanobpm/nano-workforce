@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
-import { buildChartModel, renderChartSvg } from "../pages/velocity/mount.js";
+import { buildChartModel, mountVelocity, renderChartSvg, renderDailyTable } from "../pages/velocity/mount.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const MOUNT_JS = readFileSync(`${ROOT}pages/velocity/mount.js`, "utf8");
@@ -54,4 +54,44 @@ test("renderChartSvg draws one polyline with a point per day, busiest day highes
   const ys = [...svg.matchAll(/cy="([\d.]+)"/g)].map((m) => Number(m[1]));
   assert(ys[1] < ys[0], "the busier day plots higher (smaller y)");
   assert(svg.includes("<title>2026-12-02: 5 merged</title>"));
+});
+
+test("renderDailyTable exposes every day's count as an accessible table", () => {
+  const html = renderDailyTable(buildChartModel([
+    { day: "2026-12-01", merged: 1 },
+    { day: "2026-12-03", merged: 5 },
+  ]));
+  assert(html.includes("<caption>PRs merged per day</caption>"));
+  assert(html.includes('<th scope="row">2026-12-02</th><td>0</td>'));
+  assert(html.includes('<th scope="row">2026-12-03</th><td>5</td>'));
+});
+
+test("mountVelocity never overlaps polls and stops rendering after cleanup", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let calls = 0;
+  const releases: Array<() => void> = [];
+  const fakeFetch = () => {
+    calls++;
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return new Promise((resolve) => {
+      releases.push(() => {
+        inFlight--;
+        resolve({ ok: true, json: async () => ({ rows: [{ day: "2026-12-01", merged: calls }] }) });
+      });
+    });
+  };
+  const host = { innerHTML: "" };
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x" });
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(calls, 1, "no second poll while the first is still pending");
+  releases.shift()!();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(calls >= 2, "the next poll is scheduled once the first settles");
+  assertEquals(maxInFlight, 1);
+  stop();
+  releases.shift()!();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(!host.innerHTML.includes("2 merged"), "no render after cleanup");
 });

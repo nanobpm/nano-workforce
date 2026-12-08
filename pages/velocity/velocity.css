@@ -45,3 +45,17 @@
 .velocity-chart .pt {
   fill: #4ea1ff;
 }
+
+.velocity-table {
+  margin-top: 8px;
+}
+
+.velocity-table table {
+  border-collapse: collapse;
+}
+
+.velocity-table th,
+.velocity-table td {
+  padding: 2px 12px 2px 0;
+  text-align: left;
+}

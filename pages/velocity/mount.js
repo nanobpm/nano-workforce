@@ -99,24 +99,52 @@ export function renderChartSvg(series, size = {}) {
   return `<svg class="velocity-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="PRs merged per day">${parts.join("")}</svg>`;
 }
 
-/** Mount the polling chart into `host`. */
+/**
+ * The dense series → an accessible table of daily counts (the text alternative to the SVG, which is a
+ * single `role="img"` with no navigable per-point values). Pure.
+ * @param {Array<{ day: string, merged: number }>} series
+ */
+export function renderDailyTable(series) {
+  const rows = series.map((p) => `<tr><th scope="row">${esc(p.day)}</th><td>${esc(p.merged)}</td></tr>`).join("");
+  return `<details class="velocity-table"><summary>Daily counts</summary><table><caption>PRs merged per day</caption><thead><tr><th scope="col">Day</th><th scope="col">Merged</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+}
+
+/**
+ * Mount the polling chart into `host`. The next poll is scheduled only after the current refresh
+ * settles, so responses can never land out of order; nothing renders after the returned cleanup runs.
+ */
 export function mountVelocity(host, opts = {}) {
   const dataUrl = opts.dataUrl ?? DEFAULT_DATA_URL;
+  const fetchFn = opts.fetch ?? fetch;
+  const pollMs = opts.pollMs ?? POLL_MS;
+  let disposed = false;
+  let timer;
+  function render(html) {
+    if (!disposed) host.innerHTML = html;
+  }
   async function refresh() {
     try {
-      const res = await fetch(dataUrl);
+      const res = await fetchFn(dataUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const { rows } = await res.json();
       const series = buildChartModel(rows);
       const total = series.reduce((s, p) => s + p.merged, 0);
-      host.innerHTML = series.length
-        ? `<div class="velocity"><p class="muted">${series.length} day(s) · ${total} merged</p>${renderChartSvg(series)}</div>`
-        : '<div class="velocity"><p class="muted">No merges recorded yet.</p></div>';
+      render(
+        series.length
+          ? `<div class="velocity"><p class="muted">${series.length} day(s) · ${total} merged</p>${renderChartSvg(series)}${renderDailyTable(series)}</div>`
+          : '<div class="velocity"><p class="muted">No merges recorded yet.</p></div>',
+      );
     } catch (e) {
-      host.innerHTML = `<div class="velocity"><p class="err">Could not load velocity: ${esc(e?.message ?? e)}</p></div>`;
+      render(`<div class="velocity"><p class="err">Could not load velocity: ${esc(e?.message ?? e)}</p></div>`);
     }
   }
-  refresh();
-  const timer = setInterval(refresh, POLL_MS);
-  return () => clearInterval(timer);
+  async function loop() {
+    await refresh();
+    if (!disposed) timer = setTimeout(loop, pollMs);
+  }
+  loop();
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+  };
 }
