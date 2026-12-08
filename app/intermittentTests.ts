@@ -15,6 +15,9 @@ import { runGh, useGh } from "./github.ts";
 export const INTERMITTENT_TEST_LABEL = "intermittent-test";
 /** How long a successful per-repo read stays fresh before a refresh re-reads it. */
 export const INTERMITTENT_CACHE_TTL_MS = 10 * 60 * 1000;
+/** How long after a FAILED read before the repo is re-read (a rate-limited API must not be hit on
+ * every poll pass). */
+export const INTERMITTENT_RETRY_BACKOFF_MS = 2 * 60 * 1000;
 
 export type IntermittentIssue = {
   number: number;
@@ -144,12 +147,17 @@ interface CacheEntry {
   issues: RawIssue[] | null;
   fetchedAtMs: number | null;
   error: string | null;
+  /** When the latest read (successful or not) started; drives the failure backoff. */
+  lastAttemptMs: number;
 }
 
 const cache = new Map<string, CacheEntry>();
+/** One in-flight read per repo: concurrent callers (poller + requests) share it. */
+const inFlight = new Map<string, Promise<void>>();
 
 export function resetIntermittentCacheForTests(): void {
   cache.clear();
+  inFlight.clear();
 }
 
 export interface RefreshDeps {
@@ -157,25 +165,56 @@ export interface RefreshDeps {
   fetch?: (repo: string) => Promise<RawIssue[]>;
   repos?: string[];
   ttlMs?: number;
+  backoffMs?: number;
+  /** Only read repos that have no cache entry yet (the request path: serve the cache otherwise). */
+  onlyMissing?: boolean;
+}
+
+function due(e: CacheEntry | undefined, nowMs: number, ttl: number, backoff: number): boolean {
+  if (!e) return true;
+  if (e.error !== null) return nowMs - e.lastAttemptMs >= backoff;
+  return e.fetchedAtMs === null || nowMs - e.fetchedAtMs >= ttl;
 }
 
 /** Idempotent poller pass: re-read each watched repo whose cached data is older than the TTL (or
- * missing). A failed read keeps the earlier data and records the error; never throws. */
+ * missing); a failed repo is retried only after the backoff. Reads run in parallel and an in-flight
+ * read of a repo is shared, never duplicated. A failed read keeps the earlier data and records the
+ * error; never throws. */
 export async function refreshIntermittentTests(deps: RefreshDeps = {}): Promise<void> {
   const now = deps.now ?? Date.now;
   const fetcher = deps.fetch ?? fetchOpenIntermittentIssues;
   const ttl = deps.ttlMs ?? INTERMITTENT_CACHE_TTL_MS;
+  const backoff = deps.backoffMs ?? INTERMITTENT_RETRY_BACKOFF_MS;
+  const work: Promise<void>[] = [];
   for (const repo of deps.repos ?? watchedRepos()) {
-    const prev = cache.get(repo);
-    if (prev?.fetchedAtMs != null && prev.error === null && now() - prev.fetchedAtMs < ttl) continue;
-    try {
-      const issues = await fetcher(repo);
-      cache.set(repo, { issues, fetchedAtMs: now(), error: null });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      cache.set(repo, { issues: prev?.issues ?? null, fetchedAtMs: prev?.fetchedAtMs ?? null, error: msg });
+    const running = inFlight.get(repo);
+    if (running) {
+      work.push(running);
+      continue;
     }
+    const prev = cache.get(repo);
+    if (deps.onlyMissing ? prev !== undefined : !due(prev, now(), ttl, backoff)) continue;
+    const startedMs = now();
+    const p = (async () => {
+      try {
+        const issues = await fetcher(repo);
+        cache.set(repo, { issues, fetchedAtMs: now(), error: null, lastAttemptMs: startedMs });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        cache.set(repo, {
+          issues: prev?.issues ?? null,
+          fetchedAtMs: prev?.fetchedAtMs ?? null,
+          error: msg,
+          lastAttemptMs: startedMs,
+        });
+      } finally {
+        inFlight.delete(repo);
+      }
+    })();
+    inFlight.set(repo, p);
+    work.push(p);
   }
+  await Promise.all(work);
 }
 
 /** Build the per-repo report from the cache (repos never read yet report an error, not zero). */

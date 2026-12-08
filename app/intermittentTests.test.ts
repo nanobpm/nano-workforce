@@ -116,8 +116,60 @@ test("rate limit: keeps earlier data flagged stale with the error, and retries n
   await refreshIntermittentTests({ repos: ["o/r"], now: () => t, fetch: limited, ttlMs: 1000 });
   const [r] = intermittentReport(["o/r"], t, 1000);
   assertEquals([r.count, r.stale, r.error], [1, true, "API rate limit exceeded"]);
-  // An errored entry is retried even within the TTL, and recovery clears stale.
-  await refreshIntermittentTests({ repos: ["o/r"], now: () => t, fetch: async () => rows, ttlMs: 1000 });
+  // An errored entry is retried once the backoff has passed, and recovery clears stale.
+  t += 1000;
+  await refreshIntermittentTests({ repos: ["o/r"], now: () => t, fetch: async () => rows, ttlMs: 1000, backoffMs: 1000 });
   const [r2] = intermittentReport(["o/r"], t, 1000);
   assertEquals([r2.count, r2.stale, r2.error], [1, false, null]);
+});
+
+test("failed repo: not re-read within the backoff, re-read after it", async () => {
+  resetIntermittentCacheForTests();
+  let t = NOW;
+  let calls = 0;
+  const limited = async () => {
+    calls++;
+    throw new Error("API rate limit exceeded");
+  };
+  const opts = { repos: ["o/r"], fetch: limited, ttlMs: 1000, backoffMs: 5000 };
+  await refreshIntermittentTests({ ...opts, now: () => t });
+  t += 4999;
+  await refreshIntermittentTests({ ...opts, now: () => t });
+  assertEquals(calls, 1);
+  t += 1;
+  await refreshIntermittentTests({ ...opts, now: () => t });
+  assertEquals(calls, 2);
+});
+
+test("concurrent refreshes share one in-flight read per repo", async () => {
+  resetIntermittentCacheForTests();
+  let calls = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const fetch = async () => {
+    calls++;
+    await gate;
+    return [];
+  };
+  const a = refreshIntermittentTests({ repos: ["o/r"], now: () => NOW, fetch });
+  const b = refreshIntermittentTests({ repos: ["o/r"], now: () => NOW, fetch });
+  release();
+  await Promise.all([a, b]);
+  assertEquals(calls, 1);
+  assertEquals(intermittentReport(["o/r"], NOW)[0].count, 0);
+});
+
+test("onlyMissing (request path): reads an unread repo, never re-reads a cached or failed one", async () => {
+  resetIntermittentCacheForTests();
+  let calls = 0;
+  const fail = async () => {
+    calls++;
+    throw new Error("boom");
+  };
+  const opts = { repos: ["o/r"], fetch: fail, onlyMissing: true, backoffMs: 0, ttlMs: 0 };
+  await refreshIntermittentTests({ ...opts, now: () => NOW });
+  await refreshIntermittentTests({ ...opts, now: () => NOW + 10 * DAY });
+  assertEquals(calls, 1);
 });

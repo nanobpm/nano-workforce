@@ -269,7 +269,8 @@ forgotten (issue #1182, hub nanobpm/nano-bpm#2531).
                         (.issues[] | "  #\(.number) \(.ageDays)d \(.title) \(.url)")'
   ```
 
-  (or `d8ctl nwf intermittent-tests`). Each item carries `repo`, `count`, `issues[]` (`number`,
+  (or `d8ctl nwf intermittent-tests`, once a release with this endpoint is deployed and d8ctl has
+  refreshed its spec). Each item carries `repo`, `count`, `issues[]` (`number`,
   `title`, `url`, `labels`, `createdAt`, `ageDays`, `lastSeenRun` — the last Actions run link the
   watcher recorded in the issue, else null), `fetchedAt`, `stale` and `error`.
 - **Failures are reported, never a silent zero.** A repo whose lookup failed with no earlier data
