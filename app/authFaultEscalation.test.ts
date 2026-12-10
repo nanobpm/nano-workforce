@@ -12,13 +12,29 @@ test("isAuthFaultText recognises git/gh credential faults and nothing else", () 
   for (const t of [
     AUTH_Q,
     "remote: Authentication failed for 'https://github.com/o/r.git/'",
-    "fatal: could not read Password",
+    "git push: fatal: could not read Password for 'https://x-access-token@github.com'",
     "gh: To get started with GitHub CLI, please run:  gh auth login",
     "Please restore GitHub auth for this worker",
     "GitHub credentials are missing on this worker",
-    "Permission denied (publickey).",
+    "git@github.com: Permission denied (publickey).",
+    "gh: failed to read configuration: open /home/u/.config/gh/config.yml: permission denied",
+    "gh: failed to read configuration: open /home/u/.config/gh/config.yml: operation not permitted",
+    "GH_TOKEN is unset",
+    "GITHUB_TOKEN is missing",
   ]) assert(isAuthFaultText(t), t);
-  for (const t of ["Should I split the parser into two modules?", "Which base branch should this PR target?", "", null, 3]) {
+  for (const t of [
+    "Should I split the parser into two modules?",
+    "Which base branch should this PR target?",
+    // Credential failures of OTHER tools are genuine blockers the branch push does not clear.
+    "npm publish: Authentication failed for the private registry. Please configure NPM_TOKEN",
+    "deploy@prod.example: Permission denied (publickey).",
+    "terminal prompts disabled",
+    // A bare token-name mention is a design question, not a fault.
+    "Which secret should CI use: GH_TOKEN or GITHUB_TOKEN?",
+    "",
+    null,
+    3,
+  ]) {
     assert(!isAuthFaultText(t), String(t));
   }
 });
@@ -69,4 +85,15 @@ test("implement-cell: a false auth escalation reconciles (adopts the PR on the p
     "tok",
   );
   assertEquals(paged.reconciled, false, "no supervisor push → honour the escalation");
+});
+
+test("the delivery-cell push contract keeps brokered-gh guidance but makes committing conditional (issue #1193)", async () => {
+  const { renderPushContract, PUSH_CONTRACT_PROMPT, CODE_CHANGING_PROMPTS } = await import("./pushContract.ts");
+  const cell = renderPushContract();
+  assert(cell.includes("brokered `gh`"), "gh guidance applies to every role");
+  assert(cell.includes("If your task changes code"), "commit instruction is conditional");
+  assert(cell.includes("do NOT commit"), "a read-only role's no-commit rule takes precedence");
+  assert(!cell.includes("**Commit, don't push.**"), "no unconditional commit instruction");
+  assert(PUSH_CONTRACT_PROMPT.includes("**Commit, don't push.**"));
+  assert(!CODE_CHANGING_PROMPTS.includes("trial-merge.md"), "trial-merge is scratch-only");
 });

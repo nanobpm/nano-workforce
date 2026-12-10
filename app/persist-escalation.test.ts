@@ -262,6 +262,7 @@ test("an auth-fault escalation on a round the supervisor pushed is auto-resolved
   const { app, inserts } = fakeApp();
   const question = "git push failed: fatal: could not read Username for 'https://github.com'. Please restore GitHub auth for this worker.";
   const job = {
+    elementId: "persist-escalation",
     variables: {
       prKey: "o/r#1",
       round: 3,
@@ -278,4 +279,27 @@ test("an auth-fault escalation on a round the supervisor pushed is auto-resolved
   const out2 = await handler({ variables: { prKey: "o/r#1", round: 3, status: "needs_input", question } } as any, second.app as any);
   assertEquals((out2 as any).escalated, true);
   assertEquals(second.inserts.escalations.length, 1);
+});
+
+// Issue #1193 (scope): any OTHER raise site — e.g. a merge-loop failure forwarding a host `gh auth login`
+// error — can carry a STALE `io.nanobpm.agentResult` from an earlier fix-ci/rebase push. It must never
+// suppress: only the review loop's agent-verdict element reads the envelope as the round's own push.
+test("a stale supervisor push never suppresses an auth fault raised by a non-agent-verdict element (issue #1193)", async () => {
+  for (const elementId of ["merge-esc-attempt", "merge-esc-conflict", "persist-escalation-noprogress", undefined]) {
+    const { app, inserts } = fakeApp();
+    const job = {
+      elementId,
+      variables: {
+        prKey: "o/r#1",
+        round: 3,
+        status: "blocked",
+        question: "gh: To get started with GitHub CLI, please run:  gh auth login",
+        recordRound: false,
+        "io.nanobpm.agentResult": { pushed: true, headSha: "e5560b60c2" },
+      },
+    };
+    const out = await handler(job as any, app as any);
+    assertEquals((out as any).escalated, true, String(elementId));
+    assertEquals(inserts.escalations.length, 1, String(elementId));
+  }
 });

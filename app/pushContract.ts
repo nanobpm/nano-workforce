@@ -12,26 +12,44 @@
 export const PUSH_CONTRACT_BEGIN = "<!-- push-contract:begin -->";
 export const PUSH_CONTRACT_END = "<!-- push-contract:end -->";
 
-/** The paragraph body (markdown), without markers. */
-export const PUSH_CONTRACT_PROMPT = [
-  "## Git and GitHub access — commit, don't push (the supervisor pushes)",
-  "",
-  "Your commands run in a sandbox that does not expose GitHub credentials to you:",
-  "",
+const HEADING = "## Git and GitHub access — commit, don't push (the supervisor pushes)";
+const SANDBOX = "Your commands run in a sandbox that does not expose GitHub credentials to you:";
+
+/** The commit half — only for a role that changes code. */
+const COMMIT_BULLET = [
   "- **Commit, don't push.** The supervisor commits nothing for you — `git commit -s` your work yourself —",
   "  but it **pushes your branch after the round**. Where these instructions say \"push\", a commit on your",
   "  branch is enough; if you do try `git push` and it fails with an auth error (`could not read Username`,",
   "  `Authentication failed`, …), that is expected — carry on, your commit will be pushed for you.",
+];
+
+/** The same commit half, CONDITIONAL — for a compiled delivery-graph cell whose role (code-changing or
+ *  read-only) the runner cannot know: a read-only role's own "never commit" instruction wins. */
+const CONDITIONAL_COMMIT_BULLET = [
+  "- **If your task changes code: commit, don't push.** `git commit -s` your work yourself; the supervisor",
+  "  **pushes your branch after the round**, so a failed `git push` auth error is expected — carry on. If",
+  "  your instructions say not to commit (a read-only/review role), do NOT commit — they take precedence.",
+];
+
+/** The brokered-gh half — applies to EVERY role, read-only included. */
+const GH_BULLETS = [
   "- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A",
   "  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.",
   "- **Never escalate to \"restore GitHub auth\" / \"fix credentials for this worker\".** A missing",
   "  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.",
-].join("\n");
+];
+
+/** The paragraph body (markdown), without markers — the code-changing form. */
+export const PUSH_CONTRACT_PROMPT = [HEADING, "", SANDBOX, "", ...COMMIT_BULLET, ...GH_BULLETS].join("\n");
+
+/** The role-agnostic form appended to compiled delivery-graph agent cells. */
+export const PUSH_CONTRACT_PROMPT_CONDITIONAL = [HEADING, "", SANDBOX, "", ...CONDITIONAL_COMMIT_BULLET, ...GH_BULLETS].join("\n");
 
 /** The ONLY hand-authored prompts that change code (and so commit). Read-only roles (adversarial-review,
  *  plan-review, triage, conformance, …) are told never to commit; giving them the "commit your work"
- *  contract would contradict that and invite commits the supervisor then pushes onto the PR branch. */
-export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md", "trial-merge.md"];
+ *  contract would contradict that and invite commits the supervisor then pushes onto the PR branch.
+ *  `trial-merge.md` is excluded too: it is a scratch-only integration check ("Never push"). */
+export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md"];
 
 /** Remove any marked block (and the blank line before it). Idempotent. */
 export function withoutPushContract(md: string): string {
@@ -64,7 +82,8 @@ export function withPushContract(md: string): string {
 }
 
 /** The paragraph as a trailing `appendPrompt` section for a compiled delivery-graph agent cell — the
- *  cell is prompt-less (no linkedResource), so the runner appends it at seed time. */
+ *  cell is prompt-less (no linkedResource), so the runner appends it at seed time. The runner cannot tell
+ *  a read-only cell from a code-changing one, so it gets the CONDITIONAL commit bullet. */
 export function renderPushContract(): string {
-  return `\n\n---\n\n${PUSH_CONTRACT_PROMPT}\n`;
+  return `\n\n---\n\n${PUSH_CONTRACT_PROMPT_CONDITIONAL}\n`;
 }

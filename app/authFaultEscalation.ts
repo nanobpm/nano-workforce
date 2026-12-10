@@ -19,16 +19,22 @@
 /** Phrases git / gh / the agent use when GitHub credentials are unavailable to the agent's command.
  *  Matched case-insensitively against the escalation question (and summary). */
 export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
-  /could not read username/i,
-  /could not read password/i,
-  /authentication failed/i,
-  /terminal prompts disabled/i,
-  /permission denied \(publickey\)/i,
-  /gh auth login/i,
-  /not logged in(?:to| to)? (?:any )?(?:github|gh)/i,
+  // Every pattern is SCOPED to git/GitHub: a generic credential failure of another tool (an npm registry,
+  // a cloud CLI) is a genuine blocker the supervisor's branch push does not clear, so it must still page.
+  /could not read (?:username|password) for '?https?:\/\/(?:[^/\s']*@)?github\.com/i,
+  /(?:git(?:hub)?|\bgh)\b[^\n]{0,60}could not read (?:username|password)\b/i,
+  /authentication failed for '?https?:\/\/(?:[^/\s']*@)?github\.com/i,
+  /(?:git(?:hub)?|\bgh)\b[^\n]{0,60}authentication failed\b/i,
+  /git@github\.com: permission denied \(publickey\)/i,
+  /\bgh auth login\b/i,
+  /not logged in(?:to| to)? (?:any )?(?:github|gh)\b/i,
+  // gh in the sandbox cannot read its config dir (c8ctl-plugin-nano#433): both the EACCES and EPERM forms.
+  /\bgh: failed to read configuration\b[^\n]{0,120}(?:permission denied|operation not permitted)/i,
+  /\.config\/gh\b[^\n]{0,80}(?:permission denied|operation not permitted)/i,
   /(?:restore|fix|missing|no|lost|broken|configure|re-?authenticate)\b[^.\n]{0,40}\b(?:github|gh|git)\b[^.\n]{0,20}\b(?:auth|authentication|credentials?|token)/i,
   /(?:github|gh|git)\b[^.\n]{0,20}\b(?:auth|authentication|credentials?|token)\b[^.\n]{0,30}\b(?:missing|unavailable|failed|broken|denied|expired|not (?:available|configured))/i,
-  /gh_token|github_token[^.\n]{0,30}(?:unset|missing|empty|not set)/i,
+  // Both token names share the fault qualifier — a bare mention ("GH_TOKEN or GITHUB_TOKEN?") is not a fault.
+  /\b(?:gh_token|github_token)\b[^.\n]{0,30}\b(?:unset|missing|empty|not set)\b/i,
 ];
 
 /** True iff `text` reads as a GitHub credential/auth fault. */

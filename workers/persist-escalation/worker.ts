@@ -40,6 +40,8 @@ function nonBlank(v: unknown): string | undefined {
 }
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
+/** The convergence-loop element that escalates the review round's OWN verdict (issue #1193 scope). */
+export const AGENT_VERDICT_ELEMENT = "persist-escalation";
 function transcriptOf(vars: Record<string, unknown>): string | null {
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const env = vars[AGENT_RESULT_KEY] as { output?: unknown } | undefined;
@@ -97,8 +99,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
     kind: "review-round",
     status: rawStatus,
     question,
-    // Issue #1193: an auth-fault question on a round the supervisor already pushed is not escalated.
-    supervisorPushed: slaQuestion === undefined && supervisorPush(job.variables).pushed,
+    // Issue #1193: an auth-fault question on a round the supervisor already pushed is not escalated —
+    // but ONLY on the review loop's agent-verdict escalation, where `io.nanobpm.agentResult` is the
+    // just-finished round's own push. Every other raise site (merge-loop failures, no-progress, max
+    // rounds, …) may carry a STALE envelope from an earlier agent job, so it never suppresses.
+    supervisorPushed: slaQuestion === undefined && job.elementId === AGENT_VERDICT_ELEMENT && supervisorPush(job.variables).pushed,
   });
   if (disposition !== "decision-required" || question === undefined) {
     return { escalationId: null, escalated: false, agentSlaJobType: null };
