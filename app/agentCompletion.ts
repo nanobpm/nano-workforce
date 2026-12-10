@@ -659,18 +659,46 @@ export interface AgentCompleteResult {
  *  changes the outcome — the task lives in exactly that instance — and a miss still fails open (the
  *  one-off human/agent doors, which hold only a bare key, omit it and keep the engine-wide scan). */
 async function resolveEscalationTask(
+  data: DataLayer,
   engine: EngineClient,
   userTaskKey: string,
   allowed: ReadonlySet<string> = ESCALATION_TASK_ELEMENTS,
   processInstanceKey?: string,
 ): Promise<{ ok: true; elementId: string; processInstanceKey: string | null } | { ok: false; reason: string }> {
-  const open = await (processInstanceKey ? engine.openUserTasks({ processInstanceKey }) : engine.openUserTasks());
-  const match = open.find((t) => t.userTaskKey === userTaskKey);
+  // Issue #1194: an UNFILTERED `openUserTasks()` returns only the engine's first search page (100), so
+  // on an engine carrying >100 unrelated open user tasks a newer escalation is never found and a bare-key
+  // door 404s. Never rely on the unscoped scan when the owning instance is knowable: a bare-key caller's
+  // task is resolved through the poller's `user_tasks` read model, whose `process_key` is the task's own
+  // process instance — so the scan is instance-scoped (bounded, one page is plenty). The global scan is
+  // only the last-resort fallback for a task the read model has not projected yet.
+  const scopes: string[] = [];
+  const explicit = processInstanceKey?.trim();
+  if (explicit) scopes.push(explicit);
+  else {
+    const projected = (await projectedTaskInstance(data, userTaskKey))?.trim();
+    if (projected) scopes.push(projected);
+  }
+  let match: Awaited<ReturnType<EngineClient["openUserTasks"]>>[number] | undefined;
+  for (const pik of scopes) {
+    match = (await engine.openUserTasks({ processInstanceKey: pik })).find((t) => t.userTaskKey === userTaskKey);
+    if (match) break;
+  }
+  if (!match && !explicit) match = (await engine.openUserTasks()).find((t) => t.userTaskKey === userTaskKey);
   if (!match) return { ok: false, reason: "no open completable task" };
   if (!match.elementId || !isCompletableElement(match.elementId, allowed)) {
     return { ok: false, reason: "not a completable task" };
   }
   return { ok: true, elementId: match.elementId, processInstanceKey: match.processInstanceKey ?? null };
+}
+
+/** The owning process instance the poller projected for a user task (`user_tasks.process_key`), or
+ *  undefined when the task is not projected (or the read model is unavailable — fail open to the scan). */
+async function projectedTaskInstance(data: DataLayer, userTaskKey: string): Promise<string | null | undefined> {
+  try {
+    return (await userTasks(data).get(userTaskKey))?.process_key;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether an open task's `elementId` is completable through the given `allowed` surface. Exact-set
@@ -728,7 +756,7 @@ export async function completeEscalationAsAgent(
   // claimed tasks in one pass, so an unfiltered global scan each is O(N²) REST load (issue #889 review);
   // the instance filter makes it O(N) and never changes the outcome (the task lives in exactly that
   // instance). A bare-key caller (a one-off human/agent door) omits it and keeps the engine-wide scan.
-  const resolved = await resolveEscalationTask(engine, userTaskKey, ESCALATION_TASK_ELEMENTS, input.processInstanceKey ?? undefined);
+  const resolved = await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, input.processInstanceKey ?? undefined);
   if (!resolved.ok) return resolved;
   const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId);
   if (humanOnly) return { ok: false, reason: humanOnly };
@@ -763,7 +791,7 @@ export async function completeEscalationAsHuman(
   const operatorId = input.operatorId.trim();
   if (!operatorId) return { ok: false, reason: "operatorId is required" };
 
-  const resolved = await resolveEscalationTask(engine, userTaskKey, HUMAN_COMPLETABLE_ELEMENTS, input.processInstanceKey?.trim() || undefined);
+  const resolved = await resolveEscalationTask(data, engine, userTaskKey, HUMAN_COMPLETABLE_ELEMENTS, input.processInstanceKey?.trim() || undefined);
   if (!resolved.ok) return resolved;
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
@@ -807,7 +835,7 @@ export async function completeEscalationAutoApplied(
   const actorId = input.actor.id.trim();
   if (!actorId) return { ok: false, reason: "actor id is required" };
 
-  const resolved = await resolveEscalationTask(engine, userTaskKey, HUMAN_COMPLETABLE_ELEMENTS, input.processInstanceKey?.trim() || undefined);
+  const resolved = await resolveEscalationTask(data, engine, userTaskKey, HUMAN_COMPLETABLE_ELEMENTS, input.processInstanceKey?.trim() || undefined);
   if (!resolved.ok) return resolved;
   const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId, input.question);
   if (humanOnly) return { ok: false, reason: humanOnly };
