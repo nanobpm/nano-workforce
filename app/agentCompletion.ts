@@ -656,8 +656,10 @@ export interface AgentCompleteResult {
  *  every open user task engine-wide. The auto-apply resume runs this once per already-adjudicated PR in
  *  a single poll pass, so an unfiltered global scan there is O(N²) work/REST load across the fleet
  *  (Copilot review of #806); a `processInstanceKey`-filtered scan makes it O(N). The filter never
- *  changes the outcome — the task lives in exactly that instance — and a miss still fails open (the
- *  one-off human/agent doors, which hold only a bare key, omit it and keep the engine-wide scan). */
+ *  changes the outcome — the task lives in exactly that instance. Resolution is three-tiered (#1194):
+ *  (1) an explicit `processInstanceKey` scopes the scan, and a miss there is final (no fallback);
+ *  (2) a bare-key caller is scoped via the projected `user_tasks.process_key`; (3) only when the task
+ *  is not projected does it fall back to the last-resort engine-wide scan. */
 async function resolveEscalationTask(
   data: DataLayer,
   engine: EngineClient,
@@ -755,7 +757,8 @@ export async function completeEscalationAsAgent(
   // instance instead of an engine-wide `openUserTasks()` per decision. A record tick finalises MANY
   // claimed tasks in one pass, so an unfiltered global scan each is O(N²) REST load (issue #889 review);
   // the instance filter makes it O(N) and never changes the outcome (the task lives in exactly that
-  // instance). A bare-key caller (a one-off human/agent door) omits it and keeps the engine-wide scan.
+  // instance). A bare-key caller omits it and is scoped via the projected `user_tasks.process_key`,
+  // falling back to the engine-wide scan only when the task is not projected (#1194).
   const resolved = await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, input.processInstanceKey ?? undefined);
   if (!resolved.ok) return resolved;
   const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId);
