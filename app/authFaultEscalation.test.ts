@@ -23,9 +23,11 @@ test("isAuthFaultText recognises git/gh credential faults and nothing else", () 
   }
 });
 
-test("supervisorPush reads only a literal pushed:true (envelope first, then top-level)", () => {
+test("supervisorPush reads only a literal pushed:true from the supervisor envelope only", () => {
   assertEquals(supervisorPush({ "io.nanobpm.agentResult": { pushed: true, headSha: "abc" } }), { pushed: true, head: "abc" });
-  assertEquals(supervisorPush({ pushed: true, headSha: "def" }), { pushed: true, head: "def" });
+  // An agent-claimed / stale top-level pushed:true must NOT count — that escalation still pages a human.
+  assertEquals(supervisorPush({ pushed: true, headSha: "def" }), { pushed: false, head: null });
+  assertEquals(supervisorPush({ pushed: true, "io.nanobpm.agentResult": { pushed: false } }), { pushed: false, head: null });
   assertEquals(supervisorPush({ pushed: "true" }), { pushed: false, head: null });
   assertEquals(supervisorPush({ "io.nanobpm.agentResult": { pushed: false, headSha: "abc" } }), { pushed: false, head: null });
   assertEquals(supervisorPush(undefined), { pushed: false, head: null });

@@ -60,13 +60,15 @@ function firstSha(obj: unknown): string | null {
   return null;
 }
 
-/** Read the supervisor's push outcome from a job's variables: the reserved harness envelope
- *  (`io.nanobpm.agentResult.pushed`) first, then the propagated top-level `pushed` result variable.
- *  Only a literal `true` counts — absent/false/"true"-string never does (fail closed: page a human). */
+/** Read the supervisor's push outcome from a job's variables — ONLY the supervisor-owned harness envelope
+ *  (`io.nanobpm.agentResult.pushed`). The top-level `pushed` variable is NOT consulted: it is the agent's
+ *  own self-reported result field, and process-scoped, so a stale `pushed:true` from an earlier round (or
+ *  an agent's claim) would otherwise auto-resolve a genuine auth failure (fail open). Only a literal
+ *  `true` counts — absent/false/"true"-string never does (fail closed: page a human). */
 export function supervisorPush(vars: Record<string, unknown> | null | undefined): SupervisorPush {
   const env = vars?.[AGENT_RESULT_KEY];
-  const pushed = field(env, "pushed") === true || vars?.pushed === true;
-  return { pushed, head: pushed ? (firstSha(env) ?? firstSha(vars)) : null };
+  const pushed = field(env, "pushed") === true;
+  return { pushed, head: pushed ? firstSha(env) : null };
 }
 
 /** The canonical predicate: an escalation whose QUESTION is a GitHub auth fault, raised on a job whose

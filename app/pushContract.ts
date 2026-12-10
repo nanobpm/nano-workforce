@@ -1,7 +1,7 @@
 // The ONE shared "commit, don't push" prompt paragraph (issue #1193). nano-coder's sandbox hides host
 // credentials from agent commands (nanobpm/nano-coder#339), so an agent's own `git push` / un-brokered
 // `gh` fails — and agents escalated "restore GitHub auth" although the supervisor pushes their branch
-// after the round. Every agent round type (feature, review-round, adversarial-review, fix-ci, …) states
+// after the round. Every CODE-CHANGING round type (see CODE_CHANGING_PROMPTS; read-only roles excluded) states
 // the contract explicitly: the hand-authored `resources/prompts/*.md` get it materialised between the
 // PUSH_CONTRACT markers by `npm run sync:prompt-fragments` (drift-guarded by
 // scripts/sync-prompt-fragments.test.ts), and compiled delivery-graph agent cells get it appended to
@@ -27,6 +27,26 @@ export const PUSH_CONTRACT_PROMPT = [
   "- **Never escalate to \"restore GitHub auth\" / \"fix credentials for this worker\".** A missing",
   "  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.",
 ].join("\n");
+
+/** The ONLY hand-authored prompts that change code (and so commit). Read-only roles (adversarial-review,
+ *  plan-review, triage, conformance, …) are told never to commit; giving them the "commit your work"
+ *  contract would contradict that and invite commits the supervisor then pushes onto the PR branch. */
+export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md", "trial-merge.md"];
+
+/** Remove any marked block (and the blank line before it). Idempotent. */
+export function withoutPushContract(md: string): string {
+  const b = md.indexOf(PUSH_CONTRACT_BEGIN);
+  const e = md.indexOf(PUSH_CONTRACT_END);
+  if (b < 0 || e <= b) return md;
+  const before = md.slice(0, b).replace(/\s*$/, "");
+  const after = md.slice(e + PUSH_CONTRACT_END.length).replace(/^\s*/, "");
+  return after === "" ? `${before}\n` : `${before}\n\n${after}`;
+}
+
+/** Apply the contract per the allow-list: materialise it into a code-changing prompt, strip it elsewhere. */
+export function applyPushContract(name: string, md: string): string {
+  return CODE_CHANGING_PROMPTS.includes(name) ? withPushContract(md) : withoutPushContract(md);
+}
 
 /** The marked block as materialised into a prompt file. */
 export function pushContractBlock(): string {

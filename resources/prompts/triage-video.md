@@ -90,18 +90,3 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
-
-<!-- push-contract:begin -->
-## Git and GitHub access — commit, don't push (the supervisor pushes)
-
-Your commands run in a sandbox that does not expose GitHub credentials to you:
-
-- **Commit, don't push.** The supervisor commits nothing for you — `git commit -s` your work yourself —
-  but it **pushes your branch after the round**. Where these instructions say "push", a commit on your
-  branch is enough; if you do try `git push` and it fails with an auth error (`could not read Username`,
-  `Authentication failed`, …), that is expected — carry on, your commit will be pushed for you.
-- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A
-  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.
-- **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
-  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
-<!-- push-contract:end -->

@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { FRICTION_NOTES_BEGIN, frictionNotesBlock, withFrictionNotes } from "../app/frictionNotes.ts";
-import { PUSH_CONTRACT_BEGIN, pushContractBlock, withPushContract } from "../app/pushContract.ts";
+import { applyPushContract, CODE_CHANGING_PROMPTS, PUSH_CONTRACT_BEGIN, pushContractBlock, withPushContract, withoutPushContract } from "../app/pushContract.ts";
 import { PROMPTS_DIR, staleFragmentFiles } from "./sync-prompt-fragments.ts";
 
 test("every resources/prompts/*.md carries the canonical friction-notes block exactly once", () => {
@@ -24,9 +24,16 @@ test("withFrictionNotes appends once, then replaces in place (idempotent)", () =
   assertEquals(withFrictionNotes(stale), once);
 });
 
-// Issue #1193: every agent prompt (all round types) states the commit-don't-push / brokered-gh contract.
-test("every resources/prompts/*.md carries the canonical push-contract block exactly once", () => {
-  for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"))) {
+// Issue #1193: every CODE-CHANGING prompt states the commit-don't-push / brokered-gh contract; read-only
+// roles must NOT carry it (it says "commit your work", contradicting "you do not edit, commit, push").
+test("only the allow-listed code-changing prompts carry the push-contract block", () => {
+  const names = readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"));
+  for (const name of CODE_CHANGING_PROMPTS) assert(names.includes(name), `allow-listed prompt ${name} exists`);
+  for (const name of names.filter((n) => !CODE_CHANGING_PROMPTS.includes(n))) {
+    const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
+    assert(!md.includes(PUSH_CONTRACT_BEGIN), `read-only prompt ${name} must not carry the push contract`);
+  }
+  for (const name of CODE_CHANGING_PROMPTS) {
     const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
     assertEquals(md.split(PUSH_CONTRACT_BEGIN).length - 1, 1, name);
     assert(md.includes(pushContractBlock()), name);
@@ -41,4 +48,13 @@ test("withPushContract appends once, then replaces in place (idempotent)", () =>
   assert(once.endsWith(`${pushContractBlock()}\n`));
   assertEquals(withPushContract(once), once);
   assertEquals(withPushContract(once.replace("Commit, don't push.", "OLD")), once);
+});
+
+test("applyPushContract strips the block from a read-only prompt (idempotent, round-trips)", () => {
+  const base = "# P\n\nbody\n";
+  const withBlock = withPushContract(base);
+  assertEquals(withoutPushContract(withBlock), base);
+  assertEquals(applyPushContract("adversarial-review.md", withBlock), base);
+  assertEquals(applyPushContract("adversarial-review.md", base), base);
+  assertEquals(applyPushContract("feature.md", base), withBlock);
 });
