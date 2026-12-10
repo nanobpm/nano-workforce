@@ -19,6 +19,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
+import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
@@ -92,7 +93,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // gateway already routes blank-question rounds back into the durable review wait, so this is
   // defence-in-depth, not the primary guard.
   const question = slaQuestion ?? nonBlank(job.variables.question);
-  const disposition = classifyEscalation({ kind: "review-round", status: rawStatus, question });
+  const disposition = classifyEscalation({
+    kind: "review-round",
+    status: rawStatus,
+    question,
+    // Issue #1193: an auth-fault question on a round the supervisor already pushed is not escalated.
+    supervisorPushed: slaQuestion === undefined && supervisorPush(job.variables).pushed,
+  });
   if (disposition !== "decision-required" || question === undefined) {
     return { escalationId: null, escalated: false, agentSlaJobType: null };
   }

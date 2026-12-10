@@ -255,3 +255,27 @@ test("a control-flow arm with a blank question opens nothing so gw-escalated re-
   assertEquals(inserts.escalations.length, 0, "no dead escalation is fabricated");
   assertEquals(updates.pull_requests?.length ?? 0, 0, "the PR is never flipped to escalated");
 });
+
+// Issue #1193: a sandboxed agent whose own `git push` failed escalates "restore GitHub auth", but the
+// supervisor already pushed the round's commit — that escalation is false and must not page a human.
+test("an auth-fault escalation on a round the supervisor pushed is auto-resolved, not surfaced (issue #1193)", async () => {
+  const { app, inserts } = fakeApp();
+  const question = "git push failed: fatal: could not read Username for 'https://github.com'. Please restore GitHub auth for this worker.";
+  const job = {
+    variables: {
+      prKey: "o/r#1",
+      round: 3,
+      status: "needs_input",
+      question,
+      "io.nanobpm.agentResult": { pushed: true, headSha: "e5560b60c2" },
+    },
+  };
+  const out = await handler(job as any, app as any);
+  assertEquals((out as any).escalated, false, "re-enters the review loop instead of paging");
+  assertEquals(inserts.escalations.length, 0, "no escalation row opened");
+  // Without a successful supervisor push the same question is a real escalation (fail closed).
+  const second = fakeApp();
+  const out2 = await handler({ variables: { prKey: "o/r#1", round: 3, status: "needs_input", question } } as any, second.app as any);
+  assertEquals((out2 as any).escalated, true);
+  assertEquals(second.inserts.escalations.length, 1);
+});

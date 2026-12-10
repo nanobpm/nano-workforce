@@ -22,6 +22,7 @@
 // mid-implementation, or ended without a result), it opens a DRAFT PR from the branch and adopts it —
 // never re-running the implementation (auto-retry) or escalating already-delivered work.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
 import { type ReconcileImplementResult, reconcileImplement } from "../../app/implementReconcile.ts";
@@ -74,6 +75,8 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
       summary: job.variables.summary,
       retried: job.variables.implementRetried,
       branch: resolveReportedBranch(job.variables),
+      // Issue #1193: a false "restore GitHub auth" escalation (supervisor pushed) reconciles, not pages.
+      supervisorPushed: supervisorPush(job.variables).pushed,
     },
     listPrsForHead,
     process.env.GITHUB_TOKEN ?? "",

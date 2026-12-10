@@ -1,0 +1,77 @@
+// False "restore GitHub auth" escalations (issue #1193) — the ONE canonical detector.
+//
+// nano-coder's sandbox hides host credentials (`~/.config/gh`, git credential helpers) from agent
+// commands (nanobpm/nano-coder#339). An agent that runs `git push` (or an un-brokered `gh`) therefore
+// sees "could not read Username" / "Authentication failed" and escalates "restore GitHub auth for this
+// worker" — yet the SUPERVISOR pushes the agent's branch after the round, so the commit is already on
+// the remote and the escalation is false (user task 1318212 on nanobpm/nano-bpm#2835: the supervisor
+// had already pushed e5560b60c2). Every raise site asks THIS module whether an escalation is such a
+// false auth fault, so the rule can never drift between the review loop and the implement cell:
+//
+//   • the review loop (`classifyEscalation`, app/escalationTaxonomy.ts) reclassifies it `transient`, so
+//     `pr.persist-escalation` opens nothing and the loop re-enters its review wait on the pushed head;
+//   • the implement cell (`shouldReconcileImplement`, app/implementReconcile.ts) reconciles it against
+//     the remote — adopting the PR on the pushed branch, or opening one from it — instead of paging.
+//
+// The agent-facing half of the contract (commit, don't push; brokered `gh`) is the ONE prompt fragment
+// in app/pushContract.ts.
+
+/** Phrases git / gh / the agent use when GitHub credentials are unavailable to the agent's command.
+ *  Matched case-insensitively against the escalation question (and summary). */
+export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
+  /could not read username/i,
+  /could not read password/i,
+  /authentication failed/i,
+  /terminal prompts disabled/i,
+  /permission denied \(publickey\)/i,
+  /gh auth login/i,
+  /not logged in(?:to| to)? (?:any )?(?:github|gh)/i,
+  /(?:restore|fix|missing|no|lost|broken|configure|re-?authenticate)\b[^.\n]{0,40}\b(?:github|gh|git)\b[^.\n]{0,20}\b(?:auth|authentication|credentials?|token)/i,
+  /(?:github|gh|git)\b[^.\n]{0,20}\b(?:auth|authentication|credentials?|token)\b[^.\n]{0,30}\b(?:missing|unavailable|failed|broken|denied|expired|not (?:available|configured))/i,
+  /gh_token|github_token[^.\n]{0,30}(?:unset|missing|empty|not set)/i,
+];
+
+/** True iff `text` reads as a GitHub credential/auth fault. */
+export function isAuthFaultText(text: unknown): boolean {
+  return typeof text === "string" && AUTH_FAULT_PATTERNS.some((re) => re.test(text));
+}
+
+/** What the supervisor reported about its post-round push. */
+export interface SupervisorPush {
+  /** True only when the job result says the supervisor's push SUCCEEDED (`pushed: true`). */
+  pushed: boolean;
+  /** The pushed head SHA, when reported. */
+  head: string | null;
+}
+
+const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
+const HEAD_KEYS = ["pushedHead", "headSha", "commitSha", "head"] as const;
+
+function field(obj: unknown, key: string): unknown {
+  if (obj !== null && typeof obj === "object" && key in obj) return Object.getOwnPropertyDescriptor(obj, key)?.value;
+  return undefined;
+}
+
+function firstSha(obj: unknown): string | null {
+  for (const k of HEAD_KEYS) {
+    const v = field(obj, k);
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return null;
+}
+
+/** Read the supervisor's push outcome from a job's variables: the reserved harness envelope
+ *  (`io.nanobpm.agentResult.pushed`) first, then the propagated top-level `pushed` result variable.
+ *  Only a literal `true` counts — absent/false/"true"-string never does (fail closed: page a human). */
+export function supervisorPush(vars: Record<string, unknown> | null | undefined): SupervisorPush {
+  const env = vars?.[AGENT_RESULT_KEY];
+  const pushed = field(env, "pushed") === true || vars?.pushed === true;
+  return { pushed, head: pushed ? (firstSha(env) ?? firstSha(vars)) : null };
+}
+
+/** The canonical predicate: an escalation whose QUESTION is a GitHub auth fault, raised on a job whose
+ *  supervisor push SUCCEEDED, is a FALSE escalation — the work is already on the remote. Only the
+ *  question is matched (never the summary), so a slice that merely implements auth code is not caught. */
+export function isFalseAuthEscalation(input: { question?: unknown; supervisorPushed?: boolean }): boolean {
+  return input.supervisorPushed === true && isAuthFaultText(input.question);
+}
