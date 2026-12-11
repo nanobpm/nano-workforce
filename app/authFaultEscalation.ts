@@ -127,15 +127,28 @@ function carriesIndependentAsk(clause: string): boolean {
   let rest = clause;
   for (const re of AUTH_FAULT_PATTERNS) rest = rest.replace(new RegExp(re.source, `${re.flags.replace("g", "")}g`), " ");
   if (DECISION_CUE.test(rest) || FOREIGN_CREDENTIAL_CUE.test(rest)) return true;
+  // An independent request or question BEFORE or AFTER the auth span ("Approve the schema migration once I
+  // restore GitHub auth.", "Restore GitHub auth: May I delete the audit log?") vetoes unless every word left
+  // over is credential filler — an action verb or a "?" with any content word is a separate ask.
+  if ((rest.includes("?") || ACTION_VERB_CUE.test(rest)) && hasContentWord(rest)) return true;
   // A polite ask ("please", "can you") or a need ("is required", "I need") is exempt only when it frames the auth span itself: every other word
   // left over must be filler ("Can you restore GitHub auth for this worker?"). Any content word ("…please
   // approve the schema migration") is an independent request and pages.
   if (!POLITE_REQUEST_CUE.test(rest) && !NEED_CUE.test(rest)) return false;
+  return hasContentWord(rest);
+}
+
+/** True iff `rest` (an auth clause with its auth span stripped) has any word beyond polite/credential filler. */
+function hasContentWord(rest: string): boolean {
   return rest
     .replace(POLITE_REQUEST_CUE_G, " ")
     .split(/[^a-z']+/i)
     .some((w) => w !== "" && !AUTH_FILLER.has(w.toLowerCase()));
 }
+
+/** An action verb ANYWHERE in the stripped remainder (unanchored half of {@link REQUEST_CUE}). */
+const ACTION_VERB_CUE =
+  /\b(?:add|grant|give|supply|share|send|install|enable|create|rotate|update|issue|generate|approve|confirm|review|merge|run|delete|remove|change|rename|bump|migrate|accept|reject|deploy|drop|may|let)\b/i;
 
 /** A coordinated clause that continues the SAME credential request without repeating "GitHub" ("…restore
  *  GitHub auth or fix credentials for this worker?"). Only reached when the whole text already matched a

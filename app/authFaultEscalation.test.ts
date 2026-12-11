@@ -192,3 +192,16 @@ test("gh CLI login diagnostic and full 'authentication' wording are auth-only fa
   assert(!isFalseAuthEscalation({ question: "please run: gh auth login, and approve the schema migration", supervisorPushed: true }));
   assert(!isFalseAuthEscalation({ question: "Please run the migration then gh auth login", supervisorPushed: true }));
 });
+
+test("an independent request BEFORE or AFTER the auth span pages (review r4882166925)", () => {
+  for (const q of [
+    "Approve the schema migration once I restore GitHub auth.",
+    "Restore GitHub auth: May I delete the audit log?",
+    "Restore GitHub auth, then merge the release branch.",
+    "Once I fix GitHub auth, deploy to production?",
+  ]) {
+    assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
+  assert(isFalseAuthEscalation({ question: "Restore GitHub auth for this worker.", supervisorPushed: true }));
+  assert(isFalseAuthEscalation({ question: "Can you restore GitHub auth for this worker?", supervisorPushed: true }));
+});
