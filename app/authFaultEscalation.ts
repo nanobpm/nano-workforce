@@ -21,9 +21,9 @@
 export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
   // Every pattern is SCOPED to git/GitHub: a generic credential failure of another tool (an npm registry,
   // a cloud CLI) is a genuine blocker the supervisor's branch push does not clear, so it must still page.
-  /could not read (?:username|password) for '?https?:\/\/(?:[^/\s']*@)?github\.com/i,
+  /could not read (?:username|password) for '?https?:\/\/(?:[^/\s']*@)?github\.com\b[^\s']*'?/i,
   /(?:git(?:hub)?|\bgh)\b[^\n]{0,60}could not read (?:username|password)\b/i,
-  /authentication failed for '?https?:\/\/(?:[^/\s']*@)?github\.com/i,
+  /authentication failed for '?https?:\/\/(?:[^/\s']*@)?github\.com\b[^\s']*'?/i,
   /(?:git(?:hub)?|\bgh)\b[^\n]{0,60}authentication failed\b/i,
   /git@github\.com: permission denied \(publickey\)/i,
   // The gh CLI diagnostic's whole login invocation ("…please run: gh auth login") is the auth span, so

@@ -128,6 +128,14 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
   ]) {
     assert(isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
+  // A raw git diagnostic's full repository URL is part of the auth span, not a stray request (#1195 review).
+  for (const q of [
+    "fatal: Authentication failed for 'https://github.com/owner/repo.git/'",
+    "fatal: could not read Username for 'https://github.com/owner/repo.git': No such device or address",
+    "fatal: Authentication failed for https://x-access-token@github.com/owner/repo.git",
+  ]) {
+    assert(isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
   // …without weakening the veto: a decision or another tool's credential in the coordinated clause pages.
   for (const q of [
     "Can you restore GitHub auth or should I fix the credentials differently?",
