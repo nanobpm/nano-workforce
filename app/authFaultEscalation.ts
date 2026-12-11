@@ -98,5 +98,15 @@ export function supervisorPush(vars: Record<string, unknown> | null | undefined)
  *  supervisor push SUCCEEDED, is a FALSE escalation — the work is already on the remote. Only the
  *  question is matched (never the summary), so a slice that merely implements auth code is not caught. */
 export function isFalseAuthEscalation(input: { question?: unknown; supervisorPushed?: boolean }): boolean {
-  return input.supervisorPushed === true && isAuthFaultText(input.question);
+  return input.supervisorPushed === true && isAuthFaultText(input.question) && isAuthOnlyQuestion(input.question);
+}
+
+/** True iff every question/decision request in `text` is itself the auth fault. A MIXED escalation — an auth
+ *  error plus an unrelated decision ("…could not read Username… Should getUser() throw or return null?") —
+ *  is NOT auth-only: auto-resolving it would silently discard the independent decision, so it must page.
+ *  Fail closed: any sentence that asks something (ends in `?`) and is not an auth-fault sentence vetoes. */
+export function isAuthOnlyQuestion(text: unknown): boolean {
+  if (typeof text !== "string") return false;
+  const sentences = text.split(/(?<=[?!])\s+|(?<=\.)\s+(?=[A-Z])|\n+/);
+  return !sentences.some((s) => s.includes("?") && !AUTH_FAULT_PATTERNS.some((re) => re.test(s)));
 }

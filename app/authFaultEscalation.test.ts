@@ -104,3 +104,19 @@ test("the delivery-cell push contract keeps brokered-gh guidance but makes commi
   assert(PUSH_CONTRACT_PROMPT.includes("**Commit, don't push.**"));
   assert(!CODE_CHANGING_PROMPTS.includes("trial-merge.md"), "trial-merge is scratch-only");
 });
+
+test("a MIXED escalation (auth fault + an unrelated decision) is never auto-resolved", () => {
+  const mixed =
+    "git push failed: could not read Username for 'https://github.com'. I committed the partial implementation. Should getUser() throw or return null when the user is absent?";
+  assert(!isFalseAuthEscalation({ question: mixed, supervisorPushed: true }));
+  const mixedNewline = "gh auth login is required to push.\nWhich API shape should the endpoint use?";
+  assert(!isFalseAuthEscalation({ question: mixedNewline, supervisorPushed: true }));
+  // An auth-only question — even one phrased as a question — still auto-resolves.
+  assert(isFalseAuthEscalation({ question: "Can you restore GitHub auth for this worker?", supervisorPushed: true }));
+  assert(
+    isFalseAuthEscalation({
+      question: "git push failed: could not read Username for 'https://github.com'. Please restore GitHub auth for this worker.",
+      supervisorPushed: true,
+    }),
+  );
+});
