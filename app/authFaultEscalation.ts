@@ -33,7 +33,9 @@ export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
   // gh in the sandbox cannot read its config dir (c8ctl-plugin-nano#433): both the EACCES and EPERM forms.
   /\bgh: failed to read configuration\b[^\n]{0,120}(?:permission denied|operation not permitted)/i,
   /\.config\/gh\b[^\n]{0,80}(?:permission denied|operation not permitted)/i,
-  /(?:restore|fix|missing|no|lost|broken|configure|re-?authenticate)\b[^.\n]{0,40}\b(?:github|gh|git)\b[^.\n]{0,20}\b(?:authentication|auth|credentials?|token)\b/i,
+  // Only determiners/worker nouns may sit between the verb and "GitHub": arbitrary intervening text would
+  // swallow a separate blocker ("fix database credentials before restoring GitHub auth").
+  /\b(?:restor(?:e|ing)|fix(?:ing)?|missing|no|lost|broken|configur(?:e|ing)|re-?authenticat(?:e|ing))(?:\s+(?:the|its|my|your|this|that|our|worker'?s?|agent'?s?|sandbox'?s?|host'?s?))*\s+(?:github|gh|git)\b[^.\n]{0,20}\b(?:authentication|auth|credentials?|token)\b/i,
   /(?:github|gh|git)\b[^.\n]{0,20}\b(?:authentication|auth|credentials?|token)\b[^.\n]{0,30}\b(?:missing|unavailable|failed|broken|denied|expired|not (?:available|configured))/i,
   // Both token names share the fault qualifier — a bare mention ("GH_TOKEN or GITHUB_TOKEN?") is not a fault.
   /\b(?:gh_token|github_token)\b[^.\n]{0,30}\b(?:unset|missing|empty|not set)\b/i,

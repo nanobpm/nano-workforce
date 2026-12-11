@@ -218,3 +218,13 @@ test("an independent request BEFORE or AFTER the auth span pages (review r488216
   assert(isFalseAuthEscalation({ question: "Restore GitHub auth for this worker.", supervisorPushed: true }));
   assert(isFalseAuthEscalation({ question: "Can you restore GitHub auth for this worker?", supervisorPushed: true }));
 });
+
+test("a foreign credential request before the GitHub auth span pages (review r4882492938)", () => {
+  for (const q of [
+    "Can you fix database credentials before restoring GitHub auth?",
+    "Please fix the npm token before restoring GitHub auth.",
+  ]) {
+    assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
+  assert(isFalseAuthEscalation({ question: "Please fix the worker's GitHub credentials.", supervisorPushed: true }));
+});
