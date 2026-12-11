@@ -26,12 +26,15 @@ test("withFrictionNotes appends once, then replaces in place (idempotent)", () =
 
 // Issue #1193: every CODE-CHANGING prompt states the commit-don't-push / brokered-gh contract; read-only
 // roles must NOT carry it (it says "commit your work", contradicting "you do not edit, commit, push").
-test("only the allow-listed code-changing prompts carry the push-contract block", () => {
+test("code-changing prompts carry the full push contract; read-only prompts the GitHub-access-only form", () => {
   const names = readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"));
   for (const name of CODE_CHANGING_PROMPTS) assert(names.includes(name), `allow-listed prompt ${name} exists`);
   for (const name of names.filter((n) => !CODE_CHANGING_PROMPTS.includes(n))) {
     const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
-    assert(!md.includes(PUSH_CONTRACT_BEGIN), `read-only prompt ${name} must not carry the push contract`);
+    // Read-only roles carry ONLY the GitHub-access (brokered gh) form — never the commit instruction.
+    assertEquals(md.split(PUSH_CONTRACT_BEGIN).length - 1, 1, name);
+    assert(md.includes(pushContractBlock(true)), `read-only prompt ${name} carries the GitHub-access form`);
+    assert(!md.includes("pushes your branch after the round"), `read-only prompt ${name} must not carry the commit contract`);
   }
   for (const name of CODE_CHANGING_PROMPTS) {
     const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
@@ -50,11 +53,16 @@ test("withPushContract appends once, then replaces in place (idempotent)", () =>
   assertEquals(withPushContract(once.replace("Commit, don't push.", "OLD")), once);
 });
 
-test("applyPushContract strips the block from a read-only prompt (idempotent, round-trips)", () => {
+test("applyPushContract swaps a read-only prompt to the GitHub-access-only form (idempotent, round-trips)", () => {
   const base = "# P\n\nbody\n";
   const withBlock = withPushContract(base);
+  const readOnly = withPushContract(base, true);
   assertEquals(withoutPushContract(withBlock), base);
-  assertEquals(applyPushContract("adversarial-review.md", withBlock), base);
-  assertEquals(applyPushContract("adversarial-review.md", base), base);
-  assertEquals(applyPushContract("feature.md", base), withBlock);
+  assertEquals(withoutPushContract(readOnly), base);
+  assertEquals(applyPushContract("adversarial-review.md", withBlock), readOnly);
+  assertEquals(applyPushContract("adversarial-review.md", readOnly), readOnly);
+  assertEquals(applyPushContract("adversarial-review.md", base), readOnly);
+  assertEquals(applyPushContract("feature.md", readOnly), withBlock);
+  assertEquals(applyPushContract("retro.md", base), withBlock);
+  assert(readOnly.includes("brokered `gh`") && !readOnly.includes("pushes your branch after the round"));
 });

@@ -31,6 +31,10 @@ test("isAuthFaultText recognises git/gh credential faults and nothing else", () 
     "terminal prompts disabled",
     // A bare token-name mention is a design question, not a fault.
     "Which secret should CI use: GH_TOKEN or GITHUB_TOKEN?",
+    // A credential missing in CI / repository secrets is not fixed by the supervisor's branch push.
+    "GH_TOKEN is missing from the release workflow environment. Please add the repository secret so CI can publish.",
+    "GITHUB_TOKEN is missing in .github/workflows/ci.yml",
+    "Please configure the GitHub token as an Actions secret",
     "",
     null,
     3,

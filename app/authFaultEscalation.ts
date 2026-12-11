@@ -37,9 +37,22 @@ export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
   /\b(?:gh_token|github_token)\b[^.\n]{0,30}\b(?:unset|missing|empty|not set)\b/i,
 ];
 
-/** True iff `text` reads as a GitHub credential/auth fault. */
+/** Contexts where a GitHub credential is missing OUTSIDE the worker sandbox (CI workflows, repository /
+ *  Actions secrets, deploy/release environments). The supervisor's branch push cannot fix those, so such
+ *  a question is a genuine blocker and must still page — even when it also matches an auth pattern. */
+export const NON_WORKER_AUTH_CONTEXTS: readonly RegExp[] = [
+  /\b(?:ci|workflows?|github actions|actions secrets?|pipeline|release|deploy(?:ment)?|publish)\b/i,
+  /\b(?:repository|repo|org(?:anization)?|environment)\s+secrets?\b/i,
+  /\.github\/workflows\b/i,
+];
+
+/** True iff `text` reads as the WORKER's own GitHub credential/auth fault (not a CI/secret blocker). */
 export function isAuthFaultText(text: unknown): boolean {
-  return typeof text === "string" && AUTH_FAULT_PATTERNS.some((re) => re.test(text));
+  return (
+    typeof text === "string" &&
+    AUTH_FAULT_PATTERNS.some((re) => re.test(text)) &&
+    !NON_WORKER_AUTH_CONTEXTS.some((re) => re.test(text))
+  );
 }
 
 /** What the supervisor reported about its post-round push. */

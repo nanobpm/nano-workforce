@@ -127,3 +127,15 @@ marker on its own line:
 
 Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
 convergence. Never add it to text a human wrote.
+
+<!-- push-contract:begin -->
+## Git and GitHub access (read-only role)
+
+Your commands run in a sandbox that does not expose GitHub credentials to you:
+
+- **Do not commit or push.** Your role is read-only; this section only describes GitHub access.
+- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A
+  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.
+- **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
+  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
+<!-- push-contract:end -->

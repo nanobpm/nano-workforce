@@ -111,6 +111,11 @@ against the wrong base will not be merged into the epic.
    for real PR→PR merge barriers — i.e. only when this PR genuinely cannot merge
    until another *PR* lands first, written as `Depends-on: owner/repo#123` (never
    pointing at an issue).
+   **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (your own
+   `git push` was refused by the sandbox — the supervisor pushes your branch only *after* the
+   round), do **not** escalate and do not retry the push: complete with `status: "opened"` and
+   **omit `pr`**. After the supervisor's push, the app reconciles your pushed `feat/<task.id>`
+   branch and opens (or adopts) its PR for you.
 7. Clean up any scratch clone/worktree you created outside the commit.
 
 ## Operator-feedback checkpoints — re-read the issue while you work
@@ -234,7 +239,8 @@ give up. Instead:
 
 1. **Preserve your work first.** Commit what you have (`git commit -s`), push
    `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`) if one does
-   not exist yet. This is what lets a resumed agent (possibly on a different
+   not exist yet (if the PR cannot be created because the branch is not pushed yet, skip it — your
+   commit is pushed by the supervisor after the round). This is what lets a resumed agent (possibly on a different
    machine) pick up exactly where you left off — your context lives in git, not in
    this process.
 2. **Complete your job immediately** with `status: "escalated"` and a crisp
@@ -260,7 +266,9 @@ Rules:
 - `status` — one of EXACTLY these four tokens (any other value — e.g.
   `completed`, `done`, `success` — is **off-vocabulary**: the app cannot route on
   it and will treat your slice as **not delivered**, so never invent one):
-  - `opened` — a PR was created (ready for review). Set `pr`.
+  - `opened` — a PR was created (ready for review). Set `pr`. If you could not create it only
+    because the branch is not on the remote yet (see step 6), omit `pr`: the app opens it from
+    your pushed branch after the supervisor's push.
   - `escalated` — you need a human decision; set `question`, and set `pr` to the
     **draft** PR you opened to preserve your work (if you managed to open one).
   - `blocked` — you could not proceed and are **giving up** (no human can help);

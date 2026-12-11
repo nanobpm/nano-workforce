@@ -1,7 +1,7 @@
 // The ONE shared "commit, don't push" prompt paragraph (issue #1193). nano-coder's sandbox hides host
 // credentials from agent commands (nanobpm/nano-coder#339), so an agent's own `git push` / un-brokered
 // `gh` fails — and agents escalated "restore GitHub auth" although the supervisor pushes their branch
-// after the round. Every CODE-CHANGING round type (see CODE_CHANGING_PROMPTS; read-only roles excluded) states
+// after the round. Every CODE-CHANGING round type (see CODE_CHANGING_PROMPTS; read-only roles get a GitHub-access-only form) states
 // the contract explicitly: the hand-authored `resources/prompts/*.md` get it materialised between the
 // PUSH_CONTRACT markers by `npm run sync:prompt-fragments` (drift-guarded by
 // scripts/sync-prompt-fragments.test.ts), and compiled delivery-graph agent cells get it appended to
@@ -39,17 +39,34 @@ const GH_BULLETS = [
   "  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.",
 ];
 
+/** The no-commit half — for a READ-ONLY role, which still needs the brokered-gh guidance. */
+const READ_ONLY_BULLET = [
+  "- **Do not commit or push.** Your role is read-only; this section only describes GitHub access.",
+];
+
 /** The paragraph body (markdown), without markers — the code-changing form. */
 export const PUSH_CONTRACT_PROMPT = [HEADING, "", SANDBOX, "", ...COMMIT_BULLET, ...GH_BULLETS].join("\n");
+
+/** The read-only form: GitHub-access guidance only, no commit instruction (issue #1193 review). */
+export const PUSH_CONTRACT_PROMPT_READ_ONLY = [
+  "## Git and GitHub access (read-only role)",
+  "",
+  SANDBOX,
+  "",
+  ...READ_ONLY_BULLET,
+  ...GH_BULLETS,
+].join("\n");
 
 /** The role-agnostic form appended to compiled delivery-graph agent cells. */
 export const PUSH_CONTRACT_PROMPT_CONDITIONAL = [HEADING, "", SANDBOX, "", ...CONDITIONAL_COMMIT_BULLET, ...GH_BULLETS].join("\n");
 
 /** The ONLY hand-authored prompts that change code (and so commit). Read-only roles (adversarial-review,
  *  plan-review, triage, conformance, …) are told never to commit; giving them the "commit your work"
- *  contract would contradict that and invite commits the supervisor then pushes onto the PR branch.
- *  `trial-merge.md` is excluded too: it is a scratch-only integration check ("Never push"). */
-export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md"];
+ *  contract would contradict that and invite commits the supervisor then pushes onto the PR branch, so
+ *  they get the GitHub-access-only {@link PUSH_CONTRACT_PROMPT_READ_ONLY} form instead.
+ *  `trial-merge.md` is read-only too: it is a scratch-only integration check ("Never push").
+ *  `retro.md` IS code-changing: it promotes lessons into docs/scripts/CI via a signed-off PR. */
+export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md", "retro.md"];
 
 /** Remove any marked block (and the blank line before it). Idempotent. */
 export function withoutPushContract(md: string): string {
@@ -61,20 +78,21 @@ export function withoutPushContract(md: string): string {
   return after === "" ? `${before}\n` : `${before}\n\n${after}`;
 }
 
-/** Apply the contract per the allow-list: materialise it into a code-changing prompt, strip it elsewhere. */
+/** Apply the contract per the allow-list: the full contract into a code-changing prompt, the
+ *  GitHub-access-only form into every other (read-only) prompt. */
 export function applyPushContract(name: string, md: string): string {
-  return CODE_CHANGING_PROMPTS.includes(name) ? withPushContract(md) : withoutPushContract(md);
+  return withPushContract(md, !CODE_CHANGING_PROMPTS.includes(name));
 }
 
-/** The marked block as materialised into a prompt file. */
-export function pushContractBlock(): string {
-  return `${PUSH_CONTRACT_BEGIN}\n${PUSH_CONTRACT_PROMPT}\n${PUSH_CONTRACT_END}`;
+/** The marked block as materialised into a prompt file (`readOnly` → the GitHub-access-only form). */
+export function pushContractBlock(readOnly = false): string {
+  return `${PUSH_CONTRACT_BEGIN}\n${readOnly ? PUSH_CONTRACT_PROMPT_READ_ONLY : PUSH_CONTRACT_PROMPT}\n${PUSH_CONTRACT_END}`;
 }
 
 /** Materialise the block into one prompt's text: replace an existing marked block in place, or append it
  *  at the end. Idempotent. */
-export function withPushContract(md: string): string {
-  const block = pushContractBlock();
+export function withPushContract(md: string, readOnly = false): string {
+  const block = pushContractBlock(readOnly);
   const b = md.indexOf(PUSH_CONTRACT_BEGIN);
   const e = md.indexOf(PUSH_CONTRACT_END);
   if (b >= 0 && e > b) return md.slice(0, b) + block + md.slice(e + PUSH_CONTRACT_END.length);
