@@ -227,8 +227,12 @@ assert_contains "s6: 409-exists convergence branch documented" \
   "on 409 (project exists) we skip scaffolding" "$OUT"
 assert_contains "s6: NANO_WORKFORCE_BASE_URL is console origin + app-view prefix" \
   '"NANO_WORKFORCE_BASE_URL":"http://localhost:8080/console/app-view/Workforce"' "$OUT"
-assert_contains "s6: NANOBPMN_BASE_URL written" \
-  '"NANOBPMN_BASE_URL":"http://localhost:8080"' "$OUT"
+# Issue #1197: the default origin is NEVER pinned — the app follows the engine that launches it.
+assert_not_contains "s6: default NANOBPMN_BASE_URL not pinned" '"NANOBPMN_BASE_URL"' "$OUT"
+EXPL=$(NANO_INSTALL_HARNESSES_OVERRIDE="copilot" NANOBPMN_BASE_URL="http://127.0.0.1:18080" \
+  sh "$SCRIPT" --harness copilot:gpt-5.4:1 --yes --dry-run 2>&1)
+assert_contains "s6: explicit NANOBPMN_BASE_URL is persisted" \
+  '"NANOBPMN_BASE_URL":"http://127.0.0.1:18080"' "$EXPL"
 assert_contains "s6: PR_REVIEW_PORT written" '"PR_REVIEW_PORT":"3000"' "$OUT"
 assert_contains "s6: run the project" \
   "POST http://localhost:8080/console/api/projects/Workforce/run" "$OUT"

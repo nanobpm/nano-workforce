@@ -429,8 +429,16 @@ export const ENV_CONTRACTS = {
     category: "env",
     name: "NANOBPMN_BASE_URL",
     owner: "app/agentGuide.ts",
-    semantics: "Base URL of the nanobpmn engine REST API (used to derive CAMUNDA_REST_ADDRESS).",
+    semantics:
+      "Base URL of the nanobpmn engine REST API (used to derive CAMUNDA_REST_ADDRESS). Resolved by app/enginePreflight.ts resolveEngineAddress; the hosting engine address (NANOBPMN_NODES / PORT) is the fallback before the default.",
     default: "http://localhost:8080",
+  },
+  NANOBPMN_NODES: {
+    category: "env",
+    name: "NANOBPMN_NODES",
+    owner: "app/enginePreflight.ts",
+    semantics:
+      "Comma-separated engine node addresses injected by the hosting engine when it launches the app; the first entry is the engine-address fallback after CAMUNDA_REST_ADDRESS / NANOBPMN_BASE_URL (issue #1197).",
   },
   PR_REVIEW_PORT: {
     category: "env",

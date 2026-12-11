@@ -14,6 +14,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveEngineAddress } from "./enginePreflight.ts";
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const GUIDE_PATH = join(REPO_ROOT, "docs", "agent-guide.md");
@@ -47,15 +48,11 @@ const RAW_GUIDE: string = (() => {
 
 /**
  * The engine's Camunda-8 v2 REST base this app talks to, resolved exactly as `main.ts` does:
- * an explicit `CAMUNDA_REST_ADDRESS` wins, else `${NANOBPMN_BASE_URL}/v2` (default localhost:8080).
+ * delegates to the canonical `resolveEngineAddress` (`app/enginePreflight.ts`).
  * Trailing slashes are trimmed so the guide's `__ENGINE__/jobs/search` examples are well-formed.
  */
 export function resolveEngineBase(): string {
-  const explicit = process.env.CAMUNDA_REST_ADDRESS;
-  const base = explicit?.trim()
-    ? explicit.trim()
-    : `${(process.env.NANOBPMN_BASE_URL ?? "http://localhost:8080").replace(/\/+$/, "")}/v2`;
-  return base.replace(/\/+$/, "");
+  return resolveEngineAddress().restAddress;
 }
 
 /**

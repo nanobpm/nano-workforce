@@ -1,6 +1,7 @@
 // Materialise shared agent-prompt fragments into every `resources/prompts/*.md` (issue #1101).
 //
-// The friction-notes paragraph is authored ONCE in app/frictionNotes.ts and written between its
+// The friction-notes paragraph is authored ONCE in app/frictionNotes.ts (and the #1193 push contract
+// ONCE in app/pushContract.ts) and written between its
 // markers into each prompt (the deployed prompts are standalone linked resources, so the text must be
 // IN each file). `scripts/sync-prompt-fragments.test.ts` (under `npm test`) is the drift guard.
 //
@@ -10,6 +11,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { withFrictionNotes } from "../app/frictionNotes.ts";
+import { applyPushContract } from "../app/pushContract.ts";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 export const PROMPTS_DIR = `${ROOT}resources/prompts`;
@@ -20,7 +22,7 @@ export function staleFragmentFiles(): { file: string; next: string }[] {
   for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md")).sort()) {
     const file = `${PROMPTS_DIR}/${name}`;
     const cur = readFileSync(file, "utf8");
-    const next = withFrictionNotes(cur);
+    const next = withFrictionNotes(applyPushContract(name, cur));
     if (next !== cur) out.push({ file, next });
   }
   return out;
