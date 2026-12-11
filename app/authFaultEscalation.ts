@@ -116,7 +116,9 @@ export function isAuthOnlyQuestion(text: unknown): boolean {
   const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n\u2013\u2014]+|\s(?:and|but|or)\s/i);
   return !clauses.some((c) => {
     if (AUTH_FAULT_PATTERNS.some((re) => re.test(c))) return carriesIndependentAsk(c);
-    return (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c) || NEED_CUE.test(c)) && !isCredentialContinuation(c);
+    // Fail closed: a non-auth clause with ANY word beyond credential/diagnostic filler is a separate ask
+    // ("…, then publish the release.", "…, force-push main.") whatever its verb — no verb deny-list.
+    return (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c) || NEED_CUE.test(c) || hasContentWord(c)) && !isCredentialContinuation(c);
   });
 }
 
@@ -127,14 +129,9 @@ function carriesIndependentAsk(clause: string): boolean {
   let rest = clause;
   for (const re of AUTH_FAULT_PATTERNS) rest = rest.replace(new RegExp(re.source, `${re.flags.replace("g", "")}g`), " ");
   if (DECISION_CUE.test(rest) || FOREIGN_CREDENTIAL_CUE.test(rest)) return true;
-  // An independent request or question BEFORE or AFTER the auth span ("Approve the schema migration once I
-  // restore GitHub auth.", "Restore GitHub auth: May I delete the audit log?") vetoes unless every word left
-  // over is credential filler — an action verb or a "?" with any content word is a separate ask.
-  if ((rest.includes("?") || ACTION_VERB_CUE.test(rest)) && hasContentWord(rest)) return true;
-  // A polite ask ("please", "can you") or a need ("is required", "I need") is exempt only when it frames the auth span itself: every other word
-  // left over must be filler ("Can you restore GitHub auth for this worker?"). Any content word ("…please
-  // approve the schema migration") is an independent request and pages.
-  if (!POLITE_REQUEST_CUE.test(rest) && !NEED_CUE.test(rest)) return false;
+  // Fail closed: anything left over after the auth span beyond credential/polite filler is a separate
+  // ask ("Restore GitHub auth, then publish the release.", "Once I fix GitHub auth, force-push main.") —
+  // never a verb deny-list, which any unlisted verb bypasses.
   return hasContentWord(rest);
 }
 
@@ -143,12 +140,8 @@ function hasContentWord(rest: string): boolean {
   return rest
     .replace(POLITE_REQUEST_CUE_G, " ")
     .split(/[^a-z']+/i)
-    .some((w) => w !== "" && !AUTH_FILLER.has(w.toLowerCase()));
+    .some((w) => /[a-z]/i.test(w) && !AUTH_FILLER.has(w.toLowerCase()));
 }
-
-/** An action verb ANYWHERE in the stripped remainder (unanchored half of {@link REQUEST_CUE}). */
-const ACTION_VERB_CUE =
-  /\b(?:add|grant|give|supply|share|send|install|enable|create|rotate|update|issue|generate|approve|confirm|review|merge|run|delete|remove|change|rename|bump|migrate|accept|reject|deploy|drop|may|let)\b/i;
 
 /** A coordinated clause that continues the SAME credential request without repeating "GitHub" ("…restore
  *  GitHub auth or fix credentials for this worker?"). Only reached when the whole text already matched a
@@ -179,7 +172,11 @@ const POLITE_REQUEST_CUE = /\b(?:can|could|would|will)\s+you\b|\bplease\b/i;
 const POLITE_REQUEST_CUE_G = new RegExp(POLITE_REQUEST_CUE.source, "gi");
 
 /** Words that may surround an auth span in a polite auth-only ask without making it a separate request. */
-const AUTH_FILLER = new Set(["the", "a", "an", "this", "that", "its", "my", "your", "for", "on", "to", "of", "in", "worker", "host", "machine", "runner", "agent", "again", "now", "too", "also", "then", "so", "i", "can", "push", "it", "git", "github", "gh", "is", "are", "be", "need", "needs", "needed", "require", "requires", "required"]);
+const AUTH_FILLER = new Set(["the", "a", "an", "this", "that", "its", "my", "your", "for", "on", "to", "of", "in", "worker", "host", "machine", "runner", "agent", "again", "now", "too", "also", "then", "so", "i", "can", "push", "it", "git", "github", "gh", "is", "are", "be", "need", "needs", "needed", "require", "requires", "required",
+  // git/gh diagnostic noise around the auth span ("fatal: … No such device or address", "git push failed:")
+  "fatal", "error", "failed", "no", "such", "device", "address", "terminal", "prompts", "disabled", "remote", "origin", "with", "while", "when", "pushing", "after", "once", "works", "working",
+  // the gh CLI login banner ("gh: To get started with GitHub CLI, please run: gh auth login")
+  "get", "started", "cli"]);
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
 

@@ -199,6 +199,11 @@ test("an independent request BEFORE or AFTER the auth span pages (review r488216
     "Restore GitHub auth: May I delete the audit log?",
     "Restore GitHub auth, then merge the release branch.",
     "Once I fix GitHub auth, deploy to production?",
+    // Unlisted verbs: the veto must fail closed, not rely on a verb deny-list.
+    "Restore GitHub auth, then publish the release.",
+    "Restore GitHub auth, then close the issue.",
+    "Once I fix GitHub auth, force-push main.",
+    "Restore GitHub auth and revert the last commit.",
   ]) {
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
