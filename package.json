@@ -70,13 +70,13 @@
   "dependencies": {
     "@nanobpm/agentic": "^0.16.0",
     "@nanobpm/nano-sdk": "^1.2.5",
-    "@nanobpm/urban": "^0.101.2",
+    "@nanobpm/urban": "^0.102.0",
     "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.11",
     "@nanobpm/engine-wasm": "0.14.1",
-    "@nanobpm/urban-testkit": "^1.8.9",
+    "@nanobpm/urban-testkit": "^1.8.11",
     "@nanobpm/workflow": "^0.20.0",
     "@semantic-release/changelog": "^7.0.0",
     "@semantic-release/exec": "^7.1.0",
