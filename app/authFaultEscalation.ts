@@ -107,13 +107,13 @@ export function isFalseAuthEscalation(input: { question?: unknown; supervisorPus
  *  Fail closed: the text is split into CLAUSES (on sentence punctuation regardless of the next letter's case,
  *  commas/semicolons, newlines and the conjunctions and/but/or), and any clause that is not itself an
  *  auth-fault clause yet asks something (`?`) or carries a decision cue (should/which/whether/decide/
- *  choose/prefer) vetoes — so a decision sharing a sentence with the auth fault, or phrased without a `?`,
- *  still pages. */
+ *  choose/prefer) or a request cue (an imperative action verb, "can you", "please") vetoes — so a decision
+ *  or an independent request ("…or provide the OpenAI API token.") pages regardless of its punctuation. */
 export function isAuthOnlyQuestion(text: unknown): boolean {
   if (typeof text !== "string") return false;
   const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n]+|\s(?:and|but|or)\s/i);
   return !clauses.some(
-    (c) => (c.includes("?") || DECISION_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)) && !isCredentialContinuation(c),
+    (c) => (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)) && !isCredentialContinuation(c),
   );
 }
 
@@ -129,5 +129,10 @@ function isCredentialContinuation(clause: string): boolean {
 
 const CREDENTIAL_CONTINUATION =
   /^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew)(?:\s+(?:the|its|my|your|this|that|these|those|worker'?s?|git|github|gh))*(?:\s+(?:auth|authentication|credentials?|tokens?|login))?(?:\s+(?:for|on)\s+(?:the|this|that)\s+(?:worker|host|machine|runner|agent))?\s*[?.!]?$/i;
+
+/** An independent REQUEST, punctuation-independent: a polite/modal ask anywhere, or a clause that opens with
+ *  an action verb (optionally after "also"/"then"/"please"). */
+const REQUEST_CUE =
+  /\b(?:can|could|would|will)\s+you\b|\bplease\b|^\s*(?:(?:also|then)\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew|add|grant|give|supply|share|send|install|enable|create|rotate|update|issue|generate)\b/i;
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;

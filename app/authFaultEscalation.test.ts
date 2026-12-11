@@ -123,6 +123,8 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
     "Can you restore GitHub auth or fix credentials for this worker?",
     "Please restore GitHub auth and refresh the token for this worker?",
     "gh auth login is required, or can you re-authenticate this worker?",
+    "Can you restore GitHub auth or fix credentials for this worker.",
+    "Please restore GitHub auth and refresh the token for this worker.",
   ]) {
     assert(isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
@@ -136,6 +138,15 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
     "Can you restore GitHub auth or provide the OpenAI API token?",
     "Can you restore GitHub auth or refresh the Sentry token?",
     "Can you restore GitHub auth or re-authenticate the Postgres connection?",
+  ]) {
+    // Punctuation must not matter: the same independent request ending in "." / "!" / nothing pages too.
+    for (const variant of [q, q.replace(/\?$/, "."), q.replace(/\?$/, "!"), q.replace(/\?$/, "")]) {
+      assert(!isFalseAuthEscalation({ question: variant, supervisorPushed: true }), variant);
+    }
+  }
+  for (const q of [
+    "Restore GitHub auth. Also provide the OpenAI API token.",
+    "Please restore GitHub auth for this worker. Please add the Stripe key.",
   ]) {
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
