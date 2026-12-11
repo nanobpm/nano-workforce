@@ -80,3 +80,10 @@ test("the guard catches an unauthenticated engine fetch and an inline authorizat
     "const a = await fetch(`${base}/a`, { headers: await engineHeaders() });\nconst b = await fetch(`${base}/b`, { headers: {} });\n";
   assertEquals(engineAuthBypasses("x.ts", mixed), ["x.ts:2: engine fetch headers not from engineHeaders"]);
 });
+
+// Issue #1197: the lazy fallback must use the ONE resolver, never a hardcoded engine address.
+test("engineAuth.ts has no hardcoded localhost:8080 engine address", () => {
+  const src = readFileSync(join(ROOT, "app", "engineAuth.ts"), "utf8");
+  assertEquals(src.includes("localhost:8080"), false);
+  assertEquals(src.includes("resolveEngineAddress()"), true);
+});

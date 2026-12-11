@@ -386,7 +386,23 @@ resolved with a fixed precedence — set **one** of:
    REST address, e.g. `http://engine.example:8080/v2`). **Wins** if set.
 2. **`NANOBPMN_BASE_URL`** — the engine *base*; the app appends `/v2`
    (e.g. `http://localhost:7000` → `http://localhost:7000/v2`).
-3. Neither set → the base defaults to **`http://localhost:8080`**.
+3. **The hosting engine** — when the console launches the app it injects the
+   engine's own address: the first entry of **`NANOBPMN_NODES`**, else
+   `http://localhost:${PORT}`. So an app run by an engine on a non-default port
+   (e.g. `c8ctl nano start --port 18080`) reaches that engine with no config.
+4. Nothing set → the base defaults to **`http://localhost:8080`**.
+
+`app/enginePreflight.ts` `resolveEngineAddress` is the single resolver; the
+engine client, `engineAuth`, the console redirect and the agent guide all use it.
+
+**`install.sh` never pins the default.** It writes `NANOBPMN_BASE_URL` into the
+project's `nanobpm.project.json` env **only** when you pass one explicitly
+(`NANOBPMN_BASE_URL` or `NANO_INSTALL_CONSOLE_ORIGIN`); a reinstall/upgrade
+without one drops a previously written value. **Moving an existing install:**
+older installers pinned `NANOBPMN_BASE_URL=http://localhost:8080`, which
+overrides the hosting engine's address. Remove the `NANOBPMN_BASE_URL` key from
+the project's `nanobpm.project.json` `env` (or re-run `install.sh` without an
+explicit origin) and restart the app — it then follows the engine that runs it.
 
 At boot the app **echoes the resolved address and which input it came from**,
 then probes `/v2/topology` and announces **which engine answered** — so a
