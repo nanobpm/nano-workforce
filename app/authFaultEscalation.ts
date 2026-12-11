@@ -111,7 +111,7 @@ export function isFalseAuthEscalation(input: { question?: unknown; supervisorPus
  *  or an independent request ("…or provide the OpenAI API token.") pages regardless of its punctuation. */
 export function isAuthOnlyQuestion(text: unknown): boolean {
   if (typeof text !== "string") return false;
-  const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n]+|\s(?:and|but|or)\s/i);
+  const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n\u2013\u2014]+|\s(?:and|but|or)\s/i);
   return !clauses.some((c) => {
     if (AUTH_FAULT_PATTERNS.some((re) => re.test(c))) return carriesIndependentAsk(c);
     return (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c) || NEED_CUE.test(c)) && !isCredentialContinuation(c);
@@ -124,7 +124,15 @@ export function isAuthOnlyQuestion(text: unknown): boolean {
 function carriesIndependentAsk(clause: string): boolean {
   let rest = clause;
   for (const re of AUTH_FAULT_PATTERNS) rest = rest.replace(new RegExp(re.source, `${re.flags.replace("g", "")}g`), " ");
-  return DECISION_CUE.test(rest) || FOREIGN_CREDENTIAL_CUE.test(rest);
+  if (DECISION_CUE.test(rest) || FOREIGN_CREDENTIAL_CUE.test(rest)) return true;
+  // A polite ask ("please", "can you") or a need ("is required", "I need") is exempt only when it frames the auth span itself: every other word
+  // left over must be filler ("Can you restore GitHub auth for this worker?"). Any content word ("…please
+  // approve the schema migration") is an independent request and pages.
+  if (!POLITE_REQUEST_CUE.test(rest) && !NEED_CUE.test(rest)) return false;
+  return rest
+    .replace(POLITE_REQUEST_CUE_G, " ")
+    .split(/[^a-z']+/i)
+    .some((w) => w !== "" && !AUTH_FILLER.has(w.toLowerCase()));
 }
 
 /** A coordinated clause that continues the SAME credential request without repeating "GitHub" ("…restore
@@ -149,6 +157,14 @@ const REQUEST_CUE =
  *  you to add…"): any clause naming a need or a credential noun vetoes unless it is itself an auth-fault or a
  *  git/GitHub credential-continuation clause. */
 const NEED_CUE = /\b(?:need|needs|needed|require|requires|required|kindly|want|wants|keys?|tokens?|secrets?|passwords?|credentials?|api)\b/i;
+
+/** The position-independent (polite/modal) half of {@link REQUEST_CUE}. */
+const POLITE_REQUEST_CUE = /\b(?:can|could|would|will)\s+you\b|\bplease\b/i;
+
+const POLITE_REQUEST_CUE_G = new RegExp(POLITE_REQUEST_CUE.source, "gi");
+
+/** Words that may surround an auth span in a polite auth-only ask without making it a separate request. */
+const AUTH_FILLER = new Set(["the", "a", "an", "this", "that", "its", "my", "your", "for", "on", "to", "of", "in", "worker", "host", "machine", "runner", "agent", "again", "now", "too", "also", "then", "so", "i", "can", "push", "it", "git", "github", "gh", "is", "are", "be", "need", "needs", "needed", "require", "requires", "required"]);
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
 

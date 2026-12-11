@@ -170,6 +170,9 @@ test("an auth-fault clause that also carries an unrelated decision is never auto
     "Should getUser() throw after I restore GitHub auth?",
     "Whether to drop the cache once gh auth login works",
     "git push: could not read Username — I need the Stripe key too",
+    "git push failed: could not read Username — please approve the schema migration",
+    "gh auth login failed — I need the Stripe token",
+    "gh auth login failed – can you rotate the Stripe credentials",
   ]) {
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
