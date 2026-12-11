@@ -119,14 +119,15 @@ export function isAuthOnlyQuestion(text: unknown): boolean {
 
 /** A coordinated clause that continues the SAME credential request without repeating "GitHub" ("…restore
  *  GitHub auth or fix credentials for this worker?"). Only reached when the whole text already matched a
- *  GitHub auth-fault pattern (see {@link isFalseAuthEscalation}). It must be a pure credential action — no
- *  decision cue, and no other tool's credential (npm/docker/cloud registries still page). */
+ *  GitHub auth-fault pattern (see {@link isFalseAuthEscalation}). Fail closed: the clause must be EXACTLY a
+ *  credential action whose object is unqualified or git/GitHub-qualified (only determiners, "git"/"github"
+ *  and an optional "for this worker/host/machine" tail are allowed) — any other qualifier ("database
+ *  credentials", "the OpenAI API token", "the Postgres connection") is a different blocker and pages. */
 function isCredentialContinuation(clause: string): boolean {
-  return CREDENTIAL_ACTION.test(clause) && !DECISION_CUE.test(clause) && !OTHER_TOOL.test(clause);
+  return CREDENTIAL_CONTINUATION.test(clause.trim());
 }
 
-const CREDENTIAL_ACTION =
-  /\bre-?authenticate\b|\b(?:restore|fix|re-?authenticate|configure|provide|set up|refresh|renew)\b[^.\n]{0,40}\b(?:auth|authentication|credentials?|tokens?|login)\b/i;
-const OTHER_TOOL = /\b(?:npm|yarn|pnpm|docker|registry|pypi|aws|gcp|gcloud|azure|cloud|ssh-agent|vault)\b/i;
+const CREDENTIAL_CONTINUATION =
+  /^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew)(?:\s+(?:the|its|my|your|this|that|these|those|worker'?s?|git|github|gh))*(?:\s+(?:auth|authentication|credentials?|tokens?|login))?(?:\s+(?:for|on)\s+(?:the|this|that)\s+(?:worker|host|machine|runner|agent))?\s*[?.!]?$/i;
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;

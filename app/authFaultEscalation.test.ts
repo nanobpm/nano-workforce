@@ -131,6 +131,11 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
     "Can you restore GitHub auth or should I fix the credentials differently?",
     "Can you restore GitHub auth or fix the npm registry token?",
     "Can you restore GitHub auth or which credentials should I use?",
+    // Fail closed: tools NOT on any list must still page (adversarial review, round 5).
+    "Can you restore GitHub auth or fix the database credentials?",
+    "Can you restore GitHub auth or provide the OpenAI API token?",
+    "Can you restore GitHub auth or refresh the Sentry token?",
+    "Can you restore GitHub auth or re-authenticate the Postgres connection?",
   ]) {
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
