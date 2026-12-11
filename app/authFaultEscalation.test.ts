@@ -136,6 +136,10 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
     // Fail closed: tools NOT on any list must still page (adversarial review, round 5).
     "Can you restore GitHub auth or fix the database credentials?",
     "Can you restore GitHub auth or provide the OpenAI API token?",
+    // Declarative / mid-clause requests fail closed (adversarial review, round 6).
+    "Restore GitHub auth. I also need the Stripe key.",
+    "Restore GitHub auth. Kindly provide the OpenAI token.",
+    "Restore GitHub auth. We need you to add the Stripe key.",
     "Can you restore GitHub auth or refresh the Sentry token?",
     "Can you restore GitHub auth or re-authenticate the Postgres connection?",
   ]) {

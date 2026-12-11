@@ -113,7 +113,7 @@ export function isAuthOnlyQuestion(text: unknown): boolean {
   if (typeof text !== "string") return false;
   const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n]+|\s(?:and|but|or)\s/i);
   return !clauses.some(
-    (c) => (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)) && !isCredentialContinuation(c),
+    (c) => (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c) || NEED_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)) && !isCredentialContinuation(c),
   );
 }
 
@@ -134,5 +134,10 @@ const CREDENTIAL_CONTINUATION =
  *  an action verb (optionally after "also"/"then"/"please"). */
 const REQUEST_CUE =
   /\b(?:can|could|would|will)\s+you\b|\bplease\b|^\s*(?:(?:also|then)\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew|add|grant|give|supply|share|send|install|enable|create|rotate|update|issue|generate)\b/i;
+
+/** Fail closed on declarative / mid-clause asks ("I also need the Stripe key", "Kindly provide…", "We need
+ *  you to add…"): any clause naming a need or a credential noun vetoes unless it is itself an auth-fault or a
+ *  git/GitHub credential-continuation clause. */
+const NEED_CUE = /\b(?:need|needs|needed|require|requires|required|kindly|want|wants|keys?|tokens?|secrets?|passwords?|credentials?|api)\b/i;
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
