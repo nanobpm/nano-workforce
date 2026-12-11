@@ -111,6 +111,13 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
   assert(!isFalseAuthEscalation({ question: mixed, supervisorPushed: true }));
   const mixedNewline = "gh auth login is required to push.\nWhich API shape should the endpoint use?";
   assert(!isFalseAuthEscalation({ question: mixedNewline, supervisorPushed: true }));
+  for (const q of [
+    "git push failed: could not read Username for 'https://github.com'. should getUser() throw or return null?",
+    "git push failed: could not read Username for 'https://github.com', and should getUser() throw or return null?",
+    "git push failed: could not read Username for 'https://github.com'. Please decide whether getUser() throws or returns null.",
+  ]) {
+    assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
   // An auth-only question — even one phrased as a question — still auto-resolves.
   assert(isFalseAuthEscalation({ question: "Can you restore GitHub auth for this worker?", supervisorPushed: true }));
   assert(

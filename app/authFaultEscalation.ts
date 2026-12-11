@@ -104,9 +104,15 @@ export function isFalseAuthEscalation(input: { question?: unknown; supervisorPus
 /** True iff every question/decision request in `text` is itself the auth fault. A MIXED escalation — an auth
  *  error plus an unrelated decision ("…could not read Username… Should getUser() throw or return null?") —
  *  is NOT auth-only: auto-resolving it would silently discard the independent decision, so it must page.
- *  Fail closed: any sentence that asks something (ends in `?`) and is not an auth-fault sentence vetoes. */
+ *  Fail closed: the text is split into CLAUSES (on sentence punctuation regardless of the next letter's case,
+ *  commas/semicolons, newlines and the conjunctions and/but/or), and any clause that is not itself an
+ *  auth-fault clause yet asks something (`?`) or carries a decision cue (should/which/whether/decide/
+ *  choose/prefer) vetoes — so a decision sharing a sentence with the auth fault, or phrased without a `?`,
+ *  still pages. */
 export function isAuthOnlyQuestion(text: unknown): boolean {
   if (typeof text !== "string") return false;
-  const sentences = text.split(/(?<=[?!])\s+|(?<=\.)\s+(?=[A-Z])|\n+/);
-  return !sentences.some((s) => s.includes("?") && !AUTH_FAULT_PATTERNS.some((re) => re.test(s)));
+  const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n]+|\s(?:and|but|or)\s/i);
+  return !clauses.some((c) => (c.includes("?") || DECISION_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)));
 }
+
+const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
