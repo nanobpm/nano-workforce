@@ -1,3 +1,9 @@
+## [0.245.2](https://github.com/nanobpm/nano-workforce/compare/v0.245.1...v0.245.2) (2026-12-11)
+
+### Bug Fixes
+
+* resolve the engine address from the hosting engine, never pin the default ([#1200](https://github.com/nanobpm/nano-workforce/issues/1200)) ([7efc657](https://github.com/nanobpm/nano-workforce/commit/7efc657a37b1b24ef516bcbb24eb4d7e22751cf5)), closes [#1197](https://github.com/nanobpm/nano-workforce/issues/1197)
+
 ## [0.245.1](https://github.com/nanobpm/nano-workforce/compare/v0.245.0...v0.245.1) (2026-12-11)
 
 ### Bug Fixes
