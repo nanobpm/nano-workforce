@@ -177,3 +177,18 @@ test("an auth-fault clause that also carries an unrelated decision is never auto
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
 });
+
+test("gh CLI login diagnostic and full 'authentication' wording are auth-only false escalations (PR #1195 review)", () => {
+  for (const question of [
+    "gh: To get started with GitHub CLI, please run: gh auth login",
+    "To get started with GitHub CLI, please run:  gh auth login",
+    "Please restore GitHub authentication for this worker.",
+    "Please fix GitHub credentials for this worker.",
+    "Can you configure GitHub authentication for this worker?",
+  ]) {
+    assert(isFalseAuthEscalation({ question, supervisorPushed: true }), question);
+  }
+  // Still pages: an independent ask after the diagnostic.
+  assert(!isFalseAuthEscalation({ question: "please run: gh auth login, and approve the schema migration", supervisorPushed: true }));
+  assert(!isFalseAuthEscalation({ question: "Please run the migration then gh auth login", supervisorPushed: true }));
+});

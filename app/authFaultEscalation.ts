@@ -26,13 +26,15 @@ export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
   /authentication failed for '?https?:\/\/(?:[^/\s']*@)?github\.com/i,
   /(?:git(?:hub)?|\bgh)\b[^\n]{0,60}authentication failed\b/i,
   /git@github\.com: permission denied \(publickey\)/i,
-  /\bgh auth login\b/i,
+  // The gh CLI diagnostic's whole login invocation ("…please run: gh auth login") is the auth span, so
+  // stripping it leaves no stray "please run:" request behind.
+  /(?:\b(?:please\s+)?run:?\s+)?\bgh auth login\b/i,
   /not logged in(?:to| to)? (?:any )?(?:github|gh)\b/i,
   // gh in the sandbox cannot read its config dir (c8ctl-plugin-nano#433): both the EACCES and EPERM forms.
   /\bgh: failed to read configuration\b[^\n]{0,120}(?:permission denied|operation not permitted)/i,
   /\.config\/gh\b[^\n]{0,80}(?:permission denied|operation not permitted)/i,
-  /(?:restore|fix|missing|no|lost|broken|configure|re-?authenticate)\b[^.\n]{0,40}\b(?:github|gh|git)\b[^.\n]{0,20}\b(?:auth|authentication|credentials?|token)/i,
-  /(?:github|gh|git)\b[^.\n]{0,20}\b(?:auth|authentication|credentials?|token)\b[^.\n]{0,30}\b(?:missing|unavailable|failed|broken|denied|expired|not (?:available|configured))/i,
+  /(?:restore|fix|missing|no|lost|broken|configure|re-?authenticate)\b[^.\n]{0,40}\b(?:github|gh|git)\b[^.\n]{0,20}\b(?:authentication|auth|credentials?|token)\b/i,
+  /(?:github|gh|git)\b[^.\n]{0,20}\b(?:authentication|auth|credentials?|token)\b[^.\n]{0,30}\b(?:missing|unavailable|failed|broken|denied|expired|not (?:available|configured))/i,
   // Both token names share the fault qualifier — a bare mention ("GH_TOKEN or GITHUB_TOKEN?") is not a fault.
   /\b(?:gh_token|github_token)\b[^.\n]{0,30}\b(?:unset|missing|empty|not set)\b/i,
 ];
@@ -146,12 +148,12 @@ function isCredentialContinuation(clause: string): boolean {
 }
 
 const CREDENTIAL_CONTINUATION =
-  /^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew)(?:\s+(?:the|its|my|your|this|that|these|those|worker'?s?|git|github|gh))*(?:\s+(?:auth|authentication|credentials?|tokens?|login))?(?:\s+(?:for|on)\s+(?:the|this|that)\s+(?:worker|host|machine|runner|agent))?\s*[?.!]?$/i;
+  /^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew)(?:\s+(?:the|its|my|your|this|that|these|those|worker'?s?|git|github|gh))*(?:\s+(?:authentication|auth|credentials?|tokens?|login))?(?:\s+(?:for|on)\s+(?:the|this|that)\s+(?:worker|host|machine|runner|agent))?\s*[?.!]?$/i;
 
 /** An independent REQUEST, punctuation-independent: a polite/modal ask anywhere, or a clause that opens with
  *  an action verb (optionally after "also"/"then"/"please"). */
 const REQUEST_CUE =
-  /\b(?:can|could|would|will)\s+you\b|\bplease\b|^\s*(?:(?:also|then)\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew|add|grant|give|supply|share|send|install|enable|create|rotate|update|issue|generate)\b/i;
+  /\b(?:can|could|would|will)\s+you\b|\bplease\b|^\s*(?:(?:also|then)\s+)?(?:restore|fix|re-?authenticate|configure|provide|set\s+up|refresh|renew|add|grant|give|supply|share|send|install|enable|create|rotate|update|issue|generate|approve|confirm|review|merge|run|delete|remove|change|rename|bump|migrate|accept|reject)\b/i;
 
 /** Fail closed on declarative / mid-clause asks ("I also need the Stripe key", "Kindly provide…", "We need
  *  you to add…"): any clause naming a need or a credential noun vetoes unless it is itself an auth-fault or a
