@@ -112,9 +112,19 @@ export function isFalseAuthEscalation(input: { question?: unknown; supervisorPus
 export function isAuthOnlyQuestion(text: unknown): boolean {
   if (typeof text !== "string") return false;
   const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n]+|\s(?:and|but|or)\s/i);
-  return !clauses.some(
-    (c) => (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c) || NEED_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)) && !isCredentialContinuation(c),
-  );
+  return !clauses.some((c) => {
+    if (AUTH_FAULT_PATTERNS.some((re) => re.test(c))) return carriesIndependentAsk(c);
+    return (c.includes("?") || DECISION_CUE.test(c) || REQUEST_CUE.test(c) || NEED_CUE.test(c)) && !isCredentialContinuation(c);
+  });
+}
+
+/** An auth-fault clause is exempt only for its AUTH span: strip every auth-fault match and veto if what is
+ *  left still carries a decision cue or names a non-GitHub credential ("Which HTTP status should getUser() return once I fix GitHub
+ *  auth?" leaves "Which HTTP status should getUser() return once I ?" — a genuine decision that must page). */
+function carriesIndependentAsk(clause: string): boolean {
+  let rest = clause;
+  for (const re of AUTH_FAULT_PATTERNS) rest = rest.replace(new RegExp(re.source, `${re.flags.replace("g", "")}g`), " ");
+  return DECISION_CUE.test(rest) || FOREIGN_CREDENTIAL_CUE.test(rest);
 }
 
 /** A coordinated clause that continues the SAME credential request without repeating "GitHub" ("…restore
@@ -141,3 +151,6 @@ const REQUEST_CUE =
 const NEED_CUE = /\b(?:need|needs|needed|require|requires|required|kindly|want|wants|keys?|tokens?|secrets?|passwords?|credentials?|api)\b/i;
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
+
+/** A credential noun left over after the GitHub auth span is stripped names a DIFFERENT credential. */
+const FOREIGN_CREDENTIAL_CUE = /\b(?:keys?|secrets?|passwords?|api)\b/i;

@@ -163,3 +163,14 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
     }),
   );
 });
+
+test("an auth-fault clause that also carries an unrelated decision is never auto-resolved", () => {
+  for (const q of [
+    "Which HTTP status should getUser() return once I fix GitHub auth?",
+    "Should getUser() throw after I restore GitHub auth?",
+    "Whether to drop the cache once gh auth login works",
+    "git push: could not read Username — I need the Stripe key too",
+  ]) {
+    assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
+});
