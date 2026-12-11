@@ -118,6 +118,22 @@ test("a MIXED escalation (auth fault + an unrelated decision) is never auto-reso
   ]) {
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
+  // A coordinated credential request keeps its shared GitHub-auth context (#1195 review).
+  for (const q of [
+    "Can you restore GitHub auth or fix credentials for this worker?",
+    "Please restore GitHub auth and refresh the token for this worker?",
+    "gh auth login is required, or can you re-authenticate this worker?",
+  ]) {
+    assert(isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
+  // …without weakening the veto: a decision or another tool's credential in the coordinated clause pages.
+  for (const q of [
+    "Can you restore GitHub auth or should I fix the credentials differently?",
+    "Can you restore GitHub auth or fix the npm registry token?",
+    "Can you restore GitHub auth or which credentials should I use?",
+  ]) {
+    assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
+  }
   // An auth-only question — even one phrased as a question — still auto-resolves.
   assert(isFalseAuthEscalation({ question: "Can you restore GitHub auth for this worker?", supervisorPushed: true }));
   assert(

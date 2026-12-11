@@ -112,7 +112,21 @@ export function isFalseAuthEscalation(input: { question?: unknown; supervisorPus
 export function isAuthOnlyQuestion(text: unknown): boolean {
   if (typeof text !== "string") return false;
   const clauses = text.split(/(?<=[.!?])(?=\s|$)|[,;\n]+|\s(?:and|but|or)\s/i);
-  return !clauses.some((c) => (c.includes("?") || DECISION_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)));
+  return !clauses.some(
+    (c) => (c.includes("?") || DECISION_CUE.test(c)) && !AUTH_FAULT_PATTERNS.some((re) => re.test(c)) && !isCredentialContinuation(c),
+  );
 }
+
+/** A coordinated clause that continues the SAME credential request without repeating "GitHub" ("…restore
+ *  GitHub auth or fix credentials for this worker?"). Only reached when the whole text already matched a
+ *  GitHub auth-fault pattern (see {@link isFalseAuthEscalation}). It must be a pure credential action — no
+ *  decision cue, and no other tool's credential (npm/docker/cloud registries still page). */
+function isCredentialContinuation(clause: string): boolean {
+  return CREDENTIAL_ACTION.test(clause) && !DECISION_CUE.test(clause) && !OTHER_TOOL.test(clause);
+}
+
+const CREDENTIAL_ACTION =
+  /\bre-?authenticate\b|\b(?:restore|fix|re-?authenticate|configure|provide|set up|refresh|renew)\b[^.\n]{0,40}\b(?:auth|authentication|credentials?|tokens?|login)\b/i;
+const OTHER_TOOL = /\b(?:npm|yarn|pnpm|docker|registry|pypi|aws|gcp|gcloud|azure|cloud|ssh-agent|vault)\b/i;
 
 const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
