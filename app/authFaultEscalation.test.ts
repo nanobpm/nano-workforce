@@ -21,6 +21,9 @@ test("isAuthFaultText recognises git/gh credential faults and nothing else", () 
     "gh: failed to read configuration: open /home/u/.config/gh/config.yml: operation not permitted",
     "GH_TOKEN is unset",
     "GITHUB_TOKEN is missing",
+    // A fix-ci round's OWN sandbox push fault merely mentions CI — it must still be detected.
+    "git push failed: Authentication failed while pushing my CI fix",
+    "fatal: could not read Username for 'https://github.com' pushing feat/fix-ci",
   ]) assert(isAuthFaultText(t), t);
   for (const t of [
     "Should I split the parser into two modules?",

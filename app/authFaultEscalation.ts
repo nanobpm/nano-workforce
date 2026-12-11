@@ -41,7 +41,11 @@ export const AUTH_FAULT_PATTERNS: readonly RegExp[] = [
  *  Actions secrets, deploy/release environments). The supervisor's branch push cannot fix those, so such
  *  a question is a genuine blocker and must still page — even when it also matches an auth pattern. */
 export const NON_WORKER_AUTH_CONTEXTS: readonly RegExp[] = [
-  /\b(?:ci|workflows?|github actions|actions secrets?|pipeline|release|deploy(?:ment)?|publish)\b/i,
+  // Only phrases that PLACE the credential outside the worker — bare "CI"/"release" mentions (a fix-ci round's
+  // own push fault, a feat/fix-ci branch) must not veto the worker's sandbox auth fault.
+  /\b(?:in|from|for|by)\s+(?:the\s+)?(?:ci|github actions|release|deploy(?:ment)?|publish)\s+(?:workflows?|jobs?|pipelines?|runners?|environments?)\b/i,
+  /\bgithub actions\b[^.\n]{0,40}\b(?:secrets?|tokens?|credentials?|permissions?)\b/i,
+  /\bactions\s+secrets?\b/i,
   /\b(?:repository|repo|org(?:anization)?|environment)\s+secrets?\b/i,
   /\.github\/workflows\b/i,
 ];
