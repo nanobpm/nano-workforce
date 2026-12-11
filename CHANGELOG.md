@@ -1,3 +1,9 @@
+## [0.246.0](https://github.com/nanobpm/nano-workforce/compare/v0.245.2...v0.246.0) (2026-12-11)
+
+### Features
+
+* **agents:** commit-don't-push prompt contract; auto-resolve false GitHub-auth escalations ([#1195](https://github.com/nanobpm/nano-workforce/issues/1195)) ([1772af7](https://github.com/nanobpm/nano-workforce/commit/1772af788510b3e3b7c79a5a5e38d8629d1a3a23)), closes [#1193](https://github.com/nanobpm/nano-workforce/issues/1193)
+
 ## [0.245.2](https://github.com/nanobpm/nano-workforce/compare/v0.245.1...v0.245.2) (2026-12-11)
 
 ### Bug Fixes
