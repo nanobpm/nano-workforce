@@ -22,6 +22,8 @@
 // whose question is blank. A blank question can no longer fabricate an answerable escalation:
 // it is a NON-escalation (no task, no wait).
 
+import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
+
 /** The three escalation tiers of ADR 0002 §1. */
 export type EscalationTier = "transient" | "advisory" | "decision-required";
 
@@ -60,6 +62,10 @@ export interface EscalationSignal {
   deadEnd?: boolean;
   /** `merge-protocol` only: the repo's declared land method (`ui` needs a human). */
   landMethod?: string | null;
+  /** `review-round` / `task`: whether the supervisor's post-round push SUCCEEDED for this job (issue
+   * #1193). With an auth-fault question it marks a FALSE "restore GitHub auth" escalation — see
+   * {@link import("./authFaultEscalation.ts").isFalseAuthEscalation}. */
+  supervisorPushed?: boolean;
 }
 
 /** True iff `question` is a concrete, human-answerable string — a non-blank value after
@@ -89,6 +95,9 @@ export function classifyEscalation(signal: EscalationSignal): EscalationDisposit
       // Only an explicit human-blocking status is even a candidate; everything else is
       // transient (re-enter the review wait — this is the empty-status backstop).
       if (!DECISION_STATUSES.has(status)) return "transient";
+      // Issue #1193: a GitHub-auth-fault question on a round whose supervisor push SUCCEEDED is false —
+      // the commit is already on the remote, so re-enter the review wait instead of paging a human.
+      if (isFalseAuthEscalation(signal)) return "transient";
       // A human-blocking status with no answerable question is a NON-escalation: a blank
       // question can no longer fabricate an answerable escalation.
       return hasAnswerableQuestion(signal.question) ? "decision-required" : "none";
@@ -103,7 +112,9 @@ export function classifyEscalation(signal: EscalationSignal): EscalationDisposit
       return signal.landMethod === "ui" ? "decision-required" : "transient";
     case "task":
       // The agent declared `status = "escalated"`; a blank question is a NON-escalation. This
-      // retires the blank-question fabrication failure mode — no task, no wait.
+      // retires the blank-question fabrication failure mode — no task, no wait. A false auth fault
+      // (issue #1193 — supervisor pushed) is transient: the implement cell reconciles the pushed branch.
+      if (isFalseAuthEscalation(signal)) return "transient";
       return hasAnswerableQuestion(signal.question) ? "decision-required" : "none";
     default:
       return "none";

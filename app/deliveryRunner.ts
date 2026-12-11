@@ -26,6 +26,7 @@ import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { renderPushContract } from "./pushContract.ts";
 import { DEFAULT_EVERY_MS, msToIsoDuration, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
@@ -712,7 +713,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });

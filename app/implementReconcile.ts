@@ -18,6 +18,8 @@
 // it escalates; a true no-result escalates as today. The GitHub read is injected (the canonical
 // `listPrsForHead`) so this stays a pure, exhaustively testable mirror of the `ic_reconcile_gw`
 // gateway — no second GitHub reconciler.
+
+import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
 import type { BranchLookup, ComparisonLookup, PrCreator } from "./featureReconcile.ts";
 import type { HeadPr } from "./github.ts";
@@ -56,6 +58,9 @@ export interface ReconcileImplementInput {
    *  issue #1011. Looked up FIRST, then the deterministic `feat/<task.id>` fallback, so an agent that
    *  pushed a non-deterministic branch is still reconcilable. */
   branch?: unknown;
+  /** Whether the supervisor's post-round push SUCCEEDED (issue #1193). With an auth-fault `question` it
+   *  marks a FALSE "restore GitHub auth" escalation: reconcile the pushed branch instead of paging. */
+  supervisorPushed?: boolean;
 }
 
 /** The reconcile decision. `reconciled` is the `ic_reconcile_gw` gate: true → adopt-and-converge (with
@@ -97,7 +102,10 @@ const str = (v: unknown): string | undefined =>
  *  an answerable `question`), and a reported non-completion outcome (`failed`/`needs_input`/unknown), are
  *  honoured as the agent's own decision and escalate accurately — never silently reconciled/adopted as a
  *  success by a branch PR that may be unrelated (#865 review). */
-export function shouldReconcileImplement(status: unknown, question?: unknown, pr?: unknown): boolean {
+export function shouldReconcileImplement(status: unknown, question?: unknown, pr?: unknown, supervisorPushed?: boolean): boolean {
+  // Issue #1193: an auth-fault escalation on a job the supervisor pushed is false — the work is on the
+  // remote, so reconcile it (adopt / open the PR from the pushed branch) rather than honour the question.
+  if (isFalseAuthEscalation({ question, supervisorPushed })) return true;
   if (hasAnswerableQuestion(typeof question === "string" ? question : null)) return false;
   return str(status) === undefined || isClaimedCompletion(status) || isKeylessOpened(status, pr);
 }
@@ -275,7 +283,7 @@ async function reconcileImplementCore(
     // (#865 review). Only the successful-lookup paths below flip this to `true`.
     deliveryVerified: false,
   };
-  if (!shouldReconcileImplement(input.status, input.question, input.pr)) return escalate;
+  if (!shouldReconcileImplement(input.status, input.question, input.pr, input.supervisorPushed)) return escalate;
   const taskId = str(input.taskId);
   // `subjectKey` shares the `owner/repo#N` shape parsePr validates; we use only its `repo` half.
   const parsed = parsePr(input.subjectKey);
