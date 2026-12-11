@@ -1,3 +1,9 @@
+## [0.245.1](https://github.com/nanobpm/nano-workforce/compare/v0.245.0...v0.245.1) (2026-12-11)
+
+### Bug Fixes
+
+* **escalations:** find completable tasks beyond the engine's first 100-task page ([#1196](https://github.com/nanobpm/nano-workforce/issues/1196)) ([0fc39d2](https://github.com/nanobpm/nano-workforce/commit/0fc39d2419c2c6ee12e7e662c7eee16244e918da)), closes [#1194](https://github.com/nanobpm/nano-workforce/issues/1194)
+
 ## [0.245.0](https://github.com/nanobpm/nano-workforce/compare/v0.244.0...v0.245.0) (2026-12-08)
 
 ### Features
