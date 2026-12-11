@@ -1242,3 +1242,33 @@ for (const [kind, ok] of [["agent", false], ["human", true]] as const) {
     assertEquals(completed.length, ok ? 1 : 0);
   });
 }
+
+test("issue #1194: a bare-key HUMAN completion finds an escalation beyond the engine's first 100-task search page", async () => {
+  // The engine had 114 CREATED user tasks, most unrelated (leftover test processes); the newest escalation
+  // sat at index 113. An unfiltered `openUserTasks()` returns only the first page (100), so the resolve must
+  // scope its scan to the task's own process instance (projected by the poller into `user_tasks`).
+  const stores = {
+    task_completions: { rows: [] as any[], key: "id" },
+    user_tasks: { rows: [{ user_task_key: "ut-esc", element_id: "feature-escalation", process_key: "pi-esc" }] as any[], key: "user_task_key" },
+  };
+  const data = memData(stores);
+  const all = [
+    ...Array.from({ length: 113 }, (_, i) => ({ userTaskKey: `noise-${i}`, elementId: "Task_x", processInstanceKey: `pi-noise-${i}` })),
+    { userTaskKey: "ut-esc", elementId: "feature-escalation", processInstanceKey: "pi-esc" },
+  ];
+  const completed: string[] = [];
+  const engine = {
+    // Mirrors the live SDK: one search page of 100, never paged.
+    openUserTasks: (filter?: { processInstanceKey?: string }) =>
+      Promise.resolve(all.filter((t) => !filter?.processInstanceKey || t.processInstanceKey === filter.processInstanceKey).slice(0, 100)),
+    completeUserTask: (userTaskKey: string) => {
+      completed.push(userTaskKey);
+      return Promise.resolve();
+    },
+  } as any;
+
+  const r = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-esc", operatorId: "alice", variables: { resolution: "abandon" } });
+
+  assertEquals(r.ok, true, r.reason);
+  assertEquals(completed, ["ut-esc"]);
+});
