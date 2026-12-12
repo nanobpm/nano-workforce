@@ -1,3 +1,9 @@
+## [0.247.0](https://github.com/nanobpm/nano-workforce/compare/v0.246.1...v0.247.0) (2026-12-12)
+
+### Features
+
+* nanobpm/nano-workforce[#1079](https://github.com/nanobpm/nano-workforce/issues/1079) issue-1079 (recovered delivery) ([#1203](https://github.com/nanobpm/nano-workforce/issues/1203)) ([87b86b7](https://github.com/nanobpm/nano-workforce/commit/87b86b78c1aac8eb0eac343500d4c394ccbd766e))
+
 ## [0.246.1](https://github.com/nanobpm/nano-workforce/compare/v0.246.0...v0.246.1) (2026-12-11)
 
 ### Bug Fixes
