@@ -514,3 +514,29 @@ test("#1023: a PR merged DURING the review round ends the loop before the advers
   assert(completions(engine, "review-round") === 1, `the round ran once: ${runs(engine)}`);
   assert(completions(engine, "adversarial-review") === 0, `no adversarial-review dispatched: ${runs(engine)}`);
 });
+
+// Issue #1079: an agent returning `adversarialFindings` as a LIST (or null) raised an
+// IO_MAPPING_ERROR (`trim([])`) that wedged the loop at adversarial-review. The output mappings and
+// the gw-adv-result condition must tolerate every shape, normalising a list to a joined string.
+for (const [label, shape, hasFindings, carried] of [
+  ['""', "", false, ""],
+  ['"text"', "text", true, "text"],
+  ["[]", [], false, ""],
+  ['["x"]', ["x"], true, "x"],
+  ['["x","y"]', ["x", "y"], true, "x\ny"],
+  ["null", null, false, null],
+] as const) {
+  test(`adversarialFindings shape ${label} routes without an incident`, async () => {
+    const { engine, seen } = await boot({
+      responses: { "senior:adversarial-review": [{ adversarialFindings: shape, adversarialSummary: "s" }, CLEAN] },
+      vars: { advMax: 2 },
+    });
+    assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+    assert(completions(engine, "review-round") === (hasFindings ? 2 : 1), `${label}: ${runs(engine)}`);
+    assert(completions(engine, "persist-round") === 1, `${label}: ${runs(engine)}`);
+    if (hasFindings) {
+      const got = seen["senior:pr-review"][1].adversarialFindings;
+      assert(got === carried, `${label}: re-dispatch carries normalised findings, got ${JSON.stringify(got)}`);
+    }
+  });
+}
