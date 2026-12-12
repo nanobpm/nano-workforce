@@ -527,6 +527,9 @@ for (const [label, shape, hasFindings, carried] of [
   ["null", null, false, null],
   ['[""]', [""], false, ""],
   ['["  "]', ["  "], false, ""],
+  ['[{message}]', [{ message: "missing authorization" }], true, '{"message":"missing authorization"}'],
+  ['["x",{message}]', ["x", { message: "m" }], true, 'x\n{"message":"m"}'],
+  ["{message}", { message: "m" }, true, '{"message":"m"}'],
 ] as const) {
   test(`adversarialFindings shape ${label} routes without an incident`, async () => {
     const { engine, seen } = await boot({
