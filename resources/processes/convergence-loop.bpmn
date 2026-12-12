@@ -478,9 +478,9 @@
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:output source="=(if adversarialFindings = null then null else if adversarialFindings instance of list then (if count(adversarialFindings) = 0 then &#34;&#34; else string join(for f in adversarialFindings return string(f), &#34;\n&#34;)) else string(adversarialFindings))" target="adversarialFindings" />
           <zeebe:output source="=(if guardAdvPass = null then 0 else guardAdvPass) + 1" target="advPass" />
-          <zeebe:output source="=(if (if adversarialFindings = null then false else if adversarialFindings instance of list then count(adversarialFindings) &#62; 0 else trim(string(adversarialFindings)) != &#34;&#34;) then null else status)" target="status" />
-          <zeebe:output source="=(if (if adversarialFindings = null then false else if adversarialFindings instance of list then count(adversarialFindings) &#62; 0 else trim(string(adversarialFindings)) != &#34;&#34;) then null else summary)" target="summary" />
-          <zeebe:output source="=(if (if adversarialFindings = null then false else if adversarialFindings instance of list then count(adversarialFindings) &#62; 0 else trim(string(adversarialFindings)) != &#34;&#34;) then null else question)" target="question" />
+          <zeebe:output source="=(if (trim((if adversarialFindings = null then &#34;&#34; else if adversarialFindings instance of list then string join(for f in adversarialFindings return string(f), &#34;\n&#34;) else string(adversarialFindings))) != &#34;&#34;) then null else status)" target="status" />
+          <zeebe:output source="=(if (trim((if adversarialFindings = null then &#34;&#34; else if adversarialFindings instance of list then string join(for f in adversarialFindings return string(f), &#34;\n&#34;) else string(adversarialFindings))) != &#34;&#34;) then null else summary)" target="summary" />
+          <zeebe:output source="=(if (trim((if adversarialFindings = null then &#34;&#34; else if adversarialFindings instance of list then string join(for f in adversarialFindings return string(f), &#34;\n&#34;) else string(adversarialFindings))) != &#34;&#34;) then null else question)" target="question" />
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvMax" target="advMax" />
@@ -1073,7 +1073,7 @@
     <bpmn:sequenceFlow id="f_advSkip" name="disabled / budget spent" sourceRef="gw-adv-due" targetRef="persist-round" />
     <bpmn:sequenceFlow id="f_toAdvResult" sourceRef="adversarial-review" targetRef="gw-adv-result" />
     <bpmn:sequenceFlow id="f_advFindings" name="findings" sourceRef="gw-adv-result" targetRef="liveness-findings">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=(if is defined(adversarialFindings) then (if adversarialFindings = null then false else if adversarialFindings instance of list then count(adversarialFindings) &gt; 0 else trim(string(adversarialFindings)) != "") else false)</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=(if is defined(adversarialFindings) then trim(if adversarialFindings = null then "" else if adversarialFindings instance of list then string join(for f in adversarialFindings return string(f), "\n") else string(adversarialFindings)) != "" else false)</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_advClean" name="clean / default" sourceRef="gw-adv-result" targetRef="persist-round" />
     <bpmn:sequenceFlow id="f_waiting" name="waiting" sourceRef="gw-status" targetRef="gw-adv-due">

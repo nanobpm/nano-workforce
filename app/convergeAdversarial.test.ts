@@ -525,6 +525,8 @@ for (const [label, shape, hasFindings, carried] of [
   ['["x"]', ["x"], true, "x"],
   ['["x","y"]', ["x", "y"], true, "x\ny"],
   ["null", null, false, null],
+  ['[""]', [""], false, ""],
+  ['["  "]', ["  "], false, ""],
 ] as const) {
   test(`adversarialFindings shape ${label} routes without an incident`, async () => {
     const { engine, seen } = await boot({
@@ -537,6 +539,11 @@ for (const [label, shape, hasFindings, carried] of [
     if (hasFindings) {
       const got = seen["senior:pr-review"][1].adversarialFindings;
       assert(got === carried, `${label}: re-dispatch carries normalised findings, got ${JSON.stringify(got)}`);
+    } else {
+      // The clean route must keep the review-round's status (a predicate that disagrees with the
+      // gateway — e.g. raw count([""]) > 0 — would null it and persist status=null).
+      const recorded = seen["pr.persist-round"][0];
+      assert(recorded?.status === "addressed", `${label}: persisted status ${JSON.stringify(recorded?.status)}`);
     }
   });
 }
