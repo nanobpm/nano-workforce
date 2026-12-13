@@ -578,12 +578,15 @@ Urban's **loopback** default, and the recommended posture is:
    abandon/blackboard hooks keep working through the proxy.
 2. **SECURE mode for remote presence.** Remote workers set
    `agenticUrl=<console-origin>/console/app-view/Workforce` and the fleet runs the agentic channel in
-   **SECURE mode** (`NANO_AGENTIC_SECRET`, same value on hub and workers). Until the gateway lets the
-   `/agentic` upgrade through
-   ([nano-bpm#2917](https://github.com/nanobpm/nano-bpm/issues/2917)) or the worker sends gateway
-   credentials ([c8ctl-plugin-nano#463](https://github.com/jwulf/c8ctl-plugin-nano/issues/463)),
-   use the stopgap below.
-3. **agents-vm stopgap.** Front `/console/app-view/Workforce/agentic` with a Caddy route that injects
+   **SECURE mode** (`NANO_AGENTIC_SECRET`, same value on hub and workers). This works through the
+   proxy once the gateway lets the `/agentic` upgrade through
+   ([nano-bpm#2917](https://github.com/nanobpm/nano-bpm/issues/2917), fixed by
+   [nano-bpm#2923](https://github.com/nanobpm/nano-bpm/pull/2923)) and workers run
+   c8ctl-plugin-nano **1.101.0+**, which sends gateway credentials
+   ([c8ctl-plugin-nano#463](https://github.com/jwulf/c8ctl-plugin-nano/issues/463)). Upgrade both;
+   only older deployments need the stopgap below.
+3. **Stopgap for older deployments only.** On a gateway without nano-bpm#2923 or workers older than
+   c8ctl-plugin-nano 1.101.0, front `/console/app-view/Workforce/agentic` with a Caddy route that injects
    the gateway credential and rewrites to the fixed upstream path (e.g. `rewrite * /agentic` +
    `header_up Authorization "Basic …"` → `reverse_proxy 127.0.0.1:3000`), so the upgrade reaches the
    loopback-bound app without opening its port.
