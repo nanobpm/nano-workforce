@@ -51,11 +51,12 @@ export const LOCAL_AGENTIC_TOKEN = "nano-local";
  * server) is NOT treated as safe — the bind is unverifiable, so callers must handle it explicitly
  * rather than silently skipping the exposure check.
  */
-function isLoopbackBind(addr: string | AddressInfo | null): boolean {
+export function isLoopbackBind(addr: string | AddressInfo | null): boolean {
   if (addr === null) return false;
   if (typeof addr === "string") return true;
-  const host = addr.address;
-  return host === "::1" || host === "::ffff:127.0.0.1" || host.startsWith("127.");
+  const host = addr.address.toLowerCase();
+  // IPv4 127/8, IPv6 ::1, and the whole IPv4-mapped 127/8 range (::ffff:127.x.y.z).
+  return host === "::1" || host.startsWith("127.") || host.startsWith("::ffff:127.");
 }
 
 // LOCAL mode honours the well-known token from ANY origin: exposure depends on network reachability

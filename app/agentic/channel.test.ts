@@ -10,6 +10,7 @@ import { WebSocket } from "ws";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import {
+  isLoopbackBind,
   type AgenticChannelHandle,
   LOCAL_AGENTIC_TOKEN,
   mountAgenticChannel,
@@ -520,4 +521,15 @@ test("LOCAL mode upgrades a reverse-proxied / forwarded peer (loopback-only guar
   assertEquals(ws.readyState, WebSocket.OPEN);
   assertEquals(channel.hub.connectionCount, 1);
   ws.close();
+});
+
+test("isLoopbackBind accepts every loopback form, incl. the full IPv4-mapped 127/8 range", () => {
+  const a = (address: string, family = "IPv6"): AddressInfo => ({ address, family, port: 1 });
+  for (const h of ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "::ffff:127.0.0.2", "::FFFF:127.1.2.3"]) {
+    assert(isLoopbackBind(a(h)), `${h} should be loopback`);
+  }
+  for (const h of ["0.0.0.0", "::", "10.0.0.1", "::ffff:10.0.0.1", "::ffff:128.0.0.1"]) {
+    assert(!isLoopbackBind(a(h)), `${h} should not be loopback`);
+  }
+  assert(!isLoopbackBind(null));
 });
