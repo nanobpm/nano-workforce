@@ -43,6 +43,7 @@ import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
+import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
@@ -5097,6 +5098,22 @@ async function sweepOpenEscalationTasks(
     from += items.length;
   }
   return { tasks: out, complete };
+}
+
+/** Read-time freshness for `listEscalations` (issue #1207): the engine's CURRENT open escalation
+ * `userTaskKey` set, from the SAME canonical sweep the poller uses ({@link sweepOpenEscalationTasks}) —
+ * no second sweep. Answers `null` when the sweep was partial/failed, so the caller keeps the persisted
+ * rows unfiltered (the poller's #1122 delete gate: absence is decided only on a COMPLETE open set). */
+export async function engineOpenEscalationKeys(engineRest?: EngineRest): Promise<Set<string> | null> {
+  const rest = engineRest ?? { restAddress: resolveEngineAddress().restAddress };
+  const base = rest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, rest.auth);
+  try {
+    const sweep = await sweepOpenEscalationTasks(base, headers);
+    return sweep.complete ? new Set(sweep.tasks.map((t) => t.userTaskKey)) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Reconcile the unified Tasks-inbox read-model (`user_tasks`) against the engine's currently-open

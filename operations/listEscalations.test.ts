@@ -7,12 +7,27 @@
 //
 // The headline round-trip test proves the acceptance criterion: an open escalation is listed by
 // `listEscalations` with the EXACT `userTaskKey` that `completeUserTask` then resolves.
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { noopLog } from "../test/log.ts";
 import completeHandler from "./completeUserTask.ts";
 import listHandler from "./listEscalations.ts";
+
+// Issue #1207: listEscalations runs the canonical engine open-set sweep over raw REST at read time.
+// Stub `fetch` deterministically for the whole file: by default the engine is UNREACHABLE (the sweep is
+// incomplete → rows returned unfiltered); a test may install an engine reporting a given open set.
+const realFetch = globalThis.fetch;
+let engineFetch: typeof fetch = async () => {
+  throw new Error("engine unreachable (test default)");
+};
+globalThis.fetch = (input, init) => engineFetch(input, init);
+after(() => {
+  globalThis.fetch = realFetch;
+});
+function engineReporting(open: { userTaskKey: string; elementId: string }[]): typeof fetch {
+  return async () => new Response(JSON.stringify({ items: open.map((t) => ({ ...t, state: "CREATED" })) }), { status: 200 });
+}
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory doubles, mirrors sibling op tests
 function memApp(
@@ -275,4 +290,50 @@ test("rejects unknown /escalations filter values with 400 (issue #1060)", async 
     const res = await callFiltered(app, query);
     assertEquals(res.status, 400, JSON.stringify(query));
   }
+});
+
+// Issue #1207: a task completed directly on the engine (not via completeUserTask) must be absent from
+// the very next listEscalations call — no poll pass in between — and its stale row is deleted.
+test("listEscalations: drops a task the engine no longer reports open (completed outside nwf)", async () => {
+  const { app, stores } = memApp(
+    [utRow({ user_task_key: "ut-open" }), utRow({ user_task_key: "ut-done-on-engine" })],
+    [],
+  );
+  engineFetch = engineReporting([{ userTaskKey: "ut-open", elementId: "wait-answer" }]);
+  try {
+    const res = await callList(app);
+    assertEquals(res.status, 200);
+    assertEquals(
+      res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey),
+      ["ut-open"],
+    );
+    assertEquals(res.body.page.totalItems, 1);
+    assertEquals(
+      stores.user_tasks.map((r: { user_task_key: string }) => r.user_task_key),
+      ["ut-open"],
+    );
+  } finally {
+    engineFetch = async () => {
+      throw new Error("engine unreachable (test default)");
+    };
+  }
+});
+
+test("listEscalations: a failed or incomplete engine sweep returns persisted rows unfiltered", async () => {
+  for (const failing of [
+    async () => {
+      throw new Error("ECONNREFUSED");
+    },
+    async () => new Response("unauthorized", { status: 401 }),
+  ] satisfies (typeof fetch)[]) {
+    const { app, stores } = memApp([utRow({ user_task_key: "ut-a" }), utRow({ user_task_key: "ut-b" })], []);
+    engineFetch = failing;
+    const res = await callList(app);
+    assertEquals(res.status, 200);
+    assertEquals(res.body.page.totalItems, 2);
+    assertEquals(stores.user_tasks.length, 2);
+  }
+  engineFetch = async () => {
+    throw new Error("engine unreachable (test default)");
+  };
 });
