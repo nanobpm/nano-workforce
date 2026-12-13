@@ -10,6 +10,7 @@
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
+import { engineOpenEscalationKeys } from "../app/service.ts";
 import { noopLog } from "../test/log.ts";
 import completeHandler from "./completeUserTask.ts";
 import listHandler from "./listEscalations.ts";
@@ -336,4 +337,26 @@ test("listEscalations: a failed or incomplete engine sweep returns persisted row
   engineFetch = async () => {
     throw new Error("engine unreachable (test default)");
   };
+});
+
+test("engineOpenEscalationKeys: a hung engine is bounded by the deadline → null (rows stay unfiltered)", async () => {
+  // A fetch that never resolves and ignores the abort signal: only the deadline race can end the wait.
+  engineFetch = () => new Promise<Response>(() => {});
+  try {
+    const t0 = Date.now();
+    const open = await engineOpenEscalationKeys({ restAddress: "http://engine.invalid/v2" }, { timeoutMs: 50 });
+    assertEquals(open, null);
+    assert(Date.now() - t0 < 2000, "sweep must return promptly at the deadline");
+    // The listing itself still returns the persisted rows when the sweep yields null.
+    const { app } = memApp([utRow({ user_task_key: "ut-a" })], []);
+    engineFetch = async () => {
+      throw new Error("engine unreachable (test default)");
+    };
+    const res = await callList(app);
+    assertEquals(res.body.page.totalItems, 1);
+  } finally {
+    engineFetch = async () => {
+      throw new Error("engine unreachable (test default)");
+    };
+  }
 });
