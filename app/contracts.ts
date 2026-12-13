@@ -351,6 +351,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Feature flag for the agentic supply endpoint; a value of 0/off/false/no disables it (enabled when unset).",
   },
+  NANO_AGENTIC_ALLOW_WIDE_BIND: {
+    category: "env",
+    name: "NANO_AGENTIC_ALLOW_WIDE_BIND",
+    owner: "main.ts",
+    semantics:
+      "Explicit override (1/on/true/yes) letting the LOCAL-mode agentic channel start on a non-loopback bind (issue #1206). Unset → a wide bind in LOCAL mode refuses to start; use NANO_AGENTIC_SECRET (SECURE mode) for remote fleets instead.",
+  },
   NANO_AGENTIC_MIN_HARNESS_PROTOCOL: {
     category: "env",
     name: "NANO_AGENTIC_MIN_HARNESS_PROTOCOL",

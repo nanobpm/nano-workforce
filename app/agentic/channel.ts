@@ -82,6 +82,13 @@ export interface MountAgenticChannelOptions {
    * token on every upgrade.
    */
   readonly secure?: boolean;
+  /**
+   * Issue #1206: explicit override permitting a LOCAL-mode channel on a provably non-loopback bind.
+   * Without it, LOCAL mode on a wide bind REFUSES to start (the well-known token would expose worker
+   * presence/terminals to anyone who can reach the port). `main.ts` sets it from
+   * `NANO_AGENTIC_ALLOW_WIDE_BIND`. Prefer SECURE mode (`NANO_AGENTIC_SECRET`) for remote fleets.
+   */
+  readonly allowWideBind?: boolean;
   /** The app's SQLite data layer, threaded to family modules (may be absent when data isn't mounted). */
   readonly data: DataLayer | undefined;
   /**
@@ -184,12 +191,26 @@ export async function mountAgenticChannel(
         { mode: "local", bind: null },
       );
     } else if (!isLoopbackBind(addr)) {
+      const bind = typeof addr === "object" ? addr.address : String(addr);
+      if (!opts.allowWideBind) {
+        // Issue #1206: fail closed. Close the hub (and its transport) before refusing so a refused
+        // boot never strands upgrade handlers on the shared server.
+        await hub.close();
+        throw new Error(
+          `refusing to start: agentic channel is in LOCAL mode (well-known token) but the server is ` +
+            `bound to ${bind}, not loopback — the visibility channel would be OPEN on the LAN. Bind to ` +
+            "loopback (the manifest default; drop URBAN_BIND=all) and reach the app via the app-view " +
+            "proxy, set NANO_AGENTIC_SECRET (SECURE mode) for a remote fleet, set NANO_AGENTIC=off, " +
+            "or explicitly override with NANO_AGENTIC_ALLOW_WIDE_BIND=1.",
+        );
+      }
       log.warn(
         "agentic channel is in LOCAL mode and the server is not bound to loopback — the visibility " +
           "channel is OPEN on the LAN: any peer that can reach this port can attach with the " +
-          "well-known token and watch worker presence/terminals. Set NANO_AGENTIC_SECRET to require " +
-          "a secret, or NANO_AGENTIC=off to disable.",
-        { mode: "local", bind: typeof addr === "object" ? addr.address : String(addr) },
+          "well-known token and watch worker presence/terminals (allowed by " +
+          "NANO_AGENTIC_ALLOW_WIDE_BIND). Set NANO_AGENTIC_SECRET to require a secret, or " +
+          "NANO_AGENTIC=off to disable.",
+        { mode: "local", bind },
       );
     }
   }

@@ -7,7 +7,7 @@ import { type AddressInfo, createServer, type Server } from "node:http";
 import { test } from "node:test";
 import { createLogger } from "@nanobpm/urban/runtime";
 import { WebSocket } from "ws";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import {
   type AgenticChannelHandle,
@@ -374,7 +374,19 @@ function capturingLog(): { log: ReturnType<typeof noopLog>; records: Array<{ lev
   return { log, records };
 }
 
-test("LOCAL mode warns the visibility channel is OPEN on the LAN on a non-loopback bind", async (t) => {
+test("LOCAL mode REFUSES to start on a non-loopback bind without the override (#1206)", async (t) => {
+  const server = createServer((_req, res) => res.end());
+  await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
+  t.after(() => closeServer(server));
+  const { log } = capturingLog();
+  await assertRejects(
+    () => mountAgenticChannel({ server, secret: "", secure: false, data: undefined, log }),
+    Error,
+    "refusing to start",
+  );
+});
+
+test("LOCAL mode on a non-loopback bind starts (with a WARN) when explicitly overridden (#1206)", async (t) => {
   const server = createServer((_req, res) => res.end());
   await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
   const { log, records } = capturingLog();
@@ -382,6 +394,7 @@ test("LOCAL mode warns the visibility channel is OPEN on the LAN on a non-loopba
     server,
     secret: "",
     secure: false,
+    allowWideBind: true,
     data: undefined,
     log,
   });
@@ -391,7 +404,19 @@ test("LOCAL mode warns the visibility channel is OPEN on the LAN on a non-loopba
   });
 
   const warned = records.some((r) => r.level === "warn" && r.msg.includes("OPEN on the LAN"));
-  assert(warned, "LOCAL mode on a non-loopback bind must warn that the visibility channel is exposed");
+  assert(warned, "an overridden wide LOCAL bind must still warn that the visibility channel is exposed");
+});
+
+test("SECURE mode on a non-loopback bind starts without the override (#1206)", async (t) => {
+  const server = createServer((_req, res) => res.end());
+  await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
+  const { log } = capturingLog();
+  const channel = await mountAgenticChannel({ server, secret: "s3cret", secure: true, data: undefined, log });
+  t.after(async () => {
+    await channel.teardown();
+    await closeServer(server);
+  });
+  assert(channel.hub);
 });
 
 test("LOCAL mode warns when the server bind address is unverifiable (not listening)", async (t) => {

@@ -103,7 +103,7 @@ const app = await runFromEnv({ engine, host, port: PORT, handleSignals: false })
 // Trusted-LAN by default (security opt-in): Nano runs on a trusted network, so the channel is ON BY DEFAULT.
 //   - No secret configured  -> LOCAL mode: well-known token, no credential required, honoured from
 //     any origin, so a `nano work` worker appears live with zero configuration (trusted-LAN posture;
-//     a WARN surfaces the exposure on a non-loopback bind).
+//     a non-loopback bind REFUSES to start unless NANO_AGENTIC_ALLOW_WIDE_BIND=1, issue #1206).
 //   - `NANO_AGENTIC_SECRET` (or `NANO_PR_WEBHOOK_SECRET`) set -> SECURE mode: a shared-secret ADR 0028
 //     identity token (the same value on the hub and every peer) required on every upgrade (no
 //     capability credential — that was accept-any friction).
@@ -123,6 +123,8 @@ if (httpServer instanceof Server) {
       server: httpServer,
       secret: agenticSecret ?? "",
       secure,
+      // Issue #1206: LOCAL mode on a wide bind refuses to start unless explicitly overridden.
+      allowWideBind: /^(1|on|true|yes)$/i.test(envVar("NANO_AGENTIC_ALLOW_WIDE_BIND") ?? ""),
       data: app.data,
       // #544: advisory, read-only element-instance resolution over the shared engine's wait-state
       // read model, so the relay slice can key a captured agent session on the element INSTANCE it
