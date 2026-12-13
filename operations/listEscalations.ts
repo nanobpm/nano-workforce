@@ -10,12 +10,19 @@
 // consume (`userTasks` + the pure `toEscalationView` derivation in app/userTasks.ts) — NOT a second
 // source of truth. A row exists iff its task is open, so the list reflects live pending work.
 //
+// Read-time freshness (issue #1207): the read model is reconciled only once per poll PASS, so a task
+// completed outside nwf (straight on the engine, Tasklist, a timer, a cancelled instance) would stay
+// listed for minutes. Each call therefore runs the poller's canonical engine open-set sweep
+// (`engineOpenEscalationKeys`) and drops — and deletes — any persisted row the engine no longer reports
+// open. Only on a COMPLETE sweep; a partial/failed sweep returns the rows unfiltered (no false empties).
+//
 // The optional shared-secret guard stays HERE (the runtime does not enforce OpenAPI `security`):
 // when NANO_PR_WEBHOOK_SECRET is set, callers must present it via the x-hook-secret header. Unset →
 // open (unchanged default), mirroring `listActivePrs`.
 import { escalationExpectedFields } from "../app/agentCompletion.ts";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { applyEscalationFilter, parseEscalationFilter } from "../app/listFilters.ts";
+import { engineOpenEscalationKeys } from "../app/service.ts";
 import { toEscalationView, userTasks } from "../app/userTasks.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -30,7 +37,19 @@ export default defineOperation("listEscalations", async ({ req, query }, app) =>
   // Issue #1060: server-side filters (kind/repo/key), AND-combined; page.totalItems is the filtered count.
   const parsed = parseEscalationFilter({ ...query });
   if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
-  const rows = await userTasks(app.data).all();
+  const persisted = await userTasks(app.data).all();
+  const open = await engineOpenEscalationKeys();
+  const rows = open ? persisted.filter((row) => open.has(row.user_task_key)) : persisted;
+  if (open) {
+    for (const row of persisted) {
+      if (open.has(row.user_task_key)) continue;
+      try {
+        await userTasks(app.data).delete(row.user_task_key);
+      } catch (err) {
+        app.log.warn(`listEscalations: could not delete stale user task ${row.user_task_key}: ${err}`);
+      }
+    }
+  }
   const escalations = rows
     .sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0))
     .map((row) => ({

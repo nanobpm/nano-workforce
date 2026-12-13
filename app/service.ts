@@ -43,6 +43,7 @@ import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
+import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
@@ -5057,6 +5058,7 @@ interface OpenUserTask {
 async function sweepOpenEscalationTasks(
   base: string,
   headers: EngineHeaderSource,
+  signal?: AbortSignal,
 ): Promise<{ tasks: OpenUserTask[]; complete: boolean }> {
   const out: OpenUserTask[] = [];
   let complete = false;
@@ -5064,9 +5066,11 @@ async function sweepOpenEscalationTasks(
   const limit = 100;
   let from = 0;
   for (let guard = 0; guard < 1000; guard++) {
+    if (signal?.aborted) break; // caller's deadline elapsed → INCOMPLETE
     let items: UserTaskSearchItem[];
     try {
       const res = await fetch(`${base}/user-tasks/search`, {
+        signal,
         method: "POST",
         headers: await resolveEngineHeaders(headers),
         body: JSON.stringify({ filter: { state: "CREATED" }, page: { from, limit } }),
@@ -5097,6 +5101,39 @@ async function sweepOpenEscalationTasks(
     from += items.length;
   }
   return { tasks: out, complete };
+}
+
+/** Read-time freshness for `listEscalations` (issue #1207): the engine's CURRENT open escalation
+ * `userTaskKey` set, from the SAME canonical sweep the poller uses ({@link sweepOpenEscalationTasks}) —
+ * no second sweep. Answers `null` when the sweep was partial/failed, so the caller keeps the persisted
+ * rows unfiltered (the poller's #1122 delete gate: absence is decided only on a COMPLETE open set). */
+export const ENGINE_OPEN_ESCALATION_TIMEOUT_MS = 4000;
+export async function engineOpenEscalationKeys(
+  engineRest?: EngineRest,
+  opts: { timeoutMs?: number } = {},
+): Promise<Set<string> | null> {
+  const rest = engineRest ?? { restAddress: resolveEngineAddress().restAddress };
+  const base = rest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, rest.auth);
+  // This runs on the user-facing GET /escalations path, so it is BOUNDED: a hung/slow engine must not
+  // hang the listing. The signal aborts in-flight fetches; the race also covers a hang outside fetch
+  // (e.g. header/token resolution). On timeout → null → persisted rows unfiltered.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, opts.timeoutMs ?? ENGINE_OPEN_ESCALATION_TIMEOUT_MS);
+  });
+  const sweep = sweepOpenEscalationTasks(base, headers, controller.signal)
+    .then((s) => (s.complete && !controller.signal.aborted ? new Set(s.tasks.map((t) => t.userTaskKey)) : null))
+    .catch(() => null);
+  try {
+    return await Promise.race([sweep, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Reconcile the unified Tasks-inbox read-model (`user_tasks`) against the engine's currently-open
