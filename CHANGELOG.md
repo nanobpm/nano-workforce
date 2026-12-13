@@ -1,3 +1,9 @@
+## [0.247.1](https://github.com/nanobpm/nano-workforce/compare/v0.247.0...v0.247.1) (2026-12-13)
+
+### Bug Fixes
+
+* **escalations:** reflect engine open set in listEscalations at read time ([#1209](https://github.com/nanobpm/nano-workforce/issues/1209)) ([9d952aa](https://github.com/nanobpm/nano-workforce/commit/9d952aae2c8dff891c0db7ee34f3bfd9cf1802fe)), closes [#1207](https://github.com/nanobpm/nano-workforce/issues/1207)
+
 ## [0.247.0](https://github.com/nanobpm/nano-workforce/compare/v0.246.1...v0.247.0) (2026-12-12)
 
 ### Features
