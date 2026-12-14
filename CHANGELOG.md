@@ -1,3 +1,9 @@
+## [0.249.0](https://github.com/nanobpm/nano-workforce/compare/v0.248.2...v0.249.0) (2026-12-14)
+
+### Features
+
+* **converge:** shadow-score the converge gate to gather calibration data ([#1218](https://github.com/nanobpm/nano-workforce/issues/1218)) ([a4b918f](https://github.com/nanobpm/nano-workforce/commit/a4b918ff99ea849e37c97b06c73195f8703b22c1)), closes [#811](https://github.com/nanobpm/nano-workforce/issues/811)
+
 ## [0.248.2](https://github.com/nanobpm/nano-workforce/compare/v0.248.1...v0.248.2) (2026-12-14)
 
 ### Bug Fixes
