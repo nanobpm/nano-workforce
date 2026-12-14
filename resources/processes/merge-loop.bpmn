@@ -182,6 +182,7 @@
           <zeebe:output source="=null" target="failingChecks" />
           <zeebe:output source="=null" target="pendingChecks" />
           <zeebe:output source="=null" target="mergeFixInstructions" />
+          <zeebe:output source="=null" target="mergeRebaseInstructions" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_deps</bpmn:incoming>
@@ -502,7 +503,8 @@
           <zeebe:input source="=prKey" target="prKey" />
           <zeebe:input source="=answer" target="answer" />
           <zeebe:input source="=&#34;merge&#34;" target="answerContext" />
-          <zeebe:output source="=if answer = null then null else (if starts with(lower case(trim(answer)), &#34;fix&#34;) and (string length(trim(answer)) = 3 or not(matches(substring(lower case(trim(answer)), 4, 1), &#34;[a-z0-9_]&#34;))) then trim(answer) else null)" target="mergeFixInstructions" />
+          <zeebe:output source="=if answer = null or mergeState = &#34;conflict&#34; then null else (if starts with(lower case(trim(answer)), &#34;fix&#34;) and (string length(trim(answer)) = 3 or not(matches(substring(lower case(trim(answer)), 4, 1), &#34;[a-z0-9_]&#34;))) then trim(answer) else null)" target="mergeFixInstructions" />
+          <zeebe:output source="=if answer = null or mergeState != &#34;conflict&#34; then null else (if trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;) then null else trim(answer))" target="mergeRebaseInstructions" />
           <zeebe:output source="=null" target="status" />
           <zeebe:output source="=null" target="ciBlockedReconciled" />
         </zeebe:ioMapping>
@@ -510,10 +512,11 @@
       <bpmn:incoming>f_m_answerRecord</bpmn:incoming>
       <bpmn:outgoing>f_m_answerGw</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:exclusiveGateway id="gw-merge-answer" name="operator fix?" default="f_m_answer">
+    <bpmn:exclusiveGateway id="gw-merge-answer" name="operator instructions?" default="f_m_answer">
       <bpmn:incoming>f_m_answerGw</bpmn:incoming>
       <bpmn:outgoing>f_m_answer</bpmn:outgoing>
       <bpmn:outgoing>f_m_answerFix</bpmn:outgoing>
+      <bpmn:outgoing>f_m_answerRebase</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:exclusiveGateway id="gw-ci-fix" name="auto-fix CI?" default="f_ci_giveup">
       <bpmn:incoming>f_m_mCiFix</bpmn:incoming>
@@ -542,7 +545,7 @@
           <zeebe:ioMapping>
             <zeebe:input source="=null" target="friction" />
             <zeebe:input source="=(if (is defined(mergeFixInstructions) = false or mergeFixInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator fix instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions — act on them even if no check is reported failing (a required check may be hung/pending):&#10;&#10;&#34; + mergeFixInstructions) + (if (failingChecksList = null or failingChecksList = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Failing checks to make green:&#10;&#34; + failingChecksList) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
-            <zeebe:input source="=ciFixRound" target="guardCiFixRound" />
+            <zeebe:input source="=if (is defined(mergeFixInstructions) and mergeFixInstructions != null) then 0 else ciFixRound" target="guardCiFixRound" />
             <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
             <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
             <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
@@ -743,6 +746,7 @@
     </bpmn:exclusiveGateway>
     <bpmn:subProcess id="SP_rebase" name="Rebase">
       <bpmn:incoming>f_reb_go</bpmn:incoming>
+      <bpmn:incoming>f_m_answerRebase</bpmn:incoming>
       <bpmn:outgoing>f_reb_spdone</bpmn:outgoing>
       <bpmn:startEvent id="reb_start">
         <bpmn:outgoing>f_reb_s0</bpmn:outgoing>
@@ -761,11 +765,11 @@
           </zeebe:properties>
           <zeebe:ioMapping>
             <zeebe:input source="=null" target="friction" />
-            <zeebe:input source="=(if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
+            <zeebe:input source="=(if (is defined(mergeRebaseInstructions) = false or mergeRebaseInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator resolution instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions for resolving the conflict — they take priority over your own conflict-resolution heuristics:&#10;&#10;&#34; + mergeRebaseInstructions) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
             <zeebe:input source="=ciFixRound" target="guardCiFixRound" />
             <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
             <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
-            <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
+            <zeebe:input source="=if (is defined(mergeRebaseInstructions) and mergeRebaseInstructions != null) then 0 else rebaseRound" target="guardRebaseRound" />
             <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
             <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />
             <zeebe:input source="=mergeRetryMax" target="guardMergeRetryMax" />
@@ -1024,6 +1028,9 @@
     <bpmn:sequenceFlow id="f_m_answerRecord" sourceRef="wait-merge-answer" targetRef="record-merge-answer" />
     <bpmn:sequenceFlow id="f_m_answerGw" sourceRef="record-merge-answer" targetRef="gw-merge-answer" />
     <bpmn:sequenceFlow id="f_m_answer" name="retry / accept — re-arm" sourceRef="gw-merge-answer" targetRef="arm-merge" />
+    <bpmn:sequenceFlow id="f_m_answerRebase" name="conflict — operator-directed rebase round" sourceRef="gw-merge-answer" targetRef="SP_rebase">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeRebaseInstructions != null</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_m_answerFix" name="fix: — operator-directed fix round" sourceRef="gw-merge-answer" targetRef="SP_cifix">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeFixInstructions != null</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
@@ -1081,7 +1088,7 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-merge-stall" bpmnElement="gw-merge-stall" isMarkerVisible="true">
         <dc:Bounds x="1563" y="1855" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1546" y="1950" width="85" height="42" />
+          <dc:Bounds x="1546" y="1808" width="85" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-mergeable" bpmnElement="gw-mergeable" isMarkerVisible="true">
@@ -1210,22 +1217,22 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-merge-answer" bpmnElement="gw-merge-answer" isMarkerVisible="true">
         <dc:Bounds x="2363" y="1535" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2298" y="1570" width="60" height="28" />
+          <dc:Bounds x="2324" y="1670" width="88" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-ci-fix" bpmnElement="gw-ci-fix" isMarkerVisible="true">
         <dc:Bounds x="1163" y="1535" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1084" y="1590" width="89" height="14" />
+          <dc:Bounds x="1144" y="1610" width="89" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_SP_cifix" bpmnElement="SP_cifix">
-        <dc:Bounds x="2538" y="1520" width="100" height="80" />
+        <dc:Bounds x="2538" y="1680" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-ci-outcome" bpmnElement="gw-ci-outcome" isMarkerVisible="true">
-        <dc:Bounds x="2738" y="1535" width="50" height="50" />
+        <dc:Bounds x="2738" y="1695" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2652" y="1570" width="63" height="28" />
+          <dc:Bounds x="2652" y="1730" width="63" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-rebase" bpmnElement="gw-rebase" isMarkerVisible="true">
@@ -1235,12 +1242,12 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_SP_rebase" bpmnElement="SP_rebase">
-        <dc:Bounds x="1338" y="1680" width="100" height="80" />
+        <dc:Bounds x="2538" y="1520" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-rebase-outcome" bpmnElement="gw-rebase-outcome" isMarkerVisible="true">
-        <dc:Bounds x="1563" y="1695" width="50" height="50" />
+        <dc:Bounds x="2738" y="1535" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1597" y="1750" width="63" height="28" />
+          <dc:Bounds x="2652" y="1670" width="63" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-merge-dep" bpmnElement="record-merge-dep">
@@ -1293,21 +1300,21 @@
         <di:waypoint x="2570" y="280" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_rearm" bpmnElement="f_ci_rearm">
+        <di:waypoint x="2763" y="1745" />
+        <di:waypoint x="2763" y="1780" />
+        <di:waypoint x="402" y="1780" />
+        <di:waypoint x="402" y="320" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="446" y="1719" width="88" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_rearm" bpmnElement="f_reb_rearm">
         <di:waypoint x="2763" y="1585" />
         <di:waypoint x="2763" y="1640" />
         <di:waypoint x="402" y="1640" />
         <di:waypoint x="402" y="320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1019" y="1645" width="88" height="56" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_rearm" bpmnElement="f_reb_rearm">
-        <di:waypoint x="1588" y="1745" />
-        <di:waypoint x="1588" y="1780" />
-        <di:waypoint x="402" y="1780" />
-        <di:waypoint x="402" y="320" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="916" y="1733" width="78" height="42" />
+          <dc:Bounds x="1044" y="1593" width="78" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_msp_giveup" bpmnElement="f_msp_giveup">
@@ -1319,7 +1326,7 @@
         <di:waypoint x="1788" y="1515" />
         <di:waypoint x="1788" y="1520" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2178" y="1860" width="85" height="28" />
+          <dc:Bounds x="2178" y="1822" width="85" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_giveup" bpmnElement="f_ci_giveup">
@@ -1417,10 +1424,31 @@
         <di:waypoint x="402" y="1640" />
         <di:waypoint x="402" y="320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="947" y="1593" width="57" height="42" />
+          <dc:Bounds x="1047" y="1645" width="57" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_ci_waitDep" bpmnElement="f_ci_waitDep">
+        <di:waypoint x="2788" y="1720" />
+        <di:waypoint x="2938" y="1720" />
+        <di:waypoint x="2938" y="1600" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2836" y="1725" width="75" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_escAttempt" bpmnElement="f_ci_escAttempt">
+        <di:waypoint x="2788" y="1720" />
+        <di:waypoint x="2808" y="1720" />
+        <di:waypoint x="2808" y="1695" />
+        <di:waypoint x="3008" y="1695" />
+        <di:waypoint x="3008" y="715" />
+        <di:waypoint x="2868" y="715" />
+        <di:waypoint x="2868" y="740" />
+        <di:waypoint x="2888" y="740" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2943" y="1631" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_escAttempt" bpmnElement="f_reb_escAttempt">
         <di:waypoint x="2763" y="1535" />
         <di:waypoint x="2763" y="1500" />
         <di:waypoint x="3008" y="1500" />
@@ -1429,43 +1457,7 @@
         <di:waypoint x="2868" y="740" />
         <di:waypoint x="2888" y="740" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2876" y="1478" width="60" height="14" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_waitDep" bpmnElement="f_reb_waitDep">
-        <di:waypoint x="1613" y="1720" />
-        <di:waypoint x="2938" y="1720" />
-        <di:waypoint x="2938" y="1600" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="2248" y="1725" width="75" height="28" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_escAttempt" bpmnElement="f_reb_escAttempt">
-        <di:waypoint x="1613" y="1720" />
-        <di:waypoint x="1633" y="1720" />
-        <di:waypoint x="1633" y="1695" />
-        <di:waypoint x="3008" y="1695" />
-        <di:waypoint x="3008" y="715" />
-        <di:waypoint x="2868" y="715" />
-        <di:waypoint x="2868" y="740" />
-        <di:waypoint x="2888" y="740" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="2956" y="1700" width="64" height="42" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_escConflict" bpmnElement="f_reb_escConflict">
-        <di:waypoint x="1613" y="1720" />
-        <di:waypoint x="1633" y="1720" />
-        <di:waypoint x="1633" y="1695" />
-        <di:waypoint x="2808" y="1695" />
-        <di:waypoint x="2808" y="1438" />
-        <di:waypoint x="1826" y="1438" />
-        <di:waypoint x="1826" y="1605" />
-        <di:waypoint x="1718" y="1605" />
-        <di:waypoint x="1718" y="1580" />
-        <di:waypoint x="1738" y="1580" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="2287" y="1405" width="60" height="28" />
+          <dc:Bounds x="3013" y="1087" width="64" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_mw_timeout" bpmnElement="f_mw_timeout">
@@ -1525,7 +1517,7 @@
         <di:waypoint x="1118" y="2020" />
         <di:waypoint x="1138" y="2020" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1032" y="1712" width="81" height="56" />
+          <dc:Bounds x="1032" y="1812" width="81" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_m_mBlocked" bpmnElement="f_m_mBlocked">
@@ -1536,19 +1528,33 @@
           <dc:Bounds x="1018" y="352" width="88" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_ci_go" bpmnElement="f_ci_go">
+        <di:waypoint x="1188" y="1585" />
+        <di:waypoint x="1188" y="1605" />
+        <di:waypoint x="2258" y="1605" />
+        <di:waypoint x="2258" y="1585" />
+        <di:waypoint x="2433" y="1585" />
+        <di:waypoint x="2433" y="1438" />
+        <di:waypoint x="3068" y="1438" />
+        <di:waypoint x="3068" y="1820" />
+        <di:waypoint x="2518" y="1820" />
+        <di:waypoint x="2518" y="1740" />
+        <di:waypoint x="2538" y="1740" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1679" y="1572" width="49" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_go" bpmnElement="f_reb_go">
         <di:waypoint x="1213" y="440" />
         <di:waypoint x="1233" y="440" />
         <di:waypoint x="1233" y="465" />
         <di:waypoint x="1543" y="465" />
         <di:waypoint x="1543" y="1020" />
-        <di:waypoint x="3068" y="1020" />
-        <di:waypoint x="3068" y="1820" />
-        <di:waypoint x="1318" y="1820" />
-        <di:waypoint x="1318" y="1740" />
-        <di:waypoint x="1338" y="1740" />
+        <di:waypoint x="2518" y="1020" />
+        <di:waypoint x="2518" y="1540" />
+        <di:waypoint x="2538" y="1540" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2281" y="987" width="49" height="28" />
+          <dc:Bounds x="2006" y="987" width="49" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_m_gQueued" bpmnElement="f_m_gQueued">
@@ -1632,13 +1638,17 @@
         <di:waypoint x="2013" y="1080" />
         <di:waypoint x="2033" y="1080" />
         <di:waypoint x="2033" y="1055" />
-        <di:waypoint x="3008" y="1055" />
+        <di:waypoint x="2458" y="1055" />
+        <di:waypoint x="2458" y="1605" />
+        <di:waypoint x="2658" y="1605" />
+        <di:waypoint x="2658" y="1500" />
+        <di:waypoint x="3008" y="1500" />
         <di:waypoint x="3008" y="715" />
         <di:waypoint x="2868" y="715" />
         <di:waypoint x="2868" y="740" />
         <di:waypoint x="2888" y="740" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2481" y="1060" width="80" height="28" />
+          <dc:Bounds x="2671" y="1467" width="80" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_m_gAbandoned" bpmnElement="f_m_gAbandoned">
@@ -1654,17 +1664,28 @@
           <dc:Bounds x="1523" y="1304" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_ci_waitDep" bpmnElement="f_ci_waitDep">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_m_answerFix" bpmnElement="f_m_answerFix">
+        <di:waypoint x="2388" y="1535" />
+        <di:waypoint x="2388" y="1438" />
+        <di:waypoint x="3068" y="1438" />
+        <di:waypoint x="3068" y="1820" />
+        <di:waypoint x="2518" y="1820" />
+        <di:waypoint x="2518" y="1740" />
+        <di:waypoint x="2538" y="1740" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2347" y="1377" width="88" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_waitDep" bpmnElement="f_reb_waitDep">
         <di:waypoint x="2788" y="1560" />
         <di:waypoint x="2888" y="1560" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2721" y="1467" width="75" height="28" />
+          <dc:Bounds x="2781" y="1467" width="75" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_mw_stall" bpmnElement="f_mw_stall">
-        <di:waypoint x="870" y="618" />
-        <di:waypoint x="870" y="1820" />
-        <di:waypoint x="1388" y="1820" />
+        <di:waypoint x="888" y="600" />
+        <di:waypoint x="1388" y="600" />
         <di:waypoint x="1388" y="1840" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_msp_gate" bpmnElement="f_msp_gate">
@@ -1675,22 +1696,13 @@
         <di:waypoint x="1206" y="1880" />
         <di:waypoint x="1338" y="1880" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_ci_go" bpmnElement="f_ci_go">
-        <di:waypoint x="1188" y="1585" />
-        <di:waypoint x="1188" y="1620" />
-        <di:waypoint x="2588" y="1620" />
-        <di:waypoint x="2588" y="1600" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="1564" y="1587" width="49" height="28" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_spdone" bpmnElement="f_ci_spdone">
-        <di:waypoint x="2638" y="1560" />
-        <di:waypoint x="2738" y="1560" />
+        <di:waypoint x="2638" y="1720" />
+        <di:waypoint x="2738" y="1720" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_spdone" bpmnElement="f_reb_spdone">
-        <di:waypoint x="1438" y="1720" />
-        <di:waypoint x="1563" y="1720" />
+        <di:waypoint x="2638" y="1560" />
+        <di:waypoint x="2738" y="1560" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_m_landedProbe" bpmnElement="f_m_landedProbe">
         <di:waypoint x="1806" y="120" />
@@ -1713,20 +1725,29 @@
         <di:waypoint x="3113" y="2040" />
         <di:waypoint x="3113" y="145" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_m_answerFix" bpmnElement="f_m_answerFix">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_m_answerRebase" bpmnElement="f_m_answerRebase">
         <di:waypoint x="2413" y="1560" />
         <di:waypoint x="2538" y="1560" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2432" y="1359" width="88" height="56" />
+          <dc:Bounds x="2432" y="1679" width="88" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_recheck" bpmnElement="f_ci_recheck">
-        <di:waypoint x="2763" y="1585" />
-        <di:waypoint x="2763" y="1640" />
-        <di:waypoint x="577" y="1640" />
+        <di:waypoint x="2763" y="1745" />
+        <di:waypoint x="2763" y="1780" />
+        <di:waypoint x="577" y="1780" />
         <di:waypoint x="577" y="305" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="582" y="959" width="85" height="28" />
+          <dc:Bounds x="582" y="1029" width="85" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reb_escConflict" bpmnElement="f_reb_escConflict">
+        <di:waypoint x="2763" y="1585" />
+        <di:waypoint x="2763" y="1620" />
+        <di:waypoint x="1788" y="1620" />
+        <di:waypoint x="1788" y="1600" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2666" y="1587" width="60" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_msp_rederive" bpmnElement="f_msp_rederive">
