@@ -1,6 +1,6 @@
 // Issue #1052: carry an accepted closer-look assessment across merge-only heads.
 import { test } from "node:test";
-import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import { assert, assertEquals, assertStringIncludes, assertThrows } from "#test-assert";
 import { parseMergeOnly, parsePrSideDiff } from "./assessmentCarry.ts";
 import {
   type AssessmentCarryReader,
@@ -118,9 +118,13 @@ test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing close
   // Base commits brought in by the merge (second-parent side) are ignored — only the first-parent chain counts.
   assertEquals(parseMergeOnly({ status: "ahead", commits: [cm("m1", "m0"), cm(H, F, "m1")] }, F, H), true);
   assertEquals(parseMergeOnly({ status: "ahead", commits: [cm("x0000000", F), cm(H, "x0000000", "m1")] }, F, H), false);
-  assertEquals(parseMergeOnly({ status: "ahead", commits: [cm(H, "gone000", "m1")] }, F, H), null, "broken chain fails closed");
-  assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }] }, F, H), null);
+  // Unreadable ancestry THROWS (fail closed) — only a verified non-descendant is null.
+  assertThrows(() => parseMergeOnly({ status: "ahead", commits: [cm(H, "gone000", "m1")] }, F, H), Error, "unreadable");
+  assertThrows(() => parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }] }, F, H), Error, "unreadable");
+  assertThrows(() => parseMergeOnly({ status: "ahead", commits: [] }, F, H), Error, "unreadable");
+  assertThrows(() => parseMergeOnly({}, F, H), Error, "unreadable");
   assertEquals(parseMergeOnly({ status: "diverged", commits: [] }, F, H), null);
+  assertEquals(parseMergeOnly({ status: "behind", commits: [] }, F, H), null);
 });
 
 test("a carried marker posted under the operator account resumes attributed to the ORIGINAL acceptor", async () => {
@@ -148,10 +152,21 @@ test("a NON-merge commit never carries, even when the normalised diff is identic
   assertEquals(r.kind, "none");
 });
 
-test("a clean merge that rewrote unchanged CONTEXT around the PR edit still carries", async () => {
+test("a merge-only head whose context changed escalates as conflicts — an edit may have been relocated", async () => {
   const ctx = diff({ "a.ts": "@@ -3,2 +3,3 @@\n x2\n+y" });
   const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: ctx }, true));
-  assertEquals(r.kind, "carried");
+  assertEquals(r, { kind: "conflicts", from: ACC.slice(0, 7), files: ["a.ts"] });
+  // Same added/removed lines moved to a different function by a conflict resolution: never carried.
+  const moved = diff({ "a.ts": "@@ -1,2 +1,3 @@ fn other\n x\n+y" });
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: moved }, true))).kind, "conflicts");
+});
+
+test("unreadable ancestry (the reader throws) never carries, even with an identical diff", async () => {
+  const r: AssessmentCarryReader = {
+    prSideDiff: async () => PR,
+    mergeOnly: async () => parseMergeOnly({ status: "ahead", commits: [{ sha: HEAD, parents: [{ sha: "gone000" }, { sha: "m1" }] }] }, ACC, HEAD),
+  };
+  assertEquals((await acceptanceFor(accepted, HEAD, r)).kind, "none");
 });
 
 test("a context-only change on a NON-descendant (rebase) does not carry — context is ignored only with ancestry proof", async () => {

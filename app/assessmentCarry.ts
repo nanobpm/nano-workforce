@@ -41,35 +41,40 @@ export function parsePrSideDiff(j: unknown): PrSideDiff | null {
 }
 
 /** Pure: from a `compare/<from>...<head>` body — walks head's FIRST-PARENT chain back to `from`: true
- * when every commit on it is a merge, false when it reaches a non-merge commit, null when the chain
- * cannot be verified (not a descendant, truncated/missing commits). Commits merged in from base are
- * second parents and so are ignored. */
+ * when every commit on it is a merge, false when it reaches a non-merge commit, null ONLY when GitHub
+ * verifiably reports head is not a descendant (`behind`/`diverged`, e.g. a rebase). Any unreadable or
+ * unverifiable shape (malformed body, truncated/missing commits, broken chain) THROWS, so the caller
+ * fails closed instead of treating it as a rebase. Base commits merged in are second parents (ignored). */
 export function parseMergeOnly(j: unknown, from: string, head: string): boolean | null {
-  if (j === null || typeof j !== "object" || !("status" in j) || !("commits" in j) || !Array.isArray(j.commits)) return null;
-  if (j.status !== "ahead" || j.commits.length === 0) return null;
+  const unreadable = (why: string): never => {
+    throw new Error(`merge-only ancestry unreadable: ${why}`);
+  };
+  if (j === null || typeof j !== "object" || !("status" in j)) return unreadable("no status");
+  if (j.status === "behind" || j.status === "diverged") return null;
+  if (j.status !== "ahead" || !("commits" in j) || !Array.isArray(j.commits) || j.commits.length === 0) return unreadable("not ahead");
   const parents = new Map<string, string[]>();
   for (const c of j.commits) {
-    if (c === null || typeof c !== "object" || !("sha" in c) || typeof c.sha !== "string") return null;
-    if (!("parents" in c) || !Array.isArray(c.parents)) return null;
+    if (c === null || typeof c !== "object" || !("sha" in c) || typeof c.sha !== "string") return unreadable("commit sha");
+    if (!("parents" in c) || !Array.isArray(c.parents)) return unreadable("commit parents");
     const ps: string[] = [];
     for (const p of c.parents) {
-      if (p === null || typeof p !== "object" || !("sha" in p) || typeof p.sha !== "string") return null;
+      if (p === null || typeof p !== "object" || !("sha" in p) || typeof p.sha !== "string") return unreadable("parent sha");
       ps.push(p.sha.toLowerCase());
     }
     parents.set(c.sha.toLowerCase(), ps);
   }
   const isFrom = (sha: string) => sha.startsWith(from.toLowerCase()) && from.length >= 7;
   const full = [...parents.keys()].find((k) => k.startsWith(head.toLowerCase()) && head.length >= 7);
-  if (full === undefined) return null;
+  if (full === undefined) return unreadable("head missing");
   let cur = full;
   for (let i = 0; i <= parents.size; i++) {
     const ps = parents.get(cur);
-    if (ps === undefined) return null;
+    if (ps === undefined) return unreadable("broken first-parent chain");
     if (ps.length < 2) return false;
     if (isFrom(ps[0])) return true;
     cur = ps[0];
   }
-  return null;
+  return unreadable("chain did not reach from");
 }
 
 /** The real reader for `repo#prNumber` (the base is read once, lazily). */

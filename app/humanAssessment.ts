@@ -239,24 +239,13 @@ export function normalisePatch(patch: string): string {
     .join("\n");
 }
 
-/** Pure: the PR's EDITS only — added/removed lines, with each hunk reduced to a bare separator. A clean
- * merge from base can rewrite the unchanged CONTEXT around a PR edit without touching the edit; only
- * compare this form once ancestry proves the head is merge-only (never for a non-descendant). */
-export function patchEdits(patch: string): string {
-  return normalisePatch(patch)
-    .split("\n")
-    .filter((l) => l.startsWith("@@") || l.startsWith("+") || l.startsWith("-") || l.startsWith("\\"))
-    .map((l) => (l.startsWith("@@") ? "@@" : l))
-    .join("\n");
-}
-
 /** One file of a PR-side diff: its normalised patch (null when GitHub omitted it — binary/too large). */
 export type PrSideDiff = ReadonlyMap<string, string | null>;
 
 /** Pure: the files whose PR-side diff differs between two heads, or null when the comparison is
  * inconclusive (an omitted patch on a file that appears in either side). Empty ⇒ identical. */
-export function prDiffDelta(a: PrSideDiff, b: PrSideDiff, editsOnly = false): string[] | null {
-  const norm = editsOnly ? patchEdits : normalisePatch;
+export function prDiffDelta(a: PrSideDiff, b: PrSideDiff): string[] | null {
+  const norm = normalisePatch;
   const files = new Set([...a.keys(), ...b.keys()]);
   const out: string[] = [];
   for (const f of [...files].sort()) {
@@ -270,7 +259,7 @@ export function prDiffDelta(a: PrSideDiff, b: PrSideDiff, editsOnly = false): st
 
 /** I/O seam for `acceptanceFor`: the PR-side diff of a sha (null/throw ⇒ inconclusive), and whether
  * `head` adds only merge commits on top of `from` (true), adds a non-merge commit (false), or is not a
- * descendant of it — e.g. a rebase (null). */
+ * verifiably not a descendant of it — e.g. a rebase (null). Unreadable ancestry must THROW (fail closed). */
 export interface AssessmentCarryReader {
   prSideDiff: (sha: string) => Promise<PrSideDiff | null>;
   mergeOnly: (from: string, head: string) => Promise<boolean | null>;
@@ -302,16 +291,14 @@ export async function acceptanceFor(
     const delta = prDiffDelta(was, now);
     if (delta === null) return { kind: "none" };
     // Ancestry first: a new NON-merge commit can change code while leaving the normalised diff equal
-    // (an edit moved between repeated blocks) — never carry across one. `null` (not a descendant, e.g.
-    // a rebase) still carries an IDENTICAL diff; only a proven merge-only head may ignore context.
+    // (an edit moved between repeated blocks) — never carry across one. `null` (verified non-descendant,
+    // e.g. a rebase) still carries an IDENTICAL diff; unreadable ancestry throws ⇒ `none` below.
     const mergeOnly = await reader.mergeOnly(prior.sha, head.trim());
     if (mergeOnly === false) return { kind: "none" };
-    const carried: AssessmentAcceptance = { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
-    if (delta.length === 0) return carried;
-    if (mergeOnly !== true) return { kind: "none" };
-    const edits = prDiffDelta(was, now, true);
-    if (edits === null) return { kind: "none" };
-    return edits.length === 0 ? carried : { kind: "conflicts", from: prior.sha, files: edits };
+    // Only a byte-identical (line-shift-normalised) PR-side diff carries. Any other change — even one
+    // that only rewrote context — could relocate an edit, so a merge-only head escalates naming files.
+    if (delta.length === 0) return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
+    return mergeOnly === true ? { kind: "conflicts", from: prior.sha, files: delta } : { kind: "none" };
   } catch {
     return { kind: "none" };
   }
