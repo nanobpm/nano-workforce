@@ -2026,9 +2026,9 @@ export async function fetchPrState(
     head?: { sha?: string | null };
     base?: { ref?: string | null };
   };
-  const restView = { state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null };
+  const restView = restMergeView(j);
   // REST `merged:true` on a non-closed PR, or a partial/contradictory signal → UNKNOWN (never abandon).
-  if ((j.merged === true && (j.state ?? "").toLowerCase() !== "closed") || isAmbiguousMergeSignal(restView)) return null;
+  if (restView === null) return null;
   const restMerged = isConfirmedMerged(restView);
   const mergeQueueEntry = opts?.withMergeQueue
     ? await fetchMergeQueueMembership(repo, number, j.base?.ref ?? "", token)
@@ -2633,6 +2633,20 @@ export function isTransientMergeRace(detail: string): boolean {
   );
 }
 
+/** The ONE REST single-PR merge normaliser (issue #1222 review): maps `{merged, merged_at, state}` to
+ * the gh `{state, mergedAt}` shape, or `null` (UNKNOWN) when the read is inconsistent — REST
+ * `merged:true` on a non-closed PR, or a partial/contradictory merge signal. Every REST merge read
+ * (fetchPrState, confirmMergedOnGitHub) goes through it so no caller can confirm what another rejects. */
+export function restMergeView(j: {
+  merged?: boolean;
+  merged_at?: string | null;
+  state?: string;
+}): { state: string; mergedAt: string | null } | null {
+  if (j.merged === true && (j.state ?? "").toLowerCase() !== "closed") return null;
+  const view = { state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null };
+  return isAmbiguousMergeSignal(view) ? null : view;
+}
+
 /** Read whether GitHub confirms the PR merged (`gh pr view --json state,mergedAt`, or the REST pull
  * on the token transport). `true`/`false` from a successful read; `null` when the PR could not be
  * read (no transport, transport failure) — callers must not treat `null` as confirmation. */
@@ -2645,7 +2659,10 @@ export async function confirmMergedOnGitHub(
     if (await useGh()) {
       const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"]);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      return isConfirmedMerged(JSON.parse(out) as { state?: string; mergedAt?: string | null });
+      const v = JSON.parse(out) as { state?: string; mergedAt?: string | null };
+      const view = { state: v.state ?? null, mergedAt: v.mergedAt ?? null };
+      // A partial/contradictory read is UNKNOWN, never a confirmation (same rule as fetchPrState).
+      return isAmbiguousMergeSignal(view) ? null : isConfirmedMerged(view);
     }
     if (!token) return null;
     const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
@@ -2654,7 +2671,8 @@ export async function confirmMergedOnGitHub(
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = (await r.json()) as { merged?: boolean; merged_at?: string | null; state?: string };
-    return isConfirmedMerged({ state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null });
+    const view = restMergeView(j);
+    return view === null ? null : isConfirmedMerged(view);
   } catch {
     return null;
   }

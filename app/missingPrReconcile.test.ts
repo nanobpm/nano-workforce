@@ -62,6 +62,18 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       if (k) Object.assign(k, { status: st, delivery_label: lb, updated_at: ts });
       return { changed: k ? 1 : 0 };
     }
+    // The PR-snapshot-guarded delivery write (writeFeatureDeliveryGuarded, issue #1222 review): the run
+    // incarnation must match and the PR row must still carry the preloaded status/loop key.
+    if (/"pr_key" IS \? AND "process_key" IS \?/.test(sql)) {
+      const [st, lb, ts, fk, exp, runPr, runProc, , , , snapKey, , , snapStatus, snapProc] = args;
+      const pr = (stores.pull_requests ?? []).find((p) => p.pr_key === runPr);
+      const pinned = snapKey == null ? pr == null : pr != null && pr.status === snapStatus && (pr.process_key ?? null) === snapProc;
+      const g = (stores.feature_runs ?? []).find(
+        (row) => row.feature_key === fk && row.status === exp && (row.pr_key ?? null) === runPr && (row.process_key ?? null) === runProc,
+      );
+      if (g && pinned) Object.assign(g, { status: st, delivery_label: lb, updated_at: ts });
+      return { changed: g && pinned ? 1 : 0 };
+    }
     const [status, label, at, featureKey, processKey, expect] = args;
     const r = (stores.feature_runs ?? []).find(
       (row) => row.feature_key === featureKey && row.process_key === processKey && row.status === expect,

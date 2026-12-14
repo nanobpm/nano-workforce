@@ -813,3 +813,33 @@ test("#1222 review: a stale abandoned verdict never overwrites a PR whose merge 
   await pollFeatureDelivery(data, STUB_ENGINE);
   assertEquals(stores.feature_runs[0].status, "converging");
 });
+
+test("#1222 review: the opened handoff never writes a stale merged verdict over a PR repaired mid-pass", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#30", status: "opened", process_key: "pi-30", pr_key: "o/r#31", converge: 1, delivery_label: null }];
+  stores.pull_requests = [{ pr_key: "o/r#31", status: "merged", process_key: "loop" }];
+  const table = data.table.bind(data);
+  (data as any).table = (n: string, pk?: string) => {
+    const t: any = table(n, pk);
+    if (!n.startsWith("feature_runs")) return t;
+    return {
+      ...t,
+      async find(where: any) {
+        const rows = await t.find(where);
+        // Preloaded `merged`; a concurrent false-merge repair retracts the PR before the handoff write.
+        if (where?.status === "opened") stores.pull_requests[0].status = "converging";
+        return rows;
+      },
+    };
+  };
+  await pollFeatureDelivery(data, STUB_ENGINE);
+  assertEquals(stores.feature_runs[0].status, "opened");
+});
+
+test("#1222 review: the opened handoff still folds onto an unchanged PR snapshot", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#32", status: "opened", process_key: "pi-32", pr_key: "o/r#33", converge: 1, delivery_label: null }];
+  stores.pull_requests = [{ pr_key: "o/r#33", status: "merged", process_key: "loop" }];
+  await pollFeatureDelivery(data, STUB_ENGINE);
+  assertEquals(stores.feature_runs[0].status, "merged");
+});

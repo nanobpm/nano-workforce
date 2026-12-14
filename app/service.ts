@@ -4806,6 +4806,55 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
   }
 }
 
+/** The ONE PR-snapshot-guarded feature-delivery write (issue #1222 review), shared by edge (1)'s
+ * `converging` reconcile and the `opened` handoff. The verdict was derived from a PR row PRELOADED at the
+ * top of the pass, so write only while the run is still the status/incarnation we read AND the PR row is
+ * still that snapshot (base status, loop `process_key`, derived status — or still absent), and a
+ * terminal `merged` only while the PR is still recorded landed. A concurrent false-merge repair or
+ * `submitPr` reopen therefore makes a stale verdict a no-op the next pass re-derives. */
+export async function writeFeatureDeliveryGuarded(
+  data: DataLayer,
+  run: { feature_key: string; status: string; pr_key: string | null; process_key?: string | null },
+  status: string,
+  label: string,
+  trackedPr: { pr_key: string; status: string | null; process_key?: string | null; derived_status: string | null } | null,
+): Promise<boolean> {
+  const res = await data.open().exec(
+    `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?
+       AND "pr_key" IS ? AND "process_key" IS ?
+       AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
+            OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))
+       AND ((? IS NULL AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ?))
+            OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."status" IS ? AND p."process_key" IS ?
+              AND EXISTS (SELECT 1 FROM "${PR_TRACKING_VIEW}" v WHERE v."pr_key" = p."pr_key" AND v."derived_status" IS ?)))`,
+    // PR-loop pin (issue #1222 review): the verdict was derived from the PREloaded PR row, so write
+    // only while that row is still the same snapshot (base status + loop `process_key`, or still
+    // absent). A concurrent `submitPr` reopen/re-enroll swaps the row, making a stale verdict
+    // (e.g. `abandoned`) a no-op that the next pass re-derives from the live loop.
+    [
+      status,
+      label,
+      now(),
+      run.feature_key,
+      run.status,
+      run.pr_key,
+      run.process_key ?? null,
+      status,
+      run.pr_key,
+      run.pr_key,
+      trackedPr ? trackedPr.pr_key : null,
+      run.pr_key,
+      run.pr_key,
+      trackedPr ? trackedPr.status : null,
+      trackedPr ? (trackedPr.process_key ?? null) : null,
+      // Derived-verdict pin: a concurrent confirmed `pr.merge` audit can flip the VIEW's
+      // `derived_status` (e.g. `abandoned` → `merged`) without touching base status/process_key.
+      trackedPr ? trackedPr.derived_status : null,
+    ],
+  );
+  return res.changed > 0;
+}
+
 /** Reconcile each in-flight FEATURE run against ENGINE truth (fix: Feature history stuck at
  * `converging`; issue #808: raise-only runs wedge in Active). Two idempotent, best-effort edges over
  * the canonical feature reconciliation — no parallel reconciler:
@@ -4943,39 +4992,7 @@ export async function pollFeatureDelivery(
         // pass, so a concurrent false-merge repair may have retracted it since. Write only while the run
         // is still the status we read, still the SAME incarnation (pr_key/process_key, null-safe — a
         // concurrent `startFeature` replacement must never inherit the old PR's verdict) AND, for a terminal `merged`, while the PR is still recorded landed.
-        await data.open().exec(
-          `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?
-             AND "pr_key" IS ? AND "process_key" IS ?
-             AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
-                  OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))
-             AND ((? IS NULL AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ?))
-                  OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."status" IS ? AND p."process_key" IS ?
-                    AND EXISTS (SELECT 1 FROM "${PR_TRACKING_VIEW}" v WHERE v."pr_key" = p."pr_key" AND v."derived_status" IS ?)))`,
-          // PR-loop pin (issue #1222 review): the verdict was derived from the PREloaded PR row, so write
-          // only while that row is still the same snapshot (base status + loop `process_key`, or still
-          // absent). A concurrent `submitPr` reopen/re-enroll swaps the row, making a stale verdict
-          // (e.g. `abandoned`) a no-op that the next pass re-derives from the live loop.
-          [
-            status,
-            label,
-            now(),
-            run.feature_key,
-            run.status,
-            run.pr_key,
-            run.process_key ?? null,
-            status,
-            run.pr_key,
-            run.pr_key,
-            trackedPr ? trackedPr.pr_key : null,
-            run.pr_key,
-            run.pr_key,
-            trackedPr ? trackedPr.status : null,
-            trackedPr ? (trackedPr.process_key ?? null) : null,
-            // Derived-verdict pin: a concurrent confirmed `pr.merge` audit can flip the VIEW's
-            // `derived_status` (e.g. `abandoned` → `merged`) without touching base status/process_key.
-            trackedPr ? trackedPr.derived_status : null,
-          ],
-        );
+        await writeFeatureDeliveryGuarded(data, run, status, label, trackedPr);
       }
     } catch (err) {
       console.error(`[poller] feature delivery ${run.feature_key}: ${err}`);
@@ -5048,7 +5065,9 @@ export async function pollFeatureDelivery(
       const prStatus = statusByPrKey.get(run.pr_key) ?? null;
       if (prStatus !== null) {
         const { status, label } = deriveFeatureDelivery(prStatus);
-        await foldCompletedFeatureRun(data, run.feature_key, processKey, status, label, "opened");
+        // Same PR-snapshot-guarded CAS as edge (1) (issue #1222 review): the verdict came from the
+        // preloaded PR row, so a concurrent repair/reopen voids this write instead of going stale.
+        await writeFeatureDeliveryGuarded(data, run, status, label, prRowByKey.get(run.pr_key) ?? null);
         continue;
       }
       // A key the missing-PR reconciler verified ABSENT on GitHub is owned by its grace-period verdict
