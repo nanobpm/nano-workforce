@@ -967,7 +967,7 @@ test("converge-gate #811: the handler persists a shadow row carrying the real ga
   });
   const rows: Record<string, unknown>[] = [];
   const out = await handler(
-    { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any,
+    { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 3 } } as any,
     makeShadowApp((r) => rows.push(r)) as any,
   );
   // Verdict unchanged (clean PR converges) …
@@ -979,6 +979,7 @@ test("converge-gate #811: the handler persists a shadow row carrying the real ga
   assertEquals(rows.length, 1);
   assertEquals(rows[0].pr_key, "o/r#1");
   assertEquals(rows[0].ground_truth, "converged");
+  assertEquals(rows[0].round_no, 3);
 });
 
 test("converge-gate #811: a NEVER-SETTLING shadow write does not hold the gate open", async () => {

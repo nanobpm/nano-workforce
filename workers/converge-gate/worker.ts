@@ -511,7 +511,10 @@ export function makeHandler(deps: {
       // never perturbed. The synchronous prefix is wrapped too: a throw there must not reach the
       // fail-closed catch and turn a verdict into a block.
       try {
-        if (app?.data) void recordConvergeShadow(app.data, { prKey }, gateInput, result).catch(() => {});
+        const shadowRound = job.variables.round;
+        const shadowMeta =
+          typeof shadowRound === "number" && Number.isFinite(shadowRound) ? { prKey, round: shadowRound } : { prKey };
+        if (app?.data) void recordConvergeShadow(app.data, shadowMeta, gateInput, result).catch(() => {});
       } catch {
         // best-effort: the shadow never gates
       }
