@@ -4,6 +4,7 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
@@ -305,7 +306,7 @@ test("pr.merge #1165: a push during the prior-enqueue comment lookup retries ins
     const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
     assertEquals(await h(job, app), { mergeStatus: "queued" });
     second = true;
-    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    assertEquals(await h(job, app), { mergeStatus: "retry", mergeCooldown: false });
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
     assertEquals(posts.length, 1);
   });
@@ -339,7 +340,7 @@ test("pr.merge #1165: a push landing while the write-ahead row is reserved retri
         enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
       });
       const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
-      assertEquals(await h(job, app), { mergeStatus: "retry" });
+      assertEquals(await h(job, app), { mergeStatus: "retry", mergeCooldown: false });
       const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
       assertEquals(posts.length, 0);
       assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
@@ -442,7 +443,7 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
       )) as Record<string, unknown>;
 
       // Retry arm: transient — surfaces the loop-terminal `mergeStatus` only, NO escalation fields.
-      assertEquals(out, { mergeStatus: "retry" });
+      assertEquals(out, { mergeStatus: "retry", mergeCooldown: false });
       assertEquals(out.status, undefined);
       assertEquals(out.question, undefined);
 
@@ -810,8 +811,9 @@ const landRoutes = (url: string) => {
   if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
   return backstopRoutes(url);
 };
-const assessHandler = (comments: any[] = []) =>
+const assessHandler = (comments: any[] = [], carry?: any) =>
   makeHandler({
+    carry,
     readReview: async () => ({ body: CLOSER_LOOK_BODY, commitId: AHEAD }),
     readHeadSha: async () => AHEAD,
     readThreads: async () => [{ isResolved: true, path: "a.ts", bodies: ["x"], commentIds: ["1"] }],
@@ -958,6 +960,34 @@ test("pr.merge #1037: a trusted nano-assessment accept comment for this head sat
   });
 });
 
+test("pr.merge #1052: a carried merge-only head lands and posts the attributed marker once", async () => {
+  await withGithub(landRoutes, async () => {
+    const { app } = fakeApp();
+    const posted: string[] = [];
+    const d = new Map([["a.ts", "@@ -1 +1 @@\n+y"]]);
+    const out = (await assessHandler([{ id: 9, body: "nano-assessment: accept 1f098ba", login: "alice", association: "MEMBER", createdAt: "" }], {
+      reader: () => ({ prSideDiff: async () => d, mergeOnly: async () => true }),
+      post: async (_r: string, _n: number, m: string) => void posted.push(m),
+    })(vars(), app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "merged" });
+    assertEquals(posted.length, 1);
+    assertEquals(posted[0].includes("from 1f098ba by @alice"), true);
+  });
+});
+
+test("pr.merge #1052: a conflict-resolved merge-only head escalates naming the files", async () => {
+  await withGithub(landRoutes, async () => {
+    const { app } = fakeApp();
+    const diffs: Record<string, Map<string, string>> = { "1f098ba": new Map([["a.ts", "+y"]]), [AHEAD]: new Map([["a.ts", "+z"]]) };
+    const out = (await assessHandler([{ id: 9, body: "nano-assessment: accept 1f098ba", login: "alice", association: "MEMBER", createdAt: "" }], {
+      reader: () => ({ prSideDiff: async (s: string) => diffs[s] ?? null, mergeOnly: async () => true }),
+      post: async () => {},
+    })(vars(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("conflicts resolved in a.ts"), true);
+  });
+});
+
 test("pr.merge #1037: a verified acceptance for this head survives a landing retry; a new head does not inherit it", async () => {
   await withGithub(landRoutes, async (calls) => {
     const { app } = fakeApp();
@@ -1056,7 +1086,7 @@ test("pr.merge #1165: a prior same-head enqueue whose replies cannot be read ret
     const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
     assertEquals(await h(job, app), { mergeStatus: "queued" });
     fail = true;
-    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    assertEquals(await h(job, app), { mergeStatus: "retry", mergeCooldown: false });
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
     assertEquals(posts.length, 1);
   });
@@ -1232,5 +1262,139 @@ test("pr.merge #1220: a first attempt whose comment lookup is unreadable retries
     assertEquals(out.mergeStatus, "retry");
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
     assertEquals(posts.length, 0);
+  });
+});
+
+// Issue #1239: the enqueue post retries transient failures, reports the reason, and never reposts.
+function retryHandler(replies: () => any[]) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+    readHeadSha: async () => "abcdef1234567",
+    readComments: async () => replies(),
+    enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    enqueueRetry: { sleep: async () => {} },
+  });
+}
+const job7 = () => ({ variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } }) as any;
+const isPost = (c: GithubCall) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST";
+
+test("pr.merge #1239: a transient post failure is retried and enqueues with exactly one comment", async () => {
+  let failed = false;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST" && !failed) {
+      failed = true;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let replies: any[] = [];
+    const h = retryHandler(() => replies);
+    // Mergify acknowledges once the (second) post has landed.
+    replies = [mergifyReply("Queue requested")];
+    assertEquals(await h(job7(), app), { mergeStatus: "queued" });
+    assertEquals(calls.filter(isPost).length, 2);
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-failed"), false);
+  });
+});
+
+test("pr.merge #1239: a permanent post failure blocks with the reason in the detail and escalation", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/422.*locked/.test(String(out.question)), true);
+    assertEquals(calls.filter(isPost).length, 1);
+    const failedRow = stores.merges.find((r) => r.outcome === "enqueue-failed");
+    assertEquals(/422.*locked/.test(String(failedRow?.detail)), true);
+  });
+});
+
+test("pr.merge #1239: a timed-out post whose comment landed is not reposted", async () => {
+  let comments: any[] = [];
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      // The comment lands, but the response never makes it back.
+      comments = [
+        { id: 55, body: "@mergifyio queue", login: "op", association: "MEMBER", createdAt: new Date().toISOString() },
+        mergifyReply("Queue requested"),
+      ];
+      throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    assertEquals(await retryHandler(() => comments)(job7(), app), { mergeStatus: "queued" });
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});
+
+test("pr.merge #1240: a persisted GitHub retry deadline blocks a later invocation from posting early", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({
+      id: 1,
+      pr_key: "acme/widgets#7",
+      outcome: "enqueue-abandoned",
+      method: "queue-comment",
+      detail: `not retried yet: secondary limit retry-at=${new Date(Date.now() + 120_000).toISOString()} ${reviewHeadToken("abcdef1234567")}`,
+      at: new Date().toISOString(),
+    });
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    // A cooldown-only pass is flagged so the model does not charge it to the merge-retry budget.
+    assertEquals(out.mergeCooldown, true);
+    assertEquals(calls.filter(isPost).length, 0);
+  });
+});
+
+test("pr.merge #1240: an elapsed retry deadline lets the enqueue post again", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({
+      id: 1,
+      pr_key: "acme/widgets#7",
+      outcome: "enqueue-abandoned",
+      method: "queue-comment",
+      detail: `not retried yet: secondary limit retry-at=${new Date(Date.now() - 1_000).toISOString()} ${reviewHeadToken("abcdef1234567")}`,
+      at: new Date().toISOString(),
+    });
+    await retryHandler(() => [mergifyReply("Queue requested")])(job7(), app);
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});
+
+test("pr.merge #1240: the attempt mapping never charges a cooldown-only retry to the merge budget", () => {
+  const bpmn = readFileSync(new URL("../../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
+  assertEquals(/mergeStatus = &#34;retry&#34; and mergeCooldown != true then mergeRetryRound \+ 1/.test(bpmn), true);
+});
+
+test("pr.merge #1240: a post attempt that GitHub rate-limits is charged to the merge budget (no free cooldown)", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    // An attempt was made: a repeatedly rate-limited post must still exhaust the bounded retry
+    // budget and escalate, so only the no-attempt pendingRetryAt gate is a free cooldown.
+    assertEquals(out.mergeCooldown, false);
+    assertEquals(calls.filter(isPost).length >= 1, true);
   });
 });

@@ -82,6 +82,7 @@
           <nano:extend name="question" type="string" optional="true" />
           <nano:extend name="reviewHead" type="string" optional="true" />
           <nano:extend name="assessmentAnswer" type="string" optional="true" />
+          <nano:extend name="mergeCooldown" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="MarkMergedIn" name="Mark merged — input">
           <nano:extend name="prKey" type="string" />
@@ -333,7 +334,7 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="MergeAttemptOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
-          <zeebe:output source="=if mergeStatus = &#34;retry&#34; then mergeRetryRound + 1 else mergeRetryRound" target="mergeRetryRound" />
+          <zeebe:output source="=if mergeStatus = &#34;retry&#34; and mergeCooldown != true then mergeRetryRound + 1 else mergeRetryRound" target="mergeRetryRound" />
           <zeebe:output source="=if mergeStatus = &#34;review-pending&#34; then reviewRequestRound else 0" target="reviewRequestRound" />
           <zeebe:output source="=mergeStatus" target="mergeStatus" />
           <zeebe:output source="=status" target="status" />

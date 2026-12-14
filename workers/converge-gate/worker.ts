@@ -50,6 +50,7 @@
 // letting an unverifiable "converged" through — the opposite of the no-progress guard, because a
 // merge-gating check must escalate-on-uncertainty so #770 cannot recur.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import {
   applyAutoAccept,
   autoAcceptLockKey,
@@ -89,7 +90,13 @@ import {
   isoSeconds,
   transientRetryDelaySeconds,
 } from "../../app/githubTransient.ts";
-import { assessmentQuestion, isAssessmentAccepted, isAssessmentOnly } from "../../app/humanAssessment.ts";
+import {
+  type AssessmentAcceptance,
+  type AssessmentCarryReader,
+  acceptanceFor,
+  assessmentQuestion,
+  isAssessmentOnly,
+} from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
@@ -204,6 +211,11 @@ export function makeHandler(deps: {
   readOperatorFeedback?: OperatorFeedbackReader;
   /** PR conversation comments (issue #1037: the `nano-assessment: accept <sha>` marker). */
   readComments?: (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
+  /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
+  carry?: {
+    reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
+    post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+  };
   /** Why the GitHub transport is unusable (null when fine). Omitted ⇒ no cause (unit fixtures);
    * the bound default handler wires the shared gh probe. */
   transportProblem?: () => Promise<string | null>;
@@ -364,7 +376,10 @@ export function makeHandler(deps: {
       // assessment question (escalates to a human, never the ack-only auto-retry path).
       if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
-        const accepted = comments !== null && isAssessmentAccepted(comments, headSha);
+        const acceptance: AssessmentAcceptance =
+          comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
+        if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
+        const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
         // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
         // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
         // the escalation nor dispatches an agent round — it parks on the review wait until a new
@@ -439,6 +454,7 @@ export function makeHandler(deps: {
               head: headSha,
               verdict: reviewVerdictExcerpt(review.body),
               channel: "comment",
+              conflicts: acceptance.kind === "conflicts" ? acceptance : null,
             })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
             convergeAckOnly: false,
             reviewStale: false,
@@ -772,6 +788,10 @@ const handler = makeHandler({
   readHeadSha: defaultReadHead,
   readOperatorFeedback: defaultReadOperatorFeedback,
   readComments: (repo, prNumber) => listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  carry: {
+    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  },
   transportProblem: describeGhTransportProblem,
 });
 export default handler;
