@@ -3491,7 +3491,10 @@ export async function listOpenIssues(
 ): Promise<GhIssue[] | null> {
   if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
   const issues: GhIssue[] = [];
-  for (let page = 1; page <= 10 && issues.length < limit; page++) {
+  // No fixed page cap: a cap counted in RAW pages starves older eligible issues behind a wall of
+  // labelled/decided/PR entries forever (every tick rescans the same pages). Stop only on the
+  // eligible-issue limit or API exhaustion.
+  for (let page = 1; issues.length < limit; page++) {
     const res = await githubJson("GET", `repos/${repo}/issues?state=open&per_page=100&page=${page}`, token);
     if (res === null) return page === 1 ? null : issues;
     if (!Array.isArray(res) || res.length === 0) break;

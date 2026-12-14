@@ -8,6 +8,7 @@ import {
   issueLabellingEnabled,
   issueLabellingMaxIssues,
   issueLabellingRepos,
+  triageKey,
   MAX_LABELS_PER_ISSUE,
   parseCandidates,
   parseProposals,
@@ -27,6 +28,9 @@ test("issue labelling is OFF unless explicitly enabled", () => {
 test("repos list is trimmed and deduplicated; the issue cap is clamped", () => {
   assertEquals(issueLabellingRepos({ NANO_ISSUE_LABELLING_REPOS: " a/b, ,c/d,a/b " }), ["a/b", "c/d"]);
   assertEquals(issueLabellingRepos({}), []);
+  // GitHub repo names are case-insensitive: one canonical (lowercase) slug per repo.
+  assertEquals(issueLabellingRepos({ NANO_ISSUE_LABELLING_REPOS: "Acme/Repo,acme/repo" }), ["acme/repo"]);
+  assertEquals(triageKey("Acme/Repo", 3), triageKey("acme/repo", 3));
   assertEquals(issueLabellingMaxIssues({}), 20);
   assertEquals(issueLabellingMaxIssues({ NANO_ISSUE_LABELLING_MAX_ISSUES: "5" }), 5);
   assertEquals(issueLabellingMaxIssues({ NANO_ISSUE_LABELLING_MAX_ISSUES: "0" }), 20);

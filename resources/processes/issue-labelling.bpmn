@@ -55,6 +55,8 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=candidates" target="candidates" />
+          <zeebe:input source="=candidates" target="guardCandidates" />
+          <zeebe:output source="=guardCandidates" target="candidates" />
           <zeebe:output source="=if (is defined(proposals)) then proposals else null" target="proposals" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
         </zeebe:ioMapping>

@@ -22,6 +22,7 @@ interface Calls {
   apply: number;
   review: Record<string, unknown>[];
   agentInput: Record<string, unknown>[];
+  applyInput: Record<string, unknown>[];
 }
 
 /** Deploy the model with stub workers. `agent: null` registers no agent worker (the token parks there
@@ -30,7 +31,7 @@ async function deploy(opts: { collect: Output; agent?: Output | null; apply?: Ou
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([{ name: "issue-labelling.bpmn", content: MODEL, contentType: "text/xml" }]);
-  const calls: Calls = { collect: 0, agent: 0, apply: 0, review: [], agentInput: [] };
+  const calls: Calls = { collect: 0, agent: 0, apply: 0, review: [], agentInput: [], applyInput: [] };
   await engine.registerWorker("pr.issue-labelling-collect", () => {
     calls.collect++;
     return opts.collect;
@@ -42,8 +43,9 @@ async function deploy(opts: { collect: Output; agent?: Output | null; apply?: Ou
       return opts.agent ?? { proposals: "[]" };
     });
   }
-  await engine.registerWorker("pr.issue-labelling-apply", () => {
+  await engine.registerWorker("pr.issue-labelling-apply", (job) => {
     calls.apply++;
+    calls.applyInput.push((job as { variables: Record<string, unknown> }).variables);
     return opts.apply ?? { appliedCount: 0, escalatedCount: 0, rejectedCount: 0 };
   });
   await engine.registerWorker("pr.issue-labelling-review", (job) => {
@@ -98,4 +100,12 @@ test("the agent SLA boundary ends a tick whose agent never completes (apply neve
   assertEquals(calls.apply, 0);
   const active = await engine.searchProcessInstances({ processDefinitionId: "issue-labelling", state: "ACTIVE" });
   assertEquals(active.length, 0);
+});
+
+test("the claim fence is not agent-controlled: apply sees the COLLECTED candidates even if the agent returns its own", async () => {
+  const forged = ['{"repo":"evil/other","issue":99}'];
+  const { engine, calls } = await deploy({ collect: busy, agent: { proposals: "[]", candidates: forged } });
+  await engine.advanceTime(DAY_MS + 1000);
+  assertEquals(calls.apply, 1);
+  assertEquals(calls.applyInput[0]?.candidates, busy.candidates);
 });

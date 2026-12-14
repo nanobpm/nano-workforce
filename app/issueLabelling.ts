@@ -52,7 +52,8 @@ export function issueLabellingEnabled(env: Record<string, string | undefined> = 
 export function issueLabellingRepos(env: Record<string, string | undefined> = process.env): string[] {
   const seen = new Set<string>();
   for (const part of readEnvOr("NANO_ISSUE_LABELLING_REPOS", "", env).split(",")) {
-    const repo = part.trim();
+    // GitHub repo names are case-insensitive: lowercase so `Acme/Repo,acme/repo` collapses to one.
+    const repo = part.trim().toLowerCase();
     if (repo !== "") seen.add(repo);
   }
   return [...seen];
@@ -98,7 +99,9 @@ export type TriageVerdict =
   | { action: "escalate"; labels: string[]; dropped: string[]; reason: string }
   | { action: "reject"; reason: string };
 
-const triageKey = (repo: string, issue: number) => `${repo}#${issue}`;
+/** The ONE ledger/claim key for an issue. GitHub repo names are case-insensitive, so the repo is
+ *  lowercased: a capitalisation change in config can't bypass the decided-issue ledger. */
+export const triageKey = (repo: string, issue: number): string => `${repo.toLowerCase()}#${issue}`;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);

@@ -23,6 +23,7 @@ import {
   issueLabellingRepos,
   MAX_BODY_CHARS,
   type TriageCandidate,
+  triageKey,
 } from "../../app/issueLabelling.ts";
 import type { WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -62,7 +63,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
       const labels = await listRepoLabels(repo, token);
       // Filter for eligibility WHILE paginating so a page of already-labelled/decided issues can't
       // starve the batch: the limit counts only eligible issues.
-      const issues = await listOpenIssues(repo, max, token, (i) => i.labels.length === 0 && !decided.has(`${repo}#${i.number}`));
+      const issues = await listOpenIssues(repo, max, token, (i) => i.labels.length === 0 && !decided.has(triageKey(repo, i.number)));
       if (labels === null || issues === null) {
         app.log.warn("issue-labelling collect: no GitHub transport (gh absent and no GITHUB_TOKEN)", { repo });
         continue;
