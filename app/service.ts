@@ -86,7 +86,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
-import { healFalseMerges, retractFalseMerge } from "./mergedTruth.ts";
+import { healFalseMerges, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -1296,9 +1296,12 @@ async function submitPrCritical(
       // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
       // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
       // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
+      // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
+      // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
       const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
-      if (landedAudit.length > 0 && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
-        await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging");
+      const revision = landedAudit.length > 0 ? await landedRevision(data, parsed.prKey) : undefined;
+      if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
+        await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
       }
     } else if (processKey != null) {
       // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,

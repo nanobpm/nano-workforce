@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { assertEquals } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
 import { mergePr, type PrState } from "./github.ts";
-import { healFalseMerges, isMergedOnGitHub, MERGE_RETRACTED_OUTCOME, retractFalseMerge } from "./mergedTruth.ts";
+import { healFalseMerges, isMergedOnGitHub, landedRevision, MERGE_RETRACTED_OUTCOME, retractFalseMerge } from "./mergedTruth.ts";
 
 /** Put a fake `gh` on PATH whose `pr merge` exits 0 (as gh does when it only ENABLES auto-merge or
  * hands the PR to a merge queue / Mergify without saying so) and whose `pr view` reports `prState`. */
@@ -187,4 +187,37 @@ test("#1222 review: throttled keys do not consume the per-pass cap (no starvatio
   const seen: number[] = [];
   await healFalseMerges(data, async (_r, n) => (seen.push(n), null), { lastChecked, nowMs: 2000, maxPerPass: 1 });
   assertEquals(seen, [2]);
+});
+
+test("#1222: a real merge recorded concurrently with the GitHub read aborts the self-heal repair", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137", "converging");
+  raw.prepare("UPDATE pull_requests SET merged_at = NULL WHERE pr_key = ?").run("o/r#1137");
+  raw.prepare("UPDATE feature_runs SET status = 'converging' WHERE pr_key = ?").run("o/r#1137");
+  const healed = await healFalseMerges(
+    data,
+    async () => {
+      // Interleaving: GitHub said OPEN, then pr.mark-merged confirmed and recorded a real merge.
+      raw
+        .prepare("UPDATE pull_requests SET status = 'merged', merged_at = '2026-12-02T00:00:00Z', updated_at = '2026-12-02T00:00:00Z' WHERE pr_key = ?")
+        .run("o/r#1137");
+      raw.prepare("UPDATE merges SET detail = 'real', at = '2026-12-02T00:00:00Z' WHERE pr_key = ?").run("o/r#1137");
+      return "open";
+    },
+    { lastChecked: new Map() },
+  );
+  assertEquals(healed, []);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "merged");
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged'").c, 1);
+});
+
+test("#1222: retractFalseMerge with a stale revision changes nothing; a fresh one repairs", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  const stale = await landedRevision(data, "o/r#1137");
+  raw.prepare("UPDATE merges SET detail = 'real', at = 'x' WHERE pr_key = ?").run("o/r#1137");
+  assertEquals(await retractFalseMerge(data, "o/r#1137", "new loop", "converging", stale), false);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged'").c, 1);
+  const fresh = await landedRevision(data, "o/r#1137");
+  assertEquals(await retractFalseMerge(data, "o/r#1137", "new loop", "converging", fresh), true);
 });

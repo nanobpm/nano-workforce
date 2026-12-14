@@ -43,9 +43,14 @@ export async function retractFalseMerge(
   prKey: string,
   reason: string,
   statusAfter: string,
+  expectedRevision?: string,
 ): Promise<boolean> {
   const ts = new Date().toISOString();
   return data.open().tx(async (q) => {
+    // Optimistic concurrency: the caller captured the landed-state revision BEFORE its (slow) GitHub
+    // read. If anything moved since — e.g. `pr.mark-merged` confirmed and recorded a REAL merge — the
+    // OPEN observation is stale, so abort the whole repair rather than erase a newer landing.
+    if (expectedRevision !== undefined && (await landedRevisionOf(q, prKey)) !== expectedRevision) return false;
     let changed = 0;
     changed += (
       await q.exec(
@@ -73,6 +78,26 @@ export async function retractFalseMerge(
     ).changed;
     return changed > 0;
   });
+}
+
+type RevisionReader = Pick<ReturnType<DataLayer["open"]>, "query">;
+
+async function landedRevisionOf(q: RevisionReader, prKey: string): Promise<string> {
+  const pr = await q.query<Record<string, unknown>>(
+    `SELECT "status", "merged_at", "updated_at" FROM "pull_requests" WHERE "pr_key" = ?`,
+    [prKey],
+  );
+  const audit = await q.query<Record<string, unknown>>(
+    `SELECT "id", "outcome", "detail", "at" FROM "merges" WHERE "pr_key" = ? ORDER BY "id"`,
+    [prKey],
+  );
+  return JSON.stringify([pr[0] ?? null, audit]);
+}
+
+/** Snapshot of a PR's landed state (row status/merged_at/updated_at + its merge-audit trail). Capture it
+ * BEFORE the GitHub liveness read and pass it to {@link retractFalseMerge}, which aborts if it changed. */
+export function landedRevision(data: DataLayer, prKey: string): Promise<string> {
+  return landedRevisionOf(data.open(), prKey);
 }
 
 /** The bounded GitHub liveness answer the self-heal consumes (`null` = unknown: outage/timeout). */
@@ -114,6 +139,7 @@ export async function healFalseMerges(
     if (!parsed) continue;
     checked++;
     lastChecked.set(key, nowMs);
+    const revision = await landedRevision(data, key);
     const st = await readState(parsed.repo, parsed.number).catch(() => null);
     if (st === "merged") {
       // Immutable ground truth: persist it so this PR is never re-read (survives a restart).
@@ -125,7 +151,7 @@ export async function healFalseMerges(
     // A live loop owns a non-`merged` base status (left untouched); a base status that IS the false
     // `merged` has no loop behind it, so it settles `abandoned` (operator can re-run the PR).
     const reason = "recorded merged but GitHub reports the PR OPEN (self-heal, issue #1222)";
-    if (await retractFalseMerge(data, key, reason, "abandoned")) {
+    if (await retractFalseMerge(data, key, reason, "abandoned", revision)) {
       healed.push(key);
     }
   }
