@@ -214,7 +214,7 @@
         </zeebe:properties>
         <zeebe:ioMapping>
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
-          <zeebe:input source="=&#34;This PR has waited longer than the dependency-wait timeout for the PR(s) it depends on to merge (declared, agent-discovered, or automatic file-overlap ordering). Land or close the PR(s) it waits on — or remove the dependency — then reply to retry; the merge re-checks every recorded dependency before landing.&#34;" target="question" />
+          <zeebe:input source="=&#34;This PR has waited longer than the dependency-wait timeout for the PR(s) it depends on to merge (declared, agent-discovered, or automatic file-overlap ordering). A declared or agent-discovered prerequisite must merge (or have its Depends-on dependency removed) — closing it does not clear the wait; only an automatic file-overlap ordering is cleared by closing or cancelling the leader PR. Then reply to retry; the merge re-checks every recorded dependency before landing.&#34;" target="question" />
           <zeebe:input source="=null" target="agentSlaJobType" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
