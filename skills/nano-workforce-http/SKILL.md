@@ -49,6 +49,7 @@ Fetch the guide at the start of every session and read all of it:
 
 ```bash
 $C "$BASE/agent" | jq -r .instructions > /tmp/nwf-guide.md
+$C "$BASE/agent/skill"        # canonical served skill: routes + payloads
 $C "$BASE/version" | jq '{version, uptimeSeconds}'
 $C "$BASE/status"  | jq        # everything in flight + open escalations
 $C "$BASE/escalations" | jq    # every open escalation with full context
@@ -56,29 +57,26 @@ $C "$BASE/escalations" | jq    # every open escalation with full context
 
 Check `/status` before you submit anything or try to unstick anything.
 
-## 4. Quick reference (confirm the details in the live guide)
+## 4. Routes come from the live guide
 
-| Do | Request |
-|---|---|
-| Converge (and merge) a PR | `POST $BASE/actions/start/convergence-loop` `{"pr":"owner/repo#N","autoMerge":true}` |
-| One issue → one PR | `POST $BASE/actions/start/feature` `{"issue":"owner/repo#N","baseBranch":"main","confirmDefaultBase":true,"converge":true,"autoMerge":true}` |
-| Epic → plan → fleet of PRs | `POST $BASE/actions/start/plan-fanout` `{"issue":"owner/repo#N","baseBranch":"epic/<name>"}` |
-| Answer an escalation | `POST $BASE/actions/complete-user-task` `{"userTaskKey":"<key>","variables":{"answer":"..."}}` |
-| Cancel a job (last resort) | `POST ${BASE%/api}/actions/cancel` `{"processInstanceKey":"<processKey>"}` |
-
-Optional flags when you start work: `autoMerge` (merge after convergence) and
-`autoResolveEscalations` (let the escalation steward answer escalations; the setting passes
-down to child jobs).
+Take every route and payload (submit, answer an escalation, cancel) from the guide you just
+fetched, or from the canonical served skill at `$BASE/agent/skill`. This skill does not
+restate them, so it cannot drift from them. Cancel only through the app's
+`POST $BASE/actions/cancel` (last resort), never a raw engine cancel, so the app's records
+stay consistent.
 
 ## 5. Traps the guide doesn't cover
 
 - **The engine base.** The guide's `engineBase` is often `http://localhost:8080`, which only
-  works on the instance's own host. Off-host, the engine REST API is usually `<origin>/v2`
-  behind the same front door and auth. Check it with
-  `$C -X POST "$ENGINE/v2/variables/search" -H content-type:application/json -d '{"filter":{"processInstanceKey":"<key>"}}'`.
-- **The cancel door is outside `/app/api`.** It is `.../app/actions/cancel`, not
-  `.../app/api/actions/cancel`. Always cancel through the app, never through a raw engine
-  cancel, so the app's records stay consistent.
+  works on the instance's own host. Off-host, the engine REST API is usually served at the
+  instance's origin (the `/v2/...` paths below are appended to it) behind the same front door
+  and auth. Set it explicitly, **without** a trailing `/v2`:
+
+  ```bash
+  ENGINE="${BASE%%/console/*}"; ENGINE="${ENGINE%/app/api}"   # origin only, no /v2
+  $C -X POST "$ENGINE/v2/variables/search" -H content-type:application/json \
+    -d '{"filter":{"processInstanceKey":"<key>"}}'
+  ```
 - **Change a running job's settings in place. Do not cancel and resubmit.** Settings like
   `autoMerge`, `autoResolveEscalations`, `converge` and `maxRounds` are engine variables on
   the job's process instance:

@@ -38,7 +38,10 @@ test("the HTTP operator skill bootstraps onto the live guide and keeps the guide
   assert(md.includes('"$BASE/agent"'), "fetches the live operator guide");
   assert(md.includes("--netrc-file"), "covers Basic-Auth front doors");
   assert(md.includes("x-hook-secret"), "covers the shared-secret guard");
-  assert(md.includes("${BASE%/api}/actions/cancel"), "cancel door sits outside /app/api");
+  assert(md.includes("$BASE/actions/cancel"), "cancels through the documented /app/api door");
+  assert(!md.includes("${BASE%/api}/actions/cancel"), "no stale outside-/app/api cancel route");
+  assert(md.includes('ENGINE="${BASE%%/console/*}"'), "defines $ENGINE explicitly");
+  assert(md.includes('"$BASE/agent/skill"'), "defers routes to the canonical served skill");
   assert(md.includes("/v2/element-instances/<processKey>/variables"), "changes settings in place");
   assert(!/mcp/i.test(frontmatter(md).description.replace(/no MCP|MCP gateway/gi, "")), "HTTP only");
 });

@@ -66,7 +66,7 @@ for when the MCP gateway is unreliable. It does the same bootstrap with `curl`:
 
 It also has a short quick reference and the traps the guide doesn't cover:
 - off-host, the engine base is `<origin>/v2`;
-- the cancel door is outside `/app/api`;
+- routes (including cancel, `POST $BASE/actions/cancel`) are taken from the live guide, not restated;
 - to change a running job's settings (`autoMerge`, `autoResolveEscalations`, …), set its
   engine variables instead of cancelling and resubmitting (#904).
 
