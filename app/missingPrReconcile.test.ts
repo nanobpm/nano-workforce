@@ -11,6 +11,7 @@ import { fetchPrHead } from "./github.ts";
 import {
   classifyMissingPrError,
   derivePlanDelivery,
+  classifyPrLookup,
   lookupMissingPr,
   defaultAdoptHeadReader,
   ADOPT_HEAD_TIMEOUT_MS,
@@ -332,6 +333,30 @@ test("lookupMissingPr (token): 404 + denied/failed PR-list probe → unknown", a
       assertEquals(await lookupMissingPr("o/r", 1, "t"), null);
     });
   }
+});
+
+test("lookupMissingPr (token): partial/contradictory merge signals are UNKNOWN, never merged or open (#1222)", async () => {
+  for (const body of [
+    { state: "closed", merged: true, merged_at: null },
+    { state: "closed", merged: false, merged_at: "2026-01-01T00:00:00Z" },
+    { state: "open", merged: false, merged_at: "2026-01-01T00:00:00Z" },
+    { state: "open", merged: true, merged_at: "2026-01-01T00:00:00Z" },
+    { merged: false },
+  ]) {
+    await withFetch([{ status: 200, body }], async () => {
+      assertEquals(await lookupMissingPr("o/r", 1, "t"), null, JSON.stringify(body));
+    });
+  }
+});
+
+test("classifyPrLookup: one rule for both lookup transports (#1222)", () => {
+  assertEquals(classifyPrLookup({ state: "MERGED", mergedAt: "2026-01-01T00:00:00Z" }), "merged");
+  assertEquals(classifyPrLookup({ state: "MERGED", mergedAt: null }), null);
+  assertEquals(classifyPrLookup({ state: "OPEN", mergedAt: "2026-01-01T00:00:00Z" }), null);
+  assertEquals(classifyPrLookup({ state: "CLOSED", mergedAt: "2026-01-01T00:00:00Z" }), null);
+  assertEquals(classifyPrLookup({ state: "CLOSED", mergedAt: null }), "closed");
+  assertEquals(classifyPrLookup({ state: "OPEN" }), "open");
+  assertEquals(classifyPrLookup({}), null);
 });
 
 test("lookupMissingPr (token): parses merged / closed-unmerged / open; non-404 error → unknown; no token → unknown", async () => {

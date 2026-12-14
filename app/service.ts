@@ -86,7 +86,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
-import { healFalseMerges, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
+import { healFalseMerges, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -4310,6 +4310,20 @@ export function classifyMissingPrError(err: unknown): "not_found" | null {
   return /could not resolve to a pullrequest/i.test(msg) ? "not_found" : null;
 }
 
+/** Pure: classify a state-only PR read through the ONE canonical merge predicate
+ * ({@link isConfirmedMerged}) — shared by both `lookupMissingPr` transports (issue #1222). */
+export function classifyPrLookup(view: { state?: string | null; mergedAt?: string | null }): MissingPrLookup {
+  const state = String(view.state ?? "").toUpperCase();
+  const hasMergedAt = typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
+  if (isConfirmedMerged(view)) return "merged";
+  // Any partial/contradictory merge signal (MERGED without mergedAt, mergedAt on an OPEN/CLOSED PR) or
+  // an unrecognised state is UNKNOWN — never "merged" (a false landing) nor "open" (a false retraction).
+  if (state === "MERGED" || hasMergedAt) return null;
+  if (state === "CLOSED") return "closed";
+  if (state === "OPEN") return "open";
+  return null;
+}
+
 /** Default GitHub lookup for {@link reconcileMissingPrRows}: a LIGHTWEIGHT state-only read (`state`,
  * `mergedAt`) — never the full `fetchPrState` (rollup enrichment + thread GraphQL), since this runs per
  * missing key per pass. A token-mode 404 counts as `not_found` only when the SAME token can read the
@@ -4321,8 +4335,6 @@ export async function lookupMissingPr(
   token: string,
   timeoutMs: number = MISSING_PR_LOOKUP_TIMEOUT_MS,
 ): Promise<MissingPrLookup> {
-  const settle = (merged: boolean, state: string | undefined): MissingPrLookup =>
-    merged ? "merged" : (state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open";
   try {
     if (await useGh()) {
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -4332,7 +4344,7 @@ export async function lookupMissingPr(
         state?: string;
         mergedAt?: string | null;
       };
-      return settle(j.state === "MERGED" || !!j.mergedAt, j.state);
+      return classifyPrLookup({ state: j.state, mergedAt: j.mergedAt });
     }
     if (!token) return null;
     const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
@@ -4346,7 +4358,9 @@ export async function lookupMissingPr(
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = (await r.json()) as { merged?: boolean; merged_at?: string | null; state?: string };
-    return settle(!!j.merged || !!j.merged_at, j.state);
+    // REST: `merged` true ⇒ normalise to gh's MERGED; `merged` contradicting `state`/`merged_at` → unknown.
+    if (j.merged === true && (j.state ?? "").toLowerCase() !== "closed") return null;
+    return classifyPrLookup({ state: j.merged === true ? "MERGED" : j.state, mergedAt: j.merged_at ?? null });
   } catch (err) {
     return classifyMissingPrError(err);
   }
