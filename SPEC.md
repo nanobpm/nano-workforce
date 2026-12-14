@@ -1496,13 +1496,18 @@ Proposals it is not confident about go to one batched human review per tick. It 
   Otherwise, per repo, it collects up to `NANO_ISSUE_LABELLING_MAX_ISSUES` (default 20) open issues
   (pull requests excluded) that have **no labels** and **no ledger row** (a `failed` row is
   retried). Each candidate carries the repo's **applicable labels** (its labels minus the deny list).
-  An unreachable repo is logged and skipped. The step also seeds `agentSlaTimeout`, since a
+  An unreachable repo is logged and skipped. The batch is then **leased** to the tick: each candidate
+  gets a `claimed` ledger row owned by the tick's instance key. Owned rows (`claimed`, `escalated`)
+  exclude their issue only while the owner is ACTIVE, and the overlap guard confirms every owner by
+  key, so an in-flight tick is detected even when it falls outside the engine's one-page search; a
+  lease left by a dead tick is re-collected. The step also seeds `agentSlaTimeout`, since a
   timer-started instance has no start variables.
 - **Propose** (`senior:issue-labelling`, external agent, prompt `prompts/issue-labelling.md`), bounded by
   the `agentSlaTimeout` boundary timer. It returns `proposals`: a JSON string encoding
   `IssueLabellingProposal[]` (`{ repo, issue, labels[], confidence, rationale, duplicateOf? }`, the
   registered type contract that the planned classifier gate #242 reuses). An SLA-elapsed tick ends
-  without writing anything; its issues are collected again next tick.
+  without deciding anything; its `claimed` leases lapse with the instance, so its issues are
+  collected again next tick.
 - **Apply** (`pr.issue-labelling-apply`, app-side). Each proposal goes through the one validation
   derivation (`validateProposal`): the **claim fence** (only issues this tick collected), the **label
   allowlist** (only labels the repo has, re-read live; matched case-insensitively and written in the

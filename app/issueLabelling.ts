@@ -223,7 +223,13 @@ export function validateProposal(
  *  chose not to apply; `rejected` — the proposal failed validation (or the agent proposed nothing);
  *  `failed` — the label write itself failed. Every status excludes the issue from later ticks except
  *  `failed`, which is retried. */
-export type TriageStatus = "applied" | "escalated" | "skipped" | "rejected" | "failed";
+/** `claimed` is the durable in-flight lease the collect step writes for every issue it hands to its tick
+ *  (owner in `process_key`) BEFORE the agent runs, so a later tick can see — by key, independent of any
+ *  paginated engine search — which ticks are still mid-flight and which issues they own. */
+export type TriageStatus = "applied" | "escalated" | "skipped" | "rejected" | "failed" | "claimed";
+
+/** Statuses whose row is OWNED by a live tick (`process_key`) — excluded only while that owner is ACTIVE. */
+export const OWNED_TRIAGE_STATUSES: ReadonlySet<string> = new Set(["escalated", "claimed"]);
 
 export interface IssueLabellingDecision extends Record<string, unknown> {
   triage_key: string;
@@ -248,13 +254,14 @@ export const issueLabellingDecisions = (data: DataLayer) => data.table<IssueLabe
 /** Keys (`owner/repo#N`) of issues already decided — excluded from collection. `failed` writes are
  *  retried, so they are NOT in the set. When `liveProcessKeys` (the engine's CONFIRMED set of ACTIVE
  *  triage instances) is given, an `escalated` row whose owning instance is not in it is also retried:
- *  its review task was lost (instance terminated/cancelled/reset), so nothing can ever resolve it.
+ *  its review task was lost (instance terminated/cancelled/reset), so nothing can ever resolve it. The same
+ *  holds for a `claimed` lease whose owning tick is gone (it died before deciding).
  *  Omit `liveProcessKeys` (engine state unknown) to keep every escalated row excluded — fail closed. */
 export async function decidedTriageKeys(data: DataLayer, liveProcessKeys?: ReadonlySet<string>): Promise<Set<string>> {
   const rows = await issueLabellingDecisions(data).all();
   const excluded = (r: IssueLabellingDecision): boolean => {
     if (r.status === "failed") return false;
-    if (r.status === "escalated" && liveProcessKeys !== undefined) return r.process_key !== null && liveProcessKeys.has(r.process_key);
+    if (OWNED_TRIAGE_STATUSES.has(r.status) && liveProcessKeys !== undefined) return r.process_key !== null && liveProcessKeys.has(r.process_key);
     return true;
   };
   return new Set(rows.filter(excluded).map((r) => normaliseTriageKey(r.triage_key)));

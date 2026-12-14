@@ -23,6 +23,8 @@ import {
   issueLabellingMaxIssues,
   issueLabellingRepos,
   MAX_BODY_CHARS,
+  OWNED_TRIAGE_STATUSES,
+  recordTriageDecision,
   type TriageCandidate,
   triageKey,
 } from "../../app/issueLabelling.ts";
@@ -40,13 +42,15 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const active = await app.engine.searchProcessInstances({ processDefinitionId: ISSUE_LABELLING_PROCESS_ID, state: "ACTIVE" });
   // Only an instance PARKED on its open review user task is exempt — an `escalated` ledger row alone does
   // not prove that (the apply worker writes it mid-batch, and may still be running or retrying).
-  // The definition/state search returns only ONE default page, so an escalated row's live owner can be
-  // missing from it. Confirm every escalated owner outside that page with a KEY-filtered (paginated)
-  // query before treating it as lost; if this read throws, the tick fails and keeps every exclusion.
+  // The definition/state search returns only ONE default page, so an in-flight tick can be missing from it.
+  // Every tick durably leases its issues (`claimed` rows, written below before the agent runs) and later
+  // turns them into `escalated`/final rows, so the ledger names every owner that may still be in flight.
+  // Confirm each owner outside the page with a KEY-filtered query before treating it as gone; if this read
+  // throws, the tick fails and keeps every exclusion.
   const pageKeys = new Set(active.map((i) => String(i.processInstanceKey)));
   const escalatedOwners = new Set(
     (await issueLabellingDecisions(app.data).all())
-      .filter((r) => r.status === "escalated" && r.process_key !== null && !pageKeys.has(r.process_key))
+      .filter((r) => OWNED_TRIAGE_STATUSES.has(r.status) && r.process_key !== null && !pageKeys.has(r.process_key))
       .map((r) => String(r.process_key)),
   );
   if (escalatedOwners.size > 0) {
@@ -97,6 +101,13 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     } catch (err) {
       // One unreachable repo must not stall the others; it is simply retried next tick.
       app.log.warn("issue-labelling collect: repo read failed", { repo, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  // Lease the batch to this tick before the agent runs (see the overlap guard above). A retry overwrites
+  // in place; an issue left `claimed` by a dead tick is retried once its owner is no longer ACTIVE.
+  if (selfKey !== "") {
+    for (const c of candidates) {
+      await recordTriageDecision(app.data, { repo: c.repo, issue: c.issue, title: c.title, url: c.url, status: "claimed", labels: [], processKey: selfKey });
     }
   }
   app.log.info("issue-labelling collect", { repos: repos.length, candidates: candidates.length });

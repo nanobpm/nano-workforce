@@ -173,3 +173,26 @@ test("an off-page escalated owner still mid-apply (no open review task) blocks t
     assertEquals((await run()).skippedReason, "previous tick still running");
   });
 });
+
+test("collect leases its batch as claimed rows owned by this tick", async () => {
+  await withApp({ env: ON, gh: gh() }, async (run, data) => {
+    await run();
+    const rows = (await data.table<{ triage_key: string; status: string; process_key: string | null }>("issue_labelling_decisions", "triage_key").all())
+      .map((r) => [r.triage_key, r.status, r.process_key]);
+    assertEquals(rows.sort(), [["o/r#1", "claimed", "PI-THIS"], ["o/r#4", "claimed", "PI-THIS"], ["o/r#5", "claimed", "PI-THIS"]]);
+  });
+});
+
+test("an off-page tick holding only claimed rows (mid-flight, nothing escalated yet) blocks the tick", async () => {
+  await withApp({ env: ON, gh: gh(), offPage: ["PI-OLD"] }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "claimed", labels: [], processKey: "PI-OLD" });
+    assertEquals((await run()).skippedReason, "previous tick still running");
+  });
+});
+
+test("a claimed row whose owning tick is gone is re-collected", async () => {
+  await withApp({ env: ON, gh: gh() }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 4, status: "claimed", labels: [], processKey: "PI-DEAD" });
+    assertEquals((await run()).candidates.map((c) => JSON.parse(c).issue), [1, 4, 5]);
+  });
+});
