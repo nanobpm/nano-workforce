@@ -1,3 +1,9 @@
+## [0.252.0](https://github.com/nanobpm/nano-workforce/compare/v0.251.0...v0.252.0) (2026-12-14)
+
+### Features
+
+* **assessment:** carry an accepted closer-look assessment across merge-only heads ([#1217](https://github.com/nanobpm/nano-workforce/issues/1217)) ([6bd3db6](https://github.com/nanobpm/nano-workforce/commit/6bd3db6f718e9d074bff92bf90aed245ec52a544)), closes [#1052](https://github.com/nanobpm/nano-workforce/issues/1052)
+
 ## [0.251.0](https://github.com/nanobpm/nano-workforce/compare/v0.250.0...v0.251.0) (2026-12-14)
 
 ### Features
