@@ -32,7 +32,7 @@ import {
   CONFORMANCE_ESCALATION_ELEMENT,
   conformanceEscalationQuestion,
 } from "./conformance.ts";
-import { envContract, readEnvOr } from "./contracts.ts";
+import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
@@ -6223,13 +6223,39 @@ function adoptionSettled(p: { derived_status: string; process_key?: string | nul
  *    - a NEWLY admitted run clears any stale per-run `autoAcceptAfterRounds` override a previous run
  *      left behind (Adopt supplies no opt-in, so the repo default must apply).
  *  `autoMerge` undefined = the global default policy. */
-export async function adoptUnmanagedPr(data: DataLayer, engine: EngineClient, requested: ParsedPr, autoMerge: boolean | undefined) {
-  // Resolve a case variant to the EXISTING tracked identity, so Adopt never admits a second loop for
-  // a PR already tracked under different casing.
+export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null } | null>;
+
+const defaultAdoptHeadReader: AdoptHeadReader = (repo, number) => fetchPrHead(repo, number, readEnv("GITHUB_TOKEN") ?? "");
+
+/** Reject a cross-repo (fork) PR BEFORE enrollment (issue #1223 review): the convergence loop's first
+ *  task (`capture-head`) throws for a fork head, so admitting one would report success, drop its
+ *  unmanaged row, and wedge the loop. Mirrors capture-head's rule exactly (a resolved head ref whose
+ *  owning repo differs — or is unresolvable, e.g. a deleted fork — is unsupported). An unreadable PR
+ *  (`null`) is left to the loop, which fails it loudly the same way. */
+export async function assertAdoptableHead(repo: string, number: number, readHead: AdoptHeadReader): Promise<void> {
+  const refs = await readHead(repo, number);
+  if (refs?.headRef && identityOf(refs.headRepo ?? "") !== identityOf(repo)) {
+    throw new Error(`${repo}#${number} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PRs cannot be adopted (fork workspaces are unsupported)`);
+  }
+}
+
+export async function adoptUnmanagedPr(
+  data: DataLayer,
+  engine: EngineClient,
+  requested: ParsedPr,
+  autoMerge: boolean | undefined,
+  readHead: AdoptHeadReader = defaultAdoptHeadReader,
+) {
+  // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
+  await assertAdoptableHead(requested.repo, requested.number, readHead);
+  // The policy lock is keyed on the lowercase identity, so every case variant queues here; resolve the
+  // EXISTING tracked identity INSIDE it, so a queued caller sees a row a case-variant caller just
+  // admitted and never starts a second loop.
   const want = identityOf(requested.prKey);
-  const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
-  const parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
-  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+  let parsed = requested;
+  const result = await withKeyLock(autoAcceptPolicyLockKey(requested.prKey), async () => {
+    const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
+    parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
     if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) return { prKey: parsed.prKey, alreadyRunning: true as const };
     const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);

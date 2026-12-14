@@ -3629,3 +3629,36 @@ test("adoptUnmanagedPr clears a previous run's stale auto-accept override for a 
     assertEquals(f.stores.auto_accept_policies.rows.length, 0, "the new run inherits no stale override");
   });
 });
+
+// Issue #1223 review: a fork PR must be rejected BEFORE enrollment (capture-head throws for it), and the
+// unmanaged row must stay listed so a human sees it.
+test("adoptUnmanagedPr rejects a cross-repo (fork) PR and keeps it listed (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    for (const headRepo of ["someone/repo", null]) {
+      const f = adoptFixture(null);
+      await assertRejects(
+        () => adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => ({ headRef: "patch-1", headRepo })),
+        Error,
+        "fork",
+      );
+      assertEquals(f.calls(), 0, "no loop for a fork");
+      assertEquals(f.stores.unmanaged_prs.rows.length, 1, "the fork stays in the unmanaged list");
+    }
+    const same = adoptFixture(null);
+    await adoptUnmanagedPr(same.data, same.engine, same.parsed, undefined, async () => ({ headRef: "x", headRepo: "OWNER/Repo" }));
+    assertEquals(same.calls(), 1, "a same-repo head (case-insensitive) is adoptable");
+  });
+});
+
+// Issue #1223 review: concurrent first-time adopts of case variants resolve identity INSIDE the shared
+// lowercase policy lock, so exactly one loop starts.
+test("concurrent case-variant adopts start exactly one loop (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture(null);
+    const upper = { repo: "Owner/Repo", number: 43, url: "https://github.com/Owner/Repo/pull/43", prKey: "Owner/Repo#43" };
+    const results: any[] = await Promise.all([adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null), adoptUnmanagedPr(f.data, f.engine, upper, undefined, async () => null)]);
+    assertEquals(f.calls(), 1, "one loop across case variants");
+    assertEquals(f.stores.pull_requests.rows.length, 1);
+    assertEquals(results.filter((r) => r.alreadyRunning === true).length, 1);
+  });
+});
