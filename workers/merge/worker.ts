@@ -23,6 +23,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
+import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
@@ -41,12 +42,14 @@ import {
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import {
+  type AssessmentAcceptance,
+  type AssessmentCarryReader,
+  acceptanceFor,
   assessmentFixCompletionId,
   assessmentFixCompletionToken,
   assessmentQuestion,
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
-  isAssessmentAccepted,
   isAssessmentOnly,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
@@ -116,6 +119,11 @@ export function makeHandler(deps: {
   readComments?: MergeCommentsReader;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
+  /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
+  carry?: {
+    reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
+    post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+  };
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -128,6 +136,7 @@ export function makeHandler(deps: {
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
+  const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -334,14 +343,22 @@ export function makeHandler(deps: {
       });
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
     }
+    const acceptance: AssessmentAcceptance =
+      acceptedBefore || decision === "accept" || comments === null
+        ? { kind: "none" }
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber));
+    if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
     if (acceptedBefore) {
       openFindings = [];
-    } else if (decision === "accept" || (comments !== null && isAssessmentAccepted(comments, headTrimmed))) {
+    } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "assessment-accepted",
         method: "human-assessment",
-        detail: `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
+        detail:
+          acceptance.kind === "carried"
+            ? `a human acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
+            : `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
         at: now,
       });
       openFindings = [];
@@ -357,7 +374,13 @@ export function makeHandler(deps: {
       return {
         mergeStatus: "blocked",
         status: "blocked",
-        question: assessmentQuestion({ repo, prNumber, head: headTrimmed, verdict }),
+        question: assessmentQuestion({
+          repo,
+          prNumber,
+          head: headTrimmed,
+          verdict,
+          conflicts: acceptance.kind === "conflicts" ? acceptance : null,
+        }),
       };
     }
   }
@@ -671,7 +694,14 @@ export function makeHandler(deps: {
   return handler;
 }
 
-const handler = makeHandler({ readReview: defaultReadReview, readHeadSha: defaultReadHead });
+const handler = makeHandler({
+  readReview: defaultReadReview,
+  readHeadSha: defaultReadHead,
+  carry: {
+    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  },
+});
 export default handler;
 
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */

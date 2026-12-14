@@ -72,12 +72,15 @@ export function assessmentQuestion(args: {
   head: string;
   verdict: string;
   channel?: "answer" | "comment";
+  /** Issue #1052: a merge-only head whose PR-side diff changed — name the hand-resolved files. */
+  conflicts?: { from: string; files: readonly string[] } | null;
 }): string {
   const sha7 = args.head.slice(0, 7);
   const lead =
     `The head-current Copilot review of ${args.head} says "Needs a closer look" with no open thread and no ` +
     `open-issue count — it asks for a HUMAN assessment, which no agent push can clear. ` +
-    (args.verdict ? `Reviewer verdict: "${args.verdict}". ` : "");
+    (args.verdict ? `Reviewer verdict: "${args.verdict}". ` : "") +
+    (args.conflicts ? conflictsNote(args.conflicts) : "");
   if (args.channel === "comment") {
     return (
       lead +
@@ -104,11 +107,10 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
   for (const c of comments) {
     if (!isTrustedAuthor(c.association, c.login)) continue;
     for (const line of (c.body ?? "").split(/\r?\n/)) {
-      const m = ASSESSMENT_ACCEPT_LINE_RE.exec(line);
-      if (!m) continue;
+      const marked = markedSha(line);
+      if (marked === null) continue;
       // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
       // head, and a full-sha marker accepts the short head an escalation question names.
-      const marked = m[1].toLowerCase();
       if (h.startsWith(marked) || marked.startsWith(h)) return c.login;
     }
   }
@@ -179,4 +181,116 @@ export function verifiedAssessmentAnswer(
   } catch {
     return null;
   }
+}
+
+// ── Carry an acceptance across merge-only heads (issue #1052) ──────────────────────────────────
+// An exact-head acceptance alone re-escalates on every merge from base / agent rebase even though the
+// PR's own change is identical. `acceptanceFor` is the ONE decision both the converge-gate and the
+// merge backstop use: exact-head acceptance first, else carry the NEWEST trusted acceptance forward
+// when the PR-side diff (merge-base(base, sha)..sha) is unchanged. Fails CLOSED on any unreadable diff.
+
+/** The audit marker posted when an acceptance carries to a merge-only head. It is itself an acceptance
+ * marker for `head` (read by `assessmentAcceptor`), so a carried head is not recomputed or re-posted. */
+export const ASSESSMENT_CARRIED_PREFIX = "nano-assessment: carried";
+const ASSESSMENT_CARRIED_LINE_RE = /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})\b/i;
+
+/** Pure: the audit comment line recording a carried acceptance. */
+export function assessmentCarriedMarker(head: string, from: string): string {
+  return `${ASSESSMENT_CARRIED_PREFIX} ${head.slice(0, 7)} from ${from.slice(0, 7)} (merge-only head; PR diff unchanged)`;
+}
+
+/** Pure: the sha a line-start acceptance (accept or carried) marker names, or null. */
+function markedSha(line: string): string | null {
+  const m = ASSESSMENT_ACCEPT_LINE_RE.exec(line) ?? ASSESSMENT_CARRIED_LINE_RE.exec(line);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** Pure: the newest trusted, non-bot acceptance on the PR (any head), or null. Newest by comment
+ * `createdAt` (ties: later in the list, then later line in the body). Quoted markers never count. */
+export function latestAcceptance(comments: readonly IssueComment[]): { sha: string; login: string } | null {
+  let best: { sha: string; login: string; at: string } | null = null;
+  for (const c of comments) {
+    if (!isTrustedAuthor(c.association, c.login)) continue;
+    const at = String(c.createdAt ?? "");
+    for (const line of (c.body ?? "").split(/\r?\n/)) {
+      const sha = markedSha(line);
+      if (sha !== null && (best === null || at >= best.at)) best = { sha, login: c.login, at };
+    }
+  }
+  return best ? { sha: best.sha, login: best.login } : null;
+}
+
+/** Pure: normalise one file patch so a merge from base that only SHIFTS line numbers compares equal —
+ * hunk headers lose their line ranges (keeping any section text), and trailing whitespace/CR is dropped. */
+export function normalisePatch(patch: string): string {
+  return patch
+    .split(/\r?\n/)
+    .map((l) => (l.startsWith("@@") ? `@@${l.replace(/^@@[^@]*@@/, "")}` : l).replace(/[ \t\r]+$/, ""))
+    .join("\n")
+    .trimEnd();
+}
+
+/** One file of a PR-side diff: its normalised patch (null when GitHub omitted it — binary/too large). */
+export type PrSideDiff = ReadonlyMap<string, string | null>;
+
+/** Pure: the files whose PR-side diff differs between two heads, or null when the comparison is
+ * inconclusive (an omitted patch on a file that appears in either side). Empty ⇒ identical. */
+export function prDiffDelta(a: PrSideDiff, b: PrSideDiff): string[] | null {
+  const files = new Set([...a.keys(), ...b.keys()]);
+  const out: string[] = [];
+  for (const f of [...files].sort()) {
+    const pa = a.get(f);
+    const pb = b.get(f);
+    if (pa === null || pb === null) return null;
+    if (pa === undefined || pb === undefined || normalisePatch(pa) !== normalisePatch(pb)) out.push(f);
+  }
+  return out;
+}
+
+/** I/O seam for `acceptanceFor`: the PR-side diff of a sha (null/throw ⇒ inconclusive), and whether
+ * `head` adds only merge commits on top of `from` (true), adds a non-merge commit (false), or is not a
+ * descendant of it — e.g. a rebase (null). */
+export interface AssessmentCarryReader {
+  prSideDiff: (sha: string) => Promise<PrSideDiff | null>;
+  mergeOnly: (from: string, head: string) => Promise<boolean | null>;
+}
+
+export type AssessmentAcceptance =
+  | { kind: "exact"; acceptor: string }
+  | { kind: "carried"; acceptor: string; from: string; marker: string }
+  | { kind: "conflicts"; from: string; files: string[] }
+  | { kind: "none" };
+
+/** The ONE acceptance decision for a head (issue #1052). Exact-head acceptance wins; else the newest
+ * trusted acceptance carries when the PR-side diff is unchanged (a clean merge from base, or a rebase
+ * with an identical diff). A merge-only head whose PR-side diff changed (hand-resolved conflicts) is
+ * `conflicts`, naming the files. Anything else — a new PR commit, no prior acceptance, an inconclusive
+ * or failed compare — is `none` (escalate as before). */
+export async function acceptanceFor(
+  comments: readonly IssueComment[],
+  head: string,
+  reader: AssessmentCarryReader | null | undefined,
+): Promise<AssessmentAcceptance> {
+  const exact = assessmentAcceptor(comments, head);
+  if (exact !== null) return { kind: "exact", acceptor: exact };
+  const prior = latestAcceptance(comments);
+  if (prior === null || !reader || !/^[0-9a-f]{7,64}$/i.test(head.trim())) return { kind: "none" };
+  try {
+    const [was, now] = await Promise.all([reader.prSideDiff(prior.sha), reader.prSideDiff(head.trim())]);
+    if (!was || !now) return { kind: "none" };
+    const delta = prDiffDelta(was, now);
+    if (delta === null) return { kind: "none" };
+    if (delta.length === 0) {
+      return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha) };
+    }
+    const mergeOnly = await reader.mergeOnly(prior.sha, head.trim());
+    return mergeOnly === true ? { kind: "conflicts", from: prior.sha, files: delta } : { kind: "none" };
+  } catch {
+    return { kind: "none" };
+  }
+}
+
+/** Pure: the extra sentence an escalation carries when the head is merge-only with resolved conflicts. */
+export function conflictsNote(a: { from: string; files: readonly string[] }): string {
+  return `Merge-only head since the accepted ${a.from.slice(0, 7)}; conflicts resolved in ${a.files.join(", ")}; assess the resolution. `;
 }

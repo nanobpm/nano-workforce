@@ -1,0 +1,107 @@
+// Issue #1052: carry an accepted closer-look assessment across merge-only heads.
+import { test } from "node:test";
+import { assertEquals, assertStringIncludes } from "#test-assert";
+import { parseMergeOnly, parsePrSideDiff } from "./assessmentCarry.ts";
+import {
+  type AssessmentCarryReader,
+  acceptanceFor,
+  assessmentQuestion,
+  isAssessmentAccepted,
+  latestAcceptance,
+  normalisePatch,
+  type PrSideDiff,
+} from "./humanAssessment.ts";
+
+const ACC = "1f098ba0000000000000000000000000000000aa";
+const HEAD = "60a2020000000000000000000000000000000bbb";
+const c = (body: string, createdAt = "2026-12-01T00:00:00Z", association = "MEMBER", login = "alice") => ({
+  id: 1,
+  body,
+  login,
+  association,
+  createdAt,
+});
+const accepted = [c(`nano-assessment: accept ${ACC.slice(0, 7)}`)];
+const diff = (o: Record<string, string | null>): PrSideDiff => new Map(Object.entries(o));
+const reader = (diffs: Record<string, PrSideDiff | null | "throw">, mergeOnly: boolean | null = true): AssessmentCarryReader => ({
+  prSideDiff: async (sha) => {
+    const d = diffs[sha];
+    if (d === "throw") throw new Error("compare failed");
+    return d ?? null;
+  },
+  mergeOnly: async () => mergeOnly,
+});
+const PR = diff({ "a.ts": "@@ -1,2 +1,3 @@\n x\n+y" });
+
+test("a clean merge from main carries the acceptance (line shifts ignored) and posts a carried marker", async () => {
+  const shifted = diff({ "a.ts": "@@ -40,2 +41,3 @@\n x\n+y" });
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: shifted }));
+  assertEquals(r.kind, "carried");
+  if (r.kind !== "carried") return;
+  assertEquals(r.acceptor, "alice");
+  assertStringIncludes(r.marker, "nano-assessment: carried 60a2020 from 1f098ba");
+  // The marker is itself an acceptance of the new head.
+  assertEquals(isAssessmentAccepted([c(r.marker)], HEAD), true);
+});
+
+test("a rebase with an identical diff carries it (not a descendant, diff unchanged)", async () => {
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }, null));
+  assertEquals(r.kind, "carried");
+});
+
+test("a conflict-resolved merge escalates and names the files", async () => {
+  const resolved = diff({ "a.ts": "@@ -1,2 +1,3 @@\n x\n+z", "b.ts": "@@ -1 +1 @@\n+q" });
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: resolved }, true));
+  assertEquals(r, { kind: "conflicts", from: ACC.slice(0, 7), files: ["a.ts", "b.ts"] });
+  if (r.kind !== "conflicts") return;
+  const q = assessmentQuestion({ repo: "o/r", prNumber: 3, head: HEAD, verdict: "v", conflicts: r });
+  assertStringIncludes(q, "conflicts resolved in a.ts, b.ts; assess the resolution");
+});
+
+test("a head with an added commit escalates as before", async () => {
+  const more = diff({ "a.ts": "@@ -1,2 +1,4 @@\n x\n+y\n+w" });
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: more }, false))).kind, "none");
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: more }, null))).kind, "none");
+});
+
+test("a compare failure or inconclusive diff escalates (fail closed)", async () => {
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: "throw" }))).kind, "none");
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: null }))).kind, "none");
+  const omitted = diff({ "a.ts": null });
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: omitted, [HEAD]: omitted }))).kind, "none");
+  assertEquals((await acceptanceFor(accepted, HEAD, null)).kind, "none");
+});
+
+test("an untrusted or quoted marker is never carried", async () => {
+  const r = reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR });
+  assertEquals((await acceptanceFor([c(`> nano-assessment: accept ${ACC.slice(0, 7)}`)], HEAD, r)).kind, "none");
+  assertEquals((await acceptanceFor([c(`nano-assessment: accept ${ACC.slice(0, 7)}`, "x", "CONTRIBUTOR")], HEAD, r)).kind, "none");
+  assertEquals((await acceptanceFor([c(`nano-assessment: accept ${ACC.slice(0, 7)}`, "x", "MEMBER", "copilot[bot]")], HEAD, r)).kind, "none");
+});
+
+test("exact-head acceptance wins without any compare", async () => {
+  const r = await acceptanceFor([c(`nano-assessment: accept ${HEAD.slice(0, 7)}`)], HEAD, reader({}));
+  assertEquals(r, { kind: "exact", acceptor: "alice" });
+});
+
+test("latestAcceptance picks the newest trusted marker", () => {
+  const got = latestAcceptance([
+    c("nano-assessment: accept aaaaaaa", "2026-12-02T00:00:00Z"),
+    c("nano-assessment: accept bbbbbbb", "2026-12-01T00:00:00Z"),
+  ]);
+  assertEquals(got?.sha, "aaaaaaa");
+});
+
+test("normalisePatch drops hunk line ranges and trailing whitespace", () => {
+  assertEquals(normalisePatch("@@ -1,2 +3,4 @@ fn x  \n+a \r"), normalisePatch("@@ -9 +9 @@ fn x\n+a"));
+});
+
+test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing closed", () => {
+  assertEquals(parsePrSideDiff({ files: [{ filename: "a", patch: "p", status: "modified" }] })?.get("a"), "p");
+  assertEquals(parsePrSideDiff({ files: [{ filename: "a", status: "modified" }] })?.get("a"), null);
+  assertEquals(parsePrSideDiff({}), null);
+  assertEquals(parsePrSideDiff({ files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, patch: "p" })) }), null);
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }] }), true);
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }, { parents: [{}] }] }), false);
+  assertEquals(parseMergeOnly({ status: "diverged", commits: [] }), null);
+});
