@@ -189,3 +189,27 @@ export async function recordConvergeShadow(
     return null;
   }
 }
+
+/**
+ * Detach the shadow write from the gate's synchronous path (#811 review). Urban's SQLite `exec()` runs
+ * `db.run()` synchronously, so `void recordConvergeShadow(...)` would still execute the insert before
+ * the gate returns. Deferring the WHOLE record (featurise + model load + insert) to a later macrotask
+ * guarantees the gate verdict is returned first; every error is swallowed — the shadow never gates.
+ */
+export function scheduleConvergeShadow(
+  data: DataLayer,
+  meta: { prKey: string; round?: number },
+  input: ConvergeGateInput,
+  result: ConvergeGateResult,
+  defer: (fn: () => void) => void = (fn) => {
+    setImmediate(fn);
+  },
+): void {
+  try {
+    defer(() => {
+      recordConvergeShadow(data, meta, input, result).catch(() => {});
+    });
+  } catch {
+    // best-effort: the shadow never gates
+  }
+}

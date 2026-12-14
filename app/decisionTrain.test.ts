@@ -60,3 +60,15 @@ test("a restricted (allow) score can force a two-way choice on the trained model
   );
   assert(Math.abs(d.scores.reduce((a, s) => a + s.p, 0) - 1) < 1e-9);
 });
+
+test("trainDecisionModel rejects invalid hyperparameters instead of emitting an unusable model", () => {
+  for (const bad of [{ dim: 0 }, { dim: -1 }, { dim: 1.5 }, { dim: Number.NaN }, { epochs: -1 }, { epochs: 2.5 }, { lr: 0 }, { lr: Number.POSITIVE_INFINITY }, { l2: -1 }, { l2: Number.NaN }]) {
+    let threw = false;
+    try {
+      trainDecisionModel(samples, { name: "bad", ...bad });
+    } catch {
+      threw = true;
+    }
+    assert(threw, `expected rejection for ${JSON.stringify(bad)}`);
+  }
+});

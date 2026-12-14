@@ -10,6 +10,7 @@ import {
   isDecisionModel,
   observeConvergeShadow,
   recordConvergeShadow,
+  scheduleConvergeShadow,
 } from "./convergeShadow.ts";
 import { trainDecisionModel } from "./decisionTrain.ts";
 import { featurize } from "./scoreChoices.ts";
@@ -206,4 +207,47 @@ test("isDecisionModel accepts a well-formed model and rejects malformed artifact
     false,
     "NaN weights",
   );
+});
+
+test("scheduleConvergeShadow never runs a synchronously-blocking insert on the caller's path", async () => {
+  const calls: string[] = [];
+  const data = {
+    table() {
+      return {
+        insert(_row: unknown) {
+          // Urban's SQLite exec() is synchronous — model a blocking write.
+          calls.push("insert");
+          return Promise.resolve(1);
+        },
+      };
+    },
+  };
+  const deferred: Array<() => void> = [];
+  // biome-ignore lint/suspicious/noExplicitAny: structural DataLayer stub for the insert seam
+  scheduleConvergeShadow(data as any, { prKey: "o/r#1" }, cleanInput, converged, (fn) => deferred.push(fn));
+  await Promise.resolve();
+  assertEquals(calls.length, 0);
+  assertEquals(deferred.length, 1);
+  deferred[0]();
+  await new Promise((r) => setImmediate(r));
+  assertEquals(calls, ["insert"]);
+});
+
+test("scheduleConvergeShadow swallows a synchronously-throwing insert and a throwing scheduler", async () => {
+  const data = {
+    table() {
+      return {
+        insert() {
+          throw new Error("db down");
+        },
+      };
+    },
+  };
+  // biome-ignore lint/suspicious/noExplicitAny: structural DataLayer stub for the insert seam
+  scheduleConvergeShadow(data as any, { prKey: "o/r#1" }, cleanInput, converged);
+  await new Promise((r) => setImmediate(r));
+  // biome-ignore lint/suspicious/noExplicitAny: structural DataLayer stub for the insert seam
+  scheduleConvergeShadow(data as any, { prKey: "o/r#1" }, cleanInput, converged, () => {
+    throw new Error("scheduler down");
+  });
 });

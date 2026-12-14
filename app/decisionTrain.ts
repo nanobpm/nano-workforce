@@ -55,6 +55,12 @@ export function trainDecisionModel(samples: Sample[], options: TrainOptions): De
   const epochs = options.epochs ?? 300;
   const lr = options.lr ?? 0.5;
   const l2 = options.l2 ?? 1e-4;
+  // Fail closed on a hyperparameter that would yield an artifact `isDecisionModel` later rejects (or a
+  // NaN-weighted one): the CLI must not "succeed" writing a model the live shadow silently ignores.
+  if (!Number.isInteger(dim) || dim <= 0) throw new Error(`trainDecisionModel: dim must be a positive integer, got ${dim}`);
+  if (!Number.isInteger(epochs) || epochs < 0) throw new Error(`trainDecisionModel: epochs must be a non-negative integer, got ${epochs}`);
+  if (!Number.isFinite(lr) || lr <= 0) throw new Error(`trainDecisionModel: lr must be a positive finite number, got ${lr}`);
+  if (!Number.isFinite(l2) || l2 < 0) throw new Error(`trainDecisionModel: l2 must be a non-negative finite number, got ${l2}`);
   const labels = deriveLabels(samples);
   const K = labels.length;
   if (K < 2) throw new Error(`trainDecisionModel: need ≥2 distinct labels, got ${K}`);

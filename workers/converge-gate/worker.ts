@@ -62,7 +62,7 @@ import {
 } from "../../app/autoAccept.ts";
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
-import { recordConvergeShadow } from "../../app/convergeShadow.ts";
+import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -506,15 +506,15 @@ export function makeHandler(deps: {
       };
       result = evaluateConvergeGate(gateInput);
       // NON-GATING shadow pass (#811): record the gate's verdict (ground truth) and, when a committed
-      // model exists, the scored verdict, for calibration. Fire-and-forget — a stalled write must not
-      // hold the gate open — and `recordConvergeShadow` swallows every error, so the verdict below is
+      // model exists, the scored verdict, for calibration. Deferred to a later macrotask (the SQLite insert is
+      // synchronous, so `void` alone would not detach it) — a stalled write must not hold the gate open — and every shadow error is swallowed, so the verdict below is
       // never perturbed. The synchronous prefix is wrapped too: a throw there must not reach the
       // fail-closed catch and turn a verdict into a block.
       try {
         const shadowRound = job.variables.round;
         const shadowMeta =
           typeof shadowRound === "number" && Number.isFinite(shadowRound) ? { prKey, round: shadowRound } : { prKey };
-        if (app?.data) void recordConvergeShadow(app.data, shadowMeta, gateInput, result).catch(() => {});
+        if (app?.data) scheduleConvergeShadow(app.data, shadowMeta, gateInput, result);
       } catch {
         // best-effort: the shadow never gates
       }

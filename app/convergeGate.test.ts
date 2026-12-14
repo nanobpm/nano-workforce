@@ -975,7 +975,11 @@ test("converge-gate #811: the handler persists a shadow row carrying the real ga
   assertEquals(out.convergeBlockReason, "");
   assertEquals(out.convergeAckOnly, false);
   assertEquals(out.reviewStale, false);
-  // … and exactly one shadow row was written, carrying the gate's own verdict as ground truth.
+  // The write is deferred off the gate's path: nothing is persisted when the verdict returns …
+  assertEquals(rows.length, 0);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  // … then exactly one shadow row is written, carrying the gate's own verdict as ground truth.
   assertEquals(rows.length, 1);
   assertEquals(rows[0].pr_key, "o/r#1");
   assertEquals(rows[0].ground_truth, "converged");
