@@ -58,7 +58,7 @@ function editableKeys(formId: string): string[] {
  *  subProcess -> that subProcess's outgoing flows) transitions, so a subprocess end is not mistaken
  *  for the end of the process instance: an outer loop can re-enter the subprocess with stale
  *  process-scoped input (#915 review). */
-function graph(xml: string): { el: Map<string, string>; next: Map<string, string[]> } {
+function graph(xml: string): { el: Map<string, string>; next: Map<string, string[]>; boundary: Map<string, string[]> } {
   const el = new Map<string, string>();
   for (const m of xml.matchAll(/<bpmn:(\w+) id="([^"]+)"[^>]*?(\/?)>/g)) {
     const start = m.index ?? 0;
@@ -86,10 +86,17 @@ function graph(xml: string): { el: Map<string, string>; next: Map<string, string
       if (tag === "subProcess" && selfClosing === "") stack.push(id);
     }
   }
+  // Boundary events (#915 review): an activity can leave via an attached boundary event WITHOUT
+  // completing, so its completion outputs (incl. any `=null` reset) never run on that path. Kept
+  // apart from `next` so the traversal can follow them past a resetting activity.
+  const boundary = new Map<string, string[]>();
+  for (const m of xml.matchAll(/<bpmn:boundaryEvent id="([^"]+)"[^>]*?attachedToRef="([^"]+)"/g)) {
+    boundary.set(m[2], [...(boundary.get(m[2]) ?? []), m[1]]);
+  }
   const exits = new Map(endEvents.map(([sub]) => [sub, [...(next.get(sub) ?? [])]]));
   for (const [sub, id] of startEvents) link(sub, id);
   for (const [sub, id] of endEvents) for (const to of exits.get(sub) ?? []) link(id, to);
-  return { el, next };
+  return { el, next, boundary };
 }
 
 /** Only an `=null` OUTPUT resets the process-scope value the inbox prefills from. A task-local
@@ -101,7 +108,7 @@ const resets = (block: string, key: string) => block.includes(`<zeebe:output sou
  *  task. Scoped per task (not a model-wide text search), so a SIBLING task resetting the same key
  *  cannot mask a missing reset (#915 review). */
 function unresetKeys(xml: string, taskId: string, formId: string): string[] {
-  const { el, next } = graph(xml);
+  const { el, next, boundary } = graph(xml);
   const task = el.get(taskId) ?? "";
   return editableKeys(formId).filter((key) => {
     if (task.includes(`<zeebe:output source="=null" target="${key}" />`)) return false;
@@ -111,6 +118,8 @@ function unresetKeys(xml: string, taskId: string, formId: string): string[] {
       if (id === taskId) return true; // looped back without a reset
       if (seen.has(id)) return false;
       seen.add(id);
+      // An interrupting boundary exit skips the activity's outputs, so it leaks even past a reset.
+      if ((boundary.get(id) ?? []).some(leaks)) return true;
       if (resets(el.get(id) ?? "", key)) return false;
       return (next.get(id) ?? []).some(leaks);
     };
@@ -135,6 +144,18 @@ test("class guard follows subprocess completion into outer loops: plan-fanout fe
   const stripped = xml.replace(task, task.replace('<zeebe:output source="=null" target="resolution" />', ""));
   assert(stripped !== xml, "the task's own resolution reset was removed");
   assertEquals(unresetKeys(stripped, "feature-escalation", "feature-escalation"), ["resolution"]);
+});
+
+test("class guard follows boundary-event exits that skip completion outputs: retro conformance-escalation (#915)", () => {
+  const xml = readFileSync(`${PROCESSES}/retro.bpmn`, "utf8");
+  const task = xml.match(/<bpmn:userTask id="conformance-escalation"[\s\S]*?<\/bpmn:userTask>/)?.[0] ?? "";
+  const formId = task.match(/<zeebe:formDefinition formId="([^"]+)"/)?.[1] ?? "";
+  assertEquals(unresetKeys(xml, "conformance-escalation", formId), [], "the committed model resets its keys");
+  const ack = xml.match(/<bpmn:serviceTask id="record-conformance-ack"[\s\S]*?<\/bpmn:serviceTask>/)?.[0] ?? "";
+  const stripped = xml.replace(ack, ack.replace('<zeebe:output source="=null" target="note" />', ""));
+  assert(stripped !== xml, "record-conformance-ack's note reset was removed");
+  // synthesize's SLA boundary routes back to conformance-escalation via record-synthesize-sla.
+  assert(unresetKeys(stripped, "conformance-escalation", formId).includes("note"), "boundary path leaks a stale note");
 });
 
 test("class guard ignores task-local =null inputs: they shadow, not clear, the prefilled variable (#915)", () => {

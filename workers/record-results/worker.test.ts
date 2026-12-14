@@ -131,7 +131,7 @@ test("a trial-merge abandon records a converge-only (abandoned) outcome, not dis
     { id: 1, plan_key: "o/r#1", task_id: "a", status: "opened", pr_key: "o/r#11" },
     { id: 2, plan_key: "o/r#1", task_id: "b", status: "opened", pr_key: "o/r#12" },
   ]);
-  await handler({ variables: { planKey: "o/r#1", action: "abandon" } } as any, app as any);
+  await handler({ variables: { planKey: "o/r#1", trialAction: "abandon" } } as any, app as any);
   const plan = app._plans.at(-1) as Record<string, unknown>;
   assertEquals(plan.status, "done");
   assertEquals(plan.outcome, "2 PR(s) enrolled converge-only — wave abandoned at the trial-merge gate (operator merge opt-out)");

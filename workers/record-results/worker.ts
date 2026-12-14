@@ -31,8 +31,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // The trial-merge Abandon arm (issue #1007 review, round 3) reaches this finalizer having
   // enrolled its opened slices converge-ONLY (the operator's explicit merge opt-out for the wave)
   // — record that terminal outcome honestly rather than a generic "dispatched to convergence"
-  // success. `action` is the trial-merge decision variable; it is absent on every other path.
-  const abandoned = job.variables.action === "abandon";
+  // success. `trialAction` is the trial-merge decision variable; it is absent on every other path.
+  const abandoned = job.variables.trialAction === "abandon";
 
   // Categorical no-work guard (issue #86): the epic reached its finalizer having opened ZERO PRs —
   // an empty plan (e.g. the planner agent could not persist its result), or every task
