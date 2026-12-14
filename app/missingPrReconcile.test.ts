@@ -7,10 +7,13 @@ import type { DataLayer } from "@nanobpm/urban";
 import { memBlackboardSource } from "../test/blackboardDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { deriveFeatureDelivery } from "./feature.ts";
+import { fetchPrHead } from "./github.ts";
 import {
   classifyMissingPrError,
   derivePlanDelivery,
   lookupMissingPr,
+  defaultAdoptHeadReader,
+  ADOPT_HEAD_TIMEOUT_MS,
   pollFeatureDelivery,
   MISSING_PR_GRACE_MS,
   MISSING_PR_RECHECK_MS, type MissingPrLookup,
@@ -594,4 +597,48 @@ test("a recovered merged slice whose retro already started is not re-driven ever
     await reconcileMissingPrRows(data, "", { lookup: lookupOf("merged"), nowMs: T0 + i, lastChecked: new Map(), engine });
   }
   assertEquals(planGets, 0);
+});
+
+async function withTokenFetch(fetchImpl: any, body: () => Promise<void>): Promise<void> {
+  const prevFetch = globalThis.fetch;
+  const prevT = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevTok = process.env.GITHUB_TOKEN;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  process.env.GITHUB_TOKEN = "t";
+  globalThis.fetch = fetchImpl;
+  try {
+    await body();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevT === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevT;
+    if (prevTok === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevTok;
+  }
+}
+
+test("fetchPrHead (token): a stalled head read is aborted by its deadline — #1223", async () => {
+  await withTokenFetch(
+    (_u: string, init: any) => new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(init.signal.reason))),
+    async () => {
+      let threw = false;
+      await fetchPrHead("o/r", 1, "t", { timeoutMs: 20 }).catch(() => { threw = true; });
+      assert(threw, "a stalled read must reject at the deadline");
+    },
+  );
+});
+
+test("Adopt's fork preflight head read carries the adopt deadline — #1223", async () => {
+  let sawSignal = false;
+  await withTokenFetch(
+    async (_u: string, init: any) => {
+      sawSignal = init?.signal instanceof AbortSignal;
+      return new Response(JSON.stringify({ head: { ref: "h", sha: "s", repo: { full_name: "o/r" } }, base: { ref: "main" } }), { status: 200 });
+    },
+    async () => {
+      assert(ADOPT_HEAD_TIMEOUT_MS > 0);
+      assertEquals((await defaultAdoptHeadReader("o/r", 1))?.headRepo, "o/r");
+      assert(sawSignal, "the preflight head read must carry an abort deadline");
+    },
+  );
 });

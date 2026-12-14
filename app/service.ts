@@ -6225,7 +6225,12 @@ function adoptionSettled(p: { derived_status: string; process_key?: string | nul
  *  `autoMerge` undefined = the global default policy. */
 export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null } | null>;
 
-const defaultAdoptHeadReader: AdoptHeadReader = (repo, number) => fetchPrHead(repo, number, readEnv("GITHUB_TOKEN") ?? "");
+/** Deadline for Adopt's fork preflight head read: it is awaited by the poller's auto-adopt, so a
+ *  stalled read must abort (leaving the PR listed) rather than block `pollOnce` (#1223 review). */
+export const ADOPT_HEAD_TIMEOUT_MS = SUBMIT_META_TIMEOUT_MS;
+
+export const defaultAdoptHeadReader: AdoptHeadReader = (repo, number) =>
+  fetchPrHead(repo, number, readEnv("GITHUB_TOKEN") ?? "", { timeoutMs: ADOPT_HEAD_TIMEOUT_MS });
 
 /** Reject a cross-repo (fork) PR BEFORE enrollment (issue #1223 review): the convergence loop's first
  *  task (`capture-head`) throws for a fork head, so admitting one would report success, drop its
