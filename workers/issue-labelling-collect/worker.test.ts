@@ -196,3 +196,12 @@ test("a claimed row whose owning tick is gone is re-collected", async () => {
     assertEquals((await run()).candidates.map((c) => JSON.parse(c).issue), [1, 4, 5]);
   });
 });
+
+test("a collect retry re-collects its own claimed rows instead of excluding them", async () => {
+  await withApp({ env: ON, gh: gh() }, async (run) => {
+    const first = await run();
+    const retry = await run();
+    assertEquals(retry.candidateCount, first.candidateCount);
+    assertEquals(retry.candidates, first.candidates);
+  });
+});

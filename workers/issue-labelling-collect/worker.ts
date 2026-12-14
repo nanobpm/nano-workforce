@@ -77,7 +77,11 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const max = issueLabellingMaxIssues();
   // `pageKeys` holds every escalated owner the engine confirmed ACTIVE (key-filtered above; the search
   // threw otherwise), so an escalated row owned by an instance outside it has lost its review task.
-  const decided = await decidedTriageKeys(app.data, pageKeys);
+  // This tick's own rows (its `claimed` lease from an earlier attempt of this same job) are NOT
+  // exclusions: a collect retry must re-collect them, or a partially/fully saved lease would shrink or
+  // empty the retried batch. Other live owners keep their exclusions.
+  const liveOwners = new Set([...pageKeys].filter((k) => k !== selfKey));
+  const decided = await decidedTriageKeys(app.data, liveOwners);
   const candidates: TriageCandidate[] = [];
   for (const repo of repos) {
     if (!isRepoSlug(repo)) {
