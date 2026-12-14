@@ -17,6 +17,12 @@ import type { AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
 interface In extends Record<string, unknown> {
   jobType?: string | null;
   nodeTimeout?: string | null;
+  /** Issue #1159: a FIXED-type cell (implement-cell) names its watched agent task explicitly; its
+   * activation is ledgered under the bare job type (the poller's `AGENT_SLA_JOB_TYPES` key). Absent ⇒
+   * the delivery-graph `<el>_slaChk` → `<el>_task` convention with a node-qualified ledger key. */
+  watchedElement?: string | null;
+  /** Issue #1159: the cell's queue-starvation limit has elapsed (see `deliveryNodeSlaCheck`). */
+  starved?: boolean | null;
 }
 // Keys derive from AGENT_SLA_CHECK_RESULT_VARS (reserved agent emit names) so they cannot drift.
 type Out = Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[1], string>;
@@ -62,18 +68,23 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const sla = typeof job.variables.nodeTimeout === "string" ? job.variables.nodeTimeout : "";
   const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
   const el = typeof job.elementId === "string" ? job.elementId : "";
-  const currentJobKey = await currentWatchedJobKey(app.engine, pik, watchedTaskElement(el));
+  const explicit = typeof job.variables.watchedElement === "string" && job.variables.watchedElement.length > 0
+    ? job.variables.watchedElement
+    : null;
+  const watched = explicit ?? watchedTaskElement(el);
+  const currentJobKey = await currentWatchedJobKey(app.engine, pik, watched);
   const { expired, reason } = await deliveryNodeSlaCheck(app.data, {
     processInstanceKey: pik,
     currentJobKey,
-    activationJobType: deliveryNodeActivationJobType(jobType, watchedTaskElement(el)),
+    activationJobType: explicit !== null ? jobType : deliveryNodeActivationJobType(jobType, watched),
     jobType,
     sla,
+    starved: job.variables.starved === true,
     // The injected app clock (virtual under the testkit, live in production) — never wall-clock, so
     // `now` shares the time base of the ledger's `activated_at` and the engine's timers.
     now: new Date(app.now()).toISOString(),
   });
-  app.log.info("agent-sla-check", { pik, el, jobType, expired });
+  app.log.info("agent-sla-check", { pik, el, watched, jobType, expired });
   return { agentSlaExpired: expired, agentSlaReason: reason };
 };
 

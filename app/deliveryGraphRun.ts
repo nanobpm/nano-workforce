@@ -143,6 +143,19 @@ export interface DeliveryGraphRunIdentity {
 export const deliveryGraphRunIdentities = (data: DataLayer) =>
   data.table<DeliveryGraphRunIdentity>("delivery_graph_run_identity", "run_key");
 
+/** One row of the `delivery_graph_run_branch_scope` SIDE table (migration 164, issue #1175) — the
+ * generated-branch scope the run's latest launch used, so a failed/stale re-run of a relaunch keeps ITS
+ * branches instead of falling back to the run key. Kept off `delivery_graph_runs` like the identity. */
+export interface DeliveryGraphRunBranchScope {
+  run_key: string;
+  branch_scope: string;
+  updated_at: string;
+}
+
+/** The `delivery_graph_run_branch_scope` side-table accessor, keyed by `run_key`. */
+export const deliveryGraphRunBranchScopes = (data: DataLayer) =>
+  data.table<DeliveryGraphRunBranchScope>("delivery_graph_run_branch_scope", "run_key");
+
 /** How long a launch claim (`running` with no `process_key` yet) may stay unlaunched before it is
  * presumed dead (issue #852). A dispatch claims the row BEFORE the CPU-bound layout + deploy; a large
  * graph legitimately spends minutes there (54 nodes ≈ 105 s on merlin), but a process that dies
@@ -192,19 +205,30 @@ export async function claimRunForLaunch(
   data: DataLayer,
   existing: boolean,
   claim: DeliveryGraphRun,
+  branchScope?: string,
+  observed?: Pick<DeliveryGraphRun, "status" | "process_key" | "updated_at">,
 ): Promise<boolean> {
   if (!existing) {
     try {
       await deliveryGraphRuns(data).insert(claim);
-      return true;
     } catch (err) {
       if (!isUniqueConstraintFence(err)) throw err;
       return false;
     }
+    // A fresh run has no prior execution: its scope is the run key, which is also what a retry derives
+    // when no scope side-row exists, so no write is needed inside this fence.
+    return true;
   }
+  // Snapshot guard (issue #1175 review): the caller derived `branchScope` (and its rollback snapshot) from
+  // the row it READ. If a concurrent dispatch relaunched and finished the run since (`done/PI-1` →
+  // `done/PI-2`), the row still passes the status predicate, so an unguarded flip would persist the
+  // stale `rk:PI-1` scope and reuse PI-2's completed branches. Requiring the row to still be exactly
+  // the observed one makes a moved row lose the claim instead.
+  const snapshotGuard = observed ? ` AND "status" = ? AND "process_key" IS ? AND "updated_at" = ?` : "";
+  const snapshotArgs = observed ? [observed.status, observed.process_key, observed.updated_at] : [];
   const res = await data.open().tx(async (t) => {
     const flip = await t.exec(
-      `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))`,
+      `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))${snapshotGuard}`,
       [
         claim.status,
         claim.process_key,
@@ -215,6 +239,7 @@ export async function claimRunForLaunch(
         claim.run_key,
         // #852: a stale launch claim (running, never got an instance key) is re-claimable.
         new Date(Date.now() - LAUNCH_CLAIM_TTL_MS).toISOString(),
+        ...snapshotArgs,
       ],
     );
     if (flip.changed !== 1) return false;
@@ -229,9 +254,58 @@ export async function claimRunForLaunch(
     // status flip — the same "no stale side-state observable on a claimed row" invariant the instance-key
     // clear above enforces (issue #778 review — thread deliveryGraphDispatch.ts:180).
     await t.exec(`DELETE FROM "delivery_graph_run_identity" WHERE "run_key" = ?`, [claim.run_key]);
+    // Persist the relaunch's branch scope IN THE SAME transaction as the flip (issue #1175 review): the
+    // flip clears the finished instance's `process_key`, which is what the scope derives from, so a
+    // separate later write would leave a crash window where a retry reuses the completed execution's
+    // branches.
+    if (branchScope != null) {
+      await t.exec(
+        `INSERT INTO "delivery_graph_run_branch_scope" ("run_key", "branch_scope", "updated_at") VALUES (?, ?, ?) ON CONFLICT("run_key") DO UPDATE SET "branch_scope" = excluded."branch_scope", "updated_at" = excluded."updated_at"`,
+        [claim.run_key, branchScope, claim.updated_at],
+      );
+    }
     return true;
   });
   return res;
+}
+
+/** Undo a won launch claim whose approval fence was lost (issue #1175 review): restore the pre-claim
+ * run row (or drop a fresh claim) AND its branch-scope side-row in ONE transaction. Restoring them as two
+ * separate writes lets a concurrent dispatch re-claim the just-restored terminal row between them, after
+ * which the scope restore would clobber the winner's freshly persisted scope. The row write is a CAS on
+ * the exact claim this caller wrote (`running`, NULL `process_key`, its `updated_at`); if anyone else has
+ * since taken the row, nothing is touched and `false` is returned. */
+export async function releaseLostLaunchClaim(
+  data: DataLayer,
+  claim: DeliveryGraphRun,
+  preClaimRow: DeliveryGraphRun | null,
+  preClaimScope: DeliveryGraphRunBranchScope | null,
+): Promise<boolean> {
+  const guard = `"run_key" = ? AND "status" = 'running' AND "process_key" IS NULL AND "updated_at" = ?`;
+  return data.open().tx(async (t) => {
+    let changed: number;
+    if (preClaimRow) {
+      const cols = Object.keys(preClaimRow).filter((c) => c !== "run_key");
+      const res = await t.exec(
+        `UPDATE "delivery_graph_runs" SET ${cols.map((c) => `"${c}" = ?`).join(", ")} WHERE /*release-claim*/ ${guard}`,
+        [...cols.map((c) => Reflect.get(preClaimRow, c)), claim.run_key, claim.updated_at],
+      );
+      changed = res.changed;
+    } else {
+      const res = await t.exec(`DELETE FROM "delivery_graph_runs" WHERE /*release-claim*/ ${guard}`, [claim.run_key, claim.updated_at]);
+      changed = res.changed;
+    }
+    if (changed !== 1) return false;
+    if (preClaimScope) {
+      await t.exec(
+        `INSERT INTO "delivery_graph_run_branch_scope" ("run_key", "branch_scope", "updated_at") VALUES (?, ?, ?) ON CONFLICT("run_key") DO UPDATE SET "branch_scope" = excluded."branch_scope", "updated_at" = excluded."updated_at"`,
+        [preClaimScope.run_key, preClaimScope.branch_scope, preClaimScope.updated_at],
+      );
+    } else {
+      await t.exec(`DELETE FROM "delivery_graph_run_branch_scope" WHERE "run_key" = ?`, [claim.run_key]);
+    }
+    return true;
+  });
 }
 
 /** Atomically reconcile a STALE launch claim to `failed` — the poller's mirror of

@@ -154,7 +154,7 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
         // the cell back to re-dispatch the SAME task through its implementing-reset — NOT the abandon default.
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("ic_gw_answer->record-implementing") && flows.includes("record-implementing->implement-task"),
+          flows.includes("ic_gw_answer->record-implementing") && flows.includes("record-implementing->implement-sla-arm"),
           `agent answer routed back to implement-task through the cell reset (flows: ${flows.join(", ")})`,
         );
         assert.ok(

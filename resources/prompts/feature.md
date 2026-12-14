@@ -81,7 +81,7 @@ Branch off — and open your PR against — the repository's **default branch**,
 UNLESS your appended task context carries a **"Base branch (authoritative)"**
 note pinning an epic integration branch. When it does, that branch wins
 everywhere below: branch off `origin/<that branch>`, read the epic's latest
-landed state there, and pass `gh pr create --base <that branch>`. A PR opened
+landed state there, and pass `gh pr create --base <that branch> --head feat/<task.id>`. A PR opened
 against the wrong base will not be merged into the epic.
 
 ## What to do
@@ -99,7 +99,9 @@ against the wrong base will not be merged into the epic.
 5. Run the last operator-feedback checkpoint (**before-pr-open**). If it surfaces
    feedback that requires code changes, make those changes, commit (`git commit
    -s`), and push again before continuing.
-6. Open a pull request with `gh pr create` describing the slice and linking the
+6. Open a pull request with `gh pr create --head feat/<task.id>` (**always pass
+   `--head`** — without it `gh` infers the head from local state and can report
+   the branch as not pushed) describing the slice and linking the
    parent issue with a **non-blocking** ref — `Refs #N` / `Part of #N`,
    or `Closes #N` when you delivered its full scope (but read the scope-split rule
    below before you reach for `Closes`). **Never link a parent issue with
@@ -109,6 +111,11 @@ against the wrong base will not be merged into the epic.
    for real PR→PR merge barriers — i.e. only when this PR genuinely cannot merge
    until another *PR* lands first, written as `Depends-on: owner/repo#123` (never
    pointing at an issue).
+   **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (your own
+   `git push` was refused by the sandbox — the supervisor pushes your branch only *after* the
+   round), do **not** escalate and do not retry the push: complete with `status: "opened"` and
+   **omit `pr`**. After the supervisor's push, the app reconciles your pushed `feat/<task.id>`
+   branch and opens (or adopts) its PR for you.
 7. Clean up any scratch clone/worktree you created outside the commit.
 
 ## Operator-feedback checkpoints — re-read the issue while you work
@@ -231,8 +238,9 @@ choice you can't make alone, a blocking external dependency), **do not** silentl
 give up. Instead:
 
 1. **Preserve your work first.** Commit what you have (`git commit -s`), push
-   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft`) if one does
-   not exist yet. This is what lets a resumed agent (possibly on a different
+   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`) if one does
+   not exist yet (if the PR cannot be created because the branch is not pushed yet, skip it — your
+   commit is pushed by the supervisor after the round). This is what lets a resumed agent (possibly on a different
    machine) pick up exactly where you left off — your context lives in git, not in
    this process.
 2. **Complete your job immediately** with `status: "escalated"` and a crisp
@@ -258,7 +266,9 @@ Rules:
 - `status` — one of EXACTLY these four tokens (any other value — e.g.
   `completed`, `done`, `success` — is **off-vocabulary**: the app cannot route on
   it and will treat your slice as **not delivered**, so never invent one):
-  - `opened` — a PR was created (ready for review). Set `pr`.
+  - `opened` — a PR was created (ready for review). Set `pr`. If you could not create it only
+    because the branch is not on the remote yet (see step 6), omit `pr`: the app opens it from
+    your pushed branch after the supervisor's push.
   - `escalated` — you need a human decision; set `question`, and set `pr` to the
     **draft** PR you opened to preserve your work (if you managed to open one).
   - `blocked` — you could not proceed and are **giving up** (no human can help);
@@ -330,3 +340,32 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
+
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account, so the app cannot tell your comments from
+the operator's by author. End **every** comment, in-thread reply, and review body you post
+(`gh pr comment`, `gh issue comment`, `gh pr review`, review-thread replies) with this hidden
+marker on its own line:
+
+```
+<!-- nano-agent -->
+```
+
+Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
+convergence. Never add it to text a human wrote.
+
+<!-- push-contract:begin -->
+## Git and GitHub access — commit, don't push (the supervisor pushes)
+
+Your commands run in a sandbox that does not expose GitHub credentials to you:
+
+- **Commit, don't push.** The supervisor commits nothing for you — `git commit -s` your work yourself —
+  but it **pushes your branch after the round**. Where these instructions say "push", a commit on your
+  branch is enough; if you do try `git push` and it fails with an auth error (`could not read Username`,
+  `Authentication failed`, …), that is expected — carry on, your commit will be pushed for you.
+- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A
+  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.
+- **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
+  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
+<!-- push-contract:end -->

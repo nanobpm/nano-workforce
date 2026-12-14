@@ -1,0 +1,28 @@
+{
+  "questions": {
+    "has_repro_steps": {
+      "type": "choice",
+      "instructions": "Does the GitHub issue in the state give concrete steps (or a minimal snippet) that a developer can follow to reproduce the problem? Judge the substance, not the headings: a clear sentence counts. Read the title, the body and every comment.",
+      "criteria": {
+        "yes": "The issue (body or comments) has reproduction steps or a minimal reproducing snippet.",
+        "no": "There are no usable reproduction steps."
+      }
+    },
+    "has_expected_vs_actual": {
+      "type": "choice",
+      "instructions": "Does the GitHub issue in the state say both what should happen (expected behaviour) and what happens instead (actual behaviour)? Read the title, the body and every comment.",
+      "criteria": {
+        "yes": "Both the expected and the actual behaviour are stated.",
+        "no": "The expected or the actual behaviour (or both) is missing."
+      }
+    },
+    "has_version_env": {
+      "type": "choice",
+      "instructions": "Does the GitHub issue in the state name the version of the app or package and the relevant environment (OS, browser, runtime), enough to pin down where the problem happens? Read the title, the body and every comment.",
+      "criteria": {
+        "yes": "A version and the relevant environment are given.",
+        "no": "The version or the environment is missing."
+      }
+    }
+  }
+}

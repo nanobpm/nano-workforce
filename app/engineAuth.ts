@@ -18,6 +18,7 @@
 
 import { createCamundaClient } from "@nanobpm/nano-sdk";
 import type { createNanoSdkEngineClient } from "@nanobpm/urban";
+import { resolveEngineAddress } from "./enginePreflight.ts";
 
 /** The urban runtime engine-client seam `createNanoSdkEngineClient({ client })` accepts. */
 type NanoSdkClient = NonNullable<Parameters<typeof createNanoSdkEngineClient>[0]["client"]>;
@@ -141,7 +142,7 @@ export function setEngineAuth(auth: EngineAuth): void {
  *  installed one (operations run in-process with the app, so this is the same resolution). */
 export function engineAuth(): EngineAuth {
   if (!current) {
-    current = createAuthenticatedEngineClient({ restAddress: "http://localhost:8080/v2", transport: "rest" }).auth;
+    current = createAuthenticatedEngineClient({ restAddress: resolveEngineAddress().restAddress, transport: "rest" }).auth;
   }
   return current;
 }

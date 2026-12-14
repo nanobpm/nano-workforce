@@ -9,7 +9,7 @@
 //
 // This module is the pure derivation half of S4: given a dependent's inbound `plan_deps` edges plus
 // its own lifecycle signals, it projects the epic's GATE STATE — is it waiting on a producer, has it
-// gone green (bound to a concrete version), or has its bounded timeout elapsed (escalated)? — as the
+// gone green (bound to a concrete version), or did it fail without going green (escalated)? — as the
 // two flat, display-only `plans` columns (`wait_gate` / `wait_gate_label`) the declarative epic
 // index/detail dataGrids read. `pollWaitGate` (app/service.ts) is the idempotent projection pass that
 // joins each plan against its edges and stamps the result; this file holds NO data/engine access so
@@ -20,7 +20,7 @@
 // The gate's poll cadence and bounded timeout are NOT re-invented here: the probe is derived from the
 // edge by the SAME `capabilityProbeForEdge` (app/planLowering.ts) S3 lowers with, and its cadence /
 // budget come from the SAME `normalizePoll` / `readinessTimeoutMs` (app/readiness.ts) the worker and
-// gate timers use — so the projected "re-checks every N / escalates by T" can never drift from the
+// gate timers use — so the projected "re-checks every N" can never drift from the
 // real gate.
 
 import type { PlanDep } from "./plan.ts";
@@ -28,9 +28,9 @@ import { capabilityProbeForEdge } from "./planLowering.ts";
 import { normalizePoll, readinessTimeoutMs } from "./readiness.ts";
 
 /** The dependent epic's derived gate state. A ROOT epic (no inbound edge) has NO gate → `null`.
- *   • waiting   — parked at the preflight, blocked on ≥1 producer's capability, timeout not yet spent.
+ *   • waiting   — parked at the preflight, blocked on ≥1 producer's capability (re-parks past its bound).
  *   • ready     — the preflight went green: the epic has fanned out, bound to a concrete version.
- *   • escalated — the gate's bounded timeout elapsed with the capability still unpublished. */
+ *   • escalated — the dependent epic reached a terminal FAILED state without going green. */
 export type WaitGateState = "waiting" | "ready" | "escalated";
 
 /** The lifecycle signals `deriveWaitGate` reads off the dependent's own `plans` row to tell whether
@@ -116,10 +116,10 @@ function waitingOnClause(edges: readonly PlanDep[]): string {
  *   • No inbound edge → ROOT → `{ null, null }`: the epic shows no wait-gate and starts immediately.
  *   • Green (the preflight passed — the epic fanned out (`current_wave` set) / dispatched, or already
  *     carries `bound_artifacts`) → `ready`, labelled with the bound `pkg@version`s.
- *   • Still gated and the bounded timeout has elapsed (`now ≥ created_at + gate timeout`), or the
- *     epic reached a terminal FAILED state without going green → `escalated`.
+ *   • The epic reached a terminal FAILED state without going green → `escalated`.
  *   • Otherwise → `waiting`, labelled with which producer/package it is blocked on plus the gate's
- *     own poll cadence and escalation deadline, so a parked dependent is never a silent stall.
+ *     own poll cadence (and, once the probe bound has elapsed, how long it has been parked — the
+ *     preflight re-parks rather than escalating, issue #1147), so a parked dependent is never silent.
  *
  * Pure: the cadence/timeout come from the SAME readiness helpers the gate itself uses (derived off the
  * edge via `capabilityProbeForEdge`), so the projection can never drift from the real schedule.
@@ -174,19 +174,19 @@ export function deriveWaitGate(
 
   const clause = waitingOnClause(orderedEdges);
 
-  // A terminal FAILED epic that never went green, or one whose bounded timeout has elapsed, has
-  // effectively escalated — surface it so the operator sees a blocked epic rather than a silent stall.
-  const timedOut = Number.isFinite(deadlineMs) && nowMs >= deadlineMs;
-  if (timedOut || FAILED_STATES.has(plan.status)) {
+  // A terminal FAILED epic that never went green has effectively escalated — surface it so the operator
+  // sees a blocked epic rather than a silent stall. An elapsed probe bound is NOT an escalation (issue
+  // #1147): the preflight re-parks and keeps re-checking until the dependency lands, so the label says
+  // it is still parked rather than advertising an escalation that never happens.
+  if (FAILED_STATES.has(plan.status)) {
     return {
       wait_gate: "escalated",
       wait_gate_label: `escalated · still waiting on ${clause} after ${humanizeMs(timeoutMs)}`,
     };
   }
 
-  const deadline = Number.isFinite(deadlineMs)
-    ? ` · escalates by ${new Date(deadlineMs).toISOString()}`
-    : "";
+  const timedOut = Number.isFinite(deadlineMs) && nowMs >= deadlineMs;
+  const deadline = timedOut ? ` · parked over ${humanizeMs(timeoutMs)}` : "";
   // `re-checks every N` for a fixed cadence; for the default exponential ramp N is only the FIRST
   // interval, so say so rather than implying a flat cadence the gate never keeps.
   const cadence = exponential

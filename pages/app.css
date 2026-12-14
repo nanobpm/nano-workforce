@@ -140,3 +140,9 @@
 :root[data-nwf-theme="cartoon"] .pc-md-pre code { font-family: "JetBrains Mono", Consolas, monospace; }
 :root[data-nwf-theme="cartoon"] .pc-link { color: #3a56d4; font-weight: 500; }
 :root[data-nwf-theme="cartoon"] .nwf-theme-picker { border: 2px solid var(--nwf-ink); border-bottom-width: 4px; }
+
+/* Overview multi-select + "Dismiss selected" (issue #1151; pages/app.js). */
+.nwf-bulkbar { display:flex; align-items:center; gap:.75rem; margin:.25rem 0 .5rem; font-size:.85rem; }
+.nwf-bulk-msg { color:var(--nano-danger, #c0392b); }
+.nwf-bulkbar[hidden] { display:none; }
+input.nwf-select { margin-right:.4rem; vertical-align:middle; }

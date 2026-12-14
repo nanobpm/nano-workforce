@@ -42,6 +42,30 @@ components:
       properties:
         error:
           type: string
+    TriageRun:
+      description: One issue-triage run (issue 1157) — the `triage_runs` row projected for the API.
+      type: object
+      required: [triageKey, repo, issueNumber, issueUrl, status, replyCount, videoAttempts, createdAt, updatedAt]
+      properties:
+        triageKey: { type: string, description: "owner/repo#N" }
+        repo: { type: string }
+        issueNumber: { type: integer }
+        issueUrl: { type: string }
+        title: { type: [string, "null"] }
+        status:
+          type: string
+          description: "triaging | awaiting_author | recording | awaiting_review | posted | stale | failed | abandoned"
+        processInstanceKey: { type: [string, "null"] }
+        missing: { type: [string, "null"], description: The triage agent's questions for the author when incomplete. }
+        summary: { type: [string, "null"] }
+        infoRequestedAt: { type: [string, "null"] }
+        replyCount: { type: integer }
+        videoUrl: { type: [string, "null"] }
+        videoSummary: { type: [string, "null"] }
+        videoAttempts: { type: integer }
+        postedUrl: { type: [string, "null"] }
+        createdAt: { type: string }
+        updatedAt: { type: string }
     ValidationError:
       description: >-
         The uniform validation-error contract: a human-readable `error` plus a path-qualified
@@ -332,7 +356,7 @@ components:
       type: object
       description: "One run looked up by key at any stage (issue #1054) — GET /run?key=."
       additionalProperties: false
-      required: [key, kind, title, status, terminal, stage, settings, processInstanceKey, processInstanceKeys, activeWorker, leaseUntil, prUrl, openEscalation, incident, acknowledgedAt, createdAt, updatedAt, plannedChildren, children]
+      required: [key, kind, title, status, terminal, stage, settings, waitingOn, processInstanceKey, processInstanceKeys, activeWorker, leaseUntil, prUrl, openEscalation, incident, acknowledgedAt, createdAt, updatedAt, plannedChildren, children]
       properties:
         key:
           type: string
@@ -387,6 +411,16 @@ components:
               type: boolean
             hasCustomInstructions:
               type: boolean
+        waitingOn:
+          type: array
+          nullable: true
+          items:
+            type: string
+          description: >-
+            What the run is parked on right now (issue 1147) — a feature waiting in its readiness
+            preflight lists the unmet gate's handles/targets (redacted as settings.blockedOn; a desugared
+            blockedOn handle shows as owner/repo#N), an epic parked on its inter-epic wait gate lists the
+            gate label. Null when the run is not parked.
         processInstanceKey:
           type: string
           nullable: true
@@ -586,7 +620,7 @@ components:
           description: The PR key when this escalation belongs to a PR (review/merge loop); null for feature / plan / delivery / agent subjects.
         subjectType:
           type: string
-          description: The domain subject kind — feature | plan | pr | delivery | agent.
+          description: The domain subject kind — feature | plan | pr | delivery | agent | friction | triage.
         subjectKey:
           type: string
           description: The subject aggregate key (feature_key / plan_key / pr_key).
@@ -808,6 +842,20 @@ components:
         answer:
           type: string
           description: "Notes for the operator"
+    EscalationAnswerTriageReview:
+      title: triage-review
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `triage-review` (see Escalation.formKey / expectedFields)."
+      required: [reviewDecision]
+      properties:
+        reviewDecision:
+          type: string
+          enum: [approve, reject]
+          description: "Decision"
+        feedback:
+          type: string
+          description: "Feedback for the video agent — What should the video agent change when it records again?"
     EscalationAnswerTrialMergeDecision:
       title: trial-merge-decision
       type: object
@@ -2100,6 +2148,62 @@ components:
             - $ref: "#/components/schemas/AgentInstance"
           description: The owning instance summary (rolled-up metrics + lifecycle), when the engine still
             reports it. Absent when the instance is unknown/aged out.
+    IntermittentTestsList:
+      type: object
+      required: [items, page, generatedAt]
+      properties:
+        generatedAt:
+          type: string
+        page:
+          type: object
+          required: [totalItems]
+          properties:
+            totalItems:
+              type: integer
+        items:
+          type: array
+          items:
+            type: object
+            required: [repo, count, issues, fetchedAt, stale, error]
+            properties:
+              repo:
+                type: string
+              count:
+                type: integer
+                nullable: true
+                description: Open intermittent-test issues; null when the lookup failed and no earlier data exists.
+              fetchedAt:
+                type: string
+                nullable: true
+              stale:
+                type: boolean
+                description: True when the data predates the cache TTL because the latest refresh failed.
+              error:
+                type: string
+                nullable: true
+              issues:
+                type: array
+                items:
+                  type: object
+                  required: [number, title, url, labels, createdAt, ageDays, lastSeenRun]
+                  properties:
+                    number:
+                      type: integer
+                    title:
+                      type: string
+                    url:
+                      type: string
+                    labels:
+                      type: array
+                      items:
+                        type: string
+                    createdAt:
+                      type: string
+                    ageDays:
+                      type: integer
+                    lastSeenRun:
+                      type: string
+                      nullable: true
     VersionInfo:
       type: object
       description: The running app's identity (which code is actually live).
@@ -2384,7 +2488,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla]
       properties:
         converge:
           type: boolean
@@ -2420,6 +2524,17 @@ components:
         baseBranch:
           type: string
           nullable: true
+        agentSla:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [timeout, source]
+          properties:
+            timeout:
+              type: string
+            source:
+              type: string
+              description: explicit | label:<name> | default
     SubmitResult:
       type: object
       required:
@@ -2718,6 +2833,14 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
+        autoAcceptAfterRounds:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
         customInstructions:
           type: string
           maxLength: 8000
@@ -2749,6 +2872,14 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
+        autoAcceptAfterRounds:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
         customInstructions:
           type: string
           maxLength: 8000
@@ -3703,6 +3834,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
             - $ref: "#/components/schemas/EscalationAnswerReadinessEscalation"
+            - $ref: "#/components/schemas/EscalationAnswerTriageReview"
             - $ref: "#/components/schemas/EscalationAnswerTrialMergeDecision"
         operator:
           type: string
@@ -4796,6 +4928,14 @@ components:
           description: >-
             Opt in to sharing a custom integration base branch with another already-active epic. See
             `PlanStartByIssue.allowSharedBase`.
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
+        autoAcceptAfterRounds:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
         customInstructions:
           type: string
           maxLength: 8000
@@ -4868,6 +5008,14 @@ components:
         allowSharedBase:
           type: boolean
           description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+        agentSlaTimeout:
+          type: string
+          description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
+        autoAcceptAfterRounds:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
         customInstructions:
           type: string
           maxLength: 8000
@@ -5605,7 +5753,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [feature, epic, plan, pr, delivery, agent]
+              enum: [epic, feature, plan, pr, delivery, agent, friction, triage]
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
@@ -6365,6 +6513,32 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /intermittent-tests:
+    get:
+      operationId: listIntermittentTests
+      x-cli:
+        command: [intermittent-tests]
+      summary: Open intermittent-test issues per watched repo (NANO_WORKFORCE_WATCHED_REPOS) for the operator's hourly sweep (issue 1182).
+      description: >-
+        Served from a 10-minute cache the poller refreshes. A repo whose lookup failed reports `error`
+        and `count: null` (never a silent zero); when earlier data exists it is returned with
+        `stale: true` (e.g. on a GitHub rate limit) instead of failing the request.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: One item per watched repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntermittentTestsList"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /version:
     get:
       operationId: getVersion
@@ -6549,6 +6723,14 @@ paths:
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
+                    autoAcceptAfterRounds:
+                      type: integer
+                      minimum: 0
+                      maximum: 100
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -6579,6 +6761,14 @@ paths:
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
+                    autoAcceptAfterRounds:
+                      type: integer
+                      minimum: 0
+                      maximum: 100
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8320,6 +8510,115 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /actions/start/triage:
+    post:
+      operationId: startTriage
+      x-cli:
+        command: [triage, start]
+        positional: [issue]
+      summary: Start the issue-triage process for one GitHub issue (issue 1157).
+      description: >-
+        Starts `issue-triage`: a triage agent checks the issue for repro steps, expected vs actual
+        behaviour and version/environment. When something is missing the app comments asking the
+        author and waits for the reply (or ends the run `stale` after `NANO_TRIAGE_REPLY_TIMEOUT`).
+        When complete, a video agent records a Kokoro-narrated "before" video, which a human reviews
+        in Tasks: approve posts it to the issue, reject sends it back with feedback. A second start
+        while a run for the issue is live is a 409; a finished run is restarted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [issue]
+              properties:
+                issue:
+                  type: string
+                  description: "Issue reference: owner/repo#123 or an issue URL."
+                replyTimeout:
+                  type: string
+                  description: "How long to wait for the author's reply to a request for information (ISO-8601 duration, e.g. P3D). Defaults to NANO_TRIAGE_REPLY_TIMEOUT (P7D)."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The triage run was started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [triageKey, processInstanceKey, status]
+                properties:
+                  triageKey: { type: string }
+                  processInstanceKey: { type: string }
+                  status: { type: string }
+        "400":
+          description: Missing or unparseable issue reference.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: A triage run for this issue is already in progress.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /triage:
+    get:
+      operationId: getTriage
+      x-cli:
+        command: [triage, status]
+        positional: [issue]
+      summary: Read issue-triage status (issue 1157) — one run, or every run.
+      description: >-
+        With `issue`, the triage run for that issue (404 when there is none). Without it, every
+        triage run, newest first. Read-only.
+      parameters:
+        - name: issue
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Issue reference: owner/repo#123 or an issue URL."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The run (with `issue`) or `{ runs }` (without).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/TriageRun"
+                  - type: object
+                    required: [runs]
+                    properties:
+                      runs:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/TriageRun"
+        "400":
+          description: Unparseable issue reference.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: No triage run for that issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /actions/start/feature:
     post:
       operationId: startFeature
@@ -8364,6 +8663,14 @@ paths:
                     allowSharedBase:
                       type: boolean
                       description: Opt in to sharing a custom integration base branch with another already-active epic. See `PlanStartByIssue.allowSharedBase`.
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
+                    autoAcceptAfterRounds:
+                      type: integer
+                      minimum: 0
+                      maximum: 100
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8522,6 +8829,14 @@ paths:
                     allowSharedBase:
                       type: boolean
                       description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+                    agentSlaTimeout:
+                      type: string
+                      description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
+                    autoAcceptAfterRounds:
+                      type: integer
+                      minimum: 0
+                      maximum: 100
+                      description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8888,6 +9203,18 @@ paths:
                             - abandon
                         answer:
                           type: string
+                    - title: triage-review
+                      type: object
+                      required:
+                        - reviewDecision
+                      properties:
+                        reviewDecision:
+                          type: string
+                          enum:
+                            - approve
+                            - reject
+                        feedback:
+                          type: string
                     - title: trial-merge-decision
                       type: object
                       required:
@@ -9144,6 +9471,62 @@ paths:
                 $ref: "#/components/schemas/MessageResult"
         "409":
           description: The delivery-graph run is not terminal, so it cannot be dismissed yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+  /actions/acknowledge-bulk:
+    post:
+      operationId: acknowledgeBulk
+      x-cli:
+        command: [ack, bulk]
+        audience: operator
+      # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): operator-only cockpit door — the Overview page's
+      # "Dismiss selected" bulk action (issue #1151). Agents never file finished rows into History.
+      x-mcp:
+        exclude: true
+      summary: "Dismiss several finished rows of ONE kind at once (issue #1151) — the Overview page's
+        \"Dismiss selected\". Iterates the SAME canonical per-row acknowledge path the per-row Dismiss
+        ops use (acknowledge-pr/-epic/-done/-delivery-graph), so each key gets identical semantics
+        (404 unknown, 409 not dismissable, idempotent on an already-acknowledged row). Returns 200 when
+        every key was acknowledged, else 207 with a per-key `results` breakdown."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind, keys]
+              properties:
+                kind:
+                  type: string
+                  enum: [pr, epic, feature, deliveryGraph]
+                  description: Which dismissable surface the keys belong to.
+                keys:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                  description: The row keys (pr_key / plan_key / feature_key / run_key) to dismiss.
+      responses:
+        "200":
+          description: Every selected row was acknowledged and moved to History.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "207":
+          description: Some selected rows could not be dismissed; `results` carries the per-key outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "400":
+          description: kind or keys was missing or invalid.
           content:
             application/json:
               schema:

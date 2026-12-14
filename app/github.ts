@@ -12,7 +12,7 @@
 // Cross-runtime: runs under Node (`node:child_process`).
 
 import { createHash } from "node:crypto";
-
+import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, throwOnGraphqlErrors } from "./githubTransient.ts";
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -51,7 +51,12 @@ export async function runGh(args: string[], opts: { timeoutMs?: number } = {}): 
       // `timeout` (0 = none) kills a hung `gh` so a bounded caller's deadline is actually enforced.
       { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0 },
       (err, stdout, stderr) => {
-        if (err) reject(new Error(String(stderr || "").trim() || err.message));
+        // A GithubReadError carries the timeout signal (issue #1183) so the shared classifier can
+        // tell a killed/hung gh (transient) from a permanent failure.
+        if (err) {
+          const killed = "killed" in err && err.killed === true && (opts.timeoutMs ?? 0) > 0;
+          reject(new GithubReadError(String(stderr || "").trim() || err.message, { timedOut: killed }));
+        }
         else resolve(String(stdout));
       },
     );
@@ -180,10 +185,10 @@ export async function fetchPrReviews(
   const reviews: GhReview[] = [];
   const MAX_PAGES = 20;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const r = await fetch(`https://api.github.com/${path}&page=${page}`, {
+    const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const batch = (await r.json()) as GhReview[];
     reviews.push(...batch);
@@ -242,6 +247,9 @@ export interface ReviewThread {
    * `fullDatabaseId` (a BigInt scalar) so ids above 2^31-1 — which the deprecated `Int` `databaseId`
    * cannot represent — still match. Optional — absent on fixtures that don't carry it. */
   commentIds?: string[];
+  /** True when GitHub reported MORE comments than this read fetched (`comments.pageInfo.hasNextPage`)
+   * — `bodies` is then incomplete, so any classification that needs every reply must fail closed. */
+  commentsTruncated?: boolean;
 }
 
 /** A suppressed / low-confidence Copilot advisory parsed out of a review body. Its `key` is the
@@ -729,10 +737,10 @@ export async function fetchLatestCopilotReview(
   const reviews: Review[] = [];
   const MAX_PAGES = 20;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const r = await fetch(`https://api.github.com/${basePath}&page=${page}`, {
+    const r = await githubFetch(`https://api.github.com/${basePath}&page=${page}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const batch = (await r.json()) as Review[];
     reviews.push(...batch);
@@ -757,7 +765,7 @@ export interface ReviewThreadsResponse {
           nodes?: {
             isResolved?: boolean;
             path?: string | null;
-            comments?: { nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
+            comments?: { pageInfo?: { hasNextPage?: boolean } | null; nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
           }[];
         };
       };
@@ -802,6 +810,7 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
         })(),
         ...(root?.author?.login ? { rootLogin: root.author.login } : {}),
         ...(root?.authorAssociation ? { rootAssociation: root.authorAssociation } : {}),
+        ...(t.comments?.pageInfo?.hasNextPage === true ? { commentsTruncated: true } : {}),
       };
     }),
     hasNextPage: block.pageInfo.hasNextPage,
@@ -825,7 +834,7 @@ export async function fetchReviewThreads(
   const [owner, name] = repo.split("/");
   const query =
     "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
-    "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}";
+    "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}";
   const mode = githubTransport();
   const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
   if (!useGh && !token) return null;
@@ -835,19 +844,23 @@ export async function fetchReviewThreads(
       const args = ["api", "graphql", "-f", `query=${query}`, "-F", `o=${owner}`, "-F", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-F", `after=${after}`);
       const out = await runGh(args);
+      const payload: unknown = JSON.parse(out);
+      throwOnGraphqlErrors(payload);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      return JSON.parse(out) as ReviewThreadsResponse;
+      return payload as ReviewThreadsResponse;
     }
     const variables: Record<string, unknown> = { o: owner, r: name, n: Number(number) };
     if (after !== null) variables.after = after;
-    const r = await fetch("https://api.github.com/graphql", {
+    const r = await githubFetch("https://api.github.com/graphql", {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query, variables }),
     });
-    if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    const payload: unknown = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    return (await r.json()) as ReviewThreadsResponse;
+    return payload as ReviewThreadsResponse;
   };
 
   const all: ReviewThread[] = [];
@@ -902,10 +915,10 @@ export async function hasPendingCopilotReviewer(
     users = (JSON.parse(out) as { users?: { login?: string }[] }).users ?? [];
   } else {
     if (!token) return null;
-    const r = await fetch(`https://api.github.com/${path}`, {
+    const r = await githubFetch(`https://api.github.com/${path}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     users = ((await r.json()) as { users?: { login?: string }[] }).users ?? [];
   }
@@ -941,7 +954,7 @@ export async function requestCopilotReview(
     }
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -952,7 +965,7 @@ export async function requestCopilotReview(
   });
   if (r.ok) return "requested";
   if (r.status === 422) return "unavailable";
-  throw new Error(`github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** Whether Copilot has STARTED working on a review request since `sinceIso` — a
@@ -1039,7 +1052,7 @@ async function readPrTimeline(
     const signal = opts.timeoutMs === undefined ? undefined : AbortSignal.timeout(opts.timeoutMs);
     const events: TimelineEvent[] = [];
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const r = await fetch(`https://api.github.com/${path}&page=${page}`, {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
         ...(signal === undefined ? {} : { signal }),
       });
@@ -1084,7 +1097,7 @@ export async function removeCopilotReviewer(
     return "removed";
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, {
     method: "DELETE",
     headers: {
       authorization: `Bearer ${token}`,
@@ -1094,7 +1107,7 @@ export async function removeCopilotReviewer(
     body: JSON.stringify({ reviewers: [COPILOT_REVIEWER] }),
   });
   if (r.ok) return "removed";
-  throw new Error(`github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim());
+  throw await githubHttpErrorFrom(r);
 }
 
 // ── Merge stage (SPEC §11) ──────────────────────────────────────────────────
@@ -1106,6 +1119,19 @@ export async function removeCopilotReviewer(
 export async function useGh(): Promise<boolean> {
   const mode = githubTransport();
   return mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+}
+
+/** Feed the quota tracker on the gh transport (issue #1183): `gh` hides response headers, so the
+ * token transport's per-response `recordGithubQuota` never sees gh traffic. Sample `gh api
+ * rate_limit` (free — it does not count against the quota) so poll pacing works in gh mode too.
+ * Best-effort: a failure leaves the last observation in place. No-op on the token transport. */
+export async function sampleGhQuota(): Promise<void> {
+  if (!(await useGh())) return;
+  try {
+    recordGithubQuotaFromRateLimit(JSON.parse(await runGh(["api", "rate_limit"], { timeoutMs: 15_000 })));
+  } catch {
+    // best-effort
+  }
 }
 
 /** PR metadata we read once at submit: the title (to label the row) and the body (to scan for a
@@ -1153,11 +1179,11 @@ export async function fetchPrMeta(
     };
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as {
     title?: string;
@@ -1194,7 +1220,7 @@ export async function fetchIssueTitle(
       return j.title ?? null;
     }
     if (!token) return null; // token mode with no token → no identity to fetch (caller falls back to the key)
-    const r = await fetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) return null;
@@ -1203,6 +1229,73 @@ export async function fetchIssueTitle(
     return j.title ?? null;
   } catch {
     return null;
+  }
+}
+
+/** Best-effort read of an issue's body (issue #1133: the auto-accept classifier reads the run's issue
+ * for explicit `nano-scope-in:` lines). Null on any failure — the caller treats a missing body as "no
+ * scope-in terms", and the classifier still fails closed on every other category. */
+/** Deadline for {@link fetchIssueBody}: it is awaited inside `pollOnce` (auto-accept), so a hung read
+ * must not stall the self-scheduling poll loop. Bounds BOTH transports — the `gh` child is killed, and
+ * the REST signal aborts the request AND its body consumption. */
+export const ISSUE_BODY_TIMEOUT_MS = 15_000;
+
+export async function fetchIssueBody(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<string | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "body"], { timeoutMs });
+      const j: unknown = JSON.parse(out);
+      return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    const j: unknown = await r.json();
+    return j !== null && typeof j === "object" && "body" in j && typeof j.body === "string" ? j.body : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort read of an issue's (or PR's — a PR is an issue to this endpoint) label names (issue
+ * #1160: a `size:*` label requests a longer per-run agent SLA). Empty on any failure — a label read
+ * must never block a start; the run then falls back to the global default SLA. Bounded like
+ * {@link fetchIssueBody}. Requests `per_page=100` — GitHub caps an issue at 100 labels, so one page
+ * is the complete set (the default 30 could hide a `size:*` label). */
+export async function fetchIssueLabels(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<string[]> {
+  const namesOf = (j: unknown): string[] =>
+    Array.isArray(j)
+      ? j.flatMap((l: unknown) =>
+          l !== null && typeof l === "object" && "name" in l && typeof l.name === "string" ? [l.name] : [],
+        )
+      : [];
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", `repos/${repo}/issues/${number}/labels?per_page=100`], { timeoutMs });
+      return namesOf(JSON.parse(out));
+    }
+    if (!token) return [];
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}/labels?per_page=100`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return [];
+    return namesOf(await r.json());
+  } catch {
+    return [];
   }
 }
 
@@ -1628,7 +1721,7 @@ export async function fetchMergeQueueMembership(
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       payload = JSON.parse(out) as MergeQueueMembershipResponse;
     } else {
-      const r = await fetch("https://api.github.com/graphql", {
+      const r = await githubFetch("https://api.github.com/graphql", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number), b: baseBranch } }),
@@ -1872,10 +1965,10 @@ export async function fetchPrState(
     };
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as {
     merged?: boolean;
@@ -1984,11 +2077,11 @@ export async function fetchPrFiles(
   // Cap the paging so a freak huge PR can't spin the scan; 5×100 files is far past any real slice.
   const MAX_PAGES = 5;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const r = await fetch(
+    const r = await githubFetch(
       `https://api.github.com/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`,
       { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
     );
-    if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const batch = (await r.json()) as { filename?: string }[];
     for (const f of batch) if (f.filename) paths.push(f.filename);
@@ -2021,7 +2114,7 @@ export async function updatePrBody(
     return "updated";
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, {
     method: "PATCH",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2031,7 +2124,7 @@ export async function updatePrBody(
     body: JSON.stringify({ body }),
   });
   if (r.ok) return "updated";
-  throw new Error(`github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** The PR head ref/sha for D3's trial-merge gate. `null` when no transport is usable. `headRepo` is
@@ -2055,10 +2148,10 @@ export async function fetchPrHead(
     return { headRef: j.headRefName ?? null, headSha: j.headRefOid ?? null, baseRef: j.baseRefName ?? null, headRepo };
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null } };
   return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null };
@@ -2100,10 +2193,10 @@ export async function fetchPrBase(
     return j.baseRefName ?? null;
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { base?: { ref?: string } };
   return j.base?.ref ?? null;
@@ -2125,10 +2218,10 @@ export async function fetchDefaultBranch(repo: string, token: string): Promise<s
     const j = JSON.parse(out) as { defaultBranchRef?: { name?: string } };
     name = j.defaultBranchRef?.name ?? null;
   } else if (token) {
-    const r = await fetch(`https://api.github.com/repos/${repo}`, {
+    const r = await githubFetch(`https://api.github.com/repos/${repo}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
-    if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+    if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = (await r.json()) as { default_branch?: string };
     name = j.default_branch ?? null;
@@ -2179,11 +2272,11 @@ export async function baseBranchLanded(
   }
   if (!token) return "unknown";
   const owner = repo.split("/")[0];
-  const r = await fetch(
+  const r = await githubFetch(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=20`,
     { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
   );
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const arr = (await r.json()) as { state?: string; merged_at?: string | null }[];
   if (arr.some((p) => p.merged_at || (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
@@ -2256,7 +2349,10 @@ export function classifyBlockedCause(s: PrState): BlockedCause {
  * Degrades safely: with no declared `requiredChecks`, or in token mode where checks can't be
  * enumerated (`failingChecks < 0`, so the per-check lists are empty), it returns `"pass"` and never
  * newly blocks or waits — repos keep exactly today's behaviour. */
-function requiredChecksVerdict(s: PrState, protocol?: MergeProtocol): "blocked" | "waiting" | "pass" {
+export function requiredChecksVerdict(
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  protocol?: MergeProtocol,
+): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
   if (required.length === 0) return "pass";
   // Token mode: the transport can't enumerate checks (`failingChecks === -1`), so the per-check lists
@@ -2515,7 +2611,7 @@ export async function mergePr(
     }
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, {
     method: "PUT",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2569,11 +2665,42 @@ export async function fetchRepoFile(
     }
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/${apiPath}`, {
+  const r = await githubFetch(`https://api.github.com/${apiPath}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
   });
   if (!r.ok) return null;
   return await r.text();
+}
+
+/** STRICT variant of {@link fetchRepoFile} for safety gates: `null` ONLY when the file is confirmed
+ * absent (HTTP 404); any other failure — no usable transport, auth, rate limit, 5xx, network — THROWS,
+ * so a caller can never mistake an unreadable authoritative descriptor for a missing one. */
+export async function fetchRepoFileStrict(repo: string, path: string, token: string): Promise<string | null> {
+  const apiPath = `repos/${repo}/contents/${path}`;
+  if (await useGh()) {
+    try {
+      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isNotFoundMessage(msg)) return null;
+      throw new Error(`fetchRepoFileStrict ${repo}:${path}: ${msg}`);
+    }
+  }
+  if (!token) throw new Error(`fetchRepoFileStrict ${repo}:${path}: no usable GitHub transport`);
+  const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) {
+    const e = await githubHttpErrorFrom(r);
+    throw new GithubReadError(`fetchRepoFileStrict ${repo}:${path}: ${e.message}`, e);
+  }
+  return await r.text();
+}
+
+/** Pure: does a `gh api` error message report a confirmed 404 (and nothing else)? */
+export function isNotFoundMessage(msg: string): boolean {
+  return /\(HTTP 404\)/.test(msg);
 }
 
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
@@ -2633,7 +2760,7 @@ export async function markPullRequestReady(
   try {
     // Resolve the PR's node id (the mutation keys on it, not the number).
     const idQuery = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id}}}";
-    const idRes = await fetch("https://api.github.com/graphql", {
+    const idRes = await githubFetch("https://api.github.com/graphql", {
       method: "POST",
       headers,
       body: JSON.stringify({ query: idQuery, variables: { o: owner, r: name, n: Number(number) } }),
@@ -2645,7 +2772,7 @@ export async function markPullRequestReady(
     if (!nodeId) return false;
     const mutation =
       "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
-    const mRes = await fetch("https://api.github.com/graphql", {
+    const mRes = await githubFetch("https://api.github.com/graphql", {
       method: "POST",
       headers,
       body: JSON.stringify({ query: mutation, variables: { id: nodeId } }),
@@ -2672,18 +2799,21 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
-): Promise<boolean> {
+): Promise<{ id: number | null } | null> {
+  // Returns the posted comment's id (null when the transport answered without a readable one), or
+  // `null` when the post failed. The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
     try {
-      await runGh(["pr", "comment", n, "--repo", repo, "--body", comment]);
-      return true;
+      const out = await runGh(["api", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`, "--jq", ".id"]);
+      const id = Number(out.trim());
+      return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
     } catch {
-      return false;
+      return null;
     }
   }
-  if (!token) return false;
-  const r = await fetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2692,7 +2822,10 @@ export async function enqueueViaComment(
     },
     body: JSON.stringify({ body: comment }),
   });
-  return r.ok;
+  if (!r.ok) return null;
+  const j: unknown = await r.json().catch(() => null);
+  const id = j !== null && typeof j === "object" && "id" in j ? Number(j.id) : Number.NaN;
+  return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
 }
 
 // ── Epic base-branch admission (ADR 0003, rule 2) ───────────────────────────
@@ -2724,7 +2857,8 @@ function isEpicBranch(branch: string): boolean {
 }
 
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
- * (a 404 from the git-ref endpoint). Throws only on a genuine transport failure. */
+ * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
+ * `object.sha`) — only an explicit 404 proves absence. */
 async function branchHeadSha(repo: string, branch: string, token: string): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
@@ -2738,22 +2872,34 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
       const out = await runGh(["api", apiPath]);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { object?: { sha?: string } };
-      return j.object?.sha ?? null;
+      return requireRefSha(j, apiPath);
     } catch (err) {
+      if (err instanceof MalformedRefError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (/\b404\b|not found|no such/i.test(msg)) return null;
       throw err;
     }
   }
   if (!token) throw new Error(`no GitHub transport available to read ${apiPath}`);
-  const r = await fetch(`https://api.github.com/${apiPath}`, {
+  const r = await githubFetch(`https://api.github.com/${apiPath}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (r.status === 404) return null;
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { object?: { sha?: string } };
-  return j.object?.sha ?? null;
+  return requireRefSha(j, apiPath);
+}
+
+/** A successful git-ref read whose body carries no `object.sha` (e.g. a non-exact match's array, or a
+ * truncated body). It is NOT proof of absence — only an explicit 404 is — so it throws instead of
+ * resolving `null`, keeping every caller fail-closed (#1142 review). */
+class MalformedRefError extends Error {}
+
+function requireRefSha(j: { object?: { sha?: string } } | null, apiPath: string): string {
+  const sha = j?.object?.sha;
+  if (typeof sha !== "string" || sha === "") throw new MalformedRefError(`malformed git-ref response for ${apiPath}: no object.sha`);
+  return sha;
 }
 
 /** The ancestry relationship between two commits on `repo`, from GitHub's compare endpoint
@@ -2768,6 +2914,9 @@ export interface CommitComparison {
   readonly status: "ahead" | "behind" | "identical" | "diverged";
   readonly aheadBy: number;
   readonly behindBy: number;
+  /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
+   *  Used to tie a recovered branch's commits to its issue (issue #1138). */
+  readonly commitMessages?: readonly string[];
 }
 
 export async function compareCommits(
@@ -2783,7 +2932,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -2802,17 +2951,25 @@ export async function compareCommits(
       }
       return v;
     };
-    return { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const commitMessages = Array.isArray(j.commits)
+      ? j.commits.flatMap((c: unknown) => {
+          const m = c && typeof c === "object" && "commit" in c ? c.commit : undefined;
+          const msg = m && typeof m === "object" && "message" in m ? m.message : undefined;
+          return typeof msg === "string" ? [msg] : [];
+        })
+      : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
     const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"]);
     return parse(out);
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/${apiPath}`, {
+  const r = await githubFetch(`https://api.github.com/${apiPath}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   return parse(await r.text());
 }
 
@@ -2864,7 +3021,7 @@ export async function updateBranchRef(
     return true;
   }
   if (!token) throw new Error(`no GitHub transport available to update ${apiPath}`);
-  const r = await fetch(`https://api.github.com/${apiPath}`, {
+  const r = await githubFetch(`https://api.github.com/${apiPath}`, {
     method: "PATCH",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2875,7 +3032,7 @@ export async function updateBranchRef(
   });
   if (r.ok) return true;
   if (r.status === 422) return false; // non-fast-forward — refused, as intended
-  throw new Error(`github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** Create `refs/heads/<branch>` pointing at `sha`. Idempotent: a concurrent create / re-plan
@@ -2900,7 +3057,7 @@ async function createBranchRef(
     return true;
   }
   if (!token) throw new Error(`no GitHub transport available to create ${ref}`);
-  const r = await fetch(`https://api.github.com/repos/${repo}/git/refs`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/git/refs`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2911,7 +3068,7 @@ async function createBranchRef(
   });
   if (r.ok) return true;
   if (r.status === 422) return false; // reference already exists — idempotent
-  throw new Error(`github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim());
+  throw await githubHttpErrorFrom(r);
 }
 
 /** The outcome of `ensureBaseBranch`: the branch was already present (`exists`, a no-op) or was
@@ -2998,11 +3155,11 @@ export async function listPrsForHead(
   }
   if (!token) return null;
   const owner = repo.split("/")[0];
-  const r = await fetch(
+  const r = await githubFetch(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${headBranch}`)}&per_page=20`,
     { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
   );
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const arr = (await r.json()) as { number?: number; html_url?: string; state?: string; base?: { ref?: string | null } }[];
   return arr.map((p) => ({
@@ -3059,7 +3216,7 @@ export async function createPullRequest(
     return { number: pr.number, url };
   }
   if (!token) return null;
-  const r = await fetch(`https://api.github.com/repos/${repo}/pulls`, {
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -3068,7 +3225,7 @@ export async function createPullRequest(
     },
     body: JSON.stringify({ title, head: headBranch, base: baseBranch, body, ...(draft ? { draft: true } : {}) }),
   });
-  if (!r.ok) throw new Error(`github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim());
+  if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const j = (await r.json()) as { number?: number; html_url?: string };
   return { number: Number(j.number), url: j.html_url ?? "" };
@@ -3126,7 +3283,7 @@ export async function updatePrBranch(
       return true;
     }
     if (!token) return false;
-    const r = await fetch(`https://api.github.com/${apiPath}`, {
+    const r = await githubFetch(`https://api.github.com/${apiPath}`, {
       method: "PUT",
       headers: {
         authorization: `Bearer ${token}`,

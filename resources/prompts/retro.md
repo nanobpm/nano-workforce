@@ -54,7 +54,7 @@ You have `gh` / git authenticated for the target repository.
    - **A CI step** — if the lesson is "this class of mistake should never merge", add a guard/gate
      so CI catches it mechanically. Prefer this for anything a machine can check.
    Pick the *most enforceable* home a lesson supports: CI gate > script > doc.
-5. **Open ONE pull request** against `variables.repo` with `gh pr create`, collecting your
+5. **Open ONE pull request** against `variables.repo` with `gh pr create --head <your branch>` (always pass `--head`), collecting your
    promotions. Keep it small and reviewable — this is a **human-reviewed** PR; you propose, a human
    decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `retro: <short summary>`.
    Do **not** request Copilot review yourself and do **not** merge it.
@@ -106,3 +106,18 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
+
+<!-- push-contract:begin -->
+## Git and GitHub access — commit, don't push (the supervisor pushes)
+
+Your commands run in a sandbox that does not expose GitHub credentials to you:
+
+- **Commit, don't push.** The supervisor commits nothing for you — `git commit -s` your work yourself —
+  but it **pushes your branch after the round**. Where these instructions say "push", a commit on your
+  branch is enough; if you do try `git push` and it fails with an auth error (`could not read Username`,
+  `Authentication failed`, …), that is expected — carry on, your commit will be pushed for you.
+- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A
+  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.
+- **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
+  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
+<!-- push-contract:end -->

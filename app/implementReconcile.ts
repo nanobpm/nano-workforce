@@ -18,7 +18,10 @@
 // it escalates; a true no-result escalates as today. The GitHub read is injected (the canonical
 // `listPrsForHead`) so this stays a pure, exhaustively testable mirror of the `ic_reconcile_gw`
 // gateway — no second GitHub reconciler.
+
+import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
+import type { BranchLookup, ComparisonLookup, PrCreator } from "./featureReconcile.ts";
 import type { HeadPr } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
@@ -55,6 +58,9 @@ export interface ReconcileImplementInput {
    *  issue #1011. Looked up FIRST, then the deterministic `feat/<task.id>` fallback, so an agent that
    *  pushed a non-deterministic branch is still reconcilable. */
   branch?: unknown;
+  /** Whether the supervisor's post-round push SUCCEEDED (issue #1193). With an auth-fault `question` it
+   *  marks a FALSE "restore GitHub auth" escalation: reconcile the pushed branch instead of paging. */
+  supervisorPushed?: boolean;
 }
 
 /** The reconcile decision. `reconciled` is the `ic_reconcile_gw` gate: true → adopt-and-converge (with
@@ -96,7 +102,10 @@ const str = (v: unknown): string | undefined =>
  *  an answerable `question`), and a reported non-completion outcome (`failed`/`needs_input`/unknown), are
  *  honoured as the agent's own decision and escalate accurately — never silently reconciled/adopted as a
  *  success by a branch PR that may be unrelated (#865 review). */
-export function shouldReconcileImplement(status: unknown, question?: unknown, pr?: unknown): boolean {
+export function shouldReconcileImplement(status: unknown, question?: unknown, pr?: unknown, supervisorPushed?: boolean): boolean {
+  // Issue #1193: an auth-fault escalation on a job the supervisor pushed is false — the work is on the
+  // remote, so reconcile it (adopt / open the PR from the pushed branch) rather than honour the question.
+  if (isFalseAuthEscalation({ question, supervisorPushed })) return true;
   if (hasAnswerableQuestion(typeof question === "string" ? question : null)) return false;
   return str(status) === undefined || isClaimedCompletion(status) || isKeylessOpened(status, pr);
 }
@@ -133,7 +142,7 @@ export function reconcileBranches(taskId: string, reportedBranch?: unknown): str
  *  instructions in `resources/prompts/feature.md` (check `git ls-remote`, continue from an existing
  *  branch/PR rather than restarting). */
 export function retryNudgeFor(status: string): string {
-  return `\n\n---\n\n**Automatic retry — your previous attempt claimed completion but no adoptable pull request was found.** You reported status "${status}", yet a GitHub lookup confirmed there is no adoptable pull request for this slice on its base branch. Your work may NOT be lost: if you already pushed the \`feat/<task.id>\` branch, recover it — check the remote with \`git ls-remote --heads origin feat/<task.id>\`, and if a pull request exists but targets the WRONG base, retarget it onto this run's base branch with \`gh pr edit --base <base>\`. Otherwise you likely worked OUTSIDE your run workspace (e.g. \`cd /tmp\`), and those edits were discarded on teardown. This is your FINAL automatic retry; the next failure escalates to a human. Work ONLY inside your run workspace, then \`git commit -s\`, push \`feat/<task.id>\`, and open a PR on the correct base with \`gh pr create\`. Report \`status: "opened"\` with the \`pr\` key — not "${status}".`;
+  return `\n\n---\n\n**Automatic retry — your previous attempt claimed completion but no adoptable pull request was found.** You reported status "${status}", yet a GitHub lookup confirmed there is no adoptable pull request for this slice on its base branch. Your work may NOT be lost: if you already pushed the \`feat/<task.id>\` branch, recover it — check the remote with \`git ls-remote --heads origin feat/<task.id>\`, and if a pull request exists but targets the WRONG base, retarget it onto this run's base branch with \`gh pr edit --base <base>\`. Otherwise you likely worked OUTSIDE your run workspace (e.g. \`cd /tmp\`), and those edits were discarded on teardown. This is your FINAL automatic retry; the next failure escalates to a human. Work ONLY inside your run workspace, then \`git commit -s\`, push \`feat/<task.id>\`, and open a PR on the correct base with \`gh pr create --head feat/<task.id>\`. Report \`status: "opened"\` with the \`pr\` key — not "${status}".`;
 }
 
 /** The cell's deterministic implement branch — `feat/<task.id>` (resources/prompts/feature.md).
@@ -181,8 +190,9 @@ export async function reconcileImplement(
   input: ReconcileImplementInput,
   lookup: OpenPrLookup,
   token: string,
+  deliver?: BranchDeliveryIo,
 ): Promise<ReconcileImplementResult> {
-  const res = await reconcileImplementCore(input, lookup, token);
+  const res = await reconcileImplementCore(input, lookup, token, deliver);
   const summary = str(input.summary) ?? null;
   // A keyless `opened` that could NOT be reconciled (verified absence, ambiguous listing, failed/null
   // lookup, missing inputs, or an answerable question) must NEVER leave the cell with the SUCCESS status
@@ -216,10 +226,46 @@ export function stampKeylessOpened(summary: string | null): string {
 
 type CoreResult = Omit<ReconcileImplementResult, "summary">;
 
+/** The injected GitHub compare + PR create (issue #1138) — the canonical `compareCommits` /
+ *  `createPullRequest`. When supplied, a slice branch that was PUSHED (ahead of base) but has no PR —
+ *  an agent that crashed mid-implementation, or ended without a result — gets its draft PR opened
+ *  and adopted, instead of re-running the implementation (auto-retry) or escalating. */
+export interface BranchDeliveryIo {
+  /** Branch head read (canonical `fetchBranchHead`): `null` = the branch does not exist (confirmed
+   *  absent — nothing was pushed), a throw = unknown. Distinguishes "never pushed" (retry is safe)
+   *  from a compare/create failure on a pushed branch (retry would redo delivered work). */
+  branch: BranchLookup;
+  compare: ComparisonLookup;
+  createPr?: PrCreator;
+}
+
+/** Title/body of a PR the implement reconcile opens from a pushed slice branch (issue #1138). A
+ *  NON-closing ref: the agent never vouched for the delivery, so the scope classifier must not see a
+ *  `Closes` it never claimed. */
+export function recoveredPrTitle(issueKey: string, taskId: string): string {
+  return `feat: ${issueKey} ${taskId} (recovered delivery)`;
+}
+
+/** `issueKey` is the CHILD task's own issue (`owner/repo#<N>` from its `issue-<N>` id), never the run's
+ *  subject: in an epic the subject is the parent epic, and attributing the recovered PR to it would mis-
+ *  link the child's work (issue #1143). When the subject differs it is kept as a `Part of` context ref. */
+export function recoveredPrBody(issueKey: string, branch: string, subjectKey?: string): string {
+  return [
+    `Refs ${issueKey}`,
+    ...(subjectKey && subjectKey !== issueKey ? [`Part of ${subjectKey}`] : []),
+    "",
+    `The implementation agent pushed \`${branch}\` but ended without opening a pull request (no`,
+    `result, or a crash mid-implementation), so the implement-cell reconcile opened this PR from the`,
+    `pushed branch (issue #1138) instead of re-running the implementation. Opened as a draft because`,
+    `the agent never vouched for it as review-ready.`,
+  ].join("\n");
+}
+
 async function reconcileImplementCore(
   input: ReconcileImplementInput,
   lookup: OpenPrLookup,
   token: string,
+  deliver?: BranchDeliveryIo,
 ): Promise<CoreResult> {
   const alreadyRetried = input.retried === true;
   const escalate: CoreResult = {
@@ -237,7 +283,7 @@ async function reconcileImplementCore(
     // (#865 review). Only the successful-lookup paths below flip this to `true`.
     deliveryVerified: false,
   };
-  if (!shouldReconcileImplement(input.status, input.question, input.pr)) return escalate;
+  if (!shouldReconcileImplement(input.status, input.question, input.pr, input.supervisorPushed)) return escalate;
   const taskId = str(input.taskId);
   // `subjectKey` shares the `owner/repo#N` shape parsePr validates; we use only its `repo` half.
   const parsed = parsePr(input.subjectKey);
@@ -290,6 +336,62 @@ async function reconcileImplementCore(
       deliveryVerified: true,
     };
   }
+  // Issue #1138: the branch may be PUSHED with no PR (a crash mid-implementation, or a run that ended
+  // without a result) — whatever base any stale PR on it targets (a wrong-base PR is not adoptable, but
+  // the pushed branch still delivers onto the run's base, mirroring #967). Open the PR from it and adopt it — never re-run the implementation or escalate
+  // work that is already on the remote. Needs the run's base (the PR's target).
+  // With delivery I/O wired but NO known target base (a grandfathered in-flight plan, app/plan.ts), the
+  // pushed branch cannot be checked — so absence is UNVERIFIED and must never consume the auto-retry
+  // (#1142 review): escalate rather than redispatch work that may already be on the remote.
+  if (deliver && !base) return escalate;
+  if (deliver && base) {
+    // Any branch whose delivery state is UNKNOWN (head/compare read failed, or it is ahead but the
+    // create failed / its response was lost) must NOT fall through to the auto-retry: the work may
+    // already be pushed or the PR already open, so a redispatch would duplicate it and burn the retry
+    // budget (#1142 review). Escalate unverified instead; the next pass re-adopts/re-opens.
+    for (const branch of branches) {
+      let head: string | null;
+      try {
+        head = await deliver.branch(parsed.repo, branch, token);
+      } catch {
+        // Stop at the FIRST unknown: trying a lower-priority candidate could open/adopt a second PR
+        // while the first delivery (e.g. a create whose response was lost) stays untracked (#1142).
+        return escalate;
+      }
+      if (!head) continue; // confirmed: nothing pushed on this branch
+      // Ownership (#1142 review): `feat/<task.id>` is only globally unique when the id is `issue-<N>`;
+      // a plan-local id (`t1`) may name another plan's leftover branch. Auto-open ONLY the
+      // deterministic branch of a globally-unique id, and only when its commits reference `#<N>`
+      // (checked in openPrFromAheadBranch). Any other pushed branch escalates unverified.
+      const issueNumber = globallyUniqueIssueNumber(taskId);
+      if (issueNumber === null || branch !== implementCellBranch(taskId)) return escalate;
+      // Attribute the CHILD's own issue (issue #1143) — `issue-<N>` names an issue in the run's repo,
+      // which for an epic slice is NOT the epic subject `parsed.prKey`.
+      const issueKey = `${parsed.repo}#${issueNumber}`;
+      const outcome = await openPrFromAheadBranch(
+        parsed.repo,
+        branch,
+        base,
+        deliver,
+        token,
+        recoveredPrTitle(issueKey, taskId),
+        recoveredPrBody(issueKey, branch, parsed.prKey),
+        issueNumber,
+      );
+      if (outcome.kind === "created") {
+        return {
+          reconciled: true,
+          status: "opened",
+          pr: `${parsed.repo}#${outcome.number}`,
+          retry: false,
+          retryNudge: null,
+          retried: alreadyRetried,
+          deliveryVerified: true,
+        };
+      }
+      if (outcome.kind === "unknown") return escalate;
+    }
+  }
   // The lookup SUCCEEDED and confirmed no adoptable PR — delivery is verified (absent), so the
   // escalation reason may say "none was found"; only now may a claimed completion auto-retry.
   const verifiedAbsent: CoreResult = { ...escalate, deliveryVerified: true };
@@ -326,4 +428,74 @@ function maybeRetry(
     };
   }
   return escalate;
+}
+
+/** The ONE canonical "open the missing PR from a pushed branch" step, shared by the feature-run
+ *  blocked reconcile (#967) and the implement-cell reconcile (#1138). Deliver only when the branch
+ *  observably carries commits base lacks (`aheadBy > 0` — GitHub's three-dot compare counts commits on
+ *  head since the merge-base, so a `diverged` branch that merely needs a rebase still qualifies; the
+ *  convergence loop owns green/mergeability). `identical`/`behind` is a confirmed `notAhead`; an unknown
+ *  comparison (null/throw), no `createPr`, or a create failure is `unknown` — never record a delivery
+ *  with no PR, and never treat unknown as confirmed absence. The PR is
+ *  always a DRAFT: the agent never vouched for it as review-ready. Callers MUST run their open-PR
+ *  adoption lookup first, so a re-run adopts the PR an earlier pass opened instead of duplicating it. */
+export type AheadBranchOutcome =
+  | { kind: "created"; number: number }
+  /** CONFIRMED: the branch carries nothing over base (identical/behind). */
+  | { kind: "notAhead" }
+  /** Delivery state unknown: the compare failed/was unavailable, or the branch IS ahead but no PR
+   *  could be created (no creator, a create failure, or a lost/invalid response). */
+  | { kind: "unknown" };
+
+export async function openPrFromAheadBranch(
+  repo: string,
+  branch: string,
+  base: string,
+  io: { compare: ComparisonLookup; createPr?: PrCreator },
+  token: string,
+  title: string,
+  body: string,
+  requireIssueRef?: number,
+): Promise<AheadBranchOutcome> {
+  try {
+    const cmp = await io.compare(repo, base, branch, token);
+    if (!cmp) return { kind: "unknown" };
+    if (cmp.aheadBy <= 0) return { kind: "notAhead" };
+    // Ownership proof (issue #1138): when required, at least one ahead commit must reference `#<N>`;
+    // unlisted messages or no reference is unverified — never open someone else's commits.
+    if (requireIssueRef !== undefined && !commitsReferenceIssue(cmp.commitMessages, requireIssueRef, repo)) return { kind: "unknown" };
+  } catch {
+    return { kind: "unknown" };
+  }
+  if (!io.createPr) return { kind: "unknown" };
+  try {
+    const created = await io.createPr(repo, branch, base, title, body, true, token);
+    if (!created || !Number.isFinite(created.number) || created.number <= 0) return { kind: "unknown" };
+    return { kind: "created", number: created.number };
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+/** The issue number when `taskId` is the globally-unique `issue-<N>` form (feature runs), else `null`
+ *  — a plan-local id like `t1` does not identify its `feat/<id>` branch across plans (#1142 review). */
+export function globallyUniqueIssueNumber(taskId: string): number | null {
+  const m = /^issue-([1-9]\d*)$/.exec(taskId.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/** Whether any commit message references issue `#<n>` OF `repo` (word-bounded, so `#11` never matches
+ *  `#1`). Ownership evidence is keyed by owner/repo + issue (issue #1143): a bare `#<n>` resolves to the
+ *  repo the commits live in (`repo`), and a qualified `owner/repo#<n>` counts only when it names `repo`
+ *  (case-insensitive, as GitHub is) — a same-numbered issue in ANOTHER repo is never evidence. */
+export function commitsReferenceIssue(messages: readonly string[] | undefined, n: number, repo: string): boolean {
+  if (!messages) return false;
+  const want = repo.trim().toLowerCase();
+  const re = new RegExp(`(?<![\\w/.#-])(?:([\\w.-]+/[\\w.-]+))?#${n}(?!\\d)`, "g");
+  // Blank out every URL span first: a `#<n>` inside a URL (fragment or query, e.g. `?q=#12`) is not
+  // an issue reference, so a URL-only message is never ownership evidence (#1144 review).
+  const url = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]*/gi;
+  return messages.some((m) => [...m.replace(url, " ").matchAll(re)].some((hit) => hit[1] === undefined || hit[1].toLowerCase() === want));
 }

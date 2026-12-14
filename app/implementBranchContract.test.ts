@@ -96,7 +96,19 @@ function flowGraph(xml: string): Map<string, string[]> {
     const host = /attachedToRef="([^"]+)"/.exec(m[0])?.[1];
     if (id && host) add(host, id);
   }
+  // Issue #1159: an embedded subProcess is entered through its own start event (implicit edge).
+  for (const [scope, inner] of subProcessStarts(xml)) add(scope, inner);
   return g;
+}
+
+/** (subProcess id, its inner start event id) pairs — the first start event after each subProcess open. */
+function subProcessStarts(xml: string): [string, string][] {
+  const out: [string, string][] = [];
+  for (const m of xml.matchAll(/<bpmn:subProcess\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+    const inner = /<bpmn:startEvent\b[^>]*\bid="([^"]+)"/.exec(xml.slice((m.index ?? 0) + m[0].length))?.[1];
+    if (m[1] && inner) out.push([m[1], inner]);
+  }
+  return out;
 }
 
 /** Can `to` be reached from any of `from` without visiting `avoid`? */
@@ -114,7 +126,8 @@ function reachableAvoiding(g: Map<string, string[]>, from: string[], to: string,
 }
 
 function startEvents(xml: string): string[] {
-  return [...xml.matchAll(/<bpmn:startEvent\b[^>]*\bid="([^"]+)"/g)].map((m) => m[1] ?? "");
+  const nested = new Set(subProcessStarts(xml).map(([, inner]) => inner));
+  return [...xml.matchAll(/<bpmn:startEvent\b[^>]*\bid="([^"]+)"/g)].map((m) => m[1] ?? "").filter((id) => !nested.has(id));
 }
 
 test("contract: every path into the implement-task agent job passes through the slice-branch emitter (#945)", () => {

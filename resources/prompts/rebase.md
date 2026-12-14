@@ -14,7 +14,8 @@ wait and the retry budget; do **not** loop.
 A human can **cancel** this run while you work. If it is, the orchestration instance is gone and any
 force-push you produce is an orphaned side effect. An **"Abort if this run was cancelled"** protocol
 with a status URL is appended below: **before you push the rebased branch, run that check** (the
-worker's `fence-check` first, then the status URL) and stop immediately if it reports the run
+worker fence check `node "$NANO_FENCE_CHECK"` first — an unset `$NANO_FENCE_CHECK` is **not** a
+cancellation — then the status URL) and stop immediately if it reports the run
 cancelled — follow its rules for an unreachable URL. Re-check right before the push.
 
 ## Workspace (host mode) — read this first
@@ -59,6 +60,15 @@ When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, o
    `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and if pushes don't re-run CI,
    produce a fresh head run as documented (typically `gh pr ready` for a draft, or
    close+reopen).
+
+## Operator resolution instructions
+
+If your appended prompt carries a **"## Operator resolution instructions (merge escalation
+answer)"** section, a human answered an earlier escalation of this conflict. Their instructions
+(e.g. "keep main's API, drop this PR's rename") **take priority over your own conflict
+heuristics** — they are the semantic decision you would otherwise escalate, so apply them even
+where the resolution is not purely mechanical. If they are still insufficient or contradict the
+code you find, return `status: "blocked"` with a new, concrete `question`.
 
 ## Do not
 
@@ -165,3 +175,18 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
+
+<!-- push-contract:begin -->
+## Git and GitHub access — commit, don't push (the supervisor pushes)
+
+Your commands run in a sandbox that does not expose GitHub credentials to you:
+
+- **Commit, don't push.** The supervisor commits nothing for you — `git commit -s` your work yourself —
+  but it **pushes your branch after the round**. Where these instructions say "push", a commit on your
+  branch is enough; if you do try `git push` and it fails with an auth error (`could not read Username`,
+  `Authentication failed`, …), that is expected — carry on, your commit will be pushed for you.
+- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A
+  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.
+- **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
+  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
+<!-- push-contract:end -->

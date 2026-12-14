@@ -208,8 +208,8 @@ door the UI's Cancel uses), never the record-desyncing engine-level `urban_debug
 When `NANO_PR_WEBHOOK_SECRET` is **unset**, the app guard is off entirely: both reads
 (status, instances, incidents, projections, the operator guide) and mutations
 (cancel/retry/resolve, `start/*` operations, answering escalations) work with no
-credential **from wherever this instance is reachable** — with `network.bind: "all"`
-that is the LAN, not just loopback, so leave it unset only where that exposure is
+credential **from wherever this instance is reachable** — with a wide bind (`URBAN_BIND=all`;
+the manifest default is loopback) that is the LAN, not just loopback, so leave it unset only where that exposure is
 acceptable. When it **is set**, the guard is not mutation-only: it also covers
 reads, so read endpoints like `GET /app/api/agent` and `GET /app/api/version`
 return `401` without the `x-hook-secret` header, just as guarded mutations do. It

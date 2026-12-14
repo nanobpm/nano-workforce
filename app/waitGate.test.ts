@@ -50,7 +50,7 @@ test("a parked dependent is 'waiting' and names exactly which producer/package i
   assertEquals(got.wait_gate, "waiting");
   assert(got.wait_gate_label!.includes("o/r#1 @ @scope/api"), "names the producer#N @ package");
   assert(got.wait_gate_label!.includes("re-checks every"), "shows the poll cadence");
-  assert(got.wait_gate_label!.includes("escalates by"), "shows the escalation deadline");
+  assert(!got.wait_gate_label!.includes("escalat"), "advertises no escalation — the preflight re-parks");
 });
 
 test("a fan-in dependent waits on ALL its producers, capping the visible list", () => {
@@ -100,14 +100,15 @@ test("a bound version wins even before a wave is stamped (green the instant the 
   assertEquals(got.wait_gate, "ready");
 });
 
-// ── escalated (bounded timeout / terminal failure) ───────────────────────────────────────────────
-test("a still-gated dependent past its bounded timeout is 'escalated', never a silent stall", () => {
+// ── past the bound: still parked (issue #1147 — the preflight re-parks, never escalates) ──────────
+test("a still-gated dependent past its bounded timeout stays 'waiting' (re-parked), never a phantom escalation", () => {
   const got = deriveWaitGate([edge("o/r#2", "o/r#1")], plan(), {
     // Well past the default readiness timeout (30m) with no publish.
     nowMs: T0_MS + 48 * 60 * 60 * 1000,
   });
-  assertEquals(got.wait_gate, "escalated");
-  assert(got.wait_gate_label!.includes("escalated"), "labels the escalation");
+  assertEquals(got.wait_gate, "waiting");
+  assert(!got.wait_gate_label!.includes("escalat"), "advertises no escalation that never happens");
+  assert(got.wait_gate_label!.includes("parked over"), "says how long it has been parked");
   assert(got.wait_gate_label!.includes("o/r#1 @ @scope/pkg"), "still names the blocking producer");
 });
 

@@ -336,7 +336,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
           `answer re-dispatched through the cell's implementing-reset task (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          flows.includes("record-implementing->implement-task"),
+          flows.includes("record-implementing->implement-sla-arm"),
           `the reset task re-enters the same implement task inside the cell (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("ic_gw_answer->ic_end"), "the abandon (default) flow was NOT taken");
@@ -778,7 +778,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         const flows = takenFlows(app);
         assert.ok(
           flows.includes("ic_gw_answer->record-implementing") &&
-            flows.includes("record-implementing->implement-task"),
+            flows.includes("record-implementing->implement-sla-arm"),
           `the answer re-dispatched the same implement task through the cell's reset (flows: ${flows.join(", ")})`,
         );
         assert.equal(calls, 2, "the implementation agent was re-dispatched exactly once after the answer");

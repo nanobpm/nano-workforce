@@ -253,6 +253,10 @@ export const PORTS: readonly PortEntry[] = [
     blockedReason: `${MULTI_START_END_BLOCK} (friction-sweep: 1 start, 2 ends)`,
   },
   {
+    model: "issue-triage",
+    blockedReason: `${MULTI_START_END_BLOCK} (issue-triage: 1 start, 3 ends; also an event-based gateway, which defineFlow cannot express)`,
+  },
+  {
     model: "implement-cell",
     blockedReason:
       "blocked (call activity + multi-end): the published @nanobpm/workflow " +

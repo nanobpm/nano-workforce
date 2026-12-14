@@ -11,7 +11,7 @@
 // (see mergeEscalationUserTask.test.ts / mergeRebaseArm.test.ts).
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { assert, assertStringIncludes } from "#test-assert";
+import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 
 const bpmn = readFileSync("resources/processes/plan-fanout.bpmn", "utf8");
 const flat = bpmn.replace(/\s+/g, " ");
@@ -47,23 +47,26 @@ test("the preflight is a multi-instance subprocess over =readinessProbes collect
   assert(hasFlow("readiness-preflight", "ensure-base-branch"), "the gate leads into the fan-out, before wave 0");
 });
 
-test("the preflight reuses the pr.readiness-probe worker and the readiness-escalation form (no reinvention)", () => {
+test("the preflight reuses the pr.readiness-probe worker (no reinvention)", () => {
   assertStringIncludes(flat, 'type="pr.readiness-probe"', "reuses the existing capability probe worker");
   assertStringIncludes(flat, 'value="ReadinessProbeIn"', "feeds the shared probe input envelope");
   assertStringIncludes(flat, 'value="ReadinessProbeOut"', "reads the shared probe output envelope");
-  assertStringIncludes(flat, 'formId="readiness-escalation"', "reuses the existing readiness escalation form");
 });
 
-test("a never-green producer escalates (bounded) without wedging: probe timeout + SLA both settle the gate", () => {
-  // The probe loop carries an interrupting timeout bound (reuses the gate's =probeTimeout), and the
-  // human escalation carries the shared SLA bound — so a stuck producer can never wedge the dependent.
+test("issue #1147: a never-green producer PARKS the dependent — no escalation, and never a dispatch past an unmet gate", () => {
+  // The probe loop is still bounded by =probeTimeout (each bound runs one last empirical probe), but a
+  // still-not-ready result re-parks into the loop instead of escalating — and nothing but a green probe
+  // reaches pf_end, so the fan-out can never run ahead of an unmet capability (the pi:773674 class:
+  // an escalation's acknowledge/SLA/abandon arms used to fall through to pf_end and dispatch).
   assertStringIncludes(flat, "=probeTimeout", "the probe loop is bounded by the reused =probeTimeout");
   assertStringIncludes(flat, "=probePollEvery", "retry cadence is driven by the engine timer");
-  assertStringIncludes(flat, "=escalationSlaTimeout", "the escalation is bounded by the shared SLA");
   assert(hasFlow("be_pf_probe_timeout", "preflight-probe-last-attempt"), "a timed-out loop routes to one last empirical probe");
   assert(hasFlow("preflight-probe-last-attempt", "pf_gw"), "the last attempt can still take the ready path");
-  assert(hasFlow("pf_gw", "readiness-escalation-pf"), "a not-ready final probe routes to escalation");
-  assert(hasFlow("be_pf_sla", "pf_end"), "an elapsed escalation SLA settles the preflight instead of wedging");
+  assert(hasFlow("pf_gw", "preflight-probe-loop"), "a not-ready final probe re-parks into the probe loop");
+  assert(!flat.includes('id="readiness-escalation-pf"'), "the preflight opens no escalation task");
+  const intoEnd = [...flat.matchAll(/<bpmn:sequenceFlow\b[^>]*\btargetRef="pf_end"[^>]*>/g)];
+  assertEquals(intoEnd.length, 1, "only the ready path settles the preflight");
+  assert(hasFlow("pf_gw", "pf_end"), "the one path into pf_end is the ready gateway arm");
 });
 
 test("the bound resolvedArtifacts version rides the implement cell's appendPrompt", () => {

@@ -1179,6 +1179,92 @@ export function epicLineageUrl(planKey: string, base: string): string {
 }
 
 
+/** A valid GitHub `owner/repo` slug: both segments are restricted to the characters GitHub itself
+ * allows (alphanumerics, `-`, `_`, `.`). `parseIssue`'s shorthand branch matches `[^#]+` for the
+ * slug, so it would otherwise admit shell metacharacters (`;`, `$( )`, backticks, spaces) that get
+ * interpolated verbatim into the `command` probe's `exec` string (and the `capability` target).
+ * Constraining the slug here shuts that injection surface for the whole `blockedOn` desugaring. */
+export const GITHUB_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+/** The `command` target the "merged is enough" fallback probes: the issue/PR's REST state. One builder
+ * so {@link handleOfIssueStateCommand} can recognise exactly this shape again. */
+export function issueStateCommand(repo: string, number: number): string {
+  return `gh api repos/${repo}/issues/${number} --jq ${ISSUE_STATE_JQ}`;
+}
+
+/** Prints `closed` only for a closed ISSUE or a MERGED PR; a PR (open or closed-unmerged) prints
+ * `pending`, so a handle's PR identity survives the `/issues/<n>` read and an abandoned PR never
+ * releases the gate. */
+const ISSUE_STATE_JQ = `'if .pull_request then (if .pull_request.merged_at then "closed" else "pending" end) else .state end'`;
+const ISSUE_STATE_PREFIX = "gh api repos/";
+const ISSUE_STATE_SUFFIX = ` --jq ${ISSUE_STATE_JQ}`;
+
+/** The `owner/repo#N` handle a desugared `blockedOn` command probe waits on, or null for any other
+ * command. Safe to display: it is recognised only when the target is EXACTLY what
+ * {@link issueStateCommand} builds for a slug-constrained repo and a numeric issue, so it can carry no
+ * secret — unlike an arbitrary `command` target, which stays `<redacted>` (issue #1147: "waiting on X"). */
+export function handleOfIssueStateCommand(target: string): string | null {
+  const ref = dependencyRefOfIssueStateCommand(target);
+  return ref ? `${ref.repo}#${ref.number}` : null;
+}
+
+function dependencyRefOfIssueStateCommand(target: string): { repo: string; number: number } | null {
+  const t = target.trim();
+  if (!t.startsWith(ISSUE_STATE_PREFIX) || !t.endsWith(ISSUE_STATE_SUFFIX)) return null;
+  const path = t.slice(ISSUE_STATE_PREFIX.length, t.length - ISSUE_STATE_SUFFIX.length);
+  const cut = path.lastIndexOf("/issues/");
+  if (cut < 0) return null;
+  const repo = path.slice(0, cut);
+  const number = Number(path.slice(cut + "/issues/".length));
+  if (!GITHUB_SLUG.test(repo) || !Number.isSafeInteger(number) || number <= 0) return null;
+  return issueStateCommand(repo, number) === t ? { repo, number } : null;
+}
+
+/** HTTP statuses that mean the dependency can NEVER be read with this credential (bad/insufficient
+ * token, or the issue is invisible/absent) — retrying cannot help. 403 is excluded: GitHub also uses it for
+ * a (transient) rate limit, so it stays not-ready and retries within the bounded wait. */
+/** The shell's "command not found" exit — the ONLY gh failure that means the CLI is absent. */
+const GH_ABSENT_EXIT = 127;
+
+const PERMANENT_READ_FAILURES = new Set([401, 404, 410]);
+
+/** The `blockedOn` dependency read when the `gh` command failed (issue #1147 review): a token-only
+ * deployment has no `gh` CLI, so read the SAME issue/PR state over the REST token transport. Dependency
+ * ordering must never permanently block dispatch: when the read is IMPOSSIBLE (no token, or a permanent
+ * 401/404) the probe fails OPEN — ready, with a detail the worker logs — so the run proceeds. This
+ * applies to dependency ordering ONLY; merge gates never route through here. A transient failure
+ * (network, 5xx, rate limit — including an installed `gh` that exits non-127 with no token) stays not-ready so the bounded wait retries it. */
+async function dependencyStateViaToken(
+  dep: { repo: string; number: number },
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+  ghAbsent: boolean,
+): Promise<ProbeResult> {
+  const handle = `${dep.repo}#${dep.number}`;
+  const token = readEnvOr("GITHUB_TOKEN", "", env);
+  if (token === "") {
+    // gh IS installed but failed (network blip, 5xx, rate limit, sandbox denial): transient — the
+    // default deployment authenticates gh from its own login with no GITHUB_TOKEN, so failing open
+    // here would release the gate before the upstream merges. Only a genuinely absent gh is impossible.
+    if (!ghAbsent) return { ready: false, detail: `dependency ${handle}: gh read failed (not ready)` };
+    return { ready: true, detail: `dependency ${handle}: unreadable (gh failed, no GITHUB_TOKEN) — proceeding without dependency ordering (fail open)` };
+  }
+  const resp = await exec.httpGet(`https://api.github.com/repos/${dep.repo}/issues/${dep.number}`, {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${token}`,
+  });
+  if (PERMANENT_READ_FAILURES.has(resp.status)) {
+    return { ready: true, detail: `dependency ${handle}: unreadable (HTTP ${resp.status}) — proceeding without dependency ordering (fail open)` };
+  }
+  if (resp.status < 200 || resp.status >= 300) return { ready: false, detail: `dependency ${handle}: read HTTP ${resp.status} (not ready)` };
+  const j = parseJson(resp.body);
+  if (!isRecord(j)) return { ready: false, detail: `dependency ${handle}: malformed read (not ready)` };
+  // Same semantics as the `gh` jq: a closed ISSUE or a MERGED PR; never an open/abandoned PR.
+  const pr = j.pull_request;
+  const closed = isRecord(pr) ? typeof pr.merged_at === "string" && pr.merged_at !== "" : j.state === "closed";
+  return { ready: closed, detail: `dependency ${handle}: ${closed ? "closed/merged" : "open"} (token transport)${closed ? "" : " (not ready)"}` };
+}
+
 // ── Single probe attempt (does I/O via the injected {@link ProbeExec}) ──────────────────────────
 
 /** Run ONE probe attempt for `probe`, resolving any credential from the typed env-contract and
@@ -1197,8 +1283,12 @@ export async function probeOnce(
       if (credential) headers.authorization = `Bearer ${credential}`;
       return matchHttp(probe.match, await exec.httpGet(probe.target, headers));
     }
-    case "command":
-      return matchCommand(probe.match, await exec.run(probe.target, env));
+    case "command": {
+      const out = await exec.run(probe.target, env);
+      const dep = dependencyRefOfIssueStateCommand(probe.target);
+      if (dep === null || out.code === 0) return matchCommand(probe.match, out);
+      return dependencyStateViaToken(dep, exec, env, out.code === GH_ABSENT_EXIT);
+    }
     case "npm":
       return matchNpm(probe.match, probe.target, await exec.run(npmCommand(probe.target), env));
     case "github-check": {

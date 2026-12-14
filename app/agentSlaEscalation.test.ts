@@ -135,3 +135,17 @@ test("agentSlaEscalationQuestion with no ledger row reports activation unknown",
   });
   assertStringIncludes(q, "no worker-activation was ever recorded");
 });
+
+test("agentSlaEscalationQuestion treats a throwing ledger lookup as activation unknown (issue #1159)", async () => {
+  // No migration applied ⇒ the activation table is absent and the lookup throws. The recorder must
+  // still produce a question so the human escalation task opens after a starvation cancel.
+  const { data } = memDataFor([]);
+  const q = await agentSlaEscalationQuestion(data, {
+    processInstanceKey: "PI-ERR",
+    jobType: "senior:feature",
+    sla: "PT2H",
+    recovery: RECOVERY,
+    now: "2024-01-01T02:00:00Z",
+  });
+  assertStringIncludes(q, "no worker-activation was ever recorded");
+});

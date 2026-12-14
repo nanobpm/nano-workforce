@@ -209,6 +209,22 @@ export const ENV_CONTRACTS = {
     semantics:
       "The friction sweep's opt-in switch AND target (issue #1073, #1100): the `owner/repo` the sweep (resources/processes/friction-sweep.bpmn) files its deduplicated agent-friction findings into, as issues labelled `friction`. UNSET (or blank) means the sweep is OFF — the poller (`pollFrictionSweep`, app/service.ts) never starts an instance. No default: a deployment must name a repo it owns. Read by the poller (switch), `pr.friction-collect` (open findings to dedupe against) and `pr.friction-file` (every GitHub write).",
   },
+  NANO_WORKFORCE_WATCHED_REPOS: {
+    category: "env",
+    name: "NANO_WORKFORCE_WATCHED_REPOS",
+    owner: "app/intermittentTests.ts",
+    semantics:
+      "Comma-separated `owner/name` repos whose open `intermittent-test` issues the app lists for the operator's hourly sweep (issue #1182): refreshed by the poller (`refreshIntermittentTests`) and served by GET /app/api/intermittent-tests. Empty/unset means none.",
+    default: "",
+  },
+  NANO_TRIAGE_REPLY_TIMEOUT: {
+    category: "env",
+    name: "NANO_TRIAGE_REPLY_TIMEOUT",
+    owner: "app/triage.ts",
+    semantics:
+      "How long the issue-triage process (resources/processes/issue-triage.bpmn, issue #1157) waits for the issue author to reply to a request for missing information before it ends the run as `stale` (ISO-8601 duration). Seeded as `replyTimeout` at start; drives the timer arm of the reply/timeout event-based gateway. A malformed value falls back to the default.",
+    default: "P7D",
+  },
   NANO_FRICTION_INTERVAL: {
     category: "env",
     name: "NANO_FRICTION_INTERVAL",
@@ -342,6 +358,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Feature flag for the agentic supply endpoint; a value of 0/off/false/no disables it (enabled when unset).",
   },
+  NANO_AGENTIC_ALLOW_WIDE_BIND: {
+    category: "env",
+    name: "NANO_AGENTIC_ALLOW_WIDE_BIND",
+    owner: "main.ts",
+    semantics:
+      "Explicit override (1/on/true/yes) letting the LOCAL-mode agentic channel start on a non-loopback bind (issue #1206). Unset → a wide bind in LOCAL mode refuses to start; use NANO_AGENTIC_SECRET (SECURE mode) for remote fleets instead.",
+  },
   NANO_AGENTIC_MIN_HARNESS_PROTOCOL: {
     category: "env",
     name: "NANO_AGENTIC_MIN_HARNESS_PROTOCOL",
@@ -383,7 +406,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_PR_AGENT_SLA_TIMEOUT",
     owner: "app/agentSla.ts",
     semantics:
-      "SLA timeout for an external agent (service) task before its interrupting boundary timer fires and the process escalates for human attention (ISO-8601 duration). Seeded as the `agentSlaTimeout` process variable at every process start that hosts an external agent task (issue #849): convergence-loop (service.ts `submitPr`), merge-loop (service.ts `startMerge`), feature (feature.ts), plan-fanout (plan.ts), retro (retro.ts), and delivery-graph runs (deliveryRunner.ts). A malformed value falls back to the default.",
+      "SLA timeout for an external agent (service) task before its interrupting boundary timer fires and the process escalates for human attention (ISO-8601 duration). Seeded as the `agentSlaTimeout` process variable at every process start that hosts an external agent task (issue #849): convergence-loop (service.ts `submitPr`), merge-loop (service.ts `startMerge`), feature (feature.ts), plan-fanout (plan.ts), retro (retro.ts), and delivery-graph runs (deliveryRunner.ts). A malformed value falls back to the default. This is the GLOBAL default only: a run may override it per start (issue #1160, `agentSlaTimeout` on the start doors, capped at PT8H) or via a size label — resolved by the ONE `resolveAgentSla` (see TYPE_CONTRACTS.ResolvedAgentSla); never read this key to bound a single run directly.",
     default: "PT2H",
   },
   NANO_CAPS_WAIT_TIMEOUT: {
@@ -420,8 +443,16 @@ export const ENV_CONTRACTS = {
     category: "env",
     name: "NANOBPMN_BASE_URL",
     owner: "app/agentGuide.ts",
-    semantics: "Base URL of the nanobpmn engine REST API (used to derive CAMUNDA_REST_ADDRESS).",
+    semantics:
+      "Base URL of the nanobpmn engine REST API (used to derive CAMUNDA_REST_ADDRESS). Resolved by app/enginePreflight.ts resolveEngineAddress; the hosting engine address (NANOBPMN_NODES / PORT) is the fallback before the default.",
     default: "http://localhost:8080",
+  },
+  NANOBPMN_NODES: {
+    category: "env",
+    name: "NANOBPMN_NODES",
+    owner: "app/enginePreflight.ts",
+    semantics:
+      "Comma-separated engine node addresses injected by the hosting engine when it launches the app; the first entry is the engine-address fallback after CAMUNDA_REST_ADDRESS / NANOBPMN_BASE_URL (issue #1197).",
   },
   PR_REVIEW_PORT: {
     category: "env",
@@ -717,6 +748,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ResolvedAgentSla: {
+    category: "type",
+    name: "ResolvedAgentSla",
+    owner: "app/agentSla.ts",
+    semantics:
+      "A run's EFFECTIVE agent SLA `{ timeout, source }` (issue #1160): `timeout` an ISO-8601 duration seeded as `agentSlaTimeout`, `source` an `AgentSlaSource` (`explicit` | `label:<name>` | `default`) seeded as `agentSlaSource`. Produced ONLY by `resolveAgentSla` (precedence explicit > SIZE_LABEL_AGENT_SLA label > NANO_PR_AGENT_SLA_TIMEOUT; explicit values validated by `parseAgentSlaOverride`, capped at MAX_AGENT_SLA_OVERRIDE), persisted per run in `run_agent_sla` (app/runAgentSla.ts), echoed as `EffectiveSettings.agentSla`, and named in the SLA escalation via `describeAgentSlaSource`. Do not add a second SLA resolver or a synonym source vocabulary.",
+    module: "app/agentSla.ts",
+  },
   AgentFrictionNote: {
     category: "type",
     name: "AgentFrictionNote",

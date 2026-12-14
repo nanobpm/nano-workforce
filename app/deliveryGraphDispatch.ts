@@ -22,16 +22,21 @@ import {
   claimRunForLaunch,
   computeRunKey,
   DELIVERY_PHASE,
+  type DeliveryGraphRunBranchScope,
   type DeliveryGraphRunIdentity,
+  deliveryGraphRunBranchScopes,
   deliveryGraphRunIdentities,
   deliveryGraphRuns,
   isStaleLaunchClaim,
   reconcileOriginalInstanceBeforeRelaunch,
+  releaseLostLaunchClaim,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
-import { deliveryGraphDigest, runDeliveryGraph } from "./deliveryRunner.ts";
+import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+
+export { freshBranchScope };
 
 /** The outcome of a dispatch attempt — mirrors the retained run lifecycle. `ok:false` carries the
  * path-qualified compile/validation errors (a staged graph should always recompile, but a corrupt
@@ -96,6 +101,14 @@ async function upsertRunIdentity(
     if (!(err instanceof Error) || !/UNIQUE constraint failed/i.test(err.message)) throw err;
     await identities.update(row.run_key, { graph_fingerprint: row.graph_fingerprint });
   }
+}
+
+async function upsertBranchScope(
+  scopes: ReturnType<typeof deliveryGraphRunBranchScopes>,
+  row: DeliveryGraphRunBranchScope,
+): Promise<void> {
+  if ((await scopes.get(row.run_key)) == null) await scopes.insert(row);
+  else await scopes.update(row.run_key, { branch_scope: row.branch_scope, updated_at: row.updated_at });
 }
 
 /** Dispatch a delivery graph as a running engine-native process — the operator action. Re-validates
@@ -235,6 +248,14 @@ export async function dispatchDeliveryGraphRun(
   // RECLAIMABLE stale claim (see `revertToStaleClaim`). Captured as a value (not read back off
   // `existing` after the CAS) because the CAS refreshes `updated_at` in place.
   const staleClaimUpdatedAt = existing?.updated_at;
+  // Branch scope (issue #1175 review — thread deliveryRunner.ts:194): a relaunch of a run that already
+  // FINISHED (`done`/`abandoned`) is a new execution whose earlier branches may be merged/left on the
+  // remote, so scope its generated branches by the finished instance too (its process key is unique per
+  // execution, hence deterministic per relaunch). A fresh run, a stale re-claim, or a `failed` re-run is
+  // unfinished work and keeps the scope PERSISTED on the row (`branch_scope`, else the run key) so WIP
+  // branches are restored — never the bare run key of an earlier, already-merged execution.
+  const branchScopes = deliveryGraphRunBranchScopes(app.data);
+  const branchScope = deliveryBranchScope(runKey, existing, (await branchScopes.get(runKey))?.branch_scope);
   if (existing && existing.status === "running" && !reclaimingStaleClaim) {
     app.log.info("dispatch-delivery-graph short-circuit: already running", { runKey });
     return {
@@ -271,9 +292,22 @@ export async function dispatchDeliveryGraphRun(
   // A value snapshot of the pre-claim row (the claim may refresh a cached row object in place), so a lost
   // approval fence can restore it exactly.
   const preClaimRow = existing ? { ...existing } : null;
-  const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim);
+  const preClaimScope = await branchScopes.get(runKey);
+  const preClaimScopeRow = preClaimScope ? { ...preClaimScope } : null;
+  const wonClaim = await claimRunForLaunch(app.data, Boolean(existing), claim, branchScope, preClaimRow ?? undefined);
   if (!wonClaim) {
     const won = await runs.get(runKey);
+    // Only a concurrent RUNNING claim is "already running". A lost snapshot guard against a row that is
+    // NOT running (e.g. a dismissed `done` run whose `updated_at` moved) launched nothing, so reporting
+    // success would let the caller consume a staged proposal without a launch. Reject instead, so the
+    // caller keeps the proposal and can retry from fresh state (issue #1175 review).
+    if (won?.status !== "running") {
+      app.log.warn("dispatch-delivery-graph refused: the run row changed concurrently and no launch is running", { runKey, status: won?.status });
+      return {
+        ok: false,
+        errors: [{ path: "runKey", message: "the run changed concurrently while launching and nothing was launched; retry the dispatch" }],
+      };
+    }
     app.log.info("dispatch-delivery-graph short-circuit: launch claim raced a concurrent dispatch", { runKey });
     return {
       ok: true,
@@ -299,12 +333,9 @@ export async function dispatchDeliveryGraphRun(
       app.log.error("dispatch-delivery-graph launch fence threw", { runKey, error: String(err) });
     }
     if (!acquired) {
-      if (preClaimRow) {
-        const { run_key, ...restore } = preClaimRow;
-        await runs.update(runKey, restore);
-      } else {
-        await runs.delete(runKey);
-      }
+      // Restore the pre-claim row AND branch scope in ONE guarded transaction, so a concurrent dispatch
+      // can never re-claim the restored row between the two writes and have its scope clobbered.
+      await releaseLostLaunchClaim(app.data, claim, preClaimRow, preClaimScopeRow);
       app.log.warn("dispatch-delivery-graph refused: approval already consumed by a concurrent dispatch", { runKey });
       return {
         ok: false,
@@ -387,6 +418,9 @@ export async function dispatchDeliveryGraphRun(
   // rethrowing so the phantom self-heals (issue #778 review — thread deliveryGraphDispatch.ts:229).
   try {
     await upsertRunIdentity(identities, { run_key: runKey, graph_fingerprint: graphFingerprint, created_at: claim.created_at });
+    // A relaunch's branch scope was persisted atomically with the launch claim (`claimRunForLaunch`); a
+    // fresh run's scope is its run key (the same value a retry derives with no side-row), recorded here.
+    if (!existing) await upsertBranchScope(branchScopes, { run_key: runKey, branch_scope: branchScope, updated_at: claim.updated_at });
     if (existing) {
       const { run_key, created_at, ...patch } = claim;
       await runs.update(runKey, patch);
@@ -404,6 +438,7 @@ export async function dispatchDeliveryGraphRun(
     // node's seeded `nodeInputs` (absent → the runner's PT1H/PT30M/P1D defaults).
     launched = await runDeliveryGraph(app.engine, typedGraph, {
       runKey,
+      branchScope,
       nodeTimeout: options.nodeTimeout,
       probeTimeout: options.probeTimeout,
       escalationSlaTimeout: options.escalationSlaTimeout,
@@ -469,3 +504,30 @@ export async function dispatchDeliveryGraphRun(
   };
   }
 }
+
+/** A finished run's relaunch scope (issue #1175). Encoded as `JSON.stringify([runKey, processKey])` — an
+ * injective encoding: a JSON array literal is unambiguous for ANY pair of strings (control characters such
+ * as NUL included), and a plain run-key scope would have to be that exact JSON text to collide. Unlike a
+ * bare separator, no explicit run key (e.g. `rk:1` or `rk\u00001`) can forge the relaunch of `rk` from
+ * instance `1`, so their generated branches can never collide. */
+export function relaunchBranchScope(runKey: string, processKey: string): string {
+  return JSON.stringify([runKey, processKey]);
+}
+
+/** The generated-branch scope for a launch of `runKey` given its pre-claim row (issue #1175). Exported for
+ * tests. A finished (`done`/`abandoned`) row with a recorded instance yields
+ * {@link relaunchBranchScope}`(runKey, processKey)`, so each relaunch of a completed run gets branches no
+ * earlier execution used; an unfinished (failed/stale) row reuses its persisted `branch_scope` (so a retried
+ * relaunch keeps ITS branches), else {@link freshBranchScope}`(runKey)`. */
+export function deliveryBranchScope(
+  runKey: string,
+  existing: { status: string; process_key?: string | null } | null | undefined,
+  storedScope?: string | null,
+): string {
+  const finished = existing != null && (existing.status === "done" || existing.status === "abandoned");
+  const prior = typeof existing?.process_key === "string" ? existing.process_key.trim() : "";
+  if (finished && prior !== "") return relaunchBranchScope(runKey, prior);
+  const stored = existing != null && typeof storedScope === "string" ? storedScope.trim() : "";
+  return stored !== "" ? stored : freshBranchScope(runKey);
+}
+

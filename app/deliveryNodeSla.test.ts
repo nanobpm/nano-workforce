@@ -159,3 +159,31 @@ test("an unchanged re-observation does not rewrite the row (no per-pass write ch
   await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: null, jobKey: "J1", now: "2026-11-22T00:59:00Z" });
   assertEquals((await getAgentJobActivation(data, "PI", key))?.updated_at, "2026-11-22T00:00:00Z");
 });
+
+// Issue #1159: the implement-cell's activation-anchored SLA adds a separate, longer queue-starvation limit.
+test("#1159: starved + never activated → expired (fails closed); starved + activated within budget → not expired", async () => {
+  const { data } = memDataFor(MIG);
+  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: "senior:feature", worker: null, jobKey: "J1", now: "2026-11-22T00:00:00Z" });
+  const starvedQueued = await deliveryNodeSlaCheck(data, { processInstanceKey: "PI", activationJobType: "senior:feature", jobType: "senior:feature", currentJobKey: "J1", sla: "PT2H", starved: true, now: "2026-11-22T04:00:00Z" });
+  assertEquals(starvedQueued.expired, true);
+  assertStringIncludes(starvedQueued.reason, "No worker was ever observed");
+  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: "senior:feature", worker: "w1", jobKey: "J1", now: "2026-11-22T03:00:00Z" });
+  const starvedRunning = await deliveryNodeSlaCheck(data, { processInstanceKey: "PI", activationJobType: "senior:feature", jobType: "senior:feature", currentJobKey: "J1", sla: "PT2H", starved: true, now: "2026-11-22T04:00:00Z" });
+  assertEquals(starvedRunning.expired, false);
+});
+
+test("#1159: an unavailable activation ledger never expires on the work budget, but fails closed once starved", async () => {
+  const broken = { table: () => { throw new Error("ledger unavailable"); } } as unknown as Parameters<typeof deliveryNodeSlaCheck>[0];
+  const input = { processInstanceKey: "PI", activationJobType: "senior:feature", jobType: "senior:feature", currentJobKey: "J1", sla: "PT2H", now: "2026-11-22T04:00:00Z" };
+  assertEquals((await deliveryNodeSlaCheck(broken, input)).expired, false);
+  const starved = await deliveryNodeSlaCheck(broken, { ...input, starved: true });
+  assertEquals(starved.expired, true);
+  assertStringIncludes(starved.reason, "no worker-activation was ever recorded");
+});
+
+test("#1159: implement-cell's work-SLA check cadence is the shared AGENT_SLA_CHECK_MAX_INTERVAL", async () => {
+  const { readFileSync } = await import("node:fs");
+  const xml = readFileSync(new URL("../resources/processes/implement-cell.bpmn", import.meta.url), "utf8");
+  const m = /<bpmn:timerEventDefinition id="iw_check_ted">\s*<bpmn:timeDuration[^>]*>([^<]*)<\/bpmn:timeDuration>/.exec(xml);
+  assertEquals(m?.[1], AGENT_SLA_CHECK_MAX_INTERVAL);
+});

@@ -198,8 +198,10 @@ for (const { pageName, title } of [
     const filters = [data.filter, ...tabs.map((t) => t.filter)].filter(Array.isArray) as Array<Array<Record<string, unknown>>>;
     let sawListBucket = false;
     for (const f of filters) {
+      // #1151: a status predicate is allowed only as a narrowing filter beside the list_bucket bucket.
+      const bucketed = f.some((p) => p.field === "list_bucket");
       for (const pred of f) {
-        assert(pred.field !== "status", `${pageName} "${title}" must not filter a base-status allowlist — bucket on list_bucket`);
+        assert(bucketed || pred.field !== "status", `${pageName} "${title}" must not filter a base-status allowlist — bucket on list_bucket`);
         if (pred.field === "list_bucket") sawListBucket = true;
       }
     }

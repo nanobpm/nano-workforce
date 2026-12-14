@@ -123,6 +123,11 @@ TTY=''      # /dev/tty if usable, else empty
 # CONSOLE_ORIGIN is the scheme://host:port the nano console+engine listen on
 # (default http://localhost:8080); the console API lives under /console there.
 CONSOLE_ORIGIN=''
+# 1 only when the operator EXPLICITLY named the engine origin (NANO_INSTALL_CONSOLE_ORIGIN or
+# NANOBPMN_BASE_URL set). Only then is NANOBPMN_BASE_URL persisted into ProjectConfig.env: a
+# persisted default would freeze the app onto :8080 and override the address the hosting engine
+# injects at launch, so moving the engine would strand the app (issue #1197).
+ENGINE_ORIGIN_EXPLICIT=0
 APPVIEW_BASE=''
 PROJECT=''
 APP_POLL_ATTEMPTS="${NANO_INSTALL_APP_POLL_ATTEMPTS:-60}"
@@ -1120,8 +1125,14 @@ build_config_body() { # $1 = redact? ("redact" to mask the token)
     # No token in the environment: rely on the host `gh` CLI transport instead.
     _gh="\"NANO_PR_GITHUB_TRANSPORT\":\"auto\""
   fi
-  printf '{"env":{%s,"NANOBPMN_BASE_URL":"%s","NANO_WORKFORCE_BASE_URL":"%s","PR_REVIEW_PORT":"%s"}}' \
-    "$_gh" "$(json_str "$CONSOLE_ORIGIN")" "$(json_str "$APPVIEW_BASE")" "$(json_str "${PR_REVIEW_PORT:-3000}")"
+  # NANOBPMN_BASE_URL only when explicitly given (issue #1197) — otherwise the app follows the
+  # engine that launches it. ProjectConfig.env is replaced wholesale, so a reinstall without an
+  # explicit origin also drops a previously pinned default.
+  if [ "$ENGINE_ORIGIN_EXPLICIT" -eq 1 ]; then
+    _gh="${_gh},\"NANOBPMN_BASE_URL\":\"$(json_str "$CONSOLE_ORIGIN")\""
+  fi
+  printf '{"env":{%s,"NANO_WORKFORCE_BASE_URL":"%s","PR_REVIEW_PORT":"%s"}}' \
+    "$_gh" "$(json_str "$APPVIEW_BASE")" "$(json_str "${PR_REVIEW_PORT:-3000}")"
 }
 
 # Merge our env object into the project's FULL ProjectConfig and print the
@@ -1386,6 +1397,11 @@ install_app() {
     ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._-]*) die "invalid --project-name '$PROJECT': only [A-Za-z0-9._-] are allowed." ;;
   esac
   CONSOLE_ORIGIN=$(origin_of "${NANO_INSTALL_CONSOLE_ORIGIN:-${NANOBPMN_BASE_URL:-http://localhost:8080}}")
+  if [ -n "${NANO_INSTALL_CONSOLE_ORIGIN:-}" ] || [ -n "${NANOBPMN_BASE_URL:-}" ]; then
+    ENGINE_ORIGIN_EXPLICIT=1
+  else
+    ENGINE_ORIGIN_EXPLICIT=0
+  fi
   APPVIEW_BASE="${CONSOLE_ORIGIN}/console/app-view/${PROJECT}"
 
   if [ "$DRY_RUN" -eq 0 ] && ! command -v curl >/dev/null 2>&1; then

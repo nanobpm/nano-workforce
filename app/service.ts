@@ -13,7 +13,8 @@ import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } fr
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_JOB_TYPES, deliveryNodeActivationJobType, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
-import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
+import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
+import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -25,6 +26,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
+import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -41,9 +43,11 @@ import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
+import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
+import { issueDependencyReadiness } from "./featureReadiness.ts";
 import {
   FRICTION_PROCESS_ID,
   FRICTION_SUMMARY_ELEMENT,
@@ -75,8 +79,9 @@ import {
   runGh,
   useGh,
 } from "./github.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
@@ -92,6 +97,7 @@ import {
 } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import {
+  admitPlan,
   capabilityGates,
   inboundPlanDeps,
   type Plan,
@@ -147,6 +153,8 @@ import {
   reviewWaitReason,
   reviewWaitTimeout,
 } from "./reviewWait.ts";
+import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
+import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
 import {
   buildUserTaskRow,
@@ -1044,10 +1052,11 @@ export async function submitPr(
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
   customInstructions: string | null = null,
+  agentSla: ResolvedAgentSla | null = null,
 ) {
   return withPrSubmitLock(parsed.prKey, async () => {
     try {
-      return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions);
+      return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla);
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
@@ -1068,6 +1077,7 @@ async function submitPrCritical(
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
   customInstructions: string | null = null,
+  agentSlaArg: ResolvedAgentSla | null = null,
 ) {
   // Merge intent (issue #916): `autoMerge` is the CANONICAL positive form end to end — the same name
   // the feature/convergence-loop/plan-fanout doors accept. The legacy inverted `convergeOnly`
@@ -1358,6 +1368,19 @@ async function submitPrCritical(
   // the findings — so the hand-off passes the live head SHA it read, and a fresh hand-off restores
   // the CURRENT head. `null` (every other caller) keeps the checkpoint resume.
   const worldSha = headShaOverride ?? (await worldRestoreSha(data, parsed.prKey));
+  // Per-run agent SLA (issue #1160): the door's resolved value wins. Otherwise a CONTINUATION of this
+  // PR's run (a merge→convergence hand-off, or a poller re-enrollment resuming the persisted budget —
+  // both pass `handoffFrom`/`PERSISTED_MAX_ROUNDS`) keeps the PR's OWN recorded budget first, so an
+  // explicit restart value survives the hand-off; a FRESH start never reuses a prior run's record —
+  // it inherits the originating feature run's budget (`rootRequestKey`) on initial enrollment, else
+  // the global default (PR #1163 review). Persisted so `startMerge` re-seeds the same budget.
+  const isContinuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
+  const inheritedSla = await getRunAgentSla(data, effectiveRoot !== parsed.prKey ? effectiveRoot : null);
+  const agentSla: ResolvedAgentSla =
+    agentSlaArg ??
+    (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
+    { timeout: AGENT_SLA_TIMEOUT, source: "default" };
+  await recordRunAgentSla(data, parsed.prKey, agentSla);
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -1371,8 +1394,9 @@ async function submitPrCritical(
     // back-edge loop whose boundary the layouter cannot yet route, so their SLA boundaries are
     // intentionally deferred to #868 (layouter bug #867) — this seed is preparation for that
     // follow-up, not yet an armed bound on this loop. (The merge-loop's rebase / fix-ci, seeded
-    // from the same constant, ARE bounded today.)
-    agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    // from the same per-run value via `startMerge`, ARE bounded today.)
+    agentSlaTimeout: agentSla.timeout,
+    agentSlaSource: agentSla.source,
     // Bounded agent auto-ack (issue #796): the convergence loop re-dispatches the review-round
     // agent up to `ackRetryMax` times to ack suppressed advisories when the converge-gate blocks
     // solely on unacked ones, before escalating to a human. `ackRetryRound` counts those passes.
@@ -1538,6 +1562,9 @@ async function submitPrCritical(
       // #704/#497); publish its `process_key` now that the instance exists.
       await table.update(parsed.prKey, { process_key: processKey });
     }
+    // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
+    // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
+    retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
     // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
     // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
     // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
@@ -1607,6 +1634,9 @@ export async function startMerge(
       ? existing.custom_instructions_text.trim()
       : null;
   const abUrl = abandonUrl(abandonToken);
+  // Per-run agent SLA (issue #1160): re-seed the budget the PR was submitted with (the merge-loop's
+  // fix-ci / rebase boundaries are armed off it); a PR predating #1160 falls back to the default.
+  const agentSla = (await getRunAgentSla(data, pr.prKey)) ?? { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   // Resolve the PR head branch so the merge agents (fix-ci, rebase) get an isolated clone checked
   // out on it (same host-git provisioning path as review-round). Best-effort: an unresolved head
   // means the envelope is omitted and the agent falls back to the worker's launch dir.
@@ -1642,7 +1672,8 @@ export async function startMerge(
       rebaseMax: MAX_REBASE_ROUNDS,
       mergeRetryRound: 0,
       mergeRetryMax: MAX_MERGE_RETRIES,
-      agentSlaTimeout: AGENT_SLA_TIMEOUT,
+      agentSlaTimeout: agentSla.timeout,
+      agentSlaSource: agentSla.source,
       landedWaitTimeout: MERGE_LANDED_WAIT_TIMEOUT,
       mergeableWaitTimeout: MERGEABLE_WAIT_TIMEOUT,
       depsWaitTimeout: DEPS_WAIT_TIMEOUT,
@@ -2313,6 +2344,32 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // review round. `null` → handled-but-not-finalized (cancel failed): skip this pass, stay pollable.
       const retired = await retireTerminalReviewWait(data, engine, pr, token);
       if (retired !== false) continue;
+      // ASSESSMENT-AWARE WAIT (issue #1176): a PR parked on an already-escalated "Needs a closer look"
+      // is released STRAIGHT back to the converge-gate by an accept comment or a new head (a new
+      // verdict is the fresh-review path below). No review nudge: the PR waits on a human, not Copilot.
+      // OWNER-CHECKED (issue #1176): only a row parked by THIS row's current run is its assessment
+      // wait. A stale 'awaiting' row (cancelled / replaced run) is retired here and the PR is treated
+      // as an ordinary review wait — never released without a fresh review.
+      const closer = readCloserLook(data, prKey);
+      const assessment = ownedAssessmentWait(closer, pr.process_key);
+      if (assessment === null && closer?.phase === "awaiting") retireAssessmentWait(data, prKey, pr.process_key == null ? null : String(pr.process_key));
+      if (assessment !== null) {
+        const trigger = await assessmentTrigger(repo, number, token, assessment.head);
+        // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
+        // require the PR row to still be parked (a gate re-entry flips it to converging / re-parks it).
+        if (trigger !== null && !(await assessmentWaitHeld(data, prKey, assessment, pr.waiting_since))) {
+          console.log(`[poller] assessment ${trigger} for ${prKey} superseded by a gate re-entry -> not released`);
+          continue;
+        }
+        if (trigger !== null) {
+          const demoted = afterAssessmentRelease(assessment, trigger);
+          if (demoted !== null) writeCloserLook(data, prKey, demoted);
+          await prs(data).update(prKey, { status: "converging", updated_at: now() });
+          await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: prKey, variables: { ready: true, detail: trigger } });
+          console.log(`[poller] assessment ${trigger} -> ${prKey}`);
+          continue;
+        }
+      }
       const reviews = await fetchPrReviews(repo, number, token);
       if (reviews === null) return; // no usable transport (no gh, no token) → idle
       const fresh = reviews
@@ -2322,6 +2379,7 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         .sort((a, b) => a.id - b.id)
         .pop();
       if (!fresh) {
+        if (assessment !== null) continue; // awaiting a human assessment — don't nudge Copilot
         // No fresh review yet. Copilot won't re-review a round with no new commit and dismisses
         // re-requests, so actively (re-)solicit the next review — throttled to one attempt per
         // REVIEW_NUDGE_MS window. The process's timer arm is the backstop if this never lands.
@@ -2352,8 +2410,18 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       // credential so the stale guard sees the real head.
       const headSha = await readCurrentHead(repo, number, token).catch(() => null);
       if (isReviewStale(fresh.commit_id, headSha)) {
+        // Awaiting a human assessment: a late review of an older commit must not nudge Copilot either.
+        if (assessment !== null) continue;
         console.log(`[poller] review ${fresh.id} is stale (predates HEAD) -> re-soliciting ${prKey}`);
         await maybeRerequestReview(data, pr, token);
+        continue;
+      }
+      // A new verdict on a PR sampled as parked on an assessment wait: re-validate that wait after the
+      // async GitHub reads above, exactly like the explicit triggers — a re-check timer may have
+      // re-entered (and finalized) the gate meanwhile, and this pass must neither overwrite that row
+      // nor publish to an exited wait (issue #1176 review).
+      if (assessment !== null && !(await assessmentWaitHeld(data, prKey, assessment, pr.waiting_since))) {
+        console.log(`[poller] review ${fresh.id} for ${prKey} superseded by a gate re-entry -> not released`);
         continue;
       }
       await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
@@ -2370,6 +2438,38 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       console.error(`[poller] ${prKey}: ${err}`);
     }
   }
+}
+
+/** Is the sampled assessment wait still the live one? Re-reads the closer-look record and the PR row
+ * (after the caller's async GitHub reads): a gate re-entry demotes/re-parks the record or moves the row
+ * off `waiting_review`, voiding any release this poll pass computed (issue #1176). */
+async function assessmentWaitHeld(data: DataLayer, prKey: string, sampled: CloserLookState, waitingSince: string | null | undefined): Promise<boolean> {
+  if (!isSameAssessmentWait(sampled, readCloserLook(data, prKey))) return false;
+  const row = await prs(data).get(prKey);
+  return row?.status === "waiting_review" && row?.waiting_since === waitingSince;
+}
+
+/** Did an already-escalated closer-look assessment change (issue #1176)? Returns the trigger
+ * (`"new head …"` / `"assessment accepted …"`) or null. Unreadable reads fail to null (keep waiting;
+ * the process's re-check timer is the backstop). Exported for tests. */
+export async function assessmentTrigger(
+  repo: string,
+  number: number,
+  token: string,
+  escalatedHead: string,
+  deps: {
+    readHead?: (repo: string, number: number, token: string) => Promise<string | null>;
+    readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
+  } = {},
+): Promise<string | null> {
+  const readHead = deps.readHead ?? readCurrentHead;
+  const readComments = deps.readComments ?? listIssueComments;
+  const head = await readHead(repo, number, token).catch(() => null);
+  if (!head) return null;
+  if (!sameHead(head, escalatedHead)) return `${NEW_HEAD_TRIGGER}${head.slice(0, 7)}`;
+  const comments = await readComments(repo, number, token).catch(() => null);
+  if (comments !== null && isAssessmentAccepted(comments, head)) return `assessment accepted ${head.slice(0, 7)}`;
+  return null;
 }
 
 /** Marker embedded in the termination reason of an out-of-band terminal-PR retirement — the
@@ -3080,6 +3180,9 @@ export async function recordTerminationProvenance(
 ): Promise<boolean> {
   const row = await prs(data).get(prKey);
   if (!row || row.process_key == null || String(row.process_key) !== String(processKey)) return false;
+  // The terminated run's assessment wait ends with it (issue #1176): retire its 'awaiting' row so a
+  // resubmitted run never inherits it.
+  retireAssessmentWait(data, prKey, null);
   await prs(data).update(prKey, {
     termination_reason: reason,
     termination_process_key: String(processKey),
@@ -5017,8 +5120,11 @@ export async function pollFeatureDelivery(
   // Full `EngineClient`: edge (1) re-enrolls a converging run whose PR row is still missing via
   // `submitPr` (which needs `createInstance`), not just the `searchProcessInstances` the fold edges use.
   engine: EngineClient,
-  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string> } = {},
+  // `github: false` (issue #1183): the re-enroll edge calls `submitPr`, which reads GitHub metadata, so
+  // it is withheld while quota pacing defers GitHub passes; the engine-only fold edges still run.
+  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string>; github?: boolean } = {},
 ) {
+  const githubAllowed = opts.github !== false;
   const notFound = opts.missingPrNotFound ?? missingPrNotFound;
   const unverified = opts.missingPrUnverified ?? missingPrUnverified;
   // Preload every PR status once per pass (mirrors pollDelivery — avoids an N+1 `prs(data).get`).
@@ -5063,7 +5169,7 @@ export async function pollFeatureDelivery(
       // failure verdict. The reconciler clears the verdict the moment GitHub reports it again.
       // Likewise a key whose last lookup was UNKNOWN: re-enrollment waits for a positive GitHub answer.
       const verifiedAbsent = prStatus === null && (notFound.has(run.pr_key) || unverified.has(run.pr_key));
-      if ((prStatus === null && !verifiedAbsent) || partiallyEnrolled) {
+      if (githubAllowed && ((prStatus === null && !verifiedAbsent) || partiallyEnrolled)) {
         const parsed = parsePr(run.pr_key);
         if (parsed) {
           await submitPr(
@@ -5276,6 +5382,7 @@ interface OpenUserTask {
 async function sweepOpenEscalationTasks(
   base: string,
   headers: EngineHeaderSource,
+  signal?: AbortSignal,
 ): Promise<{ tasks: OpenUserTask[]; complete: boolean }> {
   const out: OpenUserTask[] = [];
   let complete = false;
@@ -5283,9 +5390,11 @@ async function sweepOpenEscalationTasks(
   const limit = 100;
   let from = 0;
   for (let guard = 0; guard < 1000; guard++) {
+    if (signal?.aborted) break; // caller's deadline elapsed → INCOMPLETE
     let items: UserTaskSearchItem[];
     try {
       const res = await fetch(`${base}/user-tasks/search`, {
+        signal,
         method: "POST",
         headers: await resolveEngineHeaders(headers),
         body: JSON.stringify({ filter: { state: "CREATED" }, page: { from, limit } }),
@@ -5316,6 +5425,39 @@ async function sweepOpenEscalationTasks(
     from += items.length;
   }
   return { tasks: out, complete };
+}
+
+/** Read-time freshness for `listEscalations` (issue #1207): the engine's CURRENT open escalation
+ * `userTaskKey` set, from the SAME canonical sweep the poller uses ({@link sweepOpenEscalationTasks}) —
+ * no second sweep. Answers `null` when the sweep was partial/failed, so the caller keeps the persisted
+ * rows unfiltered (the poller's #1122 delete gate: absence is decided only on a COMPLETE open set). */
+export const ENGINE_OPEN_ESCALATION_TIMEOUT_MS = 4000;
+export async function engineOpenEscalationKeys(
+  engineRest?: EngineRest,
+  opts: { timeoutMs?: number } = {},
+): Promise<Set<string> | null> {
+  const rest = engineRest ?? { restAddress: resolveEngineAddress().restAddress };
+  const base = rest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, rest.auth);
+  // This runs on the user-facing GET /escalations path, so it is BOUNDED: a hung/slow engine must not
+  // hang the listing. The signal aborts in-flight fetches; the race also covers a hang outside fetch
+  // (e.g. header/token resolution). On timeout → null → persisted rows unfiltered.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, opts.timeoutMs ?? ENGINE_OPEN_ESCALATION_TIMEOUT_MS);
+  });
+  const sweep = sweepOpenEscalationTasks(base, headers, controller.signal)
+    .then((s) => (s.complete && !controller.signal.aborted ? new Set(s.tasks.map((t) => t.userTaskKey)) : null))
+    .catch(() => null);
+  try {
+    return await Promise.race([sweep, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Reconcile the unified Tasks-inbox read-model (`user_tasks`) against the engine's currently-open
@@ -5709,7 +5851,7 @@ export async function pollUserTasks(
   // summary for the `conformance-escalation` ack (its instance is tracked on `plan_conformance`, not a
   // delivery aggregate).
   interface Subject {
-    type: "feature" | "plan" | "pr" | "delivery" | "friction";
+    type: "feature" | "plan" | "pr" | "delivery" | "friction" | "triage";
     key: string;
     title?: string | null;
     url?: string | null;
@@ -5725,6 +5867,8 @@ export async function pollUserTasks(
     waitGateLabel?: string | null;
     /** A friction sweep's operator summary (issue #1073). */
     frictionSummary?: string | null;
+    /** An issue-triage run's before-video review context (issue #1157). */
+    triageReview?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
   for (const run of await featureRuns(data).all()) {
@@ -5763,10 +5907,18 @@ export async function pollUserTasks(
     });
   }
 
+  // An issue-triage run's before-video review (issue #1157) parks on the run's own instance.
+  for (const run of await triageRuns(data).all()) {
+    if (run.process_key) {
+      subjectByInstance.set(run.process_key, { type: "triage", key: run.triage_key, title: run.title, url: run.issue_url, triageReview: triageReviewQuestion(run) });
+    }
+  }
+
   // Per-element subject type for an ORPHANED task (no subject row) — the kind implies its aggregate even
   // when tracking is lost, so the fallback row still buckets correctly on the page.
-  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction">> = {
+  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage">> = {
     [FRICTION_SUMMARY_ELEMENT]: "friction",
+    [TRIAGE_REVIEW_ELEMENT]: "triage",
     [FEATURE_ESCALATION_ELEMENT]: "feature",
     [HUMAN_ESCALATION_ELEMENT]: "feature",
     [FEATURE_BLOCKED_ELEMENT]: "feature",
@@ -5838,6 +5990,9 @@ export async function pollUserTasks(
         break;
       case FRICTION_SUMMARY_ELEMENT:
         question = subj?.frictionSummary ?? null;
+        break;
+      case TRIAGE_REVIEW_ELEMENT:
+        question = subj?.triageReview ?? null;
         break;
       case CONFORMANCE_ESCALATION_ELEMENT:
         question = conformanceEscalationQuestion(subj ? { summary: subj.conformanceSummary } : undefined);
@@ -6033,6 +6188,8 @@ export async function pollUserTasks(
     for (const run of await deliveryGraphRuns(data).find({ status: "running" })) await scanInstance(run.process_key);
     // A friction sweep's summary task (issue #1073) parks on the sweep's own instance (`sweep_key`) and
     // auto-closes after 24h, so only a recently filed sweep can still hold one — bound the scan to those.
+    // A triage run's `triage-review` task parks on the run's own instance (issue #1157).
+    for (const run of await triageRuns(data).find({ status: "awaiting_review" })) await scanInstance(run.process_key);
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }
@@ -6338,6 +6495,31 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
   lastFrictionTick = nowMs;
 }
 
+/** The GitHub-consuming follow-up stages of {@link pollOnce} (quota-paced with the others). */
+async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token: string): Promise<void> {
+  // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
+  // the accepted code on the base branch).
+  try {
+    await pollAutoAcceptFollowUps(
+      data,
+      defaultFollowUpStarter(
+        data,
+        engine,
+        (repo, base) => admitPlan(data, repo, base, token, { confirmDefaultBase: true, allowSharedBase: true }),
+        async (prKey) => {
+          const pr = parsePr(prKey);
+          return pr !== null && (await fetchPrState(pr.repo, pr.number, token))?.merged === true;
+        },
+        (issue) => issueDependencyReadiness(issue, token),
+      ),
+    );
+  } catch (err) {
+    console.error(`[poller] auto-accept follow-ups: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
+  await retryOutstandingIssuePrLinks(data, token);
+}
+
 /** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and
  * (when the engine REST endpoint is supplied) the job-activation visibility pass and the
  * technical-incident surfacing pass. Called on the self-scheduling loop in `main.ts`.
@@ -6350,17 +6532,24 @@ export async function pollOnce(
   engine: EngineClient,
   token: string,
   engineRest?: EngineRest,
+  opts: { github?: boolean } = {},
 ) {
-  await pollReviews(data, engine, token);
-  await pollMerges(data, engine, token);
+  // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
+  // the local/engine reconciliation stages still run on the base cadence.
+  const github = opts.github !== false;
+  if (github) {
+    await pollReviews(data, engine, token);
+    await pollMerges(data, engine, token);
+  }
   await pollWaitGate(data);
-  await reconcileMissingPrRows(data, token, { engine });
-  await pollPromotion(data, engine, token);
-  await pollFeatureDelivery(data, engine);
-  // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
-  await retryOutstandingIssuePrLinks(data, token);
+  if (github) {
+    await reconcileMissingPrRows(data, token, { engine });
+    await pollPromotion(data, engine, token);
+  }
+  await pollFeatureDelivery(data, engine, { github });
+  if (github) await pollGithubFollowUps(data, engine, token);
   await pollLineage(data);
-  await pollUserTasks(data, engine, engineRest, { githubToken: token });
+  await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or
   // instance-start error) must never reject `pollOnce` and starve the unrelated epic / taskless-plan /
   // delivery-graph reconciliation passes that follow it. Catch + log it independently so the canonical
@@ -6376,6 +6565,17 @@ export async function pollOnce(
   } catch (err) {
     console.error(`[poller] friction-sweep tick: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // Issue #1182: refresh the open intermittent-test issue cache in the background (best-effort,
+  // never throws; in-flight reads are shared) so a slow or rate-limited GitHub never stalls the poll.
+  void refreshIntermittentTests();
+  // Issue triage (issue #1157): correlate an issue author's reply to a request for missing info.
+  if (github) {
+    try {
+      await pollTriageReplies(data, engine, currentTriageGithub());
+    } catch (err) {
+      console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   await pollEpicPhase(data, engine, engineRest);
   await pollTasklessPlanTermination(data, engine);
   await pollDeliveryGraphPhase(data, engine);
@@ -6383,13 +6583,23 @@ export async function pollOnce(
   if (engineRest) {
     const base = engineRest.restAddress.replace(/\/+$/, "");
     const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
-    await pollWaveGatesImpl(data, engine, token, base, headers);
+    const plan = engineStagePlan(github, engine, token);
+    if (plan.waveGates) await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
     await pollJobActivation(data, engineRest);
     await pollAgentActivations(data, engineRest);
-    await pollIncidents(data, engineRest, {
-      engine,
-      token,
-    });
+    await pollIncidents(data, engineRest, plan.incidentFinisher);
   }
+}
+
+/** Which GitHub-consuming parts of `pollOnce`'s engine-REST block run this pass (issue #1183).
+ * The wave-gate barrier classifies each armed target via GitHub (`fetchPrState`), and the incident
+ * pass's finisher retires/finalizes finished PRs via GitHub — so both are withheld while the quota
+ * deadline defers GitHub passes; the incident MIRROR (engine-only) still runs on the base cadence. */
+export function engineStagePlan(
+  github: boolean,
+  engine: EngineClient,
+  token: string,
+): { waveGates: boolean; incidentFinisher: IncidentPrFinisher | undefined } {
+  return github ? { waveGates: true, incidentFinisher: { engine, token } } : { waveGates: false, incidentFinisher: undefined };
 }

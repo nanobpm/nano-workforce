@@ -14,8 +14,8 @@
 // guard now reads the terminal-folded `ack_open`, never the base `status`.
 
 import { acknowledgeVia } from "../app/acknowledge.ts";
+import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
-import { pullRequestReadModel } from "../app/pullRequestReadModel.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
@@ -29,15 +29,5 @@ export default defineOperation("acknowledgePr", async ({ body }, app) => {
   const prKey = pickKey(body, "prKey");
   if (!prKey) return { status: 400, body: { ok: false, error: "prKey is required" } };
 
-  return acknowledgeVia(
-    app,
-    {
-      view: pullRequestReadModel.decl.name,
-      baseTable: "pull_requests",
-      keyColumn: "pr_key",
-      label: "pull request",
-      notDismissableError: "pull request is not terminal",
-    },
-    prKey,
-  );
+  return acknowledgeVia(app, ACK_SURFACES.pr, prKey);
 });

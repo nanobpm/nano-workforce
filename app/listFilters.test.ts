@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { applyEscalationFilter, parseEscalationFilter, parseStatusFilter, repoOfKey } from "./listFilters.ts";
+import { USER_TASK_SUBJECT_TYPES } from "./subjectTypes.ts";
 
 test("parseStatusFilter accepts repeated and comma-separated values", () => {
   const r = parseStatusFilter({ status: ["converging", "escalated,incident"], key: "o/r#1" });
@@ -84,4 +85,14 @@ test("escalation repo filter: repo-root subjectUrl with no trailing path still m
   }
   const other = { subjectType: "delivery", subjectKey: "opaque", prKey: null, subjectUrl: "https://github.com/acme/service-two" };
   assertEquals(applyEscalationFilter([other], f.filter).length, 0);
+});
+
+test("escalation kind filter accepts every canonical subject kind (incl. friction, triage — issue #1157)", () => {
+  for (const kind of USER_TASK_SUBJECT_TYPES) {
+    const f = parseEscalationFilter({ kind });
+    assert(f.ok, kind);
+    if (!f.ok) continue;
+    const row = { subjectType: kind, subjectKey: "acme/service#1", prKey: null, subjectUrl: null };
+    assertEquals(applyEscalationFilter([row], f.filter).length, 1, kind);
+  }
 });

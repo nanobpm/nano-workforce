@@ -15,8 +15,8 @@
 // on base `status` while the read model folds it terminal no longer trips the guard.
 
 import { acknowledgeVia } from "../app/acknowledge.ts";
+import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
-import { planReadModel } from "../app/planReadModel.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
@@ -30,15 +30,5 @@ export default defineOperation("acknowledgeEpic", async ({ body }, app) => {
   const planKey = pickKey(body, "planKey");
   if (!planKey) return { status: 400, body: { ok: false, error: "planKey is required" } };
 
-  return acknowledgeVia(
-    app,
-    {
-      view: planReadModel.decl.name,
-      baseTable: "plans",
-      keyColumn: "plan_key",
-      label: "epic",
-      notDismissableError: "epic is not resolved",
-    },
-    planKey,
-  );
+  return acknowledgeVia(app, ACK_SURFACES.epic, planKey);
 });

@@ -26,3 +26,10 @@ test("requireOptionalPositiveInt: absent is undefined, positive integer passes",
   assert.equal(requireOptionalPositiveInt({ maxRounds: null }, "maxRounds", "t"), undefined);
   assert.equal(requireOptionalPositiveInt({ maxRounds: 7 }, "maxRounds", "t"), 7);
 });
+
+test("admitConvergenceTool: an invalid agentSlaTimeout incidents (throws) instead of silently defaulting (#1160)", async () => {
+  const { admitConvergenceTool } = await import("./mcpStart.ts");
+  const never = new Proxy({}, { get: () => { throw new Error("must not reach data/engine"); } });
+  // @ts-expect-error -- fakes: validation must reject before any data/engine use.
+  await assert.rejects(admitConvergenceTool(never, never, { pr: "o/r#1", agentSlaTimeout: "PT99H" }), /agentSlaTimeout|PT8H|cap/i);
+});

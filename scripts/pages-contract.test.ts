@@ -13,6 +13,7 @@
 import { test } from "node:test";
 import { assert } from "#test-assert";
 import { readdirSync, readFileSync } from "node:fs";
+import { engineBackedBindings, trackingTargetFor } from "../app/instanceTracking.ts";
 
 // Percent-decode the pathname: `new URL(..).pathname` can contain encoded characters (e.g. a space
 // as `%20`), which `Deno.readDir`/`readTextFile` would fail to resolve. Matches the repo convention
@@ -138,6 +139,14 @@ function loadSchema(): Map<string, Set<string>> {
   files.sort(); // migration order doesn't matter for the union, but keep it deterministic
   for (const f of files) {
     parseSchema(readFileSync(`${ROOT}db/migrations/${f}`, "utf8"), schema);
+  }
+  // Each instance-tracked table also has an urban-managed derived VIEW (`<table>__tracking`, ADR 0065)
+  // re-exporting `base.*` plus the effective status column — derived from the ONE binding registry.
+  for (const b of engineBackedBindings()) {
+    const base = schema.get(b.table);
+    if (!base) continue;
+    const { view, statusColumn } = trackingTargetFor(b.table);
+    schema.set(view, new Set([...base, statusColumn]));
   }
   return schema;
 }
@@ -464,8 +473,12 @@ test("issue #641: no Active/History grid filters a base-`status` allowlist — e
     const allFilters: Json[] = [g.props?.data?.filter, ...tabs.map((t) => t?.filter)];
     for (const filter of allFilters) {
       if (!Array.isArray(filter)) continue;
+      // #1151: a status-filter TAB that ALSO buckets on `list_bucket` is a narrowing domain filter
+      // (activeness stays derived), not an activeness allowlist — allowed.
+      const bucketed = filter.some((p: Json) => p?.field === "list_bucket");
       for (const pred of filter) {
         assert(
+          bucketed ||
           !(pred?.field === "status" && (Array.isArray(pred.in) || pred.eq !== undefined)),
           `${g.__page}: Active/History grid "${title || tabs.map((t) => t.label).join("/")}" filters a base-\`status\` allowlist ` +
             `(${JSON.stringify(pred)}) — bucket on the derived \`list_bucket\` over the read-model VIEW instead (issue #641).`,

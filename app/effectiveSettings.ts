@@ -11,6 +11,7 @@
 // guessed default.
 
 import { redactProbeTargetForDisplay } from "./deliveryGraphCompiler.ts";
+import { handleOfIssueStateCommand } from "./featureReadiness.ts";
 
 /** The effective settings of a started run, as seeded on its engine instance. */
 export interface EffectiveSettings {
@@ -33,6 +34,9 @@ export interface EffectiveSettings {
   customInstructions: { present: boolean; length: number };
   /** The base branch the run targets. `null` when not seeded. */
   baseBranch: string | null;
+  /** The run's agent SLA (issue #1160) and where it came from (`explicit` | `label:<name>` | `default`).
+   * `null` when the run kind does not seed one. */
+  agentSla: { timeout: string; source: string } | null;
 }
 
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
@@ -47,6 +51,13 @@ export function blockedOnOf(probes: unknown): string[] | null {
     const kind: unknown = Reflect.get(p, "kind");
     const target: unknown = Reflect.get(p, "target");
     if (typeof target !== "string" || target === "") continue;
+    // A desugared `blockedOn` handle (`issueStateCommand`) displays as the
+    // handle it waits on — its shape is slug/number-constrained, so it carries no secret (issue #1147).
+    const handle = typeof kind === "string" && kind.trim() === "command" ? handleOfIssueStateCommand(target) : null;
+    if (handle) {
+      targets.push(handle);
+      continue;
+    }
     // Fail closed: a probe without a string kind cannot be classified, so its target is redacted.
     targets.push(typeof kind === "string" ? redactProbeTargetForDisplay({ kind, target }) : "<redacted>");
   }
@@ -68,6 +79,12 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     autoResolveEscalations: seeded.autoResolveEscalations === true,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
+    agentSla: typeof seeded.agentSlaTimeout === "string" && seeded.agentSlaTimeout !== ""
+      ? {
+          timeout: seeded.agentSlaTimeout,
+          source: typeof seeded.agentSlaSource === "string" ? seeded.agentSlaSource : "default",
+        }
+      : null,
   };
 }
 

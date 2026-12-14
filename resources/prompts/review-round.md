@@ -11,8 +11,9 @@ waiting for the next review.
 A human can **cancel** this run while you work. If it is cancelled, the orchestration instance is
 gone and any commit, push, PR update, or review you produce is an orphaned side effect. An **"Abort
 if this run was cancelled"** protocol with a status URL is appended to these instructions below:
-**before you push, update the PR, or request a review, run that check** (the worker's `fence-check`
-first, then the status URL) and stop immediately if it reports the run cancelled — follow its rules
+**before you push, update the PR, or request a review, run that check** (the worker fence check
+`node "$NANO_FENCE_CHECK"` first — an unset `$NANO_FENCE_CHECK` is **not** a cancellation — then
+the status URL) and stop immediately if it reports the run cancelled — follow its rules
 for an unreachable URL. Re-check right before the push — a cancel can land anytime.
 
 ## Job input (`job.variables`)
@@ -253,6 +254,14 @@ gh api repos/OWNER/REPO/pulls/PR/comments -f commit_id="$CID" -f path="PATH" -F 
    output you generated outside the tracked tree. Leave the host as you found it —
    the harness will reap the workspace it provisioned.
 
+## "Needs a closer look" with no open thread
+
+A Copilot verdict of **"Needs a closer look"** with no open review thread and no
+open-issue count asks for a **human** assessment. No push can clear it, so the
+process never sends you a fix round for it: it raises one escalation per head asking
+a human for `nano-assessment: accept <sha>`. Do not write replies to it, do not
+re-request a review for it, and do not treat it alone as a reason to keep working.
+
 ## Convergence / stop condition
 
 Consider the PR **converged** when the latest review has no actionable comment:
@@ -374,3 +383,32 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
+
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account, so the app cannot tell your comments from
+the operator's by author. End **every** comment, in-thread reply, and review body you post
+(`gh pr comment`, `gh issue comment`, `gh pr review`, review-thread replies) with this hidden
+marker on its own line:
+
+```
+<!-- nano-agent -->
+```
+
+Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
+convergence. Never add it to text a human wrote.
+
+<!-- push-contract:begin -->
+## Git and GitHub access — commit, don't push (the supervisor pushes)
+
+Your commands run in a sandbox that does not expose GitHub credentials to you:
+
+- **Commit, don't push.** The supervisor commits nothing for you — `git commit -s` your work yourself —
+  but it **pushes your branch after the round**. Where these instructions say "push", a commit on your
+  branch is enough; if you do try `git push` and it fails with an auth error (`could not read Username`,
+  `Authentication failed`, …), that is expected — carry on, your commit will be pushed for you.
+- **GitHub access goes through the brokered `gh`.** Use `gh` normally; the supervisor brokers it. A
+  refused `gh` call is **policy, not an auth fault** — work around it or report it in your result.
+- **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
+  credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
+<!-- push-contract:end -->

@@ -173,3 +173,64 @@ test("DEFECT-CLASS GUARD: every external agent task in a bounded process carries
   // Sanity: the bounded models really do declare external agent tasks (guard is not vacuously green).
   assert(anyAgentTasks, "the bounded models declare external agent tasks");
 });
+
+// Issue #1159: the ACTIVATION-anchored shape (work subProcess + `pr.agent-sla-check` loop + starvation
+// timer + interrupting conditional boundary) bounds the agent; dropping the boundary unbounds it.
+const activationAnchored = (boundary: string) => `
+  <bpmn:subProcess id="work">
+    <bpmn:serviceTask id="agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:feature" />
+        <zeebe:agentDefinition agentType="external" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="chk">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.agent-sla-check" />
+        <zeebe:ioMapping><zeebe:input source="=agentSlaTimeout" target="nodeTimeout" /><zeebe:input source="=starvedFlag = true" target="starved" /><zeebe:output source="=agentSlaExpired = true" target="slaExpired" /></zeebe:ioMapping>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="tick"><bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:startEvent id="s0" />
+    <bpmn:parallelGateway id="fork" />
+    <bpmn:sequenceFlow id="toFork" sourceRef="s0" targetRef="fork" />
+    <bpmn:sequenceFlow id="toTick" sourceRef="fork" targetRef="tick" />
+    <bpmn:sequenceFlow id="toStarve" sourceRef="fork" targetRef="starve" />
+    <bpmn:sequenceFlow id="toMark" sourceRef="starve" targetRef="mark" />
+    <bpmn:intermediateThrowEvent id="mark"><bpmn:extensionElements><zeebe:ioMapping><zeebe:output source="=true" target="starvedFlag" /></zeebe:ioMapping></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="toChk" sourceRef="tick" targetRef="chk" />
+    <bpmn:sequenceFlow id="loop" sourceRef="chk" targetRef="tick" />
+    <bpmn:intermediateCatchEvent id="starve"><bpmn:timerEventDefinition><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+  </bpmn:subProcess>
+  ${boundary}`;
+
+test("externalAgentTasksMissingSlaBoundary accepts the activation-anchored work-SLA scope (#1159)", () => {
+  const be = `<bpmn:boundaryEvent id="be" attachedToRef="work"><bpmn:conditionalEventDefinition><bpmn:condition>=slaExpired = true</bpmn:condition></bpmn:conditionalEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f" sourceRef="be" targetRef="esc" />`;
+  assertEquals(externalAgentTasksMissingSlaBoundary(activationAnchored(be)), []);
+  assertEquals(externalAgentTasksMissingSlaBoundary(activationAnchored("")), ["agent"]);
+  const nonInterrupting = be.replace('attachedToRef="work"', 'attachedToRef="work" cancelActivity="false"');
+  assertEquals(externalAgentTasksMissingSlaBoundary(activationAnchored(nonInterrupting)), ["agent"]);
+  // Broken wiring is NOT bounded (review of https://github.com/nanobpm/nano-workforce/pull/1162):
+  const broken = (from: string, to: string) =>
+    externalAgentTasksMissingSlaBoundary(activationAnchored(be).replace(from, to));
+  // a constant / unrelated boundary condition the checker never sets
+  assertEquals(broken("=slaExpired = true</", "=false</"), ["agent"]);
+  assertEquals(broken("=slaExpired = true</", "=other = true</"), ["agent"]);
+  // the checker's expiry output mapping removed
+  assertEquals(broken('<zeebe:output source="=agentSlaExpired = true" target="slaExpired" />', ""), ["agent"]);
+  // the timer→check edge or the check→timer loop edge disconnected
+  assertEquals(broken('sourceRef="tick" targetRef="chk"', 'sourceRef="tick" targetRef="nowhere"'), ["agent"]);
+  assertEquals(broken('sourceRef="chk" targetRef="tick"', 'sourceRef="chk" targetRef="nowhere"'), ["agent"]);
+  // disconnected queue-starvation wiring (review of https://github.com/nanobpm/nano-workforce/pull/1162):
+  // the checker's `starved` input removed, the flag writer removed, or the fork→starvation edge dropped
+  assertEquals(broken('<zeebe:input source="=starvedFlag = true" target="starved" />', ""), ["agent"]);
+  assertEquals(broken('<zeebe:output source="=true" target="starvedFlag" />', ""), ["agent"]);
+  assertEquals(broken('sourceRef="fork" targetRef="starve"', 'sourceRef="fork" targetRef="nowhere"'), ["agent"]);
+  assertEquals(broken('sourceRef="starve" targetRef="mark"', 'sourceRef="starve" targetRef="nowhere"'), ["agent"]);
+  // the starvation timer no longer arms the SLA, or the check loop is unreachable from the start
+  assertEquals(broken("=agentSlaTimeout</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>\n  </", "PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>\n  </"), ["agent"]);
+  assertEquals(broken('sourceRef="fork" targetRef="tick"', 'sourceRef="fork" targetRef="nowhere"'), ["agent"]);
+  // the bare-flag condition form is accepted too
+  assertEquals(broken("=slaExpired = true</", "=slaExpired</"), []);
+});

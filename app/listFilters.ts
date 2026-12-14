@@ -6,6 +6,7 @@
 // combine with AND; a repeatable parameter (`key`, `status`) combines its values with OR. The
 // operations wrap the filtered rows in `listEnvelope`, so `page.totalItems` is the filtered count.
 import { DELIVERY_GRAPH_RUN_STATUSES } from "./deliveryGraphRun.ts";
+import { USER_TASK_SUBJECT_TYPES } from "./subjectTypes.ts";
 
 /** Every PR `status` value `/status` can serve: the base workflow stages plus the read-time
  *  `incident` / `orphaned` overlays (issues #931, #943). */
@@ -33,8 +34,9 @@ export const STATUS_FILTER_VALUES: readonly string[] = [
 /** The `/status` row kinds. */
 export const STATUS_KIND_VALUES = ["pr", "delivery"] as const;
 
-/** The `/escalations` subject kinds (`subjectType`); `epic` is accepted as the alias of `plan`. */
-export const ESCALATION_KIND_VALUES = ["feature", "epic", "plan", "pr", "delivery", "agent"] as const;
+/** The `/escalations` subject kinds (`subjectType`), derived from the canonical `USER_TASK_SUBJECT_TYPES`;
+ *  `epic` is accepted as the alias of `plan`. */
+export const ESCALATION_KIND_VALUES = ["epic", ...USER_TASK_SUBJECT_TYPES] as const;
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 

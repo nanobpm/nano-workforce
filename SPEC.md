@@ -1020,6 +1020,25 @@ durable, in-process backstop — no external watchdog.
   (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, and retro's `conformance` / `synthesize`.
   The implement-cell is reached by **both** parents — a standalone `feature` run and a plan-fanout
   wave slice — and each parent's callActivity maps `agentSlaTimeout` into the child explicitly.
+- **Activation-anchored (implement-cell, issue #1159).** A plain timer boundary starts at task ENTRY
+  (job creation), so queue time ate the agent's budget. `implement-task` instead runs inside the
+  `implement-work` subProcess: a serial `PT5M` (`AGENT_SLA_CHECK_MAX_INTERVAL`) timer →
+  `pr.agent-sla-check` loop reads the activation ledger and sets `implementSlaExpired` only once
+  `agentSlaTimeout` has elapsed SINCE ACTIVATION, firing the interrupting conditional boundary
+  `be_implement_sla` into the same `record-escalation-sla` path (same `buildAgentSlaEscalationReason`
+  text). A parallel two-timer chain (`=agentSlaTimeout` ×2) is the separate, longer **queue-starvation
+  limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
+  activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
+  escalates. The other agent cells still use the entry-anchored timer (follow-up #1161).
+- **Per-run override (issue #1160).** A start door (`startFeature`, `startConvergenceLoop`, the
+  `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
+  carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
+  `MAX_AGENT_SLA_OVERRIDE` (`PT8H`; above it is a `400`). Absent, an issue/PR size label
+  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the global default. One resolver
+  (`resolveAgentSla`) owns the precedence explicit > label > default; the effective value and its
+  source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
+  `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
+  SLA** on the feature page, and named in the SLA escalation question.
 - **Pre-seeded, not yet bounded:** the convergence-loop (`review-round` / `adversarial-review` /
   `classify-scope`) and plan-fanout (`plan` / `review-plan`) agent tasks sit on a back-edge loop
   whose boundary the auto-layouter cannot yet route (#867), so their SLA boundaries are
@@ -1450,6 +1469,33 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
   (Tasks kind "Friction summary") links every issue opened or updated and closes itself after 24h.
 - **Friction page** (`pages/friction.page.json`): per-sweep window, runs, per-kind counts and
   filed issues, plus the redacted signals, so the trend is visible as fixes land.
+
+## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
+
+Takes one GitHub issue from "reported" to "reproduced on video", started from the **Triage** page
+form or `POST /actions/start/triage` (`GET /triage` reads status). One row per issue in
+`triage_runs` (migration 161), keyed `owner/repo#N`; a live run is never double-started (409).
+
+- **Completeness is a decision task.** `pr.triage-fetch` puts the issue title, body and human
+  comments into `decisionState`; `senior:triage-assess` (marked
+  `io.nanobpm.agentTask.protocol=decide`, so `--auto` coding workers skip it) is answered by a
+  `--protocol decide` worker over `prompts/triage-assess.json` — three yes/no questions
+  (`has_repro_steps`, `has_expected_vs_actual`, `has_version_env`) — into `decision`.
+- **The gateway routes on FEEL** (`gw-assess`): every answer `yes` with `confidence >= 0.7` → video;
+  every answer confident with at least one `no` → `pr.triage-request-info` posts a deterministic
+  request built from the failed questions; anything else (low confidence, refused) → the
+  `senior:triage` coding agent drafts the request (or finds the issue complete), so a hesitant
+  answer never posts a wrong request.
+- **Author reply vs timeout** is an event-based gateway: the poller (`pollTriageReplies`) correlates
+  the author's first post-request comment as `triage-author-reply` (re-reads the issue and
+  re-assesses); `replyTimeout` (`NANO_TRIAGE_REPLY_TIMEOUT`, default `P7D`, per-run override on the
+  API) ends the run `stale`.
+- **Video**: `senior:triage-video` (agents-vm — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
+  MP4 on the repo's `triage-videos` prerelease → `triage-review` user task: approve →
+  `pr.triage-post` comments the video on the issue; reject → back to the video agent with the
+  reviewer's feedback.
+- **Liveness**: every agent/decision step has an `agentSlaTimeout` boundary ending the run `failed`;
+  instance tracking marks a cancelled run `abandoned`. Operator guide: `docs/issue-triage.md`.
 
 ## 14. Open questions / future
 

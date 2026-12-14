@@ -12,14 +12,16 @@
 // a feature run's PR is admitted through the same required+explicit / create-if-missing /
 // confirm-default / shared-base rules, with the same typed-error → HTTP mapping.
 
+import { InvalidAgentSlaOverrideError, parseAgentSlaOverride } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
 } from "../app/effectiveSettings.ts";
 import { startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
-import { type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
 import {
   admitPlan,
@@ -192,11 +194,20 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // the run. A narrower local silently drops a field the parser produced (issue #579: `probePollEvery`
   // was dropped, so every gated start 500'd on startFeature's invariant) without TypeScript flagging it,
   // because the narrower shape is structurally assignable from the wider return.
+  // Issue #1147: prerequisites the ISSUE itself declares (`Depends on #N` / `Blocked by #N` lines) join
+  // the `blockedOn` gate, so the run PARKS until they close/merge instead of dispatching an agent that
+  // finds them missing from the base branch and escalates. Best-effort read: a fetch failure gates on
+  // the explicit intake only (never blocks the start).
+  const blockedOn = await blockedOnWithIssueDependencies(
+    "blockedOn" in body ? body.blockedOn : undefined,
+    parsed,
+    process.env.GITHUB_TOKEN ?? "",
+  );
   let readiness: FeatureReadiness;
   try {
     readiness = parseFeatureReadiness({
       readiness: "readiness" in body ? body.readiness : undefined,
-      blockedOn: "blockedOn" in body ? body.blockedOn : undefined,
+      blockedOn,
       consumerPackage: "consumerPackage" in body ? body.consumerPackage : undefined,
     });
   } catch (err) {
@@ -229,7 +240,31 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       };
     }
   }
-  const result = await startFeature(
+  // Per-run agent SLA (issue #1160): an explicit `agentSlaTimeout` is validated (ISO-8601, > 0, at most
+  // MAX_AGENT_SLA_OVERRIDE) at the EDGE so a bad value is a 400, never a half-started run. Absent ⇒ the
+  // issue's size label, else the global default (resolved in `startFeature`).
+  let agentSlaTimeout: string | null;
+  try {
+    agentSlaTimeout = parseAgentSlaOverride(Reflect.get(body, "agentSlaTimeout"));
+  } catch (err) {
+    if (err instanceof InvalidAgentSlaOverrideError) {
+      app.log.warn("start-feature rejected: invalid agentSlaTimeout", { message: err.message });
+      return { status: 400, body: { error: err.message } };
+    }
+    throw err;
+  }
+  // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
+  // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
+  const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  if ("error" in autoAccept) {
+    app.log.warn("start-feature rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
+    return { status: 400, body: { error: autoAccept.error } };
+  }
+  // Policy init/cleanup is serialized with admission per feature (issue #1133 review): a concurrent
+  // omitted-field request's post-admission clear must not erase another request's explicit opt-out.
+  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.planKey, autoAccept.value);
+  const r = await startFeature(
     app.data,
     app.engine,
     parsed,
@@ -240,7 +275,13 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     { probes: readiness.probes, probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery },
     humanApproval,
     autoResolveEscalations,
+    agentSlaTimeout,
   );
+  // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
+  // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
+  if (autoAccept.value === undefined && r.outcome === "started") await clearAutoAcceptPolicy(app.data, parsed.planKey);
+  return r;
+  });
   app.log.info("feature run intake", {
     featureKey: parsed.planKey,
     requestedBaseBranch: normalizedBase,
@@ -250,6 +291,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     hasCustomInstructions: typeof customInstructions === "string" && customInstructions.trim() !== "",
     readinessProbes: readiness.probes.length,
+    blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
   });

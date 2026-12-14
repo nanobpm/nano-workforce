@@ -540,7 +540,7 @@ export function renderBaseBranchBrief(baseBranch: string): string {
     "",
     `- Branch off it: \`git fetch origin ${baseBranch} && git checkout -b feat/<task.id> origin/${baseBranch}\`.`,
     `- Read the epic's latest landed state from \`${baseBranch}\` (your prerequisites merged there, not into the default branch).`,
-    `- Open your PR against it: \`gh pr create --base ${baseBranch} ...\`.`,
+    `- Open your PR against it: \`gh pr create --base ${baseBranch} --head feat/<task.id> ...\`.`,
     "",
     "Do not target the repository default branch — a PR opened against it will not be merged into the epic.",
   ].join("\n");

@@ -17,14 +17,15 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
-import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
+import { resolveAgentSla } from "./agentSla.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
-import { coalesceTitle, fetchIssueTitle } from "./github.ts";
+import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
+import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
  * probes the run must ALL satisfy before its implementation agent is dispatched (parked, durably, at
@@ -423,6 +424,7 @@ export async function startFeature(
   readiness: FeatureReadinessOptions = {},
   humanApproval = false,
   autoResolveEscalations = false,
+  agentSlaOverride: string | null = null,
 ): Promise<StartFeatureResult> {
   // Intake-time readiness gate (issue #295): the probes the run must satisfy before it implements,
   // and the bound its preflight escalation timers fire off. Both are load-bearing together —
@@ -487,6 +489,13 @@ export async function startFeature(
     };
   }
   const base = normalizeBaseBranch(baseBranch);
+  // Per-run agent SLA (issue #1160): explicit > issue size label > global default, resolved through the
+  // ONE resolver. Validated BEFORE any write so an invalid/over-cap request never leaves a half-started
+  // row. The label read is best-effort (no labels ⇒ the default), like the title fetch below.
+  const agentSla = resolveAgentSla({
+    explicit: agentSlaOverride,
+    labels: agentSlaOverride ? [] : await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
+  });
   const ts = now();
   // Human-readable identity for the feature grids (issue #248): fetch the issue title best-effort
   // and coalesce to the `owner/repo#N` key so `feature_runs.title` is ALWAYS non-blank (see the
@@ -616,7 +625,10 @@ export async function startFeature(
     // Agent-task liveness SLA (issue #849): bounds the implement-cell's external agent task
     // (`implement-task`) — its interrupting timer boundary evaluates `=agentSlaTimeout` at timer
     // creation, so a hung or looping implementation agent escalates instead of parking forever.
-    agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    // Per-run override (issue #1160): the resolved budget (explicit > size label > default); its source
+    // is persisted on `run_agent_sla` (shown on the feature page, named in the SLA escalation).
+    agentSlaTimeout: agentSla.timeout,
+    agentSlaSource: agentSla.source,
     // Base branch (ADR 0003): the branch the agent branches off and opens its PR against. The
     // brief rides `appendPrompt` in the implement task, exactly like the epic implementer.
     baseBranch: base,
@@ -659,6 +671,7 @@ export async function startFeature(
     // that would degrade the agent to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
+  await recordRunAgentSla(data, parsed.planKey, agentSla);
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded });
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {

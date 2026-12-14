@@ -14,8 +14,8 @@
 // The guard now reads the terminal-folded `ack_open`, never the base `status`.
 
 import { acknowledgeVia } from "../app/acknowledge.ts";
+import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
-import { featureReadModel } from "../app/featureReadModel.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
@@ -29,15 +29,5 @@ export default defineOperation("acknowledgeDone", async ({ body }, app) => {
   const featureKey = pickKey(body, "featureKey");
   if (!featureKey) return { status: 400, body: { ok: false, error: "featureKey is required" } };
 
-  return acknowledgeVia(
-    app,
-    {
-      view: featureReadModel.decl.name,
-      baseTable: "feature_runs",
-      keyColumn: "feature_key",
-      label: "feature run",
-      notDismissableError: "feature run is not terminal",
-    },
-    featureKey,
-  );
+  return acknowledgeVia(app, ACK_SURFACES.feature, featureKey);
 });

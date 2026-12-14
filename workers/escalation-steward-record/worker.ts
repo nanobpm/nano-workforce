@@ -87,6 +87,7 @@ export const SELECTED_VALUE_KEYS = [
   "decision",
   "directive",
   "mergeDecision",
+  "reviewDecision",
 ] as const;
 
 /** Escalation-form FREE-TEXT field keys (`textarea`/`textfield`) whose value is prose, not a discrete

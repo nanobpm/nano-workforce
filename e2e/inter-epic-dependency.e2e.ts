@@ -6,12 +6,12 @@
 //
 //   • S5 P1 — HOLDS WAVE 0: a dependent whose producer never publishes parks at the preflight and
 //     NEVER reaches `ensure-base-branch` (the head of the fan-out). The gate is a true barrier.
-//   • S5 P3 — ESCALATES, then DOESN'T WEDGE: the never-green probe opens exactly one
-//     `readiness-escalation-pf` user task; an operator who acknowledges it releases the gate onward
-//     to the fan-out head — the stall is surfaced and recoverable, not a silent dead end.
-//   • S5 P7 — NEVER HANGS FOREVER: with NO human acting, the escalation's bounded SLA timer
-//     (`be_pf_sla`) fires and auto-abandons the gate onward — a removed/never-finishing producer can
-//     never strand the dependent indefinitely.
+//   • S5 P3 — PARKS, then RELEASES (issue #1147): the never-green probe opens NO escalation across
+//     repeated probe bounds (each bound runs one last empirical probe, then re-parks); once the
+//     producer publishes, the next poll goes green and releases the gate onward to the fan-out head.
+//   • S5 P7 — NEVER DISPATCHES UNREADY (pi:773674 regression): with NO human acting, well past every
+//     bound (the old escalation SLA included), the dependent is STILL held — no timer can turn an
+//     unmet gate into a fan-out.
 //
 // We assert on the cumulative taken sequence flows (the WASM engine folds completed variables away),
 // exactly like the sibling plan-fanout e2es.
@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
+import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -76,8 +77,8 @@ function planVars(overrides: Record<string, unknown>): Record<string, unknown> {
 
 // A never-green probe: `false` is never ready. The worker's local poll budget is the seeded
 // `probeTimeout` (in real time), so a SHORT `probeTimeout` (PT2S below) makes the worker exhaust its
-// budget quickly and settle NOT-ready — the gateway's default `pf_escalate` arm then fires, parking
-// the gate on the escalation user task (P1/P3) until either a human or the SLA timer (P7) resolves it.
+// budget quickly and settle NOT-ready — the gateway's default `pf_repark` arm then re-enters the probe
+// loop, keeping the gate parked (issue #1147) until the probe goes green.
 function redProbe(): Record<string, unknown> {
   return { kind: "command", target: "false", poll: { everyMs: 5, backoff: "fixed" } };
 }
@@ -144,59 +145,61 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
         "the gate HOLDS wave 0 — a parked dependent never reaches the fan-out head",
       );
       await app.advanceTime(2_100);
-      // The token is parked on the escalation user task after the engine-owned timeout, not lost.
-      const tasks = (await app.engine.searchUserTasks({ processInstanceKey })).filter(
-        (t) => t.elementId === "readiness-escalation-pf",
+      await app.settle();
+      // Past the probe bound the token re-parks in the probe loop — no escalation task (issue #1147).
+      const tasks = await app.engine.searchUserTasks({ processInstanceKey });
+      assert.equal(tasks.length, 0, "the held gate parks without escalating");
+      assert.ok(takenFlows(app).includes("pf_gw->preflight-probe-loop"), "a not-ready bound re-parks into the probe loop");
+      assert.ok(
+        !takenFlows(app).includes("readiness-preflight->ensure-base-branch"),
+        "still held after the probe bound",
       );
-      assert.equal(tasks.length, 1, "the held gate surfaces as exactly one escalation task, not a silent stall");
     } finally {
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });
     }
   });
 
-  // ── S5 P3 — it ESCALATES, and an operator ack un-wedges it ───────────────────────────────────────
-  test("S5 P3: the never-green gate escalates exactly once, and acknowledging it releases the fan-out (no wedge)", async () => {
+  // ── S5 P3 — it PARKS without escalating, and releases once the producer publishes ─────────────────
+  test("S5 P3: the never-green gate parks without escalating across bounds, and releases the fan-out once the producer publishes", async () => {
+    let published = false;
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: published ? 0 : 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("inter-epic S5 P3: unexpected HTTP probe")),
+    });
     const { app, dbDir } = await boot();
     try {
       const { processInstanceKey } = await app.engine.createInstance({
         processDefinitionId: "plan-fanout",
         variables: planVars({
-          readinessProbes: [redProbe()],
+          readinessProbes: [{ kind: "command", target: "producer-published", poll: { everyMs: 5, backoff: "fixed" } }],
           probeTimeout: "PT2S",
           probePollEvery: "PT1S",
           gateKey: "preflight:owner/repo#2",
         }),
       });
       await app.settle();
-      await app.advanceTime(2_100);
-
-      const escalations = (await app.engine.searchUserTasks({ processInstanceKey })).filter(
-        (t) => t.elementId === "readiness-escalation-pf",
-      );
-      assert.equal(escalations.length, 1, "a never-publishing producer escalates exactly once (bounded, not a storm)");
-
-      // An operator acknowledges the stall — the gate must NOT wedge: it proceeds onward to the fan-out.
-      await app.engine.completeUserTask(escalations[0].userTaskKey, { resolution: "acknowledge" });
+      for (let i = 0; i < 6; i++) await app.advanceTime(1_100);
       await app.settle();
+      assert.equal((await app.engine.searchUserTasks({ processInstanceKey })).length, 0, "no escalation across repeated bounds");
+      assert.ok(!takenFlows(app).includes("readiness-preflight->ensure-base-branch"), "held while the producer is unpublished");
 
+      published = true;
+      await app.advanceTime(1_100);
+      await app.advanceTime(1_100);
+      await app.settle();
       const flows = takenFlows(app);
-      assert.ok(
-        flows.includes("readiness-escalation-pf->pf_gw_res") && flows.includes("pf_gw_res->pf_end"),
-        `acknowledging routes through the resolution gateway to settle the gate (flows: ${flows.join(", ")})`,
-      );
-      assert.ok(
-        flows.includes("readiness-preflight->ensure-base-branch"),
-        "an acknowledged gate is NOT wedged — it releases onward to the fan-out head",
-      );
+      assert.ok(flows.includes("pf_gw->pf_end"), `the gate releases green once the producer publishes (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("readiness-preflight->ensure-base-branch"), "the released gate proceeds to the fan-out head");
     } finally {
       await app.stop();
+      __setProbeExecForTest(previousExec);
       rmSync(dbDir, { recursive: true, force: true });
     }
   });
 
-  // ── S5 P7 — the SLA timer means it NEVER hangs forever, even with no human ────────────────────────
-  test("S5 P7: with no operator acting, the escalation's bounded SLA auto-abandons onward — the gate never hangs forever", async () => {
+  // ── S5 P7 — no timer turns an unmet gate into a fan-out (pi:773674 regression) ────────────────────
+  test("S5 P7: with no operator acting, well past every bound (incl. the old escalation SLA), the unmet gate still holds", async () => {
     const { app, dbDir } = await boot();
     try {
       const { processInstanceKey } = await app.engine.createInstance({
@@ -204,35 +207,21 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
         variables: planVars({
           readinessProbes: [redProbe()],
           probeTimeout: "PT2S",
+          probePollEvery: "PT1M",
           escalationSlaTimeout: "PT1H",
           gateKey: "preflight:owner/repo#2",
         }),
       });
       await app.settle();
-      await app.advanceTime(2_100);
-
-      // Parked on the escalation, no human acts. Before the SLA it has NOT proceeded.
-      const before = takenFlows(app);
-      assert.ok(!before.includes("be_pf_sla->pf_end"), "the SLA has not yet fired");
-      assert.ok(
-        !before.includes("readiness-preflight->ensure-base-branch"),
-        "the gate is still held before the SLA elapses",
-      );
-
-      // Advancing past the escalation SLA is the ONLY thing that ends the unattended wait — proving the
-      // bound is engine-owned. It auto-abandons the gate ONWARD (never strands the dependent forever).
-      await app.advanceTime(61 * 60 * 1000);
+      for (let i = 0; i < 70; i++) await app.advanceTime(61_000);
       await app.settle();
 
       const after = takenFlows(app);
       assert.ok(
-        after.includes("be_pf_sla->pf_end"),
-        `the bounded SLA timer fires and settles the held gate (flows: ${after.join(", ")})`,
+        !after.includes("readiness-preflight->ensure-base-branch") && !after.includes("pf_gw->pf_end"),
+        `an unmet gate never releases, however long it waits (flows: ${after.join(", ")})`,
       );
-      assert.ok(
-        after.includes("readiness-preflight->ensure-base-branch"),
-        "the auto-abandoned gate releases onward — the dependent is never stranded indefinitely",
-      );
+      assert.equal((await app.engine.searchUserTasks({ processInstanceKey })).length, 0, "and it never escalates");
     } finally {
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });

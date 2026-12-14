@@ -22,9 +22,11 @@
 // and THROWS on invalid input — the worker task fails into an engine incident, never a silent
 // blank-variable run.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { parseAgentSlaOverride, resolveRunAgentSla } from "./agentSla.ts";
 import { type StartFeatureResult, startFeature } from "./feature.ts";
 import { resolveFeatureFlags } from "./featureFlags.ts";
-import { type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
+import { fetchIssueLabels } from "./github.ts";
 import { admitPlan, parseIssue, startPlan } from "./plan.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "./service.ts";
 
@@ -88,15 +90,19 @@ export async function admitFeatureTool(
   });
   const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
   const customInstructions = optionalString(variables, "customInstructions", tool);
+  // Per-run agent SLA (issue #1160): validated by the ONE parser; an invalid/over-cap value throws (→ incident).
+  const agentSlaTimeout = parseAgentSlaOverride(variables.agentSlaTimeout);
   const allowSharedBase = optionalBool(variables, "allowSharedBase", tool) === true;
   const confirmDefaultBase = optionalBool(variables, "confirmDefaultBase", tool) === true;
   // The intake readiness gate desugars `blockedOn` (+ `consumerPackage`) exactly as the API door
   // does; a malformed gate throws here (→ incident) rather than wedging the preflight at runtime.
+  // Issue #1147: the issue's own `Depends on #N` lines join the gate through the SAME shared admission
+  // step the HTTP door uses, so an MCP start parks on them too.
+  const token = process.env.GITHUB_TOKEN ?? "";
   const readiness: FeatureReadiness = parseFeatureReadiness({
-    blockedOn: optionalStringList(variables, "blockedOn", tool),
+    blockedOn: await blockedOnWithIssueDependencies(optionalStringList(variables, "blockedOn", tool), parsed, token),
     consumerPackage: variables.consumerPackage,
   });
-  const token = process.env.GITHUB_TOKEN ?? "";
   const normalizedBase = await admitPlan(data, parsed.repo, baseBranch, token, {
     allowSharedBase,
     confirmDefaultBase,
@@ -112,6 +118,7 @@ export async function admitFeatureTool(
     { probes: readiness.probes, probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery },
     humanApproval,
     autoResolveEscalations,
+    agentSlaTimeout,
   );
   assertFeatureDispatched(result);
 }
@@ -171,6 +178,9 @@ export async function admitConvergenceTool(
   const autoMerge = optionalBool(variables, "autoMerge", tool);
   const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
   const customInstructions = optionalString(variables, "customInstructions", tool);
+  // Same explicit > size-label resolution as the HTTP door (issue #1160); invalid → throws (incident).
+  const agentSla = await resolveRunAgentSla(variables.agentSlaTimeout, () =>
+    fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
   await submitPr(
     data,
     engine,
@@ -185,6 +195,7 @@ export async function admitConvergenceTool(
     null,
     null,
     customInstructions,
+    agentSla,
   );
 }
 

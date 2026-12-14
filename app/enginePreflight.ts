@@ -30,10 +30,13 @@ export interface EngineAddress {
 /**
  * Canonical engine REST address resolution — the single source of truth.
  *
- * Precedence: an explicit `CAMUNDA_REST_ADDRESS` (already the `/v2` REST
- * address) wins; otherwise the address is derived from `NANOBPMN_BASE_URL`
- * (+ `/v2`), defaulting the base to `http://localhost:8080`. Trailing slashes
- * are stripped from both inputs.
+ * Precedence (issue #1197):
+ *   1. an explicit `CAMUNDA_REST_ADDRESS` (already the `/v2` REST address);
+ *   2. `NANOBPMN_BASE_URL` (+ `/v2`) from the process env;
+ *   3. the HOSTING engine's address, injected by the console when it launches the app —
+ *      the first entry of `NANOBPMN_NODES`, else `http://localhost:${PORT}`;
+ *   4. the default `http://localhost:8080`.
+ * Trailing slashes are stripped from every input.
  *
  * `read` is injectable so the resolution is testable without mutating
  * `process.env`; it defaults to the app's `envVar` (ADR 0004) accessor.
@@ -41,15 +44,24 @@ export interface EngineAddress {
 export function resolveEngineAddress(
   read: (name: string) => string | null = envVar,
 ): EngineAddress {
-  const explicit = read("CAMUNDA_REST_ADDRESS")?.replace(/\/+$/, "");
+  const explicit = read("CAMUNDA_REST_ADDRESS")?.trim().replace(/\/+$/, "");
   if (explicit) return { restAddress: explicit, source: "CAMUNDA_REST_ADDRESS" };
-  const base = read("NANOBPMN_BASE_URL");
-  const normalized = (base ?? "http://localhost:8080").replace(/\/+$/, "");
-  return {
-    restAddress: `${normalized}/v2`,
-    source: base ? "NANOBPMN_BASE_URL" : "default (http://localhost:8080)",
-  };
+  const base = read("NANOBPMN_BASE_URL")?.trim().replace(/\/+$/, "");
+  if (base) return { restAddress: `${base}/v2`, source: "NANOBPMN_BASE_URL" };
+  const node = read("NANOBPMN_NODES")
+    ?.split(",")
+    .map((n) => n.trim().replace(/\/+$/, ""))
+    .find((n) => n !== "");
+  if (node) return { restAddress: `${node}/v2`, source: "NANOBPMN_NODES (hosting engine)" };
+  const port = read("PORT")?.trim();
+  if (port && /^\d+$/.test(port)) {
+    return { restAddress: `http://localhost:${port}/v2`, source: "PORT (hosting engine)" };
+  }
+  return { restAddress: `${DEFAULT_ENGINE_BASE_URL}/v2`, source: `default (${DEFAULT_ENGINE_BASE_URL})` };
 }
+
+/** The engine base used when nothing — explicit or injected by the hosting engine — names one. */
+export const DEFAULT_ENGINE_BASE_URL = "http://localhost:8080";
 
 /**
  * The subset of a `/v2/topology` body we read. A nanobpmn gateway advertises a

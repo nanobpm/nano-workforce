@@ -1452,7 +1452,7 @@ test("an escalation parks on the native user task; answering it reconciles then 
   const engine = await boot({ responses: { "senior:rebase": { status: "blocked" } } });
   await driveToRebase(engine);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
-  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "rebased manually, retry" });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
     .hasActiveElement("wait-mergeable")
@@ -1683,4 +1683,141 @@ test("a land-time deps-pending result re-parks at the bounded dependency wait (#
     .hasNoIncident()
     .hasCompletedElements("attempt-merge")
     .hasActiveElements("wait-deps", "wait-deps-timeout");
+});
+
+// ---------------------------------------------------------------------------
+// Operator answers to conflict escalations reach the rebase agent (#1213)
+// ---------------------------------------------------------------------------
+
+/** Drive a conflict into a budget-exhausted escalation (rebaseRound already at rebaseMax). */
+async function bootExhaustedConflictEscalation(responses: Record<string, Responder | null> = {}): Promise<WasmEngineClient> {
+  const engine = await boot({ vars: { rebaseRound: 2, rebaseMax: 2 }, responses });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assert(!completedElementIds(engine).has("rebase"), "precondition: budget exhaustion escalated without an agent run");
+  return engine;
+}
+
+test("an instructed answer to a budget-exhausted conflict escalation runs the rebase agent with the instructions (#1213)", async () => {
+  const rebaseJobs: Record<string, unknown>[] = [];
+  let fixRuns = 0;
+  const engine = await bootExhaustedConflictEscalation({
+    "senior:rebase": (job) => {
+      rebaseJobs.push(job.variables);
+      return { status: "rebased" };
+    },
+    "senior:fix-ci": () => {
+      fixRuns++;
+      return { status: "fixed" };
+    },
+  });
+  const answer = "keep main's retry() API, drop this PR's rename";
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer });
+  assertEquals(rebaseJobs.length, 1, "the operator's answer must dispatch exactly one rebase round");
+  assertEquals(fixRuns, 0, "a conflict answer must not route to the CI-fix agent");
+  assertStringIncludes(String(rebaseJobs[0].appendPrompt), "## Operator resolution instructions (merge escalation answer)");
+  assertStringIncludes(String(rebaseJobs[0].appendPrompt), answer);
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("wait-mergeable")
+    .hasCompletedElements("record-merge-answer", "rebase", "arm-merge")
+    // The operator-directed round got a fresh budget: reset to 0, then this round counted.
+    .hasVariable("rebaseRound", 1);
+  assertEquals(instanceVars(engine).mergeRebaseInstructions ?? null, null, "instructions are one-shot");
+});
+
+test("a `fix:`-prefixed answer to a conflict escalation still routes to the rebase agent (#1213)", async () => {
+  const rebaseJobs: Record<string, unknown>[] = [];
+  let fixRuns = 0;
+  const engine = await bootExhaustedConflictEscalation({
+    "senior:rebase": (job) => {
+      rebaseJobs.push(job.variables);
+      return { status: "rebased" };
+    },
+    "senior:fix-ci": () => {
+      fixRuns++;
+      return { status: "fixed" };
+    },
+  });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: take both sides of the list" });
+  assertEquals(rebaseJobs.length, 1);
+  assertEquals(fixRuns, 0);
+  assertStringIncludes(String(rebaseJobs[0].appendPrompt), "take both sides of the list");
+});
+
+for (const answer of ["retry", "Accept", "retry."]) {
+  test(`a bare ${JSON.stringify(answer)} answer to a conflict escalation keeps today's re-arm (#1213)`, async () => {
+    let rebaseRuns = 0;
+    const engine = await bootExhaustedConflictEscalation({
+      "senior:rebase": () => {
+        rebaseRuns++;
+        return { status: "rebased" };
+      },
+    });
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer });
+    assertEquals(rebaseRuns, 0);
+    assertThatInstance(engine, byProcessId("merge-loop"))
+      .isActive()
+      .hasActiveElement("wait-mergeable")
+      .hasCompletedElements("record-merge-answer", "arm-merge")
+      .hasVariable("rebaseRound", 2);
+  });
+}
+
+test("operator rebase instructions do not leak into a later automatic rebase (#1213)", async () => {
+  const rebaseJobs: Record<string, unknown>[] = [];
+  const engine = await bootExhaustedConflictEscalation({
+    "senior:rebase": (job) => {
+      rebaseJobs.push(job.variables);
+      return { status: "rebased" };
+    },
+  });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "keep main's API" });
+  // The PR conflicts again: a later automatic round (budget 1 < 2) must not replay the answer.
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
+  assertEquals(rebaseJobs.length, 2);
+  assert(!String(rebaseJobs[1].appendPrompt).includes("keep main's API"), "stale operator instructions replayed");
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("rebaseRound", 2);
+});
+
+test("an agent-blocked rebase escalation answered with instructions re-runs the rebase with them (#1213)", async () => {
+  const rebaseJobs: Record<string, unknown>[] = [];
+  const engine = await boot({
+    responses: {
+      "senior:rebase": (job) => {
+        rebaseJobs.push(job.variables);
+        return rebaseJobs.length === 1 ? { status: "blocked", question: "which retry() wins?" } : { status: "rebased" };
+      },
+    },
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "main's retry() wins" });
+  assertEquals(rebaseJobs.length, 2);
+  assertStringIncludes(String(rebaseJobs[1].appendPrompt), "main's retry() wins");
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("wait-mergeable")
+    .hasCompletedElements("merge-esc-attempt", "record-merge-answer", "arm-merge")
+    .hasVariable("rebaseRound", 1);
+});
+
+test("a `fix:` answer to a CI-blocked escalation still routes to fix-ci with a fresh budget (#1213 regression)", async () => {
+  const fixJobs: Record<string, unknown>[] = [];
+  const engine = await boot({
+    vars: { ciFixMax: 0 },
+    responses: {
+      "senior:fix-ci": (job) => {
+        fixJobs.push(job.variables);
+        return { status: "fixed" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "blocked", failingChecks: 1, failingChecksList: "build" } });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: bump the node version" });
+  assertEquals(fixJobs.length, 1);
+  assertStringIncludes(String(fixJobs[0].appendPrompt), "fix: bump the node version");
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
 });

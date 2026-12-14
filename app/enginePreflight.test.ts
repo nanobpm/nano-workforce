@@ -124,3 +124,45 @@ test("announceEngine warns (does not throw) when the engine is unreachable", asy
   });
   assert(warn.some((l) => l.includes("could not reach") && l.includes("ECONNREFUSED")), "warns with the reason");
 });
+
+// Issue #1197: the address must follow the hosting engine when nothing explicit is set.
+test("resolveEngineAddress follows the hosting engine's NANOBPMN_NODES when no explicit address", () => {
+  const addr = resolveEngineAddress(reader({ NANOBPMN_NODES: " http://127.0.0.1:18080/ ,http://other:1", PORT: "9" }));
+  assertEquals(addr, { restAddress: "http://127.0.0.1:18080/v2", source: "NANOBPMN_NODES (hosting engine)" });
+});
+
+test("resolveEngineAddress falls back to the hosting engine's PORT", () => {
+  const addr = resolveEngineAddress(reader({ PORT: "18080" }));
+  assertEquals(addr, { restAddress: "http://localhost:18080/v2", source: "PORT (hosting engine)" });
+  assertEquals(resolveEngineAddress(reader({ PORT: "not-a-port" })).source, "default (http://localhost:8080)");
+});
+
+test("an explicit address still wins over the hosting engine's injected address", () => {
+  const injected = { NANOBPMN_NODES: "http://127.0.0.1:18080", PORT: "18080" };
+  assertEquals(
+    resolveEngineAddress(reader({ ...injected, NANOBPMN_BASE_URL: "http://pinned:7000" })).restAddress,
+    "http://pinned:7000/v2",
+  );
+  assertEquals(
+    resolveEngineAddress(reader({ ...injected, NANOBPMN_BASE_URL: "http://pinned:7000", CAMUNDA_REST_ADDRESS: "http://x:1/v2" }))
+      .restAddress,
+    "http://x:1/v2",
+  );
+});
+
+test("an app launched by an engine on a non-default port reaches that engine", async () => {
+  const { createServer } = await import("node:http");
+  const server = createServer((req, res) => {
+    res.end(JSON.stringify({ path: req.url }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("no port");
+    const { restAddress } = resolveEngineAddress(reader({ PORT: String(address.port) }));
+    const body: unknown = await (await fetch(`${restAddress}/topology`)).json();
+    assertEquals(body, { path: "/v2/topology" });
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});

@@ -84,6 +84,8 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `maxRounds` | integer | round cap before escalating (1–100; default `NANO_PR_MAX_ROUNDS`, 20). |
 | `dependsOn` | string[] | `prKey`s that must land before this one merges. |
 | `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Default `false`. |
+| `autoAcceptAfterRounds` | integer | OPT-IN auto-accept of residual "Needs a closer look" findings after N rounds (§3, *Auto-accept residual findings*). 0–100; `0` = off; omitted = the repo default. Also accepted by the feature start door. |
+| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > default). A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
@@ -215,6 +217,27 @@ Every resolution and abstention is recorded for review in **Auto-resolutions** (
 pending count). Read with `listAutoResolutions` (`GET __BASE__/auto-resolutions`), review with
 `reviewAutoResolution` (`{ id, action: "dismiss" | "intervene", note? }`).
 
+### Auto-accept residual review findings after N rounds (opt-in)
+
+A convergence run often goes through several rounds of 🔵 "Needs a closer look" Copilot verdicts,
+each parked on a human assessment. With `autoAcceptAfterRounds: N` on the convergence or feature
+start door (`nwf start --autoAcceptAfterRounds=N`), or the repo default `"autoAcceptAfterRounds": N`
+in the repo's `merge-protocol` descriptor (the per-run value wins; `0` turns it off for one run),
+once the PR has had N rounds such a verdict no longer escalates. The converge-gate instead:
+
+1. files a follow-up issue in the PR's repo quoting the residual findings verbatim and the head sha;
+2. posts `nano-assessment: accept <sha7>` on the PR, linking the follow-up;
+3. continues to merge (the merge stage honours the recorded acceptance for that head);
+4. dispatches the follow-up as a feature run only **after** the PR has merged.
+
+A classifier step still escalates (never auto-accepts) when the findings mention a **security**
+concern (leak, credential, injection, auth bypass, …), a **replica-divergence or determinism** risk,
+when the head has a **failing (or unreadable) required check**, or when the findings match a term
+the run's issue explicitly scopes in with a line-start `nano-scope-in: <term>` (issue body or a
+trusted comment). Every decision — accept or escalate, with its category and reason — is recorded
+per PR head in `auto_accept_decisions`, and an escalation's question names the category. Off by
+default.
+
 ### The friction sweep (opt-in)
 
 The friction sweep reviews what agents did since the last sweep and files deduplicated,
@@ -228,6 +251,31 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   owned by the singleton `friction_sweep_lock` lease (`NANO_FRICTION_LEASE_MS`, default 6h), so an
   overlapping instance records itself as `skipped`, and an expired or orphaned lease is taken over.
 - **Turn it off** by unsetting `NANO_FRICTION_REPO`; no new sweep starts.
+
+### Open intermittent-test issues (the hourly sweep)
+
+The operator's hourly stalled-PR sweep should also list the open `intermittent-test` issues of every
+watched repo (count per repo, each issue's age and link), so an intermittently failing test is never
+forgotten (issue #1182, hub nanobpm/nano-bpm#2531).
+
+- **Configure** `NANO_WORKFORCE_WATCHED_REPOS=<owner>/<name>,<owner>/<name>` (comma-separated; unset
+  or empty = no repos). The poller refreshes each repo's open `intermittent-test` issues through the
+  app's GitHub transport (`gh`, or `GITHUB_TOKEN`), all pages, into a 10-minute cache.
+- **Read** it in the sweep:
+
+  ```bash
+  curl -s -H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET" "$NWF/app/api/intermittent-tests" \
+    | jq -r '.items[] | "\(.repo): \(.count // "LOOKUP FAILED")\(if .stale then " (STALE)" else "" end)\(if .error then " — refresh error: \(.error)" else "" end)",
+                        (.issues[] | "  #\(.number) \(.ageDays)d \(.title) \(.url)")'
+  ```
+
+  (or `d8ctl nwf intermittent-tests`, once a release with this endpoint is deployed and d8ctl has
+  refreshed its spec). Each item carries `repo`, `count`, `issues[]` (`number`,
+  `title`, `url`, `labels`, `createdAt`, `ageDays`, `lastSeenRun` — the last Actions run link the
+  watcher recorded in the issue, else null), `fetchedAt`, `stale` and `error`.
+- **Failures are reported, never a silent zero.** A repo whose lookup failed with no earlier data
+  has `count: null` and an `error`. When earlier data exists (e.g. a GitHub rate limit), the endpoint
+  returns it with `stale: true` and the `error` — it never answers 500. Report both in the sweep.
 
 ---
 

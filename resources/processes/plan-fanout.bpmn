@@ -212,6 +212,7 @@
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>pf_toProbe</bpmn:incoming>
+        <bpmn:incoming>pf_repark</bpmn:incoming>
         <bpmn:outgoing>pf_probed</bpmn:outgoing>
         <bpmn:startEvent id="pf_loop_start" name="Start probe loop">
           <bpmn:outgoing>pf_loop_toProbe</bpmn:outgoing>
@@ -271,51 +272,22 @@
         <bpmn:incoming>pf_probeTimedOut</bpmn:incoming>
         <bpmn:outgoing>pf_lastAttemptDone</bpmn:outgoing>
       </bpmn:serviceTask>
-      <bpmn:exclusiveGateway id="pf_gw" name="capability ready?" default="pf_escalate">
+      <bpmn:exclusiveGateway id="pf_gw" name="capability ready?" default="pf_repark">
         <bpmn:incoming>pf_probed</bpmn:incoming>
         <bpmn:outgoing>pf_ready</bpmn:outgoing>
-        <bpmn:outgoing>pf_escalate</bpmn:outgoing>
-      </bpmn:exclusiveGateway>
-      <bpmn:userTask id="readiness-escalation-pf" name="Producer capability stalled (human)">
-        <bpmn:extensionElements>
-          <zeebe:formDefinition formId="readiness-escalation" />
-          <zeebe:userTask />
-          <zeebe:assignmentDefinition candidateGroups="operators" />
-        </bpmn:extensionElements>
-        <bpmn:incoming>pf_escalate</bpmn:incoming>
-        <bpmn:outgoing>pf_toResolution</bpmn:outgoing>
-      </bpmn:userTask>
-      <bpmn:boundaryEvent id="be_pf_sla" name="SLA elapsed" attachedToRef="readiness-escalation-pf">
-        <bpmn:outgoing>pf_sla</bpmn:outgoing>
-        <bpmn:timerEventDefinition id="ted_pf_sla">
-          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=escalationSlaTimeout</bpmn:timeDuration>
-        </bpmn:timerEventDefinition>
-      </bpmn:boundaryEvent>
-      <bpmn:exclusiveGateway id="pf_gw_res" name="resolution?" default="pf_proceed">
-        <bpmn:incoming>pf_toResolution</bpmn:incoming>
-        <bpmn:outgoing>pf_proceed</bpmn:outgoing>
-        <bpmn:outgoing>pf_abandon</bpmn:outgoing>
+        <bpmn:outgoing>pf_repark</bpmn:outgoing>
       </bpmn:exclusiveGateway>
       <bpmn:endEvent id="pf_end" name="Capability settled">
         <bpmn:incoming>pf_ready</bpmn:incoming>
-        <bpmn:incoming>pf_proceed</bpmn:incoming>
-        <bpmn:incoming>pf_abandon</bpmn:incoming>
-        <bpmn:incoming>pf_sla</bpmn:incoming>
       </bpmn:endEvent>
       <bpmn:sequenceFlow id="pf_toProbe" sourceRef="pf_start" targetRef="preflight-probe-loop" />
       <bpmn:sequenceFlow id="pf_probed" sourceRef="preflight-probe-loop" targetRef="pf_gw" />
       <bpmn:sequenceFlow id="pf_ready" name="ready" sourceRef="pf_gw" targetRef="pf_end">
         <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression>
       </bpmn:sequenceFlow>
-      <bpmn:sequenceFlow id="pf_escalate" name="stalled" sourceRef="pf_gw" targetRef="readiness-escalation-pf" />
+      <bpmn:sequenceFlow id="pf_repark" name="still not ready: keep parked" sourceRef="pf_gw" targetRef="preflight-probe-loop" />
       <bpmn:sequenceFlow id="pf_probeTimedOut" name="timed out" sourceRef="be_pf_probe_timeout" targetRef="preflight-probe-last-attempt" />
       <bpmn:sequenceFlow id="pf_lastAttemptDone" sourceRef="preflight-probe-last-attempt" targetRef="pf_gw" />
-      <bpmn:sequenceFlow id="pf_toResolution" sourceRef="readiness-escalation-pf" targetRef="pf_gw_res" />
-      <bpmn:sequenceFlow id="pf_proceed" name="acknowledge" sourceRef="pf_gw_res" targetRef="pf_end" />
-      <bpmn:sequenceFlow id="pf_abandon" name="abandon" sourceRef="pf_gw_res" targetRef="pf_end">
-        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=resolution = "abandon"</bpmn:conditionExpression>
-      </bpmn:sequenceFlow>
-      <bpmn:sequenceFlow id="pf_sla" name="SLA auto-abandon" sourceRef="be_pf_sla" targetRef="pf_end" />
     </bpmn:subProcess>
     <bpmn:serviceTask id="ensure-base-branch" name="Ensure base branch">
       <bpmn:extensionElements>
@@ -1424,34 +1396,19 @@
       <bpmndi:BPMNShape id="BPMNShape_pf_gw" bpmnElement="pf_gw" isMarkerVisible="true">
         <dc:Bounds x="616" y="95" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="604" y="62" width="74" height="28" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_readiness-escalation-pf" bpmnElement="readiness-escalation-pf">
-        <dc:Bounds x="766" y="80" width="100" height="80" />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_pf_gw_res" bpmnElement="pf_gw_res" isMarkerVisible="true">
-        <dc:Bounds x="966" y="95" width="50" height="50" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="951" y="76" width="81" height="14" />
+          <dc:Bounds x="544" y="150" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_end" bpmnElement="pf_end">
-        <dc:Bounds x="1116" y="102" width="36" height="36" />
+        <dc:Bounds x="766" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1096" y="69" width="76" height="28" />
+          <dc:Bounds x="746" y="143" width="76" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_pf_probe_timeout" bpmnElement="be_pf_probe_timeout">
         <dc:Bounds x="248" y="142" width="36" height="36" />
         <bpmndi:BPMNLabel>
           <dc:Bounds x="165" y="183" width="83" height="28" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_be_pf_sla" bpmnElement="be_pf_sla">
-        <dc:Bounds x="798" y="142" width="36" height="36" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="774" y="223" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_toProbe" bpmnElement="pf_toProbe">
@@ -1462,44 +1419,17 @@
         <di:waypoint x="316" y="120" />
         <di:waypoint x="616" y="120" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_escalate" bpmnElement="pf_escalate">
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_ready" bpmnElement="pf_ready">
         <di:waypoint x="666" y="120" />
         <di:waypoint x="766" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="690" y="98" width="53" height="14" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_toResolution" bpmnElement="pf_toResolution">
-        <di:waypoint x="866" y="120" />
-        <di:waypoint x="966" y="120" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_proceed" bpmnElement="pf_proceed">
-        <di:waypoint x="1016" y="120" />
-        <di:waypoint x="1116" y="120" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="1024" y="128" width="84" height="14" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_ready" bpmnElement="pf_ready">
-        <di:waypoint x="641" y="145" />
-        <di:waypoint x="641" y="200" />
-        <di:waypoint x="1134" y="200" />
-        <di:waypoint x="1134" y="138" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="868" y="178" width="39" height="14" />
+          <dc:Bounds x="697" y="98" width="39" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_lastAttemptDone" bpmnElement="pf_lastAttemptDone">
-        <di:waypoint x="466" y="240" />
-        <di:waypoint x="466" y="120" />
-        <di:waypoint x="616" y="120" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_abandon" bpmnElement="pf_abandon">
-        <di:waypoint x="1016" y="120" />
-        <di:waypoint x="1116" y="120" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="1040" y="158" width="53" height="14" />
-        </bpmndi:BPMNLabel>
+        <di:waypoint x="516" y="280" />
+        <di:waypoint x="641" y="280" />
+        <di:waypoint x="641" y="145" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_probeTimedOut" bpmnElement="pf_probeTimedOut">
         <di:waypoint x="266" y="178" />
@@ -1509,13 +1439,13 @@
           <dc:Bounds x="271" y="222" width="67" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_sla" bpmnElement="pf_sla">
-        <di:waypoint x="816" y="178" />
-        <di:waypoint x="816" y="198" />
-        <di:waypoint x="1134" y="198" />
-        <di:waypoint x="1134" y="138" />
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_repark" bpmnElement="pf_repark">
+        <di:waypoint x="641" y="95" />
+        <di:waypoint x="641" y="60" />
+        <di:waypoint x="266" y="60" />
+        <di:waypoint x="266" y="80" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="931" y="165" width="88" height="28" />
+          <dc:Bounds x="415" y="13" width="78" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>

@@ -15,8 +15,8 @@
 // terminal-folded `ack_open`, never the base `status`.
 
 import { acknowledgeVia } from "../app/acknowledge.ts";
+import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
-import { deliveryGraphReadModel } from "../app/deliveryGraphReadModel.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
@@ -30,15 +30,5 @@ export default defineOperation("acknowledgeDeliveryGraph", async ({ body }, app)
   const runKey = pickKey(body, "runKey");
   if (!runKey) return { status: 400, body: { ok: false, error: "runKey is required" } };
 
-  return acknowledgeVia(
-    app,
-    {
-      view: deliveryGraphReadModel.decl.name,
-      baseTable: "delivery_graph_runs",
-      keyColumn: "run_key",
-      label: "delivery-graph run",
-      notDismissableError: "delivery-graph run is not terminal",
-    },
-    runKey,
-  );
+  return acknowledgeVia(app, ACK_SURFACES.deliveryGraph, runKey);
 });

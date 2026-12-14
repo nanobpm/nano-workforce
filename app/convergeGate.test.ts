@@ -609,9 +609,11 @@ async function makeUnderTest(deps: {
   reviewCommitId?: string | null;
   headSha?: string | null;
   readComments?: (repo: string, n: number) => Promise<any[] | null>;
+  autoAccept?: any;
 }) {
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   return makeHandler({
+    autoAccept: deps.autoAccept,
     readComments: deps.readComments,
     readThreads: deps.readThreads,
     readReview: async (repo, n) => {
@@ -628,7 +630,7 @@ test("converge-gate: a clean PR is allowed to converge", async () => {
     readReviewBody: async () => "## Overview\nNo suppressed block.",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: an unresolved thread blocks convergence", async () => {
@@ -673,7 +675,7 @@ test("converge-gate: an acknowledged advisory (resolved ack thread) is allowed",
     readReviewBody: async () => SAMPLE_REVIEW_BODY,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // WIRING regression guard (through makeHandler, not a local re-implementation of the filter): an
@@ -793,7 +795,7 @@ test("converge-gate: a non-string prKey does not throw — resolves from repo/pr
     readReviewBody: async () => "",
   });
   const out = await handler({ variables: { repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: FAILS CLOSED (no throw) when prKey is non-string and repo/prNumber are absent", async () => {
@@ -934,7 +936,7 @@ test("converge-gate #923: a missing review with an UNREADABLE head still fails s
     headSha: null,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Structural guard over the committed BPMN (no engine) ─────────────────────
@@ -1395,7 +1397,7 @@ test("converge-gate #923: a head-current CLEAN review with no findings still con
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Live reconciliation of the frozen review summary (issue #1018) ───────────
@@ -1448,7 +1450,7 @@ test("converge-gate #1018: a head-current 'Changes recommended' review whose fin
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate #1018: the same review with one finding's thread still open blocks", async () => {
@@ -1584,4 +1586,629 @@ test("converge-gate #1037: a trusted nano-assessment accept for THIS head clears
   assertEquals((await run([comment("nano-assessment: accept 1234567")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "NONE")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "MEMBER", "github-actions[bot]")])).convergeBlocked, true);
+});
+
+// ── Opt-in auto-accept after N rounds (issue #1133) ──────────────────────────
+test("converge-gate #1133: an auto-accepted residual verdict converges (the runner gets head + round)", async () => {
+  const seen: any[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+    autoAccept: async (_app: unknown, args: any) => {
+      seen.push(args);
+      return { decision: "accept", category: null, reason: "ok", followUpUrl: "https://github.com/o/r/issues/9" };
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 4 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals([seen[0].head, seen[0].round, seen[0].prKey], [ASSESS_HEAD, 4, "o/r#1"]);
+});
+
+test("converge-gate #1133: an escalating classifier decision still blocks, naming the category", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+    autoAccept: async () => ({ decision: "escalate", category: "security", reason: "secret leak", followUpUrl: null }),
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 4 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeAckOnly, false);
+  assertStringIncludes(out.convergeBlockReason ?? "", "nano-assessment: accept 68de21c");
+  assertStringIncludes(out.convergeBlockReason ?? "", "escalated (security)");
+});
+
+test("converge-gate #1133: auto-accept OFF (null) or a throwing runner keeps the human assessment (fail closed)", async () => {
+  for (const autoAccept of [async () => null, async () => { throw new Error("boom"); }]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => [],
+      readReviewBody: async () => CLOSER_LOOK,
+      reviewCommitId: ASSESS_HEAD,
+      headSha: ASSESS_HEAD,
+      readComments: async () => [],
+      autoAccept,
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, round: 9 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true);
+  }
+});
+
+test("#1133 autoAcceptIssueKeys: lineage root + closing + Refs/Part of refs form ONE issue set", async () => {
+  const { autoAcceptIssueKeys } = await import("../workers/converge-gate/worker.ts");
+  const keys = autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "o/r#12", prText: "feat: x\nRefs #12\nPart of #13\nCloses #14" });
+  assertEquals(keys.map((k) => `${k.repo}#${k.number}`).sort(), ["o/r#12", "o/r#13", "o/r#14"]);
+  // A non-issue lineage key (a UUID) contributes nothing; unreadable PR text still keeps the root.
+  assertEquals(autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "bcdd8e60-9e55", prText: null }), []);
+  assertEquals(
+    autoAcceptIssueKeys({ repo: "o/r", rootRequestKey: "o/r#9", prText: null }).map((k) => k.number),
+    [9],
+  );
+});
+
+test("#1135 checkStateForHead: a check rollup read for another (or unknown) head is unreadable", async () => {
+  const { checkStateForHead } = await import("../workers/converge-gate/worker.ts");
+  const s = { headRefOid: "aaa", failingChecks: 0 };
+  assertEquals(checkStateForHead(s, "aaa"), s);
+  assertEquals(checkStateForHead(s, "bbb"), null);
+  assertEquals(checkStateForHead({ headRefOid: null, failingChecks: 0 }, "aaa"), null);
+  assertEquals(checkStateForHead(null, "aaa"), null);
+});
+
+test("#1135 requiredChecksGate: auto-accept honours declared required checks (presence + accepted conclusions)", async () => {
+  const { requiredChecksGate } = await import("../workers/converge-gate/worker.ts");
+  const { parseMergeProtocol } = await import("./mergeProtocol.ts");
+  const protocol = parseMergeProtocol({ requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] });
+  assert(protocol.requiredChecks.length === 1, "fixture protocol must declare build");
+  const base = { failingChecks: 0, failingCheckNames: [] as string[], pendingCheckNames: [] as string[] };
+  const skipped = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["SKIPPED"] } };
+  const neutral = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["NEUTRAL"] } };
+  const absent = { ...base, presentCheckNames: [] as string[], checkGateConclusions: {} };
+  const green = { ...base, presentCheckNames: ["build"], checkGateConclusions: { build: ["SUCCESS"] } };
+  for (const s of [skipped, neutral, absent]) {
+    const out = requiredChecksGate(s, protocol);
+    assertEquals([out?.failingChecks, out?.failingCheckNames], [1, ["build"]]);
+  }
+  assertEquals(requiredChecksGate(green, protocol), green);
+  // Unreadable protocol or state → unreadable (fail closed).
+  assertEquals(requiredChecksGate(green, null), null);
+  assertEquals(requiredChecksGate(null, protocol), null);
+});
+
+test("#1135 autoAcceptIssueKeys: a case-variant linked ref never replaces the lineage root's spelling", async () => {
+  const { autoAcceptIssueKeys } = await import("../workers/converge-gate/worker.ts");
+  const keys = autoAcceptIssueKeys({ repo: "org/repo", rootRequestKey: "Org/Repo#12", prText: "feat: x\nRefs #12" });
+  assertEquals(
+    keys.map((k) => `${k.repo}#${k.number}`),
+    ["Org/Repo#12"],
+  );
+});
+
+// ── Closer look: one human escalation per head, never an agent fix round (issue #1176) ──────
+function memoryCloserLookStore() {
+  const rows = new Map<string, any>();
+  return { rows, store: { read: (k: string) => rows.get(k) ?? null, write: (k: string, s: any) => rows.set(k, s), clear: (k: string) => rows.delete(k) } };
+}
+
+async function closerLookGate(view: { body: () => string; commit: () => string; head: () => string }, mem: ReturnType<typeof memoryCloserLookStore>) {
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  return makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: view.body(), commitId: view.commit() }),
+    readHeadSha: async () => view.head(),
+    readComments: async () => [],
+    closerLook: () => mem.store,
+  });
+}
+const CLEAN_REVIEW = "## Pull request overview\n\nLooks good.";
+const JOB = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any;
+const isEscalation = (r: any) => r.convergeBlocked === true && r.convergeAckOnly === false && r.reviewStale === false;
+const isFixRound = (r: any) => r.convergeBlocked === true && r.convergeAckOnly === true;
+
+test("converge-gate #1176: a thread-less closer-look yields exactly one escalation per head and no fix round", async () => {
+  const mem = memoryCloserLookStore();
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem);
+  const results = [];
+  for (const k of ["J1", "J2", "J3", "J4"]) results.push(await gate({ ...JOB, jobKey: k }, {} as any));
+  assertEquals(results.filter(isEscalation).length, 1);
+  assertEquals(results.filter(isFixRound).length, 0);
+  assertStringIncludes(results[0].convergeBlockReason ?? "", "nano-assessment: accept 68de21c");
+  assertStringIncludes(results[0].convergeBlockReason ?? "", "Do NOT dispatch a fix round");
+  // Later passes on the same head park on the assessment-aware wait — no re-raise, no agent round.
+  for (const r of results.slice(1)) assertEquals([r.convergeBlocked, r.reviewStale, r.assessmentPending, r.operatorFeedbackBrief], [false, false, true, ""]);
+});
+
+test("converge-gate #1176: a new head gets its own single escalation", async () => {
+  const NEW = "99de21c0aaaabbbbccccddddeeeeffff00001111";
+  let head = ASSESS_HEAD;
+  const mem = memoryCloserLookStore();
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => head, head: () => head }, mem);
+  assertEquals(isEscalation(await gate({ ...JOB, jobKey: "J1" }, {} as any)), true);
+  head = NEW;
+  const esc = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(isEscalation(esc), true);
+  assertStringIncludes(esc.convergeBlockReason ?? "", "nano-assessment: accept 99de21c");
+  assertEquals((await gate({ ...JOB, jobKey: "J3" }, {} as any)).assessmentPending, true);
+});
+
+test("converge-gate #1176: the first closer-look escalates even when operator feedback is pending (no agent round)", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    readOperatorFeedback: async () => [{ source: "pr", id: 77, login: "jwulf", body: "also update the docs", label: "PR comment 77" }],
+  });
+  const res = await gate(JOB, {} as any);
+  assertEquals(isEscalation(res), true);
+  assertEquals(isFixRound(res), false);
+});
+
+test("converge-gate #1176: the nano-assessment accept escape hatch clears the verdict, and a clean pass clears the record", async () => {
+  let body = CLOSER_LOOK;
+  const mem = memoryCloserLookStore();
+  const gate = await closerLookGate({ body: () => body, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem);
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  assertEquals(mem.rows.size, 1);
+  body = CLEAN_REVIEW;
+  const ok = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals([ok.convergeBlocked, ok.reviewStale], [false, false]);
+  assertEquals(mem.rows.size, 0);
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const accepted = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    closerLook: () => mem.store,
+  });
+  assertEquals((await accepted(JOB, {} as any)).convergeBlocked, false);
+});
+
+test("converge-gate #1176: an already-escalated pass parks the PR row for the poller (waiting_review at the cutoff)", async () => {
+  const mem = memoryCloserLookStore();
+  const parked: [string, string][] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    parkForAssessment: async (_app, prKey, cutoff) => {
+      parked.push([prKey, cutoff]);
+      return true;
+    },
+  });
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  assertEquals(parked.length, 0);
+  const second = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(parked, [["o/r#1", second.reviewWaitCutoff]]);
+});
+
+test("converge-gate #1176: a redelivered escalation job replays its result instead of parking", async () => {
+  const mem = memoryCloserLookStore();
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem);
+  const job = { ...JOB, jobKey: "J1" };
+  const first = await gate(job, {} as any);
+  assertEquals(await gate(job, {} as any), first);
+});
+
+test("converge-gate #1176: a same-head pass retries auto-accept before deduping the escalation", async () => {
+  const mem = memoryCloserLookStore();
+  let calls = 0;
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    autoAccept: async () => {
+      calls++;
+      if (calls === 1) throw new Error("comment write failed");
+      return { decision: "accept", category: null, reason: "ok", followUpUrl: null };
+    },
+  });
+  assertEquals(isEscalation(await gate({ ...JOB, jobKey: "J1" }, {} as any)), true);
+  const second = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals([calls, second.convergeBlocked, second.reviewStale], [2, false, false]);
+});
+
+test("converge-gate #1176: a superseded run's same-head pass persists no 'awaiting' record", async () => {
+  const mem = memoryCloserLookStore();
+  const seen: (string | null)[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    parkForAssessment: async (_app, _k, _c, pik) => {
+      seen.push(pik);
+      return false; // the row is owned by a replacement run
+    },
+  });
+  await gate({ ...JOB, jobKey: "J1", processInstanceKey: "100" } as any, {} as any);
+  await gate({ ...JOB, jobKey: "J2", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(seen, ["100"]);
+  assertEquals(mem.rows.get("o/r#1").phase, "escalated");
+});
+
+test("converge-gate #1176: a superseded run's delayed job never demotes the replacement's 'awaiting' record", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "R1", result: "{}" });
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: "99de21c0aaaa" }),
+    readHeadSha: async () => "99de21c0aaaa",
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async (_app, _k, pik) => pik === "200", // the replacement run owns the row
+  });
+  await gate({ ...JOB, jobKey: "OLD", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(mem.rows.get("o/r#1"), { phase: "awaiting", head: ASSESS_HEAD, jobKey: "R1", result: "{}" });
+});
+
+test("converge-gate #1176: a superseded run's escalation write never overwrites the replacement's record", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async (_app, _k, pik) => pik === "200",
+  });
+  const res = await gate({ ...JOB, jobKey: "OLD", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(isEscalation(res), true);
+  assertEquals(mem.rows.size, 0);
+  // A clean pass of the old run must not clear the replacement's record either.
+  mem.rows.set("o/r#1", { phase: "escalated", head: ASSESS_HEAD });
+  const clean = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLEAN_REVIEW, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async (_app, _k, pik) => pik === "200",
+  });
+  await clean({ ...JOB, jobKey: "OLD2", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(mem.rows.get("o/r#1")?.phase, "escalated");
+});
+
+for (const [name, view] of [
+  ["re-check timer → reviewStale (new head, no review yet)", { body: CLOSER_LOOK, commit: ASSESS_HEAD, head: "99de21c0aaaa" }],
+  ["new verdict (clean review)", { body: CLEAN_REVIEW, commit: ASSESS_HEAD, head: ASSESS_HEAD }],
+] as const) {
+  test(`converge-gate #1176: every assessment-wait exit demotes 'awaiting' — ${name}`, async () => {
+    const mem = memoryCloserLookStore();
+    mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "J1", result: "{}" });
+    const gate = await closerLookGate({ body: () => view.body, commit: () => view.commit, head: () => view.head }, mem);
+    await gate({ ...JOB, jobKey: "J2" }, {} as any);
+    assertNotEquals(mem.rows.get("o/r#1")?.phase, "awaiting");
+  });
+}
+
+test("converge-gate #1176: an accept exit that still blocks on operator feedback leaves no 'awaiting' row", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "J1", result: "{}" });
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    closerLook: () => mem.store,
+    readOperatorFeedback: async () => [{ source: "pr", id: 77, login: "jwulf", body: "also update the docs", label: "PR comment 77" }],
+  });
+  await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(mem.rows.get("o/r#1")?.phase, "escalated");
+});
+
+test("convergence-loop: the review round consumes the operator-feedback brief (cleared on completion)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+  const round = xml.slice(xml.indexOf('<bpmn:serviceTask id="review-round"'), xml.indexOf("</bpmn:serviceTask>", xml.indexOf('<bpmn:serviceTask id="review-round"')));
+  assertStringIncludes(round, '<zeebe:output source="=null" target="operatorFeedbackBrief" />');
+});
+
+test("converge-gate #1156: an unresolved agent-rooted thread is not substantive but still blocks (ack-only)", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  for (const marker of ["<!-- nano-agent -->", "<!-- nano-agent-attribution -->"]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: [`Fixed in abc123.\n${marker}`] }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    // Never passes with an open thread (the merge stage would bounce it back), never escalates to a
+    // human either: the bounded round agent resolves its own thread.
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true], marker);
+    assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+  }
+  // A partially-read thread (more comments than fetched) fails CLOSED: an omitted reply may be pushback.
+  {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: ["Fixed.\n<!-- nano-agent -->"], commentsTruncated: true }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+  }
+  // A quoted marker is NOT agent attribution (it stays an operator thread); an untrusted root
+  // carrying the marker still blocks as substantive.
+  const { isAgentAttributedThread } = await import("./operatorFeedback.ts");
+  assertEquals(isAgentAttributedThread({ ...agentRoot, bodies: ["> <!-- nano-agent -->\nplease fix this"] }), false);
+  // A human reply inside an agent-rooted thread is pushback: the thread stays substantive and blocks.
+  {
+    const handler = await makeUnderTest({
+      readThreads: async () => [{ ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->", "no, this fix is wrong"] }],
+      readReviewBody: async () => "",
+    });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true);
+  }
+  for (const t of [{ ...agentRoot, rootLogin: "rando", rootAssociation: "NONE", bodies: ["<!-- nano-agent -->"] }]) {
+    const handler = await makeUnderTest({ readThreads: async () => [t], readReviewBody: async () => "" });
+    const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+  }
+});
+
+test("converge-gate #1156: resolved itemised findings + an open agent thread → ack-only, not a stale summary block", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  const handler = await makeUnderTest({
+    readThreads: async () => [
+      thread(true, [11]),
+      thread(true, [22]),
+      { ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->"], commentIds: ["33"] },
+    ],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+});
+
+test("hasAgentAttributionLine #1156: a leading triple-backtick inline code span is not a fence", async () => {
+  const { hasAgentAttributionLine, isRunOwnComment } = await import("./operatorFeedback.ts");
+  const body = "```foo``` is now renamed.\n<!-- nano-agent -->";
+  assertEquals(hasAgentAttributionLine(body), true);
+  assertEquals(isRunOwnComment(body), true);
+  // A real fence still hides an illustrated marker.
+  assertEquals(hasAgentAttributionLine("```md\n<!-- nano-agent -->\n```\nplease fix"), false);
+});
+
+test("parseReviewThreadsPage #1156: flags a thread whose comments connection has more pages", () => {
+  const page = parseReviewThreadsPage({
+    data: {
+      repository: {
+        pullRequest: {
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              { isResolved: false, path: "a.ts", comments: { pageInfo: { hasNextPage: true }, nodes: [{ body: "x" }] } },
+              { isResolved: false, path: "b.ts", comments: { pageInfo: { hasNextPage: false }, nodes: [{ body: "y" }] } },
+            ],
+          },
+        },
+      },
+    },
+  });
+  assertEquals(page?.threads.map((t) => t.commentsTruncated === true), [true, false]);
+});
+
+test("converge-gate #1176 review: a redelivered parking job replays even after a push made the review stale", async () => {
+  const mem = memoryCloserLookStore();
+  let head = ASSESS_HEAD;
+  const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => head }, mem);
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  const parked = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(mem.rows.get("o/r#1").phase, "awaiting");
+  head = "99de21c0aaaabbbbccccddddeeeeffff00001111"; // a push lands before the redelivery
+  const again = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(again, parked);
+  assertEquals(again.reviewStale, false);
+});
+
+test("converge-gate #1176 review: ending the assessment wait takes the PR row off waiting_review (fenced)", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: "{}" });
+  const ended: (string | null)[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    readOperatorFeedback: async () => [{ source: "pr", id: 77, login: "jwulf", body: "also update the docs", label: "PR comment 77" }],
+    closerLook: () => mem.store,
+    ownsRun: async (_a, _k, pik) => pik === "100",
+    endAssessmentRow: async (_a, _k, pik) => {
+      ended.push(pik);
+    },
+  });
+  await gate({ ...JOB, jobKey: "T1", processInstanceKey: "100" } as any, {} as any);
+  assertEquals(ended, ["100"]);
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: "{}" });
+  await gate({ ...JOB, jobKey: "T2", processInstanceKey: "999" } as any, {} as any);
+  assertEquals(ended, ["100"]);
+});
+
+test("converge-gate #1176 review: the park cutoff predates the review read (a verdict landing mid-pass still counts)", async () => {
+  const mem = memoryCloserLookStore();
+  let readAt = "";
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => {
+      await new Promise((r) => setTimeout(r, 5));
+      readAt = new Date().toISOString();
+      return { body: CLOSER_LOOK, commitId: ASSESS_HEAD };
+    },
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+  });
+  await gate({ ...JOB, jobKey: "J1" }, {} as any);
+  const parked = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals((parked.reviewWaitCutoff ?? "") < readAt, true);
+});
+
+test("converge-gate #1176 review: a failed row cleanup leaves the record 'awaiting' so the redelivery finishes the transition", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: "{}" });
+  let fail = true;
+  const ended: string[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    endAssessmentRow: async () => {
+      if (fail) throw new Error("db down");
+      ended.push("ok");
+    },
+  });
+  await gate({ ...JOB, jobKey: "T1" }, {} as any).catch(() => undefined);
+  assertEquals(mem.rows.get("o/r#1").phase, "awaiting");
+  fail = false;
+  await gate({ ...JOB, jobKey: "T1" }, {} as any);
+  assertEquals(ended, ["ok"]);
+});
+
+// ── Transient GitHub read failures back off and retry (issue #1183) ─────────
+
+const rateLimited = async (): Promise<never> => {
+  throw new Error("gh: API rate limit exceeded for user ID 406975. (HTTP 403)");
+};
+
+test("converge-gate: a primary rate-limit 403 retries after backoff instead of escalating", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals(out.convergeTransient, true);
+  assertEquals(out.transientRetryRound, 1);
+  assert(/^PT\d+S$/.test(out.transientRetryDelay), out.transientRetryDelay);
+});
+
+test("converge-gate: a secondary rate limit waits for the advertised reset", async () => {
+  const reset = Math.floor(Date.now() / 1000) + 900;
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error(`You have exceeded a secondary rate limit; resets at ${reset}`);
+    },
+    readReviewBody: async () => "",
+  });
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeTransient, true);
+  const secs = Number(/^PT(\d+)S$/.exec(out.transientRetryDelay)?.[1]);
+  assert(secs >= 890 && secs <= 910, `expected ~905s, got ${secs}`);
+});
+
+test("converge-gate: a 5xx / timeout retries a bounded number of times, then escalates with the cause", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => {
+      throw new Error("HTTP 502: Bad Gateway (https://api.github.com/graphql)");
+    },
+    readReviewBody: async () => "",
+  });
+  const mid: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 2 } } as any, {} as any);
+  assertEquals(mid.convergeTransient, true);
+  assertEquals(mid.transientRetryRound, 3);
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 3 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeTransient, false);
+  assertStringIncludes(out.convergeBlockReason, "could not verify");
+  assertStringIncludes(out.convergeBlockReason, "GitHub server error (5xx)");
+  assertStringIncludes(out.convergeBlockReason, "Retried 3 time(s)");
+});
+
+test("converge-gate: an exhausted rate-limit retry budget escalates naming the rate limit", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1, transientRetryRound: 3 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertStringIncludes(out.convergeBlockReason, "rate limit");
+});
+
+test("converge-gate: a 404 or auth failure escalates immediately, as before", async () => {
+  for (const msg of ["HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls/1)", "HTTP 401: Bad credentials"]) {
+    const handler = await makeUnderTest({
+      readThreads: async () => {
+        throw new Error(msg);
+      },
+      readReviewBody: async () => "",
+    });
+    const out: any = await handler({ variables: { transientRetryCapable: true, prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+    assertEquals(out.convergeBlocked, true, msg);
+    assertEquals(out.convergeTransient, false, msg);
+    assertStringIncludes(out.convergeBlockReason, "could not verify");
+  }
+});
+
+test("convergence-loop.bpmn: a transient gate result parks on a FEEL timer and re-enters the gate", () => {
+  const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+  assert(/id="f_convergeTransient"[^>]*sourceRef="gw-converge-gate"[^>]*targetRef="wait-transient-retry"/.test(xml));
+  assertStringIncludes(xml, "=convergeTransient = true");
+  assertStringIncludes(xml, '<bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=transientRetryDelay</bpmn:timeDuration>');
+  assert(/id="f_transientRetry"[^>]*sourceRef="wait-transient-retry"[^>]*targetRef="check-converge"/.test(xml));
+  // The retry counter resets on any non-transient gate result.
+  assertStringIncludes(xml, '=if convergeTransient = true then transientRetryRound else 0" target="transientRetryRound"');
+  // The capability marker only the retry-aware definition seeds (legacy instances fail closed).
+  assertStringIncludes(xml, '<zeebe:input source="=true" target="transientRetryCapable" />');
+});
+
+test("converge-gate: a legacy definition without the retry arm fails CLOSED on a transient error", async () => {
+  const handler = await makeUnderTest({ readThreads: rateLimited, readReviewBody: async () => "" });
+  const out: any = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeTransient, false);
+});
+
+test("converge-gate: nullUnlessTransient rethrows transient failures and nulls permanent ones", async () => {
+  const { nullUnlessTransient } = await import("../workers/converge-gate/worker.ts");
+  assertEquals(nullUnlessTransient(new Error("HTTP 404: Not Found")), null);
+  for (const msg of ["API rate limit exceeded", "HTTP 502: Bad Gateway", "dial tcp: lookup api.github.com: no such host"]) {
+    let threw = false;
+    try {
+      nullUnlessTransient(new Error(msg));
+    } catch {
+      threw = true;
+    }
+    assert(threw, msg);
+  }
+});
+
+test("converge-gate: a successful re-check after a transient retry CLEARS the transient state (no stale timer loop)", async () => {
+  // Process scope still carries convergeTransient=true / transientRetryRound=2 from the earlier retry.
+  const stale = { prKey: "o/r#1", repo: "o/r", prNumber: 1, convergeTransient: true, transientRetryRound: 2 };
+  const ok = await makeUnderTest({ readThreads: async () => [], readReviewBody: async () => "" });
+  const out: any = await ok({ variables: stale } as any, {} as any);
+  assertEquals(out.convergeTransient, false);
+  assertEquals(out.transientRetryRound, 0);
+  // An early-return path (unparseable target) clears it too.
+  const early: any = await ok({ variables: { ...stale, prKey: "bad", repo: undefined, prNumber: undefined } } as any, {} as any);
+  assertEquals(early.convergeTransient, false);
+  assertEquals(early.transientRetryRound, 0);
+});
+
+test("converge-gate: clearTransientUnlessSet keeps a transient result and clears every other one", async () => {
+  const { clearTransientUnlessSet } = await import("../workers/converge-gate/worker.ts");
+  const base = { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false };
+  assertEquals(clearTransientUnlessSet({ ...base, convergeTransient: true, transientRetryRound: 2 } as any).transientRetryRound, 2);
+  const cleared: any = clearTransientUnlessSet(base as any);
+  assertEquals(cleared.convergeTransient, false);
+  assertEquals(cleared.transientRetryRound, 0);
 });
