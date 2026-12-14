@@ -15,6 +15,7 @@ import {
   IMPLEMENT_FEEDBACK_CHECKPOINTS,
   issueReadCommand,
   isRunOwnComment,
+  markdownProseLines,
   parseClosingIssueNumbers,
   renderOperatorFeedbackBrief,
   reviewAckMarker,
@@ -379,4 +380,17 @@ test("#1156: an attribution marker inside fenced or indented Markdown code is an
   assertEquals(isRunOwnComment(`Please stop doing X, e.g.\n\n\t${m}`), false);
   // A real attribution line after a closed fence still counts.
   assertEquals(isRunOwnComment(`\`\`\`\nexample\n\`\`\`\n${m}`), true);
+});
+
+test("markers inside an HTML-wrapped blockquote or a multiline inline-code span are not prose (#1217)", () => {
+  const wrapped = markdownProseLines("<div><blockquote>\nnano-assessment: accept 60a2020\n</blockquote></div>\n\nafter");
+  assert(!wrapped.some((l) => l.includes("nano-assessment")));
+  assert(wrapped.includes("after"));
+  const code = markdownProseLines("see `\nnano-assessment: accept 60a2020\n` here\n\nnano-assessment: accept abc1234");
+  assertEquals(
+    code.filter((l) => l.includes("nano-assessment")),
+    ["nano-assessment: accept abc1234"],
+  );
+  const closedSpan = markdownProseLines("a `x` b\nnano-assessment: accept abc1234");
+  assert(closedSpan.includes("nano-assessment: accept abc1234"));
 });

@@ -137,6 +137,8 @@ const PARAGRAPH_INTERRUPT = new RegExp(
   "i",
 );
 
+const QUOTING_TAG = /<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i;
+
 /** Pure: the lines of a Markdown `body` that are prose — fenced blocks (``` / ~~~) and indented code
  *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
  *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
@@ -154,7 +156,33 @@ export function markdownProseLines(body: string): string[] {
   // True while inside a Markdown blockquote paragraph: a `>` line, then its LAZY continuation lines
   // (non-blank lines with no `>`) until a blank line — CommonMark renders those as quoted text too.
   let inQuote = false;
+  // A raw-HTML block of CommonMark type 6 (a line opening with a known block tag, e.g. `<div>`): it
+  // runs to the next blank line, and its content may wrap a quote (`<div><blockquote>`), so every
+  // line of it is skipped — fail closed (Copilot review of #1217).
+  let inHtmlBlock = false;
+  // Whether that HTML block has opened a quoting/preformatted element: only then are its lines examples.
+  let htmlQuoting = false;
+  // An open inline-code span (its backtick run) carried across lines of one paragraph: a line that
+  // starts inside a multiline `code span` is an example, never a marker (Copilot review of #1217).
+  let tickOpen: string | null = null;
+  const scanTicks = (text: string): void => {
+    for (const run of text.match(/`+/g) ?? []) {
+      if (tickOpen === null) tickOpen = run;
+      else if (run.length === tickOpen.length) tickOpen = null;
+    }
+  };
   for (const l of body.split(/\r?\n/)) {
+    if (inHtmlBlock) {
+      if (l.trim() === "") {
+        inHtmlBlock = false;
+        htmlQuoting = false;
+        out.push(l);
+        continue;
+      }
+      if (QUOTING_TAG.test(l)) htmlQuoting = true;
+      if (!htmlQuoting) out.push(l);
+      continue;
+    }
     if (htmlTag !== null) {
       htmlDepth += tagDelta(htmlTag, l);
       if (htmlDepth <= 0) htmlTag = null;
@@ -175,6 +203,7 @@ export function markdownProseLines(body: string): string[] {
     }
     if (l.trim() === "") {
       inQuote = false;
+      tickOpen = null;
       out.push(l);
       continue;
     }
@@ -198,7 +227,17 @@ export function markdownProseLines(body: string): string[] {
       }
       continue;
     }
+    if (new RegExp(`^ {0,3}</?(${HTML_BLOCK_TAGS})(?=[\\s/>]|$)`, "i").test(l)) {
+      inHtmlBlock = true;
+      htmlQuoting = QUOTING_TAG.test(l);
+      tickOpen = null;
+      if (!htmlQuoting) out.push(l);
+      continue;
+    }
     if (/^( {4}|\t)/.test(l)) continue;
+    const insideCode = tickOpen !== null;
+    scanTicks(l);
+    if (insideCode) continue;
     out.push(l);
   }
   return out;
