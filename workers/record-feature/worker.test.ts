@@ -365,3 +365,71 @@ test("a blocked run with no reason still persists a non-blank question", async (
     gh.restore();
   }
 });
+
+// Issue #1243: a SPLIT run reports `skipped` while its issue stays open — it must not end Done
+// unowned. The guard reroutes it to the `feature-blocked` operator task (an escalation).
+function stubIssueState(state: string | null) {
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevToken = process.env.GITHUB_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  process.env.GITHUB_TOKEN = "t";
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const u = new URL(String(url));
+    if (state !== null && /\/issues\/\d+$/.test(u.pathname)) return new Response(JSON.stringify({ state }), { status: 200 });
+    return new Response("boom", { status: 500 });
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = prevFetch;
+    if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+    if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevToken;
+  };
+}
+
+for (const [state, label] of [["open", "open"], [null, "unreadable"]] as const) {
+  test(`#1243: a "Part of" split reporting skipped on a ${label} issue escalates instead of ending Done`, async () => {
+    const restore = stubIssueState(state);
+    const rows = [{ ...ROW }];
+    const { app } = fakeApp(rows);
+    try {
+      const out = await handler(
+        {
+          jobKey: "j-split",
+          variables: {
+            featureKey: "owner/repo#7",
+            status: "skipped",
+            summary: "Landed the kernel (Part of #7); filed #8 which closes #7",
+            claimIssue: true,
+          },
+        } as never,
+        app,
+      );
+      assertEquals(out.featureStatus, "blocked", "routes to the feature-blocked operator task");
+      assertEquals(rows[0].status, "awaiting_operator", "the run stays live (non-terminal) for the operator");
+      const esc = app.stores.feature_escalations as { question: string }[];
+      assertEquals(esc.length, 1);
+      assert(esc[0].question.includes("owner/repo#7"), "the question names the unowned issue");
+      assert(esc[0].question.includes("follow-up"), "the question explains the split remedy");
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)", async () => {
+  const restore = stubIssueState("closed");
+  const rows = [{ ...ROW }];
+  const { app } = fakeApp(rows);
+  try {
+    const out = await handler(
+      { jobKey: "j-closed", variables: { featureKey: "owner/repo#7", status: "skipped", claimIssue: true } } as never,
+      app,
+    );
+    assertEquals(out.featureStatus, "skipped");
+    assertEquals(rows[0].status, "skipped");
+  } finally {
+    restore();
+  }
+});

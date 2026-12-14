@@ -32,7 +32,8 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
-import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
+import { compareCommits, createPullRequest, fetchBranchHead, fetchIssueState, listPrsForHead } from "../../app/github.ts";
+import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
 import { parsePr } from "../../app/service.ts";
@@ -111,8 +112,25 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       prKey: res.prKey,
     });
   }
-  const status: AgentStatus = rawStatus && isAgentStatus(rawStatus) ? rawStatus : "blocked";
+  let status: AgentStatus = rawStatus && isAgentStatus(rawStatus) ? rawStatus : "blocked";
   const summary = str(job.variables.summary);
+  // Issue #1243: a `skipped` on a CLAIMED single-issue run must not end Done while the issue is still
+  // open (e.g. the agent split it and filed a follow-up that "closes #N" which nothing dispatches) —
+  // that leaves the issue unowned and deadlocks every run gated on it closing. Reroute to the
+  // `feature-blocked` operator escalation unless GitHub confirms the issue is closed (fail closed).
+  let ownershipQuestion: string | undefined;
+  if (status === "skipped" && job.variables.claimIssue === true) {
+    const row = await featureRuns(app.data).get(featureKey);
+    if (row?.repo && row.issue_number) {
+      const issueState = await fetchIssueState(row.repo, row.issue_number, process.env.GITHUB_TOKEN ?? "");
+      const res = resolveSkippedFeature({ issueKey: featureKey, issueState, summary });
+      if (res.status === "blocked") {
+        status = "blocked";
+        ownershipQuestion = res.question;
+      }
+      app.log.info("record-feature: skipped ownership guard", { featureKey, issueState, status });
+    }
+  }
   // Only trust a PR ref when the agent reports it actually opened one — OR when the blocked
   // reconcile itself delivered the PR (issue #967: the agent reported `blocked`, so its `pr` field
   // was never trusted, but the reconcile's adopted/opened PR is the delivery).
@@ -142,7 +160,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   if (status === "blocked") {
     await recordFeatureEscalation(app.data, {
       featureKey,
-      question: blockedFeatureQuestion({ question: job.variables.question, summary }),
+      question: ownershipQuestion ?? blockedFeatureQuestion({ question: job.variables.question, summary }),
       jobKey: job.jobKey,
     });
   }
