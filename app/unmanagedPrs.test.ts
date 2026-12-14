@@ -180,6 +180,25 @@ test("scan: a failed repo read keeps earlier rows and reports the error; others 
   assertEquals(st[2].error, "not scanned yet");
 });
 
+test("scan: a PR adopted while GitHub is being read is not re-inserted from the stale index", async () => {
+  const db = memDb();
+  let adoptedMidScan = false;
+  await scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    policy: new Map(),
+    force: true,
+    log: () => {},
+    tracked: async () => ({ managed: new Set(adoptedMidScan ? [`${REPO}#7`] : []), known: new Set<string>() }),
+    adopt: async () => undefined,
+    fetch: async () => {
+      adoptedMidScan = true; // an operator Adopt lands between the index read and the write
+      return [pr({ number: 7 }), pr({ number: 8 })];
+    },
+  });
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#8`]);
+});
+
 test("scan: auto-adopt starts a loop for allowed classes and leaves the rest listed", async () => {
   const db = memDb();
   const adopted: Array<[string, boolean | undefined]> = [];
@@ -229,6 +248,26 @@ test("open-PR listing walks every page and fails closed on a truncated/cursorles
 });
 
 test("managed is defined positively: dead-loop rows (dismissed orphan, failed, cancelled, abandoned) are not managed", () => {
-  for (const s of ["converging", "waiting_review", "escalated", "merging", "converged"]) assertEquals(isManagedPrRow({ derived_status: s }), true);
-  for (const s of ["abandoned", "failed", "cancelled", "merged", "", "weird"]) assertEquals(isManagedPrRow({ derived_status: s }), false);
+  for (const s of ["converging", "waiting_review", "escalated", "merging", "converged"]) assertEquals(isManagedPrRow({ derived_status: s, process_key: "PI" }), true);
+  for (const s of ["abandoned", "failed", "cancelled", "merged", "orphaned", "", "weird"]) assertEquals(isManagedPrRow({ derived_status: s, process_key: "PI" }), false);
+  // A partial enrollment (createInstance failed) holds an active status but no instance: not managed.
+  for (const k of [null, undefined, ""]) assertEquals(isManagedPrRow({ derived_status: "converging", process_key: k }), false);
+  assertEquals(isManagedPrRow({ derived_status: "converged", process_key: null }), true, "converged needs no live instance");
+});
+
+test("bot detection matches exact known handles, never a prefix", () => {
+  for (const author of ["renovate-contributor", "dependabot-fan", "github-actions-user", "renovatebot"]) {
+    assertEquals(classifyOpenPr(REPO, pr({ number: 9, author, authorIsBot: false }), none), "external", author);
+  }
+  for (const author of ["renovate", "Dependabot", "github-actions", "someapp[bot]"]) {
+    assertEquals(classifyOpenPr(REPO, pr({ number: 9, author, authorIsBot: false }), none), "bot", author);
+  }
+});
+
+test("isMajorBump fails closed: only a positively non-major update may auto-merge", () => {
+  assertEquals(isMajorBump({ title: "Bump example from 1.9.0 to 2.0.0", labels: ["dependencies"] }), true);
+  assertEquals(isMajorBump({ title: "Bump example from 1.9.0 to 1.10.0", labels: ["dependencies"] }), false);
+  assertEquals(isMajorBump({ title: "Bump example from v2.0.0 to v3.1.0", labels: ["patch"] }), true, "from/to beats a label");
+  assertEquals(isMajorBump({ title: "chore(deps): update lockfile", labels: [] }), true, "ambiguous -> converge-only");
+  assertEquals(isMajorBump({ title: "chore(deps): update lockfile", labels: ["minor"] }), false);
 });

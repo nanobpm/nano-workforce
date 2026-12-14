@@ -3580,3 +3580,52 @@ test("adoptUnmanagedPr starts exactly one convergence loop and drops the unmanag
     assertEquals(stores.unmanaged_prs.rows.length, 0, "the adopted PR leaves the unmanaged list");
   });
 });
+
+// Issue #1223 review: Adopt must (a) never restart a converged PR, (b) actually restart a
+// reconcile-orphaned row that still holds its dead `process_key` (and only drop the row once a loop
+// owns it), and (c) clear a previous run's stale per-run auto-accept override for a NEW run.
+function adoptFixture(row: any | null, policy: any[] = []) {
+  const PR_KEY = "owner/repo#43";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    pull_requests: { rows: row ? [{ pr_key: PR_KEY, repo: "owner/repo", number: 43, ...row }] : [], key: "pr_key" },
+    escalations: { rows: [], key: "id" },
+    pr_adjudications: { rows: [], key: "id" },
+    pr_dependencies: { rows: [], key: "pr_key" },
+    auto_accept_policies: { rows: policy, key: "subject_key" },
+    unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
+  };
+  const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+  let calls = 0;
+  const engine = { createInstance: async () => ({ processInstanceKey: `PI-${++calls}` }), searchProcessInstances: async () => [] } as any;
+  const parsed = { repo: "owner/repo", number: 43, url: "https://github.com/owner/repo/pull/43", prKey: PR_KEY };
+  return { stores, data, engine, parsed, calls: () => calls };
+}
+
+test("adoptUnmanagedPr does not restart an already-converged PR (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture({ status: "converged", process_key: "PI-old", merge_requested: 0 });
+    const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, true);
+    assertEquals(r.alreadyRunning, true);
+    assertEquals(f.calls(), 0, "no new loop for a converged PR");
+    assertEquals(f.stores.pull_requests.rows[0].merge_requested, 0, "its converge-only intent is untouched");
+  });
+});
+
+test("adoptUnmanagedPr restarts a reconcile-orphaned row that keeps its dead process_key (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture({ status: "orphaned", process_key: "PI-dead" });
+    const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined);
+    assertEquals(f.calls(), 1, "a fresh loop is started");
+    assertEquals(r.alreadyRunning === true, false);
+    assertEquals(f.stores.unmanaged_prs.rows.length, 0, "dropped only once a loop owns it");
+  });
+});
+
+test("adoptUnmanagedPr clears a previous run's stale auto-accept override for a new run (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture({ status: "abandoned", process_key: "PI-old" }, [{ subject_key: "owner/repo#43", after_rounds: 3 }]);
+    await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined);
+    assertEquals(f.calls(), 1);
+    assertEquals(f.stores.auto_accept_policies.rows.length, 0, "the new run inherits no stale override");
+  });
+});

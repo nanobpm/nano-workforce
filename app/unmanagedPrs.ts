@@ -48,7 +48,9 @@ export interface TrackedIndex {
   known: ReadonlySet<string>;
 }
 
-const BOT_LOGIN = /(\[bot\]$|^renovate\b|^dependabot\b|^github-actions\b)/i;
+/** Bot logins: any GitHub App actor (`…[bot]`) or one of the EXACT well-known bot handles. Exact match,
+ *  never a prefix — `renovate-contributor` is a human account and must not inherit the bot policy. */
+const BOT_LOGIN = /(\[bot\]$|^(renovate|dependabot|github-actions)$)/i;
 /** nwf's PR-body / branch fingerprints: the agent-attribution comment marker family, the issue↔PR link
  *  marker, and the deterministic feature-run / epic-slice branch (`feat/issue-N`, `feat/<task.id>`). */
 const NWF_BODY_MARKER = /<!--\s*(nano-agent|nwf:)/;
@@ -65,12 +67,19 @@ export function classifyOpenPr(repo: string, pr: OpenPr, idx: TrackedIndex): PrC
   return "external";
 }
 
-/** Whether a bot (dependency-update) PR is a MAJOR bump — those are adopted converge-only. Reads the
- *  Renovate/Dependabot conventions: a `major` label / title word, or a bare `to vN` target. */
+/** Whether a bot (dependency-update) PR must be treated as a MAJOR bump — those are adopted
+ *  converge-only. Fails CLOSED: only a POSITIVELY non-major update reads `false`; an ambiguous one is
+ *  major. Signals: a `major` label / title word → major; a `minor`/`patch` label → non-major; a
+ *  `from X… to Y…` title compares the source/target majors; Renovate's convention names a full
+ *  `to vX.Y…` version for non-major updates (a bare `to vN` is its major form). Anything else → major. */
 export function isMajorBump(pr: Pick<OpenPr, "title" | "labels">): boolean {
   if (pr.labels.some((l) => /major/i.test(l))) return true;
   if (/\bmajor\b/i.test(pr.title)) return true;
-  return /\bto v?\d+(\s|$|\))/i.test(pr.title);
+  const fromTo = /\bfrom v?(\d+)\S* to v?(\d+)/i.exec(pr.title);
+  if (fromTo) return Number(fromTo[1]) !== Number(fromTo[2]);
+  if (pr.labels.some((l) => /\b(minor|patch)\b/i.test(l))) return false;
+  if (/\bto v?\d+\.\d+/i.test(pr.title)) return false;
+  return true;
 }
 
 // ── Auto-adopt policy ────────────────────────────────────────────────────────────────────────────
@@ -195,12 +204,14 @@ export async function fetchAllOpenPrPages(fetchPage: (after: string | null) => P
   throw new Error(`open-PR listing exceeded ${MAX_OPEN_PR_PAGES} pages; refusing a truncated scan`);
 }
 
+const OPEN_PRS_TIMEOUT_MS = 60_000;
+
 async function fetchOpenPrPage(repo: string, after: string | null): Promise<unknown> {
   const [owner, name] = repo.split("/");
   if (await useGh()) {
     const args = ["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-F", `o=${owner}`, "-F", `r=${name}`];
     if (after !== null) args.push("-f", `after=${after}`);
-    const out = await runGh(args, { timeoutMs: 60_000 });
+    const out = await runGh(args, { timeoutMs: OPEN_PRS_TIMEOUT_MS });
     const payload: unknown = JSON.parse(out);
     throwOnGraphqlErrors(payload);
     return payload;
@@ -211,6 +222,9 @@ async function fetchOpenPrPage(repo: string, after: string | null): Promise<unkn
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ query: OPEN_PRS_QUERY, variables: { o: owner, r: name, after } }),
+    // Same 60s deadline as the gh transport: a stalled request/body must fail the repo, never hold the
+    // poll pass open (the signal also bounds the `r.json()` body read below).
+    signal: AbortSignal.timeout(OPEN_PRS_TIMEOUT_MS),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   const payload: unknown = await r.json();
@@ -247,6 +261,15 @@ export interface SqlSource {
 
 const COLS = ["pr_key", "repo", "number", "title", "url", "author", "classification", "head_ref", "draft", "ci_state", "mergeable", "pr_created_at", "age_days", "scanned_at"] as const;
 
+let rowWriteTail: Promise<unknown> = Promise.resolve();
+/** Serialize every `unmanaged_prs` write that races adoption (the scan's replace vs. Adopt's delete), so
+ *  a scan holding a stale tracked index can never re-insert a row an Adopt just removed. */
+export function withUnmanagedRowLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = rowWriteTail.then(fn, fn);
+  rowWriteTail = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 /** Replace every row of `repo` with `rows` (the scan's idempotent write: a re-scan converges to the
  *  same rows; a PR that closed or got adopted drops out). */
 export async function replaceRepoRows(db: SqlSource, repo: string, rows: readonly UnmanagedPrRow[]): Promise<void> {
@@ -261,7 +284,7 @@ export async function listUnmanagedRows(db: SqlSource): Promise<UnmanagedPrRow[]
 }
 
 export async function deleteUnmanagedRow(db: SqlSource, prKey: string): Promise<void> {
-  await db.exec("DELETE FROM unmanaged_prs WHERE pr_key = ?", [prKey]);
+  await withUnmanagedRowLock(() => db.exec("DELETE FROM unmanaged_prs WHERE pr_key = ?", [prKey]));
 }
 
 /** Narrow a stored classification to the surfaced (untracked) set. */
@@ -365,7 +388,12 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
           }
           rows.push(toRow(repo, pr, cls, now()));
         }
-        await replaceRepoRows(deps.db, repo, rows);
+        // Re-read the tracked index UNDER the row lock: a PR adopted while GitHub was being read is
+        // managed now, so it must not be re-inserted from the stale pre-fetch index.
+        await withUnmanagedRowLock(async () => {
+          const fresh = await deps.tracked(repo);
+          await replaceRepoRows(deps.db, repo, rows.filter((r) => !fresh.managed.has(r.pr_key)));
+        });
         scanStatus.set(repo, { repo, scannedAt: new Date(now()).toISOString(), error: null });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

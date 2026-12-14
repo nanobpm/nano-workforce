@@ -14,7 +14,7 @@ import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudi
 import { AGENT_SLA_JOB_TYPES, deliveryNodeActivationJobType, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
-import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -119,7 +119,7 @@ import {
   readinessPollEvery,
   readinessTimeout,
 } from "./readiness.ts";
-import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
+import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // The repository-provisioning envelope builder lives in its own module (app/repoEnvelope.ts) so the
 // PRE-PR implementation dispatch (`feature.ts`/`plan.ts`) can reuse the ONE canonical implementation
 // without a `plan.ts ↔ service.ts` import cycle (issue #684). Imported for the PR-based callers
@@ -859,7 +859,14 @@ async function submitPrCritical(
   // settled PR — the internal hand-off channel never may. A partially-failed hand-off's retry
   // against a keyless NON-terminal row still works (that row is not terminal, so it falls through
   // and re-enrolls via the phantom-row path).
-  const trackedTerminal = trackedExisting != null && TERMINAL_STATUSES.includes(trackedExisting.derived_status);
+  // A reconcile-ORPHANED row (issue #1223 review: its engine instance vanished / the engine was reset,
+  // the row keeps its dead `process_key`) has no live owner either, so it is resubmittable exactly like
+  // a terminal one — otherwise its stale key reads as "already running" forever and nothing restarts it.
+  const trackedTerminal =
+    trackedExisting != null &&
+    (TERMINAL_STATUSES.includes(trackedExisting.derived_status) ||
+      trackedExisting.derived_status === ORPHANED_STATUS ||
+      existing?.status === ORPHANED_STATUS);
   const handingBack =
     handoffFrom != null && existing?.process_key != null && existing.process_key === handoffFrom && !trackedTerminal;
   if (handoffFrom != null && trackedTerminal) {
@@ -6186,19 +6193,37 @@ export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Prom
 }
 
 /** Whether a tracked row has a LIVE loop driving it (issue #1223). Defined POSITIVELY — the derived
- *  status is an in-flight stage of the loop (the manifest's active set) or `converged` (parked for
- *  merge/approval) — so every other shape (abandoned, a dismissed orphan, failed/cancelled, an
- *  unknown status) fails closed to "not managed" and is surfaced. */
-export function isManagedPrRow(p: { derived_status: string }): boolean {
-  return p.derived_status === "converged" || activeStatusesFor("pull_requests").includes(p.derived_status);
+ *  status is an in-flight stage of the loop (the manifest's active set) WITH a dispatched instance
+ *  (`process_key` set — a keyless active row is a partial enrollment whose `createInstance` failed, so
+ *  nothing drives it), or `converged` (parked for merge/approval; needs no live instance). Every other
+ *  shape (abandoned, orphaned, failed/cancelled, an unknown status) fails closed to "not managed". */
+export function isManagedPrRow(p: { derived_status: string; process_key?: string | null }): boolean {
+  if (p.derived_status === "converged") return true;
+  return activeStatusesFor("pull_requests").includes(p.derived_status) && p.process_key != null && p.process_key !== "";
+}
+
+/** Whether Adopt must NOT (re)start a loop for this tracked row: it is already managed, or it landed. */
+function adoptionSettled(p: { derived_status: string; process_key?: string | null } | null | undefined): boolean {
+  return p != null && (isManagedPrRow(p) || p.derived_status === "merged");
 }
 
 /** Adopt an unmanaged open PR (issue #1223): start its convergence loop through the ONE canonical
- *  `submitPr` (which dedupes on prKey — adopting twice starts exactly one loop), then drop its
- *  `unmanaged_prs` row. `autoMerge` undefined = the global default policy. */
+ *  `submitPr`, then drop its `unmanaged_prs` row once management is established. Serialized per PR on
+ *  the SAME auto-accept policy lock `startConvergenceLoop` uses, and inside it:
+ *    - an already-managed (live or `converged`) or merged PR is NOT restarted (a replayed Adopt must
+ *      not reopen a converged PR or replace its merge intent) — it reports `alreadyRunning`;
+ *    - a NEWLY admitted run clears any stale per-run `autoAcceptAfterRounds` override a previous run
+ *      left behind (Adopt supplies no opt-in, so the repo default must apply).
+ *  `autoMerge` undefined = the global default policy. */
 export async function adoptUnmanagedPr(data: DataLayer, engine: EngineClient, parsed: ParsedPr, autoMerge: boolean | undefined) {
-  const result = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
-  await deleteUnmanagedRow(data.open(), parsed.prKey);
+  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+    if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) return { prKey: parsed.prKey, alreadyRunning: true as const };
+    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
+    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
+    return r;
+  });
+  // Only drop the row once a loop actually owns the PR — never on a no-op submit.
+  if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) await deleteUnmanagedRow(data.open(), parsed.prKey);
   return result;
 }
 
