@@ -1098,9 +1098,20 @@ export function mountCockpit(host, opts = {}) {
   async function autoFocusTerminal() {
     if (!focusAuto || disposed) return;
     const gen = focusGen;
-    const live = (lastReport?.correlations ?? []).find(
-      (c) => c.processInstanceKey != null && focusKeys.has(c.processInstanceKey) && typeof c.stream === "string" && c.stream !== "",
+    // A job matches on its own process instance OR its call-hierarchy root (#948): the grid link names
+    // the root run, while the agent often runs in a callActivity child the engine has no AgentInstance
+    // for yet — the server-resolved `rootProcessInstanceKey` is then the only link back to the focus.
+    const inFocus = (c) =>
+      (c.processInstanceKey != null && focusKeys.has(c.processInstanceKey)) ||
+      (c.rootProcessInstanceKey != null && focusKeys.has(c.rootProcessInstanceKey));
+    const matching = (lastReport?.correlations ?? []).filter(
+      (c) => inFocus(c) && typeof c.stream === "string" && c.stream !== "",
     );
+    // Fold EVERY matching job's child into the focused tree — not just the one drilled into — so the
+    // past-session fallback finds each capture once they complete (captures are listed per process
+    // instance); parallel children finishing before the next poll must all stay discoverable.
+    for (const c of matching) if (c.processInstanceKey != null) focusKeys.add(c.processInstanceKey);
+    const live = matching[0];
     if (live) {
       autoDrillStream = live.stream;
       drillInto(live.stream);
