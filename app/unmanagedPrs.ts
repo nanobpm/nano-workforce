@@ -250,7 +250,7 @@ async function fetchOpenPrPage(repo: string, after: string | null): Promise<unkn
 
 // ── Store ────────────────────────────────────────────────────────────────────────────────────────
 
-/** One `unmanaged_prs` row (db/migrations/166_unmanaged_prs.sql). */
+/** One `unmanaged_prs` row (db/migrations/167_unmanaged_prs.sql). */
 export interface UnmanagedPrRow {
   pr_key: string;
   repo: string;

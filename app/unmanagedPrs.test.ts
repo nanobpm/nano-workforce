@@ -46,7 +46,7 @@ const none: TrackedIndex = { managed: new Set(), known: new Set() };
 
 function memDb(): SqlSource {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/166_unmanaged_prs.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/167_unmanaged_prs.sql", import.meta.url), "utf8"));
   const coerce = (p: unknown[] = []): SQLInputValue[] => p.map((v) => (v === undefined ? null : (v as SQLInputValue)));
   return {
     async query<T extends object>(sql: string, params?: unknown[]): Promise<T[]> {
