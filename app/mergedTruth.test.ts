@@ -232,3 +232,15 @@ test("#1222 review: the self-heal selects a feature-only false landing (no PR/au
   assertEquals(row(raw, `SELECT status FROM feature_runs WHERE pr_key = ?`, "o/r#1300").status, "converging");
   assertEquals(row(raw, `SELECT status FROM pull_requests WHERE pr_key = ?`, "o/r#1300").status, "converging");
 });
+
+test("#1222 review: a stale OPEN repair never retracts a merge the self-heal durably verified", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#9");
+  const rev = await landedRevision(data, "o/r#9");
+  // The self-heal confirms MERGED and records it WITHOUT moving the landed revision.
+  assertEquals(await healFalseMerges(data, async () => "merged", { lastChecked: new Map() }), []);
+  assertEquals(await landedRevision(data, "o/r#9"), rev);
+  assertEquals(await retractFalseMerge(data, "o/r#9", "stale open", "converging", rev), false);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#9").status, "merged");
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged' AND pr_key = 'o/r#9'").c, 1);
+});

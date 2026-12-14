@@ -4924,12 +4924,14 @@ export async function pollFeatureDelivery(
       if (run.status !== status || run.delivery_label !== label) {
         // Guarded compare-and-set (issue #1222 review): the PR status was preloaded at the top of the
         // pass, so a concurrent false-merge repair may have retracted it since. Write only while the run
-        // is still the status we read AND, for a terminal `merged`, while the PR is still recorded landed.
+        // is still the status we read, still the SAME incarnation (pr_key/process_key, null-safe — a
+        // concurrent `startFeature` replacement must never inherit the old PR's verdict) AND, for a terminal `merged`, while the PR is still recorded landed.
         await data.open().exec(
           `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?
+             AND "pr_key" IS ? AND "process_key" IS ?
              AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
                   OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))`,
-          [status, label, now(), run.feature_key, run.status, status, run.pr_key, run.pr_key],
+          [status, label, now(), run.feature_key, run.status, run.pr_key, run.process_key ?? null, status, run.pr_key, run.pr_key],
         );
       }
     } catch (err) {

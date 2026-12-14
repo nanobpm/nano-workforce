@@ -90,13 +90,19 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       // The delivery-reconcile CAS (issue #1222 review): write only while the run is still the read
       // status AND, for a terminal `merged`, while the PR is still recorded landed (row or audit).
       if (/UPDATE "feature_runs" SET "status" = \?, "delivery_label" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "status" = \?/.test(sql)) {
-        const [status, label, updated_at, feature_key, expect_status, , pr_key] = params;
+        const [status, label, updated_at, feature_key, expect_status, run_pr, run_proc, , pr_key] = params;
         const landed =
           (stores.pull_requests ?? []).some((p) => p.pr_key === pr_key && (p.status === "merged" || p.merged_at != null)) ||
           (stores.merges ?? []).some((m) => m.pr_key === pr_key && m.outcome === "merged");
         let changed = 0;
         for (const r of stores.feature_runs ?? []) {
-          if (r.feature_key === feature_key && r.status === expect_status && (status !== "merged" || landed)) {
+          if (
+            r.feature_key === feature_key &&
+            r.status === expect_status &&
+            (r.pr_key ?? null) === run_pr &&
+            (r.process_key ?? null) === run_proc &&
+            (status !== "merged" || landed)
+          ) {
             Object.assign(r, { status, delivery_label: label, updated_at });
             changed++;
           }
@@ -731,4 +737,29 @@ test("pollFeatureDelivery: a partial re-enroll keeps the PR row's persisted maxR
 
   assertEquals(vars?.maxRounds, 3, "the re-enrolled loop must not reset a custom budget to the default");
   assertEquals(stores.pull_requests[0].max_rounds, 3);
+});
+
+test("#1222 review: an old PR's merge never terminalizes a replacement run startFeature re-seeded mid-pass", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#9", status: "converging", pr_key: "o/r#19", process_key: "p1", delivery_label: null }];
+  stores.pull_requests = [
+    { pr_key: "o/r#19", status: "merged" },
+    { pr_key: "o/r#20", status: "converging" },
+  ];
+  const table = data.table.bind(data);
+  (data as any).table = (n: string, pk?: string) => {
+    const t: any = table(n, pk);
+    if (n !== "feature_runs") return t;
+    return {
+      ...t,
+      async find(where: any) {
+        const rows = (await t.find(where)).map((r: any) => ({ ...r }));
+        // A replacement incarnation (new PR + process) lands, still `converging`, before the write.
+        Object.assign(stores.feature_runs[0], { pr_key: "o/r#20", process_key: "p2" });
+        return rows;
+      },
+    };
+  };
+  await pollFeatureDelivery(data, STUB_ENGINE);
+  assertEquals(stores.feature_runs[0].status, "converging");
 });

@@ -51,6 +51,10 @@ export async function retractFalseMerge(
     // read. If anything moved since — e.g. `pr.mark-merged` confirmed and recorded a REAL merge — the
     // OPEN observation is stale, so abort the whole repair rather than erase a newer landing.
     if (expectedRevision !== undefined && (await landedRevisionOf(q, prKey)) !== expectedRevision) return false;
+    // A GitHub-confirmed merge is durable truth (`pr_merge_verifications`, written by the self-heal
+    // WITHOUT moving the revision): an OPEN observation racing it is stale — never retract it.
+    const verified = await q.query(`SELECT 1 FROM "pr_merge_verifications" WHERE "pr_key" = ?`, [prKey]);
+    if (verified.length > 0) return false;
     let changed = 0;
     changed += (
       await q.exec(
