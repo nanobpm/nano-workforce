@@ -70,3 +70,36 @@ test("#1239: findPostedCommand matches only the command posted since the attempt
   assert.deepEqual(findPostedCommand([{ id: 2, body: "@mergifyio queue\n\n<!-- x -->", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), { id: 2 });
   assert.equal(findPostedCommand(null, "@mergifyio queue", at), null);
 });
+
+test("#1239: a retry is vetoed (nothing reposted) when beforeRetry reports the head moved", async () => {
+  let posts = 0;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 502 Bad Gateway", { status: 502 }) };
+    },
+    findPosted: async () => null,
+    beforeRetry: async () => "head moved from a to b",
+    sleep: noSleep,
+  });
+  assert.equal(posts, 1);
+  assert.deepEqual(out, { ok: false, attempts: 1, reason: "head moved from a to b", aborted: true });
+});
+
+test("#1239: a throwing beforeRetry aborts (fail closed) rather than reposting", async () => {
+  let posts = 0;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 502 Bad Gateway", { status: 502 }) };
+    },
+    findPosted: async () => null,
+    beforeRetry: async () => {
+      throw new Error("boom");
+    },
+    sleep: noSleep,
+  });
+  assert.equal(posts, 1);
+  assert.equal(out.ok, false);
+  if (!out.ok) assert.equal(out.aborted, true);
+});

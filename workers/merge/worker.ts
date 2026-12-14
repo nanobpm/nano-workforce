@@ -604,6 +604,13 @@ export function makeHandler(deps: {
           const postOutcome = await postEnqueueCommentWithRetry({
             post: () => enqueueViaComment(repo, prNumber, token, comment),
             findPosted: async () => findPostedCommand(await readComments(repo, prNumber), comment, postedAt),
+            // A retry can come minutes later: re-check the head before each one so a push during the
+            // backoff never gets a queue command for an unreviewed head.
+            beforeRetry: async () => {
+              const h = await readHeadSha(repo, prNumber).catch(() => null);
+              if (h === null) return "head could not be re-read before retrying the enqueue command";
+              return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+            },
             ...deps.enqueueRetry,
           });
           const posted = postOutcome.ok ? { id: postOutcome.id } : null;
@@ -621,7 +628,17 @@ export function makeHandler(deps: {
               .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
               .catch(() => undefined);
           }
-          if (!ok) {
+          if (!postOutcome.ok && postOutcome.aborted === true) {
+            await app.data
+              .table("merges", "id")
+              .update(Number(enqueueRowId), {
+                outcome: "enqueue-abandoned",
+                detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
+              })
+              .catch(() => undefined);
+            outcome = "retry";
+            detail = `${postOutcome.reason}; re-verifying before enqueue`;
+          } else if (!ok) {
             const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
             // Correct the write-ahead row: the command was never posted, so it must neither audit as
             // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).

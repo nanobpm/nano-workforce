@@ -14,7 +14,9 @@ export type EnqueuePostAttempt = { ok: true; id: number | null } | { ok: false; 
 
 export type EnqueuePostOutcome =
   | { ok: true; id: number | null; attempts: number; adopted: boolean }
-  | { ok: false; attempts: number; reason: string; failure: GithubFailure };
+  | { ok: false; attempts: number; reason: string; failure: GithubFailure; aborted?: false }
+  /** `beforeRetry` vetoed a retry (e.g. the PR head moved during backoff): nothing more was posted. */
+  | { ok: false; attempts: number; reason: string; aborted: true };
 
 export const ENQUEUE_POST_MAX_ATTEMPTS = 4;
 export const ENQUEUE_POST_BASE_DELAY_MS = 2_000;
@@ -42,6 +44,9 @@ export async function postEnqueueCommentWithRetry(opts: {
   /** Did a previous (failed/timed-out) attempt actually land? Returns the comment id, or null. A
    * probe failure is treated as "not found" (the retry then proceeds). */
   findPosted: () => Promise<{ id: number | null } | null>;
+  /** Re-validate preconditions before each RETRY post (not the first): return null to proceed, or a
+   * reason to abort without posting (e.g. the PR head moved during the backoff). A throw aborts too. */
+  beforeRetry?: () => Promise<string | null>;
   maxAttempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
@@ -79,6 +84,10 @@ export async function postEnqueueCommentWithRetry(opts: {
     await sleep(enqueueRetryDelayMs(failure, attempt, now(), opts.baseDelayMs ?? ENQUEUE_POST_BASE_DELAY_MS, opts.maxDelayMs ?? ENQUEUE_POST_MAX_DELAY_MS));
     const landed = await opts.findPosted().catch(() => null);
     if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
+    if (opts.beforeRetry) {
+      const veto = await opts.beforeRetry().catch((e: unknown) => `precondition re-check failed: ${String(e)}`);
+      if (veto !== null) return { ok: false, attempts: attempt, reason: veto, aborted: true };
+    }
   }
 }
 
