@@ -12,6 +12,7 @@ import {
   recordConvergeShadow,
 } from "./convergeShadow.ts";
 import { trainDecisionModel } from "./decisionTrain.ts";
+import { featurize } from "./scoreChoices.ts";
 
 const cleanInput: ConvergeGateInput = {
   unresolvedThreadCount: 0,
@@ -42,9 +43,27 @@ test("buildShadowText is deterministic and reflects the inputs", () => {
   const a = buildShadowText(input);
   const b = buildShadowText(input);
   assertEquals(a, b);
-  assert(a.includes("unresolved-threads 2"), a);
-  assert(a.includes("unacked-advisories 1"), a);
+  assert(a.includes("unresolvedthreads2"), a);
+  assert(a.includes("unackedadvisories1"), a);
   assert(a.includes("typo"), a);
+});
+
+test("buildShadowText keeps each counter distinct after tokenization (no feature-vector collisions)", () => {
+  const counters = [
+    "unresolvedThreadCount",
+    "unresolvedAckThreadCount",
+    "unresolvedAgentThreadCount",
+  ] as const;
+  const vec = (text: string, ngram: 1 | 2) => [...featurize(text, 1 << 16, ngram)].join(",");
+  for (const ngram of [1, 2] as const) {
+    const seen = new Set<string>();
+    for (const c of counters) {
+      seen.add(vec(buildShadowText({ ...cleanInput, [c]: 1 }), ngram));
+    }
+    seen.add(vec(buildShadowText({ ...cleanInput, operatorFeedback: [{ label: "x" }] }), ngram));
+    seen.add(vec(buildShadowText({ ...cleanInput, suppressedAdvisories: [{ key: "k", label: "l" }], acknowledgedKeys: ["k"] }), ngram));
+    assertEquals(seen.size, counters.length + 2);
+  }
 });
 
 test("observeConvergeShadow with no model records only the labelled row (graceful path)", () => {

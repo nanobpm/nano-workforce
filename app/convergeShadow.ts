@@ -34,18 +34,21 @@ export function deriveGateLabel(result: ConvergeGateResult): ConvergeLabel {
 }
 
 /** A deterministic, model-agnostic text view of the gate inputs — the features the shadow scores and
- *  the trainer learns from. Order-stable so identical inputs always yield identical text. */
+ *  the trainer learns from. Order-stable so identical inputs always yield identical text.
+ *  Each counter is ONE alphanumeric token (`name` + value): `tokenize` splits on non-alphanumerics,
+ *  so `name value` would make the count a shared token and collide distinct states (e.g. 1 unresolved
+ *  thread vs 1 unresolved ack thread — `escalate` vs `ack-retry`). */
 export function buildShadowText(input: ConvergeGateInput): string {
   const unresolvedAck = input.unresolvedAckThreadCount ?? 0;
   const acked = new Set(input.acknowledgedKeys);
   const unacked = input.suppressedAdvisories.filter((a) => !acked.has(a.key));
   const parts = [
-    `unresolved-threads ${input.unresolvedThreadCount}`,
-    `unresolved-ack-threads ${unresolvedAck}`,
-    `unresolved-agent-threads ${input.unresolvedAgentThreadCount ?? 0}`,
-    `operator-feedback ${input.operatorFeedback?.length ?? 0}`,
-    `suppressed-advisories ${input.suppressedAdvisories.length}`,
-    `unacked-advisories ${unacked.length}`,
+    `unresolvedthreads${input.unresolvedThreadCount}`,
+    `unresolvedackthreads${unresolvedAck}`,
+    `unresolvedagentthreads${input.unresolvedAgentThreadCount ?? 0}`,
+    `operatorfeedback${input.operatorFeedback?.length ?? 0}`,
+    `suppressedadvisories${input.suppressedAdvisories.length}`,
+    `unackedadvisories${unacked.length}`,
   ];
   if (unacked.length > 0) {
     parts.push(`labels ${[...unacked.map((a) => a.label)].sort().join(" ")}`);
