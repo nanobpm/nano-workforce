@@ -12,7 +12,8 @@
 // Cross-runtime: runs under Node (`node:child_process`).
 
 import { createHash } from "node:crypto";
-import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, throwOnGraphqlErrors } from "./githubTransient.ts";
+import type { EnqueuePostAttempt } from "./enqueueComment.ts";
+import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -60,6 +61,45 @@ export async function runGh(args: string[], opts: { timeoutMs?: number } = {}): 
         else resolve(String(stdout));
       },
     );
+  });
+}
+
+/** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
+async function runGhIncluding(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const { execFile } = await import("node:child_process");
+  return await new Promise((resolve) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")) });
+    });
+  });
+}
+
+/** Split `gh api -i` output into the HTTP status, response headers and body. */
+export function parseGhIncludeOutput(out: string): { status: number | null; headers: Map<string, string>; body: string } {
+  const headers = new Map<string, string>();
+  const norm = out.replace(/\r\n/g, "\n");
+  const m = /^HTTP\/[\d.]+\s+(\d{3})[^\n]*\n/.exec(norm);
+  if (!m) return { status: null, headers, body: out };
+  const rest = norm.slice(m[0].length);
+  const end = rest.indexOf("\n\n");
+  const head = end === -1 ? rest : rest.slice(0, end);
+  for (const line of head.split("\n")) {
+    const i = line.indexOf(":");
+    if (i > 0) headers.set(line.slice(0, i).trim().toLowerCase(), line.slice(i + 1).trim());
+  }
+  return { status: Number(m[1]), headers, body: end === -1 ? "" : rest.slice(end + 2) };
+}
+
+/** The structured error for a failed `gh api -i` call: status + Retry-After/rate-limit headers. */
+export function ghIncludeError(stdout: string, stderr: string, now: Date = new Date()): GithubReadError {
+  const { status, headers } = parseGhIncludeOutput(stdout);
+  const bag = { get: (k: string) => headers.get(k.toLowerCase()) ?? null };
+  const remRaw = bag.get("x-ratelimit-remaining");
+  const rem = remRaw === null || remRaw.trim() === "" ? null : Number(remRaw);
+  return new GithubReadError(stderr.trim() || (status !== null ? `HTTP ${status}` : "gh api failed"), {
+    status,
+    retryAt: retryAtFromHeaders(bag, now),
+    rateLimitRemaining: rem !== null && Number.isFinite(rem) ? rem : null,
   });
 }
 
@@ -2854,21 +2894,32 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
-): Promise<{ id: number | null } | null> {
+): Promise<EnqueuePostAttempt> {
   // Returns the posted comment's id (null when the transport answered without a readable one), or
-  // `null` when the post failed. The id anchors Mergify-reply classification to THIS command (#1165).
+  // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
+  // it). The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
-    try {
-      const out = await runGh(["api", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`, "--jq", ".id"]);
-      const id = Number(out.trim());
-      return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
-    } catch {
-      return null;
+    // `-i` makes gh print the HTTP status line + headers (on failure too), so a secondary-limit
+    // `Retry-After` reaches the classifier instead of being lost with stdout (review #1240).
+    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`]);
+    if (r.ok) {
+      const parsed = parseGhIncludeOutput(r.stdout);
+      let id = Number.NaN;
+      try {
+        const body: unknown = JSON.parse(parsed.body);
+        id = body !== null && typeof body === "object" ? Number(Reflect.get(body, "id")) : Number.NaN;
+      } catch {
+        // An unreadable body still means GitHub accepted the post; only the id is unknown.
+      }
+      return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
     }
+    return { ok: false, error: ghIncludeError(r.stdout, r.stderr) };
   }
-  if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
+  if (!token) return { ok: false, error: new GithubReadError("no GitHub transport available (configure gh or GITHUB_TOKEN)") };
+  let r: Response;
+  try {
+    r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2876,11 +2927,14 @@ export async function enqueueViaComment(
       "content-type": "application/json",
     },
     body: JSON.stringify({ body: comment }),
-  });
-  if (!r.ok) return null;
+    });
+  } catch (error) {
+    return { ok: false, error };
+  }
+  if (!r.ok) return { ok: false, error: await githubHttpErrorFrom(r) };
   const j: unknown = await r.json().catch(() => null);
   const id = j !== null && typeof j === "object" && "id" in j ? Number(j.id) : Number.NaN;
-  return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
+  return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
 }
 
 // ── Epic base-branch admission (ADR 0003, rule 2) ───────────────────────────
