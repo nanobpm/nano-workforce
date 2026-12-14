@@ -4,7 +4,7 @@
 // variables. This step decides whether the tick does anything:
 //   • NANO_ISSUE_LABELLING off (the default) → no-op;
 //   • a previous tick still between collect and apply (its agent is running) → no-op (overlap guard). A
-//     previous tick PARKED on its human review task does not block: its issues are already in the
+//     previous tick PARKED on its open human review task (checked on the engine) does not block: its issues are already in the
 //     ledger, so the new tick can't collect them again;
 //   • otherwise collect up to NANO_ISSUE_LABELLING_MAX_ISSUES open, unlabelled issues per configured repo
 //     that the ledger hasn't decided yet, each carrying the repo's applicable labels.
@@ -17,7 +17,7 @@ import {
   applicableLabels,
   decidedTriageKeys,
   ISSUE_LABELLING_PROCESS_ID,
-  issueLabellingDecisions,
+  ISSUE_LABELLING_REVIEW_ELEMENT,
   issueLabellingEnabled,
   issueLabellingMaxIssues,
   issueLabellingRepos,
@@ -36,10 +36,14 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
 
   const selfKey = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
   const active = await app.engine.searchProcessInstances({ processDefinitionId: ISSUE_LABELLING_PROCESS_ID, state: "ACTIVE" });
-  const parkedForReview = new Set(
-    (await issueLabellingDecisions(app.data).all()).filter((r) => r.status === "escalated" && r.process_key).map((r) => String(r.process_key)),
-  );
-  const running = active.filter((i) => String(i.processInstanceKey) !== selfKey && !parkedForReview.has(String(i.processInstanceKey)));
+  // Only an instance PARKED on its open review user task is exempt — an `escalated` ledger row alone does
+  // not prove that (the apply worker writes it mid-batch, and may still be running or retrying).
+  const others = active.filter((i) => String(i.processInstanceKey) !== selfKey);
+  const running: typeof others = [];
+  for (const i of others) {
+    const open = await app.engine.searchUserTasks({ processInstanceKey: String(i.processInstanceKey), state: "CREATED" });
+    if (!open.some((t) => t.elementId === ISSUE_LABELLING_REVIEW_ELEMENT)) running.push(i);
+  }
   if (running.length > 0) {
     app.log.info("issue-labelling collect: previous tick still running — no-op", { running: running.length });
     return idle("previous tick still running");
@@ -56,13 +60,15 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     }
     try {
       const labels = await listRepoLabels(repo, token);
-      const issues = await listOpenIssues(repo, max * 5, token);
+      // Filter for eligibility WHILE paginating so a page of already-labelled/decided issues can't
+      // starve the batch: the limit counts only eligible issues.
+      const issues = await listOpenIssues(repo, max, token, (i) => i.labels.length === 0 && !decided.has(`${repo}#${i.number}`));
       if (labels === null || issues === null) {
         app.log.warn("issue-labelling collect: no GitHub transport (gh absent and no GITHUB_TOKEN)", { repo });
         continue;
       }
       const allowed = applicableLabels(labels);
-      const fresh = issues.filter((i) => i.labels.length === 0 && !decided.has(`${repo}#${i.number}`)).slice(0, max);
+      const fresh = issues.slice(0, max);
       for (const i of fresh) {
         candidates.push({ repo, issue: i.number, title: i.title, body: i.body.slice(0, MAX_BODY_CHARS), url: i.url, labels: allowed });
       }

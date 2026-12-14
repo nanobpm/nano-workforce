@@ -3483,7 +3483,12 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 /** List up to `limit` open issues (oldest-updated first is NOT guaranteed — GitHub's default
  *  `created desc`), excluding pull requests. `null` when no transport is usable. */
-export async function listOpenIssues(repo: string, limit: number, token: string): Promise<GhIssue[] | null> {
+export async function listOpenIssues(
+  repo: string,
+  limit: number,
+  token: string,
+  accept: (issue: GhIssue) => boolean = () => true,
+): Promise<GhIssue[] | null> {
   if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
   const issues: GhIssue[] = [];
   for (let page = 1; page <= 10 && issues.length < limit; page++) {
@@ -3497,13 +3502,14 @@ export async function listOpenIssues(repo: string, limit: number, token: string)
       const labels = Array.isArray(r.labels)
         ? r.labels.map((l) => (typeof l === "string" ? l : isRecord(l) ? String(l.name ?? "") : "")).filter((n) => n !== "")
         : [];
-      issues.push({
+      const issue: GhIssue = {
         number: r.number,
         title: typeof r.title === "string" ? r.title : "",
         body: typeof r.body === "string" ? r.body : "",
         url: typeof r.html_url === "string" ? r.html_url : `https://github.com/${repo}/issues/${r.number}`,
         labels,
-      });
+      };
+      if (accept(issue)) issues.push(issue);
     }
     if (res.length < 100) break;
   }

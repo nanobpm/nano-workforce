@@ -9,6 +9,7 @@
 //   rejected  — no usable proposal (none returned, or nothing applicable);
 //   failed    — the label write (or the live label read) failed; retried on a later tick.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { captureFrictionFromJob } from "../../app/friction.ts";
 import { addIssueLabels, listRepoLabels } from "../../app/github.ts";
 import {
   type IssueLabellingProposal,
@@ -25,6 +26,8 @@ type Out = WorkerOutputs["pr.issue-labelling-apply"] & Record<string, unknown>;
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
+  // Persist the labelling agent's self-reported `friction` notes (idempotent, best-effort; issue #1101).
+  await captureFrictionFromJob(app.data, job);
   const processKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
   const candidates = parseCandidates(job.variables.candidates);
   const claimed = new Set(candidates.map((c) => `${c.repo}#${c.issue}`));

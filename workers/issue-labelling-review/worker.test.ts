@@ -80,3 +80,12 @@ test("skip (or no decision) writes nothing and marks this instance's proposals s
     assertEquals(await statuses(data), { "o/r#1": "skipped", "o/r#2": "skipped", "o/r#3": "escalated" });
   });
 });
+
+test("apply matches labels case-insensitively and writes the repo's current spelling", async () => {
+  const gh: Gh = { labels: ["Bug"], posts: [] };
+  await withApp(gh, async (run, data) => {
+    await run({ decision: "apply" });
+    assertEquals(gh.posts, [{ issue: 1, labels: ["Bug"] }]);
+    assertEquals((await statuses(data))["o/r#1"], "applied");
+  });
+});

@@ -110,3 +110,12 @@ test("a failed label write is recorded as failed (retried next tick), not applie
     assertEquals((await ledger(data))["o/r#1"].status, "failed");
   });
 });
+
+test("persists the agent's self-reported friction notes", async () => {
+  const gh: Gh = { labels: { "o/r": ["bug"] }, posts: [] };
+  await withApp(gh, async (run, data) => {
+    await run({ candidates: [], proposals: "[]", friction: [{ what: "slow labels api", surface: "prompt" }] });
+    const rows = await data.open().query<{ what: string }>("SELECT what FROM friction_self_reports", []);
+    assertEquals(rows.map((r) => r.what), ["slow labels api"]);
+  });
+});

@@ -39,7 +39,7 @@ const issue = (n: number, labels: string[] = [], extra: Record<string, unknown> 
 type Out = { candidateCount: number; candidates: string[]; agentSlaTimeout?: string; skippedReason?: string };
 
 async function withApp(
-  opts: { env: Record<string, string>; gh: Gh; active?: string[] },
+  opts: { env: Record<string, string>; gh: Gh; active?: string[]; parked?: string[] },
   fn: (run: () => Promise<Out>, data: DataLayer) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-triage-col-"));
@@ -53,6 +53,8 @@ async function withApp(
   try {
     const engine = {
       searchProcessInstances: () => Promise.resolve([...(opts.active ?? []), "PI-THIS"].map((processInstanceKey) => ({ processInstanceKey, state: "ACTIVE" }))),
+      searchUserTasks: (q: { processInstanceKey: string }) =>
+        Promise.resolve((opts.parked ?? []).includes(q.processInstanceKey) ? [{ elementId: "issue-labelling-review", processInstanceKey: q.processInstanceKey }] : []),
     };
     const log = { info: () => {}, warn: () => {}, error: () => {} };
     const run = async () => (await handler({ jobKey: "J", processInstanceKey: "PI-THIS", variables: {} } as never, { data: app.db, engine, log } as never)) as Out;
@@ -109,8 +111,23 @@ test("overlap guard: a previous tick still running makes this tick a no-op", asy
   });
 });
 
-test("a previous tick parked on its human review does not block a new tick", async () => {
+test("an escalated ledger row alone (apply still running, no open review task) still blocks", async () => {
   await withApp({ env: ON, gh: gh(), active: ["PI-OLD"] }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "escalated", labels: ["bug"], processKey: "PI-OLD" });
+    assertEquals((await run()).skippedReason, "previous tick still running");
+  });
+});
+
+test("eligibility is filtered while paginating: a full page of labelled issues does not starve the batch", async () => {
+  const g = gh();
+  g.issues["o/r"] = [...Array.from({ length: 150 }, (_, i) => issue(1000 - i, ["bug"])), issue(7)];
+  await withApp({ env: { ...ON, NANO_ISSUE_LABELLING_MAX_ISSUES: "1" }, gh: g }, async (run) => {
+    assertEquals((await run()).candidates.map((c) => JSON.parse(c).issue), [7]);
+  });
+});
+
+test("a previous tick parked on its human review does not block a new tick", async () => {
+  await withApp({ env: ON, gh: gh(), active: ["PI-OLD"], parked: ["PI-OLD"] }, async (run, data) => {
     await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "escalated", labels: ["bug"], processKey: "PI-OLD" });
     const out = await run();
     // Issue 1 is already in the ledger (escalated, awaiting that review), so only 4 and 5 are new.

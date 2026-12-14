@@ -28,7 +28,7 @@ const handler: AppJobHandler<In, Record<string, unknown>> = async (job, app) => 
   const note = typeof job.variables.note === "string" && job.variables.note.trim() !== "" ? job.variables.note.trim().slice(0, 500) : null;
   const rows = processKey === "" ? [] : await escalatedForInstance(app.data, processKey);
   const token = process.env.GITHUB_TOKEN ?? "";
-  const live = new Map<string, Set<string> | Error>();
+  const live = new Map<string, Map<string, string> | Error>();
 
   let applied = 0;
   let skipped = 0;
@@ -48,7 +48,7 @@ const handler: AppJobHandler<In, Record<string, unknown>> = async (job, app) => 
     if (allowed === undefined) {
       try {
         const names = await listRepoLabels(r.repo, token);
-        allowed = names === null ? new Error("no GitHub transport") : new Set(applicableLabels(names));
+        allowed = names === null ? new Error("no GitHub transport") : new Map(applicableLabels(names).map((n) => [n.toLowerCase(), n]));
       } catch (err) {
         allowed = new Error(errText(err));
       }
@@ -59,7 +59,9 @@ const handler: AppJobHandler<In, Record<string, unknown>> = async (job, app) => 
       failed++;
       continue;
     }
-    const labels = proposed.filter((l) => allowed.has(l));
+    // Case-insensitive like `validateProposal`, writing the repo's CURRENT spelling (a maintainer may
+    // have recapitalised a label while the review was pending).
+    const labels = [...new Set(proposed.map((l) => allowed.get(l.trim().toLowerCase())).filter((l): l is string => l !== undefined))];
     if (labels.length === 0) {
       await recordTriageDecision(app.data, { ...base, status: "rejected", labels: [], reason: "approved labels no longer exist on the repo" });
       continue;
