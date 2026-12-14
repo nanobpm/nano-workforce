@@ -6238,14 +6238,24 @@ async function adoptionSettled(
 /** Reads whether GitHub reports the PR merged (`null` = unreadable). Injectable for tests. */
 export type AdoptMergedReader = (repo: string, number: number) => Promise<boolean | null>;
 
+/** Bounded state-only read (#1223 review): Adopt is awaited by the poller's auto-adopt, so the merged
+ *  confirmation must not run the unbounded, enrichment-heavy `fetchPrState`. A stalled/unreadable
+ *  read yields `null`, which `adoptionSettled` fails closed on (the PR stays listed). */
 export const defaultAdoptMergedReader: AdoptMergedReader = async (repo, number) => {
-  try {
-    const st = await fetchPrState(repo, number, readEnv("GITHUB_TOKEN") ?? "");
-    return st == null ? null : st.merged === true;
-  } catch {
-    return null;
-  }
+  const st = await lookupMissingPr(repo, number, readEnv("GITHUB_TOKEN") ?? "");
+  // `not_found`/unknown → `null` (fails closed); only an answered state is a verdict.
+  return st === "merged" ? true : st === "open" || st === "closed" ? false : null;
 };
+
+/** A locally-`merged` row GitHub reports OPEN is restarted by Adopt; `submitPr` clears `merged_at`, but
+ *  the canonical derivation (app/prTrackingReadModel.ts `landedEdge`) ALSO reads `merged` from any
+ *  `merges.outcome='merged'` audit — which would keep the fresh loop reading `merged` and let a replayed
+ *  Adopt start a second instance (#1223 review). Retag the contradicted audit (kept for history, not
+ *  deleted) so the derivation reflects GitHub's truth before the restart. */
+export const CONTRADICTED_MERGE_OUTCOME = "merged-contradicted";
+async function retireContradictedMergeAudit(data: DataLayer, prKey: string): Promise<void> {
+  await data.open().exec("UPDATE merges SET outcome = ? WHERE pr_key = ? AND outcome = 'merged'", [CONTRADICTED_MERGE_OUTCOME, prKey]);
+}
 
 /** Adopt an unmanaged open PR (issue #1223): start its convergence loop through the ONE canonical
  *  `submitPr`, then drop its `unmanaged_prs` row once management is established. Serialized per PR on
@@ -6295,7 +6305,10 @@ export async function adoptUnmanagedPr(
     const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
     parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
     const confirm = () => readMerged(parsed.repo, parsed.number);
-    if (await adoptionSettled(await prsTracking(data).get(parsed.prKey), confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
+    const row = await prsTracking(data).get(parsed.prKey);
+    if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
+    // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
+    if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
     const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
     return r;

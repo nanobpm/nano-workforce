@@ -85,6 +85,16 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      if (/^UPDATE merges SET outcome = \? WHERE pr_key = \? AND outcome = 'merged'$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.merges?.rows ?? []) {
+          if (r.pr_key === params[1] && r.outcome === "merged") {
+            r.outcome = params[0];
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) = lower\(\?\)$/.test(sql)) {
         const store = stores.unmanaged_prs;
         const before = store?.rows.length ?? 0;
@@ -3593,6 +3603,7 @@ function adoptFixture(row: any | null, policy: any[] = []) {
     pr_dependencies: { rows: [], key: "pr_key" },
     auto_accept_policies: { rows: policy, key: "subject_key" },
     unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
+    merges: { rows: [{ id: 1, pr_key: PR_KEY, outcome: "merged" }, { id: 2, pr_key: PR_KEY, outcome: "queued" }], key: "id" },
   };
   const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
   let calls = 0;
@@ -3617,11 +3628,17 @@ test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, 
     await adoptUnmanagedPr(stale.data, stale.engine, stale.parsed, undefined, async () => null, async () => false);
     assertEquals(stale.calls(), 1, "an open PR with a stale local merged state is restarted");
     assertEquals(stale.stores.unmanaged_prs.rows.length, 0);
+    assertEquals(
+      stale.stores.merges.rows.map((r: any) => r.outcome),
+      ["merged-contradicted", "queued"],
+      "the contradicted merged audit is retired so the canonical derivation no longer reads `merged`",
+    );
     for (const verdict of [true, null]) {
       const f = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
       const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null, async () => verdict);
       assertEquals(r.alreadyRunning, true, `merged=${verdict}: replay guard holds (unreadable fails closed)`);
       assertEquals(f.calls(), 0);
+      assertEquals(f.stores.merges.rows[0].outcome, "merged", "a confirmed/unknown merge keeps its audit");
     }
   });
 });
