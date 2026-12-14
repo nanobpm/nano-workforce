@@ -104,7 +104,6 @@
           <nano:extend name="pendingChecks" type="integer" optional="true" />
           <nano:extend name="updatePending" type="boolean" optional="true" />
           <nano:extend name="stallRoundsNext" type="integer" optional="true" />
-          <nano:extend name="mergeState" type="string" optional="true" />
           <nano:extend name="stallHead" type="string" optional="true" />
           <nano:extend name="checksPendingSince" type="string" optional="true" />
           <nano:extend name="pendingHold" type="boolean" optional="true" />

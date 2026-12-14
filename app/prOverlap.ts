@@ -368,10 +368,26 @@ export interface OverlapIo {
   addDependency: (prKey: string, depKey: string, rows: readonly PrOverlap[]) => Promise<boolean>;
 }
 
+/** Deadline for each GitHub call of the overlap pass (#1137 review). The pass runs before
+ * `createInstance` while holding the repo-wide overlap lock, so an unbounded request that never settles
+ * would block this enrollment AND every later one in the repo. Each default transport call is cancelled
+ * on expiry (gh child killed / fetch aborted); {@link withOverlapDeadline} additionally races every
+ * injected seam so even a non-cancellable one can't hold the lock. */
+export const OVERLAP_IO_TIMEOUT_MS = 15_000;
+
+/** Race `p` against a deadline: rejects after `ms` so the caller logs-and-skips instead of hanging. */
+export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([p, expiry]).finally(() => clearTimeout(timer));
+}
+
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
-  fetchFiles: fetchPrFiles,
-  fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token))?.body ?? null,
-  updateBody: updatePrBody,
+  fetchFiles: (repo, number, token) => fetchPrFiles(repo, number, token, OVERLAP_IO_TIMEOUT_MS),
+  fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token, OVERLAP_IO_TIMEOUT_MS))?.body ?? null,
+  updateBody: (repo, number, body, token) => updatePrBody(repo, number, body, token, OVERLAP_IO_TIMEOUT_MS),
   addDependency,
 });
 
@@ -387,6 +403,7 @@ export async function detectPrOverlaps(
   token: string,
   io: OverlapIo,
   laneSerialised: (a: string, b: string) => boolean = () => false,
+  deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
 ): Promise<PrOverlap[]> {
   const peers = others.filter((o) => o.repo === self.repo && o.prKey !== self.prKey);
   if (peers.length === 0) return [];
@@ -395,7 +412,7 @@ export async function detectPrOverlaps(
   // enrolling PR means no overlap is derived — the run proceeds unserialised, and says so.
   let selfFiles: string[] | null = null;
   try {
-    selfFiles = await io.fetchFiles(self.repo, self.number, token);
+    selfFiles = await withOverlapDeadline(io.fetchFiles(self.repo, self.number, token), deadlineMs, `${self.prKey} files`);
   } catch (err) {
     console.warn(`[overlap] ${self.prKey} files: ${err} — enrolling without overlap ordering`);
   }
@@ -403,7 +420,7 @@ export async function detectPrOverlaps(
   filesByPr.set(self.prKey, selfFiles);
   for (const o of peers) {
     try {
-      const f = await io.fetchFiles(o.repo, o.number, token);
+      const f = await withOverlapDeadline(io.fetchFiles(o.repo, o.number, token), deadlineMs, `${o.prKey} files`);
       if (f) filesByPr.set(o.prKey, f);
     } catch (err) {
       console.warn(`[overlap] ${o.prKey} files: ${err}`);
@@ -427,7 +444,7 @@ export async function detectPrOverlaps(
     }
   }
   if (overlaps.length === 0) return [];
-  await refreshOverlapBodies(data, overlaps.map((o) => o.prKey), token, io);
+  await refreshOverlapBodies(data, overlaps.map((o) => o.prKey), token, io, deadlineMs);
   return overlaps;
 }
 
@@ -439,7 +456,8 @@ export async function refreshOverlapBodies(
   data: DataLayer,
   keys: Iterable<string>,
   token: string,
-  io: Pick<OverlapIo, "fetchBody" | "updateBody"> = { fetchBody: defaultOverlapIo(async () => false).fetchBody, updateBody: updatePrBody },
+  io: Pick<OverlapIo, "fetchBody" | "updateBody"> = defaultOverlapIo(async () => false),
+  deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
 ): Promise<void> {
   const touched = new Set(keys);
   if (touched.size === 0) return;
@@ -454,10 +472,10 @@ export async function refreshOverlapBodies(
     const p = parsePr(key);
     if (!p) continue;
     try {
-      const body = await io.fetchBody(p.repo, p.number, token);
+      const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
       if (body === null) continue;
       const next = renderOverlapSection(body, all.get(key) ?? []);
-      if (next !== body) await io.updateBody(p.repo, p.number, next, token);
+      if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
     } catch (err) {
       console.warn(`[overlap] ${key} body: ${err}`);
     }

@@ -18,6 +18,10 @@ export interface PrLaneDecision {
   laneHeadOf: string | null;
   laneHeadTaskId: string | null;
   laneTaskIds: string[];
+  /** The lane's still-to-land PR keys in the CANONICAL landing order (head first) — the one order
+   * {@link planLane} releases them in. Consumers deriving "who waits on whom" inside a lane (e.g. the
+   * overlap planner's cycle check, #1137 review) must read THIS, never model both directions. */
+  laneOrderPrKeys: string[];
 }
 
 export interface TaskDependencyEdge {
@@ -69,6 +73,31 @@ function compareTaskOrder(
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** The lane's unmerged PR-backed tasks in canonical landing order (depth, then task id). */
+export function laneLandingOrder(
+  laneTaskIds: readonly string[],
+  taskToPr: ReadonlyMap<string, string>,
+  mergedPrKeys: ReadonlySet<string>,
+  taskDepth?: ReadonlyMap<string, number>,
+): string[] {
+  return laneTaskIds
+    .filter((taskId) => {
+      const prKey = taskToPr.get(taskId);
+      return prKey && !mergedPrKeys.has(prKey);
+    })
+    .sort((a, b) => compareTaskOrder(a, b, taskDepth));
+}
+
+/** Directed "waits on" edges a lane imposes: each later PR in landing order depends on every earlier
+ * one. Derived from the ONE canonical order (#1137 review) — never both directions. */
+export function laneOrderEdges(laneOrderPrKeys: readonly string[]): { pr_key: string; depends_on_key: string }[] {
+  const out: { pr_key: string; depends_on_key: string }[] = [];
+  for (let j = 1; j < laneOrderPrKeys.length; j++) {
+    for (let i = 0; i < j; i++) out.push({ pr_key: laneOrderPrKeys[j], depends_on_key: laneOrderPrKeys[i] });
+  }
+  return out;
+}
+
 /** Plan one serial landing lane. Singleton lanes never hold their sole PR; lanes with no unmerged
  * PR-backed members have no head. */
 export function planLane(
@@ -80,12 +109,7 @@ export function planLane(
   if (laneTaskIds.length <= 1) {
     return { headTaskId: null, headPrKey: null, heldTaskIds: [], heldPrKeys: [] };
   }
-  const candidates = laneTaskIds
-    .filter((taskId) => {
-      const prKey = taskToPr.get(taskId);
-      return prKey && !mergedPrKeys.has(prKey);
-    })
-    .sort((a, b) => compareTaskOrder(a, b, taskDepth));
+  const candidates = laneLandingOrder(laneTaskIds, taskToPr, mergedPrKeys, taskDepth);
   const headTaskId = candidates[0] ?? null;
   const headPrKey = headTaskId ? taskToPr.get(headTaskId) ?? null : null;
   const heldTaskIds = candidates.slice(1);
@@ -111,7 +135,10 @@ export function planPrLane(
       laneHeadOf: plan.headPrKey,
       laneHeadTaskId: plan.headTaskId,
       laneTaskIds: [...lane],
+      laneOrderPrKeys: laneLandingOrder(lane, taskToPr, mergedPrKeys, taskDepth)
+        .map((t) => taskToPr.get(t))
+        .filter((k): k is string => !!k),
     };
   }
-  return { isHeld: false, laneHeadOf: null, laneHeadTaskId: null, laneTaskIds: [] };
+  return { isHeld: false, laneHeadOf: null, laneHeadTaskId: null, laneTaskIds: [], laneOrderPrKeys: [] };
 }

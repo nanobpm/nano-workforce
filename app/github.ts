@@ -1672,6 +1672,51 @@ interface MergeQueueMembershipResponse {
   } | null;
 }
 
+/** Remove a PR from its base branch's native GitHub merge queue (GraphQL `dequeuePullRequest`), e.g.
+ * when a queued PR's recorded dependency is still open (#1137 review): it must not land ahead of its
+ * prerequisite. Bounded by `timeoutMs` (gh killed / fetch aborted). Resolves `true` when GitHub
+ * accepted the dequeue, `false` on a refusal (e.g. not queued), `null` with no usable transport. */
+export async function dequeuePr(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const [owner, name] = repo.split("/");
+  const lookup = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id}}}";
+  const mutation = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}";
+  const mode = githubTransport();
+  const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGhHere && !token) return null;
+  const call = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
+    if (useGhHere) {
+      const args = ["api", "graphql", "-f", `query=${query}`];
+      for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
+      return JSON.parse(await runGh(args, { timeoutMs }));
+    }
+    const r = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: vars }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.json();
+  };
+  const looked = await call(lookup, { o: owner, r: name, n: Number(number) });
+  const id =
+    isRecord(looked) && isRecord(looked.data) && isRecord(looked.data.repository) && isRecord(looked.data.repository.pullRequest)
+      ? looked.data.repository.pullRequest.id
+      : undefined;
+  if (typeof id !== "string") return false;
+  try {
+    const res = await call(mutation, { id });
+    return isRecord(res) && !("errors" in res && Array.isArray(res.errors) && res.errors.length > 0);
+  } catch {
+    return false;
+  }
+}
+
 /** Read GROUND-TRUTH native-merge-queue membership for a PR the merge loop enqueued (parked at
  * `wait-landed`), so an eviction is OBSERVED rather than inferred from `mergeStateStatus` (which
  * cannot see a CI-on-`merge_group` eviction — the head reverts to BLOCKED/UNSTABLE/CLEAN, never
@@ -2065,9 +2110,14 @@ export async function fetchPrFiles(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs?: number,
 ): Promise<string[] | null> {
+  // `timeoutMs` (optional; absent = unbounded) bounds the whole read: the gh child is killed, and ONE
+  // AbortSignal spans every token-mode page request and body read (#1137 review: the overlap pass
+  // awaits this under the repo-wide overlap lock, so a stalled request must not hold it).
+  const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "files"]);
+    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "files"], timeoutMs === undefined ? {} : { timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { files?: { path?: string }[] };
     return (j.files ?? []).map((f) => f.path ?? "").filter((p) => p !== "");
@@ -2079,7 +2129,10 @@ export async function fetchPrFiles(
   for (let page = 1; page <= MAX_PAGES; page++) {
     const r = await githubFetch(
       `https://api.github.com/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`,
-      { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
+      {
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        ...(signal === undefined ? {} : { signal }),
+      },
     );
     if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2107,10 +2160,11 @@ export async function updatePrBody(
   number: number | string,
   body: string,
   token: string,
+  timeoutMs?: number,
 ): Promise<"updated" | null> {
   const path = `repos/${repo}/pulls/${number}`;
   if (await useGh()) {
-    await runGh(["api", path, "-X", "PATCH", "-f", `body=${body}`]);
+    await runGh(["api", path, "-X", "PATCH", "-f", `body=${body}`], timeoutMs === undefined ? {} : { timeoutMs });
     return "updated";
   }
   if (!token) return null;
@@ -2122,6 +2176,7 @@ export async function updatePrBody(
       "content-type": "application/json",
     },
     body: JSON.stringify({ body }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   });
   if (r.ok) return "updated";
   throw await githubHttpErrorFrom(r);

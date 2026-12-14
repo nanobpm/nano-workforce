@@ -12,7 +12,7 @@
 // transition. Each wait subscribes to a DIFFERENT catch, so the pre-check must publish the escape
 // message THAT wait correlates to; this test asserts the class over every (status × merged/closed).
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assert, assertEquals } from "#test-assert";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollMerges, withDependencyLock } from "./service.ts";
@@ -306,4 +306,94 @@ test("waiting_deps publishes deps-cleared only into an observed-open wait-deps s
   await run();
   assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
   assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+// PR #1137 review: the observed-open guard applies to the out-of-band TERMINAL `deps-cleared` path too.
+// A PR that merges after `pr.merge` wrote `waiting_deps` but before the token reached `wait-deps` must
+// not publish into the missing subscription (dropped message → unscanned `merging`).
+test("waiting_deps: the out-of-band terminal deps-cleared also waits for an observed-open subscription", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-1" }];
+  // The dep is still OPEN: only the terminal path (dependency bypass) can clear this PR.
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let subscriptionOpen = false;
+  const gh = githubFetch(new Map<number, Live>([[100, "merged"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      const items = subscriptionOpen
+        ? [{ messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }]
+        : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const run = async () => {
+    const prev = globalThis.fetch;
+    const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+    } finally {
+      globalThis.fetch = prev;
+      if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+      else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    }
+  };
+  await run();
+  assertEquals(messages.length, 0, "no terminal deps-cleared before the wait-deps subscription exists");
+  assertEquals(stores["pull_requests"][0].status, "waiting_deps");
+  subscriptionOpen = true;
+  await run();
+  // Terminal path still bypasses the (open) dependency.
+  assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+// PR #1137 review: a queued PR whose recorded dependency is still open is dequeued and re-armed.
+test("queued PR with a still-open dependency is dequeued and re-armed via merge-evicted", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "queued"), prRow("o/r#200", 200, "converging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  const graphql: string[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      graphql.push(q);
+      const body = q.includes("dequeuePullRequest")
+        ? { data: { dequeuePullRequest: { clientMutationId: null } } }
+        : q.includes("mergeQueueEntry")
+          ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
+          : { data: { repository: { pullRequest: { id: "PR_100" } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assert(graphql.some((q) => q.includes("dequeuePullRequest")), "the PR is pulled from the merge queue");
+  assertEquals(messages.map((m) => m.name), ["merge-evicted"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+test("queued PR whose dependencies merged is left queued (no dequeue)", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "queued"), prRow("o/r#200", 200, "merged")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  await withGithub(new Map<number, Live>([[100, "open"], [200, "merged"]]), () => pollMerges(data, engine, "tok"));
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "queued");
 });

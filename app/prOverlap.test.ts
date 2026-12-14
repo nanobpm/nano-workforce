@@ -356,3 +356,29 @@ test("overlapEdgesClosingCycle: a late explicit edge closing a cycle THROUGH a m
     { pr_key: "o/r#2", depends_on_key: "o/r#3" },
   ]);
 });
+
+test("detectPrOverlaps: a GitHub call that never settles is bounded — the pass skips it instead of hanging (#1137 review)", async () => {
+  const { data } = memData();
+  const base = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, { 1: "A", 2: "B" }, data);
+  // The peer's file read hangs forever: without a deadline this pass (awaited under the repo-wide
+  // overlap lock before createInstance) would never return and block every later enrollment.
+  const io: OverlapIo = {
+    ...base.io,
+    fetchFiles: (repo, number, token) => (Number(number) === 1 ? new Promise(() => {}) : base.io.fetchFiles(repo, number, token)),
+  };
+  const found = await detectPrOverlaps(data, B, [A], new Set(), "", io, () => false, 20);
+  assertEquals(found, []);
+  assertEquals(base.deps, []);
+  // A hung SELF read is bounded too.
+  const selfHung: OverlapIo = { ...base.io, fetchFiles: () => new Promise(() => {}) };
+  assertEquals(await detectPrOverlaps(data, B, [A], new Set(), "", selfHung, () => false, 20), []);
+});
+
+test("refreshOverlapBodies: a hung body read/update is bounded (#1137 review)", async () => {
+  const { data } = memData();
+  await recordOverlaps(data.open(), [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  const io = { fetchBody: () => new Promise<string | null>(() => {}), updateBody: async () => "updated" };
+  await refreshOverlapBodies(data, [B.prKey], "", io, 20);
+  const io2 = { fetchBody: async () => "b", updateBody: () => new Promise<unknown>(() => {}) };
+  await refreshOverlapBodies(data, [B.prKey], "", io2, 20);
+});

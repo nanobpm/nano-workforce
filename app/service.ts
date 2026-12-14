@@ -58,6 +58,7 @@ import {
   classifyMergeability,
   classifyPrLiveness,
   coalesceTitle,
+  dequeuePr,
   ensureFreshHeadRun,
   ensurePromotionPr,
   fetchBranchHead,
@@ -96,7 +97,7 @@ import {
   loadMergeProtocol,
   type MergeProtocol,
 } from "./mergeProtocol.ts";
-import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
 import {
   admitPlan,
@@ -1005,10 +1006,14 @@ async function laneSerialisedPairs(
   data: DataLayer,
   selfKey: string,
 ): Promise<{ pairs: (a: string, b: string) => boolean; edges: { pr_key: string; depends_on_key: string }[] }> {
+  // One lane decision per PR: its lane peers (for the no-overlap-edge predicate) AND the lane's
+  // canonical landing order (app/mergeTrain.ts `laneLandingOrder`) for the DIRECTED cycle-check edges.
+  const edgeSet = new Map<string, { pr_key: string; depends_on_key: string }>();
   const peersOf = async (prKey: string): Promise<Set<string>> => {
     const out = new Set<string>();
     const decision = await mergeLaneDecisionForPr(data, prKey);
     if (!decision || decision.laneTaskIds.length <= 1) return out;
+    for (const e of laneOrderEdges(decision.laneOrderPrKeys)) edgeSet.set(`${e.pr_key}->${e.depends_on_key}`, e);
     const lane = new Set(decision.laneTaskIds);
     const task = (await planTasks(data).find({ pr_key: prKey }))[0];
     if (!task) return out;
@@ -1028,10 +1033,9 @@ async function laneSerialisedPairs(
     (p) => p.pr_key !== selfKey && p.repo === repo && !TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged",
   );
   for (const p of live) cache.set(p.pr_key, await peersOf(p.pr_key));
-  // The lane's landing order is decided at merge time (whichever member reaches the lane head), so
-  // the cycle check models it conservatively as BOTH directions between every pair of lane peers.
-  const edges: { pr_key: string; depends_on_key: string }[] = [];
-  for (const [k, peers] of cache) for (const o of peers) edges.push({ pr_key: k, depends_on_key: o }, { pr_key: o, depends_on_key: k });
+  // Lane waits are DIRECTED by the canonical landing order (#1137 review): modelling both directions
+  // invented a synthetic reverse edge that made reconciliation reverse acyclic automatic edges.
+  const edges = [...edgeSet.values()];
   return {
     pairs: (a, b) => {
       const other = a === selfKey ? b : a;
@@ -3450,21 +3454,24 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // Out-of-band terminal FIRST: a PR merged/closed outside the loop while parked at `wait-deps`
       // must converge even if its declared deps never clear (the #368 wedge). `wait-deps` subscribes
       // only `deps-cleared`, so the shared pre-check publishes exactly that.
+      // Publish only into an OPEN `wait-deps` subscription (PR #1137 review) — on BOTH `deps-cleared`
+      // paths, the out-of-band-terminal one included. `pr.merge` writes `waiting_deps` BEFORE its job
+      // completes and the token reaches `wait-deps`; publishing in that window drops `deps-cleared`
+      // and flips the row to `merging`, which no pass scans, so the PR would sit until the 24h
+      // dependency timeout. Unknown (transport) → retry next pass. The terminal path still bypasses
+      // the dependency check below (a landed/closed PR's deps are moot).
+      const depsWaitOpen = async (): Promise<boolean> => {
+        if (!rest) return true;
+        const owner = pr.process_key != null ? String(pr.process_key) : "";
+        if (owner === "") return false;
+        return (await messageSubscriptionOpen(rest.base, rest.headers, owner, "deps-cleared", prKey)) === true;
+      };
+      if (!(await depsWaitOpen())) continue;
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
       const cleared = await withDependencyLock(prKey, async () => {
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
-        // Publish only into an OPEN `wait-deps` subscription (PR #1137 review). `pr.merge` writes
-        // `waiting_deps` BEFORE its job completes and the token reaches `wait-deps`; publishing in
-        // that window drops `deps-cleared` and flips the row to `merging`, which no pass scans, so
-        // the PR would sit until the 24h dependency timeout. Unknown (transport) → retry next pass.
-        if (rest) {
-          const owner = pr.process_key != null ? String(pr.process_key) : "";
-          if (owner === "") return false;
-          const open = await messageSubscriptionOpen(rest.base, rest.headers, owner, "deps-cleared", prKey);
-          if (open !== true) return false;
-        }
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,
@@ -3719,6 +3726,22 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // PR would otherwise wedge, since `queuedVerdict` calls a non-DIRTY closed PR merely "waiting"
       // (#368). The eviction check below still handles a live queue drop (conflict or CI-on-merge_group).
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st)) continue;
+      // A queued PR must not land ahead of a still-open dependency (#1137 review): an automatic
+      // overlap edge can be (re)planned onto it AFTER it was enqueued. Re-check under the dependency
+      // lock; if one is pending, pull it from the merge queue and re-arm (`merge-evicted` →
+      // arm-merge), where `pr.merge`'s land-time dependency check parks it at `wait-deps`.
+      const pendingDep = await withDependencyLock(prKey, () => firstPendingDependency(data, prKey, token));
+      if (pendingDep !== null) {
+        const dequeued = await dequeuePr(repo, number, token);
+        if (dequeued === null) continue; // no transport → retry next pass
+        await flipToMergingThenPublish(data, engine, prKey, "queued", {
+          name: "merge-evicted",
+          correlationKey: prKey,
+          variables: {},
+        });
+        console.log(`[poller] queued PR dequeued (dependency ${pendingDep} still open) -> ${prKey}`);
+        continue;
+      }
       // Terminal states (merged/closed) are handled by the shared pre-check above; here the PR is
       // still open, so the only remaining reason to leave `wait-landed` is a live queue DROP — a merge
       // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
