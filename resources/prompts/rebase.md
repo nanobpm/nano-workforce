@@ -61,6 +61,15 @@ When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, o
    produce a fresh head run as documented (typically `gh pr ready` for a draft, or
    close+reopen).
 
+## Operator resolution instructions
+
+If your appended prompt carries a **"## Operator resolution instructions (merge escalation
+answer)"** section, a human answered an earlier escalation of this conflict. Their instructions
+(e.g. "keep main's API, drop this PR's rename") **take priority over your own conflict
+heuristics** — they are the semantic decision you would otherwise escalate, so apply them even
+where the resolution is not purely mechanical. If they are still insufficient or contradict the
+code you find, return `status: "blocked"` with a new, concrete `question`.
+
 ## Do not
 
 - Do **not** paper over a conflict by blindly discarding one side (`-X ours` /

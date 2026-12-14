@@ -556,32 +556,47 @@ machines. Two app surfaces must be reachable from those off-box workers:
   posture of the engine itself. Exposure therefore depends on network reachability — the app's
   **bind address** (below) *and* any reverse proxy or port forwarding in front of it — not on the
   channel: bound to loopback it stays on-box *unless a same-host proxy forwards `/agentic`*, bound
-  wide it is reachable across the LAN. The startup WARN only reflects what the server can verify about
-  its own bind (it fires when it binds wide in LOCAL mode); it cannot see proxy-forwarded exposure. To
+  wide it is reachable across the LAN. On a provably wide bind in LOCAL mode the app refuses to start
+  unless `NANO_AGENTIC_ALLOW_WIDE_BIND=1` (issue #1206); it cannot see proxy-forwarded exposure. To
   *authenticate* the channel
   instead of leaving it open, run it in **secure mode** by setting `NANO_AGENTIC_SECRET` — the
   **same** env var name and value on the server and on every worker box (the worker presents it as
   its identity token, the hub verifies it against its own). (Fleet coordination itself does not
   depend on this channel — it is visibility only.)
 
-#### Bind the HTTP server
+#### Network posture: loopback + app-view proxy (issue #1206)
 
-The capability hooks are only reachable off-box if the app's HTTP server binds to a routable
-interface. The declarative, per-app control is an **app-manifest** setting (loopback by default,
-opt-in to all interfaces):
+nwf has **no authentication of its own** (no user auth on `/app/api/*`, many operations unguarded,
+`x-hook-secret` only when `NANO_PR_WEBHOOK_SECRET` is set), so anything that can reach its port can
+read every agent transcript and call its actions. The manifest therefore leaves `network.bind` at
+Urban's **loopback** default, and the recommended posture is:
 
-```jsonc
-// nano.app.json
-{ "network": { "bind": "all" } }   // 0.0.0.0 / :: — expose to the LAN for a remote fleet
-```
+1. **Loopback + app-view proxy (recommended).** Keep the app on loopback and expose it only through
+   the gateway's authenticated app-view proxy. Set
+   `NANO_WORKFORCE_BASE_URL=<console-origin>/console/app-view/Workforce`: the gateway exempts
+   `…/api/hooks/{id}` from its auth (nano-bpm `is_app_view_webhook_ingress`), so remote workers'
+   abandon/blackboard hooks keep working through the proxy.
+2. **SECURE mode for remote presence.** Remote workers set
+   `agenticUrl=<console-origin>/console/app-view/Workforce` and the fleet runs the agentic channel in
+   **SECURE mode** (`NANO_AGENTIC_SECRET`, same value on hub and workers). This works through the
+   proxy once the gateway lets the `/agentic` upgrade through
+   ([nano-bpm#2917](https://github.com/nanobpm/nano-bpm/issues/2917), fixed by
+   [nano-bpm#2923](https://github.com/nanobpm/nano-bpm/pull/2923)) and workers run
+   c8ctl-plugin-nano **1.101.0+**, which sends gateway credentials
+   ([c8ctl-plugin-nano#463](https://github.com/jwulf/c8ctl-plugin-nano/issues/463)). Upgrade both;
+   only older deployments need the stopgap below.
+3. **Stopgap for older deployments only.** On a gateway without nano-bpm#2923 or workers older than
+   c8ctl-plugin-nano 1.101.0, front `/console/app-view/Workforce/agentic` with a Caddy route that injects
+   the gateway credential and rewrites to the fixed upstream path (e.g. `rewrite * /agentic` +
+   `header_up Authorization "Basic …"` → `reverse_proxy 127.0.0.1:3000`), so the upgrade reaches the
+   loopback-bound app without opening its port.
 
-> **Status:** this manifest key is delivered by the Urban runtime in
-> [`nanobpm/nano-ide#235`](https://github.com/nanobpm/nano-ide/issues/235) (add the field to the app
-> schema + plumb the bind host to the node adapter). This repo already ships
-> `"network": { "bind": "all" }` so a fleet reaches the hooks off-box. The agentic visibility channel
-> is **open on the LAN by default** in LOCAL mode (governed by the bind address, with a startup WARN
-> when bound wide), so no loopback-only guard stands between a wide bind and remote worker visibility —
-> set `NANO_AGENTIC_SECRET` if you want to authenticate that channel instead.
+**Direct LAN bind (opt-in, discouraged).** `URBAN_BIND=all` overrides the manifest and binds
+`0.0.0.0`/`::`. In LOCAL agentic mode (no `NANO_AGENTIC_SECRET`) the app then **refuses to start**,
+because the well-known token would expose worker presence/terminals to the LAN. Set
+`NANO_AGENTIC_SECRET` (SECURE mode), `NANO_AGENTIC=off`, or — to accept the exposure explicitly —
+`NANO_AGENTIC_ALLOW_WIDE_BIND=1` (it still logs a WARN). Long-term the app authenticates itself
+([#1189](https://github.com/nanobpm/nano-workforce/issues/1189)).
 
 #### Verified Nano server version
 
@@ -601,7 +616,7 @@ nwf composes with two deployment topologies — pick one and point the fleet at 
 
 | Path | When | Fleet uses |
 |---|---|---|
-| **Direct LAN bind** | nwf run standalone for a fleet | Bind the server wide (above) and set `NANO_WORKFORCE_BASE_URL=http://<app-lan-host>:3000`. Workers `curl` the hooks directly on the app's LAN address. |
+| **Direct LAN bind** (opt-in) | nwf run standalone for a fleet | Bind the server wide with `URBAN_BIND=all` plus SECURE agentic mode (above) and set `NANO_WORKFORCE_BASE_URL=http://<app-lan-host>:3000`. Workers `curl` the hooks directly on the app's LAN address. |
 | **Console reverse-proxy** | nwf embedded behind the nano console at `/console/app-view/Workforce` | Leave the app bound to loopback and set `NANO_WORKFORCE_BASE_URL` to the console's public origin + the app-view prefix, so `/app/api/hooks/*` resolves through the proxy. Workers reach the hooks via the console. |
 
 Either way the capability URL in each agent's prompt (`${NANO_WORKFORCE_BASE_URL}/app/api/hooks/…`)

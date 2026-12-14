@@ -1,3 +1,21 @@
+## [0.247.3](https://github.com/nanobpm/nano-workforce/compare/v0.247.2...v0.247.3) (2026-12-14)
+
+### Bug Fixes
+
+* **merge-loop:** route conflict-escalation answers to the rebase agent ([#1214](https://github.com/nanobpm/nano-workforce/issues/1214)) ([2a2ac91](https://github.com/nanobpm/nano-workforce/commit/2a2ac912ecf373ac5f340cdaabea3abac9c459f8)), closes [#1213](https://github.com/nanobpm/nano-workforce/issues/1213)
+
+## [0.247.2](https://github.com/nanobpm/nano-workforce/compare/v0.247.1...v0.247.2) (2026-12-14)
+
+### Bug Fixes
+
+* **security:** bind the app to loopback by default; refuse a wide LOCAL agentic bind ([#1212](https://github.com/nanobpm/nano-workforce/issues/1212)) ([4e7f8d1](https://github.com/nanobpm/nano-workforce/commit/4e7f8d11466faf22848731c1e1b7a72bf30894ce)), closes [#1206](https://github.com/nanobpm/nano-workforce/issues/1206) [pre-nano-bpm#2923](https://github.com/nanobpm/pre-nano-bpm/issues/2923)
+
+## [0.247.1](https://github.com/nanobpm/nano-workforce/compare/v0.247.0...v0.247.1) (2026-12-13)
+
+### Bug Fixes
+
+* **escalations:** reflect engine open set in listEscalations at read time ([#1209](https://github.com/nanobpm/nano-workforce/issues/1209)) ([9d952aa](https://github.com/nanobpm/nano-workforce/commit/9d952aae2c8dff891c0db7ee34f3bfd9cf1802fe)), closes [#1207](https://github.com/nanobpm/nano-workforce/issues/1207)
+
 ## [0.247.0](https://github.com/nanobpm/nano-workforce/compare/v0.246.1...v0.247.0) (2026-12-12)
 
 ### Features
