@@ -112,8 +112,8 @@ export function autoAdoptDecision(
 // ── GitHub read (ONE call per repo) ──────────────────────────────────────────────────────────────
 
 const OPEN_PRS_QUERY =
-  "query($o:String!,$r:String!){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:ASC}){" +
-  "nodes{number title url headRefName body createdAt isDraft mergeable author{__typename login} labels(first:20){nodes{name}} " +
+  "query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){" +
+  "pageInfo{hasNextPage endCursor} nodes{number title url headRefName body createdAt isDraft mergeable author{__typename login} labels(first:20){nodes{name}} " +
   "commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
 
 const rec = (v: unknown): Record<string, unknown> | null =>
@@ -130,9 +130,26 @@ const nodes = (o: Record<string, unknown> | null): Record<string, unknown>[] => 
 /** Parse the GraphQL open-PR payload. Throws on an unreadable shape (a scan must never read a broken
  *  response as "no open PRs" — that would silently clear the repo's rows). */
 export function parseOpenPrsPayload(payload: unknown): OpenPr[] {
+  return parseOpenPrsPage(payload).prs;
+}
+
+/** Parse one page of the open-PR listing, including its pagination cursor. A page claiming more
+ *  results without a usable cursor throws (a truncated listing must never read as complete — the
+ *  store replaces the repo's rows wholesale). */
+export function parseOpenPrsPage(payload: unknown): { prs: OpenPr[]; nextCursor: string | null } {
   const repo = rec(rec(rec(payload)?.data)?.repository);
   const prs = rec(repo?.pullRequests);
   if (!prs || !Array.isArray(prs.nodes)) throw new Error("unexpected GitHub open-PR payload");
+  const pageInfo = rec(prs.pageInfo);
+  let nextCursor: string | null = null;
+  if (pageInfo?.hasNextPage === true) {
+    nextCursor = s(pageInfo, "endCursor");
+    if (nextCursor === "") throw new Error("GitHub open-PR payload has more pages but no endCursor");
+  }
+  return { prs: parseNodes(prs), nextCursor };
+}
+
+function parseNodes(prs: Record<string, unknown>): OpenPr[] {
   return nodes(prs).flatMap((n) => {
     if (typeof n.number !== "number") return [];
     const author = rec(n.author);
@@ -158,25 +175,47 @@ export function parseOpenPrsPayload(payload: unknown): OpenPr[] {
 }
 
 /** Read a repo's open PRs over the ONE gh/token transport — a single GraphQL call. */
+/** Upper bound on listing pages (100 PRs each). Exceeding it throws rather than truncating. */
+export const MAX_OPEN_PR_PAGES = 50;
+
 export async function fetchOpenPrs(repo: string): Promise<OpenPr[]> {
+  return fetchAllOpenPrPages((after) => fetchOpenPrPage(repo, after));
+}
+
+/** Walk every page of the open-PR listing (exported for tests). Fails closed past {@link MAX_OPEN_PR_PAGES}. */
+export async function fetchAllOpenPrPages(fetchPage: (after: string | null) => Promise<unknown>): Promise<OpenPr[]> {
+  const all: OpenPr[] = [];
+  let after: string | null = null;
+  for (let i = 0; i < MAX_OPEN_PR_PAGES; i++) {
+    const page = parseOpenPrsPage(await fetchPage(after));
+    all.push(...page.prs);
+    if (page.nextCursor === null) return all;
+    after = page.nextCursor;
+  }
+  throw new Error(`open-PR listing exceeded ${MAX_OPEN_PR_PAGES} pages; refusing a truncated scan`);
+}
+
+async function fetchOpenPrPage(repo: string, after: string | null): Promise<unknown> {
   const [owner, name] = repo.split("/");
   if (await useGh()) {
-    const out = await runGh(["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-F", `o=${owner}`, "-F", `r=${name}`], { timeoutMs: 60_000 });
+    const args = ["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-F", `o=${owner}`, "-F", `r=${name}`];
+    if (after !== null) args.push("-f", `after=${after}`);
+    const out = await runGh(args, { timeoutMs: 60_000 });
     const payload: unknown = JSON.parse(out);
     throwOnGraphqlErrors(payload);
-    return parseOpenPrsPayload(payload);
+    return payload;
   }
   const token = readEnv("GITHUB_TOKEN");
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
   const r = await githubFetch("https://api.github.com/graphql", {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ query: OPEN_PRS_QUERY, variables: { o: owner, r: name } }),
+    body: JSON.stringify({ query: OPEN_PRS_QUERY, variables: { o: owner, r: name, after } }),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   const payload: unknown = await r.json();
   throwOnGraphqlErrors(payload, r.headers);
-  return parseOpenPrsPayload(payload);
+  return payload;
 }
 
 // ── Store ────────────────────────────────────────────────────────────────────────────────────────

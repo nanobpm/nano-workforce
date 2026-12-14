@@ -6180,10 +6180,17 @@ export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Prom
   const known = new Set<string>();
   for (const p of await prsTracking(data).find({ repo })) {
     known.add(p.pr_key);
-    const dead = p.derived_status === "abandoned" || isOrphanedPr(p);
-    if (!dead) managed.add(p.pr_key);
+    if (isManagedPrRow(p)) managed.add(p.pr_key);
   }
   return { managed, known };
+}
+
+/** Whether a tracked row has a LIVE loop driving it (issue #1223). Defined POSITIVELY — the derived
+ *  status is an in-flight stage of the loop (the manifest's active set) or `converged` (parked for
+ *  merge/approval) — so every other shape (abandoned, a dismissed orphan, failed/cancelled, an
+ *  unknown status) fails closed to "not managed" and is surfaced. */
+export function isManagedPrRow(p: { derived_status: string }): boolean {
+  return p.derived_status === "converged" || activeStatusesFor("pull_requests").includes(p.derived_status);
 }
 
 /** Adopt an unmanaged open PR (issue #1223): start its convergence loop through the ONE canonical

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { beforeEach, test } from "node:test";
 import { assertEquals } from "#test-assert";
+import { isManagedPrRow } from "./service.ts";
 import {
   autoAdoptDecision,
   autoAdoptPolicy,
@@ -11,6 +12,8 @@ import {
   isMajorBump,
   listUnmanagedRows,
   type OpenPr,
+  fetchAllOpenPrPages,
+  parseOpenPrsPage,
   parseOpenPrsPayload,
   resetUnmanagedScanForTests,
   type SqlSource,
@@ -196,4 +199,36 @@ test("scan: auto-adopt starts a loop for allowed classes and leaves the rest lis
   });
   assertEquals(adopted, [[`${REPO}#1`, true], [`${REPO}#2`, false]]);
   assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#3`]);
+});
+
+test("open-PR listing walks every page and fails closed on a truncated/cursorless page", async () => {
+  const page = (n: number, next: string | null) => ({
+    data: { repository: { pullRequests: { pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes: [{ number: n }] } } },
+  });
+  const seen: (string | null)[] = [];
+  const all = await fetchAllOpenPrPages(async (after) => {
+    seen.push(after);
+    return after === null ? page(1, "c1") : page(2, null);
+  });
+  assertEquals(all.map((p) => p.number), [1, 2]);
+  assertEquals(seen, [null, "c1"]);
+  let threw = false;
+  try {
+    parseOpenPrsPage({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: true }, nodes: [] } } } });
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  threw = false;
+  try {
+    await fetchAllOpenPrPages(async () => page(1, "again"));
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+});
+
+test("managed is defined positively: dead-loop rows (dismissed orphan, failed, cancelled, abandoned) are not managed", () => {
+  for (const s of ["converging", "waiting_review", "escalated", "merging", "converged"]) assertEquals(isManagedPrRow({ derived_status: s }), true);
+  for (const s of ["abandoned", "failed", "cancelled", "merged", "", "weird"]) assertEquals(isManagedPrRow({ derived_status: s }), false);
 });
