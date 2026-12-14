@@ -78,3 +78,26 @@ test("landed-probe #1216: unreadable comments escalate as before (waiting)", asy
   });
   assertEquals(out.landedVerdict, "waiting");
 });
+
+test("landed-probe: a perpetually 'queued' Mergify status escalates after MAX_LANDED_EXTENSIONS", async () => {
+  const { MAX_LANDED_EXTENSIONS } = await import("./worker.ts");
+  const queued = async (): Promise<IssueComment[]> => [
+    { id: 2, login: "mergify[bot]", body: "Entered the queue", createdAt: "2026-01-01T00:00:05Z" },
+  ];
+  let n = 0;
+  for (let i = 0; i < MAX_LANDED_EXTENSIONS; i++) {
+    const r = await probe("a/b", 1, "", fake(base), queued, n);
+    assertEquals(r.landedVerdict, "queued");
+    n = r.landedExtensions;
+  }
+  const last = await probe("a/b", 1, "", fake(base), queued, n);
+  assertEquals(last.landedVerdict, "waiting");
+  assertEquals(last.landedExtensions, 0);
+});
+
+test("landed-probe: Mergify 'merged' while GitHub shows unmerged escalates, never extends", async () => {
+  const merged = async (): Promise<IssueComment[]> => [
+    { id: 2, login: "mergify[bot]", body: "✅ Merged into main", createdAt: "2026-01-01T00:00:05Z" },
+  ];
+  assertEquals((await probe("a/b", 1, "", fake(base), merged)).landedVerdict, "waiting");
+});

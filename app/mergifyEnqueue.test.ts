@@ -126,3 +126,14 @@ test("classifyMergifyEnqueue #1216: a status comment edited to Merged after the 
   const status = { ...c("mergify[bot]", "✅ Merged into main", "2025-12-31T23:00:00Z", 5), updatedAt: "2026-01-01T00:30:00Z" };
   assertEquals(classifyMergifyEnqueue([cmd, status], "2026-01-01T00:00:00Z", "@mergifyio queue", 10).kind, "confirmed");
 });
+
+test("mergifyQueueState: scoped to the current enqueue, ignoring stale and 'already running' notices", () => {
+  const status = (body: string, at: string, id = 2) => ({ ...c("mergify[bot]", body, at, id), updatedAt: at });
+  // A status comment from an earlier enqueue cycle is stale once a newer enqueue happened.
+  assertEquals(mergifyQueueState([status("Entered the queue", "2026-01-01T00:00:05Z")], "2026-01-02T00:00:00Z").kind, "unknown");
+  assertEquals(mergifyQueueState([status("Entered the queue", "2026-01-02T00:00:05Z")], "2026-01-02T00:00:00Z").kind, "queued");
+  // An "already running" notice answers a duplicate command; it is not queue state.
+  assertEquals(mergifyQueueState([status("The command `queue` is ignored because it is already running", "2026-01-02T00:00:05Z")]).kind, "unknown");
+  // Unparseable scope fails closed.
+  assertEquals(mergifyQueueState([status("Entered the queue", "2026-01-02T00:00:05Z")], "").kind, "unknown");
+});

@@ -92,9 +92,15 @@ export type MergifyQueueState =
  * recently created-or-edited decisive comment. Mergify edits its queue status comment in place
  * ("Entered the queue" → "✅ Merged into main" / "Left the queue · X failed"), so the newest
  * `updatedAt` wins regardless of when the comment was created. */
-export function mergifyQueueState(comments: readonly IssueComment[]): MergifyQueueState {
+export function mergifyQueueState(comments: readonly IssueComment[], since?: string): MergifyQueueState {
+  // Scope to the CURRENT enqueue when its time is known: a status comment last touched before it is
+  // a stale leftover from an earlier cycle and says nothing about the queue now (1 s skew allowed).
+  const sinceMs = since === undefined ? Number.NEGATIVE_INFINITY : Date.parse(since) - 1000;
+  if (since !== undefined && !Number.isFinite(sinceMs)) return { kind: "unknown" };
   const mine = comments
-    .filter((c) => isMergifyBot(c.login) && Number.isFinite(lastTouched(c)))
+    .filter((c) => isMergifyBot(c.login) && Number.isFinite(lastTouched(c)) && lastTouched(c) >= sinceMs)
+    // An "already running" notice only answers a duplicate COMMAND; it is not a queue status.
+    .filter((c) => !/already running/i.test(headlineOf(c.body)))
     .sort((a, b) => lastTouched(b) - lastTouched(a) || b.id - a.id);
   for (const c of mine) {
     const v = classifyMergifyReply(c.body);

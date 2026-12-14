@@ -97,10 +97,12 @@
           <nano:extend name="prKey" type="string" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="prNumber" type="integer" />
+          <nano:extend name="landedExtensions" type="integer" optional="true" />
         </nano:shape>
         <nano:shape id="LandedProbeOut" name="Landed probe — result">
           <nano:extend name="landedVerdict" type="string" />
           <nano:extend name="landedDetail" type="string" optional="true" />
+          <nano:extend name="landedExtensions" type="integer" />
         </nano:shape>
         <nano:shape id="MergeReady" name="merge-ready message payload">
           <nano:extend name="mergeState" type="string" />

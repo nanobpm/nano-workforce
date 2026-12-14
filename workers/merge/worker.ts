@@ -474,7 +474,7 @@ export function makeHandler(deps: {
       // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
       const queueStateNow: MergifyQueueState =
         priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
-          ? mergifyQueueState(priorComments)
+          ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
           : { kind: "unknown" };
       if (priorEnqueue !== undefined && priorComments === null) {
         // A prior same-head enqueue exists but its replies are unreadable: never re-post blind.

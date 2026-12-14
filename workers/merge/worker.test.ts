@@ -227,7 +227,8 @@ test("pr.merge #1216: a retry never posts a second queue command while Mergify r
     // 1st attempt: Mergify answers nothing in the bound → unconfirmed escalation.
     assertEquals((await h(job, app)).mergeStatus, "blocked");
     // Its status comment (created earlier, by a previous command) now says the PR is in the queue.
-    comments = [{ ...mergifyReply("Entered the queue", "2020-01-01T00:00:00Z"), id: 0 }];
+    // Edited in place AFTER the prior enqueue (a status touched before it would be stale and ignored).
+    comments = [{ ...mergifyReply("Entered the queue", "2020-01-01T00:00:00Z"), id: 0, updatedAt: new Date(Date.now() - 60_000).toISOString() }];
     for (const r of stores.merges) r.at = new Date(Date.now() - 3_600_000).toISOString(); // past the confirm bound
     assertEquals(await h(job, app), { mergeStatus: "queued" });
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
