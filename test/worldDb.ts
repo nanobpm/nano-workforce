@@ -70,6 +70,7 @@ function gateway(db: DatabaseSync, name: string, pk: string) {
 type MemDataSource = {
   table: (name: string, pk?: string) => ReturnType<typeof gateway>;
   query<T = unknown>(sql: string, params?: unknown[]): Promise<T[]>;
+  exec(sql: string, params?: unknown[]): Promise<{ changed: number }>;
   tx<T>(fn: (t: MemDataSource) => Promise<T>): Promise<T>;
 };
 
@@ -80,6 +81,9 @@ function openDataSource(db: DatabaseSync): MemDataSource {
     // handler's bounded `WHERE … IN (…)` reads against genuine SQLite rather than a mock.
     async query<T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> {
       return db.prepare(sql).all(...params.map(coerce)) as T[];
+    },
+    async exec(sql: string, params: unknown[] = []) {
+      return { changed: Number(db.prepare(sql).run(...params.map(coerce)).changes) };
     },
     async tx(fn) {
       db.exec("BEGIN");

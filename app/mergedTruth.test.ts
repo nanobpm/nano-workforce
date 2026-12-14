@@ -117,7 +117,7 @@ test("#1222: self-heal retracts a merged row GitHub reports OPEN, leaves a real 
   seedFalselyMerged(raw, "o/r#9");
   const healed = await healFalseMerges(
     data,
-    async (_repo, n) => (n === 1137 ? prState({ merged: false, state: "open" }) : prState({ merged: true, state: "merged" })),
+    async (_repo, n) => (n === 1137 ? "open" : "merged"),
     { lastChecked: new Map() },
   );
   assertEquals(healed, ["o/r#1137"]);
@@ -147,7 +147,7 @@ test("#1222: a GitHub-confirmed merge is persisted and never read again (even af
   let reads = 0;
   const merged = async () => {
     reads++;
-    return prState({ merged: true, state: "merged" });
+    return "merged" as const;
   };
   assertEquals(await healFalseMerges(data, merged, { lastChecked: new Map(), nowMs: 1000 }), []);
   assertEquals(reads, 1);
@@ -155,4 +155,36 @@ test("#1222: a GitHub-confirmed merge is persisted and never read again (even af
   // A fresh throttle map (a restart) well past the recheck window still does not re-read it.
   assertEquals(await healFalseMerges(data, merged, { lastChecked: new Map(), nowMs: 1000 + 365 * 864e5 }), []);
   assertEquals(reads, 1);
+});
+
+test("#1222 review: retraction never overwrites a feature run re-seeded by startFeature", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  // startFeature re-seeded the run (no longer `merged`) between the healer's lookup and its write.
+  raw.prepare("UPDATE feature_runs SET status = 'running' WHERE pr_key = ?").run("o/r#1137");
+  assertEquals(await retractFalseMerge(data, "o/r#1137", "heal", "abandoned"), true);
+  assertEquals(row(raw, "SELECT status FROM feature_runs WHERE pr_key = ?", "o/r#1137").status, "running");
+});
+
+test("#1222 review: a failed repair rolls back atomically so the next heal pass re-selects the PR", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  raw.exec(`CREATE TRIGGER fail_feature BEFORE UPDATE ON feature_runs BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+  let threw = false;
+  await retractFalseMerge(data, "o/r#1137", "heal", "abandoned").catch(() => {
+    threw = true;
+  });
+  assertEquals(threw, true);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged'").c, 1);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "merged");
+});
+
+test("#1222 review: throttled keys do not consume the per-pass cap (no starvation)", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1");
+  seedFalselyMerged(raw, "o/r#2");
+  const lastChecked = new Map<string, number>([["o/r#1", 1000]]);
+  const seen: number[] = [];
+  await healFalseMerges(data, async (_r, n) => (seen.push(n), null), { lastChecked, nowMs: 2000, maxPerPass: 1 });
+  assertEquals(seen, [2]);
 });

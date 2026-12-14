@@ -1292,10 +1292,14 @@ async function submitPrCritical(
       reopened = true;
       // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
       // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
-      // (landed wins) for the whole live run. GitHub cannot reopen a merged PR, so a PR re-entering a
-      // loop is not landed: retract the audit signal. A PR that truly IS merged is re-recorded from
-      // ground truth by the new loop's own liveness checks.
-      await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging");
+      // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
+      // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
+      // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
+      // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
+      const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
+      if (landedAudit.length > 0 && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
+        await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging");
+      }
     } else if (processKey != null) {
       // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
       // #704/#497); publish its `process_key` now that the instance exists.
@@ -6442,9 +6446,10 @@ export async function pollOnce(
     await reconcileMissingPrRows(data, token, { engine });
     // Issue #1222 class guard: a PR recorded `merged` that GitHub reports OPEN is retracted (throttled,
     // capped per pass). Runs BEFORE pollFeatureDelivery so a feature reset to `converging` re-derives
-    // from the corrected PR row in the same pass. Best-effort — never starves the passes after it.
+    // from the corrected PR row in the same pass. Best-effort — never starves the passes after it; each read
+    // is the deadline-bounded `lookupMissingPr` (a timeout is unknown → row left unchanged).
     try {
-      const healed = await healFalseMerges(data, (repo, n) => fetchPrState(repo, n, token));
+      const healed = await healFalseMerges(data, (repo, n) => lookupMissingPr(repo, n, token));
       for (const key of healed) console.log(`[poller] ${key}: recorded merged but OPEN on GitHub -> merge retracted (#1222)`);
     } catch (err) {
       console.error(`[poller] false-merge heal: ${err instanceof Error ? err.message : String(err)}`);
