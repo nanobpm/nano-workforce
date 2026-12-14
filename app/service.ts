@@ -1686,6 +1686,10 @@ export async function startMerge(
       mergeableRepollInterval: MERGEABLE_REPOLL_INTERVAL,
       mergeStallRounds: 0,
       mergeStallMax: MAX_MERGE_STALL_ROUNDS,
+      // Defined from the start (PR #1137 review): the FIRST dependency-wait timeout reaches
+      // `record-merge-answer`, whose output mappings read `mergeState`, before any probe has set it —
+      // an undefined variable there raises an incident instead of resuming on `retry`.
+      mergeState: null,
       // Pending-checks clock (issue #1215): the probe tracks the head it last saw and when its checks
       // were first seen pending; both reset when the head moves.
       checksPendingTimeout: CHECKS_PENDING_TIMEOUT,
@@ -3413,7 +3417,13 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
   return null;
 }
 
-export async function pollMerges(data: DataLayer, engine: EngineClient, token: string) {
+export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
+  const rest = engineRest
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth),
+      }
+    : null;
   // 0) Pending predecessor retirements from earlier hand-offs (PR #944 review).
   try {
     await retryPendingRetirements(data, engine);
@@ -3432,6 +3442,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
       const cleared = await withDependencyLock(prKey, async () => {
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        // Publish only into an OPEN `wait-deps` subscription (PR #1137 review). `pr.merge` writes
+        // `waiting_deps` BEFORE its job completes and the token reaches `wait-deps`; publishing in
+        // that window drops `deps-cleared` and flips the row to `merging`, which no pass scans, so
+        // the PR would sit until the 24h dependency timeout. Unknown (transport) → retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") return false;
+          const open = await messageSubscriptionOpen(rest.base, rest.headers, owner, "deps-cleared", prKey);
+          if (open !== true) return false;
+        }
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,
@@ -6578,7 +6598,7 @@ export async function pollOnce(
   const github = opts.github !== false;
   if (github) {
     await pollReviews(data, engine, token);
-    await pollMerges(data, engine, token);
+    await pollMerges(data, engine, token, engineRest);
   }
   await pollWaitGate(data);
   if (github) {

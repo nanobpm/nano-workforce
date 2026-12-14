@@ -1971,3 +1971,17 @@ test("a retry answer after a pending-checks timeout restarts the pending budget 
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable-repoll");
   assertEquals(instanceVars(engine).pendingTimedOut, false);
 });
+
+// PR https://github.com/nanobpm/nano-workforce/pull/1137 review: the FIRST dependency-wait timeout
+// reaches `merge-esc-deps` → `record-merge-answer` before anything has defined `mergeState` (the
+// production `startMerge` seeds do not include it). Answering `retry` must resume the loop, not
+// raise an incident on the answer recorder's `mergeState` output mappings.
+test("a dependency-wait timeout answered with retry resumes without an incident (mergeState unseeded)", async () => {
+  const { mergeState: _omit, ...vars } = DEFAULT_VARS;
+  const engine = await boot({ vars: { ...vars, depsWaitTimeout: "PT1H" } });
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
+  assertEquals((await engine.searchIncidents()).length, 0, "the retry must not raise an incident");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+});

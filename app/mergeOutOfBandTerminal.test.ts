@@ -257,3 +257,53 @@ test("pollMerges never clears deps from a set a concurrent adoption is extending
   assertEquals(messages.length, 0);
   assertEquals(stores["pull_requests"][0].status, "waiting_deps");
 });
+
+// PR https://github.com/nanobpm/nano-workforce/pull/1137 review: `pr.merge` writes `waiting_deps`
+// before its job completes and the token opens the `wait-deps` subscription. If the dependency clears
+// in that window, the poller must NOT publish `deps-cleared` (it would be dropped and the row flipped
+// to the unscanned `merging`). It publishes only once the subscription is observed OPEN.
+test("waiting_deps publishes deps-cleared only into an observed-open wait-deps subscription", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-1" }];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let subscriptionOpen = false;
+  const searches: any[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "merged"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      searches.push(JSON.parse(String(init?.body)));
+      const items = subscriptionOpen
+        ? [{ messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }]
+        : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const run = async () => {
+    const prev = globalThis.fetch;
+    const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+    } finally {
+      globalThis.fetch = prev;
+      if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+      else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    }
+  };
+
+  // Race window: the dependency merged, but attempt-merge has not completed yet (no subscription).
+  await run();
+  assertEquals(messages.length, 0, "no deps-cleared before the wait-deps subscription exists");
+  assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
+  assertEquals(searches[0].filter.processInstanceKey, "PI-1");
+  assertEquals(searches[0].filter.messageName, "deps-cleared");
+
+  // The token reached wait-deps: the next pass publishes.
+  subscriptionOpen = true;
+  await run();
+  assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});

@@ -3548,3 +3548,19 @@ test("submitPr: fresh starts re-resolve the SLA; hand-offs/re-enrollments keep t
     assertEquals(vars()?.agentSlaSource, "explicit");
   });
 });
+
+test("startMerge seeds mergeState so a dependency-timeout retry can read it (PR #1137 review)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, vars } = captureRoot();
+    await startMerge(data, engine, {
+      repo: "owner/repo",
+      number: 9,
+      url: "https://github.com/owner/repo/pull/9",
+      prKey: "owner/repo#9",
+      round: 1,
+    });
+    const v = vars() ?? {};
+    assertEquals("mergeState" in v, true, "mergeState must be defined before the first wait-deps timeout");
+    assertEquals(v.mergeState, null);
+  });
+});
