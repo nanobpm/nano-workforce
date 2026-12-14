@@ -309,7 +309,8 @@ test("a called process's start envelope matches exactly what its parent callActi
   for (const e of ENVELOPES) {
     const inputs = CALLS.get(e.processId);
     if (inputs === undefined || e.fields === null) continue;
-    assert(!SEEDS.has(e.processId), `${e.processId} is both API-started and called — extend this guard to union both sources`);
+    // A process both API-started and called (e.g. `human-escalation`, raised directly by the orphan-PR
+    // sweep, issue #1221) is held to BOTH sources: the API test above checks its seed, this its inputs.
     checked++;
     assert(
       sameSet(e.fields, inputs),

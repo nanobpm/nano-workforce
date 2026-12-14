@@ -1,0 +1,127 @@
+// Orphan-PR sweep (issue #1221). A loop can end believing a PR reached a terminal state that GitHub
+// does not confirm (nanobpm/nano-workforce#1137: merge-loop recorded `merged`, the PR stayed OPEN),
+// after which nothing owns the PR. Verify-before-terminal closes the known instance of that class;
+// this sweep is the SURFACE guard for the whole class: periodically list the open PRs in every repo
+// nwf manages, keep those carrying an nwf marker that have no live loop, and raise ONE human
+// escalation listing them (deduped on the orphan set, so an unchanged set is not re-raised).
+//
+// It escalates rather than auto-adopting: an orphan set can hold months-old PRs (28 on 2026-12-14),
+// and silently fanning a convergence agent onto each is a decision for a human, who can resubmit the
+// ones worth keeping through the normal convergence door.
+import type { EngineClient } from "@nanobpm/urban";
+import { listOpenPrs, type OpenPrSummary } from "./github.ts";
+
+/** The shared human-escalation cell (resources/processes/human-escalation.bpmn) the sweep raises. */
+export const ORPHAN_SWEEP_ESCALATION_PROCESS_ID = "human-escalation";
+/** How often the sweep runs at most (it lists every managed repo's open PRs). */
+export const ORPHAN_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+/** `converged` is terminal yet NOT an orphan: a converge-only PR parks open for a human by design. */
+const NOT_ORPHAN_TERMINALS = new Set(["converged"]);
+const ORPHAN_TERMINALS = new Set(["merged", "abandoned"]);
+
+/** Pure: does an open PR carry an nwf marker (agent comment marker, issue-link marker, or an
+ * implement-cell `feat/issue-*` branch)? */
+export function hasNwfMarker(pr: Pick<OpenPrSummary, "headRef" | "body">): boolean {
+  return (
+    pr.headRef.startsWith("feat/issue-") ||
+    pr.body.includes("<!-- nano-agent -->") ||
+    pr.body.includes("nwf:pr-linked")
+  );
+}
+
+export interface TrackedRow {
+  pr_key: string;
+  derived_status: string;
+  repo?: string;
+}
+
+export interface OrphanPr {
+  prKey: string;
+  url: string;
+  createdAt: string;
+  /** Why it is unowned: no tracked row at all, or the row's terminal status GitHub contradicts. */
+  reason: string;
+}
+
+/** Pure: the orphans among `repo`'s open PRs given the tracked rows. An open, nwf-marked PR is an
+ * orphan when it has no tracked row, or its row is terminal `merged`/`abandoned` (a loop recorded a
+ * terminal outcome yet the PR is still OPEN). A live (non-terminal) or `converged` row owns it. */
+export function classifyOrphans(repo: string, open: readonly OpenPrSummary[], rows: readonly TrackedRow[]): OrphanPr[] {
+  const byKey = new Map(rows.map((r) => [r.pr_key, r.derived_status]));
+  const out: OrphanPr[] = [];
+  for (const pr of open) {
+    if (!hasNwfMarker(pr)) continue;
+    const prKey = `${repo}#${pr.number}`;
+    const status = byKey.get(prKey);
+    if (status !== undefined && NOT_ORPHAN_TERMINALS.has(status)) continue;
+    if (status !== undefined && !ORPHAN_TERMINALS.has(status)) continue;
+    out.push({
+      prKey,
+      url: pr.url,
+      createdAt: pr.createdAt,
+      reason: status === undefined ? "no loop ever tracked it" : `its loop recorded "${status}" but it is still OPEN`,
+    });
+  }
+  return out;
+}
+
+/** Pure: the single escalation question listing every orphan (full URLs — operators click them). */
+export function orphanQuestion(orphans: readonly OrphanPr[]): string {
+  const lines = orphans.map((o) => `- ${o.url} (${o.prKey}, opened ${o.createdAt || "?"}): ${o.reason}`);
+  return (
+    `${orphans.length} open nwf pull request(s) have no live loop (orphan-PR sweep, issue #1221). ` +
+    "For each, resubmit it to a convergence loop, merge it, or close it on GitHub; then answer this task.\n" +
+    lines.join("\n")
+  );
+}
+
+export interface OrphanSweepDeps {
+  listOpen?: (repo: string, token: string) => Promise<OpenPrSummary[] | null>;
+  now?: () => number;
+}
+
+let lastSweepAt = 0;
+let lastFingerprint = "";
+
+/** Test hook: reset the module throttle/dedupe state. */
+export function resetOrphanSweepState(): void {
+  lastSweepAt = 0;
+  lastFingerprint = "";
+}
+
+/** One throttled orphan-PR sweep pass. Returns the orphans found (or `null` when throttled). Raises
+ * at most one escalation per distinct orphan set. Best-effort per repo: an unreadable repo is
+ * skipped (logged) rather than failing the sweep. */
+export async function pollOrphanPrSweep(
+  readRows: () => Promise<TrackedRow[]>,
+  engine: Pick<EngineClient, "createInstance">,
+  token: string,
+  escalationSlaTimeout: string,
+  deps: OrphanSweepDeps = {},
+): Promise<OrphanPr[] | null> {
+  const now = (deps.now ?? Date.now)();
+  if (lastSweepAt !== 0 && now - lastSweepAt < ORPHAN_SWEEP_INTERVAL_MS) return null;
+  lastSweepAt = now;
+  const listOpen = deps.listOpen ?? ((repo: string, tok: string) => listOpenPrs(repo, tok));
+  const rows = await readRows();
+  const repos = [...new Set(rows.map((r) => r.repo ?? r.pr_key.split("#")[0]).filter((r) => r.includes("/")))].sort();
+  const orphans: OrphanPr[] = [];
+  for (const repo of repos) {
+    try {
+      const open = await listOpen(repo, token);
+      if (open !== null) orphans.push(...classifyOrphans(repo, open, rows));
+    } catch (err) {
+      console.error(`[poller] orphan-PR sweep ${repo}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const fingerprint = orphans.map((o) => o.prKey).sort().join(",");
+  if (orphans.length > 0 && fingerprint !== lastFingerprint) {
+    await engine.createInstance({
+      processDefinitionId: ORPHAN_SWEEP_ESCALATION_PROCESS_ID,
+      variables: { question: orphanQuestion(orphans), escalationAssignee: null, escalationSlaTimeout },
+    });
+  }
+  lastFingerprint = fingerprint;
+  return orphans;
+}

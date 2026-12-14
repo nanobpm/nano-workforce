@@ -96,9 +96,11 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { pollOrphanPrSweep } from "./orphanPrSweep.ts";
 import {
   admitPlan,
   capabilityGates,
+  ESCALATION_SLA_TIMEOUT,
   inboundPlanDeps,
   type Plan,
   planReviews,
@@ -6194,6 +6196,22 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
   }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);
+  // Issue #1221: the orphan-PR sweep — open nwf PRs no live loop owns raise ONE escalation (throttled).
+  try {
+    await pollOrphanPrSweep(
+      async () =>
+        (await prsTracking(data).all()).map((r) => ({
+          pr_key: String(r.pr_key),
+          derived_status: String(r.derived_status ?? ""),
+          repo: String(r.repo ?? ""),
+        })),
+      engine,
+      token,
+      ESCALATION_SLA_TIMEOUT,
+    );
+  } catch (err) {
+    console.error(`[poller] orphan-PR sweep: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and
