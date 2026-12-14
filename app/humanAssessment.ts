@@ -7,7 +7,7 @@
 // place that decides "this verdict needs a human", records/reads the human's acceptance for a head,
 // and words the escalation — shared by the merge backstop (`pr.merge`) and the converge-gate.
 import type { IssueComment } from "./issuePrLink.ts";
-import { ASSESSMENT_ACCEPT_LINE_RE, isBotLogin, isTrustedAuthor } from "./operatorFeedback.ts";
+import { ASSESSMENT_ACCEPT_LINE_RE, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 import { HUMAN_ASSESSMENT_WAIT_OUTCOME } from "./reviewWait.ts";
 
 /** The open-finding label `parseReviewOpenFindings` emits for the 🔵 verdict (app/github.ts). */
@@ -106,7 +106,7 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
   if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
   for (const c of comments) {
     if (!isTrustedAuthor(c.association, c.login)) continue;
-    for (const line of (c.body ?? "").split(/\r?\n/)) {
+    for (const line of markdownProseLines(c.body ?? "")) {
       const m = markedAcceptance(line, c.login);
       if (m === null) continue;
       const marked = m.sha;
@@ -221,7 +221,7 @@ export function latestAcceptance(comments: readonly IssueComment[]): { sha: stri
   for (const c of comments) {
     if (!isTrustedAuthor(c.association, c.login)) continue;
     const at = String(c.createdAt ?? "");
-    for (const line of (c.body ?? "").split(/\r?\n/)) {
+    for (const line of markdownProseLines(c.body ?? "")) {
       const m = markedAcceptance(line, c.login);
       if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
     }
@@ -239,19 +239,31 @@ export function normalisePatch(patch: string): string {
     .join("\n");
 }
 
+/** Pure: the PR's EDITS only — added/removed lines, with each hunk reduced to a bare separator. A clean
+ * merge from base can rewrite the unchanged CONTEXT around a PR edit without touching the edit; only
+ * compare this form once ancestry proves the head is merge-only (never for a non-descendant). */
+export function patchEdits(patch: string): string {
+  return normalisePatch(patch)
+    .split("\n")
+    .filter((l) => l.startsWith("@@") || l.startsWith("+") || l.startsWith("-") || l.startsWith("\\"))
+    .map((l) => (l.startsWith("@@") ? "@@" : l))
+    .join("\n");
+}
+
 /** One file of a PR-side diff: its normalised patch (null when GitHub omitted it — binary/too large). */
 export type PrSideDiff = ReadonlyMap<string, string | null>;
 
 /** Pure: the files whose PR-side diff differs between two heads, or null when the comparison is
  * inconclusive (an omitted patch on a file that appears in either side). Empty ⇒ identical. */
-export function prDiffDelta(a: PrSideDiff, b: PrSideDiff): string[] | null {
+export function prDiffDelta(a: PrSideDiff, b: PrSideDiff, editsOnly = false): string[] | null {
+  const norm = editsOnly ? patchEdits : normalisePatch;
   const files = new Set([...a.keys(), ...b.keys()]);
   const out: string[] = [];
   for (const f of [...files].sort()) {
     const pa = a.get(f);
     const pb = b.get(f);
     if (pa === null || pb === null) return null;
-    if (pa === undefined || pb === undefined || normalisePatch(pa) !== normalisePatch(pb)) out.push(f);
+    if (pa === undefined || pb === undefined || norm(pa) !== norm(pb)) out.push(f);
   }
   return out;
 }
@@ -289,11 +301,17 @@ export async function acceptanceFor(
     if (!was || !now) return { kind: "none" };
     const delta = prDiffDelta(was, now);
     if (delta === null) return { kind: "none" };
-    if (delta.length === 0) {
-      return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
-    }
+    // Ancestry first: a new NON-merge commit can change code while leaving the normalised diff equal
+    // (an edit moved between repeated blocks) — never carry across one. `null` (not a descendant, e.g.
+    // a rebase) still carries an IDENTICAL diff; only a proven merge-only head may ignore context.
     const mergeOnly = await reader.mergeOnly(prior.sha, head.trim());
-    return mergeOnly === true ? { kind: "conflicts", from: prior.sha, files: delta } : { kind: "none" };
+    if (mergeOnly === false) return { kind: "none" };
+    const carried: AssessmentAcceptance = { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
+    if (delta.length === 0) return carried;
+    if (mergeOnly !== true) return { kind: "none" };
+    const edits = prDiffDelta(was, now, true);
+    if (edits === null) return { kind: "none" };
+    return edits.length === 0 ? carried : { kind: "conflicts", from: prior.sha, files: edits };
   } catch {
     return { kind: "none" };
   }

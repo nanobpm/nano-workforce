@@ -142,3 +142,31 @@ test("a carried line without a valid embedded human acceptor is never an accepta
     assertEquals(latestAcceptance([c(body)]), null, body);
   }
 });
+
+test("a NON-merge commit never carries, even when the normalised diff is identical (moved edit)", async () => {
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }, false));
+  assertEquals(r.kind, "none");
+});
+
+test("a clean merge that rewrote unchanged CONTEXT around the PR edit still carries", async () => {
+  const ctx = diff({ "a.ts": "@@ -3,2 +3,3 @@\n x2\n+y" });
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: ctx }, true));
+  assertEquals(r.kind, "carried");
+});
+
+test("a context-only change on a NON-descendant (rebase) does not carry — context is ignored only with ancestry proof", async () => {
+  const ctx = diff({ "a.ts": "@@ -3,2 +3,3 @@\n x2\n+y" });
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: ctx }, null));
+  assertEquals(r.kind, "none");
+});
+
+test("fenced or indented acceptance markers never count (accept and carried forms)", async () => {
+  const fenced = [
+    c(["```", `nano-assessment: accept ${HEAD.slice(0, 7)}`, `nano-assessment: carried ${HEAD.slice(0, 7)} from ${ACC.slice(0, 7)} by @alice`, "```"].join("\n")),
+    c(`~~~\nnano-assessment: accept ${ACC.slice(0, 7)}\n~~~`),
+    c(`    nano-assessment: accept ${HEAD.slice(0, 7)}`),
+  ];
+  assertEquals(isAssessmentAccepted(fenced, HEAD), false);
+  const r = await acceptanceFor(fenced, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }, true));
+  assertEquals(r.kind, "none");
+});

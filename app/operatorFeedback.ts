@@ -123,9 +123,18 @@ export const NANO_AGENT_ATTRIBUTION_MARKER = "<!-- nano-agent-attribution -->";
  *  (`> <!-- nano-agent -->`) or inline mention does NOT count, so an operator quoting the marker in a
  *  correction never hides that correction from the feedback gate. */
 export function hasAgentAttributionLine(body: string): boolean {
-  // Markdown code is an example, not an attribution: skip fenced blocks (``` / ~~~) and indented
-  // code lines (4+ spaces or a tab), so an operator illustrating the marker in a correction is never
-  // classified as run-owned (Copilot review of #1173).
+  for (const l of markdownProseLines(body)) {
+    const t = l.trim();
+    if (t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER) return true;
+  }
+  return false;
+}
+
+/** Pure: the lines of a Markdown `body` that are prose — fenced blocks (``` / ~~~) and indented code
+ *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
+ *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
+export function markdownProseLines(body: string): string[] {
+  const out: string[] = [];
   let fence: string | null = null;
   for (const l of body.split(/\r?\n/)) {
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
@@ -141,10 +150,9 @@ export function hasAgentAttributionLine(body: string): boolean {
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;
-    const t = l.trim();
-    if (t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER) return true;
+    out.push(l);
   }
-  return false;
+  return out;
 }
 
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
