@@ -809,8 +809,9 @@ const landRoutes = (url: string) => {
   if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
   return backstopRoutes(url);
 };
-const assessHandler = (comments: any[] = []) =>
+const assessHandler = (comments: any[] = [], carry?: any) =>
   makeHandler({
+    carry,
     readReview: async () => ({ body: CLOSER_LOOK_BODY, commitId: AHEAD }),
     readHeadSha: async () => AHEAD,
     readThreads: async () => [{ isResolved: true, path: "a.ts", bodies: ["x"], commentIds: ["1"] }],
@@ -954,6 +955,34 @@ test("pr.merge #1037: a trusted nano-assessment accept comment for this head sat
       { id: 9, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" },
     ])(vars(), app)) as Record<string, unknown>;
     assertEquals(out, { mergeStatus: "merged" });
+  });
+});
+
+test("pr.merge #1052: a carried merge-only head lands and posts the attributed marker once", async () => {
+  await withGithub(landRoutes, async () => {
+    const { app } = fakeApp();
+    const posted: string[] = [];
+    const d = new Map([["a.ts", "@@ -1 +1 @@\n+y"]]);
+    const out = (await assessHandler([{ id: 9, body: "nano-assessment: accept 1f098ba", login: "alice", association: "MEMBER", createdAt: "" }], {
+      reader: () => ({ prSideDiff: async () => d, mergeOnly: async () => true }),
+      post: async (_r: string, _n: number, m: string) => void posted.push(m),
+    })(vars(), app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "merged" });
+    assertEquals(posted.length, 1);
+    assertEquals(posted[0].includes("from 1f098ba by @alice"), true);
+  });
+});
+
+test("pr.merge #1052: a conflict-resolved merge-only head escalates naming the files", async () => {
+  await withGithub(landRoutes, async () => {
+    const { app } = fakeApp();
+    const diffs: Record<string, Map<string, string>> = { "1f098ba": new Map([["a.ts", "+y"]]), [AHEAD]: new Map([["a.ts", "+z"]]) };
+    const out = (await assessHandler([{ id: 9, body: "nano-assessment: accept 1f098ba", login: "alice", association: "MEMBER", createdAt: "" }], {
+      reader: () => ({ prSideDiff: async (s: string) => diffs[s] ?? null, mergeOnly: async () => true }),
+      post: async () => {},
+    })(vars(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("conflicts resolved in a.ts"), true);
   });
 });
 

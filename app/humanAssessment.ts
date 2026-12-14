@@ -7,7 +7,7 @@
 // place that decides "this verdict needs a human", records/reads the human's acceptance for a head,
 // and words the escalation — shared by the merge backstop (`pr.merge`) and the converge-gate.
 import type { IssueComment } from "./issuePrLink.ts";
-import { ASSESSMENT_ACCEPT_LINE_RE, isTrustedAuthor } from "./operatorFeedback.ts";
+import { ASSESSMENT_ACCEPT_LINE_RE, isBotLogin, isTrustedAuthor } from "./operatorFeedback.ts";
 import { HUMAN_ASSESSMENT_WAIT_OUTCOME } from "./reviewWait.ts";
 
 /** The open-finding label `parseReviewOpenFindings` emits for the 🔵 verdict (app/github.ts). */
@@ -107,11 +107,12 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
   for (const c of comments) {
     if (!isTrustedAuthor(c.association, c.login)) continue;
     for (const line of (c.body ?? "").split(/\r?\n/)) {
-      const marked = markedSha(line);
-      if (marked === null) continue;
+      const m = markedAcceptance(line, c.login);
+      if (m === null) continue;
+      const marked = m.sha;
       // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
       // head, and a full-sha marker accepts the short head an escalation question names.
-      if (h.startsWith(marked) || marked.startsWith(h)) return c.login;
+      if (h.startsWith(marked) || marked.startsWith(h)) return m.login;
     }
   }
   return null;
@@ -192,17 +193,25 @@ export function verifiedAssessmentAnswer(
 /** The audit marker posted when an acceptance carries to a merge-only head. It is itself an acceptance
  * marker for `head` (read by `assessmentAcceptor`), so a carried head is not recomputed or re-posted. */
 export const ASSESSMENT_CARRIED_PREFIX = "nano-assessment: carried";
-const ASSESSMENT_CARRIED_LINE_RE = /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})\b/i;
+// The carried line embeds the ORIGINAL human acceptor (`by @login`): the audit comment is posted by the
+// app under the operator's credentials, so its comment author is NOT the decision-maker. A carried line
+// without a valid embedded acceptor never counts as an acceptance (fail closed).
+const ASSESSMENT_CARRIED_LINE_RE =
+  /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})[ \t]+from[ \t]+[0-9a-f]{7,64}[ \t]+by[ \t]+@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\b(?!\[)/i;
 
-/** Pure: the audit comment line recording a carried acceptance. */
-export function assessmentCarriedMarker(head: string, from: string): string {
-  return `${ASSESSMENT_CARRIED_PREFIX} ${head.slice(0, 7)} from ${from.slice(0, 7)} (merge-only head; PR diff unchanged)`;
+/** Pure: the audit comment line recording a carried acceptance, attributed to the original acceptor. */
+export function assessmentCarriedMarker(head: string, from: string, acceptor: string): string {
+  return `${ASSESSMENT_CARRIED_PREFIX} ${head.slice(0, 7)} from ${from.slice(0, 7)} by @${acceptor} (merge-only head; PR diff unchanged)`;
 }
 
-/** Pure: the sha a line-start acceptance (accept or carried) marker names, or null. */
-function markedSha(line: string): string | null {
-  const m = ASSESSMENT_ACCEPT_LINE_RE.exec(line) ?? ASSESSMENT_CARRIED_LINE_RE.exec(line);
-  return m ? m[1].toLowerCase() : null;
+/** Pure: the sha a line-start acceptance marker names and the human it is attributed to — the comment
+ * author for a first-hand accept, the embedded original acceptor for a carried line — or null. */
+function markedAcceptance(line: string, author: string): { sha: string; login: string } | null {
+  const a = ASSESSMENT_ACCEPT_LINE_RE.exec(line);
+  if (a) return { sha: a[1].toLowerCase(), login: author };
+  const c = ASSESSMENT_CARRIED_LINE_RE.exec(line);
+  if (c && !isBotLogin(c[2])) return { sha: c[1].toLowerCase(), login: c[2] };
+  return null;
 }
 
 /** Pure: the newest trusted, non-bot acceptance on the PR (any head), or null. Newest by comment
@@ -213,8 +222,8 @@ export function latestAcceptance(comments: readonly IssueComment[]): { sha: stri
     if (!isTrustedAuthor(c.association, c.login)) continue;
     const at = String(c.createdAt ?? "");
     for (const line of (c.body ?? "").split(/\r?\n/)) {
-      const sha = markedSha(line);
-      if (sha !== null && (best === null || at >= best.at)) best = { sha, login: c.login, at };
+      const m = markedAcceptance(line, c.login);
+      if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
     }
   }
   return best ? { sha: best.sha, login: best.login } : null;
@@ -281,7 +290,7 @@ export async function acceptanceFor(
     const delta = prDiffDelta(was, now);
     if (delta === null) return { kind: "none" };
     if (delta.length === 0) {
-      return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha) };
+      return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
     }
     const mergeOnly = await reader.mergeOnly(prior.sha, head.trim());
     return mergeOnly === true ? { kind: "conflicts", from: prior.sha, files: delta } : { kind: "none" };

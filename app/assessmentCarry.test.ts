@@ -105,3 +105,23 @@ test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing close
   assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }, { parents: [{}] }] }), false);
   assertEquals(parseMergeOnly({ status: "diverged", commits: [] }), null);
 });
+
+test("a carried marker posted under the operator account resumes attributed to the ORIGINAL acceptor", async () => {
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }));
+  if (r.kind !== "carried") throw new Error(`expected carried, got ${r.kind}`);
+  assertStringIncludes(r.marker, "by @alice");
+  // The app posts the audit line under the operator's credentials — the author is NOT the acceptor.
+  const audit = [c(`${r.marker}\n<!-- nano-agent -->`, "2026-12-03T00:00:00Z", "OWNER", "operator")];
+  assertEquals(await acceptanceFor(audit, HEAD, null), { kind: "exact", acceptor: "alice" });
+  assertEquals(latestAcceptance(audit), { sha: HEAD.slice(0, 7), login: "alice" });
+});
+
+test("a carried line without a valid embedded human acceptor is never an acceptance (fail closed)", async () => {
+  for (const body of [
+    `nano-assessment: carried ${HEAD.slice(0, 7)} from ${ACC.slice(0, 7)} (merge-only head; PR diff unchanged)`,
+    `nano-assessment: carried ${HEAD.slice(0, 7)} from ${ACC.slice(0, 7)} by @copilot[bot]`,
+  ]) {
+    assertEquals((await acceptanceFor([c(body)], HEAD, null)).kind, "none", body);
+    assertEquals(latestAcceptance([c(body)]), null, body);
+  }
+});
