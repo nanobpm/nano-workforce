@@ -79,13 +79,20 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       await recordTriageDecision(app.data, { ...base, ...detail, status: "escalated", labels: verdict.labels, reason: verdict.reason });
       escalatedCount++;
     } else {
+      // Only the GitHub write is caught: a ledger failure AFTER a successful write must propagate (the job
+      // retries; the label add is idempotent) rather than be misrecorded as a failed label write.
+      let writeErr: { err: unknown } | null = null;
       try {
         await addIssueLabels(c.repo, c.issue, verdict.labels, token);
+      } catch (err) {
+        writeErr = { err };
+      }
+      if (writeErr !== null) {
+        await recordTriageDecision(app.data, { ...base, ...detail, status: "failed", labels: verdict.labels, reason: `label write failed: ${errText(writeErr.err)}` });
+      } else {
         const reason = verdict.dropped.length > 0 ? `dropped: ${verdict.dropped.join(", ")}` : null;
         await recordTriageDecision(app.data, { ...base, ...detail, status: "applied", labels: verdict.labels, reason });
         appliedCount++;
-      } catch (err) {
-        await recordTriageDecision(app.data, { ...base, ...detail, status: "failed", labels: verdict.labels, reason: `label write failed: ${errText(err)}` });
       }
     }
   }

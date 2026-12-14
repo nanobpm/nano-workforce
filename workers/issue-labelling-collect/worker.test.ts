@@ -142,3 +142,11 @@ test("an unreadable repo or invalid slug is skipped without failing the tick", a
     assertEquals((await run()).candidateCount, 0);
   });
 });
+
+test("an escalated row whose instance is no longer ACTIVE (review task lost) is retried; a live one stays excluded", async () => {
+  await withApp({ env: ON, gh: gh(), active: ["PI-LIVE"], parked: ["PI-LIVE"] }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "escalated", labels: ["bug"], processKey: "PI-GONE" });
+    await recordTriageDecision(data, { repo: "o/r", issue: 4, status: "escalated", labels: ["bug"], processKey: "PI-LIVE" });
+    assertEquals((await run()).candidates.map((c) => JSON.parse(c).issue), [1, 5]);
+  });
+});

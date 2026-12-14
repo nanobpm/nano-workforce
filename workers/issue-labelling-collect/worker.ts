@@ -52,7 +52,9 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
 
   const token = process.env.GITHUB_TOKEN ?? "";
   const max = issueLabellingMaxIssues();
-  const decided = await decidedTriageKeys(app.data);
+  // `active` is the engine's confirmed ACTIVE set (the search threw otherwise), so an escalated row owned
+  // by an instance outside it has lost its review task and is safely retryable.
+  const decided = await decidedTriageKeys(app.data, new Set(active.map((i) => String(i.processInstanceKey))));
   const candidates: TriageCandidate[] = [];
   for (const repo of repos) {
     if (!isRepoSlug(repo)) {

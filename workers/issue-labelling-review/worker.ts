@@ -66,13 +66,19 @@ const handler: AppJobHandler<In, Record<string, unknown>> = async (job, app) => 
       await recordTriageDecision(app.data, { ...base, status: "rejected", labels: [], reason: "approved labels no longer exist on the repo" });
       continue;
     }
+    // Only the GitHub write is caught: a ledger failure after a successful write propagates (job retry).
+    let writeErr: { err: unknown } | null = null;
     try {
       await addIssueLabels(r.repo, r.issue_number, labels, token);
+    } catch (err) {
+      writeErr = { err };
+    }
+    if (writeErr !== null) {
+      await recordTriageDecision(app.data, { ...base, status: "failed", labels, reason: `label write failed: ${errText(writeErr.err)}` });
+      failed++;
+    } else {
       await recordTriageDecision(app.data, { ...base, status: "applied", labels, reason: note ? `approved by reviewer: ${note}` : "approved by reviewer" });
       applied++;
-    } catch (err) {
-      await recordTriageDecision(app.data, { ...base, status: "failed", labels, reason: `label write failed: ${errText(err)}` });
-      failed++;
     }
   }
   app.log.info("issue-labelling review", { decision, rows: rows.length, applied, skipped, failed });

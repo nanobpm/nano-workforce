@@ -89,3 +89,38 @@ test("apply matches labels case-insensitively and writes the repo's current spel
     assertEquals((await statuses(data))["o/r#1"], "applied");
   });
 });
+
+test("a ledger failure after a successful approved write propagates (job retries), never recorded as failed", async () => {
+  const gh: Gh = { labels: ["bug"], posts: [] };
+  await withApp(gh, async (_run, data) => {
+    const failing = new Proxy(data, {
+      get(target, prop, recv) {
+        if (prop !== "table") return Reflect.get(target, prop, recv);
+        return (...args: unknown[]) => {
+          const tbl = Reflect.apply(Reflect.get(target, "table", recv), target, args);
+          return new Proxy(tbl, {
+            get(t, p, r) {
+              const v = Reflect.get(t, p, r);
+            if (typeof v === "function" && p !== "insert" && p !== "update") return v.bind(t);
+              if (p !== "update" || typeof v !== "function") return v;
+              return (...a: unknown[]) => {
+                if (a.some((x) => typeof x === "object" && x !== null && Reflect.get(x, "status") === "applied")) throw new Error("db down");
+                return Reflect.apply(v, t, a);
+              };
+            },
+          });
+        };
+      },
+    });
+    const log = { info: () => {}, warn: () => {}, error: () => {} };
+    let threw = false;
+    try {
+      await handler({ jobKey: "J", processInstanceKey: "PI-1", variables: { decision: "apply" } } as never, { data: failing, log } as never);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    assertEquals(gh.posts, [{ issue: 1, labels: ["bug"] }]);
+    assertEquals((await statuses(data))["o/r#1"], "escalated");
+  });
+});

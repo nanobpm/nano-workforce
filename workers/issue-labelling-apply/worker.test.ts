@@ -128,3 +128,43 @@ test("a proposal echoing the repo in different case still matches its candidate"
     assertEquals((await ledger(data))["o/r#5"].status, "applied");
   });
 });
+
+/** A DataLayer whose ledger rejects every `applied` write — a DB fault AFTER the GitHub write succeeded. */
+function failAppliedLedger(data: DataLayer): DataLayer {
+  return new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop !== "table") return Reflect.get(target, prop, recv);
+      return (...args: unknown[]) => {
+        const tbl = Reflect.apply(Reflect.get(target, "table", recv), target, args);
+        return new Proxy(tbl, {
+          get(t, p, r) {
+            const v = Reflect.get(t, p, r);
+            if (typeof v === "function" && p !== "insert" && p !== "update") return v.bind(t);
+            if ((p !== "insert" && p !== "update") || typeof v !== "function") return v;
+            return (...a: unknown[]) => {
+              if (a.some((x) => typeof x === "object" && x !== null && Reflect.get(x, "status") === "applied")) throw new Error("db down");
+              return Reflect.apply(v, t, a);
+            };
+          },
+        });
+      };
+    },
+  });
+}
+
+test("a ledger failure after a successful label write propagates (job retries), never recorded as failed", async () => {
+  const gh: Gh = { labels: { "o/r": ["bug"] }, posts: [], failWrite: new Set() };
+  await withApp(gh, async (_run, data) => {
+    const log = { info: () => {}, warn: () => {}, error: () => {} };
+    const variables = { candidates: [cand(1)], proposals: JSON.stringify([prop(1, ["bug"], 0.9)]) };
+    let threw = false;
+    try {
+      await handler({ jobKey: "J", processInstanceKey: "PI-1", variables } as never, { data: failAppliedLedger(data), log } as never);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    assertEquals(gh.posts.length, 1);
+    assertEquals((await ledger(data))["o/r#1"], undefined);
+  });
+});

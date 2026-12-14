@@ -246,10 +246,18 @@ export interface IssueLabellingDecision extends Record<string, unknown> {
 export const issueLabellingDecisions = (data: DataLayer) => data.table<IssueLabellingDecision>("issue_labelling_decisions", "triage_key");
 
 /** Keys (`owner/repo#N`) of issues already decided — excluded from collection. `failed` writes are
- *  retried, so they are NOT in the set. */
-export async function decidedTriageKeys(data: DataLayer): Promise<Set<string>> {
+ *  retried, so they are NOT in the set. When `liveProcessKeys` (the engine's CONFIRMED set of ACTIVE
+ *  triage instances) is given, an `escalated` row whose owning instance is not in it is also retried:
+ *  its review task was lost (instance terminated/cancelled/reset), so nothing can ever resolve it.
+ *  Omit `liveProcessKeys` (engine state unknown) to keep every escalated row excluded — fail closed. */
+export async function decidedTriageKeys(data: DataLayer, liveProcessKeys?: ReadonlySet<string>): Promise<Set<string>> {
   const rows = await issueLabellingDecisions(data).all();
-  return new Set(rows.filter((r) => r.status !== "failed").map((r) => normaliseTriageKey(r.triage_key)));
+  const excluded = (r: IssueLabellingDecision): boolean => {
+    if (r.status === "failed") return false;
+    if (r.status === "escalated" && liveProcessKeys !== undefined) return r.process_key !== null && liveProcessKeys.has(r.process_key);
+    return true;
+  };
+  return new Set(rows.filter(excluded).map((r) => normaliseTriageKey(r.triage_key)));
 }
 
 /** Upsert one decision (idempotent on `owner/repo#N`, so a job retry overwrites in place). */
