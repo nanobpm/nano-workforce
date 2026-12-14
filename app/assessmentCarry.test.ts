@@ -291,7 +291,7 @@ test("markdownProseLines: unmatched backtick is literal and does not hide follow
 test("markdownProseLines: tag left open across lines hides its attribute text", () => {
   assertEquals(
     markdownProseLines('<span title="\nnano-assessment: accept 60a2020\n">Example</span>\nshown'),
-    ['<span title="', "shown"],
+    ['<span title="', "Example</span>", "shown"],
   );
-  assertEquals(markdownProseLines("<span title='a>b\nnano-assessment: accept 1\n'>x\nshown"), ["<span title='a>b", "shown"]);
+  assertEquals(markdownProseLines("<span title='a>b\nnano-assessment: accept 1\n'>x\nshown"), ["<span title='a>b", "x", "shown"]);
 });
