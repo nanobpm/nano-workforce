@@ -130,6 +130,13 @@ export function hasAgentAttributionLine(body: string): boolean {
   return false;
 }
 
+const HTML_BLOCK_TAGS =
+  "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul|pre|script|style|textarea";
+const PARAGRAPH_INTERRUPT = new RegExp(
+  `^ {0,3}(#{1,6}(\\s|$)|([-*_])( *\\3){2,} *$|[-+*]\\s+\\S|0{0,8}1[.)](\\s+\\S)|<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[|</?(${HTML_BLOCK_TAGS})(?=[\\s/>]|$))`,
+  "i",
+);
+
 /** Pure: the lines of a Markdown `body` that are prose — fenced blocks (``` / ~~~) and indented code
  *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
  *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
@@ -138,13 +145,19 @@ export function markdownProseLines(body: string): string[] {
   let fence: string | null = null;
   // An open raw-HTML quoting/preformatted block (`<blockquote>`, `<pre>`, …): its content renders as a
   // quote/example, so every line up to its closing tag is skipped (fail closed — Copilot review of #1217).
-  let htmlClose: RegExp | null = null;
+  // Nesting-aware: the block ends only when the OUTERMOST tag closes (nested `<blockquote>`s).
+  let htmlTag: string | null = null;
+  let htmlDepth = 0;
+  const tagDelta = (tag: string, text: string): number =>
+    (text.match(new RegExp(`<${tag}(?=[\\s>]|$)`, "gi")) ?? []).length -
+    (text.match(new RegExp(`</${tag}\\s*>`, "gi")) ?? []).length;
   // True while inside a Markdown blockquote paragraph: a `>` line, then its LAZY continuation lines
   // (non-blank lines with no `>`) until a blank line — CommonMark renders those as quoted text too.
   let inQuote = false;
   for (const l of body.split(/\r?\n/)) {
-    if (htmlClose !== null) {
-      if (htmlClose.test(l)) htmlClose = null;
+    if (htmlTag !== null) {
+      htmlDepth += tagDelta(htmlTag, l);
+      if (htmlDepth <= 0) htmlTag = null;
       continue;
     }
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
@@ -171,12 +184,18 @@ export function markdownProseLines(body: string): string[] {
     }
     // A lazy continuation only exists when the line could NOT start a new block: an HTML block/comment,
     // heading, thematic break or list item interrupts the quoted paragraph and renders outside it.
-    if (inQuote && !/^ {0,3}(<|#{1,6}(\s|$)|([-*_])( *\3){2,} *$|[-+*](\s|$)|\d{1,9}[.)](\s|$))/.test(l)) continue;
+    // Per CommonMark only some lines may interrupt a paragraph: a NON-EMPTY bullet item, an ordered
+    // item starting at 1, and HTML blocks of types 1-6 (comments, `<?`/`<!`, known block tags) — an
+    // inline tag like `<em>` or `2. x` stays lazily quoted (Copilot review of #1217).
+    if (inQuote && !PARAGRAPH_INTERRUPT.test(l)) continue;
     inQuote = false;
     const html = /^ {0,3}<(blockquote|pre|textarea|script|style|code)(?=[\s>]|$)/i.exec(l);
     if (html) {
-      const close = new RegExp(`</${html[1]}\\s*>`, "i");
-      if (!close.test(l.slice(html[0].length))) htmlClose = close;
+      const depth = tagDelta(html[1], l);
+      if (depth > 0) {
+        htmlTag = html[1];
+        htmlDepth = depth;
+      }
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;

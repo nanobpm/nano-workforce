@@ -88,6 +88,10 @@ test("markers in HTML quote/pre blocks and lazy blockquote continuations are nev
     `> Example only:\nnano-assessment: accept ${sha}`,
     `<blockquote>\nnano-assessment: accept ${sha}\n</blockquote>`,
     `<pre>\nnano-assessment: accept ${sha}\n</pre>`,
+    `<blockquote>\n<blockquote>\nexample\n</blockquote>\nnano-assessment: accept ${sha}\n</blockquote>`,
+    `> Example only:\n2. example\nnano-assessment: accept ${sha}`,
+    `> Example only:\n<em>example</em>\nnano-assessment: accept ${sha}`,
+    `> Example only:\n-\nnano-assessment: accept ${sha}`,
     `<BLOCKQUOTE class="x">\n\nnano-assessment: accept ${sha}\n\n</BLOCKQUOTE>`,
   ];
   for (const body of quotedBodies(s7)) {
@@ -110,6 +114,8 @@ test("a block-start line ends a blockquote's lazy continuation (agent marker aft
     "> fixed\n<!-- nano-agent-attribution -->",
     "> q\n# Heading\n<!-- nano-agent -->",
     "> q\n- item\n\n<!-- nano-agent -->",
+    "> q\n1. item\n\n<!-- nano-agent -->",
+    "> q\n<div>x</div>\n<!-- nano-agent -->",
   ]) {
     assert(hasAgentAttributionLine(body), body);
     assert(isRunOwnComment(body), body);
