@@ -352,6 +352,18 @@
     {
       "taskType": "pr.triage-post",
       "handler": "workers/triage-post/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-labelling-collect",
+      "handler": "workers/issue-labelling-collect/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-labelling-apply",
+      "handler": "workers/issue-labelling-apply/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-labelling-review",
+      "handler": "workers/issue-labelling-review/worker.ts"
     }
   ],
   "externalTaskTypes": [
@@ -370,7 +382,8 @@
     "senior:friction-analyst",
     "senior:triage",
     "senior:triage-assess",
-    "senior:triage-video"
+    "senior:triage-video",
+    "senior:issue-labelling"
   ],
   "surfaces": {
     "taskInbox": {
