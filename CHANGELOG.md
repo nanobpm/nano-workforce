@@ -1,3 +1,9 @@
+## [0.247.2](https://github.com/nanobpm/nano-workforce/compare/v0.247.1...v0.247.2) (2026-12-14)
+
+### Bug Fixes
+
+* **security:** bind the app to loopback by default; refuse a wide LOCAL agentic bind ([#1212](https://github.com/nanobpm/nano-workforce/issues/1212)) ([4e7f8d1](https://github.com/nanobpm/nano-workforce/commit/4e7f8d11466faf22848731c1e1b7a72bf30894ce)), closes [#1206](https://github.com/nanobpm/nano-workforce/issues/1206) [pre-nano-bpm#2923](https://github.com/nanobpm/pre-nano-bpm/issues/2923)
+
 ## [0.247.1](https://github.com/nanobpm/nano-workforce/compare/v0.247.0...v0.247.1) (2026-12-13)
 
 ### Bug Fixes
