@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
-import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
 import { accountStall, makeHandler } from "./worker.ts";
 
@@ -168,4 +168,28 @@ test("accountStall: an unreadable probe preserves the pending clock (no fresh bu
   assertEquals(a.checksPendingSince, "2026-12-13T23:00:00Z");
   const b = accountStall({ ...base, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "ready", pendingNames: [] });
   assertEquals(b.checksPendingSince, null);
+});
+
+test("merge-stall-probe: an unreadable merge policy keeps the pending clock on an unchanged head (#1219)", async () => {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(null),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, stallHead: "abc", checksPendingSince: "2026-12-13T23:00:00Z" } };
+  const out = (await handler(job, { log: noopLog() } as any)) as Record<string, unknown>;
+  assertEquals(out.checksPendingSince, "2026-12-13T23:00:00Z");
+});
+
+test("loadMergeProtocolChecked: a failed refresh returns the last good policy, never the empty default (#1219)", async () => {
+  _clearMergeProtocolCache();
+  const block = "```merge-protocol\n{\"requiredChecks\":[\"build\"]}\n```";
+  const good = await loadMergeProtocolChecked("o/fail", "", (_r, p) => Promise.resolve(p === "AGENTS.md" ? block : null));
+  assertEquals(good?.requiredChecks.map((c) => c.name), ["build"]);
+  const never = await loadMergeProtocolChecked("o/other", "", () => Promise.reject(new Error("HTTP 502")));
+  assertEquals(never, null);
+  const absent = await loadMergeProtocolChecked("o/absent", "", () => Promise.resolve(null));
+  assertEquals(absent?.requiredChecks.length, 0);
+  _clearMergeProtocolCache();
 });

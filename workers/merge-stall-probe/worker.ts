@@ -20,7 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
-import { loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -131,7 +131,7 @@ export function accountStall(a: {
 
 const realDeps: StallProbeDeps = {
   readState: (repo, prNumber, token) => fetchPrState(repo, prNumber, token, { withReviewThreads: true }),
-  readProtocol: (repo, token) => loadMergeProtocol(repo, token),
+  readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
 };
@@ -230,7 +230,14 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     reviewThreads: st.unresolvedThreads,
     pendingChecks: st.pendingCheckNames.length,
     // An update-pending hold is the remedy's own bounded window, not a pending-CI wait.
-    ...account(st.headRefOid || null, mergeState, updatePending ? [] : outstandingRequiredChecks(st, protocol ?? undefined)),
+    // An unreadable policy (protocol === null) can't confirm a required check is gone, so it must not
+    // reset the pending clock on an unchanged head (PR #1219 review) — treat it like an unreadable probe.
+    ...account(
+      st.headRefOid || null,
+      mergeState,
+      updatePending ? [] : outstandingRequiredChecks(st, protocol ?? undefined),
+      protocol === null,
+    ),
   };
   };
 }
