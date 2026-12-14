@@ -1,3 +1,9 @@
+## [0.247.3](https://github.com/nanobpm/nano-workforce/compare/v0.247.2...v0.247.3) (2026-12-14)
+
+### Bug Fixes
+
+* **merge-loop:** route conflict-escalation answers to the rebase agent ([#1214](https://github.com/nanobpm/nano-workforce/issues/1214)) ([2a2ac91](https://github.com/nanobpm/nano-workforce/commit/2a2ac912ecf373ac5f340cdaabea3abac9c459f8)), closes [#1213](https://github.com/nanobpm/nano-workforce/issues/1213)
+
 ## [0.247.2](https://github.com/nanobpm/nano-workforce/compare/v0.247.1...v0.247.2) (2026-12-14)
 
 ### Bug Fixes
