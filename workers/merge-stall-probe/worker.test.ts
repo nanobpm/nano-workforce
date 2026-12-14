@@ -7,7 +7,7 @@ import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
-import { makeHandler } from "./worker.ts";
+import { accountStall, makeHandler } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
@@ -39,6 +39,7 @@ async function run(st: PrState, protocol: MergeProtocol | null, isUpdatePending 
     readState: () => Promise.resolve(st),
     readProtocol: () => Promise.resolve(protocol),
     isUpdatePending: () => isUpdatePending,
+    now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
   const app: any = { log: noopLog() };
@@ -50,6 +51,7 @@ async function runNullRead(isUpdatePending = false): Promise<Record<string, unkn
     readState: () => Promise.reject(new Error("GitHub unreachable")),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => isUpdatePending,
+    now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
   const app: any = { log: noopLog() };
@@ -116,4 +118,47 @@ test("merge-stall-probe: a terminal (merged/closed) read clears updatePending (#
   const closed = await run(state({ state: "closed", mergeStateStatus: "UNKNOWN" }), null, true);
   assertEquals(closed.mergeState, "ready");
   assertEquals(closed.updatePending, false);
+});
+
+// ── Issue #1215: per-head stall accounting ──
+const base = { rounds: 2, max: 3, prevHead: "h1", prevPendingSince: null, head: "h1", timeout: "PT90M", nowMs: Date.parse("2026-12-14T01:00:00Z") };
+
+test("accountStall: a non-pending waiting probe charges one stall round", () => {
+  const a = accountStall({ ...base, mergeState: "waiting", pendingNames: [] });
+  assertEquals(a.stallRoundsNext, 3);
+  assertEquals(a.pendingHold, false);
+});
+
+test("accountStall: pending checks inside the timeout hold without charging the stall budget", () => {
+  const a = accountStall({ ...base, prevPendingSince: "2026-12-14T00:20:00Z", mergeState: "waiting", pendingNames: ["build"] });
+  assertEquals(a.stallRoundsNext, 2);
+  assertEquals(a.pendingHold, true);
+  assertEquals(a.pendingTimedOut, false);
+  assertEquals(a.checksPendingSince, "2026-12-14T00:20:00.000Z");
+  assertEquals(a.pendingMinutes, 40);
+});
+
+test("accountStall: the first pending observation starts the clock now", () => {
+  const a = accountStall({ ...base, mergeState: "waiting", pendingNames: ["build"] });
+  assertEquals(a.checksPendingSince, "2026-12-14T01:00:00.000Z");
+  assertEquals(a.pendingHold, true);
+});
+
+test("accountStall: pending past the timeout forces escalation and names the checks", () => {
+  const a = accountStall({ ...base, rounds: 0, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "waiting", pendingNames: ["build", "e2e"] });
+  assertEquals(a.pendingTimedOut, true);
+  assertEquals(a.pendingHold, false);
+  assertEquals(a.stallRoundsNext, 4); // > mergeStallMax
+  assertEquals(a.pendingChecksList, "build, e2e");
+  assertEquals(a.pendingMinutes, 120);
+});
+
+test("accountStall: a head change resets the stall rounds and the pending clock", () => {
+  const a = accountStall({ ...base, rounds: 3, head: "h2", prevPendingSince: "2026-12-13T20:00:00Z", mergeState: "waiting", pendingNames: ["build"] });
+  assertEquals(a.stallHead, "h2");
+  assertEquals(a.stallRoundsNext, 0);
+  assertEquals(a.checksPendingSince, "2026-12-14T01:00:00.000Z");
+  assertEquals(a.pendingHold, true);
+  const b = accountStall({ ...base, rounds: 3, head: "h2", mergeState: "waiting", pendingNames: [] });
+  assertEquals(b.stallRoundsNext, 1);
 });

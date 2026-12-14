@@ -45,6 +45,10 @@
           <nano:extend name="mergeableRepollInterval" type="string" />
           <nano:extend name="mergeStallRounds" type="integer" optional="true" />
           <nano:extend name="mergeStallMax" type="integer" optional="true" />
+          <nano:extend name="checksPendingTimeout" type="string" optional="true" />
+          <nano:extend name="stallHead" type="string" optional="true" />
+          <nano:extend name="checksPendingSince" type="string" optional="true" />
+          <nano:extend name="stallRoundsNext" type="integer" optional="true" />
           <nano:extend name="reviewRequestRound" type="integer" optional="true" />
           <nano:extend name="reviewRequestMax" type="integer" optional="true" />
           <nano:extend name="reviewRequestWait" type="string" />
@@ -84,6 +88,11 @@
           <nano:extend name="prKey" type="string" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="prNumber" type="integer" />
+          <nano:extend name="mergeStallRounds" type="integer" optional="true" />
+          <nano:extend name="mergeStallMax" type="integer" optional="true" />
+          <nano:extend name="checksPendingTimeout" type="string" optional="true" />
+          <nano:extend name="stallHead" type="string" optional="true" />
+          <nano:extend name="checksPendingSince" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="MergeStallProbeOut" name="Merge stall probe — result">
           <nano:extend name="mergeState" type="string" />
@@ -92,6 +101,13 @@
           <nano:extend name="reviewThreads" type="integer" optional="true" />
           <nano:extend name="pendingChecks" type="integer" optional="true" />
           <nano:extend name="updatePending" type="boolean" optional="true" />
+          <nano:extend name="stallRoundsNext" type="integer" optional="true" />
+          <nano:extend name="stallHead" type="string" optional="true" />
+          <nano:extend name="checksPendingSince" type="string" optional="true" />
+          <nano:extend name="pendingHold" type="boolean" optional="true" />
+          <nano:extend name="pendingTimedOut" type="boolean" optional="true" />
+          <nano:extend name="pendingChecksList" type="string" optional="true" />
+          <nano:extend name="pendingMinutes" type="integer" optional="true" />
         </nano:shape>
         <nano:shape id="LandedProbeIn" name="Landed probe — input">
           <nano:extend name="prKey" type="string" />
@@ -181,6 +197,8 @@
           <zeebe:output source="=null" target="reviewThreads" />
           <zeebe:output source="=null" target="failingChecks" />
           <zeebe:output source="=null" target="pendingChecks" />
+          <zeebe:output source="=null" target="pendingHold" />
+          <zeebe:output source="=null" target="pendingTimedOut" />
           <zeebe:output source="=null" target="mergeFixInstructions" />
           <zeebe:output source="=null" target="mergeRebaseInstructions" />
         </zeebe:ioMapping>
@@ -226,13 +244,19 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="MergeStallProbeOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
-          <zeebe:output source="=mergeStallRounds + 1" target="mergeStallRounds" />
+          <zeebe:output source="=if stallRoundsNext = null then mergeStallRounds + 1 else stallRoundsNext" target="mergeStallRounds" />
           <zeebe:output source="=mergeState" target="mergeState" />
           <zeebe:output source="=failingChecks" target="failingChecks" />
           <zeebe:output source="=failingChecksList" target="failingChecksList" />
           <zeebe:output source="=reviewThreads" target="reviewThreads" />
           <zeebe:output source="=pendingChecks" target="pendingChecks" />
           <zeebe:output source="=updatePending" target="updatePending" />
+          <zeebe:output source="=stallHead" target="stallHead" />
+          <zeebe:output source="=checksPendingSince" target="checksPendingSince" />
+          <zeebe:output source="=pendingHold" target="pendingHold" />
+          <zeebe:output source="=pendingTimedOut" target="pendingTimedOut" />
+          <zeebe:output source="=pendingChecksList" target="pendingChecksList" />
+          <zeebe:output source="=pendingMinutes" target="pendingMinutes" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_mw_stall</bpmn:incoming>
@@ -410,7 +434,7 @@
         </zeebe:properties>
         <zeebe:ioMapping>
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
-          <zeebe:input source="=if agentSlaJobType != null then &#34;An automated merge-stage agent exceeded its time budget (SLA) before this PR could be merged. Check its progress or intervene, then reply to retry.&#34; else if mergeState = &#34;draft&#34; then &#34;This PR is in draft and can&#39;t be merged. Mark it ready (gh pr ready), then reply to retry.&#34; else if mergeState = &#34;conflict&#34; then &#34;This PR has a merge conflict with the base branch (GitHub reports the branch as CONFLICTING / mergeable_state=dirty). GitHub may not have run the pull_request checks on the conflicting head, so their state is unknown from this signal — the conflict alone is what is established. Resolve the conflict on the branch (git rebase / merge the base branch and push) — the rebase re-triggers CI — then reply to retry.&#34; else if mergeState = &#34;blocked&#34; then &#34;GitHub reports failing required checks on this PR, and the merge loop could not get them green automatically. Fix the failing checks on the branch (or reply with guidance), then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and reviewThreads = 0 and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked with every review thread resolved and no failing or pending checks reported. The likely cause is a required review approval (or code-owner review), but that is not verified: the declared-required checks may never have run on this head (GitHub skips pull_request workflows on a conflicting branch), so their state is not established. Check the PR on GitHub — approve it (or adjust the review requirement), or resolve any conflict (a rebase re-triggers CI) — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and reviewThreads != null and reviewThreads &#62; 0 and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked with &#34; + string(reviewThreads) + &#34; unresolved review thread(s). Resolve those conversations on GitHub. Separately, no failing or pending checks were reported, but the declared-required checks may never have run on this head (GitHub skips pull_request workflows on a conflicting branch), so their state is not established — the block may also be a merge conflict whose checks never ran, or a required review approval. Resolve the threads, then resolve any conflict (a rebase re-triggers CI) or approve — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and (reviewThreads = null or reviewThreads &#60; 0) and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked and its GitHub state could not be fully read (the review-thread probe was unreadable or failed), so neither a conflict nor the check/approval state is established. Check the PR on GitHub — resolve any conflict or failing required check if present — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; then &#34;GitHub never settled this PR&#39;s mergeability (still computing or checks still pending after repeated re-polls, or the state could not be read). Check the PR on GitHub — resolve any conflict or failing required check if present — then reply to retry.&#34; else &#34;This PR is not mergeable (state: &#34; + mergeState + &#34;). Resolve the conflict or failing required check on the branch, then reply to retry.&#34;" target="question" />
+          <zeebe:input source="=if agentSlaJobType != null then &#34;An automated merge-stage agent exceeded its time budget (SLA) before this PR could be merged. Check its progress or intervene, then reply to retry.&#34; else if mergeState = &#34;draft&#34; then &#34;This PR is in draft and can&#39;t be merged. Mark it ready (gh pr ready), then reply to retry.&#34; else if mergeState = &#34;conflict&#34; then &#34;This PR has a merge conflict with the base branch (GitHub reports the branch as CONFLICTING / mergeable_state=dirty). GitHub may not have run the pull_request checks on the conflicting head, so their state is unknown from this signal — the conflict alone is what is established. Resolve the conflict on the branch (git rebase / merge the base branch and push) — the rebase re-triggers CI — then reply to retry.&#34; else if mergeState = &#34;blocked&#34; then &#34;GitHub reports failing required checks on this PR, and the merge loop could not get them green automatically. Fix the failing checks on the branch (or reply with guidance), then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and pendingTimedOut = true then &#34;Required checks on this PR&#39;s current head have been pending for &#34; + string(pendingMinutes) + &#34; minute(s), past the merge loop&#39;s pending-checks timeout (&#34; + checksPendingTimeout + &#34;). Still pending: &#34; + pendingChecksList + &#34;. Check whether CI is stuck or queued (re-run or cancel the stuck jobs), then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and reviewThreads = 0 and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked with every review thread resolved and no failing or pending checks reported. The likely cause is a required review approval (or code-owner review), but that is not verified: the declared-required checks may never have run on this head (GitHub skips pull_request workflows on a conflicting branch), so their state is not established. Check the PR on GitHub — approve it (or adjust the review requirement), or resolve any conflict (a rebase re-triggers CI) — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and reviewThreads != null and reviewThreads &#62; 0 and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked with &#34; + string(reviewThreads) + &#34; unresolved review thread(s). Resolve those conversations on GitHub. Separately, no failing or pending checks were reported, but the declared-required checks may never have run on this head (GitHub skips pull_request workflows on a conflicting branch), so their state is not established — the block may also be a merge conflict whose checks never ran, or a required review approval. Resolve the threads, then resolve any conflict (a rebase re-triggers CI) or approve — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and (reviewThreads = null or reviewThreads &#60; 0) and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked and its GitHub state could not be fully read (the review-thread probe was unreadable or failed), so neither a conflict nor the check/approval state is established. Check the PR on GitHub — resolve any conflict or failing required check if present — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; then &#34;GitHub never settled this PR&#39;s mergeability (still computing or checks still pending after repeated re-polls, or the state could not be read). Check the PR on GitHub — resolve any conflict or failing required check if present — then reply to retry.&#34; else &#34;This PR is not mergeable (state: &#34; + mergeState + &#34;). Resolve the conflict or failing required check on the branch, then reply to retry.&#34;" target="question" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_mDraft</bpmn:incoming>
@@ -932,7 +956,7 @@
     <bpmn:sequenceFlow id="f_mw_stall" sourceRef="wait-mergeable-timeout" targetRef="merge-stall-probe" />
     <bpmn:sequenceFlow id="f_msp_gate" sourceRef="merge-stall-probe" targetRef="gw-merge-stall" />
     <bpmn:sequenceFlow id="f_msp_rederive" name="re-derived — route to arm" sourceRef="gw-merge-stall" targetRef="gw-mergeable">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeStallRounds &lt;= mergeStallMax or mergeState = "ready" or updatePending = true</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeStallRounds &lt;= mergeStallMax or mergeState = "ready" or updatePending = true or pendingHold = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_msp_giveup" name="stall budget exhausted" sourceRef="gw-merge-stall" targetRef="merge-esc-conflict" />
     <bpmn:sequenceFlow id="f_m_ready" sourceRef="wait-mergeable" targetRef="gw-mergeable" />
