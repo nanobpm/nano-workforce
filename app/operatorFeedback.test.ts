@@ -404,6 +404,9 @@ test("escaped backticks and blank lines inside HTML quoting elements never expos
   const bq = markdownProseLines("<div><blockquote>\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>\n\nafter");
   assert(!bq.some((l) => l.includes("nano-assessment")));
   assert(bq.includes("after"));
+  const cm = markdownProseLines("<!-- x\nnano-assessment: accept 60a2020\n-->\n<!-- nano-agent -->");
+  assert(!cm.some((l) => l.includes("nano-assessment")));
+  assert(cm.includes("<!-- nano-agent -->"));
   const after = markdownProseLines("<div><pre>x</pre></div>\n\nnano-assessment: accept abc1234");
   assert(after.includes("nano-assessment: accept abc1234"));
 });

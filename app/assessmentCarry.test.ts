@@ -93,6 +93,9 @@ test("markers in HTML quote/pre blocks and lazy blockquote continuations are nev
     `> Example only:\n<em>example</em>\nnano-assessment: accept ${sha}`,
     `> Example only:\n-\nnano-assessment: accept ${sha}`,
     `<BLOCKQUOTE class="x">\n\nnano-assessment: accept ${sha}\n\n</BLOCKQUOTE>`,
+    `<q>Example only:\nnano-assessment: accept ${sha}\n</q>`,
+    `<!-- Example only:\nnano-assessment: accept ${sha}\n-->`,
+    `<!--\n<!-- nested-looking\nnano-assessment: accept ${sha}\n-->`,
   ];
   for (const body of quotedBodies(s7)) {
     assertEquals((await acceptanceFor([c(body)], HEAD, r)).kind, "none", body);
@@ -103,6 +106,8 @@ test("markers in HTML quote/pre blocks and lazy blockquote continuations are nev
   assertEquals(latestAcceptance([c(`> quote\n\nnano-assessment: accept ${s7}`)])?.sha, s7);
   assertEquals(latestAcceptance([c(`<pre>x</pre>\nnano-assessment: accept ${s7}`)])?.sha, s7);
   assertEquals(latestAcceptance([c(`<blockquote>\nx\n</blockquote>\nnano-assessment: accept ${s7}`)])?.sha, s7);
+  assertEquals(latestAcceptance([c(`<!-- note -->\nnano-assessment: accept ${s7}`)])?.sha, s7);
+  assertEquals(latestAcceptance([c(`<!-- a\nb -->\nnano-assessment: accept ${s7}`)])?.sha, s7);
   // A real lazy continuation (with a preceding lazy line) is still rejected.
   assertEquals(latestAcceptance([c(`> quote\nmore\nnano-assessment: accept ${s7}`)]), null);
 });

@@ -190,10 +190,18 @@ export function markdownProseLines(body: string): string[] {
   // Open quoting/preformatted elements inside a type-6 HTML block: their content stays an example
   // across blank lines, independent of the HTML block's blank-line end (Copilot review of #1217).
   let quoteDepth = 0;
+  // An open multiline HTML comment (`<!--` with no `-->` on its line): hidden content, never prose —
+  // its lines are skipped up to the closing `-->` (Copilot review of #1217). A single-line comment
+  // (e.g. the `<!-- nano-agent -->` attribution) stays a prose line.
+  let inHtmlComment = false;
   const quoteDelta = (text: string): number =>
     (text.match(/<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/gi) ?? []).length -
     (text.match(/<\/(blockquote|pre|textarea|script|style|code|q)\s*>/gi) ?? []).length;
   for (const l of body.split(/\r?\n/)) {
+    if (inHtmlComment) {
+      if (l.includes("-->")) inHtmlComment = false;
+      continue;
+    }
     if (inHtmlBlock) {
       if (quoteDepth > 0) {
         quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
@@ -245,7 +253,13 @@ export function markdownProseLines(body: string): string[] {
     // inline tag like `<em>` or `2. x` stays lazily quoted (Copilot review of #1217).
     if (inQuote && !PARAGRAPH_INTERRUPT.test(l)) continue;
     inQuote = false;
-    const html = /^ {0,3}<(blockquote|pre|textarea|script|style|code)(?=[\s>]|$)/i.exec(l);
+    const comment = /^ {0,3}<!--/.exec(l);
+    if (comment && !l.slice(comment[0].length).includes("-->")) {
+      inHtmlComment = true;
+      tickOpen = null;
+      continue;
+    }
+    const html = /^ {0,3}<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i.exec(l);
     if (html) {
       const depth = tagDelta(html[1], l);
       if (depth > 0) {
