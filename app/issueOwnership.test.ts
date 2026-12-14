@@ -8,6 +8,7 @@ import {
   UNOWNED_OPEN_ISSUE_LABEL,
   UNOWNED_MAX_PER_PASS,
   UNOWNED_RECHECK_MS,
+  unownedLabelPatch,
 } from "./issueOwnership.ts";
 
 test("resolveSkippedFeature: closed stays skipped; open/unknown escalates", () => {
@@ -81,4 +82,10 @@ test("pollUnownedSkippedFeatures reports a flag only when the guarded write land
     checked: new Map(),
   });
   assertEquals(flagged, []);
+});
+
+test("flagging an acknowledged skipped run unowned clears the dismissal so it returns to Active", () => {
+  assertEquals(unownedLabelPatch(UNOWNED_OPEN_ISSUE_LABEL, "t"), { delivery_label: UNOWNED_OPEN_ISSUE_LABEL, updated_at: "t", acknowledged_at: null });
+  // Clearing the flag (issue closed) must not resurrect or drop an operator ack.
+  assert(!("acknowledged_at" in unownedLabelPatch("issue closed", "t")));
 });

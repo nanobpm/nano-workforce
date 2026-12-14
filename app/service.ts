@@ -84,7 +84,7 @@ import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } 
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
-import { pollUnownedSkippedFeatures } from "./issueOwnership.ts";
+import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
@@ -6546,7 +6546,7 @@ export async function pollOnce(
           // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
           const cur = await featureRuns(data).get(run.feature_key);
           if (cur?.status !== "skipped" || (cur.process_key ?? null) !== (run.process_key ?? null)) return false;
-          await featureRuns(data).update(run.feature_key, { delivery_label: label, updated_at: new Date().toISOString() });
+          await featureRuns(data).update(run.feature_key, unownedLabelPatch(label, new Date().toISOString()));
           return true;
         },
       });

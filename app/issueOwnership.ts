@@ -58,6 +58,13 @@ export function flagUnownedOpenIssue(currentLabel: string | null, issueState: Is
   return null;
 }
 
+/** The ONE feature_runs patch for a label transition. Newly flagging a run unowned also clears any
+ * prior operator dismissal (`acknowledged_at`) so the row folds back to the Active list — a label alone
+ * on a dismissed row stays hidden in History (PR #1245 review). Clearing the flag leaves the ack as-is. */
+export function unownedLabelPatch(label: string, at: string): { delivery_label: string; updated_at: string; acknowledged_at?: null } {
+  return label === UNOWNED_OPEN_ISSUE_LABEL ? { delivery_label: label, updated_at: at, acknowledged_at: null } : { delivery_label: label, updated_at: at };
+}
+
 /** Minimal row shape the reconcile pass reads (a `feature_runs` subset). */
 export interface SkippedRunRow {
   feature_key: string;
