@@ -1,0 +1,33 @@
+// Issue #1221: pr.mark-merged is the one convergence point of every landing path, so it refuses to
+// record a terminal `merged` for a PR GitHub definitely reports as not merged.
+import { test } from "node:test";
+import { strict as assert } from "node:assert";
+import { makeHandler } from "./worker.ts";
+
+function fakeApp() {
+  const updates: unknown[] = [];
+  const app = {
+    data: { table: () => ({ update: async (_k: string, v: unknown) => void updates.push(v) }), query: async () => [] },
+    engine: {},
+    log: { info() {}, warn() {}, error() {} },
+  };
+  return { app, updates };
+}
+
+test("#1221 mark-merged throws (incident) and writes nothing when GitHub reports the PR not merged", async () => {
+  const { app, updates } = fakeApp();
+  const h = makeHandler(async () => false);
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
+  await assert.rejects(h({ variables: { prKey: "o/r#1137" } } as any, app as any), /refusing to mark o\/r#1137 merged/);
+  assert.deepEqual(updates, []);
+});
+
+test("#1221 mark-merged records merged when GitHub confirms, and does not block on an unreadable state", async () => {
+  for (const verdict of [true, null]) {
+    const { app, updates } = fakeApp();
+    const h = makeHandler(async () => verdict);
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
+    await h({ variables: { prKey: "o/r#1137" } } as any, app as any).catch(() => undefined);
+    assert.equal((updates[0] as { status?: string } | undefined)?.status, "merged");
+  }
+});
