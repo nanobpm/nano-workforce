@@ -189,6 +189,25 @@ test("loadMergeProtocolChecked: a failed refresh returns the last good policy, n
   assertEquals(good?.requiredChecks.map((c) => c.name), ["build"]);
   const never = await loadMergeProtocolChecked("o/other", "", () => Promise.reject(new Error("HTTP 502")));
   assertEquals(never, null);
+  // Expire the cached o/fail entry, then fail its refresh: the last good policy must survive and
+  // the failed refresh must not re-stamp the cache, so the next call retries the read.
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 6 * 60_000;
+    let calls = 0;
+    const failing = () => {
+      calls++;
+      return Promise.reject(new Error("HTTP 502"));
+    };
+    const stale = await loadMergeProtocolChecked("o/fail", "", failing);
+    assertEquals(stale?.requiredChecks.map((c) => c.name), ["build"]);
+    assertEquals(calls, 1);
+    const retried = await loadMergeProtocolChecked("o/fail", "", failing);
+    assertEquals(retried?.requiredChecks.map((c) => c.name), ["build"]);
+    assertEquals(calls, 2);
+  } finally {
+    Date.now = realNow;
+  }
   const absent = await loadMergeProtocolChecked("o/absent", "", () => Promise.resolve(null));
   assertEquals(absent?.requiredChecks.length, 0);
   _clearMergeProtocolCache();
