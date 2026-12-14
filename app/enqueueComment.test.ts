@@ -193,3 +193,23 @@ test("#1240: gh -i output yields status + Retry-After for the classifier", () =>
   assert.equal(err.retryAt?.getTime(), 61_000);
   assert.equal(parseGhIncludeOutput("no headers").status, null);
 });
+
+test("#1240: a backoff that would outlive the shared job deadline defers instead of sleeping", async () => {
+  let posts = 0;
+  const delays: number[] = [];
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 502 Bad Gateway", { status: 502 }) };
+    },
+    findPosted: async () => null,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    now: () => 1_000,
+    remainingMs: () => 1_000,
+  });
+  assert.equal(posts, 1);
+  assert.deepEqual(delays, []);
+  assert.ok(!out.ok && "deferred" in out && out.uncertain === false && out.retryAt === null);
+});

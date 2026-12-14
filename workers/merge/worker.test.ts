@@ -4,6 +4,7 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
@@ -304,7 +305,7 @@ test("pr.merge #1165: a push during the prior-enqueue comment lookup retries ins
     const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
     assertEquals(await h(job, app), { mergeStatus: "queued" });
     second = true;
-    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    assertEquals(await h(job, app), { mergeStatus: "retry", mergeCooldown: false });
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
     assertEquals(posts.length, 1);
   });
@@ -338,7 +339,7 @@ test("pr.merge #1165: a push landing while the write-ahead row is reserved retri
         enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
       });
       const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
-      assertEquals(await h(job, app), { mergeStatus: "retry" });
+      assertEquals(await h(job, app), { mergeStatus: "retry", mergeCooldown: false });
       const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
       assertEquals(posts.length, 0);
       assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
@@ -441,7 +442,7 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
       )) as Record<string, unknown>;
 
       // Retry arm: transient — surfaces the loop-terminal `mergeStatus` only, NO escalation fields.
-      assertEquals(out, { mergeStatus: "retry" });
+      assertEquals(out, { mergeStatus: "retry", mergeCooldown: false });
       assertEquals(out.status, undefined);
       assertEquals(out.question, undefined);
 
@@ -1027,7 +1028,7 @@ test("pr.merge #1165: a prior same-head enqueue whose replies cannot be read ret
     const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
     assertEquals(await h(job, app), { mergeStatus: "queued" });
     fail = true;
-    assertEquals(await h(job, app), { mergeStatus: "retry" });
+    assertEquals(await h(job, app), { mergeStatus: "retry", mergeCooldown: false });
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
     assertEquals(posts.length, 1);
   });
@@ -1291,6 +1292,8 @@ test("pr.merge #1240: a persisted GitHub retry deadline blocks a later invocatio
     });
     const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "retry");
+    // A cooldown-only pass is flagged so the model does not charge it to the merge-retry budget.
+    assertEquals(out.mergeCooldown, true);
     assertEquals(calls.filter(isPost).length, 0);
   });
 });
@@ -1309,4 +1312,9 @@ test("pr.merge #1240: an elapsed retry deadline lets the enqueue post again", as
     await retryHandler(() => [mergifyReply("Queue requested")])(job7(), app);
     assertEquals(calls.filter(isPost).length, 1);
   });
+});
+
+test("pr.merge #1240: the attempt mapping never charges a cooldown-only retry to the merge budget", () => {
+  const bpmn = readFileSync(new URL("../../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
+  assertEquals(/mergeStatus = &#34;retry&#34; and mergeCooldown != true then mergeRetryRound \+ 1/.test(bpmn), true);
 });

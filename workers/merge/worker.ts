@@ -75,6 +75,9 @@ type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
   mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings";
+  /** On `retry`: true when the pass only waited out GitHub's advertised retry deadline (no merge
+   * attempt was made), so the model does NOT charge it to the merge-attempt budget. */
+  mergeCooldown?: boolean;
   status?: string;
   question?: string;
   /** The head the backstop found unreviewed (issue #1034) — named in the review escalation. */
@@ -88,6 +91,10 @@ interface Out extends Record<string, unknown> {
 // `null` = unverifiable). Injectable so tests drive the missing/stale/head-current matrix without
 // a transport.
 export type MergeReviewReader = (repo: string, prNumber: number) => Promise<{ body: string; commitId: string | null } | null>;
+
+/** Absolute budget for the enqueue post phase: the 600 s `pr.merge` timeout (nano.app.json) minus the
+ * 3 min confirmation wait and a safety margin. */
+export const ENQUEUE_POST_PHASE_BUDGET_MS = 6 * 60_000;
 
 const defaultReadReview: MergeReviewReader = (repo, prNumber) =>
   fetchLatestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
@@ -434,6 +441,7 @@ export function makeHandler(deps: {
   const method = protocol?.land.method ?? "gh-merge";
 
   let outcome: "merged" | "queued" | "blocked" | "retry";
+  let cooldown = false;
   let detail: string;
   let auditMethod: string;
 
@@ -474,6 +482,9 @@ export function makeHandler(deps: {
         )
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
       const clock = deps.enqueueConfirm?.now ?? Date.now;
+      // ONE absolute deadline for the whole post phase (lookups, attempts, backoffs, probes), leaving
+      // room for the confirmation wait inside the 600 s job timeout — never a fresh budget per probe.
+      const postPhaseDeadline = clock() + ENQUEUE_POST_PHASE_BUDGET_MS;
       // The newest deferral for this head that carries GitHub's retry deadline (persisted across invocations).
       const pendingRetryAt = [...prior]
         .filter(
@@ -581,6 +592,7 @@ export function makeHandler(deps: {
       } else if (pendingRetryAt !== null && pendingRetryAt > clock()) {
         // GitHub advertised a retry deadline on an earlier invocation: never post before it.
         outcome = "retry";
+        cooldown = true;
         detail = `GitHub asked to retry the enqueue comment after ${new Date(pendingRetryAt).toISOString()}; deferring`;
       } else {
         const postedAt = new Date().toISOString();
@@ -620,7 +632,15 @@ export function makeHandler(deps: {
             // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
             // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
             findPosted: async () =>
-              findPostedCommand(await boundedRead(() => readComments(repo, prNumber), confirmBoundMs), comment, postedAt),
+              findPostedCommand(
+                await boundedRead(
+                  () => readComments(repo, prNumber),
+                  Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+                ),
+                comment,
+                postedAt,
+              ),
+            remainingMs: () => postPhaseDeadline - clock(),
             // A retry can come minutes later: re-check the head before each one so a push during the
             // backoff never gets a queue command for an unreviewed head.
             beforeRetry: async () => {
@@ -658,6 +678,8 @@ export function makeHandler(deps: {
                 .catch(() => undefined);
             }
             outcome = "retry";
+            // A deferral that only honours GitHub's retry deadline is a cooldown, not a lost race.
+            cooldown = !postOutcome.uncertain && postOutcome.retryAt !== null;
             detail = `${postOutcome.reason}; re-verifying before enqueue`;
           } else if (!postOutcome.ok && postOutcome.aborted === true) {
             await app.data
@@ -746,7 +768,7 @@ export function makeHandler(deps: {
     // retry → a transient base/head-moved race (GitHub told us to re-attempt). Re-enter the merge
     // loop on the settled base via the model's bounded retry gate — NO human escalation, NO
     // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
-    retry: async () => ({ mergeStatus: "retry" }),
+    retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
     // blocked → hand the escalation machinery a concrete question.
     blocked: async (o) => ({
       mergeStatus: "blocked",

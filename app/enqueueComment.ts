@@ -67,6 +67,10 @@ export async function postEnqueueCommentWithRetry(opts: {
   maxDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Time left (ms) in the caller's ABSOLUTE job budget, shared across every attempt, backoff and
+   * probe. A backoff that would not fit is not slept: the helper probes and defers instead, so the
+   * whole retry loop can never outlive the job lease (no overlap with a redelivery). */
+  remainingMs?: () => number;
 }): Promise<EnqueuePostOutcome> {
   const max = Math.max(1, opts.maxAttempts ?? ENQUEUE_POST_MAX_ATTEMPTS);
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -118,14 +122,17 @@ export async function postEnqueueCommentWithRetry(opts: {
     }
     const maxDelay = opts.maxDelayMs ?? ENQUEUE_POST_MAX_DELAY_MS;
     const delay = enqueueRetryDelayMs(failure, attempt, now(), opts.baseDelayMs ?? ENQUEUE_POST_BASE_DELAY_MS, maxDelay);
-    if (delay === null) {
+    const overBudget = delay !== null && opts.remainingMs !== undefined && delay >= opts.remainingMs();
+    if (delay === null || overBudget) {
       const landed = await probe();
       if (landed === "unknown") return uncertain();
       if (landed) return adopt(landed);
       return {
         ok: false,
         attempts: attempt,
-        reason: `${reason} — GitHub's retry deadline exceeds the in-job wait budget (${maxDelay} ms); deferring`,
+        reason: overBudget
+          ? `${reason} — the next retry would exceed the job's remaining time budget; deferring`
+          : `${reason} — GitHub's retry deadline exceeds the in-job wait budget (${maxDelay} ms); deferring`,
         deferred: true,
         uncertain: false,
         retryAt: failure.retryAt ? failure.retryAt.toISOString() : null,
