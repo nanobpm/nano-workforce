@@ -610,10 +610,12 @@ async function makeUnderTest(deps: {
   headSha?: string | null;
   readComments?: (repo: string, n: number) => Promise<any[] | null>;
   autoAccept?: any;
+  carry?: any;
 }) {
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   return makeHandler({
     autoAccept: deps.autoAccept,
+    carry: deps.carry,
     readComments: deps.readComments,
     readThreads: deps.readThreads,
     readReview: async (repo, n) => {
@@ -1686,6 +1688,45 @@ test("converge-gate #1037: a trusted nano-assessment accept for THIS head clears
   assertEquals((await run([comment("nano-assessment: accept 1234567")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "NONE")])).convergeBlocked, true);
   assertEquals((await run([comment("nano-assessment: accept 68de21c", "MEMBER", "github-actions[bot]")])).convergeBlocked, true);
+});
+
+// ── Carry an acceptance across merge-only heads (issue #1052) ─────────────────
+test("converge-gate #1052: a carried head converges without escalation and posts the attributed marker once", async () => {
+  const PRIOR = "1f098ba";
+  const d = new Map([["a.ts", "@@ -1 +1 @@\n+y"]]);
+  const posted: string[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: `nano-assessment: accept ${PRIOR}`, login: "alice", association: "MEMBER", createdAt: "" }],
+    carry: { reader: () => ({ prSideDiff: async () => d, mergeOnly: async () => true }), post: async (_r: string, _n: number, m: string) => void posted.push(m) },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, false);
+  assertEquals(posted.length, 1);
+  assertStringIncludes(posted[0], `nano-assessment: carried 68de21c from ${PRIOR} by @alice`);
+});
+
+test("converge-gate #1052: a conflict-resolved merge-only head escalates naming the files", async () => {
+  const posted: string[] = [];
+  const diffs: Record<string, Map<string, string>> = {
+    "1f098ba": new Map([["a.ts", "@@ -1 +1 @@\n+y"]]),
+    [ASSESS_HEAD]: new Map([["a.ts", "@@ -1 +1 @@\n+z"]]),
+  };
+  const handler = await makeUnderTest({
+    readThreads: async () => [],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 1f098ba", login: "alice", association: "MEMBER", createdAt: "" }],
+    carry: { reader: () => ({ prSideDiff: async (s: string) => diffs[s] ?? null, mergeOnly: async () => true }), post: async (_r: string, _n: number, m: string) => void posted.push(m) },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertStringIncludes(out.convergeBlockReason ?? "", "conflicts resolved in a.ts");
+  assertEquals(posted.length, 0);
 });
 
 // ── Opt-in auto-accept after N rounds (issue #1133) ──────────────────────────
