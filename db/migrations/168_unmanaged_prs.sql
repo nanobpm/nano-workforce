@@ -1,4 +1,4 @@
--- 167_unmanaged_prs.sql — issue #1223: open PRs with no convergence loop here (orphaned by an
+-- 168_unmanaged_prs.sql — issue #1223: open PRs with no convergence loop here (orphaned by an
 -- instance move, bot PRs, external contributions). EXPAND only (one new table + index).
 --
 -- Written ONLY by the poller's orphan scan (`scanUnmanagedPrs`, app/unmanagedPrs.ts), which replaces a
