@@ -90,7 +90,11 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       // The delivery-reconcile CAS (issue #1222 review): write only while the run is still the read
       // status AND, for a terminal `merged`, while the PR is still recorded landed (row or audit).
       if (/UPDATE "feature_runs" SET "status" = \?, "delivery_label" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "status" = \?/.test(sql)) {
-        const [status, label, updated_at, feature_key, expect_status, run_pr, run_proc, , pr_key] = params;
+        const [status, label, updated_at, feature_key, expect_status, run_pr, run_proc, , pr_key, , snap_key, , , snap_status, snap_proc] =
+          params;
+        const livePr = (stores.pull_requests ?? []).find((p) => p.pr_key === pr_key);
+        const pinned =
+          snap_key == null ? livePr == null : livePr != null && livePr.status === snap_status && (livePr.process_key ?? null) === snap_proc;
         const landed =
           (stores.pull_requests ?? []).some((p) => p.pr_key === pr_key && (p.status === "merged" || p.merged_at != null)) ||
           (stores.merges ?? []).some((m) => m.pr_key === pr_key && m.outcome === "merged");
@@ -101,6 +105,7 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
             r.status === expect_status &&
             (r.pr_key ?? null) === run_pr &&
             (r.process_key ?? null) === run_proc &&
+            pinned &&
             (status !== "merged" || landed)
           ) {
             Object.assign(r, { status, delivery_label: label, updated_at });
@@ -756,6 +761,28 @@ test("#1222 review: an old PR's merge never terminalizes a replacement run start
         const rows = (await t.find(where)).map((r: any) => ({ ...r }));
         // A replacement incarnation (new PR + process) lands, still `converging`, before the write.
         Object.assign(stores.feature_runs[0], { pr_key: "o/r#20", process_key: "p2" });
+        return rows;
+      },
+    };
+  };
+  await pollFeatureDelivery(data, STUB_ENGINE);
+  assertEquals(stores.feature_runs[0].status, "converging");
+});
+
+test("#1222 review: a stale abandoned verdict never detaches a feature whose PR submitPr reopened mid-pass", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#9", status: "converging", pr_key: "o/r#19", process_key: "p1", delivery_label: null }];
+  stores.pull_requests = [{ pr_key: "o/r#19", status: "abandoned", process_key: "old" }];
+  const table = data.table.bind(data);
+  (data as any).table = (n: string, pk?: string) => {
+    const t: any = table(n, pk);
+    if (n !== "feature_runs") return t;
+    return {
+      ...t,
+      async find(where: any) {
+        const rows = await t.find(where);
+        // The PR was preloaded `abandoned`; a concurrent submitPr reopens it with a fresh loop.
+        Object.assign(stores.pull_requests[0], { status: "converging", process_key: "new" });
         return rows;
       },
     };

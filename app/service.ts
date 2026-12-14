@@ -4868,7 +4868,7 @@ export async function pollFeatureDelivery(
     if (!run.pr_key) continue;
     try {
       const prStatus = statusByPrKey.get(run.pr_key) ?? null;
-      const trackedPr = prRowByKey.get(run.pr_key) ?? null;
+      let trackedPr = prRowByKey.get(run.pr_key) ?? null;
       // RE-ENROLL a converging run whose PR is not actually live, in EITHER of two shapes (PR #809
       // review):
       //   (a) NO `pull_requests` row (`prStatus === null`) — since `converge-feature` writes
@@ -4918,6 +4918,9 @@ export async function pollFeatureDelivery(
             null,
             typeof run.custom_instructions === "string" ? run.custom_instructions : null,
           );
+          // This pass itself (re-)enrolled the PR loop: re-pin the CAS below to the loop it installed,
+          // so only a CONCURRENT swap (not our own enrollment) voids the write.
+          trackedPr = (await prsTracking(data).get(run.pr_key)) ?? null;
         }
       }
       const { status, label } = deriveFeatureDelivery(prStatus);
@@ -4930,8 +4933,30 @@ export async function pollFeatureDelivery(
           `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?
              AND "pr_key" IS ? AND "process_key" IS ?
              AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
-                  OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))`,
-          [status, label, now(), run.feature_key, run.status, run.pr_key, run.process_key ?? null, status, run.pr_key, run.pr_key],
+                  OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))
+             AND ((? IS NULL AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ?))
+                  OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."status" IS ? AND p."process_key" IS ?))`,
+          // PR-loop pin (issue #1222 review): the verdict was derived from the PREloaded PR row, so write
+          // only while that row is still the same snapshot (base status + loop `process_key`, or still
+          // absent). A concurrent `submitPr` reopen/re-enroll swaps the row, making a stale verdict
+          // (e.g. `abandoned`) a no-op that the next pass re-derives from the live loop.
+          [
+            status,
+            label,
+            now(),
+            run.feature_key,
+            run.status,
+            run.pr_key,
+            run.process_key ?? null,
+            status,
+            run.pr_key,
+            run.pr_key,
+            trackedPr ? trackedPr.pr_key : null,
+            run.pr_key,
+            run.pr_key,
+            trackedPr ? trackedPr.status : null,
+            trackedPr ? (trackedPr.process_key ?? null) : null,
+          ],
         );
       }
     } catch (err) {
