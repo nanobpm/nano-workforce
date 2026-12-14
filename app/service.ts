@@ -6542,8 +6542,12 @@ export async function pollOnce(
       const flagged = await pollUnownedSkippedFeatures({
         listSkipped: () => featureRuns(data).find({ status: "skipped" }),
         issueState: (repo, n) => fetchIssueState(repo, n, token),
-        setLabel: async (featureKey, label) => {
-          await featureRuns(data).update(featureKey, { delivery_label: label, updated_at: new Date().toISOString() });
+        setLabel: async (run, label) => {
+          // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
+          const cur = await featureRuns(data).get(run.feature_key);
+          if (cur?.status !== "skipped" || (cur.process_key ?? null) !== (run.process_key ?? null)) return false;
+          await featureRuns(data).update(run.feature_key, { delivery_label: label, updated_at: new Date().toISOString() });
+          return true;
         },
       });
       for (const key of flagged) console.warn(`[poller] ${key}: run ended skipped but its issue is still OPEN and unowned (#1243)`);

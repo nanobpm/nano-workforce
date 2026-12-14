@@ -6,6 +6,7 @@ import {
   pollUnownedSkippedFeatures,
   resolveSkippedFeature,
   UNOWNED_OPEN_ISSUE_LABEL,
+  UNOWNED_MAX_PER_PASS,
   UNOWNED_RECHECK_MS,
 } from "./issueOwnership.ts";
 
@@ -37,7 +38,7 @@ test("pollUnownedSkippedFeatures flags the production shapes (terminal skipped, 
   const deps = {
     listSkipped: async () => rows,
     issueState: async (_r: string, n: number) => (n === 3 ? ("closed" as const) : ("open" as const)),
-    setLabel: async (k: string, l: string) => void labels.set(k, l),
+    setLabel: async (r: { feature_key: string }, l: string) => (labels.set(r.feature_key, l), true),
     now: () => t,
     checked,
   };
@@ -51,4 +52,33 @@ test("pollUnownedSkippedFeatures flags the production shapes (terminal skipped, 
   t += UNOWNED_RECHECK_MS;
   await pollUnownedSkippedFeatures({ ...deps, issueState: async () => (reads++, "open" as const) });
   assertEquals(reads, 3);
+});
+
+test("pollUnownedSkippedFeatures rotates least-recently-checked first (no starvation)", async () => {
+  const rows = Array.from({ length: UNOWNED_MAX_PER_PASS + 1 }, (_, i) => ({ feature_key: `o/r#${i}`, repo: "o/r", issue_number: i + 1, delivery_label: null }));
+  const checked = new Map<string, number>();
+  let t = 0;
+  const seen = new Set<number>();
+  const deps = {
+    listSkipped: async () => rows,
+    issueState: async (_r: string, n: number) => (seen.add(n), "closed" as const),
+    setLabel: async () => true,
+    now: () => t,
+    checked,
+  };
+  await pollUnownedSkippedFeatures(deps);
+  t += UNOWNED_RECHECK_MS;
+  seen.clear();
+  await pollUnownedSkippedFeatures(deps);
+  assertEquals(seen.has(UNOWNED_MAX_PER_PASS + 1), true);
+});
+
+test("pollUnownedSkippedFeatures reports a flag only when the guarded write lands", async () => {
+  const flagged = await pollUnownedSkippedFeatures({
+    listSkipped: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, delivery_label: null, process_key: "p1" }],
+    issueState: async () => "open" as const,
+    setLabel: async () => false, // redispatched mid-read
+    checked: new Map(),
+  });
+  assertEquals(flagged, []);
 });

@@ -64,6 +64,8 @@ export interface SkippedRunRow {
   repo: string;
   issue_number: number;
   delivery_label: string | null;
+  /** The engine incarnation observed by the scan — the guarded write only lands on this incarnation. */
+  process_key?: string | null;
 }
 
 /** Re-check cadence per skipped run, and per-pass cap — the pass is a GitHub read per row. */
@@ -79,7 +81,9 @@ const lastChecked = new Map<string, number>();
 export async function pollUnownedSkippedFeatures(deps: {
   listSkipped: () => Promise<SkippedRunRow[]>;
   issueState: (repo: string, n: number) => Promise<IssueState>;
-  setLabel: (featureKey: string, label: string) => Promise<void>;
+  /** Guarded write: label `run` only if that same incarnation is still terminal `skipped` (a redispatch
+   * during the GitHub read must not be stamped). Returns whether the write landed. */
+  setLabel: (run: SkippedRunRow, label: string) => Promise<boolean>;
   now?: () => number;
   checked?: Map<string, number>;
 }): Promise<string[]> {
@@ -87,7 +91,12 @@ export async function pollUnownedSkippedFeatures(deps: {
   const checked = deps.checked ?? lastChecked;
   const flagged: string[] = [];
   let budget = UNOWNED_MAX_PER_PASS;
-  for (const run of await deps.listSkipped()) {
+  // Least-recently-checked first (never-checked first of all), so a fixed scan order can't starve
+  // later rows once the skipped set outgrows the per-pass budget.
+  const rows = [...(await deps.listSkipped())].sort(
+    (a, b) => (checked.get(a.feature_key) ?? -Infinity) - (checked.get(b.feature_key) ?? -Infinity),
+  );
+  for (const run of rows) {
     if (budget <= 0) break;
     if (!run.repo || !run.issue_number) continue;
     const at = checked.get(run.feature_key);
@@ -97,8 +106,8 @@ export async function pollUnownedSkippedFeatures(deps: {
     const state = await deps.issueState(run.repo, run.issue_number);
     const label = flagUnownedOpenIssue(run.delivery_label, state);
     if (label === null) continue;
-    await deps.setLabel(run.feature_key, label);
-    if (label === UNOWNED_OPEN_ISSUE_LABEL) flagged.push(run.feature_key);
+    const wrote = await deps.setLabel(run, label);
+    if (wrote && label === UNOWNED_OPEN_ISSUE_LABEL) flagged.push(run.feature_key);
   }
   return flagged;
 }
