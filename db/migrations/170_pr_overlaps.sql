@@ -1,4 +1,4 @@
--- 169_pr_overlaps.sql — issue #1134: automatic overlap detection between in-flight PRs.
+-- 170_pr_overlaps.sql — issue #1134: automatic overlap detection between in-flight PRs.
 --
 -- When a PR enrolls, `detectPrOverlaps` (app/prOverlap.ts) compares its changed files with every
 -- other in-flight tracked PR in the same repo. Each overlapping pair is recorded here ONCE PER
