@@ -1,3 +1,9 @@
+## [0.252.1](https://github.com/nanobpm/nano-workforce/compare/v0.252.0...v0.252.1) (2026-12-14)
+
+### Bug Fixes
+
+* **merge:** retry transient enqueue-comment failures and report the reason ([#1240](https://github.com/nanobpm/nano-workforce/issues/1240)) ([c1da879](https://github.com/nanobpm/nano-workforce/commit/c1da8791d112ed84c1c56b74cbf033ffa13976b8)), closes [#1239](https://github.com/nanobpm/nano-workforce/issues/1239)
+
 ## [0.252.0](https://github.com/nanobpm/nano-workforce/compare/v0.251.0...v0.252.0) (2026-12-14)
 
 ### Features
