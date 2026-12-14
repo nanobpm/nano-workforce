@@ -51,6 +51,7 @@ import {
 } from "./triage.ts";
 import { commitRunCancellation, recordRunCancellation } from "./runTerminal.ts";
 import { userTaskKindLabel } from "./userTasks.ts";
+import { prefilledKeys } from "../test/inboxContext.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const ISSUE = "acme/widgets#42";
@@ -384,6 +385,8 @@ test("flow: refused answer → draft agent finds it complete → reviewer reject
 
   const second = await reviewTask(app);
   assert(second && second !== first, "a fresh review task");
+  // Issue #915: the re-opened review must not prefill the previous decision/feedback.
+  assertEquals(await prefilledKeys(app.engine, key, ["reviewDecision", "feedback"]), [], "the repeat review opens blank");
   await app.engine.completeUserTask(second, { reviewDecision: "approve" });
   await app.settle();
   assertEquals(stub.posted.length, 1);

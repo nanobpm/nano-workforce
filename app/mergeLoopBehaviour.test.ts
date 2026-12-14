@@ -32,6 +32,7 @@ import type { PrState } from "./github.ts";
 import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { readFileSync } from "node:fs";
+import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
 import {
   assertThatInstance,
   assertThatUserTask,
@@ -1984,4 +1985,79 @@ test("a dependency-wait timeout answered with retry resumes without an incident 
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
   assertEquals((await engine.searchIncidents()).length, 0, "the retry must not raise an incident");
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+});
+
+// ---------------------------------------------------------------------------
+// Inbox prefill (issue #915, nanobpm/nano-ide#603): Urban's Tasks inbox prefills form inputs from the
+// task's process variables, and user-task output lands in process scope. A second escalation in the
+// same merge loop must therefore open with a BLANK `answer` — never the previous round's guidance.
+// ---------------------------------------------------------------------------
+
+test("a repeat merge escalation opens with a blank answer — the previous answer is not prefilled (#915)", async () => {
+  const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  const escalateViaLandingTimeout = async () => {
+    await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+    await engine.advanceTime(LANDED_WAIT_MS + 1);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  };
+  await escalateViaLandingTimeout();
+  const first = (await engine.searchUserTasks({})).find((t) => t.elementId === "wait-merge-answer");
+  assert(first?.processInstanceKey, "the first escalation is open");
+  await engine.completeUserTask(first.userTaskKey, { answer: "queued it manually, retry" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+
+  await escalateViaLandingTimeout();
+  const open = (await engine.openUserTasks()).filter((t) => t.elementId === "wait-merge-answer");
+  const second = open[0]?.userTaskKey;
+  assert(open.length === 1 && second !== first.userTaskKey, "a second escalation task opened");
+  const ctx = await inboxContext(engine, first.processInstanceKey);
+  assertEquals(await prefilledKeys(engine, first.processInstanceKey, ["answer"]), [], "the previous answer must not prefill the repeat escalation");
+  assert(ctx.prKey === "pr-1", "the intended prKey input is still shown");
+});
+
+test("the merge-escalation guidance reaches the retry CI-fix agent, and is cleared before the next escalation (#915)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = await boot({
+    responses: {
+      "senior:fix-ci": (job) => {
+        seen.push(job.variables);
+        return { status: "blocked", pushed: true };
+      },
+    },
+  });
+  await driveToCiFix(engine);
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: skip the flaky lint job; fix build only" });
+  await driveToCiFix(engine);
+  assert(seen.length === 2, `the retry CI-fix agent must run (ran ${seen.length})`);
+  assertStringIncludes(String(seen[1]?.appendPrompt ?? ""), "skip the flaky lint job", "the guidance is in the agent's prompt");
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assert(instanceVars(engine).answer == null, "the answer is cleared before the next escalation opens");
+});
+
+test("consumed merge-escalation guidance is not re-injected into a later, unrelated CI-fix round (#915)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = await boot({
+    responses: {
+      "senior:fix-ci": (job) => {
+        seen.push(job.variables);
+        return seen.length === 1 ? { status: "blocked", pushed: true } : { status: "fixed" };
+      },
+    },
+  });
+  await driveToCiFix(engine);
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: skip the flaky lint job; fix build only" });
+  await driveToCiFix(engine);
+  assertStringIncludes(String(seen[1]?.appendPrompt ?? ""), "skip the flaky lint job", "the guided retry receives it");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assert(instanceVars(engine).answer == null, "the agent consumed the answer, so it is cleared");
+  await engine.publishMessage({
+    name: "merge-ready",
+    correlationKey: "pr-1",
+    variables: { mergeState: "blocked", failingChecks: 1, failingChecksList: "test" },
+  });
+  assert(seen.length >= 3, `a new, unrelated CI-fix round runs (ran ${seen.length})`);
+  for (const later of seen.slice(2)) {
+    assert(!String(later.appendPrompt ?? "").includes("skip the flaky lint job"), "stale guidance must not be re-injected");
+  }
 });

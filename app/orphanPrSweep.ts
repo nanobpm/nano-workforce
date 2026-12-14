@@ -186,7 +186,8 @@ export async function pollOrphanPrSweep(
   const question = orphanQuestion(orphans);
   const created = await engine.createInstance({
     processDefinitionId: ORPHAN_SWEEP_ESCALATION_PROCESS_ID,
-    variables: { question, escalationAssignee: null, escalationSlaTimeout },
+    // The form outputs are seeded blank, matching the implement-cell callActivity (#915).
+    variables: { question, escalationAssignee: null, escalationSlaTimeout, resolution: null, answer: null },
   });
   await store.record(keys.current, String(created.processInstanceKey), question);
   return orphans;
