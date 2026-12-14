@@ -1,3 +1,13 @@
+## [0.248.0](https://github.com/nanobpm/nano-workforce/compare/v0.247.3...v0.248.0) (2026-12-14)
+
+### Features
+
+* **skills:** add an HTTP-only operator skill for agents without MCP ([#906](https://github.com/nanobpm/nano-workforce/issues/906)) ([fbe2cfc](https://github.com/nanobpm/nano-workforce/commit/fbe2cfcb698be4689858e378db0dd70fcef4337b)), closes [#904](https://github.com/nanobpm/nano-workforce/issues/904)
+
+### Bug Fixes
+
+* **merge-loop:** bound pending required checks by time, reset stall budget on head change ([#1219](https://github.com/nanobpm/nano-workforce/issues/1219)) ([c052f61](https://github.com/nanobpm/nano-workforce/commit/c052f61a5a8fcd6184161cbc7f4b9ef5384291b4)), closes [#1215](https://github.com/nanobpm/nano-workforce/issues/1215)
+
 ## [0.247.3](https://github.com/nanobpm/nano-workforce/compare/v0.247.2...v0.247.3) (2026-12-14)
 
 ### Bug Fixes

@@ -84,7 +84,7 @@ import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
+import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -345,6 +345,10 @@ export const MERGEABLE_WAIT_TIMEOUT = mergeableWaitTimeout(
 export const MERGEABLE_REPOLL_INTERVAL = mergeableRepollInterval(
   process.env.NANO_PR_MERGEABLE_REPOLL_INTERVAL,
 );
+
+/** Time budget for required checks pending on one head before the merge loop escalates (issue
+ * #1215) — seeded as `checksPendingTimeout`; see `checksPendingTimeout` in app/mergeableWait.ts. */
+export const CHECKS_PENDING_TIMEOUT = checksPendingTimeout(process.env.NANO_PR_CHECKS_PENDING_TIMEOUT);
 
 /** Cooldown (ms) between the poller's automatic Copilot re-request nudges for a single waiting PR.
  * Copilot dismisses re-requests, so the poller retries — but not on every tick; this throttles it
@@ -1392,6 +1396,12 @@ export async function startMerge(
       mergeableRepollInterval: MERGEABLE_REPOLL_INTERVAL,
       mergeStallRounds: 0,
       mergeStallMax: MAX_MERGE_STALL_ROUNDS,
+      // Pending-checks clock (issue #1215): the probe tracks the head it last saw and when its checks
+      // were first seen pending; both reset when the head moves.
+      checksPendingTimeout: CHECKS_PENDING_TIMEOUT,
+      stallHead: null,
+      checksPendingSince: null,
+      stallRoundsNext: null,
       // Head-current review request budget (issue #939): see REVIEW_REQUEST_WAIT.
       reviewRequestRound: 0,
       reviewRequestMax: MAX_REVIEW_REQUESTS,

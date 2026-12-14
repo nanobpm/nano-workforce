@@ -2377,6 +2377,31 @@ export function requiredChecksVerdict(
   return "pass";
 }
 
+/** The OUTSTANDING (absent or still-pending) declared-required check names on this head — the same
+ * per-name evaluation as {@link requiredChecksVerdict}, so a missing required check counts as
+ * outstanding and an optional pending check does not (PR #1219 review). When requirements are
+ * unknown (no protocol / none declared) or the transport can't enumerate checks, falls back
+ * conservatively to every pending check name. */
+export function outstandingRequiredChecks(
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  protocol?: MergeProtocol,
+): string[] {
+  const required = protocol?.requiredChecks ?? [];
+  if (required.length === 0 || s.failingChecks < 0) return [...s.pendingCheckNames];
+  const present = new Set(s.presentCheckNames);
+  const pending = new Set(s.pendingCheckNames);
+  const out: string[] = [];
+  for (const rc of required) {
+    if (!present.has(rc.name)) {
+      out.push(rc.name);
+      continue;
+    }
+    const gates = s.checkGateConclusions[rc.name] ?? [];
+    if (pending.has(rc.name) || gates.some((g) => g === "")) out.push(rc.name);
+  }
+  return out;
+}
+
 /** True for Mergify's merge-queue check run (e.g. "Mergify Merge Queue" / "Mergify — Merge Queue"). */
 export function isMergifyQueueCheck(name: string): boolean {
   return /mergify/i.test(name) && /queue/i.test(name);
