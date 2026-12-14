@@ -38,8 +38,14 @@ export interface EvalReport {
   coverage: number;
   /** Accuracy AMONG the covered (auto-acted) samples — the number that must be high to grant authority. */
   coveredAccuracy: number;
-  /** `confusion[actual][predicted]` argmax counts. */
+  /**
+   * `confusion[actual][predicted]` argmax counts over the UNION of the model's labels and every
+   * holdout label, so a sample whose label the model never saw is still counted (always as an
+   * error) and the matrix total equals `n`.
+   */
   confusion: Record<string, Record<string, number>>;
+  /** Holdout labels absent from the trained model (sorted). Their samples can never be predicted correctly. */
+  unseenLabels: string[];
 }
 
 /** Distinct labels in stable sorted order → deterministic class ids. */
@@ -130,10 +136,13 @@ export function trainDecisionModel(samples: Sample[], options: TrainOptions): De
 
 /** Score a held-out set and report argmax accuracy + the confidence/coverage calibration numbers. */
 export function evaluate(model: DecisionModel, samples: Sample[]): EvalReport {
+  const known = new Set(model.labels);
+  const unseenLabels = [...new Set(samples.map((s) => s.label))].filter((l) => !known.has(l)).sort();
+  const allLabels = [...new Set([...model.labels, ...unseenLabels])].sort();
   const confusion: Record<string, Record<string, number>> = {};
-  for (const a of model.labels) {
+  for (const a of allLabels) {
     confusion[a] = {};
-    for (const p of model.labels) confusion[a][p] = 0;
+    for (const p of allLabels) confusion[a][p] = 0;
   }
   let correct = 0;
   let covered = 0;
@@ -141,7 +150,7 @@ export function evaluate(model: DecisionModel, samples: Sample[]): EvalReport {
   for (const s of samples) {
     const d = scoreChoices(s.text, model);
     const predicted = d.top.label;
-    if (confusion[s.label]) confusion[s.label][predicted] += 1;
+    confusion[s.label][predicted] += 1;
     if (predicted === s.label) correct += 1;
     if (d.action !== ESCALATE) {
       covered += 1;
@@ -155,5 +164,6 @@ export function evaluate(model: DecisionModel, samples: Sample[]): EvalReport {
     coverage: n ? covered / n : 0,
     coveredAccuracy: covered ? coveredCorrect / covered : 0,
     confusion,
+    unseenLabels,
   };
 }

@@ -72,3 +72,35 @@ test("trainDecisionModel rejects invalid hyperparameters instead of emitting an 
     assert(threw, `expected rejection for ${JSON.stringify(bad)}`);
   }
 });
+
+test("evaluate counts errors for holdout labels unseen in training and reports them", () => {
+  const model = trainDecisionModel(samples, { name: "x", epochs: 400 });
+  const holdout: Sample[] = [
+    ...samples,
+    { text: "needs a human decision on the api shape", label: "needs_input" },
+    { text: "waiting on the reviewer to respond", label: "waiting" },
+  ];
+  const report = evaluate(model, holdout);
+  assertEquals(report.unseenLabels, ["needs_input", "waiting"]);
+  for (const label of ["needs_input", "waiting"]) {
+    const row = report.confusion[label];
+    assert(row !== undefined, `confusion row for unseen label ${label}`);
+    assertEquals(Object.values(row).reduce((s, v) => s + v, 0), 1);
+    assertEquals(row[label], 0);
+    // Every label (seen or unseen) is a column in every row.
+    for (const r of Object.values(report.confusion)) assert(label in r, `column ${label}`);
+  }
+  // Matrix totals equal n: no sample is silently dropped.
+  const total = Object.values(report.confusion)
+    .flatMap((r) => Object.values(r))
+    .reduce((s, v) => s + v, 0);
+  assertEquals(total, report.n);
+  assertEquals(report.n, holdout.length);
+  // Unseen-label samples are always wrong, so they count against accuracy.
+  assert(report.accuracy <= (holdout.length - 2) / holdout.length + 1e-9, `accuracy ${report.accuracy}`);
+});
+
+test("evaluate reports no unseen labels when the holdout matches training", () => {
+  const model = trainDecisionModel(samples, { name: "x", epochs: 400 });
+  assertEquals(evaluate(model, samples).unseenLabels, []);
+});

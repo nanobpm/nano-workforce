@@ -227,6 +227,10 @@ export function main(argv: string[] = process.argv.slice(2), env: NodeJS.Process
   console.log(`  accuracy         ${(report.accuracy * 100).toFixed(1)}%`);
   console.log(`  coverage         ${(report.coverage * 100).toFixed(1)}%  (auto-acted, did not escalate)`);
   console.log(`  covered accuracy ${(report.coveredAccuracy * 100).toFixed(1)}%  (correct WHEN it acted)`);
+  if (report.unseenLabels.length > 0) {
+    const counts = report.unseenLabels.map((l) => `${l}=${Object.values(report.confusion[l]).reduce((a, b) => a + b, 0)}`);
+    console.log(`  ⚠ unseen holdout labels (absent from training, always counted as errors): ${counts.join(", ")}`);
+  }
 
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, `${JSON.stringify(model)}\n`);
