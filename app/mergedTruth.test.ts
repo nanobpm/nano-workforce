@@ -1,0 +1,142 @@
+// Issue #1222: a PR/feature was recorded `merged` while the PR was still OPEN on GitHub. `merged` may
+// only ever be written from GitHub ground truth — these tests pin the class guard.
+import { chmodSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { assertEquals } from "#test-assert";
+import { memDataFor } from "../test/worldDb.ts";
+import { mergePr, type PrState } from "./github.ts";
+import { healFalseMerges, isMergedOnGitHub, MERGE_RETRACTED_OUTCOME, retractFalseMerge } from "./mergedTruth.ts";
+
+/** Put a fake `gh` on PATH whose `pr merge` exits 0 (as gh does when it only ENABLES auto-merge or
+ * hands the PR to a merge queue / Mergify without saying so) and whose `pr view` reports `prState`. */
+async function withFakeGh(prState: "OPEN" | "MERGED", run: () => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
+  const merged = prState === "MERGED" ? '"2026-12-01T15:58:19Z"' : "null";
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "gh version 2.60.0 (2026-01-01)"; exit 0; fi',
+    'if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then exit 0; fi',
+    `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then echo '{"state":"${prState}","mergedAt":${merged},"mergeStateStatus":"DIRTY","statusCheckRollup":[],"isDraft":false,"headRefOid":"abc","baseRefName":"main"}'; exit 0; fi`,
+    "echo '{}'",
+  ].join("\n");
+  writeFileSync(join(dir, "gh"), script);
+  chmodSync(join(dir, "gh"), 0o755);
+  const prevPath = process.env.PATH;
+  const prevMode = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.PATH = `${dir}:${prevPath ?? ""}`;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "gh";
+  try {
+    await run();
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
+  }
+}
+
+test("#1222 red: a `gh pr merge` exit 0 while GitHub still reports the PR OPEN is NOT `merged`", async () => {
+  await withFakeGh("OPEN", async () => {
+    const res = await mergePr("acme/widgets", 1137, "", { method: "squash", admin: false });
+    assertEquals(res?.outcome, "queued");
+  });
+});
+
+test("#1222: a `gh pr merge` exit 0 that GitHub confirms MERGED is `merged`", async () => {
+  await withFakeGh("MERGED", async () => {
+    const res = await mergePr("acme/widgets", 1137, "", { method: "squash", admin: false });
+    assertEquals(res?.outcome, "merged");
+  });
+});
+
+// ── retract / reset-on-new-loop / self-heal (real migrated schema) ─────────────────────────────
+
+
+/** A real-table DataLayer over the WHOLE shipping migration set. */
+function freshData() {
+  const files = readdirSync(fileURLToPath(new URL("../db/migrations", import.meta.url)))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  return { data, raw: db };
+}
+
+function seedFalselyMerged(raw: DatabaseSync, prKey: string, status = "merged") {
+
+  const [repo, n] = prKey.split("#");
+  const ts = "2026-12-01T15:58:19Z";
+  raw
+    .prepare(
+      `INSERT INTO pull_requests (pr_key, repo, number, url, status, current_round, merged_at, acknowledged_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    )
+    .run(prKey, repo, Number(n), `https://github.com/${repo}/pull/${n}`, status, ts, ts, ts, ts);
+  raw
+    .prepare(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES (?, 'merged', 'squash', 'merged', ?)`)
+    .run(prKey, ts);
+  raw
+    .prepare(
+      `INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, pr_key, created_at, updated_at) VALUES (?, ?, 1134, 'u', 'main', 'merged', ?, ?, ?)`,
+    )
+    .run(`${prKey}-feature`, repo, prKey, ts, ts);
+}
+
+const row = (raw: DatabaseSync, sql: string, ...args: (string | number)[]) =>
+  raw.prepare(sql).get(...args) as Record<string, unknown>;
+
+// biome-ignore lint/plugin: partial PrState — the predicate reads only merged/state
+const prState = (s: Partial<PrState>) => s as PrState;
+
+test("isMergedOnGitHub: only a GitHub-reported merge counts", () => {
+  assertEquals(isMergedOnGitHub(null), false);
+  assertEquals(isMergedOnGitHub(prState({ merged: false, state: "open" })), false);
+  assertEquals(isMergedOnGitHub(prState({ merged: true, state: "merged" })), true);
+});
+
+test("#1222: a new loop resets a falsely-merged terminal row (audit retracted, merged_at/ack cleared)", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  assertEquals(await retractFalseMerge(data, "o/r#1137", "new loop", "converging"), true);
+  const pr = row(raw, "SELECT status, merged_at, acknowledged_at FROM pull_requests WHERE pr_key = ?", "o/r#1137");
+  assertEquals(pr.status, "converging");
+  assertEquals(pr.merged_at, null);
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged'").c, 0);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = ?", MERGE_RETRACTED_OUTCOME).c, 1);
+  assertEquals(row(raw, "SELECT status FROM feature_runs WHERE pr_key = ?", "o/r#1137").status, "converging");
+  // Idempotent.
+  assertEquals(await retractFalseMerge(data, "o/r#1137", "new loop", "converging"), false);
+});
+
+test("#1222: self-heal retracts a merged row GitHub reports OPEN, leaves a real merge alone", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  seedFalselyMerged(raw, "o/r#9");
+  const healed = await healFalseMerges(
+    data,
+    async (_repo, n) => (n === 1137 ? prState({ merged: false, state: "open" }) : prState({ merged: true, state: "merged" })),
+    { lastChecked: new Map() },
+  );
+  assertEquals(healed, ["o/r#1137"]);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "abandoned");
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#9").status, "merged");
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged' AND pr_key = 'o/r#9'").c, 1);
+});
+
+test("#1222: self-heal never retracts on an unreadable GitHub state, and throttles re-checks", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  const lastChecked = new Map<string, number>();
+  let reads = 0;
+  const unreadable = async () => {
+    reads++;
+    return null;
+  };
+  assertEquals(await healFalseMerges(data, unreadable, { lastChecked, nowMs: 1000 }), []);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "merged");
+  assertEquals(await healFalseMerges(data, unreadable, { lastChecked, nowMs: 2000 }), []);
+  assertEquals(reads, 1);
+});

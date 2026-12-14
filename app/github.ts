@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { isMergedOnGitHub } from "./mergedTruth.ts";
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -2093,7 +2094,7 @@ async function countUnresolvedThreads(
  * re-implementing `pre?.merged`/closed checks against drifting field names. */
 export function classifyPrLiveness(pre: PrState | null): "open" | "merged" | "closed" | "unknown" {
   if (!pre) return "unknown";
-  if (pre.merged) return "merged";
+  if (isMergedOnGitHub(pre)) return "merged";
   if (pre.state === "closed") return "closed";
   return "open";
 }

@@ -86,6 +86,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
+import { healFalseMerges, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -1289,6 +1290,12 @@ async function submitPrCritical(
         updated_at: ts,
       });
       reopened = true;
+      // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
+      // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
+      // (landed wins) for the whole live run. GitHub cannot reopen a merged PR, so a PR re-entering a
+      // loop is not landed: retract the audit signal. A PR that truly IS merged is re-recorded from
+      // ground truth by the new loop's own liveness checks.
+      await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging");
     } else if (processKey != null) {
       // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
       // #704/#497); publish its `process_key` now that the instance exists.
@@ -6433,6 +6440,15 @@ export async function pollOnce(
   await pollWaitGate(data);
   if (github) {
     await reconcileMissingPrRows(data, token, { engine });
+    // Issue #1222 class guard: a PR recorded `merged` that GitHub reports OPEN is retracted (throttled,
+    // capped per pass). Runs BEFORE pollFeatureDelivery so a feature reset to `converging` re-derives
+    // from the corrected PR row in the same pass. Best-effort — never starves the passes after it.
+    try {
+      const healed = await healFalseMerges(data, (repo, n) => fetchPrState(repo, n, token));
+      for (const key of healed) console.log(`[poller] ${key}: recorded merged but OPEN on GitHub -> merge retracted (#1222)`);
+    } catch (err) {
+      console.error(`[poller] false-merge heal: ${err instanceof Error ? err.message : String(err)}`);
+    }
     await pollPromotion(data, engine, token);
   }
   await pollFeatureDelivery(data, engine, { github });
