@@ -6222,10 +6222,30 @@ export function isManagedPrRow(p: { derived_status: string; process_key?: string
   return activeStatusesFor("pull_requests").includes(p.derived_status) && p.process_key != null && p.process_key !== "";
 }
 
-/** Whether Adopt must NOT (re)start a loop for this tracked row: it is already managed, or it landed. */
-function adoptionSettled(p: { derived_status: string; process_key?: string | null } | null | undefined): boolean {
-  return p != null && (isManagedPrRow(p) || p.derived_status === "merged");
+/** Whether Adopt must NOT (re)start a loop for this tracked row: it is already managed, or it landed.
+ *  A locally-`merged` row is only settled when GitHub CONFIRMS the merge (#1223 review): the local
+ *  terminal state can disagree with GitHub (the mismatch app/orphanPrSweep.ts handles), and a PR that
+ *  is still open must stay adoptable. An unreadable state (`null`) fails closed to "settled". */
+async function adoptionSettled(
+  p: { derived_status: string; process_key?: string | null } | null | undefined,
+  confirmMerged: () => Promise<boolean | null>,
+): Promise<boolean> {
+  if (p == null) return false;
+  if (isManagedPrRow(p)) return true;
+  return p.derived_status === "merged" && (await confirmMerged()) !== false;
 }
+
+/** Reads whether GitHub reports the PR merged (`null` = unreadable). Injectable for tests. */
+export type AdoptMergedReader = (repo: string, number: number) => Promise<boolean | null>;
+
+export const defaultAdoptMergedReader: AdoptMergedReader = async (repo, number) => {
+  try {
+    const st = await fetchPrState(repo, number, readEnv("GITHUB_TOKEN") ?? "");
+    return st == null ? null : st.merged === true;
+  } catch {
+    return null;
+  }
+};
 
 /** Adopt an unmanaged open PR (issue #1223): start its convergence loop through the ONE canonical
  *  `submitPr`, then drop its `unmanaged_prs` row once management is established. Serialized per PR on
@@ -6262,6 +6282,7 @@ export async function adoptUnmanagedPr(
   requested: ParsedPr,
   autoMerge: boolean | undefined,
   readHead: AdoptHeadReader = defaultAdoptHeadReader,
+  readMerged: AdoptMergedReader = defaultAdoptMergedReader,
 ) {
   // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
   await assertAdoptableHead(requested.repo, requested.number, readHead);
@@ -6273,13 +6294,16 @@ export async function adoptUnmanagedPr(
   const result = await withKeyLock(autoAcceptPolicyLockKey(requested.prKey), async () => {
     const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
     parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
-    if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) return { prKey: parsed.prKey, alreadyRunning: true as const };
+    const confirm = () => readMerged(parsed.repo, parsed.number);
+    if (await adoptionSettled(await prsTracking(data).get(parsed.prKey), confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
     const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
     return r;
   });
   // Only drop the row once a loop actually owns the PR — never on a no-op submit.
-  if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) {
+  // Post-submit: a row a fresh loop now owns is managed; a still-`merged` row (submit no-op) is
+  // re-confirmed against GitHub so an open PR is never dropped from the list without a loop.
+  if (await adoptionSettled(await prsTracking(data).get(parsed.prKey), () => readMerged(parsed.repo, parsed.number))) {
     await deleteUnmanagedRow(data.open(), parsed.prKey);
     if (requested.prKey !== parsed.prKey) await deleteUnmanagedRow(data.open(), requested.prKey);
   }
@@ -6287,10 +6311,11 @@ export async function adoptUnmanagedPr(
 }
 
 /** The orphan-scan poller pass (issue #1223): rate-limited inside `scanUnmanagedPrs`; best-effort. */
-export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, opts: { force?: boolean } = {}): Promise<void> {
+export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, opts: { force?: boolean; autoAdopt?: boolean } = {}): Promise<void> {
   try {
     await scanUnmanagedPrs({
       force: opts.force,
+      autoAdopt: opts.autoAdopt,
       db: data.open(),
       tracked: (repo) => unmanagedTrackedIndex(data, repo),
       adopt: async (prKey, autoMerge) => {

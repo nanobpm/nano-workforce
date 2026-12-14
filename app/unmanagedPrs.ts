@@ -225,7 +225,7 @@ const OPEN_PRS_TIMEOUT_MS = 60_000;
 async function fetchOpenPrPage(repo: string, after: string | null): Promise<unknown> {
   const [owner, name] = repo.split("/");
   if (await useGh()) {
-    const args = ["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-F", `o=${owner}`, "-F", `r=${name}`];
+    const args = ["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-f", `o=${owner}`, "-f", `r=${name}`];
     if (after !== null) args.push("-f", `after=${after}`);
     const out = await runGh(args, { timeoutMs: OPEN_PRS_TIMEOUT_MS });
     const payload: unknown = JSON.parse(out);
@@ -300,7 +300,7 @@ export async function listUnmanagedRows(db: SqlSource): Promise<UnmanagedPrRow[]
 }
 
 export async function deleteUnmanagedRow(db: SqlSource, prKey: string): Promise<void> {
-  await withUnmanagedRowLock(() => db.exec("DELETE FROM unmanaged_prs WHERE pr_key = ?", [prKey]));
+  await withUnmanagedRowLock(() => db.exec("DELETE FROM unmanaged_prs WHERE lower(pr_key) = lower(?)", [prKey]));
 }
 
 /** Delete every row whose repo is outside `watched` (case-insensitive); an empty set clears all rows.
@@ -380,6 +380,9 @@ export interface ScanDeps {
   intervalMs?: number;
   /** Bypass the interval (an operator-requested refresh). */
   force?: boolean;
+  /** Apply the auto-adopt policy (default true). `false` = discovery-only: a read-only refresh (the
+   *  GET `?refresh=true`) must never start a workflow (#1223 review). */
+  autoAdopt?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -412,7 +415,7 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
         for (const pr of prs) {
           const cls = classifyOpenPr(repo, pr, idx);
           if (cls === "tracked") continue;
-          const decision = autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
+          const decision = deps.autoAdopt === false ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
           if (decision) {
             try {
               await deps.adopt(prKeyOf(repo, pr.number), decision.autoMerge);

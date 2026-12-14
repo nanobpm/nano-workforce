@@ -3,7 +3,8 @@
 // `orphaned` (nwf-authored / once tracked, loop lost e.g. by an instance move), `bot`, `external` —
 // with age, CI and mergeable state, plus each repo's latest scan outcome (a failed read is reported,
 // never a silent zero). Served from `unmanaged_prs`, which the poller's hourly orphan scan
-// (app/unmanagedPrs.ts) maintains; `?refresh=true` forces a scan first (still one call per repo).
+// (app/unmanagedPrs.ts) maintains; `?refresh=true` forces a DISCOVERY-ONLY scan first (still one call per repo; a GET never auto-adopts —
+// adoption with merge intent is the POST `adoptPr` / the poller's own pass).
 
 import { watchedRepos } from "../app/intermittentTests.ts";
 import { pollUnmanagedPrs } from "../app/service.ts";
@@ -18,7 +19,7 @@ export default defineOperation("listUnmanagedPrs", async ({ req, query }, app) =
     app.log.warn("listUnmanagedPrs rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  if (query.refresh === true) await pollUnmanagedPrs(app.data, app.engine, { force: true });
+  if (query.refresh === true) await pollUnmanagedPrs(app.data, app.engine, { force: true, autoAdopt: false });
   const items = (await listUnmanagedRows(app.data.open())).map((r) => ({
     prKey: r.pr_key,
     repo: r.repo,

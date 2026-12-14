@@ -85,10 +85,10 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
-      if (/^DELETE FROM unmanaged_prs WHERE pr_key = \?$/.test(sql)) {
+      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) = lower\(\?\)$/.test(sql)) {
         const store = stores.unmanaged_prs;
         const before = store?.rows.length ?? 0;
-        if (store) store.rows = store.rows.filter((r) => r.pr_key !== params[0]);
+        if (store) store.rows = store.rows.filter((r) => String(r.pr_key).toLowerCase() !== String(params[0]).toLowerCase());
         return { changed: before - (store?.rows.length ?? 0) };
       }
       throw new Error(`unexpected exec sql: ${sql}`);
@@ -3608,6 +3608,31 @@ test("adoptUnmanagedPr does not restart an already-converged PR (#1223 review)",
     assertEquals(r.alreadyRunning, true);
     assertEquals(f.calls(), 0, "no new loop for a converged PR");
     assertEquals(f.stores.pull_requests.rows[0].merge_requested, 0, "its converge-only intent is untouched");
+  });
+});
+
+test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, but not a confirmed merge (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const stale = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+    await adoptUnmanagedPr(stale.data, stale.engine, stale.parsed, undefined, async () => null, async () => false);
+    assertEquals(stale.calls(), 1, "an open PR with a stale local merged state is restarted");
+    assertEquals(stale.stores.unmanaged_prs.rows.length, 0);
+    for (const verdict of [true, null]) {
+      const f = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+      const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null, async () => verdict);
+      assertEquals(r.alreadyRunning, true, `merged=${verdict}: replay guard holds (unreadable fails closed)`);
+      assertEquals(f.calls(), 0);
+    }
+  });
+});
+
+test("adoptUnmanagedPr via an alternate-case reference drops the scan's row (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture(null);
+    f.stores.unmanaged_prs.rows = [{ pr_key: "Owner/Repo#43", repo: "Owner/Repo" }];
+    await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null);
+    assertEquals(f.calls(), 1);
+    assertEquals(f.stores.unmanaged_prs.rows.length, 0, "case-insensitive delete");
   });
 });
 

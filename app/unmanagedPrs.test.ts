@@ -241,6 +241,23 @@ test("scan: auto-adopt starts a loop for allowed classes and leaves the rest lis
   assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#3`]);
 });
 
+test("scan: autoAdopt:false (the GET refresh) is discovery-only — never starts a loop (#1223 review)", async () => {
+  const db = memDb();
+  await scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    force: true,
+    autoAdopt: false,
+    policy: new Map([[REPO, new Set<"bot" | "orphaned" | "external">(["bot", "external"])]]),
+    tracked: async () => none,
+    adopt: async () => {
+      throw new Error("a discovery-only refresh must not adopt");
+    },
+    fetch: async () => [pr({ number: 1, author: "renovate", authorIsBot: true, title: "update a to v1.2.3" }), pr({ number: 3 })],
+  });
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#1`, `${REPO}#3`]);
+});
+
 test("open-PR listing walks every page and fails closed on a truncated/cursorless page", async () => {
   const page = (n: number, next: string | null) => ({
     data: { repository: { pullRequests: { pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes: [{ number: n }] } } },
