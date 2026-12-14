@@ -281,6 +281,13 @@ export function markdownProseLines(body: string): string[] {
     scanTicks(l);
     if (insideCode) continue;
     out.push(l);
+    // An HTML comment opened mid-line (outside a code span) hides the following lines too — not
+    // only one opened at line start (adversarial review of #1217).
+    if (tickOpen === null) {
+      const visible = l.replace(/(`+)[\s\S]*?\1/g, "");
+      const at = visible.lastIndexOf("<!--");
+      if (at >= 0 && !visible.slice(at + 4).includes("-->")) inHtmlComment = true;
+    }
   }
   return out;
 }

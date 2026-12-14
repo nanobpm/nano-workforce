@@ -96,6 +96,8 @@ test("markers in HTML quote/pre blocks and lazy blockquote continuations are nev
     `<q>Example only:\nnano-assessment: accept ${sha}\n</q>`,
     `<!-- Example only:\nnano-assessment: accept ${sha}\n-->`,
     `<!--\n<!-- nested-looking\nnano-assessment: accept ${sha}\n-->`,
+    `Example <!--\nnano-assessment: accept ${sha}\n-->`,
+    `Example <!-- a --> then <!--\nnano-assessment: accept ${sha}\n-->`,
   ];
   for (const body of quotedBodies(s7)) {
     assertEquals((await acceptanceFor([c(body)], HEAD, r)).kind, "none", body);
@@ -127,6 +129,8 @@ test("a block-start line ends a blockquote's lazy continuation (agent marker aft
   }
   assert(!hasAgentAttributionLine("> <!-- nano-agent -->"));
   assertEquals(markdownProseLines("> q\nlazy\n# H"), ["# H"]);
+  assertEquals(markdownProseLines("Example <!--\nhidden\n-->\nshown"), ["Example <!--", "shown"]);
+  assertEquals(markdownProseLines("use `<!--` here\nshown"), ["use `<!--` here", "shown"]);
 });
 
 test("exact-head acceptance wins without any compare", async () => {
