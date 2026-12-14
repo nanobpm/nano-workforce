@@ -281,3 +281,17 @@ test("an edit relocated between blocks with identical patch context never carrie
   assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: relocated }, true))).kind, "conflicts");
   assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: relocated }, null))).kind, "none");
 });
+
+test("markdownProseLines: unmatched backtick is literal and does not hide following markers", () => {
+  assertEquals(markdownProseLines("a ` b\nnano-assessment: accept 60a2020"), ["a ` b", "nano-assessment: accept 60a2020"]);
+  assertEquals(markdownProseLines("a ` b\n<!-- nano-agent -->"), ["a ` b", "<!-- nano-agent -->"]);
+  assertEquals(markdownProseLines("a ` b\nnano-assessment: accept 1 `"), ["a ` b"]);
+});
+
+test("markdownProseLines: tag left open across lines hides its attribute text", () => {
+  assertEquals(
+    markdownProseLines('<span title="\nnano-assessment: accept 60a2020\n">Example</span>\nshown'),
+    ['<span title="', "shown"],
+  );
+  assertEquals(markdownProseLines("<span title='a>b\nnano-assessment: accept 1\n'>x\nshown"), ["<span title='a>b", "shown"]);
+});

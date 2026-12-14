@@ -202,6 +202,43 @@ export function markdownProseLines(body: string): string[] {
   let tickOpen: string | null = null;
   // Outside a code span a backslash escapes the next character (an escaped backtick opens nothing);
   // inside a span backslashes are literal (CommonMark) — Copilot review of #1217.
+  const lines = body.split(/\r?\n/);
+  let idx = -1;
+  const closes = (n: number, restOfLine: string): boolean => {
+    const para = [restOfLine];
+    for (let k = idx + 1; k < lines.length && lines[k].trim() !== ""; k++) para.push(lines[k]);
+    return new RegExp(`(?<!\`)\`{${n}}(?!\`)`).test(para.join("\n"));
+  };
+  // An HTML tag left open across lines (`<div title="` … `">`): its attribute text is never prose —
+  // lines are skipped until the tag closes, honouring quoted attribute values (Copilot review of #1217).
+  let tagOpen = false;
+  let tagQuote: string | null = null;
+  const scanTag = (text: string, from: number): number => {
+    let i = from;
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (tagQuote !== null) {
+        if (c === tagQuote) tagQuote = null;
+      } else if (c === '"' || c === "'") tagQuote = c;
+      else if (c === ">") {
+        tagOpen = false;
+        return i + 1;
+      }
+    }
+    return i;
+  };
+  const opensTag = (text: string): void => {
+    const re = /<[A-Za-z][^\s/>]*/g;
+    let pos = 0;
+    for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+      if (m.index < pos) continue;
+      tagOpen = true;
+      tagQuote = null;
+      pos = scanTag(text, m.index + m[0].length);
+      re.lastIndex = pos;
+      if (tagOpen) return;
+    }
+  };
   const scanTicks = (text: string): void => {
     let i = 0;
     while (i < text.length) {
@@ -217,8 +254,11 @@ export function markdownProseLines(body: string): string[] {
       let j = i;
       while (j < text.length && text[j] === "`") j++;
       const run = text.slice(i, j);
-      if (tickOpen === null) tickOpen = run;
-      else if (run.length === tickOpen.length) tickOpen = null;
+      if (tickOpen === null) {
+        // An unmatched backtick run is literal (CommonMark): only open a span when a closing run of
+        // the same length follows within the paragraph (Copilot review of #1217).
+        if (closes(run.length, text.slice(j))) tickOpen = run;
+      } else if (run.length === tickOpen.length) tickOpen = null;
       i = j;
     }
   };
@@ -236,7 +276,12 @@ export function markdownProseLines(body: string): string[] {
       (text.match(/<\/(blockquote|pre|textarea|script|style|code|q)\s*>/gi) ?? []).length
     );
   };
-  for (let l of body.split(/\r?\n/)) {
+  for (let l of lines) {
+    idx++;
+    if (tagOpen) {
+      scanTag(l, 0);
+      continue;
+    }
     if (inHtmlComment) {
       const end = l.indexOf("-->");
       if (end < 0) continue;
@@ -338,6 +383,7 @@ export function markdownProseLines(body: string): string[] {
       const visible = l.replace(/(`+)[\s\S]*?\1/g, "");
       const at = visible.lastIndexOf("<!--");
       if (at >= 0 && !visible.slice(at + 4).includes("-->")) inHtmlComment = true;
+      else opensTag(visible);
     }
   }
   return out;
