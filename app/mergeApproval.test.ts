@@ -95,7 +95,7 @@ test("request changes sends the guidance to the review agent on the same PR, the
   assert(second !== undefined && second !== first, "approval is asked again after the revision");
   // A revise is NOT an approval: the gate must stay set, so /status keeps reporting
   // `blockedBy: "human-approval"` while the re-asked approval is outstanding (PR #917 review).
-  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), name: "humanApproval" });
+  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), scopeKey: String(processInstanceKey), name: "humanApproval" });
   assertEquals(row ? JSON.parse(row.value) : undefined, true, "a revise keeps the human-approval gate set");
 });
 
@@ -129,7 +129,7 @@ test("an approve clears the humanApproval gate while finalization is still pendi
   assert(key !== undefined, "the approval task is open");
   await engine.completeUserTask(key, { mergeDecision: "approve" });
   loop(engine).isActive().hasNoIncident();
-  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), name: "humanApproval" });
+  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), scopeKey: String(processInstanceKey), name: "humanApproval" });
   assertEquals(row ? JSON.parse(row.value) : undefined, false, "approval complete — the blocker must clear");
 });
 
