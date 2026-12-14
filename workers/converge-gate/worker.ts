@@ -62,6 +62,7 @@ import {
 } from "../../app/autoAccept.ts";
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
+import { recordConvergeShadow } from "../../app/convergeShadow.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -495,14 +496,25 @@ export function makeHandler(deps: {
       const unresolvedAgentThreadCount = unresolved.filter((t) => isAgentAttributedThread(t)).length;
       const unresolvedThreadCount = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t)).length;
       const advisories = parseSuppressedAdvisories(review.body);
-      result = evaluateConvergeGate({
+      const gateInput = {
         unresolvedThreadCount,
         unresolvedAckThreadCount,
         unresolvedAgentThreadCount,
         suppressedAdvisories: advisories.map((a) => ({ key: a.key, label: a.label })),
         acknowledgedKeys: parseAckedAdvisories(threadsRead),
         operatorFeedback: feedback.map((f) => ({ label: f.label })),
-      });
+      };
+      result = evaluateConvergeGate(gateInput);
+      // NON-GATING shadow pass (#811): record the gate's verdict (ground truth) and, when a committed
+      // model exists, the scored verdict, for calibration. Fire-and-forget — a stalled write must not
+      // hold the gate open — and `recordConvergeShadow` swallows every error, so the verdict below is
+      // never perturbed. The synchronous prefix is wrapped too: a throw there must not reach the
+      // fail-closed catch and turn a verdict into a block.
+      try {
+        if (app?.data) void recordConvergeShadow(app.data, { prKey }, gateInput, result).catch(() => {});
+      } catch {
+        // best-effort: the shadow never gates
+      }
     } catch (err) {
       // TRANSIENT READ FAILURE (issue #1183): a rate limit / 5xx / network blip / timeout is not a
       // human decision. Within the retry budget, park on the process's FEEL-driven retry timer (wait
