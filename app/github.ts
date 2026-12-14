@@ -14,7 +14,10 @@
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
-import { isMergedOnGitHub } from "./mergedTruth.ts";
+import { isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
+
+export { isConfirmedMerged };
+
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -1982,7 +1985,8 @@ export async function fetchPrState(
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
     await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
     const names = failingCheckNames(rollup);
-    const merged = j.state === "MERGED" || !!j.mergedAt;
+    // ONE canonical merge predicate (issue #1222): state MERGED AND a mergedAt.
+    const merged = isConfirmedMerged({ state: j.state ?? null, mergedAt: j.mergedAt ?? null });
     // Probe native-queue membership only for the queued-PR reconciliation (block 4) — it is an extra
     // GraphQL round-trip, so every other caller leaves `mergeQueueEntry` null (unprobed).
     const mergeQueueEntry = opts?.withMergeQueue
@@ -2020,13 +2024,13 @@ export async function fetchPrState(
     head?: { sha?: string | null };
     base?: { ref?: string | null };
   };
-  const restMerged = !!j.merged || !!j.merged_at;
+  const restMerged = isConfirmedMerged({ state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null });
   const mergeQueueEntry = opts?.withMergeQueue
     ? await fetchMergeQueueMembership(repo, number, j.base?.ref ?? "", token)
     : null;
   return {
-    // The single-PR GET returns a `merged` boolean (unlike the list endpoint); we also honour
-    // `merged_at` so this mirrors the gh branch's `state === "MERGED" || mergedAt` rule.
+    // The single-PR GET returns a `merged` boolean (unlike the list endpoint); normalised to the gh
+    // shape and judged by the ONE canonical `isConfirmedMerged` (merged AND merged_at).
     merged: restMerged,
     // REST reports a merged PR as `state:"closed"` too, so `merged` disambiguates: a `closed` PR
     // here is genuinely closed WITHOUT merging (e.g. superseded) — the #342 abandon case.
@@ -2622,13 +2626,6 @@ export function isTransientMergeRace(detail: string): boolean {
     /does not match ['"]--match-head-commit['"]/i.test(detail) ||
     /\bsha does not match\b/i.test(detail)
   );
-}
-
-/** Pure: does a live PR read CONFIRM the PR merged — `state === "MERGED"` AND a non-empty
- * `mergedAt` (issue #1221)? The ONE predicate every terminal-`merged` write gates on. */
-export function isConfirmedMerged(view: { state?: string | null; mergedAt?: string | null } | null): boolean {
-  if (view === null) return false;
-  return String(view.state ?? "").toUpperCase() === "MERGED" && typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
 }
 
 /** Read whether GitHub confirms the PR merged (`gh pr view --json state,mergedAt`, or the REST pull

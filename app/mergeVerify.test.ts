@@ -86,3 +86,27 @@ test("#1224 review: token-transport listOpenPrs paginates past 100 through every
     else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
   }
 });
+
+test("#1222 one canonical predicate: liveness (readPrState) agrees with isConfirmedMerged on partial responses", async () => {
+  const { fetchPrState } = await import("./github.ts");
+  const prev = globalThis.fetch;
+  const prevGh = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  try {
+    for (const [body, expected] of [
+      [{ merged: true, merged_at: null, state: "closed" }, false],
+      [{ merged: false, merged_at: "2026-12-01T00:00:00Z", state: "open" }, false],
+      [{ merged: true, merged_at: "2026-12-01T00:00:00Z", state: "closed" }, true],
+    ] as const) {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ...body, mergeable_state: "clean", draft: false, head: { sha: "h" }, base: { ref: "main" } }), { status: 200 });
+      const st = await fetchPrState("o/r", 1, "tok");
+      assert.ok(st);
+      assert.equal(st.merged, expected, JSON.stringify(body));
+      assert.equal(st.merged, isConfirmedMerged({ state: body.merged ? "MERGED" : body.state, mergedAt: body.merged_at }));
+    }
+  } finally {
+    globalThis.fetch = prev;
+    if (prevGh === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevGh;
+  }
+});

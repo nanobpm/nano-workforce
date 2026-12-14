@@ -19,6 +19,14 @@ import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 
+/** Pure: does a live PR read CONFIRM the PR merged — `state === "MERGED"` AND a non-empty
+ * `mergedAt` (issues #1221/#1222)? The ONE transport-level predicate: both `readPrState` transports
+ * normalise to this shape, so every caller gets the same verdict for a partial response. */
+export function isConfirmedMerged(view: { state?: string | null; mergedAt?: string | null } | null): boolean {
+  if (view === null) return false;
+  return String(view.state ?? "").toUpperCase() === "MERGED" && typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
+}
+
 /** THE predicate: GitHub reports this PR as merged. `null` (unreadable) is never merged. */
 export function isMergedOnGitHub(st: Pick<PrState, "merged"> | null | undefined): boolean {
   return st?.merged === true;

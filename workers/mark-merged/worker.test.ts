@@ -14,16 +14,18 @@ function fakeApp() {
   return { app, updates };
 }
 
-test("#1221 mark-merged throws (incident) and writes nothing when GitHub reports the PR not merged", async () => {
-  const { app, updates } = fakeApp();
-  const h = makeHandler(async () => false);
-  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
-  await assert.rejects(h({ variables: { prKey: "o/r#1137" } } as any, app as any), /refusing to mark o\/r#1137 merged/);
-  assert.deepEqual(updates, []);
+test("#1221/#1222 mark-merged throws (incident) and writes nothing unless GitHub explicitly confirms", async () => {
+  for (const verdict of [false, null]) {
+    const { app, updates } = fakeApp();
+    const h = makeHandler(async () => verdict);
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
+    await assert.rejects(h({ variables: { prKey: "o/r#1137" } } as any, app as any), /refusing to mark o\/r#1137 merged/);
+    assert.deepEqual(updates, []);
+  }
 });
 
-test("#1221 mark-merged records merged when GitHub confirms, and does not block on an unreadable state", async () => {
-  for (const verdict of [true, null]) {
+test("#1221 mark-merged records merged when GitHub confirms", async () => {
+  for (const verdict of [true]) {
     const { app, updates } = fakeApp();
     const h = makeHandler(async () => verdict);
     // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
