@@ -81,8 +81,11 @@ export async function retractFalseMerge(
 
 /** Self-heal pass (the poller's class guard): every PR recorded landed — base `status = 'merged'`,
  * `merged_at` set, or a `merges` `merged` audit row — that GitHub reports OPEN is retracted. Throttled
- * per PR (`recheckMs`, default 6 h) and capped per pass so a large history never floods GitHub. An
- * unreadable read leaves the row alone (never retract on doubt). Returns the retracted keys. */
+ * per PR (`recheckMs`, default 6 h) and capped per pass so a large history never floods GitHub. A
+ * GitHub-confirmed merge is immutable, so it is recorded durably (`pr_merge_verifications`)
+ * and that PR is never read again — the GitHub read load is bounded by the UNVERIFIED rows, not the
+ * whole merged history, and a restart does not re-sweep. An unreadable read leaves the row alone
+ * (never retract on doubt). Returns the retracted keys. */
 export async function healFalseMerges(
   data: DataLayer,
   readState: (repo: string, number: number) => Promise<PrState | null>,
@@ -93,10 +96,13 @@ export async function healFalseMerges(
   const recheckMs = opts.recheckMs ?? 6 * 60 * 60 * 1000;
   const maxPerPass = opts.maxPerPass ?? 10;
   const keys = new Set<string>();
+  const verifications = data.table("pr_merge_verifications", "pr_key");
+  const verified = new Set((await verifications.find({})).map((r) => String(r.pr_key)));
   const prs = data.table("pull_requests", "pr_key");
   for (const r of await prs.find({ status: "merged" })) keys.add(String(r.pr_key));
   for (const r of await prs.find({})) if (r.merged_at != null) keys.add(String(r.pr_key));
   for (const r of await data.table("merges", "id").find({ outcome: "merged" })) keys.add(String(r.pr_key));
+  for (const key of verified) keys.delete(key);
   const healed: string[] = [];
   let checked = 0;
   for (const key of keys) {
@@ -108,7 +114,14 @@ export async function healFalseMerges(
     checked++;
     lastChecked.set(key, nowMs);
     const st = await readState(parsed.repo, parsed.number).catch(() => null);
-    if (st === null || isMergedOnGitHub(st) || st.state !== "open") continue;
+    if (st === null) continue;
+    if (isMergedOnGitHub(st)) {
+      // Immutable ground truth: persist it so this PR is never re-read (survives a restart).
+      await verifications.insert({ pr_key: key, verified_at: new Date(nowMs).toISOString() });
+      lastChecked.delete(key);
+      continue;
+    }
+    if (st.state !== "open") continue;
     // A live loop owns a non-`merged` base status (left untouched); a base status that IS the false
     // `merged` has no loop behind it, so it settles `abandoned` (operator can re-run the PR).
     const reason = "recorded merged but GitHub reports the PR OPEN (self-heal, issue #1222)";

@@ -140,3 +140,19 @@ test("#1222: self-heal never retracts on an unreadable GitHub state, and throttl
   assertEquals(await healFalseMerges(data, unreadable, { lastChecked, nowMs: 2000 }), []);
   assertEquals(reads, 1);
 });
+
+test("#1222: a GitHub-confirmed merge is persisted and never read again (even after a restart)", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#9");
+  let reads = 0;
+  const merged = async () => {
+    reads++;
+    return prState({ merged: true, state: "merged" });
+  };
+  assertEquals(await healFalseMerges(data, merged, { lastChecked: new Map(), nowMs: 1000 }), []);
+  assertEquals(reads, 1);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM pr_merge_verifications WHERE pr_key = ?", "o/r#9").c, 1);
+  // A fresh throttle map (a restart) well past the recheck window still does not re-read it.
+  assertEquals(await healFalseMerges(data, merged, { lastChecked: new Map(), nowMs: 1000 + 365 * 864e5 }), []);
+  assertEquals(reads, 1);
+});
