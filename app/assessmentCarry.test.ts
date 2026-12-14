@@ -33,9 +33,8 @@ const reader = (diffs: Record<string, PrSideDiff | null | "throw">, mergeOnly: b
 });
 const PR = diff({ "a.ts": "@@ -1,2 +1,3 @@\n x\n+y" });
 
-test("a clean merge from main carries the acceptance (line shifts ignored) and posts a carried marker", async () => {
-  const shifted = diff({ "a.ts": "@@ -40,2 +41,3 @@\n x\n+y" });
-  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: shifted }));
+test("a clean merge from main carries the acceptance and posts a carried marker", async () => {
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }));
   assertEquals(r.kind, "carried");
   if (r.kind !== "carried") return;
   assertEquals(r.acceptor, "alice");
@@ -92,8 +91,9 @@ test("latestAcceptance picks the newest trusted marker", () => {
   assertEquals(got?.sha, "aaaaaaa");
 });
 
-test("normalisePatch drops hunk line ranges and CRLF but preserves content whitespace", () => {
-  assertEquals(normalisePatch("@@ -1,2 +3,4 @@ fn x\r\n+a "), normalisePatch("@@ -9 +9 @@ fn x\n+a "));
+test("normalisePatch drops CRLF but keeps hunk ranges and content whitespace", () => {
+  assertEquals(normalisePatch("@@ -1,2 +3,4 @@ fn x\r\n+a "), normalisePatch("@@ -1,2 +3,4 @@ fn x\n+a "));
+  assert(normalisePatch("@@ -1 +1 @@\n+a") !== normalisePatch("@@ -9 +9 @@\n+a"), "hunk location is substantive");
   assert(normalisePatch("@@ -1 +1 @@\n+a ") !== normalisePatch("@@ -1 +1 @@\n+a"), "a trailing-space edit is substantive");
   assert(normalisePatch("@@ -1 +1 @@\n+a\n") !== normalisePatch("@@ -1 +1 @@\n+a"), "a trailing newline is substantive");
 });
@@ -106,6 +106,11 @@ test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing close
   assertEquals(parsePrSideDiff({ files: [{ filename: "a", patch: "p", status: "modified" }] })?.get("a"), "p");
   assertEquals(parsePrSideDiff({ files: [{ filename: "a", status: "modified" }] })?.get("a"), null);
   assertEquals(parsePrSideDiff({}), null);
+  // A rename a→b and a file literally named "a -> b" collide on one key: fail closed, never overwrite.
+  assertEquals(
+    parsePrSideDiff({ files: [{ filename: "b", previous_filename: "a", status: "renamed", patch: "p" }, { filename: "a -> b", status: "modified", patch: "q" }] }),
+    null,
+  );
   assertEquals(parsePrSideDiff({ files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, patch: "p" })) }), null);
   for (const status of ["renamed", "removed"]) {
     assertEquals(parsePrSideDiff({ files: [{ filename: "a", previous_filename: "b", status }] })?.size, 1);
@@ -184,4 +189,10 @@ test("fenced or indented acceptance markers never count (accept and carried form
   assertEquals(isAssessmentAccepted(fenced, HEAD), false);
   const r = await acceptanceFor(fenced, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }, true));
   assertEquals(r.kind, "none");
+});
+
+test("an edit relocated between blocks with identical patch context never carries (hunk ranges compared)", async () => {
+  const relocated = diff({ "a.ts": "@@ -40,2 +40,3 @@\n x\n+y" });
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: relocated }, true))).kind, "conflicts");
+  assertEquals((await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: relocated }, null))).kind, "none");
 });

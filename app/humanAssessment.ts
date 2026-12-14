@@ -233,10 +233,10 @@ export function latestAcceptance(comments: readonly IssueComment[]): { sha: stri
  * hunk headers lose their line ranges (keeping any section text). Content whitespace is preserved (a
  * trailing space can be meaningful); only CRLF line endings are unified. */
 export function normalisePatch(patch: string): string {
-  return patch
-    .split(/\r?\n/)
-    .map((l) => (l.startsWith("@@") ? `@@${l.replace(/^@@[^@]*@@/, "")}` : l))
-    .join("\n");
+  // Hunk line ranges are KEPT: with them stripped, an edit relocated between blocks with identical
+  // patch context compares equal (a hand-resolved merge could carry an unassessed edit). A pure line
+  // shift therefore no longer carries — it escalates (fail closed).
+  return patch.split(/\r?\n/).join("\n");
 }
 
 /** One file of a PR-side diff: its normalised patch (null when GitHub omitted it — binary/too large). */
@@ -295,7 +295,7 @@ export async function acceptanceFor(
     // e.g. a rebase) still carries an IDENTICAL diff; unreadable ancestry throws ⇒ `none` below.
     const mergeOnly = await reader.mergeOnly(prior.sha, head.trim());
     if (mergeOnly === false) return { kind: "none" };
-    // Only a byte-identical (line-shift-normalised) PR-side diff carries. Any other change — even one
+    // Only a byte-identical (hunk ranges included) PR-side diff carries. Any other change — even one
     // that only rewrote context — could relocate an edit, so a merge-only head escalates naming files.
     if (delta.length === 0) return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
     return mergeOnly === true ? { kind: "conflicts", from: prior.sha, files: delta } : { kind: "none" };

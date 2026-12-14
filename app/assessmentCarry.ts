@@ -35,6 +35,9 @@ export function parsePrSideDiff(j: unknown): PrSideDiff | null {
     // A rename keys on both names; an omitted patch is ALWAYS inconclusive (fail closed) — a renamed or
     // removed binary can carry a content change GitHub does not render.
     const key = status === "renamed" ? `${prev} -> ${f.filename}` : f.filename;
+    // Two entries can collide (a rename `a`→`b` and a file literally named `a -> b`): never overwrite —
+    // a discarded patch would hide a change, so a duplicate key is inconclusive (fail closed).
+    if (out.has(key)) return null;
     out.set(key, patch);
   }
   return out;
