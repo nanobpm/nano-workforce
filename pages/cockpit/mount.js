@@ -1104,13 +1104,15 @@ export function mountCockpit(host, opts = {}) {
     const inFocus = (c) =>
       (c.processInstanceKey != null && focusKeys.has(c.processInstanceKey)) ||
       (c.rootProcessInstanceKey != null && focusKeys.has(c.rootProcessInstanceKey));
-    const live = (lastReport?.correlations ?? []).find(
+    const matching = (lastReport?.correlations ?? []).filter(
       (c) => inFocus(c) && typeof c.stream === "string" && c.stream !== "",
     );
+    // Fold EVERY matching job's child into the focused tree — not just the one drilled into — so the
+    // past-session fallback finds each capture once they complete (captures are listed per process
+    // instance); parallel children finishing before the next poll must all stay discoverable.
+    for (const c of matching) if (c.processInstanceKey != null) focusKeys.add(c.processInstanceKey);
+    const live = matching[0];
     if (live) {
-      // Fold the child into the focused tree so the past-session fallback finds this job's capture
-      // once it completes (captures are listed per process instance).
-      if (live.processInstanceKey != null) focusKeys.add(live.processInstanceKey);
       autoDrillStream = live.stream;
       drillInto(live.stream);
       return;

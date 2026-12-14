@@ -754,6 +754,40 @@ test("#948 reconcile heals a failed link-time placement: a root lookup blip is r
   service.teardown();
 });
 
+test("#948 reconcile backfills the durable row when completion wins the delayed engine lookup", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const db = memoryDb();
+  const store = new AgenticCorrelationStore(db);
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let blip = true;
+  let release: (p: JobPlacement | undefined) => void = () => {};
+  const resolveElementInstance = () =>
+    blip
+      ? Promise.reject(new Error("engine blip"))
+      : new Promise<JobPlacement | undefined>((resolve) => {
+          release = resolve;
+        });
+  const { service, hub } = mkCorrelatedService(registry, db, correlation, byConnection, {
+    correlationStore: store,
+    resolveElementInstance,
+  });
+  const p = connect("prod", registry);
+  const stream = composeStreamId("worker-A", "k1");
+  hub.handler?.(produce(stream, 1, "job-1 line"), p.conn);
+  await new Promise((r) => setImmediate(r));
+  blip = false;
+  const reconciling = service.reconcileEngineCorrelations();
+  await new Promise((r) => setImmediate(r));
+  service.completeStream(stream);
+  assertEquals(store.get("k1")?.processInstanceKey, undefined, "completion persisted an unkeyed row");
+  release({ elementInstanceKey: "ei-1", processInstanceKey: "child-1", elementId: "task", rootProcessInstanceKey: "root-1" });
+  await reconciling;
+  assertEquals(store.get("k1")?.processInstanceKey, "child-1", "the recovered placement backfills the durable row");
+  assertEquals(store.get("k1")?.elementInstanceKey, "ei-1");
+  service.teardown();
+});
+
 test("#661 defensive reconcile: an unclean exit (no lifecycle) whose engine job is gone is dropped by the reconcile pass", async () => {
   const registry = new ConnectionRegistry();
   const correlation = new CorrelationRegistry();

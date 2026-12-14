@@ -917,6 +917,9 @@ export class RelayTranscriptService {
     const jobKey = parseStreamId(stream)?.stream;
     if (jobKey === undefined) return;
     const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
+    // Snapshot BEFORE the await: a completion racing the engine read unlinks the stream (`linked`
+    // false) after persisting an unkeyed durable row, which must still be backfilled below (#948).
+    const wasLinked = before.linked;
     let activeKey: JobPlacement | undefined;
     try {
       activeKey = await resolve(jobKey, processInstanceKey);
@@ -935,7 +938,10 @@ export class RelayTranscriptService {
     // still parked even though the old producer connection dropped.
     if (activeKey !== undefined) {
       // #948: reuse the recovered placement — heals a link-time enrichment that failed on a blip.
-      if (before.linked) {
+      // Gate on the PRE-await link, not the current one: a stream that completed during the read is
+      // never reconciled again, so this is the last chance to backfill its durable row (the helper's
+      // live enrichment is a no-op once released).
+      if (wasLinked) {
         try {
           this.#applyPlacement(jobKey, before, activeKey);
         } catch (err) {
