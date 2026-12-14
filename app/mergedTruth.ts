@@ -91,7 +91,11 @@ async function landedRevisionOf(q: RevisionReader, prKey: string): Promise<strin
     `SELECT "id", "outcome", "detail", "at" FROM "merges" WHERE "pr_key" = ? ORDER BY "id"`,
     [prKey],
   );
-  return JSON.stringify([pr[0] ?? null, audit]);
+  const features = await q.query<Record<string, unknown>>(
+    `SELECT "feature_key", "status", "updated_at" FROM "feature_runs" WHERE "pr_key" = ? ORDER BY "feature_key"`,
+    [prKey],
+  );
+  return JSON.stringify([pr[0] ?? null, audit, features]);
 }
 
 /** Snapshot of a PR's landed state (row status/merged_at/updated_at + its merge-audit trail). Capture it
@@ -124,6 +128,7 @@ export async function healFalseMerges(
     `SELECT k AS pr_key FROM (
        SELECT "pr_key" AS k FROM "pull_requests" WHERE "status" = 'merged' OR "merged_at" IS NOT NULL
        UNION SELECT "pr_key" AS k FROM "merges" WHERE "outcome" = 'merged'
+       UNION SELECT "pr_key" AS k FROM "feature_runs" WHERE "status" = 'merged' AND "pr_key" IS NOT NULL
      ) WHERE k NOT IN (SELECT "pr_key" FROM "pr_merge_verifications") ORDER BY k`,
     [],
   );

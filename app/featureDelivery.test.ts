@@ -87,6 +87,22 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
         }
         return { changed };
       }
+      // The delivery-reconcile CAS (issue #1222 review): write only while the run is still the read
+      // status AND, for a terminal `merged`, while the PR is still recorded landed (row or audit).
+      if (/UPDATE "feature_runs" SET "status" = \?, "delivery_label" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "status" = \?/.test(sql)) {
+        const [status, label, updated_at, feature_key, expect_status, , pr_key] = params;
+        const landed =
+          (stores.pull_requests ?? []).some((p) => p.pr_key === pr_key && (p.status === "merged" || p.merged_at != null)) ||
+          (stores.merges ?? []).some((m) => m.pr_key === pr_key && m.outcome === "merged");
+        let changed = 0;
+        for (const r of stores.feature_runs ?? []) {
+          if (r.feature_key === feature_key && r.status === expect_status && (status !== "merged" || landed)) {
+            Object.assign(r, { status, delivery_label: label, updated_at });
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {
         throw new Error(`memData mock: unhandled sql: ${sql}`);
       }
@@ -162,6 +178,29 @@ test("pollFeatureDelivery: a converging run whose PR merged is reconciled to mer
 
   assertEquals(stores.feature_runs[0].status, "merged");
   assertEquals(stores.feature_runs[0].delivery_label, "merged");
+});
+
+test("#1222 review: a delivery pass with a stale merged preload never re-terminalizes a repaired run", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#9", status: "converging", pr_key: "o/r#19", delivery_label: null }];
+  stores.pull_requests = [{ pr_key: "o/r#19", status: "merged" }];
+  // The pass preloads `merged`, then a concurrent false-merge repair retracts the PR row before the
+  // write: model it by retracting on the first feature_runs read after the preload.
+  const table = data.table.bind(data);
+  (data as any).table = (n: string, pk?: string) => {
+    const t: any = table(n, pk);
+    if (n !== "feature_runs") return t;
+    return {
+      ...t,
+      async find(where: any) {
+        const rows = await t.find(where);
+        stores.pull_requests[0].status = "converging";
+        return rows;
+      },
+    };
+  };
+  await pollFeatureDelivery(data, STUB_ENGINE);
+  assertEquals(stores.feature_runs[0].status, "converging");
 });
 
 test("pollFeatureDelivery: a run with a still-in-flight PR stays converging with a live label", async () => {

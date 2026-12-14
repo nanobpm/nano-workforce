@@ -1298,8 +1298,14 @@ async function submitPrCritical(
       // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
       // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
       // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
+      // Any prior landing signal counts — a `merges` audit row, the prior row's `merged` status /
+      // `merged_at`, or a linked feature run still `merged` — so a feature-only false landing is repaired too.
+      // An unknown GitHub read leaves the signals in place for the poller's self-heal (it selects them).
       const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
-      const revision = landedAudit.length > 0 ? await landedRevision(data, parsed.prKey) : undefined;
+      const landedFeature = await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey, status: "merged" });
+      const priorLanded = existing.status === "merged" || existing.merged_at != null;
+      const revision =
+        landedAudit.length > 0 || landedFeature.length > 0 || priorLanded ? await landedRevision(data, parsed.prKey) : undefined;
       if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
         await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
       }
@@ -4916,11 +4922,15 @@ export async function pollFeatureDelivery(
       }
       const { status, label } = deriveFeatureDelivery(prStatus);
       if (run.status !== status || run.delivery_label !== label) {
-        await featureRuns(data).update(run.feature_key, {
-          status,
-          delivery_label: label,
-          updated_at: now(),
-        });
+        // Guarded compare-and-set (issue #1222 review): the PR status was preloaded at the top of the
+        // pass, so a concurrent false-merge repair may have retracted it since. Write only while the run
+        // is still the status we read AND, for a terminal `merged`, while the PR is still recorded landed.
+        await data.open().exec(
+          `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?
+             AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
+                  OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))`,
+          [status, label, now(), run.feature_key, run.status, status, run.pr_key, run.pr_key],
+        );
       }
     } catch (err) {
       console.error(`[poller] feature delivery ${run.feature_key}: ${err}`);
