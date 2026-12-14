@@ -1,7 +1,7 @@
 // Issue #1052: carry an accepted closer-look assessment across merge-only heads.
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes, assertThrows } from "#test-assert";
-import { parseMergeOnly, parsePrSideDiff } from "./assessmentCarry.ts";
+import { compareMergeBase, parseMergeOnly, parsePrSideDiff as parseWithModes, parseTreeModes } from "./assessmentCarry.ts";
 import {
   type AssessmentCarryReader,
   acceptanceFor,
@@ -103,8 +103,31 @@ test("a carried marker naming a hyphenated bot never matches a partial login", (
   assertEquals(latestAcceptance([c("nano-assessment: carried aaaaaaa from bbbbbbb by @github-actions[bot] (x)", "2026-12-01T00:00:00Z")]), null);
 });
 
+const NO_MODES = { base: new Map<string, string>(), head: new Map<string, string>() };
+const parsePrSideDiff = (j: unknown) => parseWithModes(j, NO_MODES);
+
+test("parsePrSideDiff folds file modes in, so a mode change with an identical patch never carries", () => {
+  const files = { files: [{ filename: "s.sh", status: "modified", patch: "@@ -1 +1 @@\n-a\n+b" }] };
+  const exec = parseWithModes(files, { base: new Map([["s.sh", "100755"]]), head: new Map([["s.sh", "100755"]]) });
+  const plain = parseWithModes(files, { base: new Map([["s.sh", "100755"]]), head: new Map([["s.sh", "100644"]]) });
+  assert(exec !== null && plain !== null);
+  assertEquals(prDiffDelta(exec, plain), ["s.sh"]);
+  // Base-side mode (looked up at the previous filename for a rename) is compared too.
+  const ren = (m: string) =>
+    parseWithModes({ files: [{ filename: "b", previous_filename: "a", status: "renamed", patch: "p" }] }, { base: new Map([["a", m]]), head: new Map([["b", "100644"]]) });
+  assertEquals(prDiffDelta(ren("100755") ?? new Map(), ren("100644") ?? new Map()), ["b"]);
+  // Unverifiable modes fail closed.
+  assertEquals(parseWithModes(files, null), null);
+  assertEquals(parseTreeModes({ tree: [{ path: "a", mode: "100644" }], truncated: true }), null);
+  assertEquals(parseTreeModes({ tree: [{ path: "a" }], truncated: false }), null);
+  assertEquals(parseTreeModes({ tree: [] }), null);
+  assertEquals(parseTreeModes({ tree: [{ path: "a", mode: "100755" }], truncated: false })?.get("a"), "100755");
+  assertEquals(compareMergeBase({ merge_base_commit: { sha: "abc" } }), "abc");
+  assertEquals(compareMergeBase({}), null);
+});
+
 test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing closed", () => {
-  assertEquals(parsePrSideDiff({ files: [{ filename: "a", patch: "p", status: "modified" }] })?.get("a"), JSON.stringify(["modified", "", "p"]));
+  assertEquals(parsePrSideDiff({ files: [{ filename: "a", patch: "p", status: "modified" }] })?.get("a"), JSON.stringify(["modified", "", "", "", "p"]));
   assertEquals(parsePrSideDiff({ files: [{ filename: "a", status: "modified" }] })?.get("a"), null);
   assertEquals(parsePrSideDiff({}), null);
   // A duplicate filename never overwrites: fail closed.
