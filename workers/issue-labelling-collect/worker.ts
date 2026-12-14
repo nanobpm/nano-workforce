@@ -16,6 +16,7 @@ import { isRepoSlug, listOpenIssues, listRepoLabels } from "../../app/github.ts"
 import {
   applicableLabels,
   decidedTriageKeys,
+  IN_FLIGHT_OWNER_STATUSES,
   ISSUE_LABELLING_PROCESS_ID,
   ISSUE_LABELLING_REVIEW_ELEMENT,
   issueLabellingDecisions,
@@ -23,7 +24,6 @@ import {
   issueLabellingMaxIssues,
   issueLabellingRepos,
   MAX_BODY_CHARS,
-  OWNED_TRIAGE_STATUSES,
   recordTriageDecision,
   type TriageCandidate,
   triageKey,
@@ -44,13 +44,14 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   // not prove that (the apply worker writes it mid-batch, and may still be running or retrying).
   // The definition/state search returns only ONE default page, so an in-flight tick can be missing from it.
   // Every tick durably leases its issues (`claimed` rows, written below before the agent runs) and later
-  // turns them into `escalated`/final rows, so the ledger names every owner that may still be in flight.
+  // turns them into `escalated`/final rows, so the ledger names every owner that may still be in flight —
+  // including `failed` rows, whose owner may still be ACTIVE (retrying a failed job completion).
   // Confirm each owner outside the page with a KEY-filtered query before treating it as gone; if this read
   // throws, the tick fails and keeps every exclusion.
   const pageKeys = new Set(active.map((i) => String(i.processInstanceKey)));
   const escalatedOwners = new Set(
     (await issueLabellingDecisions(app.data).all())
-      .filter((r) => OWNED_TRIAGE_STATUSES.has(r.status) && r.process_key !== null && !pageKeys.has(r.process_key))
+      .filter((r) => IN_FLIGHT_OWNER_STATUSES.has(r.status) && r.process_key !== null && !pageKeys.has(r.process_key))
       .map((r) => String(r.process_key)),
   );
   if (escalatedOwners.size > 0) {

@@ -230,6 +230,10 @@ export type TriageStatus = "applied" | "escalated" | "skipped" | "rejected" | "f
 
 /** Statuses whose row is OWNED by a live tick (`process_key`) — excluded only while that owner is ACTIVE. */
 export const OWNED_TRIAGE_STATUSES: ReadonlySet<string> = new Set(["escalated", "claimed"]);
+/** Statuses whose `process_key` may name a still-in-flight tick: the owned statuses plus `failed` — apply
+ *  records `failed` before its job completes, so a job-completion failure leaves that ACTIVE instance
+ *  retrying with only `failed` rows. Collect probes all of these owners by key before claiming. */
+export const IN_FLIGHT_OWNER_STATUSES: ReadonlySet<string> = new Set([...OWNED_TRIAGE_STATUSES, "failed"]);
 
 export interface IssueLabellingDecision extends Record<string, unknown> {
   triage_key: string;

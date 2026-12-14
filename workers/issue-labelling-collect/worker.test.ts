@@ -205,3 +205,17 @@ test("a collect retry re-collects its own claimed rows instead of excluding them
     assertEquals(retry.candidates, first.candidates);
   });
 });
+
+test("an off-page tick holding only failed rows (apply done, job completion retrying) blocks the tick", async () => {
+  await withApp({ env: ON, gh: gh(), offPage: ["PI-OLD"] }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "failed", labels: [], processKey: "PI-OLD" });
+    assertEquals((await run()).skippedReason, "previous tick still running");
+  });
+});
+
+test("a failed row whose owning tick is gone is retried", async () => {
+  await withApp({ env: ON, gh: gh() }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 4, status: "failed", labels: [], processKey: "PI-DEAD" });
+    assertEquals((await run()).candidates.map((c) => JSON.parse(c).issue), [1, 4, 5]);
+  });
+});
