@@ -58,12 +58,22 @@ const NWF_BRANCH = /^feat\/issue-\d+$/;
 
 export const prKeyOf = (repo: string, number: number): string => `${repo}#${number}`;
 
+/** The case-insensitive identity of a PR key / repo: GitHub owner/repo names are case-insensitive, so
+ *  every set lookup (tracked index, managed filter, policy, watched set) keys on this form. */
+export const identityOf = (key: string): string => key.toLowerCase();
+
+/** Whether the PR's AUTHOR is a bot (a GitHub Bot actor or an exact well-known bot handle) — identity,
+ *  independent of the displayed classification. */
+export function isBotAuthored(pr: Pick<OpenPr, "author" | "authorIsBot">): boolean {
+  return pr.authorIsBot || BOT_LOGIN.test(pr.author);
+}
+
 /** Classify one open PR. Pure. */
 export function classifyOpenPr(repo: string, pr: OpenPr, idx: TrackedIndex): PrClassification {
-  const key = prKeyOf(repo, pr.number);
+  const key = identityOf(prKeyOf(repo, pr.number));
   if (idx.managed.has(key)) return "tracked";
   if (idx.known.has(key) || NWF_BODY_MARKER.test(pr.body) || NWF_BRANCH.test(pr.headRef)) return "orphaned";
-  if (pr.authorIsBot || BOT_LOGIN.test(pr.author)) return "bot";
+  if (isBotAuthored(pr)) return "bot";
   return "external";
 }
 
@@ -86,14 +96,14 @@ export function isMajorBump(pr: Pick<OpenPr, "title" | "labels">): boolean {
 
 export type AutoAdoptClass = "bot" | "orphaned" | "external";
 
-/** Parse `NANO_UNMANAGED_PR_AUTO_ADOPT`: `owner/repo=bot,orphaned;owner/other=orphaned`. Unknown
- *  classes and malformed entries are dropped. Empty/unset = no repo auto-adopts (default off). */
+/** Parse `NANO_UNMANAGED_PR_AUTO_ADOPT`: `owner/repo=bot,orphaned;owner/other=orphaned`. Repos are
+ *  keyed by {@link identityOf} (look them up the same way). Unknown classes and malformed entries are dropped. Empty/unset = no repo auto-adopts (default off). */
 export function autoAdoptPolicy(env: Record<string, string | undefined> = process.env): Map<string, Set<AutoAdoptClass>> {
   const out = new Map<string, Set<AutoAdoptClass>>();
   const raw = readEnv("NANO_UNMANAGED_PR_AUTO_ADOPT", env) ?? "";
   for (const entry of raw.split(";")) {
     const [repoRaw, classesRaw] = entry.split("=");
-    const repo = (repoRaw ?? "").trim();
+    const repo = identityOf((repoRaw ?? "").trim());
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || classesRaw === undefined) continue;
     const set = out.get(repo) ?? new Set<AutoAdoptClass>();
     for (const c of classesRaw.split(",")) {
@@ -107,14 +117,20 @@ export function autoAdoptPolicy(env: Record<string, string | undefined> = proces
 
 /** The adopt decision for one unmanaged PR under the repo policy: `null` = leave it for a human;
  *  otherwise the `autoMerge` to start the loop with (`undefined` = the repo/global default). Drafts are
- *  never auto-adopted. Bot PRs: patch/minor auto-merge, majors converge-only. */
+ *  never auto-adopted. An `orphaned` PR auto-adopts ONLY with trusted provenance (`knownHistory` — this
+ *  app tracked it before); a body-marker / branch-name heuristic alone is contributor-controlled, so
+ *  such a PR stays listed for a manual Adopt. The major-bump safeguard keys on BOT IDENTITY, not the
+ *  displayed class: a bot PR shown as `orphaned` (its earlier loop died) is still patch/minor
+ *  auto-merge, majors converge-only. */
 export function autoAdoptDecision(
   cls: PrClassification,
-  pr: Pick<OpenPr, "title" | "labels" | "isDraft">,
+  pr: Pick<OpenPr, "title" | "labels" | "isDraft" | "author" | "authorIsBot">,
   allowed: ReadonlySet<AutoAdoptClass> | undefined,
+  knownHistory: boolean,
 ): { autoMerge: boolean | undefined } | null {
   if (cls === "tracked" || !allowed || !allowed.has(cls) || pr.isDraft) return null;
-  if (cls === "bot") return { autoMerge: !isMajorBump(pr) };
+  if (cls === "orphaned" && !knownHistory) return null;
+  if (isBotAuthored(pr)) return { autoMerge: !isMajorBump(pr) };
   return { autoMerge: undefined };
 }
 
@@ -273,7 +289,7 @@ export function withUnmanagedRowLock<T>(fn: () => Promise<T>): Promise<T> {
 /** Replace every row of `repo` with `rows` (the scan's idempotent write: a re-scan converges to the
  *  same rows; a PR that closed or got adopted drops out). */
 export async function replaceRepoRows(db: SqlSource, repo: string, rows: readonly UnmanagedPrRow[]): Promise<void> {
-  await db.exec("DELETE FROM unmanaged_prs WHERE repo = ?", [repo]);
+  await db.exec("DELETE FROM unmanaged_prs WHERE lower(repo) = lower(?)", [repo]);
   for (const row of rows) {
     await db.exec(`INSERT OR REPLACE INTO unmanaged_prs (${COLS.join(", ")}) VALUES (${COLS.map(() => "?").join(", ")})`, COLS.map((c) => row[c]));
   }
@@ -285,6 +301,17 @@ export async function listUnmanagedRows(db: SqlSource): Promise<UnmanagedPrRow[]
 
 export async function deleteUnmanagedRow(db: SqlSource, prKey: string): Promise<void> {
   await withUnmanagedRowLock(() => db.exec("DELETE FROM unmanaged_prs WHERE pr_key = ?", [prKey]));
+}
+
+/** Delete every row whose repo is outside `watched` (case-insensitive); an empty set clears all rows.
+ *  Caller holds the row lock. */
+export async function pruneUnwatchedRows(db: SqlSource, watched: readonly string[]): Promise<void> {
+  const keep = [...new Set(watched.map(identityOf))];
+  if (keep.length === 0) {
+    await db.exec("DELETE FROM unmanaged_prs", []);
+    return;
+  }
+  await db.exec(`DELETE FROM unmanaged_prs WHERE lower(repo) NOT IN (${keep.map(() => "?").join(", ")})`, keep);
 }
 
 /** Narrow a stored classification to the surfaced (untracked) set. */
@@ -370,14 +397,22 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
     const policy = deps.policy ?? autoAdoptPolicy();
     const fetcher = deps.fetch ?? fetchOpenPrs;
     const log = deps.log ?? ((m: string) => console.error(m));
-    for (const repo of deps.repos ?? watchedRepos()) {
+    const repos = deps.repos ?? watchedRepos();
+    // Drop rows of repos no longer watched (incl. an emptied setting) so the page/badge never offer
+    // Adopt for a repo the scan has stopped reconciling.
+    try {
+      await withUnmanagedRowLock(() => pruneUnwatchedRows(deps.db, repos));
+    } catch (err) {
+      log(`[poller] unmanaged-prs prune: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    for (const repo of repos) {
       try {
         const [prs, idx] = await Promise.all([fetcher(repo), deps.tracked(repo)]);
         const rows: UnmanagedPrRow[] = [];
         for (const pr of prs) {
           const cls = classifyOpenPr(repo, pr, idx);
           if (cls === "tracked") continue;
-          const decision = autoAdoptDecision(cls, pr, policy.get(repo));
+          const decision = autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
           if (decision) {
             try {
               await deps.adopt(prKeyOf(repo, pr.number), decision.autoMerge);
@@ -392,7 +427,7 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
         // managed now, so it must not be re-inserted from the stale pre-fetch index.
         await withUnmanagedRowLock(async () => {
           const fresh = await deps.tracked(repo);
-          await replaceRepoRows(deps.db, repo, rows.filter((r) => !fresh.managed.has(r.pr_key)));
+          await replaceRepoRows(deps.db, repo, rows.filter((r) => !fresh.managed.has(identityOf(r.pr_key))));
         });
         scanStatus.set(repo, { repo, scannedAt: new Date(now()).toISOString(), error: null });
       } catch (err) {

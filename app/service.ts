@@ -143,7 +143,7 @@ import {
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
-import { deleteUnmanagedRow, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
+import { deleteUnmanagedRow, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
@@ -770,6 +770,10 @@ function withPrSubmitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
  * recorded as the PR's merge-stage dependency set. Concurrent calls for the SAME PR are serialized
  * (see {@link withPrSubmitLock}) so a poll pass racing a worker redelivery can't mint two convergence
  * instances for one PR; the loser observes the winner's claim and returns `alreadyRunning`. */
+/** Deadline for `submitPr`'s best-effort metadata reads: enrichment is optional, so a stalled GitHub
+ *  read must abort rather than block the caller (e.g. the poller's auto-adopt, issue #1223). */
+const SUBMIT_META_TIMEOUT_MS = 30_000;
+
 export async function submitPr(
   data: DataLayer,
   engine: EngineClient,
@@ -941,7 +945,7 @@ async function submitPrCritical(
     {
       const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
       try {
-        const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "");
+        const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "", SUBMIT_META_TIMEOUT_MS);
         if (meta) for (const k of parseDependsOn(meta.body)) depKeys.add(k);
       } catch (err) {
         console.warn(`[submit] ${parsed.prKey} adopt meta fetch: ${err}`);
@@ -984,7 +988,7 @@ async function submitPrCritical(
   let baseRef: string | null = null;
   const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
   try {
-    const meta = await fetchPrMeta(parsed.repo, parsed.number, token);
+    const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
     if (meta) {
       title = meta.title;
       headRef = meta.headRef;
@@ -6183,11 +6187,15 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
  *  is live (active, not orphaned) or finished-but-kept (`converged` — handed to a human merge);
  *  `known` = ANY row this app ever tracked (abandoned/orphaned → the open PR is `orphaned`). */
 export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Promise<TrackedIndex> {
+  // Case-insensitive (GitHub repo names are): a loop submitted as `acme/app#42` must index the
+  // watched `Acme/App`'s PR, incl. historical mixed-case rows. Keys are `identityOf` form.
   const managed = new Set<string>();
   const known = new Set<string>();
-  for (const p of await prsTracking(data).find({ repo })) {
-    known.add(p.pr_key);
-    if (isManagedPrRow(p)) managed.add(p.pr_key);
+  const want = identityOf(repo);
+  for (const p of await prsTracking(data).find({})) {
+    if (identityOf(p.repo) !== want) continue;
+    known.add(identityOf(p.pr_key));
+    if (isManagedPrRow(p)) managed.add(identityOf(p.pr_key));
   }
   return { managed, known };
 }
@@ -6215,7 +6223,12 @@ function adoptionSettled(p: { derived_status: string; process_key?: string | nul
  *    - a NEWLY admitted run clears any stale per-run `autoAcceptAfterRounds` override a previous run
  *      left behind (Adopt supplies no opt-in, so the repo default must apply).
  *  `autoMerge` undefined = the global default policy. */
-export async function adoptUnmanagedPr(data: DataLayer, engine: EngineClient, parsed: ParsedPr, autoMerge: boolean | undefined) {
+export async function adoptUnmanagedPr(data: DataLayer, engine: EngineClient, requested: ParsedPr, autoMerge: boolean | undefined) {
+  // Resolve a case variant to the EXISTING tracked identity, so Adopt never admits a second loop for
+  // a PR already tracked under different casing.
+  const want = identityOf(requested.prKey);
+  const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
+  const parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
     if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) return { prKey: parsed.prKey, alreadyRunning: true as const };
     const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
@@ -6223,7 +6236,10 @@ export async function adoptUnmanagedPr(data: DataLayer, engine: EngineClient, pa
     return r;
   });
   // Only drop the row once a loop actually owns the PR — never on a no-op submit.
-  if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) await deleteUnmanagedRow(data.open(), parsed.prKey);
+  if (adoptionSettled(await prsTracking(data).get(parsed.prKey))) {
+    await deleteUnmanagedRow(data.open(), parsed.prKey);
+    if (requested.prKey !== parsed.prKey) await deleteUnmanagedRow(data.open(), requested.prKey);
+  }
   return result;
 }
 

@@ -76,12 +76,33 @@ test("major-bump detection and the auto-adopt decision", () => {
   assertEquals(isMajorBump({ title: "fix(deps): update dependency x to v1.2.3", labels: [] }), false);
   assertEquals(isMajorBump({ title: "chore(deps): update x", labels: ["major"] }), true);
   const allowed = new Set<"bot" | "orphaned" | "external">(["bot", "orphaned"]);
-  assertEquals(autoAdoptDecision("bot", pr({ title: "update x to v1.2.3" }), allowed), { autoMerge: true });
-  assertEquals(autoAdoptDecision("bot", pr({ title: "update x to v2" }), allowed), { autoMerge: false });
-  assertEquals(autoAdoptDecision("orphaned", pr(), allowed), { autoMerge: undefined });
-  assertEquals(autoAdoptDecision("external", pr(), allowed), null);
-  assertEquals(autoAdoptDecision("bot", pr({ isDraft: true }), allowed), null);
-  assertEquals(autoAdoptDecision("bot", pr(), undefined), null);
+  const bot = { author: "renovate", authorIsBot: true };
+  assertEquals(autoAdoptDecision("bot", pr({ ...bot, title: "update x to v1.2.3" }), allowed, false), { autoMerge: true });
+  assertEquals(autoAdoptDecision("bot", pr({ ...bot, title: "update x to v2" }), allowed, false), { autoMerge: false });
+  assertEquals(autoAdoptDecision("orphaned", pr(), allowed, true), { autoMerge: undefined });
+  assertEquals(autoAdoptDecision("external", pr(), allowed, false), null);
+  assertEquals(autoAdoptDecision("bot", pr({ ...bot, isDraft: true }), allowed, false), null);
+  assertEquals(autoAdoptDecision("bot", pr(bot), undefined, false), null);
+});
+
+test("an orphaned BOT PR keeps the major-bump safeguard (bot identity, not displayed class)", () => {
+  const allowed = new Set<"bot" | "orphaned" | "external">(["bot", "orphaned"]);
+  const bot = { author: "renovate", authorIsBot: true };
+  assertEquals(autoAdoptDecision("orphaned", pr({ ...bot, title: "update x to v2" }), allowed, true), { autoMerge: false });
+  assertEquals(autoAdoptDecision("orphaned", pr({ author: "dependabot[bot]", title: "update x to v1.2.3" }), allowed, true), { autoMerge: true });
+});
+
+test("heuristic-only orphans (body marker / branch, no tracking history) are never auto-adopted", () => {
+  const allowed = new Set<"bot" | "orphaned" | "external">(["orphaned"]);
+  assertEquals(autoAdoptDecision("orphaned", pr({ body: "<!-- nano-agent -->" }), allowed, false), null);
+  assertEquals(autoAdoptDecision("orphaned", pr({ headRef: "feat/issue-1" }), allowed, false), null);
+});
+
+test("classification and policy match repo identity case-insensitively", () => {
+  const idx: TrackedIndex = { managed: new Set([`${REPO.toLowerCase()}#1`]), known: new Set([`${REPO.toLowerCase()}#1`, `${REPO.toLowerCase()}#2`]) };
+  assertEquals(classifyOpenPr(REPO.toUpperCase(), pr({ number: 1 }), idx), "tracked");
+  assertEquals(classifyOpenPr(REPO.toUpperCase(), pr({ number: 2 }), idx), "orphaned");
+  assertEquals(autoAdoptPolicy({ NANO_UNMANAGED_PR_AUTO_ADOPT: "Acme/App=bot" }).has("acme/app"), true);
 });
 
 test("auto-adopt policy parses per-repo classes; unset is off", () => {
@@ -270,4 +291,15 @@ test("isMajorBump fails closed: only a positively non-major update may auto-merg
   assertEquals(isMajorBump({ title: "Bump example from v2.0.0 to v3.1.0", labels: ["patch"] }), true, "from/to beats a label");
   assertEquals(isMajorBump({ title: "chore(deps): update lockfile", labels: [] }), true, "ambiguous -> converge-only");
   assertEquals(isMajorBump({ title: "chore(deps): update lockfile", labels: ["minor"] }), false);
+});
+
+test("scan: rows of repos no longer watched are pruned (an empty watched set clears all)", async () => {
+  const db = memDb();
+  const base = { db, policy: new Map(), tracked: async () => none, adopt: async () => undefined, force: true };
+  await scanUnmanagedPrs({ ...base, repos: [REPO, "acme/gone"], fetch: async () => [pr({ number: 5 })] });
+  assertEquals((await db.query<{ n: number }>("SELECT count(*) AS n FROM unmanaged_prs"))[0].n, 2);
+  await scanUnmanagedPrs({ ...base, repos: ["ACME/App"], fetch: async () => [pr({ number: 5 })] });
+  assertEquals((await db.query<{ repo: string }>("SELECT repo FROM unmanaged_prs")).map((r) => r.repo), ["ACME/App"]);
+  await scanUnmanagedPrs({ ...base, repos: [], fetch: async () => [] });
+  assertEquals((await db.query<{ n: number }>("SELECT count(*) AS n FROM unmanaged_prs"))[0].n, 0);
 });
