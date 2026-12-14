@@ -136,7 +136,17 @@ export function hasAgentAttributionLine(body: string): boolean {
 export function markdownProseLines(body: string): string[] {
   const out: string[] = [];
   let fence: string | null = null;
+  // An open raw-HTML quoting/preformatted block (`<blockquote>`, `<pre>`, …): its content renders as a
+  // quote/example, so every line up to its closing tag is skipped (fail closed — Copilot review of #1217).
+  let htmlClose: RegExp | null = null;
+  // True while inside a Markdown blockquote paragraph: a `>` line, then its LAZY continuation lines
+  // (non-blank lines with no `>`) until a blank line — CommonMark renders those as quoted text too.
+  let inQuote = false;
   for (const l of body.split(/\r?\n/)) {
+    if (htmlClose !== null) {
+      if (htmlClose.test(l)) htmlClose = null;
+      continue;
+    }
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
     // CommonMark: a backtick fence's info string may not contain a backtick — "```x``` …" is an
     // inline code span, not a fence opener (Copilot review of #1173).
@@ -147,6 +157,23 @@ export function markdownProseLines(body: string): string[] {
     }
     if (open) {
       fence = open[1];
+      inQuote = false;
+      continue;
+    }
+    if (l.trim() === "") {
+      inQuote = false;
+      out.push(l);
+      continue;
+    }
+    if (/^ {0,3}>/.test(l)) {
+      inQuote = true;
+      continue;
+    }
+    if (inQuote) continue;
+    const html = /^ {0,3}<(blockquote|pre|textarea|script|style|code)(?=[\s>]|$)/i.exec(l);
+    if (html) {
+      const close = new RegExp(`</${html[1]}\\s*>`, "i");
+      if (!close.test(l.slice(html[0].length))) htmlClose = close;
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;

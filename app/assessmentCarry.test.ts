@@ -79,6 +79,27 @@ test("an untrusted or quoted marker is never carried", async () => {
   assertEquals((await acceptanceFor([c(`nano-assessment: accept ${ACC.slice(0, 7)}`, "x", "MEMBER", "copilot[bot]")], HEAD, r)).kind, "none");
 });
 
+test("markers in HTML quote/pre blocks and lazy blockquote continuations are never acceptances", async () => {
+  const s7 = ACC.slice(0, 7);
+  const h7 = HEAD.slice(0, 7);
+  const r = reader({ [s7]: PR, [HEAD]: PR });
+  const quotedBodies = (sha: string) => [
+    `> Example only:\nnano-assessment: accept ${sha}`,
+    `<blockquote>\nnano-assessment: accept ${sha}\n</blockquote>`,
+    `<pre>\nnano-assessment: accept ${sha}\n</pre>`,
+    `<BLOCKQUOTE class="x">\n\nnano-assessment: accept ${sha}\n\n</BLOCKQUOTE>`,
+  ];
+  for (const body of quotedBodies(s7)) {
+    assertEquals((await acceptanceFor([c(body)], HEAD, r)).kind, "none", body);
+    assertEquals(latestAcceptance([c(body)]), null, body);
+  }
+  for (const body of quotedBodies(h7)) assertEquals((await acceptanceFor([c(body)], HEAD, r)).kind, "none", body);
+  // Prose after the quote closes (blank line / closing tag) still counts.
+  assertEquals(latestAcceptance([c(`> quote\n\nnano-assessment: accept ${s7}`)])?.sha, s7);
+  assertEquals(latestAcceptance([c(`<pre>x</pre>\nnano-assessment: accept ${s7}`)])?.sha, s7);
+  assertEquals(latestAcceptance([c(`<blockquote>\nx\n</blockquote>\nnano-assessment: accept ${s7}`)])?.sha, s7);
+});
+
 test("exact-head acceptance wins without any compare", async () => {
   const r = await acceptanceFor([c(`nano-assessment: accept ${HEAD.slice(0, 7)}`)], HEAD, reader({}));
   assertEquals(r, { kind: "exact", acceptor: "alice" });
