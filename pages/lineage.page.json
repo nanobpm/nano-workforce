@@ -26,6 +26,18 @@
             "page": "home"
           },
           {
+            "label": "Unmanaged PRs",
+            "page": "unmanaged-prs",
+            "badge": {
+              "source": "app",
+              "table": "unmanaged_prs",
+              "filter": [],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Epics",
             "page": "epic"
           },

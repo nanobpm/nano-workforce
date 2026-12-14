@@ -143,6 +143,7 @@ import {
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
+import { deleteUnmanagedRow, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
@@ -6171,6 +6172,47 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
   lastFrictionTick = nowMs;
 }
 
+/** The unmanaged-PR scan's view of one repo's tracked PRs (issue #1223): `managed` = a row whose loop
+ *  is live (active, not orphaned) or finished-but-kept (`converged` — handed to a human merge);
+ *  `known` = ANY row this app ever tracked (abandoned/orphaned → the open PR is `orphaned`). */
+export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Promise<TrackedIndex> {
+  const managed = new Set<string>();
+  const known = new Set<string>();
+  for (const p of await prsTracking(data).find({ repo })) {
+    known.add(p.pr_key);
+    const dead = p.derived_status === "abandoned" || isOrphanedPr(p);
+    if (!dead) managed.add(p.pr_key);
+  }
+  return { managed, known };
+}
+
+/** Adopt an unmanaged open PR (issue #1223): start its convergence loop through the ONE canonical
+ *  `submitPr` (which dedupes on prKey — adopting twice starts exactly one loop), then drop its
+ *  `unmanaged_prs` row. `autoMerge` undefined = the global default policy. */
+export async function adoptUnmanagedPr(data: DataLayer, engine: EngineClient, parsed: ParsedPr, autoMerge: boolean | undefined) {
+  const result = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
+  await deleteUnmanagedRow(data.open(), parsed.prKey);
+  return result;
+}
+
+/** The orphan-scan poller pass (issue #1223): rate-limited inside `scanUnmanagedPrs`; best-effort. */
+export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, opts: { force?: boolean } = {}): Promise<void> {
+  try {
+    await scanUnmanagedPrs({
+      force: opts.force,
+      db: data.open(),
+      tracked: (repo) => unmanagedTrackedIndex(data, repo),
+      adopt: async (prKey, autoMerge) => {
+        const parsed = parsePr(prKey);
+        if (!parsed) throw new Error(`unparseable PR key ${prKey}`);
+        return adoptUnmanagedPr(data, engine, parsed, autoMerge);
+      },
+    });
+  } catch (err) {
+    console.error(`[poller] unmanaged-prs: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /** The GitHub-consuming follow-up stages of {@link pollOnce} (quota-paced with the others). */
 async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token: string): Promise<void> {
   // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
@@ -6224,6 +6266,8 @@ export async function pollOnce(
   }
   await pollFeatureDelivery(data, engine, { github });
   if (github) await pollGithubFollowUps(data, engine, token);
+  // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
+  if (github) await pollUnmanagedPrs(data, engine);
   await pollLineage(data);
   await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or

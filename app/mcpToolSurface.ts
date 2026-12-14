@@ -101,7 +101,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * RAISE PROVENANCE — 63 → 64 (issue 1182): the read-only `listIntermittentTests` operator-report
  * door. Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 64;
+/*
+ * RAISE PROVENANCE — 64 → 66 (issue 1223): the read-only `listUnmanagedPrs` door and its `adoptPr`
+ * remedy, so agents can triage open PRs with no convergence loop (orphaned / bot / external) and
+ * adopt them — the issue's explicit operator API/MCP acceptance. Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 66;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a

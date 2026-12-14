@@ -11,7 +11,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -84,6 +84,12 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
           }
         }
         return { changed };
+      }
+      if (/^DELETE FROM unmanaged_prs WHERE pr_key = \?$/.test(sql)) {
+        const store = stores.unmanaged_prs;
+        const before = store?.rows.length ?? 0;
+        if (store) store.rows = store.rows.filter((r) => r.pr_key !== params[0]);
+        return { changed: before - (store?.rows.length ?? 0) };
       }
       throw new Error(`unexpected exec sql: ${sql}`);
     },
@@ -3543,5 +3549,34 @@ test("submitPr: fresh starts re-resolve the SLA; hand-offs/re-enrollments keep t
     await submitPr(data, engine, linked, [], PERSISTED_MAX_ROUNDS, false, "owner/repo#7");
     assertEquals(vars()?.agentSlaTimeout, "PT6H", "a continuation keeps the PR's own explicit budget over the feature's");
     assertEquals(vars()?.agentSlaSource, "explicit");
+  });
+});
+
+// Issue #1223: Adopt reuses submitPr's per-prKey dedupe — adopting the same unmanaged PR twice (two
+// operator clicks, or a click racing the auto-adopt pass) starts EXACTLY one loop, and drops the row.
+test("adoptUnmanagedPr starts exactly one convergence loop and drops the unmanaged row (#1223)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#42";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: { rows: [], key: "pr_key" },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+      unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    let calls = 0;
+    const engine = {
+      createInstance: async () => {
+        const id = ++calls;
+        await new Promise((r) => setTimeout(r, 5));
+        return { processInstanceKey: `PI-${id}` };
+      },
+    } as any;
+    const parsed = { repo: "owner/repo", number: 42, url: "https://github.com/owner/repo/pull/42", prKey: PR_KEY };
+    const results = await Promise.all([adoptUnmanagedPr(data, engine, parsed, undefined), adoptUnmanagedPr(data, engine, parsed, undefined)]);
+    assertEquals(calls, 1, "two adopts of one PR create exactly one convergence instance");
+    assertEquals(results.filter((r: any) => r.alreadyRunning === true).length, 1);
+    assertEquals(stores.unmanaged_prs.rows.length, 0, "the adopted PR leaves the unmanaged list");
   });
 });

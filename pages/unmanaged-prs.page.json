@@ -1,0 +1,220 @@
+{
+  "schemaVersion": "1.0",
+  "title": "Unmanaged PRs",
+  "nodes": [
+    {
+      "type": "nav",
+      "id": "nav",
+      "props": {
+        "variant": "bar",
+        "title": "Nano Workforce",
+        "items": [
+          {
+            "label": "Overview",
+            "page": "overview"
+          },
+          {
+            "label": "Connect over MCP",
+            "page": "mcp"
+          },
+          {
+            "label": "Lineage",
+            "page": "lineage"
+          },
+          {
+            "label": "Convergence",
+            "page": "home"
+          },
+          {
+            "label": "Unmanaged PRs",
+            "page": "unmanaged-prs",
+            "badge": {
+              "source": "app",
+              "table": "unmanaged_prs",
+              "filter": [],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Epics",
+            "page": "epic"
+          },
+          {
+            "label": "Feature",
+            "page": "feature"
+          },
+          {
+            "label": "Delivery Graphs",
+            "page": "delivery-graphs",
+            "badge": {
+              "source": "app",
+              "table": "delivery_graph_proposals",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "staged"
+                }
+              ],
+              "tone": "ok",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Tasks",
+            "page": "tasks",
+            "badge": {
+              "source": "app",
+              "table": "user_tasks",
+              "filter": [],
+              "tone": "danger",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Auto-resolutions",
+            "page": "auto-resolutions",
+            "badge": {
+              "source": "app",
+              "table": "escalation_auto_resolutions__read_model",
+              "filter": [
+                {
+                  "field": "review_state",
+                  "eq": "pending"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Cockpit",
+            "page": "cockpit"
+          },
+          {
+            "label": "Board",
+            "page": "board"
+          },
+          {
+            "label": "Velocity",
+            "page": "velocity"
+          },
+          {
+            "label": "Friction",
+            "page": "friction"
+          },
+          {
+            "label": "Triage",
+            "page": "triage"
+          }
+        ],
+        "sticky": true
+      }
+    },
+    {
+      "type": "text",
+      "id": "title",
+      "props": {
+        "text": "Unmanaged PRs",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "text",
+      "id": "subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Open PRs in the watched repos (NANO_WORKFORCE_WATCHED_REPOS) with no convergence loop here (issue #1223): orphaned \u2014 authored or once tracked by this app but its loop is gone (e.g. lost in an instance move); bot \u2014 Renovate/Dependabot; external \u2014 other authors. Refreshed by the poller's orphan scan every NANO_UNMANAGED_PR_SCAN_INTERVAL (one GitHub list call per repo). Adopt starts a convergence loop with the default merge policy (it never starts a second loop for a PR); NANO_UNMANAGED_PR_AUTO_ADOPT opts a repo into adopting automatically."
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "unmanaged-prs",
+      "props": {
+        "title": "Open PRs without a convergence loop",
+        "rowKey": "pr_key",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "unmanaged_prs",
+          "orderBy": {
+            "field": "pr_created_at",
+            "dir": "asc"
+          }
+        },
+        "columns": [
+          {
+            "field": "title",
+            "template": "{{title}}",
+            "header": "PR",
+            "subtitleField": "pr_key",
+            "truncate": true,
+            "width": "32%",
+            "linkField": "url"
+          },
+          {
+            "field": "classification",
+            "header": "Kind",
+            "badge": true
+          },
+          {
+            "field": "author",
+            "header": "Author"
+          },
+          {
+            "field": "age_days",
+            "header": "Age (days)"
+          },
+          {
+            "field": "ci_state",
+            "header": "CI",
+            "badge": true
+          },
+          {
+            "field": "mergeable",
+            "header": "Mergeable",
+            "badge": true
+          },
+          {
+            "field": "scanned_at",
+            "header": "Scanned",
+            "format": "datetime"
+          }
+        ],
+        "rowActions": [
+          {
+            "label": "Adopt",
+            "confirm": "Start a convergence loop for this PR (default merge policy)?",
+            "action": {
+              "path": "/app/api/actions/adopt-pr",
+              "body": {
+                "pr": "{{row.pr_key}}"
+              }
+            }
+          }
+        ],
+        "detail": {
+          "fields": [
+            {
+              "field": "head_ref",
+              "label": "Head branch"
+            },
+            {
+              "field": "repo",
+              "label": "Repository"
+            },
+            {
+              "field": "draft",
+              "label": "Draft (1 = draft)"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
