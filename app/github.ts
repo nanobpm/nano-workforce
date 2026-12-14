@@ -3630,3 +3630,35 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   const res = await githubJson("POST", `repos/${repo}/issues/${issue}/labels`, token, { labels });
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
 }
+
+/** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
+ * the poller's terminal-but-open reconcile). `null` on ANY failure — the caller decides how to treat
+ * an unknown state (the record-feature guard fails CLOSED to an operator escalation; the poller pass
+ * simply retries next pass). Bounded like {@link fetchIssueBody} so a hung read can't stall `pollOnce`. */
+export async function fetchIssueState(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<"open" | "closed" | null> {
+  const norm = (j: unknown): "open" | "closed" | null => {
+    if (j === null || typeof j !== "object" || !("state" in j) || typeof j.state !== "string") return null;
+    const s = j.state.toLowerCase();
+    return s === "open" || s === "closed" ? s : null;
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "state"], { timeoutMs });
+      return norm(JSON.parse(out));
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return norm(await r.json());
+  } catch {
+    return null;
+  }
+}

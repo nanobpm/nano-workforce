@@ -62,6 +62,7 @@ import {
   ensurePromotionPr,
   fetchBranchHead,
   fetchDefaultBranch,
+  fetchIssueState,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrMeta,
@@ -83,6 +84,7 @@ import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } 
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
+import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
@@ -6534,6 +6536,25 @@ export async function pollOnce(
     await pollPromotion(data, engine, token);
   }
   await pollFeatureDelivery(data, engine, { github });
+  // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
+  if (github) {
+    try {
+      const flagged = await pollUnownedSkippedFeatures({
+        listSkipped: () => featureRuns(data).find({ status: "skipped" }),
+        issueState: (repo, n) => fetchIssueState(repo, n, token),
+        setLabel: async (run, label) => {
+          // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
+          const cur = await featureRuns(data).get(run.feature_key);
+          if (cur?.status !== "skipped" || (cur.process_key ?? null) !== (run.process_key ?? null)) return false;
+          await featureRuns(data).update(run.feature_key, unownedLabelPatch(label, new Date().toISOString()));
+          return true;
+        },
+      });
+      for (const key of flagged) console.warn(`[poller] ${key}: run ended skipped but its issue is still OPEN and unowned (#1243)`);
+    } catch (err) {
+      console.error(`[poller] unowned skipped features: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   if (github) await pollGithubFollowUps(data, engine, token);
   // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
   if (github) await pollUnmanagedPrs(data, engine);
