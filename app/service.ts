@@ -64,6 +64,7 @@ import {
   ensurePromotionPr,
   fetchBranchHead,
   fetchDefaultBranch,
+  fetchIssueState,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrMeta,
@@ -82,12 +83,14 @@ import {
   useGh,
 } from "./github.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
-import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
+import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
+import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -586,6 +589,7 @@ export type TrackedPullRequest = PullRequest & { derived_status: string };
  * `status` — for any terminal-edge classification (delivery/promotion/feature reconciliation), so an
  * out-of-band-terminated PR (whose base row is still `converging`) is correctly seen as `abandoned`.
  * Worker-written terminals (`merged`/`converged`) pass through unchanged. Writes stay on `prs`. */
+const PR_TRACKING_VIEW = trackingTargetFor("pull_requests").view;
 export const prsTracking = (data: DataLayer) =>
   derivedTrackingTable<TrackedPullRequest>(data, "pull_requests", "pr_key");
 const escs = (data: DataLayer) => data.table<Escalation>("escalations", "id");
@@ -1583,6 +1587,25 @@ async function submitPrCritical(
         updated_at: ts,
       });
       reopened = true;
+      // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
+      // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
+      // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
+      // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
+      // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
+      // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
+      // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
+      // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
+      // Any prior landing signal counts — a `merges` audit row, the prior row's `merged` status /
+      // `merged_at`, or a linked feature run still `merged` — so a feature-only false landing is repaired too.
+      // An unknown GitHub read leaves the signals in place for the poller's self-heal (it selects them).
+      const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
+      const landedFeature = await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey, status: "merged" });
+      const priorLanded = existing.status === "merged" || existing.merged_at != null;
+      const revision =
+        landedAudit.length > 0 || landedFeature.length > 0 || priorLanded ? await landedRevision(data, parsed.prKey) : undefined;
+      if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
+        await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
+      }
     } else if (processKey != null) {
       // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
       // #704/#497); publish its `process_key` now that the instance exists.
@@ -4680,6 +4703,19 @@ export function classifyMissingPrError(err: unknown): "not_found" | null {
   return /could not resolve to a pullrequest/i.test(msg) ? "not_found" : null;
 }
 
+/** Pure: classify a state-only PR read through the ONE canonical merge predicate
+ * ({@link isConfirmedMerged}) — shared by both `lookupMissingPr` transports (issue #1222). */
+export function classifyPrLookup(view: { state?: string | null; mergedAt?: string | null }): MissingPrLookup {
+  const state = String(view.state ?? "").toUpperCase();
+  if (isConfirmedMerged(view)) return "merged";
+  // Any partial/contradictory merge signal (MERGED without mergedAt, mergedAt on an OPEN/CLOSED PR) or
+  // an unrecognised state is UNKNOWN — never "merged" (a false landing) nor "open" (a false retraction).
+  if (isAmbiguousMergeSignal(view)) return null;
+  if (state === "CLOSED") return "closed";
+  if (state === "OPEN") return "open";
+  return null;
+}
+
 /** Default GitHub lookup for {@link reconcileMissingPrRows}: a LIGHTWEIGHT state-only read (`state`,
  * `mergedAt`) — never the full `fetchPrState` (rollup enrichment + thread GraphQL), since this runs per
  * missing key per pass. A token-mode 404 counts as `not_found` only when the SAME token can read the
@@ -4691,8 +4727,6 @@ export async function lookupMissingPr(
   token: string,
   timeoutMs: number = MISSING_PR_LOOKUP_TIMEOUT_MS,
 ): Promise<MissingPrLookup> {
-  const settle = (merged: boolean, state: string | undefined): MissingPrLookup =>
-    merged ? "merged" : (state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open";
   try {
     if (await useGh()) {
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -4702,7 +4736,7 @@ export async function lookupMissingPr(
         state?: string;
         mergedAt?: string | null;
       };
-      return settle(j.state === "MERGED" || !!j.mergedAt, j.state);
+      return classifyPrLookup({ state: j.state, mergedAt: j.mergedAt });
     }
     if (!token) return null;
     const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
@@ -4716,7 +4750,9 @@ export async function lookupMissingPr(
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = (await r.json()) as { merged?: boolean; merged_at?: string | null; state?: string };
-    return settle(!!j.merged || !!j.merged_at, j.state);
+    // REST: `merged` true ⇒ normalise to gh's MERGED; `merged` contradicting `state`/`merged_at` → unknown.
+    if (j.merged === true && (j.state ?? "").toLowerCase() !== "closed") return null;
+    return classifyPrLookup({ state: j.merged === true ? "MERGED" : j.state, mergedAt: j.merged_at ?? null });
   } catch (err) {
     return classifyMissingPrError(err);
   }
@@ -5163,6 +5199,55 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
   }
 }
 
+/** The ONE PR-snapshot-guarded feature-delivery write (issue #1222 review), shared by edge (1)'s
+ * `converging` reconcile and the `opened` handoff. The verdict was derived from a PR row PRELOADED at the
+ * top of the pass, so write only while the run is still the status/incarnation we read AND the PR row is
+ * still that snapshot (base status, loop `process_key`, derived status — or still absent), and a
+ * terminal `merged` only while the PR is still recorded landed. A concurrent false-merge repair or
+ * `submitPr` reopen therefore makes a stale verdict a no-op the next pass re-derives. */
+export async function writeFeatureDeliveryGuarded(
+  data: DataLayer,
+  run: { feature_key: string; status: string; pr_key: string | null; process_key?: string | null },
+  status: string,
+  label: string,
+  trackedPr: { pr_key: string; status: string | null; process_key?: string | null; derived_status: string | null } | null,
+): Promise<boolean> {
+  const res = await data.open().exec(
+    `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?
+       AND "pr_key" IS ? AND "process_key" IS ?
+       AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
+            OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))
+       AND ((? IS NULL AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ?))
+            OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."status" IS ? AND p."process_key" IS ?
+              AND EXISTS (SELECT 1 FROM "${PR_TRACKING_VIEW}" v WHERE v."pr_key" = p."pr_key" AND v."derived_status" IS ?)))`,
+    // PR-loop pin (issue #1222 review): the verdict was derived from the PREloaded PR row, so write
+    // only while that row is still the same snapshot (base status + loop `process_key`, or still
+    // absent). A concurrent `submitPr` reopen/re-enroll swaps the row, making a stale verdict
+    // (e.g. `abandoned`) a no-op that the next pass re-derives from the live loop.
+    [
+      status,
+      label,
+      now(),
+      run.feature_key,
+      run.status,
+      run.pr_key,
+      run.process_key ?? null,
+      status,
+      run.pr_key,
+      run.pr_key,
+      trackedPr ? trackedPr.pr_key : null,
+      run.pr_key,
+      run.pr_key,
+      trackedPr ? trackedPr.status : null,
+      trackedPr ? (trackedPr.process_key ?? null) : null,
+      // Derived-verdict pin: a concurrent confirmed `pr.merge` audit can flip the VIEW's
+      // `derived_status` (e.g. `abandoned` → `merged`) without touching base status/process_key.
+      trackedPr ? trackedPr.derived_status : null,
+    ],
+  );
+  return res.changed > 0;
+}
+
 /** Reconcile each in-flight FEATURE run against ENGINE truth (fix: Feature history stuck at
  * `converging`; issue #808: raise-only runs wedge in Active). Two idempotent, best-effort edges over
  * the canonical feature reconciliation — no parallel reconciler:
@@ -5239,7 +5324,7 @@ export async function pollFeatureDelivery(
     if (!run.pr_key) continue;
     try {
       const prStatus = statusByPrKey.get(run.pr_key) ?? null;
-      const trackedPr = prRowByKey.get(run.pr_key) ?? null;
+      let trackedPr = prRowByKey.get(run.pr_key) ?? null;
       // RE-ENROLL a converging run whose PR is not actually live, in EITHER of two shapes (PR #809
       // review):
       //   (a) NO `pull_requests` row (`prStatus === null`) — since `converge-feature` writes
@@ -5289,15 +5374,18 @@ export async function pollFeatureDelivery(
             null,
             typeof run.custom_instructions === "string" ? run.custom_instructions : null,
           );
+          // This pass itself (re-)enrolled the PR loop: re-pin the CAS below to the loop it installed,
+          // so only a CONCURRENT swap (not our own enrollment) voids the write.
+          trackedPr = (await prsTracking(data).get(run.pr_key)) ?? null;
         }
       }
       const { status, label } = deriveFeatureDelivery(prStatus);
       if (run.status !== status || run.delivery_label !== label) {
-        await featureRuns(data).update(run.feature_key, {
-          status,
-          delivery_label: label,
-          updated_at: now(),
-        });
+        // Guarded compare-and-set (issue #1222 review): the PR status was preloaded at the top of the
+        // pass, so a concurrent false-merge repair may have retracted it since. Write only while the run
+        // is still the status we read, still the SAME incarnation (pr_key/process_key, null-safe — a
+        // concurrent `startFeature` replacement must never inherit the old PR's verdict) AND, for a terminal `merged`, while the PR is still recorded landed.
+        await writeFeatureDeliveryGuarded(data, run, status, label, trackedPr);
       }
     } catch (err) {
       console.error(`[poller] feature delivery ${run.feature_key}: ${err}`);
@@ -5370,7 +5458,9 @@ export async function pollFeatureDelivery(
       const prStatus = statusByPrKey.get(run.pr_key) ?? null;
       if (prStatus !== null) {
         const { status, label } = deriveFeatureDelivery(prStatus);
-        await foldCompletedFeatureRun(data, run.feature_key, processKey, status, label, "opened");
+        // Same PR-snapshot-guarded CAS as edge (1) (issue #1222 review): the verdict came from the
+        // preloaded PR row, so a concurrent repair/reopen voids this write instead of going stale.
+        await writeFeatureDeliveryGuarded(data, run, status, label, prRowByKey.get(run.pr_key) ?? null);
         continue;
       }
       // A key the missing-PR reconciler verified ABSENT on GitHub is owned by its grace-period verdict
@@ -6824,9 +6914,38 @@ export async function pollOnce(
   await pollWaitGate(data);
   if (github) {
     await reconcileMissingPrRows(data, token, { engine });
+    // Issue #1222 class guard: a PR recorded `merged` that GitHub reports OPEN is retracted (throttled,
+    // capped per pass). Runs BEFORE pollFeatureDelivery so a feature reset to `converging` re-derives
+    // from the corrected PR row in the same pass. Best-effort — never starves the passes after it; each read
+    // is the deadline-bounded `lookupMissingPr` (a timeout is unknown → row left unchanged).
+    try {
+      const healed = await healFalseMerges(data, (repo, n) => lookupMissingPr(repo, n, token));
+      for (const key of healed) console.log(`[poller] ${key}: recorded merged but OPEN on GitHub -> merge retracted (#1222)`);
+    } catch (err) {
+      console.error(`[poller] false-merge heal: ${err instanceof Error ? err.message : String(err)}`);
+    }
     await pollPromotion(data, engine, token);
   }
   await pollFeatureDelivery(data, engine, { github });
+  // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
+  if (github) {
+    try {
+      const flagged = await pollUnownedSkippedFeatures({
+        listSkipped: () => featureRuns(data).find({ status: "skipped" }),
+        issueState: (repo, n) => fetchIssueState(repo, n, token),
+        setLabel: async (run, label) => {
+          // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
+          const cur = await featureRuns(data).get(run.feature_key);
+          if (cur?.status !== "skipped" || (cur.process_key ?? null) !== (run.process_key ?? null)) return false;
+          await featureRuns(data).update(run.feature_key, unownedLabelPatch(label, new Date().toISOString()));
+          return true;
+        },
+      });
+      for (const key of flagged) console.warn(`[poller] ${key}: run ended skipped but its issue is still OPEN and unowned (#1243)`);
+    } catch (err) {
+      console.error(`[poller] unowned skipped features: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   if (github) await pollGithubFollowUps(data, engine, token);
   // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
   if (github) await pollUnmanagedPrs(data, engine);

@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -1970,4 +1970,17 @@ test("listOpenIssues: returns at most `limit` issues and stops fetching once rea
   assertEquals(big?.length, 150);
   assertEquals(await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 0, "t0ken")), []);
   await assertRejects(() => listOpenIssues("owner/repo", -1, "t0ken"));
+});
+
+test("#1222 review: restMergeView rejects every inconsistent REST merge read (shared by fetchPrState + confirmMergedOnGitHub)", () => {
+  // merged:true on a non-closed PR → unknown, never a confirmation.
+  assertEquals(restMergeView({ merged: true, state: "open", merged_at: "2026-12-01T00:00:00Z" }), null);
+  // merged:true without merged_at → unknown.
+  assertEquals(restMergeView({ merged: true, state: "closed", merged_at: null }), null);
+  // merged_at on an unmerged closed/open PR → unknown.
+  assertEquals(restMergeView({ merged: false, state: "closed", merged_at: "2026-12-01T00:00:00Z" }), null);
+  assertEquals(restMergeView({ merged: false, state: "open", merged_at: "2026-12-01T00:00:00Z" }), null);
+  // Consistent reads pass through.
+  assertEquals(restMergeView({ merged: true, state: "closed", merged_at: "2026-12-01T00:00:00Z" }), { state: "MERGED", mergedAt: "2026-12-01T00:00:00Z" });
+  assertEquals(restMergeView({ merged: false, state: "open", merged_at: null }), { state: "open", mergedAt: null });
 });

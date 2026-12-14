@@ -14,6 +14,10 @@
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
+
+export { isConfirmedMerged };
+
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
@@ -2026,7 +2030,10 @@ export async function fetchPrState(
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
     await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
     const names = failingCheckNames(rollup);
-    const merged = j.state === "MERGED" || !!j.mergedAt;
+    // A partial/contradictory merge signal is an UNKNOWN read, never a closed/open liveness verdict.
+    if (isAmbiguousMergeSignal({ state: j.state ?? null, mergedAt: j.mergedAt ?? null })) return null;
+    // ONE canonical merge predicate (issue #1222): state MERGED AND a mergedAt.
+    const merged = isConfirmedMerged({ state: j.state ?? null, mergedAt: j.mergedAt ?? null });
     // Probe native-queue membership only for the queued-PR reconciliation (block 4) — it is an extra
     // GraphQL round-trip, so every other caller leaves `mergeQueueEntry` null (unprobed).
     const mergeQueueEntry = opts?.withMergeQueue
@@ -2064,13 +2071,16 @@ export async function fetchPrState(
     head?: { sha?: string | null };
     base?: { ref?: string | null };
   };
-  const restMerged = !!j.merged || !!j.merged_at;
+  const restView = restMergeView(j);
+  // REST `merged:true` on a non-closed PR, or a partial/contradictory signal → UNKNOWN (never abandon).
+  if (restView === null) return null;
+  const restMerged = isConfirmedMerged(restView);
   const mergeQueueEntry = opts?.withMergeQueue
     ? await fetchMergeQueueMembership(repo, number, j.base?.ref ?? "", token)
     : null;
   return {
-    // The single-PR GET returns a `merged` boolean (unlike the list endpoint); we also honour
-    // `merged_at` so this mirrors the gh branch's `state === "MERGED" || mergedAt` rule.
+    // The single-PR GET returns a `merged` boolean (unlike the list endpoint); normalised to the gh
+    // shape and judged by the ONE canonical `isConfirmedMerged` (merged AND merged_at).
     merged: restMerged,
     // REST reports a merged PR as `state:"closed"` too, so `merged` disambiguates: a `closed` PR
     // here is genuinely closed WITHOUT merging (e.g. superseded) — the #342 abandon case.
@@ -2138,7 +2148,7 @@ async function countUnresolvedThreads(
  * re-implementing `pre?.merged`/closed checks against drifting field names. */
 export function classifyPrLiveness(pre: PrState | null): "open" | "merged" | "closed" | "unknown" {
   if (!pre) return "unknown";
-  if (pre.merged) return "merged";
+  if (isMergedOnGitHub(pre)) return "merged";
   if (pre.state === "closed") return "closed";
   return "open";
 }
@@ -2704,11 +2714,18 @@ export function isTransientMergeRace(detail: string): boolean {
   );
 }
 
-/** Pure: does a live PR read CONFIRM the PR merged — `state === "MERGED"` AND a non-empty
- * `mergedAt` (issue #1221)? The ONE predicate every terminal-`merged` write gates on. */
-export function isConfirmedMerged(view: { state?: string | null; mergedAt?: string | null } | null): boolean {
-  if (view === null) return false;
-  return String(view.state ?? "").toUpperCase() === "MERGED" && typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
+/** The ONE REST single-PR merge normaliser (issue #1222 review): maps `{merged, merged_at, state}` to
+ * the gh `{state, mergedAt}` shape, or `null` (UNKNOWN) when the read is inconsistent — REST
+ * `merged:true` on a non-closed PR, or a partial/contradictory merge signal. Every REST merge read
+ * (fetchPrState, confirmMergedOnGitHub) goes through it so no caller can confirm what another rejects. */
+export function restMergeView(j: {
+  merged?: boolean;
+  merged_at?: string | null;
+  state?: string;
+}): { state: string; mergedAt: string | null } | null {
+  if (j.merged === true && (j.state ?? "").toLowerCase() !== "closed") return null;
+  const view = { state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null };
+  return isAmbiguousMergeSignal(view) ? null : view;
 }
 
 /** Read whether GitHub confirms the PR merged (`gh pr view --json state,mergedAt`, or the REST pull
@@ -2723,7 +2740,10 @@ export async function confirmMergedOnGitHub(
     if (await useGh()) {
       const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"]);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      return isConfirmedMerged(JSON.parse(out) as { state?: string; mergedAt?: string | null });
+      const v = JSON.parse(out) as { state?: string; mergedAt?: string | null };
+      const view = { state: v.state ?? null, mergedAt: v.mergedAt ?? null };
+      // A partial/contradictory read is UNKNOWN, never a confirmation (same rule as fetchPrState).
+      return isAmbiguousMergeSignal(view) ? null : isConfirmedMerged(view);
     }
     if (!token) return null;
     const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
@@ -2732,7 +2752,8 @@ export async function confirmMergedOnGitHub(
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = (await r.json()) as { merged?: boolean; merged_at?: string | null; state?: string };
-    return isConfirmedMerged({ state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null });
+    const view = restMergeView(j);
+    return view === null ? null : isConfirmedMerged(view);
   } catch {
     return null;
   }
@@ -3689,4 +3710,36 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   if (labels.length === 0) return;
   const res = await githubJson("POST", `repos/${repo}/issues/${issue}/labels`, token, { labels });
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+}
+
+/** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
+ * the poller's terminal-but-open reconcile). `null` on ANY failure — the caller decides how to treat
+ * an unknown state (the record-feature guard fails CLOSED to an operator escalation; the poller pass
+ * simply retries next pass). Bounded like {@link fetchIssueBody} so a hung read can't stall `pollOnce`. */
+export async function fetchIssueState(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<"open" | "closed" | null> {
+  const norm = (j: unknown): "open" | "closed" | null => {
+    if (j === null || typeof j !== "object" || !("state" in j) || typeof j.state !== "string") return null;
+    const s = j.state.toLowerCase();
+    return s === "open" || s === "closed" ? s : null;
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "state"], { timeoutMs });
+      return norm(JSON.parse(out));
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return norm(await r.json());
+  } catch {
+    return null;
+  }
 }

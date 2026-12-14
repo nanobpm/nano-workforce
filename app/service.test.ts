@@ -47,6 +47,13 @@ function memTable(rows: any[], key: string) {
 // an optional ordering token so the fence-ordering test can assert the reset runs AFTER `process_key`.
 function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: string[]) {
   return {
+    // `landedRevision` (issue #1222) snapshots a PR's landed state via raw SELECTs; serve them from the
+    // in-memory stores by table + pr_key (the snapshot is only compared for equality).
+    query: async (sql: string, params: any[] = []) => {
+      const table = /FROM "(\w+)"/.exec(sql)?.[1];
+      if (table === undefined) throw new Error(`unexpected query sql: ${sql}`);
+      return (stores[table]?.rows ?? []).filter((r) => r.pr_key === params[0]);
+    },
     exec: async (sql: string, params: any[] = []) => {
       if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) {
         ops?.push("adjudication-delete");
