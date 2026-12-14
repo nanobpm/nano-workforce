@@ -77,6 +77,23 @@ export async function postEnqueueCommentWithRetry(opts: {
   const now = opts.now ?? Date.now;
   let attempt = 0;
   let firstAttemptAt = "";
+  const budget = (): number => (opts.remainingMs ? opts.remainingMs() : Number.POSITIVE_INFINITY);
+  // Every external call (post, probe, precondition re-check) is raced against the shared deadline, so
+  // a stalled request can never outlive the job lease (review #1240). A timed-out call resolves to
+  // the TIMED_OUT sentinel; the underlying request may still complete, which is why a timed-out POST
+  // is reported `uncertain` (the write-ahead anchor is kept for reconciliation).
+  const TIMED_OUT = Symbol("timed-out");
+  const bounded = async <T>(op: () => Promise<T>): Promise<T | typeof TIMED_OUT> => {
+    const ms = budget();
+    if (!(ms > 0)) return TIMED_OUT;
+    if (!Number.isFinite(ms)) return op();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([op(), new Promise<typeof TIMED_OUT>((r) => (timer = setTimeout(() => r(TIMED_OUT), ms)))]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   const adopt = (landed: { id: number | null; createdAt?: string | null }): EnqueuePostOutcome => ({
     ok: true,
     id: landed.id,
@@ -88,16 +105,29 @@ export async function postEnqueueCommentWithRetry(opts: {
     attempt++;
     const attemptAt = new Date(now()).toISOString();
     if (attempt === 1) firstAttemptAt = attemptAt;
-    let res: EnqueuePostAttempt;
+    let res: EnqueuePostAttempt | typeof TIMED_OUT;
     try {
-      res = await opts.post();
+      res = await bounded(opts.post);
     } catch (error) {
       res = { ok: false, error };
+    }
+    if (res === TIMED_OUT) {
+      return {
+        ok: false,
+        attempts: attempt,
+        reason: "the enqueue post did not complete within the job's remaining time budget; it may have landed",
+        deferred: true,
+        uncertain: true,
+        retryAt: null,
+      };
     }
     if (res.ok) return { ok: true, id: res.id, attempts: attempt, adopted: false, postedAt: attemptAt };
     const failure = classifyGithubError(res.error);
     const reason = enqueueFailureReason(res.error);
-    const probe = async (): Promise<PostedProbe> => opts.findPosted().catch((): PostedProbe => "unknown");
+    const probe = async (): Promise<PostedProbe> => {
+      const r = await bounded(opts.findPosted).catch((): PostedProbe => "unknown");
+      return r === TIMED_OUT ? "unknown" : r;
+    };
     const uncertain = (): EnqueuePostOutcome => ({
       ok: false,
       attempts: attempt,
@@ -143,8 +173,24 @@ export async function postEnqueueCommentWithRetry(opts: {
     if (landed === "unknown") return uncertain();
     if (landed) return adopt(landed);
     if (opts.beforeRetry) {
-      const veto = await opts.beforeRetry().catch((e: unknown) => `precondition re-check failed: ${String(e)}`);
+      const check = opts.beforeRetry;
+      const veto = await bounded(check).catch((e: unknown) => `precondition re-check failed: ${String(e)}`);
+      if (veto === TIMED_OUT) {
+        return { ok: false, attempts: attempt, reason: "precondition re-check did not complete within the job's remaining time budget", aborted: true };
+      }
       if (veto !== null) return { ok: false, attempts: attempt, reason: veto, aborted: true };
+    }
+    // Re-check the shared deadline immediately before the retry POST: the backoff, probe and head
+    // re-check may have consumed it, and a post started past the deadline could outlive the lease.
+    if (!(budget() > 0)) {
+      return {
+        ok: false,
+        attempts: attempt,
+        reason: `${reason} — the job's remaining time budget was exhausted before the retry post; deferring`,
+        deferred: true,
+        uncertain: false,
+        retryAt: failure.retryAt ? failure.retryAt.toISOString() : null,
+      };
     }
   }
 }

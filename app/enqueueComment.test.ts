@@ -213,3 +213,48 @@ test("#1240: a backoff that would outlive the shared job deadline defers instead
   assert.deepEqual(delays, []);
   assert.ok(!out.ok && "deferred" in out && out.uncertain === false && out.retryAt === null);
 });
+
+test("#1240: a stalled POST is bounded by the shared deadline and reported uncertain (anchor kept)", async () => {
+  const out = await postEnqueueCommentWithRetry({
+    post: () => new Promise<EnqueuePostAttempt>(() => {}),
+    findPosted: async () => null,
+    remainingMs: () => 20,
+  });
+  assert.ok(!out.ok && "deferred" in out && out.uncertain === true);
+});
+
+test("#1240: a stalled probe is bounded and treated as unknown, never 'not posted'", async () => {
+  let posts = 0;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 502 Bad Gateway", { status: 502 }) };
+    },
+    findPosted: () => new Promise<null>(() => {}),
+    sleep: async () => {},
+    baseDelayMs: 1,
+    remainingMs: () => 20,
+  });
+  assert.equal(posts, 1);
+  assert.ok(!out.ok && "deferred" in out && out.uncertain === true);
+});
+
+test("#1240: no retry POST starts once the deadline is consumed by backoff/re-check", async () => {
+  let posts = 0;
+  let left = 10_000;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 502 Bad Gateway", { status: 502 }) };
+    },
+    findPosted: async () => null,
+    sleep: async () => {},
+    beforeRetry: async () => {
+      left = 0;
+      return null;
+    },
+    remainingMs: () => left,
+  });
+  assert.equal(posts, 1);
+  assert.ok(!out.ok && "deferred" in out && out.uncertain === false);
+});

@@ -610,7 +610,10 @@ export function makeHandler(deps: {
         // The reservation write can be slow: re-read the head AFTER it and immediately before the
         // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
         // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
-        const headBeforePost = await readHeadSha(repo, prNumber).catch(() => null);
+        const headBeforePost = await boundedRead(
+          () => readHeadSha(repo, prNumber),
+          Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+        ).catch(() => null);
         if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
           await app.data
             .table("merges", "id")
