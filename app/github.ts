@@ -3359,17 +3359,24 @@ export async function listOpenPrs(repo: string, token: string, limit = 200): Pro
     }));
   }
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=${Math.min(limit, 100)}`, {
-    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-  });
-  if (!r.ok) throw await githubHttpErrorFrom(r);
-  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
-  return arr.map((p) => ({
-    number: Number(p.number),
-    url: p.html_url ?? "",
-    headRef: p.head?.ref ?? "",
-    body: p.body ?? "",
-    createdAt: p.created_at ?? "",
-  }));
+  const out: OpenPrSummary[] = [];
+  for (let page = 1; out.length < limit; page++) {
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=100&page=${page}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
+    for (const p of arr) {
+      out.push({
+        number: Number(p.number),
+        url: p.html_url ?? "",
+        headRef: p.head?.ref ?? "",
+        body: p.body ?? "",
+        createdAt: p.created_at ?? "",
+      });
+    }
+    if (arr.length < 100) break;
+  }
+  return out.slice(0, limit);
 }

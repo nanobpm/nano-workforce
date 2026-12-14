@@ -6,7 +6,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isConfirmedMerged, mergePr } from "./github.ts";
+import { isConfirmedMerged, listOpenPrs, mergePr } from "./github.ts";
 
 async function withGhStub<T>(prView: string, fn: () => Promise<T>): Promise<T> {
   const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
@@ -56,4 +56,34 @@ test("#1221 isConfirmedMerged requires BOTH state MERGED and a mergedAt", () => 
   assert.equal(isConfirmedMerged({ state: "OPEN", mergedAt: "2026-12-01T00:00:00Z" }), false);
   assert.equal(isConfirmedMerged({ state: "OPEN", mergedAt: null }), false);
   assert.equal(isConfirmedMerged(null), false);
+});
+
+test("#1224 review: token-transport listOpenPrs paginates past 100 up to the limit", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  const pages: string[] = [];
+  globalThis.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    pages.push(url);
+    const page = Number(new URL(url).searchParams.get("page"));
+    const count = page === 1 ? 100 : page === 2 ? 30 : 0;
+    const arr = Array.from({ length: count }, (_, i) => ({
+      number: (page - 1) * 100 + i + 1,
+      html_url: `https://github.com/o/r/pull/${(page - 1) * 100 + i + 1}`,
+      head: { ref: "x" },
+      body: "",
+      created_at: "",
+    }));
+    return new Response(JSON.stringify(arr), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    assert.equal((await listOpenPrs("o/r", "tok"))?.length, 130);
+    assert.equal(pages.length, 2);
+    assert.equal((await listOpenPrs("o/r", "tok", 50))?.length, 50);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
 });

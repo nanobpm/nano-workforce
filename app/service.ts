@@ -96,7 +96,7 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
-import { pollOrphanPrSweep } from "./orphanPrSweep.ts";
+import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
 import {
   admitPlan,
   capabilityGates,
@@ -6206,6 +6206,7 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
           repo: String(r.repo ?? ""),
         })),
       engine,
+      featureEscalationsOrphanStore(featureEscalations(data)),
       token,
       ESCALATION_SLA_TIMEOUT,
     );

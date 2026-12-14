@@ -76,26 +76,57 @@ export function orphanQuestion(orphans: readonly OrphanPr[]): string {
   );
 }
 
+/** Durable escalation record (PR #1224 review): the dedupe fingerprint must survive restarts, and the
+ * escalation question must be readable by the Tasks inbox enrichment (`pollUserTasks` reads
+ * `feature_escalations` keyed on the subject, which for this untracked instance falls back to its own
+ * `processInstanceKey`). */
+export interface OrphanSweepStore {
+  /** Whether an escalation was already raised for this exact orphan-set fingerprint. */
+  hasFingerprint(fingerprint: string): Promise<boolean>;
+  /** Persist the raised escalation: its fingerprint (dedupe) and its question keyed on the instance. */
+  record(fingerprint: string, processInstanceKey: string, question: string): Promise<void>;
+}
+
+/** The `feature_escalations.feature_key` under which orphan-set fingerprints are recorded (as `job_key`). */
+export const ORPHAN_SWEEP_LEDGER_KEY = "orphan-pr-sweep";
+
+/** The canonical store over the append-only `feature_escalations` log (migration 048). */
+export function featureEscalationsOrphanStore(table: {
+  findOne(where: Record<string, unknown>): Promise<unknown>;
+  insert(row: Record<string, unknown>): Promise<unknown>;
+}): OrphanSweepStore {
+  return {
+    hasFingerprint: async (fp) => Boolean(await table.findOne({ feature_key: ORPHAN_SWEEP_LEDGER_KEY, job_key: fp })),
+    record: async (fp, instanceKey, question) => {
+      const created_at = new Date().toISOString();
+      // The question row the inbox enrichment reads for this escalation instance.
+      await table.insert({ feature_key: instanceKey, question, created_at, job_key: null });
+      // The durable dedupe ledger row (UNIQUE(feature_key, job_key) guards it).
+      await table.insert({ feature_key: ORPHAN_SWEEP_LEDGER_KEY, question: instanceKey, created_at, job_key: fp });
+    },
+  };
+}
+
 export interface OrphanSweepDeps {
   listOpen?: (repo: string, token: string) => Promise<OpenPrSummary[] | null>;
   now?: () => number;
 }
 
 let lastSweepAt = 0;
-let lastFingerprint = "";
 
-/** Test hook: reset the module throttle/dedupe state. */
+/** Test hook: reset the module throttle state. */
 export function resetOrphanSweepState(): void {
   lastSweepAt = 0;
-  lastFingerprint = "";
 }
 
-/** One throttled orphan-PR sweep pass. Returns the orphans found (or `null` when throttled). Raises
- * at most one escalation per distinct orphan set. Best-effort per repo: an unreadable repo is
- * skipped (logged) rather than failing the sweep. */
+/** One throttled orphan-PR sweep pass. Returns the orphans found (or `null` when throttled, or when
+ * any repo was unreadable). Raises at most one escalation per distinct orphan set, deduped durably via
+ * `store`. Fail-closed on partial reads: if ANY repo read fails, nothing is escalated or recorded, so
+ * a transient failure never produces a partial-set escalation. */
 export async function pollOrphanPrSweep(
   readRows: () => Promise<TrackedRow[]>,
   engine: Pick<EngineClient, "createInstance">,
+  store: OrphanSweepStore,
   token: string,
   escalationSlaTimeout: string,
   deps: OrphanSweepDeps = {},
@@ -107,21 +138,25 @@ export async function pollOrphanPrSweep(
   const rows = await readRows();
   const repos = [...new Set(rows.map((r) => r.repo ?? r.pr_key.split("#")[0]).filter((r) => r.includes("/")))].sort();
   const orphans: OrphanPr[] = [];
+  let incomplete = false;
   for (const repo of repos) {
     try {
       const open = await listOpen(repo, token);
-      if (open !== null) orphans.push(...classifyOrphans(repo, open, rows));
+      if (open === null) incomplete = true;
+      else orphans.push(...classifyOrphans(repo, open, rows));
     } catch (err) {
+      incomplete = true;
       console.error(`[poller] orphan-PR sweep ${repo}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  if (incomplete) return null;
   const fingerprint = orphans.map((o) => o.prKey).sort().join(",");
-  if (orphans.length > 0 && fingerprint !== lastFingerprint) {
-    await engine.createInstance({
-      processDefinitionId: ORPHAN_SWEEP_ESCALATION_PROCESS_ID,
-      variables: { question: orphanQuestion(orphans), escalationAssignee: null, escalationSlaTimeout },
-    });
-  }
-  lastFingerprint = fingerprint;
+  if (orphans.length === 0 || (await store.hasFingerprint(fingerprint))) return orphans;
+  const question = orphanQuestion(orphans);
+  const created = await engine.createInstance({
+    processDefinitionId: ORPHAN_SWEEP_ESCALATION_PROCESS_ID,
+    variables: { question, escalationAssignee: null, escalationSlaTimeout },
+  });
+  await store.record(fingerprint, String(created.processInstanceKey), question);
   return orphans;
 }
