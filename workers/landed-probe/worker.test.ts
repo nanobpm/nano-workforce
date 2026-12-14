@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
@@ -100,4 +101,11 @@ test("landed-probe: Mergify 'merged' while GitHub shows unmerged escalates, neve
     { id: 2, login: "mergify[bot]", body: "✅ Merged into main", createdAt: "2026-01-01T00:00:05Z" },
   ];
   assertEquals((await probe("a/b", 1, "", fake(base), merged)).landedVerdict, "waiting");
+});
+
+test("merge-loop #1220: arming a fresh merge attempt resets landedExtensions (evicted re-enqueue gets a full budget)", () => {
+  const xml = readFileSync(new URL("../../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
+  const arm = xml.slice(xml.indexOf('<bpmn:serviceTask id="arm-merge"'));
+  const body = arm.slice(0, arm.indexOf("</bpmn:serviceTask>"));
+  assertEquals(/<zeebe:output source="=0" target="landedExtensions" \/>/.test(body), true);
 });

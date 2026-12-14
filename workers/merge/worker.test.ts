@@ -1142,3 +1142,22 @@ test("pr.merge #1220: a PR a maintainer already queued (no local audit row) gets
     assertEquals(posts.length, 0);
   });
 });
+
+test("pr.merge #1220: a first attempt whose comment lookup is unreadable retries without posting", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        throw new Error("boom");
+      },
+      enqueueConfirm: { timeoutMs: 50, pollMs: 5 },
+    });
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 0);
+  });
+});

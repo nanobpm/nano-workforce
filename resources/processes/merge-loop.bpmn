@@ -186,6 +186,7 @@
           <zeebe:output source="=null" target="pendingChecks" />
           <zeebe:output source="=null" target="mergeFixInstructions" />
           <zeebe:output source="=null" target="mergeRebaseInstructions" />
+          <zeebe:output source="=0" target="landedExtensions" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_deps</bpmn:incoming>

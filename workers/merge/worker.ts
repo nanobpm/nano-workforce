@@ -489,10 +489,14 @@ export function makeHandler(deps: {
           : unscoped !== null && unscoped.kind === "queued"
           ? unscoped
           : { kind: "unknown" };
-      if (priorEnqueue !== undefined && priorComments === null) {
-        // A prior same-head enqueue exists but its replies are unreadable: never re-post blind.
+      if (priorComments === null) {
+        // The comment lookup is unreadable: never post blind — a prior same-head command may be
+        // awaiting its reply, or a maintainer may already have queued the PR (review #1220).
         outcome = "retry";
-        detail = `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`;
+        detail =
+          priorEnqueue !== undefined
+            ? `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`
+            : `could not read the PR comments to check Mergify's queue status; retrying without posting`;
       } else if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
         outcome = "retry";
         detail =
