@@ -62,7 +62,7 @@ function withMergedPr(run: (calls: string[]) => Promise<void>): Promise<void> {
     calls.push(url);
     // Single-PR GET → report the PR as already merged.
     if (/\/pulls\/\d+$/.test(url)) {
-      return Promise.resolve(new Response(JSON.stringify({ merged: true, mergeable_state: "clean" })));
+      return Promise.resolve(new Response(JSON.stringify({ merged: true, merged_at: "2026-12-14T00:00:00Z", mergeable_state: "clean" })));
     }
     return Promise.resolve(new Response("not found", { status: 404 }));
   }) as typeof fetch;
@@ -99,6 +99,21 @@ test("pr.merge short-circuits an already-merged PR without re-running the land p
 
     // Never posts an enqueue comment or issues a merge call (only the read GET happened).
     assertEquals(calls.some((u) => /comments|merge$/.test(u)), false);
+  });
+});
+
+test("pr.merge does NOT write a merged audit when GitHub cannot canonically confirm the merge (#1221)", async () => {
+  await withMergedPr(async () => {
+    const { app, stores } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      confirmMerged: async () => false,
+    });
+    await h({ variables: { prKey: "nanobpm/nano-bpm#723", repo: "nanobpm/nano-bpm", prNumber: 723 } } as any, app).catch(
+      () => undefined,
+    );
+    assertEquals(stores.merges.filter((r) => r.outcome === "merged" && r.method === "already-merged").length, 0);
   });
 });
 

@@ -3331,12 +3331,23 @@ export interface OpenPrSummary {
   createdAt: string;
 }
 
-/** List a repo's OPEN pull requests (head ref + body, for nwf-marker detection) — issue #1221's
- * orphan sweep. Capped at `limit` (newest first). `null` when no transport is usable. Throws on a
- * transport failure so the caller logs and retries next sweep. */
-export async function listOpenPrs(repo: string, token: string, limit = 200): Promise<OpenPrSummary[] | null> {
+/** List EVERY OPEN pull request of a repo (head ref + body, for nwf-marker detection) — issue #1221's
+ * orphan sweep. Paginates through all open PRs on both transports (an old orphan beyond a fixed cap
+ * would otherwise never be examined), bounded by ONE deadline (`timeoutMs`) shared across the gh call
+ * / every REST page, so a stalled read throws into the sweep's incomplete-read guard instead of
+ * wedging the self-scheduling poller. `null` when no transport is usable. Throws on a transport
+ * failure or timeout so the caller logs and retries next sweep. */
+export const LIST_OPEN_PRS_TIMEOUT_MS = 120_000;
+
+export async function listOpenPrs(
+  repo: string,
+  token: string,
+  opts: { timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+): Promise<OpenPrSummary[] | null> {
+  const timeoutMs = opts.timeoutMs ?? LIST_OPEN_PRS_TIMEOUT_MS;
   if (await useGh()) {
-    const out = await runGh([
+    const out = await runGh(
+      [
       "pr",
       "list",
       "--repo",
@@ -3344,10 +3355,13 @@ export async function listOpenPrs(repo: string, token: string, limit = 200): Pro
       "--state",
       "open",
       "--json",
-      "number,url,headRefName,body,createdAt",
-      "--limit",
-      String(limit),
-    ]);
+        "number,url,headRefName,body,createdAt",
+        "--limit",
+        // gh paginates internally up to this; effectively "all open PRs".
+        "100000",
+      ],
+      { timeoutMs },
+    );
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string }[];
     return arr.map((p) => ({
@@ -3360,10 +3374,13 @@ export async function listOpenPrs(repo: string, token: string, limit = 200): Pro
   }
   if (!token) return null;
   const out: OpenPrSummary[] = [];
-  for (let page = 1; out.length < limit; page++) {
-    const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=100&page=${page}`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    });
+  const signal = AbortSignal.timeout(timeoutMs);
+  for (let page = 1; ; page++) {
+    const r = await githubFetch(
+      `https://api.github.com/repos/${repo}/pulls?state=open&per_page=100&page=${page}`,
+      { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" }, signal },
+      opts.fetchImpl,
+    );
     if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
@@ -3378,5 +3395,5 @@ export async function listOpenPrs(repo: string, token: string, limit = 200): Pro
     }
     if (arr.length < 100) break;
   }
-  return out.slice(0, limit);
+  return out;
 }

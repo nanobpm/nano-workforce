@@ -79,7 +79,7 @@ test("#1224 review: the escalation dedupe survives a restart and the question is
   assert.equal(n, 1);
   const q = table.rows.find((r) => r.feature_key === "1");
   assert.match(String(q?.question), /https:\/\/github\.com\/o\/r\/pull\/7/);
-  assert.ok(table.rows.some((r) => r.feature_key === ORPHAN_SWEEP_LEDGER_KEY && r.job_key === "o/r#7"));
+  assert.ok(table.rows.some((r) => r.feature_key === ORPHAN_SWEEP_LEDGER_KEY && String(r.job_key).startsWith("o/r#7@")));
   resetOrphanSweepState(); // simulated restart: in-memory throttle gone, durable ledger remains
   await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps);
   assert.equal(n, 1, "an unchanged orphan set is not re-escalated after a restart");
@@ -104,4 +104,64 @@ test("#1224 review: a failed repo read escalates nothing and records no fingerpr
   }
   assert.equal(created.length, 0);
   assert.equal(table.rows.length, 0);
+});
+
+test("#1224 review: an unresolved orphan set re-arms after the escalation SLA timed out", async () => {
+  resetOrphanSweepState();
+  let n = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++n) }) };
+  const rows = async () => [{ pr_key: "o/r#7", derived_status: "merged", repo: "o/r" }];
+  const store = featureEscalationsOrphanStore(memTable());
+  const day = 24 * 60 * 60 * 1000;
+  let t = 10 * day + 1;
+  const deps = { listOpen: async () => [pr(7)], now: () => t };
+  await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps);
+  assert.equal(n, 1);
+  t += 12 * 60 * 60 * 1000; // still inside the live escalation's SLA
+  resetOrphanSweepState();
+  await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps);
+  assert.equal(n, 1, "no duplicate while the escalation can still be live");
+  t += 2 * day; // the SLA timer has ended the old task
+  resetOrphanSweepState();
+  await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps);
+  assert.equal(n, 2, "the still-unresolved set is surfaced again");
+});
+
+test("#1224 review: a PR linked only via the issue-thread nwf:pr-linked marker is swept", async () => {
+  resetOrphanSweepState();
+  const created: unknown[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = { createInstance: async (a: unknown) => (created.push(a), { processInstanceKey: "1" }) };
+  const human = pr(42, { headRef: "some-branch", body: "no marker" });
+  const got = await pollOrphanPrSweep(async () => [], engine, featureEscalationsOrphanStore(memTable()), "", "PT24H", {
+    listOpen: async () => [human],
+    readLinkedPrKeys: async () => ["o/r#42"],
+    now: () => 1,
+  });
+  assert.deepEqual(got?.map((o) => o.prKey), ["o/r#42"]);
+  assert.equal(created.length, 1);
+});
+
+test("#1224 review: listOpenPrs (token) pages through ALL open PRs and passes one deadline signal", async () => {
+  const { listOpenPrs } = await import("./github.ts");
+  const old = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  const signals = new Set<unknown>();
+  try {
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      signals.add(init?.signal);
+      const page = Number(new URL(String(url)).searchParams.get("page"));
+      const count = page <= 3 ? 100 : 1;
+      const arr = Array.from({ length: count }, (_, i) => ({ number: page * 1000 + i, html_url: "u", head: { ref: "h" } }));
+      return new Response(JSON.stringify(arr));
+    }) as typeof fetch;
+    const got = await listOpenPrs("o/r", "tok", { fetchImpl, timeoutMs: 5000 });
+    assert.equal(got?.length, 301);
+    assert.equal(signals.size, 1);
+    assert.ok([...signals][0] instanceof AbortSignal);
+  } finally {
+    if (old === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = old;
+  }
 });

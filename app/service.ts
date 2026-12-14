@@ -6209,6 +6209,16 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
       featureEscalationsOrphanStore(featureEscalations(data)),
       token,
       ESCALATION_SLA_TIMEOUT,
+      {
+        readLinkedPrKeys: async () =>
+          (
+            await data
+              .open()
+              .query<{ k: string | null }>(
+                `SELECT pr_link_want_pr_key AS k FROM feature_runs WHERE pr_link_want_pr_key IS NOT NULL UNION SELECT pr_linked_pr_key FROM feature_runs WHERE pr_linked_pr_key IS NOT NULL`,
+              )
+          ).map((r) => String(r.k)),
+      },
     );
   } catch (err) {
     console.error(`[poller] orphan-PR sweep: ${err instanceof Error ? err.message : String(err)}`);

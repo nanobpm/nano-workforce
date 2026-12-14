@@ -10,6 +10,7 @@
 // ones worth keeping through the normal convergence door.
 import type { EngineClient } from "@nanobpm/urban";
 import { listOpenPrs, type OpenPrSummary } from "./github.ts";
+import { isoDurationToMs } from "./reviewWait.ts";
 
 /** The shared human-escalation cell (resources/processes/human-escalation.bpmn) the sweep raises. */
 export const ORPHAN_SWEEP_ESCALATION_PROCESS_ID = "human-escalation";
@@ -21,7 +22,9 @@ const NOT_ORPHAN_TERMINALS = new Set(["converged"]);
 const ORPHAN_TERMINALS = new Set(["merged", "abandoned"]);
 
 /** Pure: does an open PR carry an nwf marker (agent comment marker, issue-link marker, or an
- * implement-cell `feat/issue-*` branch)? */
+ * implement-cell `feat/issue-*` branch)? The canonical `nwf:pr-linked` marker lives on the claimed
+ * ISSUE's comment thread, not the PR body — those PRs are matched via the writer's own durable record
+ * (`linkedPrKeys`, from `feature_runs.pr_link_*`) in `classifyOrphans`. */
 export function hasNwfMarker(pr: Pick<OpenPrSummary, "headRef" | "body">): boolean {
   return (
     pr.headRef.startsWith("feat/issue-") ||
@@ -47,12 +50,17 @@ export interface OrphanPr {
 /** Pure: the orphans among `repo`'s open PRs given the tracked rows. An open, nwf-marked PR is an
  * orphan when it has no tracked row, or its row is terminal `merged`/`abandoned` (a loop recorded a
  * terminal outcome yet the PR is still OPEN). A live (non-terminal) or `converged` row owns it. */
-export function classifyOrphans(repo: string, open: readonly OpenPrSummary[], rows: readonly TrackedRow[]): OrphanPr[] {
+export function classifyOrphans(
+  repo: string,
+  open: readonly OpenPrSummary[],
+  rows: readonly TrackedRow[],
+  linkedPrKeys: ReadonlySet<string> = new Set(),
+): OrphanPr[] {
   const byKey = new Map(rows.map((r) => [r.pr_key, r.derived_status]));
   const out: OrphanPr[] = [];
   for (const pr of open) {
-    if (!hasNwfMarker(pr)) continue;
     const prKey = `${repo}#${pr.number}`;
+    if (!hasNwfMarker(pr) && !linkedPrKeys.has(prKey)) continue;
     const status = byKey.get(prKey);
     if (status !== undefined && NOT_ORPHAN_TERMINALS.has(status)) continue;
     if (status !== undefined && !ORPHAN_TERMINALS.has(status)) continue;
@@ -90,6 +98,17 @@ export interface OrphanSweepStore {
 /** The `feature_escalations.feature_key` under which orphan-set fingerprints are recorded (as `job_key`). */
 export const ORPHAN_SWEEP_LEDGER_KEY = "orphan-pr-sweep";
 
+/** The dedupe ledger key for one orphan set in one SLA window. The shared `human-escalation.bpmn`
+ * ends its instance on an interrupting SLA timer, so a permanent fingerprint would suppress an
+ * unchanged, still-unresolved orphan set forever once its only task timed out. Bucketing by the SLA
+ * window re-arms it: `pollOrphanPrSweep` skips when the current OR previous window already holds the
+ * fingerprint, so a re-raise happens at least one full SLA after the last raise (the old task has
+ * timed out) and at most once per window (no duplicate live tasks). */
+export function orphanWindowKeys(fingerprint: string, nowMs: number, slaMs: number): { current: string; previous: string } {
+  const bucket = Math.floor(nowMs / Math.max(1, slaMs));
+  return { current: `${fingerprint}@${bucket}`, previous: `${fingerprint}@${bucket - 1}` };
+}
+
 /** The canonical store over the append-only `feature_escalations` log (migration 048). */
 export function featureEscalationsOrphanStore(table: {
   findOne(where: Record<string, unknown>): Promise<unknown>;
@@ -109,6 +128,9 @@ export function featureEscalationsOrphanStore(table: {
 
 export interface OrphanSweepDeps {
   listOpen?: (repo: string, token: string) => Promise<OpenPrSummary[] | null>;
+  /** PR keys the issue-link writer recorded (`feature_runs.pr_link_*`): nwf-linked PRs whose marker
+   * lives on the issue thread rather than the PR body. */
+  readLinkedPrKeys?: () => Promise<string[]>;
   now?: () => number;
 }
 
@@ -136,27 +158,36 @@ export async function pollOrphanPrSweep(
   lastSweepAt = now;
   const listOpen = deps.listOpen ?? ((repo: string, tok: string) => listOpenPrs(repo, tok));
   const rows = await readRows();
-  const repos = [...new Set(rows.map((r) => r.repo ?? r.pr_key.split("#")[0]).filter((r) => r.includes("/")))].sort();
+  const linked = new Set(deps.readLinkedPrKeys ? await deps.readLinkedPrKeys() : []);
+  const repos = [
+    ...new Set(
+      [...rows.map((r) => r.repo || r.pr_key.split("#")[0]), ...[...linked].map((k) => k.split("#")[0])].filter((r) =>
+        r.includes("/"),
+      ),
+    ),
+  ].sort();
   const orphans: OrphanPr[] = [];
   let incomplete = false;
   for (const repo of repos) {
     try {
       const open = await listOpen(repo, token);
       if (open === null) incomplete = true;
-      else orphans.push(...classifyOrphans(repo, open, rows));
+      else orphans.push(...classifyOrphans(repo, open, rows, linked));
     } catch (err) {
       incomplete = true;
       console.error(`[poller] orphan-PR sweep ${repo}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   if (incomplete) return null;
+  if (orphans.length === 0) return orphans;
   const fingerprint = orphans.map((o) => o.prKey).sort().join(",");
-  if (orphans.length === 0 || (await store.hasFingerprint(fingerprint))) return orphans;
+  const keys = orphanWindowKeys(fingerprint, now, isoDurationToMs(escalationSlaTimeout, "PT24H"));
+  if ((await store.hasFingerprint(keys.current)) || (await store.hasFingerprint(keys.previous))) return orphans;
   const question = orphanQuestion(orphans);
   const created = await engine.createInstance({
     processDefinitionId: ORPHAN_SWEEP_ESCALATION_PROCESS_ID,
     variables: { question, escalationAssignee: null, escalationSlaTimeout },
   });
-  await store.record(fingerprint, String(created.processInstanceKey), question);
+  await store.record(keys.current, String(created.processInstanceKey), question);
   return orphans;
 }

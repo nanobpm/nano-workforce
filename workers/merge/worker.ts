@@ -27,6 +27,7 @@ import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
   classifyPrLiveness,
+  confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
   fetchLatestCopilotReview,
@@ -113,6 +114,8 @@ export function makeHandler(deps: {
   readHeadSha: HeadReader;
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
+  /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
+  confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -124,6 +127,7 @@ export function makeHandler(deps: {
   const { readReview, readHeadSha } = deps;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
+  const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -151,7 +155,11 @@ export function makeHandler(deps: {
   // to the normal path rather than blocking a genuine merge.
   const pre = await fetchPrState(repo, prNumber, token).catch(() => null);
   const liveness = classifyPrLiveness(pre);
-  if (liveness === "merged") {
+  // Verify-before-terminal (issue #1221, PR #1224 review): `fetchPrState`'s `merged` is a weaker OR
+  // predicate, and a `merged` audit row alone makes the read model report terminal success. Only
+  // short-circuit when GitHub canonically confirms the merge (state MERGED + mergedAt); otherwise
+  // fall through to the normal protocol exactly like an unreadable state.
+  if (liveness === "merged" && (await confirmMerged(repo, prNumber, token).catch(() => null)) === true) {
     await recordMergedOnce(app.data, {
       pr_key: prKey,
       method: "already-merged",

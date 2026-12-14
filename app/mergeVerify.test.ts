@@ -58,7 +58,7 @@ test("#1221 isConfirmedMerged requires BOTH state MERGED and a mergedAt", () => 
   assert.equal(isConfirmedMerged(null), false);
 });
 
-test("#1224 review: token-transport listOpenPrs paginates past 100 up to the limit", async () => {
+test("#1224 review: token-transport listOpenPrs paginates past 100 through every open PR", async () => {
   const prevFetch = globalThis.fetch;
   const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
   process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
@@ -80,7 +80,6 @@ test("#1224 review: token-transport listOpenPrs paginates past 100 up to the lim
   try {
     assert.equal((await listOpenPrs("o/r", "tok"))?.length, 130);
     assert.equal(pages.length, 2);
-    assert.equal((await listOpenPrs("o/r", "tok", 50))?.length, 50);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
