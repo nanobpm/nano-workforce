@@ -1,4 +1,4 @@
--- 166_issue_labelling_decisions.sql — issue #896: the durable ledger of the issue-labelling loop.
+-- 167_issue_labelling_decisions.sql — issue #896: the durable ledger of the issue-labelling loop.
 --
 -- One row per triaged issue (`triage_key` = `owner/repo#N`), upserted by the apply/review workers
 -- (app/issueLabelling.ts `recordTriageDecision`). It is both the reviewable record of every decision
