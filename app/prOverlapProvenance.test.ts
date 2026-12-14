@@ -18,7 +18,7 @@ function realDeps() {
   db.exec(`CREATE TABLE IF NOT EXISTS pr_dependencies (
     pr_key TEXT NOT NULL, depends_on_key TEXT NOT NULL, created_at TEXT NOT NULL,
     PRIMARY KEY (pr_key, depends_on_key))`);
-  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/166_pr_overlaps.sql", import.meta.url)), "utf8"));
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/167_pr_overlaps.sql", import.meta.url)), "utf8"));
   const q = {
     async exec(sql: string, params: unknown[] = []) {
       db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
