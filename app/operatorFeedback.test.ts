@@ -394,3 +394,16 @@ test("markers inside an HTML-wrapped blockquote or a multiline inline-code span 
   const closedSpan = markdownProseLines("a `x` b\nnano-assessment: accept abc1234");
   assert(closedSpan.includes("nano-assessment: accept abc1234"));
 });
+
+test("escaped backticks and blank lines inside HTML quoting elements never expose a marker (#1217)", () => {
+  const esc = markdownProseLines("say \\` then `\nnano-assessment: accept 60a2020\n` done");
+  assert(!esc.some((l) => l.includes("nano-assessment")));
+  const pre = markdownProseLines("<div><pre>\n\nnano-assessment: accept 60a2020\n\n</pre></div>\n\nafter");
+  assert(!pre.some((l) => l.includes("nano-assessment")));
+  assert(pre.includes("after"));
+  const bq = markdownProseLines("<div><blockquote>\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>\n\nafter");
+  assert(!bq.some((l) => l.includes("nano-assessment")));
+  assert(bq.includes("after"));
+  const after = markdownProseLines("<div><pre>x</pre></div>\n\nnano-assessment: accept abc1234");
+  assert(after.includes("nano-assessment: accept abc1234"));
+});

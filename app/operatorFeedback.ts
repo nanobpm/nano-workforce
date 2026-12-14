@@ -165,14 +165,40 @@ export function markdownProseLines(body: string): string[] {
   // An open inline-code span (its backtick run) carried across lines of one paragraph: a line that
   // starts inside a multiline `code span` is an example, never a marker (Copilot review of #1217).
   let tickOpen: string | null = null;
+  // Outside a code span a backslash escapes the next character (an escaped backtick opens nothing);
+  // inside a span backslashes are literal (CommonMark) — Copilot review of #1217.
   const scanTicks = (text: string): void => {
-    for (const run of text.match(/`+/g) ?? []) {
+    let i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\" && tickOpen === null) {
+        i += 2;
+        continue;
+      }
+      if (c !== "`") {
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < text.length && text[j] === "`") j++;
+      const run = text.slice(i, j);
       if (tickOpen === null) tickOpen = run;
       else if (run.length === tickOpen.length) tickOpen = null;
+      i = j;
     }
   };
+  // Open quoting/preformatted elements inside a type-6 HTML block: their content stays an example
+  // across blank lines, independent of the HTML block's blank-line end (Copilot review of #1217).
+  let quoteDepth = 0;
+  const quoteDelta = (text: string): number =>
+    (text.match(/<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/gi) ?? []).length -
+    (text.match(/<\/(blockquote|pre|textarea|script|style|code|q)\s*>/gi) ?? []).length;
   for (const l of body.split(/\r?\n/)) {
     if (inHtmlBlock) {
+      if (quoteDepth > 0) {
+        quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
+        continue;
+      }
       if (l.trim() === "") {
         inHtmlBlock = false;
         htmlQuoting = false;
@@ -180,6 +206,7 @@ export function markdownProseLines(body: string): string[] {
         continue;
       }
       if (QUOTING_TAG.test(l)) htmlQuoting = true;
+      quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
       if (!htmlQuoting) out.push(l);
       continue;
     }
@@ -230,6 +257,7 @@ export function markdownProseLines(body: string): string[] {
     if (new RegExp(`^ {0,3}</?(${HTML_BLOCK_TAGS})(?=[\\s/>]|$)`, "i").test(l)) {
       inHtmlBlock = true;
       htmlQuoting = QUOTING_TAG.test(l);
+      quoteDepth = Math.max(0, quoteDelta(l));
       tickOpen = null;
       if (!htmlQuoting) out.push(l);
       continue;
