@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findPostedCommand, postEnqueueCommentWithRetry, type EnqueuePostAttempt } from "./enqueueComment.ts";
+import { findPostedCommand, isExactCommand, postEnqueueCommentWithRetry, type EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError } from "./githubTransient.ts";
 
 const noSleep = async () => {};
@@ -68,7 +68,8 @@ test("#1239: findPostedCommand matches only the command posted since the attempt
   const at = "2026-12-14T12:00:00Z";
   assert.equal(findPostedCommand([{ id: 1, body: "@mergifyio queue", createdAt: "2026-12-14T11:00:00Z" }], "@mergifyio queue", at), null);
   assert.deepEqual(findPostedCommand([{ id: 2, body: "@mergifyio queue\n\n<!-- x -->", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), { id: 2 });
-  assert.equal(findPostedCommand(null, "@mergifyio queue", at), null);
+  assert.equal(findPostedCommand(null, "@mergifyio queue", at), "unknown");
+  assert.equal(findPostedCommand([{ id: 3, body: "@mergifyio queueing is broken", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), null);
 });
 
 test("#1239: a retry is vetoed (nothing reposted) when beforeRetry reports the head moved", async () => {
@@ -102,4 +103,61 @@ test("#1239: a throwing beforeRetry aborts (fail closed) rather than reposting",
   assert.equal(posts, 1);
   assert.equal(out.ok, false);
   if (!out.ok) assert.equal(out.aborted, true);
+});
+
+test("#1239: a retry-after beyond the wait budget defers instead of posting early", async () => {
+  let posts = 0;
+  const delays: number[] = [];
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 403: secondary rate limit", { status: 403, retryAt: new Date(1_000 + 120_000) }) };
+    },
+    findPosted: async () => null,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    now: () => 1_000,
+    maxDelayMs: 60_000,
+  });
+  assert.equal(posts, 1);
+  assert.deepEqual(delays, []);
+  assert.ok(!out.ok && "deferred" in out && out.uncertain === false);
+});
+
+for (const [name, findPosted] of [
+  ["unreadable", async () => "unknown" as const],
+  ["throwing", async () => {
+    throw new Error("boom");
+  }],
+] as const) {
+  test(`#1239: a ${name} comments lookup never reposts (uncertain defer)`, async () => {
+    let posts = 0;
+    const out = await postEnqueueCommentWithRetry({
+      post: async () => {
+        posts++;
+        return { ok: false, error: new GithubReadError("github 502: bad gateway", { status: 502 }) };
+      },
+      findPosted,
+      sleep: async () => undefined,
+    });
+    assert.equal(posts, 1);
+    assert.ok(!out.ok && "deferred" in out && out.uncertain === true);
+  });
+  test(`#1239: a ${name} lookup on the final attempt is uncertain, not failed`, async () => {
+    const out = await postEnqueueCommentWithRetry({
+      post: async () => ({ ok: false, error: new GithubReadError("github 502: bad gateway", { status: 502 }) }),
+      findPosted,
+      maxAttempts: 1,
+      sleep: async () => undefined,
+    });
+    assert.ok(!out.ok && "deferred" in out && out.uncertain === true);
+  });
+}
+
+test("#1239: isExactCommand allows only trailing HTML markers", () => {
+  assert.equal(isExactCommand("@mergifyio queue", "@mergifyio queue"), true);
+  assert.equal(isExactCommand("@mergifyio queue\n<!-- a -->\n<!-- b -->\n", "@mergifyio queue"), true);
+  assert.equal(isExactCommand("@mergifyio queueing is broken", "@mergifyio queue"), false);
+  assert.equal(isExactCommand("@mergifyio queue now <!-- a -->", "@mergifyio queue"), false);
 });

@@ -16,7 +16,16 @@ export type EnqueuePostOutcome =
   | { ok: true; id: number | null; attempts: number; adopted: boolean }
   | { ok: false; attempts: number; reason: string; failure: GithubFailure; aborted?: false }
   /** `beforeRetry` vetoed a retry (e.g. the PR head moved during backoff): nothing more was posted. */
-  | { ok: false; attempts: number; reason: string; aborted: true };
+  | { ok: false; attempts: number; reason: string; aborted: true }
+  /** Not retried in-job and NOT known to have failed: either GitHub's advertised retry deadline exceeds
+   * the in-job wait budget (posting earlier would ignore it), or the post may have landed but the
+   * comments lookup could not be read. `uncertain` = the command may be on the PR — keep the write-ahead
+   * anchor for reconciliation and never repost blindly. */
+  | { ok: false; attempts: number; reason: string; deferred: true; uncertain: boolean };
+
+/** `findPosted` answer: the landed comment, `null` (lookup read OK, no match), or `"unknown"` (the
+ * lookup itself failed — NOT evidence the post is absent). */
+export type PostedProbe = { id: number | null } | null | "unknown";
 
 export const ENQUEUE_POST_MAX_ATTEMPTS = 4;
 export const ENQUEUE_POST_BASE_DELAY_MS = 2_000;
@@ -34,16 +43,20 @@ export function enqueueFailureReason(err: unknown): string {
 
 /** Backoff before retry `attempt` (1-based count of failures so far): an advertised `retry-after` /
  * reset wins, else exponential; clamped so an in-job retry stays bounded. */
-export function enqueueRetryDelayMs(f: GithubFailure, attempt: number, now: number, baseMs: number, maxMs: number): number {
-  const ms = f.retryAt !== null ? f.retryAt.getTime() - now : baseMs * 2 ** Math.max(0, attempt - 1);
-  return Math.min(maxMs, Math.max(0, ms));
+export function enqueueRetryDelayMs(f: GithubFailure, attempt: number, now: number, baseMs: number, maxMs: number): number | null {
+  // An advertised deadline is never shortened: beyond the budget → null (defer, don't post early).
+  if (f.retryAt !== null) {
+    const ms = Math.max(0, f.retryAt.getTime() - now);
+    return ms > maxMs ? null : ms;
+  }
+  return Math.min(maxMs, Math.max(0, baseMs * 2 ** Math.max(0, attempt - 1)));
 }
 
 export async function postEnqueueCommentWithRetry(opts: {
   post: () => Promise<EnqueuePostAttempt>;
   /** Did a previous (failed/timed-out) attempt actually land? Returns the comment id, or null. A
-   * probe failure is treated as "not found" (the retry then proceeds). */
-  findPosted: () => Promise<{ id: number | null } | null>;
+   * probe failure (`"unknown"` or a throw) is NOT "not found": the helper defers without reposting. */
+  findPosted: () => Promise<PostedProbe>;
   /** Re-validate preconditions before each RETRY post (not the first): return null to proceed, or a
    * reason to abort without posting (e.g. the PR head moved during the backoff). A throw aborts too. */
   beforeRetry?: () => Promise<string | null>;
@@ -68,10 +81,19 @@ export async function postEnqueueCommentWithRetry(opts: {
     if (res.ok) return { ok: true, id: res.id, attempts: attempt, adopted: false };
     const failure = classifyGithubError(res.error);
     const reason = enqueueFailureReason(res.error);
+    const probe = async (): Promise<PostedProbe> => opts.findPosted().catch((): PostedProbe => "unknown");
+    const uncertain = (): EnqueuePostOutcome => ({
+      ok: false,
+      attempts: attempt,
+      reason: `${reason} — and the PR comments could not be read to check whether the post landed`,
+      deferred: true,
+      uncertain: true,
+    });
     if (!failure.transient || attempt >= max) {
       // Even on the last/permanent failure a timed-out post may have landed: adopt it rather than block.
       if (failure.transient) {
-        const landed = await opts.findPosted().catch(() => null);
+        const landed = await probe();
+        if (landed === "unknown") return uncertain();
         if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
       }
       return {
@@ -81,8 +103,23 @@ export async function postEnqueueCommentWithRetry(opts: {
         failure,
       };
     }
-    await sleep(enqueueRetryDelayMs(failure, attempt, now(), opts.baseDelayMs ?? ENQUEUE_POST_BASE_DELAY_MS, opts.maxDelayMs ?? ENQUEUE_POST_MAX_DELAY_MS));
-    const landed = await opts.findPosted().catch(() => null);
+    const maxDelay = opts.maxDelayMs ?? ENQUEUE_POST_MAX_DELAY_MS;
+    const delay = enqueueRetryDelayMs(failure, attempt, now(), opts.baseDelayMs ?? ENQUEUE_POST_BASE_DELAY_MS, maxDelay);
+    if (delay === null) {
+      const landed = await probe();
+      if (landed === "unknown") return uncertain();
+      if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
+      return {
+        ok: false,
+        attempts: attempt,
+        reason: `${reason} — GitHub's retry deadline exceeds the in-job wait budget (${maxDelay} ms); deferring`,
+        deferred: true,
+        uncertain: false,
+      };
+    }
+    await sleep(delay);
+    const landed = await probe();
+    if (landed === "unknown") return uncertain();
     if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
     if (opts.beforeRetry) {
       const veto = await opts.beforeRetry().catch((e: unknown) => `precondition re-check failed: ${String(e)}`);
@@ -91,18 +128,26 @@ export async function postEnqueueCommentWithRetry(opts: {
   }
 }
 
-/** Find `command` posted at/after `postedAt` (a 5 s clock-skew allowance) among PR comments. */
+/** The complete command, optionally followed only by whitespace and HTML comments (attribution markers). */
+export function isExactCommand(body: string, command: string): boolean {
+  const b = body.trim();
+  const want = command.trim();
+  if (want === "" || !b.startsWith(want)) return false;
+  return /^(?:\s*<!--[\s\S]*?-->)*\s*$/.test(b.slice(want.length));
+}
+
+/** Find `command` posted at/after `postedAt` (a 5 s clock-skew allowance) among PR comments.
+ * `null` comments (an unreadable lookup) → `"unknown"`, never "not posted". */
 export function findPostedCommand(
   comments: ReadonlyArray<{ id: number; body: string; createdAt: string }> | null,
   command: string,
   postedAt: string,
-): { id: number | null } | null {
-  if (!comments) return null;
+): PostedProbe {
+  if (!comments) return "unknown";
   const since = Date.parse(postedAt) - 5_000;
-  const want = command.trim();
   const hit = comments.find((c) => {
     const at = Date.parse(c.createdAt);
-    return Number.isFinite(at) && at >= since && c.body.trim().startsWith(want);
+    return Number.isFinite(at) && at >= since && isExactCommand(c.body, command);
   });
   return hit ? { id: Number.isSafeInteger(hit.id) && hit.id > 0 ? hit.id : null } : null;
 }

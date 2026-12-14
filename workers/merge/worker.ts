@@ -628,7 +628,21 @@ export function makeHandler(deps: {
               .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
               .catch(() => undefined);
           }
-          if (!postOutcome.ok && postOutcome.aborted === true) {
+          if (!postOutcome.ok && "deferred" in postOutcome) {
+            // Not a known failure: defer to a later pass. An UNCERTAIN post keeps its write-ahead row
+            // (`enqueue-posted`) as the anchor so reconciliation finds it instead of a blind repost.
+            if (!postOutcome.uncertain) {
+              await app.data
+                .table("merges", "id")
+                .update(Number(enqueueRowId), {
+                  outcome: "enqueue-abandoned",
+                  detail: `not retried yet: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
+                })
+                .catch(() => undefined);
+            }
+            outcome = "retry";
+            detail = `${postOutcome.reason}; re-verifying before enqueue`;
+          } else if (!postOutcome.ok && postOutcome.aborted === true) {
             await app.data
               .table("merges", "id")
               .update(Number(enqueueRowId), {
