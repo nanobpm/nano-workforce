@@ -36,12 +36,17 @@ test("every shipped skill has frontmatter whose name matches its directory", () 
 test("the HTTP operator skill bootstraps onto the live guide and keeps the guide's gaps", () => {
   const md = readFileSync(join(SKILLS, "nano-workforce-http", "SKILL.md"), "utf8");
   assert(md.includes('"$BASE/agent"'), "fetches the live operator guide");
-  assert(md.includes("--netrc-file"), "covers Basic-Auth front doors");
+  assert(md.includes('--netrc-file "$NANO_WORKFORCE_NETRC"'), "netrc path stays one argument");
+  assert(!/C="\$C /.test(md), "no string-built curl command (loses argument boundaries)");
+  assert(md.includes("omits feature and plan root"), "/status coverage stated accurately");
+  assert(md.includes("convergeOnly"), "active PR loop control documented");
+  assert(!/"autoResolveEscalations":true/.test(md), "no engine-only PUT of the durable escalation flag");
+  assert(md.includes("only while the run is active"), "idempotency boundary stated");
   assert(md.includes("x-hook-secret"), "covers the shared-secret guard");
   assert(md.includes("$BASE/actions/cancel"), "cancels through the documented /app/api door");
   assert(!md.includes("${BASE%/api}/actions/cancel"), "no stale outside-/app/api cancel route");
   assert(md.includes('ENGINE="${BASE%%/console/*}"'), "defines $ENGINE explicitly");
   assert(md.includes('"$BASE/agent/skill"'), "defers routes to the canonical served skill");
-  assert(md.includes("/v2/element-instances/<processKey>/variables"), "changes settings in place");
+  assert(md.includes("/v2/element-instances/<featureProcessKey>/variables"), "changes settings in place");
   assert(!/mcp/i.test(frontmatter(md).description.replace(/no MCP|MCP gateway/gi, "")), "HTTP only");
 });

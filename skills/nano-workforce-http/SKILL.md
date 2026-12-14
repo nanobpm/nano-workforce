@@ -30,14 +30,18 @@ are about to drive. If several answer, ask the user which to use.
 
 ## 2. Authenticate
 
-Use one `curl` prefix for every request. Call it `$C`:
+Use one `curl` wrapper for every request. Call it `C`. It is a shell function, not a string,
+so a netrc path or secret containing spaces stays one argument:
 
 ```bash
-C="curl -sS --max-time 30"
-# Instance behind HTTP Basic Auth (e.g. a Tailscale/Caddy front door): use a netrc file.
-[ -n "$NANO_WORKFORCE_NETRC" ] && C="$C --netrc-file $NANO_WORKFORCE_NETRC"
-# Instance guarded by a shared secret: send it on reads AND mutations.
-[ -n "$NANO_PR_WEBHOOK_SECRET" ] && C="$C -H x-hook-secret:$NANO_PR_WEBHOOK_SECRET"
+C() {
+  local a=(-sS --max-time 30)
+  # Instance behind HTTP Basic Auth (e.g. a Tailscale/Caddy front door): use a netrc file.
+  [ -n "$NANO_WORKFORCE_NETRC" ] && a+=(--netrc-file "$NANO_WORKFORCE_NETRC")
+  # Instance guarded by a shared secret: send it on reads AND mutations.
+  [ -n "$NANO_PR_WEBHOOK_SECRET" ] && a+=(-H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET")
+  curl "${a[@]}" "$@"
+}
 ```
 
 Never print, echo or save credentials or the netrc file. A `401` means the auth is missing
@@ -48,14 +52,17 @@ or wrong. Ask the user; don't guess.
 Fetch the guide at the start of every session and read all of it:
 
 ```bash
-$C "$BASE/agent" | jq -r .instructions > /tmp/nwf-guide.md
-$C "$BASE/agent/skill"        # canonical served skill: routes + payloads
-$C "$BASE/version" | jq '{version, uptimeSeconds}'
-$C "$BASE/status"  | jq        # everything in flight + open escalations
-$C "$BASE/escalations" | jq    # every open escalation with full context
+C "$BASE/agent" | jq -r .instructions > /tmp/nwf-guide.md
+C "$BASE/agent/skill"        # canonical served skill: routes + payloads
+C "$BASE/version" | jq '{version, uptimeSeconds}'
+C "$BASE/status"  | jq        # active PRs + delivery runs (NOT feature/plan roots)
+C "$BASE/escalations" | jq    # every open escalation with full context
 ```
 
-Check `/status` before you submit anything or try to unstick anything.
+Check `/status` before you submit anything or try to unstick anything. It lists active PRs
+and delivery runs only; it omits feature and plan root instances. Before treating a feature or
+plan as inactive, search the engine for its instance by `featureKey` / `planKey` (the
+variable search below, filtered on `{"name":"featureKey","value":"\"<key>\""}`).
 
 ## 4. Routes come from the live guide
 
@@ -74,24 +81,30 @@ stay consistent.
 
   ```bash
   ENGINE="${BASE%%/console/*}"; ENGINE="${ENGINE%/app/api}"   # origin only, no /v2
-  $C -X POST "$ENGINE/v2/variables/search" -H content-type:application/json \
+  C -X POST "$ENGINE/v2/variables/search" -H content-type:application/json \
     -d '{"filter":{"processInstanceKey":"<key>"}}'
   ```
-- **Change a running job's settings in place. Do not cancel and resubmit.** Settings like
-  `autoMerge`, `autoResolveEscalations`, `converge` and `maxRounds` are engine variables on
-  the job's process instance:
+- **Change a running job's settings in place. Do not cancel and resubmit.** Some settings
+  are engine variables on the job's process instance, and which one matters depends on the
+  stage. For a feature **before its PR handoff**, `autoMerge` on the feature instance is read
+  when the PR loop is seeded:
 
   ```bash
-  $C -X PUT "$ENGINE/v2/element-instances/<processKey>/variables" \
+  C -X PUT "$ENGINE/v2/element-instances/<featureProcessKey>/variables" \
     -H content-type:application/json \
-    -d '{"variables":{"autoMerge":true,"autoResolveEscalations":true},"local":false}'   # 204
+    -d '{"variables":{"autoMerge":true},"local":false}'   # 204
   ```
 
-  Check the result with the variable search above. `/status` may not show the change (for
-  example `autoMerge: null`), so trust the engine variables.
-- **Submitting is idempotent** on the PR, feature or plan key. Re-POSTing refreshes the
-  existing job instead of starting a duplicate, and an `alreadyRunning: true` response is not
-  an error. To change a running job's settings, use the variables, not a re-POST.
+  An **active PR convergence loop** no longer reads `autoMerge`; set `convergeOnly` on the
+  convergence-loop instance instead. `autoResolveEscalations` is **not** an engine-only
+  setting: the escalation steward reads the durable `auto_resolve_escalations` flag on the
+  app's row, so a variable PUT changes nothing; use the app route from the live guide.
+  Check the result with the variable search above; a `204` alone does not prove the setting
+  took effect.
+- **Submitting is idempotent only while the run is active** on the PR, feature or plan key:
+  re-POSTing then refreshes the existing job, and `alreadyRunning: true` is not an error. A
+  completed or cancelled feature/plan is deliberately re-admitted, so re-POSTing it dispatches
+  new work. To change a running job's settings, use the variables, not a re-POST.
 
 ## Principles
 
