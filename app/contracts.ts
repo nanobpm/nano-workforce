@@ -273,6 +273,28 @@ export const ENV_CONTRACTS = {
       "Minimum age (ms) an open escalation must reach before the steward considers it, so a human already answering wins (issue #889).",
     default: "300000",
   },
+  NANO_ISSUE_LABELLING: {
+    category: "env",
+    name: "NANO_ISSUE_LABELLING",
+    owner: "app/issueLabelling.ts",
+    semantics:
+      "Issue-triage master switch (issue #896): `on`/`1`/`true`/`yes` enables the daily `issue-labelling` tick; anything else (or unset) makes each timer-started instance a no-op. OFF by default.",
+    default: "off",
+  },
+  NANO_ISSUE_LABELLING_REPOS: {
+    category: "env",
+    name: "NANO_ISSUE_LABELLING_REPOS",
+    owner: "app/issueLabelling.ts",
+    semantics:
+      "Comma-separated `owner/repo` list the issue-labelling tick scans for unlabelled open issues (issue #896). Empty → nothing is triaged.",
+  },
+  NANO_ISSUE_LABELLING_MAX_ISSUES: {
+    category: "env",
+    name: "NANO_ISSUE_LABELLING_MAX_ISSUES",
+    owner: "app/issueLabelling.ts",
+    semantics: "Maximum untriaged issues collected per repo per issue-labelling tick (issue #896), bounding agent work and label writes.",
+    default: "20",
+  },
   NANO_PR_REVIEW_NUDGE_MINUTES: {
     category: "env",
     name: "NANO_PR_REVIEW_NUDGE_MINUTES",
@@ -764,6 +786,14 @@ export const TYPE_CONTRACTS = {
     semantics:
       "One entry of the OPTIONAL `friction` array in the canonical agent result every `senior:*` job writes to `AGENT_RESULT_FILE` / `report_outcome` (issue #1101): `{ what, turnsLost?, surface, suggestedFix?, targetRepo? }`, `surface` one of `FIX_SURFACES`. One shape for every job type (no per-job variant). Validated + redacted by `parseFrictionNotes`, captured from the propagated `friction` process variable by `captureFrictionFromJob` (the record worker after each agent task; idempotent by hash(processInstanceKey, note)) into `friction_self_reports`, and read by the collector as the `self_reported` signal kind. The prompt paragraph asking for it is the ONE `FRICTION_NOTES_PROMPT` in app/frictionNotes.ts.",
     module: "app/friction.ts",
+  },
+  IssueLabellingProposal: {
+    category: "type",
+    name: "IssueLabellingProposal",
+    owner: "app/issueLabelling.ts",
+    semantics:
+      "One agent-proposed classification of a GitHub issue (issue #896): `{ repo, issue, labels[], confidence (0..1), rationale, duplicateOf? }`. The issue-labelling agent returns these as DATA; the host validates (label allowlist, deny-list, cap, confidence threshold, claim fence) before any write. The planned pre-plan classifier gate (#242) must reuse this shape rather than invent a second issue-classification verdict.",
+    module: "app/issueLabelling.ts",
   },
   PermissionPolicy: {
     category: "type",

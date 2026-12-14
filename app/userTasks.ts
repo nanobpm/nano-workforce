@@ -22,6 +22,7 @@ import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, type FeatureEscalationRow } from "./feature.ts";
 import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
+import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import type { UserTaskSubjectType } from "./subjectTypes.ts";
@@ -258,6 +259,7 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [FRICTION_SUMMARY_ELEMENT]: "Friction summary",
   // Human review of an issue-triage before-video (issue #1157): approve posts it, reject re-records.
   [TRIAGE_REVIEW_ELEMENT]: "Triage video review",
+  [ISSUE_LABELLING_REVIEW_ELEMENT]: "Issue label review",
 };
 
 /** The Tasks-inbox label for an open user-task `elementId`, or `undefined` when the element is not a
