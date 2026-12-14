@@ -1,3 +1,9 @@
+## [0.252.3](https://github.com/nanobpm/nano-workforce/compare/v0.252.2...v0.252.3) (2026-12-14)
+
+### Bug Fixes
+
+* **feature:** escalate a skipped run whose issue is still open ([#1245](https://github.com/nanobpm/nano-workforce/issues/1245)) ([6f8ce0f](https://github.com/nanobpm/nano-workforce/commit/6f8ce0f2295a79eab6789ebe898d4b642bc60bc3)), closes [#1243](https://github.com/nanobpm/nano-workforce/issues/1243)
+
 ## [0.252.2](https://github.com/nanobpm/nano-workforce/compare/v0.252.1...v0.252.2) (2026-12-14)
 
 ### Bug Fixes
