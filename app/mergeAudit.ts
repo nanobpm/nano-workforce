@@ -10,6 +10,7 @@
 //     when it differs from the PR's newest row, so an identical re-park doesn't append a duplicate.
 import type { DataLayer } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
+import { recordMergeVerified } from "./mergedTruth.ts";
 
 export interface MergeAuditRow {
   pr_key: string;
@@ -19,8 +20,11 @@ export interface MergeAuditRow {
   at: string;
 }
 
-/** Record the terminal `merged` row at most once per PR. Returns true when a row was written. */
+/** Record the terminal `merged` row at most once per PR. Returns true when a row was written. Callers
+ * invoke it only on a GitHub-CONFIRMED merge, so it ALSO persists the durable verification first —
+ * even when the audit write below is a no-op (issue #1222) — fencing out a stale OPEN repair. */
 export async function recordMergedOnce(data: DataLayer, row: Omit<MergeAuditRow, "outcome">): Promise<boolean> {
+  await recordMergeVerified(data, row.pr_key, row.at);
   const merges = data.table("merges", "id");
   if ((await merges.findOne({ pr_key: row.pr_key, outcome: "merged" })) != null) return false;
   try {

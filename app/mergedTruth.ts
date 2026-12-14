@@ -16,6 +16,7 @@
 // a row that was recorded `merged` while GitHub says the PR is still open — used by the reopen of a
 // fresh loop (submitPr) and the poller's self-heal pass ({@link healFalseMerges}).
 import type { DataLayer } from "@nanobpm/urban";
+import { isUniqueConstraintFence } from "./dbFence.ts";
 import type { PrState } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 
@@ -25,6 +26,29 @@ import { parsePr } from "./prParse.ts";
 export function isConfirmedMerged(view: { state?: string | null; mergedAt?: string | null } | null): boolean {
   if (view === null) return false;
   return String(view.state ?? "").toUpperCase() === "MERGED" && typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
+}
+
+/** Pure: is a live PR read's merge signal PARTIAL or CONTRADICTORY — a MERGED state without a
+ * `mergedAt`, or a `mergedAt` on a non-MERGED PR? Such a read is neither a confirmed merge nor a
+ * trustworthy open/closed verdict, so every transport must report it UNKNOWN (issue #1222). */
+export function isAmbiguousMergeSignal(view: { state?: string | null; mergedAt?: string | null }): boolean {
+  const state = String(view.state ?? "").toUpperCase();
+  const hasMergedAt = typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
+  return !isConfirmedMerged(view) && (state === "MERGED" || hasMergedAt);
+}
+
+/** Durably record that GitHub CONFIRMED this PR merged. Every confirmed-merge writer calls it (even
+ * when its own audit write is a no-op), so a racing stale OPEN repair ({@link retractFalseMerge})
+ * always sees the confirmation and aborts. Idempotent. */
+export async function recordMergeVerified(data: DataLayer, prKey: string, at: string = new Date().toISOString()): Promise<void> {
+  const verifications = data.table("pr_merge_verifications", "pr_key");
+  if ((await verifications.findOne({ pr_key: prKey })) != null) return;
+  try {
+    await verifications.insert({ pr_key: prKey, verified_at: at });
+  } catch (err) {
+    // A concurrent confirmer won the race (PRIMARY KEY fence) — the verification exists either way.
+    if (!isUniqueConstraintFence(err)) throw err;
+  }
 }
 
 /** THE predicate: GitHub reports this PR as merged. `null` (unreadable) is never merged. */
@@ -79,6 +103,12 @@ export async function retractFalseMerge(
     changed += (
       await q.exec(`UPDATE "pull_requests" SET "merged_at" = NULL, "updated_at" = ? WHERE "pr_key" = ? AND "merged_at" IS NOT NULL`, [ts, prKey])
     ).changed;
+    // ANY retracted landing signal (an audit-only or `merged_at`-only landing on a `merging`/`converging`
+    // base status included) invalidates the operator's acknowledgement of that landing — otherwise a
+    // terminated loop now derived `abandoned` stays hidden in History.
+    if (changed > 0) {
+      await q.exec(`UPDATE "pull_requests" SET "acknowledged_at" = NULL WHERE "pr_key" = ? AND "acknowledged_at" IS NOT NULL`, [prKey]);
+    }
     // A feature run's `merged` is a projection of its PR's status (`deriveFeatureDelivery`); put it back
     // on the `converging` reconcile path so `pollFeatureDelivery` re-derives it from the corrected row.
     // Guarded on `status = 'merged'` AND this `pr_key` in the SAME statement: a re-seeded run is skipped.
@@ -144,7 +174,6 @@ export async function healFalseMerges(
      ) WHERE k NOT IN (SELECT "pr_key" FROM "pr_merge_verifications") ORDER BY k`,
     [],
   );
-  const verifications = data.table("pr_merge_verifications", "pr_key");
   const healed: string[] = [];
   let checked = 0;
   for (const { pr_key } of rows) {
@@ -160,7 +189,7 @@ export async function healFalseMerges(
     const st = await readState(parsed.repo, parsed.number).catch(() => null);
     if (st === "merged") {
       // Immutable ground truth: persist it so this PR is never re-read (survives a restart).
-      await verifications.insert({ pr_key: key, verified_at: new Date(nowMs).toISOString() });
+      await recordMergeVerified(data, key, new Date(nowMs).toISOString());
       lastChecked.delete(key);
       continue;
     }

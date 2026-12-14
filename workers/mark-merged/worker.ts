@@ -9,6 +9,7 @@
 // written only on explicit GitHub confirmation. The incident is retryable, so a blip only delays.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { confirmMergedOnGitHub } from "../../app/github.ts";
+import { recordMergeVerified } from "../../app/mergedTruth.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -32,6 +33,7 @@ export function makeHandler(confirm: ConfirmMerged = confirmMergedOnGitHub): App
       }
     }
     const now = new Date().toISOString();
+    if (pr !== null) await recordMergeVerified(app.data, prKey, now);
     await app.data.table("pull_requests", "pr_key").update(prKey, {
       status: "merged",
       merged_at: now,

@@ -63,7 +63,7 @@ function withMergedPr(run: (calls: string[]) => Promise<void>): Promise<void> {
     calls.push(url);
     // Single-PR GET → report the PR as already merged.
     if (/\/pulls\/\d+$/.test(url)) {
-      return Promise.resolve(new Response(JSON.stringify({ merged: true, merged_at: "2026-12-14T00:00:00Z", mergeable_state: "clean" })));
+      return Promise.resolve(new Response(JSON.stringify({ merged: true, state: "closed", merged_at: "2026-12-14T00:00:00Z", mergeable_state: "clean" })));
     }
     return Promise.resolve(new Response("not found", { status: 404 }));
   }) as typeof fetch;

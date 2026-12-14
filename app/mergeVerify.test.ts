@@ -93,16 +93,21 @@ test("#1222 one canonical predicate: liveness (readPrState) agrees with isConfir
   const prevGh = process.env.NANO_PR_GITHUB_TRANSPORT;
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
   try {
+    // A partial/contradictory merge signal is an UNKNOWN read (null), never a `closed`/`open`
+    // liveness verdict that would abandon a run; only a full confirmation is `merged`.
     for (const [body, expected] of [
-      [{ merged: true, merged_at: null, state: "closed" }, false],
-      [{ merged: false, merged_at: "2026-12-01T00:00:00Z", state: "open" }, false],
-      [{ merged: true, merged_at: "2026-12-01T00:00:00Z", state: "closed" }, true],
+      [{ merged: true, merged_at: null, state: "closed" }, null],
+      [{ merged: false, merged_at: "2026-12-01T00:00:00Z", state: "open" }, null],
+      [{ merged: false, merged_at: "2026-12-01T00:00:00Z", state: "closed" }, null],
+      [{ merged: true, merged_at: "2026-12-01T00:00:00Z", state: "open" }, null],
+      [{ merged: false, merged_at: null, state: "closed" }, "closed"],
+      [{ merged: false, merged_at: null, state: "open" }, "open"],
+      [{ merged: true, merged_at: "2026-12-01T00:00:00Z", state: "closed" }, "merged"],
     ] as const) {
       globalThis.fetch = async () => new Response(JSON.stringify({ ...body, mergeable_state: "clean", draft: false, head: { sha: "h" }, base: { ref: "main" } }), { status: 200 });
       const st = await fetchPrState("o/r", 1, "tok");
-      assert.ok(st);
-      assert.equal(st.merged, expected, JSON.stringify(body));
-      assert.equal(st.merged, isConfirmedMerged({ state: body.merged ? "MERGED" : body.state, mergedAt: body.merged_at }));
+      assert.equal(st?.state ?? null, expected, JSON.stringify(body));
+      if (st) assert.equal(st.merged, isConfirmedMerged({ state: body.merged ? "MERGED" : body.state, mergedAt: body.merged_at }));
     }
   } finally {
     globalThis.fetch = prev;

@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
-import { isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
+import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
 export { isConfirmedMerged };
 
@@ -1985,6 +1985,8 @@ export async function fetchPrState(
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
     await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
     const names = failingCheckNames(rollup);
+    // A partial/contradictory merge signal is an UNKNOWN read, never a closed/open liveness verdict.
+    if (isAmbiguousMergeSignal({ state: j.state ?? null, mergedAt: j.mergedAt ?? null })) return null;
     // ONE canonical merge predicate (issue #1222): state MERGED AND a mergedAt.
     const merged = isConfirmedMerged({ state: j.state ?? null, mergedAt: j.mergedAt ?? null });
     // Probe native-queue membership only for the queued-PR reconciliation (block 4) — it is an extra
@@ -2024,7 +2026,10 @@ export async function fetchPrState(
     head?: { sha?: string | null };
     base?: { ref?: string | null };
   };
-  const restMerged = isConfirmedMerged({ state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null });
+  const restView = { state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null };
+  // REST `merged:true` on a non-closed PR, or a partial/contradictory signal → UNKNOWN (never abandon).
+  if ((j.merged === true && (j.state ?? "").toLowerCase() !== "closed") || isAmbiguousMergeSignal(restView)) return null;
+  const restMerged = isConfirmedMerged(restView);
   const mergeQueueEntry = opts?.withMergeQueue
     ? await fetchMergeQueueMembership(repo, number, j.base?.ref ?? "", token)
     : null;

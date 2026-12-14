@@ -8,8 +8,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { assertEquals } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
+import { recordMergedOnce } from "./mergeAudit.ts";
 import { mergePr, type PrState } from "./github.ts";
-import { healFalseMerges, isMergedOnGitHub, landedRevision, MERGE_RETRACTED_OUTCOME, retractFalseMerge } from "./mergedTruth.ts";
+import { healFalseMerges, isAmbiguousMergeSignal, isMergedOnGitHub, landedRevision, MERGE_RETRACTED_OUTCOME, retractFalseMerge } from "./mergedTruth.ts";
 
 /** Put a fake `gh` on PATH whose `pr merge` exits 0 (as gh does when it only ENABLES auto-merge or
  * hands the PR to a merge queue / Mergify without saying so) and whose `pr view` reports `prState`. */
@@ -243,4 +244,39 @@ test("#1222 review: a stale OPEN repair never retracts a merge the self-heal dur
   assertEquals(await retractFalseMerge(data, "o/r#9", "stale open", "converging", rev), false);
   assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#9").status, "merged");
   assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged' AND pr_key = 'o/r#9'").c, 1);
+});
+
+test("#1222 review: a confirmed merge whose audit write is a no-op still fences a stale OPEN repair", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#11");
+  const rev = await landedRevision(data, "o/r#11");
+  // pr.merge confirms MERGED; a `merged` audit row already exists, so recordMergedOnce writes no row.
+  assertEquals(await recordMergedOnce(data, { pr_key: "o/r#11", method: "squash", detail: "real", at: "2026-12-03T00:00:00Z" }), false);
+  assertEquals(await landedRevision(data, "o/r#11"), rev);
+  assertEquals(await retractFalseMerge(data, "o/r#11", "stale open", "abandoned", rev), false);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged' AND pr_key = 'o/r#11'").c, 1);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#11").status, "merged");
+});
+
+for (const variant of ["audit-only", "merged_at-only"] as const) {
+  test(`#1222 review: retracting a ${variant} landing on a live base status clears the acknowledgement`, async () => {
+    const { data, raw } = freshData();
+    seedFalselyMerged(raw, "o/r#12", "merging");
+    raw.prepare("UPDATE pull_requests SET acknowledged_at = '2026-12-01T00:00:00Z' WHERE pr_key = 'o/r#12'").run();
+    if (variant === "audit-only") raw.prepare("UPDATE pull_requests SET merged_at = NULL WHERE pr_key = 'o/r#12'").run();
+    else raw.prepare("UPDATE merges SET outcome = 'merged-retracted' WHERE pr_key = 'o/r#12'").run();
+    assertEquals(await retractFalseMerge(data, "o/r#12", "open", "abandoned"), true);
+    const pr = row(raw, "SELECT status, acknowledged_at FROM pull_requests WHERE pr_key = ?", "o/r#12");
+    assertEquals(pr.status, "merging");
+    assertEquals(pr.acknowledged_at, null);
+  });
+}
+
+test("#1222 review: isAmbiguousMergeSignal flags partial/contradictory merge reads only", () => {
+  assertEquals(isAmbiguousMergeSignal({ state: "MERGED", mergedAt: null }), true);
+  assertEquals(isAmbiguousMergeSignal({ state: "OPEN", mergedAt: "2026-12-01T00:00:00Z" }), true);
+  assertEquals(isAmbiguousMergeSignal({ state: "CLOSED", mergedAt: "2026-12-01T00:00:00Z" }), true);
+  assertEquals(isAmbiguousMergeSignal({ state: "MERGED", mergedAt: "2026-12-01T00:00:00Z" }), false);
+  assertEquals(isAmbiguousMergeSignal({ state: "OPEN", mergedAt: null }), false);
+  assertEquals(isAmbiguousMergeSignal({ state: "CLOSED", mergedAt: null }), false);
 });

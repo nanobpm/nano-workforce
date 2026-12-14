@@ -86,7 +86,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
-import { healFalseMerges, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
+import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -4314,11 +4314,10 @@ export function classifyMissingPrError(err: unknown): "not_found" | null {
  * ({@link isConfirmedMerged}) — shared by both `lookupMissingPr` transports (issue #1222). */
 export function classifyPrLookup(view: { state?: string | null; mergedAt?: string | null }): MissingPrLookup {
   const state = String(view.state ?? "").toUpperCase();
-  const hasMergedAt = typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
   if (isConfirmedMerged(view)) return "merged";
   // Any partial/contradictory merge signal (MERGED without mergedAt, mergedAt on an OPEN/CLOSED PR) or
   // an unrecognised state is UNKNOWN — never "merged" (a false landing) nor "open" (a false retraction).
-  if (state === "MERGED" || hasMergedAt) return null;
+  if (isAmbiguousMergeSignal(view)) return null;
   if (state === "CLOSED") return "closed";
   if (state === "OPEN") return "open";
   return null;
