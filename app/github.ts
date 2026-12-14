@@ -3490,7 +3490,9 @@ export async function listOpenIssues(
   accept: (issue: GhIssue) => boolean = () => true,
 ): Promise<GhIssue[] | null> {
   if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  if (!Number.isInteger(limit) || limit < 0) throw new Error(`invalid issue limit: ${limit}`);
   const issues: GhIssue[] = [];
+  if (limit === 0) return issues;
   // No fixed page cap: a cap counted in RAW pages starves older eligible issues behind a wall of
   // labelled/decided/PR entries forever (every tick rescans the same pages). Stop only on the
   // eligible-issue limit or API exhaustion.
@@ -3513,6 +3515,8 @@ export async function listOpenIssues(
         labels,
       };
       if (accept(issue)) issues.push(issue);
+      // Enforce the documented limit here (not via downstream slicing): stop at `limit`.
+      if (issues.length >= limit) return issues;
     }
     if (res.length < 100) break;
   }

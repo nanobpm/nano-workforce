@@ -1952,3 +1952,22 @@ test("listOpenIssues: paginates past ineligible pages until the eligible limit o
   assertEquals(got?.map((i) => i.number), [7]);
   assertEquals(calls, 13);
 });
+
+// Issue #896 (round 5): the exported reader enforces its documented limit itself — it stops reading
+// at `limit` eligible issues instead of returning a whole page and relying on downstream slicing.
+test("listOpenIssues: returns at most `limit` issues and stops fetching once reached", async () => {
+  let calls = 0;
+  const stub = ((url: string | URL | Request) => {
+    calls++;
+    const page = Number(new URL(String(url)).searchParams.get("page"));
+    const rows = Array.from({ length: 100 }, (_, i) => ({ number: page * 1000 + i, title: "t", labels: [] }));
+    return Promise.resolve(new Response(JSON.stringify(rows), { status: 200 }));
+  }) as typeof fetch;
+  const got = await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 3, "t0ken"));
+  assertEquals(got?.map((i) => i.number), [1000, 1001, 1002]);
+  assertEquals(calls, 1);
+  const big = await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 150, "t0ken"));
+  assertEquals(big?.length, 150);
+  assertEquals(await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 0, "t0ken")), []);
+  await assertRejects(() => listOpenIssues("owner/repo", -1, "t0ken"));
+});
