@@ -82,6 +82,7 @@ import {
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
+import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
@@ -5630,6 +5631,9 @@ export async function pollUserTasks(
     [PR_WAIT_ANSWER_ELEMENT]: "pr",
     [PR_WAIT_MERGE_ANSWER_ELEMENT]: "pr",
     [PR_MERGE_APPROVAL_ELEMENT]: "pr",
+    // The batched issue-labelling review (issue #896) has no subject row: its subject is the triage
+    // instance itself (`subjectKey` falls back to the process instance key).
+    [ISSUE_LABELLING_REVIEW_ELEMENT]: "triage",
   };
 
   // The SINGLE enrichment derivation both discovery paths feed: resolve one open escalation task (by
@@ -5703,6 +5707,10 @@ export async function pollUserTasks(
         // projection already rendered that clause on the subject row (`plans.wait_gate_label`, or the
         // feature preflight's `delivery_label`), with a static readiness-stalled fallback (#674).
         question = readinessEscalationQuestion(subj?.waitGateLabel ?? null);
+        break;
+      case ISSUE_LABELLING_REVIEW_ELEMENT:
+        // The low-confidence proposals this triage instance parked, read from the decision ledger.
+        question = labellingReviewQuestion(await escalatedForInstance(data, processInstanceKey));
         break;
     }
     // A delivery-graph `human` node's user-task id is inlined per node (`delivery-human-task__<node>`
@@ -5893,6 +5901,9 @@ export async function pollUserTasks(
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }
+    // An issue-labelling instance parked on its batched review task (issue #896) is tracked only by its
+    // `escalated` ledger rows.
+    for (const row of await issueLabellingDecisions(data).find({ status: "escalated" })) await scanInstance(row.process_key);
   }
 
   const desired = [...desiredByKey.values()];

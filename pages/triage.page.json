@@ -243,6 +243,89 @@
           ]
         }
       }
+    },
+    {
+      "type": "text",
+      "id": "labelling-title",
+      "props": {
+        "text": "Labelling",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "text",
+      "id": "labelling-subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Daily opt-in issue labelling (issue #896, off unless NANO_ISSUE_LABELLING=on): an agent proposes labels for unlabelled open issues in NANO_ISSUE_LABELLING_REPOS; the app validates every proposal and applies the confident ones. Low-confidence proposals wait for you in Tasks (“Issue label review”). Every decision is recorded here."
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "labelling-decisions",
+      "props": {
+        "title": "Labelling decisions",
+        "rowKey": "triage_key",
+        "refreshMs": 5000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "issue_labelling_decisions",
+          "orderBy": {
+            "field": "updated_at",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "title",
+            "template": "{{title}}",
+            "header": "Issue",
+            "subtitleField": "triage_key",
+            "truncate": true,
+            "width": "35%",
+            "linkField": "url"
+          },
+          {
+            "field": "status",
+            "header": "Decision",
+            "badge": true
+          },
+          {
+            "field": "labels",
+            "header": "Labels"
+          },
+          {
+            "field": "confidence",
+            "header": "Confidence"
+          },
+          {
+            "field": "updated_at",
+            "header": "Updated",
+            "format": "datetime"
+          }
+        ],
+        "detail": {
+          "fields": [
+            {
+              "field": "rationale",
+              "label": "Agent rationale"
+            },
+            {
+              "field": "duplicate_of",
+              "label": "Possible duplicate of (advisory)"
+            },
+            {
+              "field": "reason",
+              "label": "Reason"
+            },
+            {
+              "field": "process_key",
+              "label": "Engine instance"
+            }
+          ]
+        }
+      }
     }
   ]
 }

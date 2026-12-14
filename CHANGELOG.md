@@ -1,3 +1,10 @@
+## [0.250.0](https://github.com/nanobpm/nano-workforce/compare/v0.249.0...v0.250.0) (2026-12-14)
+
+### Features
+
+* **inbox:** open repeatable escalation/decision tasks with blank inputs ([#919](https://github.com/nanobpm/nano-workforce/issues/919)) ([c6455a0](https://github.com/nanobpm/nano-workforce/commit/c6455a0018324b9dd39171d336b80d29f29df0ea)), closes [nano-ide#603](https://github.com/nanobpm/nano-ide/issues/603) [#915](https://github.com/nanobpm/nano-workforce/issues/915)
+* **labelling:** daily opt-in issue labelling with propose-then-apply validation ([#1226](https://github.com/nanobpm/nano-workforce/issues/1226)) ([f9f8eb4](https://github.com/nanobpm/nano-workforce/commit/f9f8eb475ff173f5cb9f4c48c895cac3c18e25de)), closes [#896](https://github.com/nanobpm/nano-workforce/issues/896)
+
 ## [0.249.0](https://github.com/nanobpm/nano-workforce/compare/v0.248.2...v0.249.0) (2026-12-14)
 
 ### Features

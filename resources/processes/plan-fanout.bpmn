@@ -130,7 +130,7 @@
         </nano:shape>
         <nano:shape id="RecordResultsIn" name="Finalize plan — input">
           <nano:extend name="planKey" type="string" />
-          <nano:extend name="action" type="string" optional="true" />
+          <nano:extend name="trialAction" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="CapsResolved" name="caps-resolved message payload (issue #289)">
           <nano:extend name="resolvedDepsBrief" type="string" optional="true" />
@@ -343,8 +343,9 @@
         <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=(if planFindings = null then &#34;&#34; else planFindings) + (if (notes = null or notes = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Human guidance:&#10;&#34; + notes)" target="planFindings" />
-          <zeebe:output source="=directive" target="directive" />
-          <zeebe:output source="=notes" target="notes" />
+          <zeebe:output source="=directive" target="planDirective" />
+          <zeebe:output source="=null" target="directive" />
+          <zeebe:output source="=null" target="notes" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_plan_empty</bpmn:incoming>
@@ -393,8 +394,9 @@
         <zeebe:ioMapping>
           <zeebe:output source="=(if planReviewEpoch = null then 0 else planReviewEpoch) + 1" target="planReviewEpoch" />
           <zeebe:output source="=(if planFindings = null then &#34;&#34; else planFindings) + (if (notes = null or notes = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Human guidance:&#10;&#34; + notes)" target="planFindings" />
-          <zeebe:output source="=directive" target="directive" />
-          <zeebe:output source="=notes" target="notes" />
+          <zeebe:output source="=directive" target="planDirective" />
+          <zeebe:output source="=null" target="directive" />
+          <zeebe:output source="=null" target="notes" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_plan_escalate</bpmn:incoming>
@@ -428,6 +430,7 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="answer" />
           <zeebe:input source="=null" target="summary" />
+          <zeebe:input source="=null" target="taskAnswer" />
           <zeebe:input source="=null" target="pr" />
           <zeebe:input source="=null" target="delta" />
           <zeebe:input source="=null" target="resolvedDepsBrief" />
@@ -505,11 +508,13 @@
             <zeebe:input source="=if (is defined(blackboardBrief)) then blackboardBrief else null" target="blackboardBrief" />
             <zeebe:input source="=if (is defined(resolvedDepsBrief)) then resolvedDepsBrief else null" target="resolvedDepsBrief" />
             <zeebe:input source="=if (is defined(resolvedArtifacts)) then resolvedArtifacts else null" target="resolvedArtifacts" />
+            <zeebe:input source="=if (is defined(taskAnswer)) then taskAnswer else null" target="answer" />
             <zeebe:output source="=status" target="status" />
             <zeebe:output source="=if (is defined(summary)) then summary else null" target="summary" />
             <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />
             <zeebe:output source="=if (is defined(delta)) then delta else null" target="delta" />
             <zeebe:output source="=if (is defined(question)) then question else null" target="question" />
+            <zeebe:output source="=null" target="taskAnswer" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>w_noNeeds</bpmn:incoming>
@@ -537,6 +542,12 @@
           <zeebe:formDefinition formId="feature-escalation" />
           <zeebe:userTask />
           <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+          <zeebe:ioMapping>
+            <zeebe:output source="=resolution" target="taskResolution" />
+            <zeebe:output source="=null" target="resolution" />
+            <zeebe:output source="=if (is defined(answer)) then answer else null" target="taskAnswer" />
+            <zeebe:output source="=null" target="answer" />
+          </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>w_capsTimeout</bpmn:incoming>
         <bpmn:outgoing>w_toAnswerGw</bpmn:outgoing>
@@ -570,7 +581,7 @@
       <bpmn:sequenceFlow id="w_toEnd" name="implemented" sourceRef="implement-cell-call" targetRef="w_end" />
       <bpmn:sequenceFlow id="w_toAnswerGw" sourceRef="feature-escalation" targetRef="w_gw_answer" />
       <bpmn:sequenceFlow id="w_answerLoop" name="answer" sourceRef="w_gw_answer" targetRef="record-task-implementing">
-        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=resolution = "answer"</bpmn:conditionExpression>
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=taskResolution = "answer"</bpmn:conditionExpression>
       </bpmn:sequenceFlow>
       <bpmn:sequenceFlow id="w_resetDone" sourceRef="record-task-implementing" targetRef="implement-cell-call" />
       <bpmn:sequenceFlow id="w_abandon" name="abandon" sourceRef="w_gw_answer" targetRef="w_end" />
@@ -634,6 +645,11 @@
         <zeebe:formDefinition formId="trial-merge-decision" />
         <zeebe:userTask />
         <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:ioMapping>
+          <zeebe:output source="=action" target="trialAction" />
+          <zeebe:output source="=null" target="action" />
+          <zeebe:output source="=null" target="notes" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_trialEscalate</bpmn:incoming>
       <bpmn:outgoing>f_toGwTrialAnswer</bpmn:outgoing>
@@ -674,7 +690,7 @@
           <zeebe:input source="=planKey" target="planKey" />
           <zeebe:input source="=pr.taskId" target="taskId" />
           <zeebe:input source="=pr.prKey" target="prKey" />
-          <zeebe:input source="=not (action = &#34;abandon&#34;)" target="autoMerge" />
+          <zeebe:input source="=not (trialAction = &#34;abandon&#34;)" target="autoMerge" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toConvergeWave</bpmn:incoming>
@@ -726,7 +742,7 @@
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_toGwEmptyAnswer" sourceRef="empty-plan-escalation" targetRef="gw-empty-plan-answer" />
     <bpmn:sequenceFlow id="f_empty_accept" name="accept (no-op)" sourceRef="gw-empty-plan-answer" targetRef="EndTasklessDone">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=directive = "accept"</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=planDirective = "accept"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_empty_revise" name="revise" sourceRef="gw-empty-plan-answer" targetRef="plan" />
     <bpmn:sequenceFlow id="f_toReviewPlan" name="has tasks" sourceRef="gw-plan-empty" targetRef="review-plan" />
@@ -742,7 +758,7 @@
     <bpmn:sequenceFlow id="f_plan_sla" name="SLA auto-revise" sourceRef="be_plan_sla" targetRef="plan" />
     <bpmn:sequenceFlow id="f_toGwPlanAnswer" sourceRef="plan-review-decision" targetRef="gw-plan-answer" />
     <bpmn:sequenceFlow id="f_plan_answer_proceed" name="proceed" sourceRef="gw-plan-answer" targetRef="select-wave">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=directive = "proceed"</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=planDirective = "proceed"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_plan_answer_revise" name="revise" sourceRef="gw-plan-answer" targetRef="plan" />
     <bpmn:sequenceFlow id="f_toImplement" sourceRef="select-wave" targetRef="implement" />
@@ -761,15 +777,15 @@
     <bpmn:sequenceFlow id="f_toGwTrialAnswer" sourceRef="trial-merge-decision" targetRef="resolve-trial-attention" />
     <bpmn:sequenceFlow id="f_resolveToTrialAnswer" sourceRef="resolve-trial-attention" targetRef="gw-trial-answer" />
     <bpmn:sequenceFlow id="f_trialAnswerProceed" name="proceed" sourceRef="gw-trial-answer" targetRef="gw-converge-wave">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=action = "proceed"</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=trialAction = "proceed"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_trialAnswerAbandon" name="abandon" sourceRef="gw-trial-answer" targetRef="gw-converge-wave">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=action = "abandon"</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=trialAction = "abandon"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_trialAnswerRerun" name="rebase" sourceRef="gw-trial-answer" targetRef="trial-merge" />
     <bpmn:sequenceFlow id="f_trial_sla" name="SLA auto-rerun" sourceRef="be_trial_sla" targetRef="trial-merge" />
     <bpmn:sequenceFlow id="f_moreWaves" name="more" sourceRef="gw-more" targetRef="wait-wave-merged">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=hasMoreWaves and not(is defined(action) and action = "abandon")</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=hasMoreWaves and not(is defined(trialAction) and trialAction = "abandon")</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_toConvergeWave" name="opened PRs" sourceRef="gw-converge-wave" targetRef="converge-cell-call">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(openedPrs) and openedPrs != null and count(openedPrs) &gt; 0</bpmn:conditionExpression>

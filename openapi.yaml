@@ -771,6 +771,20 @@ components:
       additionalProperties: true
       description: "Answer variables for an escalation whose form is `friction-summary` (see Escalation.formKey / expectedFields). Acknowledge-only: the friction-sweep summary carries no fields."
       properties: {}
+    EscalationAnswerIssueLabellingReview:
+      title: issue-labelling-review
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `issue-labelling-review` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [apply, skip]
+          description: "Decision"
+        note:
+          type: string
+          description: "Note (optional, recorded on each decision)"
     EscalationAnswerMergeApproval:
       title: merge-approval
       type: object
@@ -3894,6 +3908,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerFeatureBlocked"
             - $ref: "#/components/schemas/EscalationAnswerFeatureEscalation"
             - $ref: "#/components/schemas/EscalationAnswerFrictionSummary"
+            - $ref: "#/components/schemas/EscalationAnswerIssueLabellingReview"
             - $ref: "#/components/schemas/EscalationAnswerMergeApproval"
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
@@ -9295,6 +9310,18 @@ paths:
                     - title: friction-summary
                       type: object
                       properties: {}
+                    - title: issue-labelling-review
+                      type: object
+                      required:
+                        - decision
+                      properties:
+                        decision:
+                          type: string
+                          enum:
+                            - apply
+                            - skip
+                        note:
+                          type: string
                     - title: merge-approval
                       type: object
                       required:

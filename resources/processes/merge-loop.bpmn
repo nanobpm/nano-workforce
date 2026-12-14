@@ -545,6 +545,7 @@
           <zeebe:output source="=null" target="checksPendingSince" />
           <zeebe:output source="=null" target="pendingTimedOut" />
           <zeebe:output source="=null" target="pendingHold" />
+          <zeebe:output source="=null" target="answer" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_answerRecord</bpmn:incoming>
