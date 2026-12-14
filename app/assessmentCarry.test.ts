@@ -1,6 +1,6 @@
 // Issue #1052: carry an accepted closer-look assessment across merge-only heads.
 import { test } from "node:test";
-import { assertEquals, assertStringIncludes } from "#test-assert";
+import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { parseMergeOnly, parsePrSideDiff } from "./assessmentCarry.ts";
 import {
   type AssessmentCarryReader,
@@ -92,8 +92,14 @@ test("latestAcceptance picks the newest trusted marker", () => {
   assertEquals(got?.sha, "aaaaaaa");
 });
 
-test("normalisePatch drops hunk line ranges and trailing whitespace", () => {
-  assertEquals(normalisePatch("@@ -1,2 +3,4 @@ fn x  \n+a \r"), normalisePatch("@@ -9 +9 @@ fn x\n+a"));
+test("normalisePatch drops hunk line ranges and CRLF but preserves content whitespace", () => {
+  assertEquals(normalisePatch("@@ -1,2 +3,4 @@ fn x\r\n+a "), normalisePatch("@@ -9 +9 @@ fn x\n+a "));
+  assert(normalisePatch("@@ -1 +1 @@\n+a ") !== normalisePatch("@@ -1 +1 @@\n+a"), "a trailing-space edit is substantive");
+  assert(normalisePatch("@@ -1 +1 @@\n+a\n") !== normalisePatch("@@ -1 +1 @@\n+a"), "a trailing newline is substantive");
+});
+
+test("a carried marker naming a hyphenated bot never matches a partial login", () => {
+  assertEquals(latestAcceptance([c("nano-assessment: carried aaaaaaa from bbbbbbb by @github-actions[bot] (x)", "2026-12-01T00:00:00Z")]), null);
 });
 
 test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing closed", () => {
@@ -101,9 +107,20 @@ test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing close
   assertEquals(parsePrSideDiff({ files: [{ filename: "a", status: "modified" }] })?.get("a"), null);
   assertEquals(parsePrSideDiff({}), null);
   assertEquals(parsePrSideDiff({ files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, patch: "p" })) }), null);
-  assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }] }), true);
-  assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }, { parents: [{}] }] }), false);
-  assertEquals(parseMergeOnly({ status: "diverged", commits: [] }), null);
+  for (const status of ["renamed", "removed"]) {
+    assertEquals(parsePrSideDiff({ files: [{ filename: "a", previous_filename: "b", status }] })?.size, 1);
+    assert([...(parsePrSideDiff({ files: [{ filename: "a", previous_filename: "b", status }] })?.values() ?? [])][0] === null, `${status} without patch fails closed`);
+  }
+  const F = "f000000aaaa";
+  const H = "h000000aaaa";
+  const cm = (sha: string, ...ps: string[]) => ({ sha, parents: ps.map((p) => ({ sha: p })) });
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [cm(H, F, "m1")] }, F, H), true);
+  // Base commits brought in by the merge (second-parent side) are ignored — only the first-parent chain counts.
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [cm("m1", "m0"), cm(H, F, "m1")] }, F, H), true);
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [cm("x0000000", F), cm(H, "x0000000", "m1")] }, F, H), false);
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [cm(H, "gone000", "m1")] }, F, H), null, "broken chain fails closed");
+  assertEquals(parseMergeOnly({ status: "ahead", commits: [{ parents: [{}, {}] }] }, F, H), null);
+  assertEquals(parseMergeOnly({ status: "diverged", commits: [] }, F, H), null);
 });
 
 test("a carried marker posted under the operator account resumes attributed to the ORIGINAL acceptor", async () => {

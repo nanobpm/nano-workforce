@@ -32,20 +32,44 @@ export function parsePrSideDiff(j: unknown): PrSideDiff | null {
     const patch = "patch" in f && typeof f.patch === "string" ? f.patch : null;
     const status = "status" in f && typeof f.status === "string" ? f.status : "";
     const prev = "previous_filename" in f && typeof f.previous_filename === "string" ? f.previous_filename : "";
-    // A pure rename/removal has a meaningful identity without a patch; anything else needs the patch.
+    // A rename keys on both names; an omitted patch is ALWAYS inconclusive (fail closed) — a renamed or
+    // removed binary can carry a content change GitHub does not render.
     const key = status === "renamed" ? `${prev} -> ${f.filename}` : f.filename;
-    out.set(key, patch ?? (status === "renamed" || status === "removed" ? `[${status}]` : null));
+    out.set(key, patch);
   }
   return out;
 }
 
-/** Pure: from a `compare/<from>...<head>` body — true when head strictly descends `from` adding only
- * merge commits, false when it adds a non-merge commit, null when it is not a descendant (rebase). */
-export function parseMergeOnly(j: unknown): boolean | null {
+/** Pure: from a `compare/<from>...<head>` body — walks head's FIRST-PARENT chain back to `from`: true
+ * when every commit on it is a merge, false when it reaches a non-merge commit, null when the chain
+ * cannot be verified (not a descendant, truncated/missing commits). Commits merged in from base are
+ * second parents and so are ignored. */
+export function parseMergeOnly(j: unknown, from: string, head: string): boolean | null {
   if (j === null || typeof j !== "object" || !("status" in j) || !("commits" in j) || !Array.isArray(j.commits)) return null;
-  if (j.status !== "ahead") return null;
-  if (j.commits.length === 0) return null;
-  return j.commits.every((c: unknown) => c !== null && typeof c === "object" && "parents" in c && Array.isArray(c.parents) && c.parents.length > 1);
+  if (j.status !== "ahead" || j.commits.length === 0) return null;
+  const parents = new Map<string, string[]>();
+  for (const c of j.commits) {
+    if (c === null || typeof c !== "object" || !("sha" in c) || typeof c.sha !== "string") return null;
+    if (!("parents" in c) || !Array.isArray(c.parents)) return null;
+    const ps: string[] = [];
+    for (const p of c.parents) {
+      if (p === null || typeof p !== "object" || !("sha" in p) || typeof p.sha !== "string") return null;
+      ps.push(p.sha.toLowerCase());
+    }
+    parents.set(c.sha.toLowerCase(), ps);
+  }
+  const isFrom = (sha: string) => sha.startsWith(from.toLowerCase()) && from.length >= 7;
+  const full = [...parents.keys()].find((k) => k.startsWith(head.toLowerCase()) && head.length >= 7);
+  if (full === undefined) return null;
+  let cur = full;
+  for (let i = 0; i <= parents.size; i++) {
+    const ps = parents.get(cur);
+    if (ps === undefined) return null;
+    if (ps.length < 2) return false;
+    if (isFrom(ps[0])) return true;
+    cur = ps[0];
+  }
+  return null;
 }
 
 /** The real reader for `repo#prNumber` (the base is read once, lazily). */
@@ -60,7 +84,7 @@ export function githubAssessmentCarryReader(repo: string, prNumber: number, toke
       const b = await readBase();
       return b ? parsePrSideDiff(await compareJson(repo, b, sha, token)) : null;
     },
-    mergeOnly: async (from, head) => parseMergeOnly(await compareJson(repo, from, head, token)),
+    mergeOnly: async (from, head) => parseMergeOnly(await compareJson(repo, from, head, token), from, head),
   };
 }
 

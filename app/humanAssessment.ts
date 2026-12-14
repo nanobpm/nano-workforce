@@ -197,7 +197,7 @@ export const ASSESSMENT_CARRIED_PREFIX = "nano-assessment: carried";
 // app under the operator's credentials, so its comment author is NOT the decision-maker. A carried line
 // without a valid embedded acceptor never counts as an acceptance (fail closed).
 const ASSESSMENT_CARRIED_LINE_RE =
-  /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})[ \t]+from[ \t]+[0-9a-f]{7,64}[ \t]+by[ \t]+@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\b(?!\[)/i;
+  /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})[ \t]+from[ \t]+[0-9a-f]{7,64}[ \t]+by[ \t]+@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?=[ \t]|$)/i;
 
 /** Pure: the audit comment line recording a carried acceptance, attributed to the original acceptor. */
 export function assessmentCarriedMarker(head: string, from: string, acceptor: string): string {
@@ -230,13 +230,13 @@ export function latestAcceptance(comments: readonly IssueComment[]): { sha: stri
 }
 
 /** Pure: normalise one file patch so a merge from base that only SHIFTS line numbers compares equal —
- * hunk headers lose their line ranges (keeping any section text), and trailing whitespace/CR is dropped. */
+ * hunk headers lose their line ranges (keeping any section text). Content whitespace is preserved (a
+ * trailing space can be meaningful); only CRLF line endings are unified. */
 export function normalisePatch(patch: string): string {
   return patch
     .split(/\r?\n/)
-    .map((l) => (l.startsWith("@@") ? `@@${l.replace(/^@@[^@]*@@/, "")}` : l).replace(/[ \t\r]+$/, ""))
-    .join("\n")
-    .trimEnd();
+    .map((l) => (l.startsWith("@@") ? `@@${l.replace(/^@@[^@]*@@/, "")}` : l))
+    .join("\n");
 }
 
 /** One file of a PR-side diff: its normalised patch (null when GitHub omitted it — binary/too large). */
