@@ -1,3 +1,10 @@
+## [0.248.2](https://github.com/nanobpm/nano-workforce/compare/v0.248.1...v0.248.2) (2026-12-14)
+
+### Bug Fixes
+
+* **merge:** stop false Mergify enqueue escalations and extend the landing wait while queued ([#1220](https://github.com/nanobpm/nano-workforce/issues/1220)) ([db0a749](https://github.com/nanobpm/nano-workforce/commit/db0a749b108b7071dcee4bac405731facbe2e30d)), closes [#1216](https://github.com/nanobpm/nano-workforce/issues/1216)
+* **merge:** verify MERGED before terminal merged; add orphan-PR sweep ([#1224](https://github.com/nanobpm/nano-workforce/issues/1224)) ([543093c](https://github.com/nanobpm/nano-workforce/commit/543093c7eec46eb1f27863ab989eaa45c0afe716)), closes [#1221](https://github.com/nanobpm/nano-workforce/issues/1221)
+
 ## [0.248.1](https://github.com/nanobpm/nano-workforce/compare/v0.248.0...v0.248.1) (2026-12-14)
 
 ### Bug Fixes
