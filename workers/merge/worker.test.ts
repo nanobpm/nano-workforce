@@ -1205,3 +1205,75 @@ test("pr.merge #1220: a first attempt whose comment lookup is unreadable retries
     assertEquals(posts.length, 0);
   });
 });
+
+// Issue #1239: the enqueue post retries transient failures, reports the reason, and never reposts.
+function retryHandler(replies: () => any[]) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+    readHeadSha: async () => "abcdef1234567",
+    readComments: async () => replies(),
+    enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    enqueueRetry: { sleep: async () => {} },
+  });
+}
+const job7 = () => ({ variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } }) as any;
+const isPost = (c: GithubCall) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST";
+
+test("pr.merge #1239: a transient post failure is retried and enqueues with exactly one comment", async () => {
+  let failed = false;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST" && !failed) {
+      failed = true;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let replies: any[] = [];
+    const h = retryHandler(() => replies);
+    // Mergify acknowledges once the (second) post has landed.
+    replies = [mergifyReply("Queue requested")];
+    assertEquals(await h(job7(), app), { mergeStatus: "queued" });
+    assertEquals(calls.filter(isPost).length, 2);
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-failed"), false);
+  });
+});
+
+test("pr.merge #1239: a permanent post failure blocks with the reason in the detail and escalation", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/422.*locked/.test(String(out.question)), true);
+    assertEquals(calls.filter(isPost).length, 1);
+    const failedRow = stores.merges.find((r) => r.outcome === "enqueue-failed");
+    assertEquals(/422.*locked/.test(String(failedRow?.detail)), true);
+  });
+});
+
+test("pr.merge #1239: a timed-out post whose comment landed is not reposted", async () => {
+  let comments: any[] = [];
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      // The comment lands, but the response never makes it back.
+      comments = [
+        { id: 55, body: "@mergifyio queue", login: "op", association: "MEMBER", createdAt: new Date().toISOString() },
+        mergifyReply("Queue requested"),
+      ];
+      throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    assertEquals(await retryHandler(() => comments)(job7(), app), { mergeStatus: "queued" });
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});

@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { findPostedCommand, postEnqueueCommentWithRetry, type EnqueuePostAttempt } from "./enqueueComment.ts";
+import { GithubReadError } from "./githubTransient.ts";
+
+const noSleep = async () => {};
+
+test("#1239: a transient failure then success posts once and reports enqueued", async () => {
+  const seq: EnqueuePostAttempt[] = [
+    { ok: false, error: new GithubReadError("github 502 Bad Gateway", { status: 502 }) },
+    { ok: true, id: 42 },
+  ];
+  let posts = 0;
+  const out = await postEnqueueCommentWithRetry({ post: async () => seq[posts++]!, findPosted: async () => null, sleep: noSleep });
+  assert.deepEqual(out, { ok: true, id: 42, attempts: 2, adopted: false });
+  assert.equal(posts, 2);
+});
+
+test("#1239: a permanent failure blocks at once with the reason", async () => {
+  let posts = 0;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("github 403 Forbidden: Resource not accessible by integration", { status: 403 }) };
+    },
+    findPosted: async () => null,
+    sleep: noSleep,
+  });
+  assert.equal(out.ok, false);
+  assert.equal(posts, 1);
+  if (!out.ok) assert.match(out.reason, /403.*Resource not accessible/);
+});
+
+test("#1239: a timed-out post that actually landed is adopted, not reposted", async () => {
+  let posts = 0;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => {
+      posts++;
+      return { ok: false, error: new GithubReadError("gh: timed out", { timedOut: true }) };
+    },
+    findPosted: async () => ({ id: 7 }),
+    sleep: noSleep,
+  });
+  assert.deepEqual(out, { ok: true, id: 7, attempts: 1, adopted: true });
+  assert.equal(posts, 1);
+});
+
+test("#1239: transient failures are bounded and honour retry-after", async () => {
+  const delays: number[] = [];
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => ({
+      ok: false,
+      error: new GithubReadError("github 403: You have exceeded a secondary rate limit", { status: 403, retryAt: new Date(1_000 + 9_000) }),
+    }),
+    findPosted: async () => null,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    now: () => 1_000,
+    maxAttempts: 3,
+  });
+  assert.equal(out.ok, false);
+  assert.deepEqual(delays, [9_000, 9_000]);
+  if (!out.ok) assert.match(out.reason, /secondary-rate-limit.*gave up after 3 attempts/);
+});
+
+test("#1239: findPostedCommand matches only the command posted since the attempt", () => {
+  const at = "2026-12-14T12:00:00Z";
+  assert.equal(findPostedCommand([{ id: 1, body: "@mergifyio queue", createdAt: "2026-12-14T11:00:00Z" }], "@mergifyio queue", at), null);
+  assert.deepEqual(findPostedCommand([{ id: 2, body: "@mergifyio queue\n\n<!-- x -->", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), { id: 2 });
+  assert.equal(findPostedCommand(null, "@mergifyio queue", at), null);
+});

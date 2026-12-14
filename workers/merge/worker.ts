@@ -26,6 +26,7 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
+import { findPostedCommand, postEnqueueCommentWithRetry } from "../../app/enqueueComment.ts";
 import {
   classifyPrLiveness,
   confirmMergedOnGitHub,
@@ -124,6 +125,8 @@ export function makeHandler(deps: {
     reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
     post: (repo: string, prNumber: number, marker: string) => Promise<void>;
   };
+  /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
+  enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -596,8 +599,20 @@ export function makeHandler(deps: {
               ? `head could not be re-read before posting the enqueue command; re-verifying before enqueue`
               : `head moved from ${verifiedHead} to ${headBeforePost} before posting the enqueue command; re-verifying before enqueue`;
         } else {
-          const posted = await enqueueViaComment(repo, prNumber, token, comment);
+          // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
+          // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
+          const postOutcome = await postEnqueueCommentWithRetry({
+            post: () => enqueueViaComment(repo, prNumber, token, comment),
+            findPosted: async () => findPostedCommand(await readComments(repo, prNumber), comment, postedAt),
+            ...deps.enqueueRetry,
+          });
+          const posted = postOutcome.ok ? { id: postOutcome.id } : null;
           const ok = posted !== null;
+          if (!postOutcome.ok) {
+            console.warn(
+              `[pr.merge] enqueue comment post failed for ${prKey} (process ${String(job.processInstanceKey ?? "?")}, attempts=${postOutcome.attempts}): ${postOutcome.reason}`,
+            );
+          }
           if (posted !== null && posted.id !== null) {
             // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
             // non-fatal — the row still anchors the reply by text from `postedAt`.
@@ -607,17 +622,18 @@ export function makeHandler(deps: {
               .catch(() => undefined);
           }
           if (!ok) {
+            const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
             // Correct the write-ahead row: the command was never posted, so it must neither audit as
             // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
             await app.data
               .table("merges", "id")
               .update(Number(enqueueRowId), {
                 outcome: "enqueue-failed",
-                detail: `post failed: "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+                detail: `post failed: "${comment}" — ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`,
               })
               .catch(() => undefined);
             outcome = "blocked";
-            detail = `failed to post enqueue comment "${comment}"`;
+            detail = `failed to post enqueue comment "${comment}": ${failReason}`;
           } else {
             // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
             // with the specific reason now rather than after the 1 h landing timeout.

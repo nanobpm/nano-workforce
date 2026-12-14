@@ -12,6 +12,7 @@
 // Cross-runtime: runs under Node (`node:child_process`).
 
 import { createHash } from "node:crypto";
+import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, throwOnGraphqlErrors } from "./githubTransient.ts";
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
@@ -2854,21 +2855,24 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
-): Promise<{ id: number | null } | null> {
+): Promise<EnqueuePostAttempt> {
   // Returns the posted comment's id (null when the transport answered without a readable one), or
-  // `null` when the post failed. The id anchors Mergify-reply classification to THIS command (#1165).
+  // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
+  // it). The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
     try {
       const out = await runGh(["api", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`, "--jq", ".id"]);
       const id = Number(out.trim());
-      return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
-    } catch {
-      return null;
+      return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
+    } catch (error) {
+      return { ok: false, error };
     }
   }
-  if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
+  if (!token) return { ok: false, error: new GithubReadError("no GitHub transport available (configure gh or GITHUB_TOKEN)") };
+  let r: Response;
+  try {
+    r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -2876,11 +2880,14 @@ export async function enqueueViaComment(
       "content-type": "application/json",
     },
     body: JSON.stringify({ body: comment }),
-  });
-  if (!r.ok) return null;
+    });
+  } catch (error) {
+    return { ok: false, error };
+  }
+  if (!r.ok) return { ok: false, error: await githubHttpErrorFrom(r) };
   const j: unknown = await r.json().catch(() => null);
   const id = j !== null && typeof j === "object" && "id" in j ? Number(j.id) : Number.NaN;
-  return { id: Number.isSafeInteger(id) && id > 0 ? id : null };
+  return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
 }
 
 // ── Epic base-branch admission (ADR 0003, rule 2) ───────────────────────────
