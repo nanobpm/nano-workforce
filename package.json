@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-workforce",
-  "version": "0.248.1",
+  "version": "0.249.0",
   "description": "Nano Workforce — an Agent Graph Orchestration application for Agentic SDLC: durable BPMN processes that coordinate a graph of AI agents across the software delivery lifecycle.",
   "type": "module",
   "main": "main.ts",
@@ -65,7 +65,8 @@
     "pree2e": "urban gen",
     "e2e": "node --experimental-strip-types --test \"e2e/**/*.e2e.ts\"",
     "lint": "biome check app operations workers pages components scripts e2e main.ts",
-    "lint:fix": "biome check --write app operations workers pages components scripts e2e main.ts"
+    "lint:fix": "biome check --write app operations workers pages components scripts e2e main.ts",
+    "train:decision": "node --experimental-strip-types scripts/train-decision-model.ts"
   },
   "dependencies": {
     "@nanobpm/agentic": "^0.16.0",
