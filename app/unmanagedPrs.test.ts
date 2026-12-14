@@ -258,6 +258,62 @@ test("scan: autoAdopt:false (the GET refresh) is discovery-only — never starts
   assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#1`, `${REPO}#3`]);
 });
 
+test("scan: a discovery-only refresh neither stamps the interval nor is joined by an auto-adopt pass (#1223 review)", async () => {
+  const db = memDb();
+  const policy = new Map([[REPO, new Set<"bot" | "orphaned" | "external">(["bot"])]]);
+  const bot = () => [pr({ number: 1, author: "renovate", authorIsBot: true, title: "update a to v1.2.3" })];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const adopted: string[] = [];
+  const discovery = scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    force: true,
+    autoAdopt: false,
+    policy,
+    tracked: async () => none,
+    adopt: async () => {
+      throw new Error("discovery must not adopt");
+    },
+    fetch: async () => {
+      await gate;
+      return bot();
+    },
+  });
+  const poller = scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    policy,
+    intervalMs: 3_600_000,
+    tracked: async () => none,
+    adopt: async (k) => {
+      adopted.push(k);
+    },
+    fetch: async () => bot(),
+  });
+  release();
+  await Promise.all([discovery, poller]);
+  assertEquals(adopted, [`${REPO}#1`]);
+  // A lone discovery refresh must not push back the next default (auto-adopting) pass.
+  resetUnmanagedScanForTests();
+  const adopted2: string[] = [];
+  await scanUnmanagedPrs({ db, repos: [REPO], force: true, autoAdopt: false, policy, tracked: async () => none, adopt: async () => {}, fetch: async () => bot() });
+  await scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    policy,
+    intervalMs: 3_600_000,
+    tracked: async () => none,
+    adopt: async (k) => {
+      adopted2.push(k);
+    },
+    fetch: async () => bot(),
+  });
+  assertEquals(adopted2, [`${REPO}#1`]);
+});
+
 test("open-PR listing walks every page and fails closed on a truncated/cursorless page", async () => {
   const page = (n: number, next: string | null) => ({
     data: { repository: { pullRequests: { pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes: [{ number: n }] } } },

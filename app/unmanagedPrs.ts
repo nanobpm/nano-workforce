@@ -351,11 +351,16 @@ export type RepoScanStatus = {
 const scanStatus = new Map<string, RepoScanStatus>();
 let lastScanMs = 0;
 let scanInFlight: Promise<void> | null = null;
+/** Whether the in-flight scan is discovery-only (`autoAdopt:false`): an auto-adopting caller must not
+ *  join it (it would adopt nothing), and it never stamps `lastScanMs` (it must not push back the
+ *  poller's auto-adopt pass by a whole interval — #1223 review). */
+let scanInFlightDiscoveryOnly = false;
 
 export function resetUnmanagedScanForTests(): void {
   scanStatus.clear();
   lastScanMs = 0;
   scanInFlight = null;
+  scanInFlightDiscoveryOnly = false;
 }
 
 export function scanStatuses(repos: readonly string[]): RepoScanStatus[] {
@@ -392,11 +397,17 @@ export interface ScanDeps {
  *  and records the error; one repo's failure never stops the others. Never throws. Concurrent callers
  *  share one in-flight scan. */
 export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
-  if (scanInFlight) return scanInFlight;
+  const discoveryOnly = deps.autoAdopt === false;
+  // An auto-adopting caller waits out a discovery-only scan and then runs its own pass; any caller may
+  // join an auto-adopting scan (it is a superset). Loop: another caller may start a scan meanwhile.
+  while (scanInFlight) {
+    if (discoveryOnly || !scanInFlightDiscoveryOnly) return scanInFlight;
+    await scanInFlight.catch(() => {});
+  }
   const now = deps.now ?? Date.now;
   if (!deps.force && lastScanMs !== 0 && now() - lastScanMs < (deps.intervalMs ?? scanIntervalMs())) return;
   const run = (async () => {
-    lastScanMs = now();
+    if (!discoveryOnly) lastScanMs = now();
     const policy = deps.policy ?? autoAdoptPolicy();
     const fetcher = deps.fetch ?? fetchOpenPrs;
     const log = deps.log ?? ((m: string) => console.error(m));
@@ -415,7 +426,7 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
         for (const pr of prs) {
           const cls = classifyOpenPr(repo, pr, idx);
           if (cls === "tracked") continue;
-          const decision = deps.autoAdopt === false ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
+          const decision = discoveryOnly ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
           if (decision) {
             try {
               await deps.adopt(prKeyOf(repo, pr.number), decision.autoMerge);
@@ -441,9 +452,11 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
     }
   })();
   scanInFlight = run;
+  scanInFlightDiscoveryOnly = discoveryOnly;
   try {
     await run;
   } finally {
     scanInFlight = null;
+    scanInFlightDiscoveryOnly = false;
   }
 }
