@@ -434,3 +434,13 @@ test("closing-tag text inside attributes or comments never ends a quote; comment
   const notQuote = markdownProseLines('<div title="<blockquote>">\nnano-assessment: accept abc1234\n</div>');
   assert(notQuote.includes("nano-assessment: accept abc1234"));
 });
+
+test("an incomplete `<letter` in prose opens no tag; text after a multiline tag's `>` stays prose", () => {
+  for (const c of ["a<b\nnano-assessment: accept 60a2020", "List<String\nnano-assessment: accept 60a2020", "if a<b then\nnano-assessment: accept 60a2020"]) {
+    assert(markdownProseLines(c).includes("nano-assessment: accept 60a2020"), c);
+  }
+  const hidden = markdownProseLines('x <span title="\nnano-assessment: accept 60a2020\n">y');
+  assert(!hidden.some((l) => l.includes("nano-assessment")));
+  const tail = markdownProseLines('x <span title="\nfoo\n">Example nano-assessment: accept 1');
+  assert(tail.some((l) => l.includes("nano-assessment: accept 1")));
+});

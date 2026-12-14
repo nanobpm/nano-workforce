@@ -236,7 +236,23 @@ export function markdownProseLines(body: string): string[] {
       tagQuote = null;
       pos = scanTag(text, m.index + m[0].length);
       re.lastIndex = pos;
-      if (tagOpen) return;
+      if (tagOpen) {
+        // CommonMark only parses raw HTML for a COMPLETE tag: a `<b` never closed within its
+        // paragraph (`if a<b then`) is literal prose — don't hide the following lines (adversarial review).
+        const para: string[] = [];
+        for (let k = idx + 1; k < lines.length && lines[k].trim() !== ""; k++) para.push(lines[k]);
+        const q = tagQuote;
+        scanTag(para.join("\n"), 0);
+        const completes = !tagOpen;
+        tagOpen = completes;
+        tagQuote = q;
+        if (!completes) {
+          tagOpen = false;
+          tagQuote = null;
+          continue;
+        }
+        return;
+      }
     }
   };
   const scanTicks = (text: string): void => {
@@ -279,7 +295,14 @@ export function markdownProseLines(body: string): string[] {
   for (let l of lines) {
     idx++;
     if (tagOpen) {
-      scanTag(l, 0);
+      const end = scanTag(l, 0);
+      if (tagOpen) continue;
+      // The text after the tag's closing `>` is ordinary prose on that line (adversarial review).
+      const rest = l.slice(end);
+      if (rest.trim() === "") continue;
+      out.push(rest);
+      scanTicks(rest);
+      if (tickOpen === null) opensTag(rest.replace(/(`+)[\s\S]*?\1/g, ""));
       continue;
     }
     if (inHtmlComment) {
