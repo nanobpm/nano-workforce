@@ -685,20 +685,7 @@ export class RelayTranscriptService {
       return;
     }
     void pending
-      .then((placement) => {
-        if (placement === undefined || placement.elementInstanceKey === "") return;
-        const { elementInstanceKey, processInstanceKey, elementId } = placement;
-        state.elementInstanceKey = elementInstanceKey;
-        if (processInstanceKey !== "") state.processInstanceKey = processInstanceKey;
-        if (elementId !== "") state.elementId = elementId;
-        // Enrich the live context if still linked (a no-op once released), and backfill the durable
-        // row if it was already persisted (a no-op before completion) — the two are complementary, so
-        // exactly one lands depending on whether resolution beat completion.
-        // #948: the placement also names the owning process instance (+ root), which the relay's bare
-        // link never knew — without it the cockpit's process focus cannot follow a RUNNING job.
-        this.#correlation()?.attachPlacement?.(jobKey, placement);
-        this.#correlationStore?.setPlacement(jobKey, { elementInstanceKey, processInstanceKey, elementId });
-      })
+      .then((placement) => this.#applyPlacement(jobKey, state, placement))
       .catch((err: unknown) => {
         this.#log.warn("agentic relay element-instance resolution failed — session left un-keyed", {
           stream,
@@ -706,6 +693,24 @@ export class RelayTranscriptService {
           err: String(err),
         });
       });
+  }
+
+  /**
+   * The ONE placement-application path (#948): stash a resolved placement on the stream state, enrich
+   * the live correlation (a no-op once released) and backfill the durable row (a no-op before
+   * completion). Shared by link-time enrichment and the engine reconcile pass, so a failed link-time
+   * lookup (an engine blip) is healed by the next reconcile rather than leaving the job root-less.
+   */
+  #applyPlacement(jobKey: string, state: StreamState, placement: JobPlacement | undefined): void {
+    if (placement === undefined || placement.elementInstanceKey === "") return;
+    const { elementInstanceKey, processInstanceKey, elementId } = placement;
+    state.elementInstanceKey = elementInstanceKey;
+    if (processInstanceKey !== "") state.processInstanceKey = processInstanceKey;
+    if (elementId !== "") state.elementId = elementId;
+    // #948: the placement also names the owning process instance (+ root), which the relay's bare
+    // link never knew — without it the cockpit's process focus cannot follow a RUNNING job.
+    this.#correlation()?.attachPlacement?.(jobKey, placement);
+    this.#correlationStore?.setPlacement(jobKey, { elementInstanceKey, processInstanceKey, elementId });
   }
 
   /** H6 write-side (#149): release an instance-scoped job stream's (`composeStreamId(instance, jobKey)`)
@@ -928,7 +933,17 @@ export class RelayTranscriptService {
     // A live JOB park (a resolved placement) means the job is genuinely active — keep it.
     // This is what spares a mid-job RECONNECT: the harness still holds the engine lease, so the job is
     // still parked even though the old producer connection dropped.
-    if (activeKey !== undefined) return;
+    if (activeKey !== undefined) {
+      // #948: reuse the recovered placement — heals a link-time enrichment that failed on a blip.
+      if (before.linked) {
+        try {
+          this.#applyPlacement(jobKey, before, activeKey);
+        } catch (err) {
+          this.#log.warn("agentic relay reconcile placement enrichment failed", { stream, jobKey, err: String(err) });
+        }
+      }
+      return;
+    }
     // The engine no longer parks this job → it ended (possibly via an unclean exit that skipped the
     // terminal lifecycle event). Re-check the current state — a concurrent completion may already
     // have released it — then release its correlation and flush its transcript.

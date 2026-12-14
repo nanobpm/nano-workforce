@@ -726,6 +726,34 @@ test("#661 no-regression: an ordinary (non-lifecycle) chunk never clears a genui
   service.teardown();
 });
 
+test("#948 reconcile heals a failed link-time placement: a root lookup blip is recovered by the next engine reconcile", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let blip = true;
+  const resolveElementInstance = (jobKey: string) =>
+    blip
+      ? Promise.reject(new Error("engine blip"))
+      : Promise.resolve(
+          jobKey === "k1"
+            ? { elementInstanceKey: "ei-1", processInstanceKey: "child-1", elementId: "task", rootProcessInstanceKey: "root-1" }
+            : undefined,
+        );
+  const { service, hub } = mkCorrelatedService(registry, memoryDb(), correlation, byConnection, {
+    resolveElementInstance,
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, "job-1 line"), p.conn);
+  await new Promise((r) => setImmediate(r));
+  assertEquals(correlation.resolve("k1")?.rootProcessInstanceKey, undefined, "the link-time lookup failed");
+  blip = false;
+  await service.reconcileEngineCorrelations();
+  assertEquals(correlation.resolve("k1")?.rootProcessInstanceKey, "root-1", "reconcile applies the recovered placement");
+  assertEquals(correlation.resolve("k1")?.processInstanceKey, "child-1");
+  assertEquals(correlation.count(), 1, "the active job stays linked");
+  service.teardown();
+});
+
 test("#661 defensive reconcile: an unclean exit (no lifecycle) whose engine job is gone is dropped by the reconcile pass", async () => {
   const registry = new ConnectionRegistry();
   const correlation = new CorrelationRegistry();
