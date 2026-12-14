@@ -190,8 +190,12 @@ export const MCP_TOOL_COUNT_BUDGET = 66;
  * `triage-review` answer variant on `completeUserTask`, and the `triage` kind on `listEscalations`.
  * Combined with the #1160 growth, measured 99,504 bytes serialized. Deliberate, documented growth
  * of a new process surface.
+ *
+ * RAISE PROVENANCE — 100_000 → 101_000 (issue 1223): the read-only `listUnmanagedPrs` door and its
+ * `adoptPr` remedy (see MCP_TOOL_COUNT_BUDGET). Measured 100,785 bytes serialized. Deliberate,
+ * documented growth of a new operator surface — not schema fat.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 100_000;
+export const MCP_SURFACE_BYTES_BUDGET = 101_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
