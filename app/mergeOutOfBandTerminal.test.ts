@@ -91,6 +91,7 @@ function githubFetch(states: Map<number, Live>) {
         head: { sha: "deadbeef" },
       });
     }
+    if (/\/repos\/[^/]+\/[^/]+\/contents\//.test(u.pathname)) return json({ message: "Not Found" }, 404);
     return Promise.resolve(new Response(`unexpected ${u.pathname}`, { status: 500 }));
   };
 }
@@ -384,6 +385,97 @@ test("queued PR with a still-open dependency is dequeued and re-armed via merge-
     else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
   }
   assert(graphql.some((q) => q.includes("dequeuePullRequest")), "the PR is pulled from the merge queue");
+  assertEquals(messages.map((m) => m.name), ["merge-evicted"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+// PR #1137 review: a REFUSED native dequeue (false) while the PR is still enrolled is not an eviction.
+test("queued PR: a refused dequeue does not publish merge-evicted while the PR is still queued", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "queued"), prRow("o/r#200", 200, "converging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      const body = q.includes("dequeuePullRequest")
+        ? { errors: [{ message: "refused" }] }
+        : q.includes("mergeQueueEntry")
+          ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
+          : { data: { repository: { pullRequest: { id: "PR_100" } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assertEquals(messages.length, 0, "no merge-evicted on a refused dequeue");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+// PR #1137 review: `pr.merge` writes `queued` before the token reaches `wait-landed`; a late
+// dependency must not dequeue + flip into a missing `merge-evicted` subscription.
+test("queued PR with a late dependency waits for an observed-open merge-evicted subscription", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "queued"), process_key: "PI-1" }, prRow("o/r#200", 200, "converging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let subscriptionOpen = false;
+  const graphql: string[] = [];
+  const searches: { filter: Record<string, string> }[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      searches.push(JSON.parse(String(init?.body)));
+      const items = subscriptionOpen
+        ? [{ messageName: "merge-evicted", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }]
+        : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      graphql.push(q);
+      const body = q.includes("dequeuePullRequest")
+        ? { data: { dequeuePullRequest: { clientMutationId: null } } }
+        : q.includes("mergeQueueEntry")
+          ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
+          : { data: { repository: { pullRequest: { id: "PR_100" } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const run = async () => {
+    const prev = globalThis.fetch;
+    const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+    } finally {
+      globalThis.fetch = prev;
+      if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+      else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    }
+  };
+  await run();
+  assertEquals(messages.length, 0, "no merge-evicted before the wait-landed subscription exists");
+  assert(!graphql.some((q) => q.includes("dequeuePullRequest")), "not dequeued before the subscription is open");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+  assertEquals(searches.at(-1)?.filter.messageName, "merge-evicted");
+  assertEquals(searches.at(-1)?.filter.processInstanceKey, "PI-1");
+  subscriptionOpen = true;
+  await run();
+  assert(graphql.some((q) => q.includes("dequeuePullRequest")));
   assertEquals(messages.map((m) => m.name), ["merge-evicted"]);
   assertEquals(stores["pull_requests"][0].status, "merging");
 });

@@ -59,6 +59,7 @@ import {
   classifyPrLiveness,
   coalesceTitle,
   dequeuePr,
+  enqueueViaComment,
   ensureFreshHeadRun,
   ensurePromotionPr,
   fetchBranchHead,
@@ -95,6 +96,7 @@ import {
   freshHeadRunAction,
   headRunPresenceCount,
   loadMergeProtocol,
+  loadMergeProtocolChecked,
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
@@ -126,6 +128,7 @@ import {
 } from "./prOverlap.ts";
 import { derivePromotionState, isEpicIntegrationBranch, isPromotable, promotionPrBody, promotionPrTitle } from "./promotion.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
+import { evictFromLandingQueue } from "./queueEviction.ts";
 import {
   defaultProbeExec,
   type ProbeExec,
@@ -3732,8 +3735,29 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // arm-merge), where `pr.merge`'s land-time dependency check parks it at `wait-deps`.
       const pendingDep = await withDependencyLock(prKey, () => firstPendingDependency(data, prKey, token));
       if (pendingDep !== null) {
-        const dequeued = await dequeuePr(repo, number, token);
-        if (dequeued === null) continue; // no transport → retry next pass
+        // Only act into an OPEN `merge-evicted` subscription (PR #1137 review): `pr.merge` writes
+        // `queued` BEFORE its job completes and the token reaches `wait-landed`. Dequeuing+flipping in
+        // that window drops `merge-evicted` and strands the row at unscanned `merging`. Mirrors the
+        // `deps-cleared` path's observed-open guard; unknown (transport) → retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        // Withdraw via the repo's landing protocol; publish only on confirmed removal / authoritative
+        // absence. A refused or unconfirmed dequeue stays `queued` and retries next pass.
+        const eviction = await evictFromLandingQueue({
+          loadProtocol: () => loadMergeProtocolChecked(repo, token),
+          dequeueNative: () => dequeuePr(repo, number, token),
+          nativeMembership: async () =>
+            (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
+          readComments: () => listIssueComments(repo, Number(number), token),
+          postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+        });
+        if (eviction.kind !== "removed") {
+          console.log(`[poller] queued PR awaits dequeue (dependency ${pendingDep} open; ${eviction.detail}) -> ${prKey}`);
+          continue;
+        }
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
