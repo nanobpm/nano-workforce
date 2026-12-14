@@ -1,3 +1,9 @@
+## [0.248.1](https://github.com/nanobpm/nano-workforce/compare/v0.248.0...v0.248.1) (2026-12-14)
+
+### Bug Fixes
+
+* **cockpit:** follow an active task's live worker from the Transcript link ([#949](https://github.com/nanobpm/nano-workforce/issues/949)) ([97384e3](https://github.com/nanobpm/nano-workforce/commit/97384e3293248e97a661c5d5d113b112caa585c4)), closes [#948](https://github.com/nanobpm/nano-workforce/issues/948) [#544](https://github.com/nanobpm/nano-workforce/issues/544) [#948](https://github.com/nanobpm/nano-workforce/issues/948)
+
 ## [0.248.0](https://github.com/nanobpm/nano-workforce/compare/v0.247.3...v0.248.0) (2026-12-14)
 
 ### Features
