@@ -6225,14 +6225,18 @@ export function isManagedPrRow(p: { derived_status: string; process_key?: string
 /** Whether Adopt must NOT (re)start a loop for this tracked row: it is already managed, or it landed.
  *  A locally-`merged` row is only settled when GitHub CONFIRMS the merge (#1223 review): the local
  *  terminal state can disagree with GitHub (the mismatch app/orphanPrSweep.ts handles), and a PR that
- *  is still open must stay adoptable. An unreadable state (`null`) fails closed to "settled". */
+ *  is still open must stay adoptable. An unreadable state (`null`) THROWS a retryable error (#1223 review):
+ *  treating it as settled would let Adopt (and the auto-adopt scan) drop the unmanaged row with no loop. */
 async function adoptionSettled(
   p: { derived_status: string; process_key?: string | null } | null | undefined,
   confirmMerged: () => Promise<boolean | null>,
 ): Promise<boolean> {
   if (p == null) return false;
   if (isManagedPrRow(p)) return true;
-  return p.derived_status === "merged" && (await confirmMerged()) !== false;
+  if (p.derived_status !== "merged") return false;
+  const merged = await confirmMerged();
+  if (merged == null) throw new Error("could not confirm the PR's merge state on GitHub — retry Adopt later");
+  return merged;
 }
 
 /** Reads whether GitHub reports the PR merged (`null` = unreadable). Injectable for tests. */
@@ -6240,7 +6244,7 @@ export type AdoptMergedReader = (repo: string, number: number) => Promise<boolea
 
 /** Bounded state-only read (#1223 review): Adopt is awaited by the poller's auto-adopt, so the merged
  *  confirmation must not run the unbounded, enrichment-heavy `fetchPrState`. A stalled/unreadable
- *  read yields `null`, which `adoptionSettled` fails closed on (the PR stays listed). */
+ *  read yields `null`, on which `adoptionSettled` throws a retryable error (the PR stays listed). */
 export const defaultAdoptMergedReader: AdoptMergedReader = async (repo, number) => {
   const st = await lookupMissingPr(repo, number, readEnv("GITHUB_TOKEN") ?? "");
   // `not_found`/unknown → `null` (fails closed); only an answered state is a verdict.

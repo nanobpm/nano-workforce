@@ -3633,13 +3633,17 @@ test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, 
       ["merged-contradicted", "queued"],
       "the contradicted merged audit is retired so the canonical derivation no longer reads `merged`",
     );
-    for (const verdict of [true, null]) {
-      const f = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
-      const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null, async () => verdict);
-      assertEquals(r.alreadyRunning, true, `merged=${verdict}: replay guard holds (unreadable fails closed)`);
-      assertEquals(f.calls(), 0);
-      assertEquals(f.stores.merges.rows[0].outcome, "merged", "a confirmed/unknown merge keeps its audit");
-    }
+    const done = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+    const r: any = await adoptUnmanagedPr(done.data, done.engine, done.parsed, undefined, async () => null, async () => true);
+    assertEquals(r.alreadyRunning, true, "a confirmed merge holds the replay guard");
+    assertEquals(done.calls(), 0);
+    assertEquals(done.stores.merges.rows[0].outcome, "merged", "a confirmed merge keeps its audit");
+    // An UNKNOWN confirmation is a retryable error: no loop, no audit change, and the row stays listed.
+    const unk = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+    await assertRejects(() => adoptUnmanagedPr(unk.data, unk.engine, unk.parsed, undefined, async () => null, async () => null), Error, "merge state");
+    assertEquals(unk.calls(), 0);
+    assertEquals(unk.stores.merges.rows[0].outcome, "merged");
+    assertEquals(unk.stores.unmanaged_prs.rows.length, 1, "an unknown merge confirmation never drops the unmanaged row");
   });
 });
 
