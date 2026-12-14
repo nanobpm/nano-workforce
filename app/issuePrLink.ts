@@ -102,6 +102,9 @@ export interface IssueComment {
   /** GitHub `author_association` (OWNER / MEMBER / COLLABORATOR / CONTRIBUTOR / NONE …). */
   association: string;
   createdAt: string;
+  /** GitHub `updated_at` — moves when a comment is edited in place (e.g. Mergify's queue status
+   *  comment, issue #1216). Optional: absent on fixtures/transports that don't carry it. */
+  updatedAt?: string;
 }
 
 function narrowComment(c: unknown): IssueComment {
@@ -113,6 +116,7 @@ function narrowComment(c: unknown): IssueComment {
     login: typeof user.login === "string" ? user.login : "",
     association: typeof o.author_association === "string" ? o.author_association : "NONE",
     createdAt: typeof o.created_at === "string" ? o.created_at : "",
+    ...(typeof o.updated_at === "string" ? { updatedAt: o.updated_at } : {}),
   };
 }
 

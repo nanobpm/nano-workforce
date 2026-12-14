@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "../test/assert.ts";
-import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply } from "./mergifyEnqueue.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply, mergifyQueueState } from "./mergifyEnqueue.ts";
 
 const posted = "2026-12-05T06:27:47Z";
 const c = (login: string, body: string, createdAt: string, id = 1) => ({ id, login, body, association: "NONE", createdAt });
@@ -97,4 +97,32 @@ test("an unposted command (no saved id, no matching command comment) is never co
   const stale = [c("mergify[bot]", "Queue requested", "2026-12-05T06:27:56Z")];
   assertEquals(classifyMergifyEnqueue(stale, posted, "@mergifyio queue").kind, "pending");
   assertEquals(classifyMergifyEnqueue(stale, posted, "@mergifyio queue", null).kind, "pending");
+});
+
+// Issue #1216: the real Mergify bodies that produced false `unconfirmed` / `rejected` escalations.
+for (const [body, want] of [
+  ["☑️ Command `queue` ignored because it is already running from a previous command.", "confirmed"],
+  ["Waiting for the failed checks of #2973", "confirmed"],
+  ["Entered the queue", "confirmed"],
+  ["Left the queue · `formal (tlc)` failed", "rejected"],
+  ["✅ Merged into main", "confirmed"],
+] as const) {
+  test(`classifyMergifyReply #1216: ${JSON.stringify(body)} → ${want}`, () => {
+    assertEquals(classifyMergifyReply(body), want);
+  });
+}
+
+test("mergifyQueueState #1216: the newest EDIT of the status comment wins", () => {
+  const status = (body: string, updatedAt: string) => ({ ...c("mergify[bot]", body, "2026-01-01T00:00:05Z", 2), updatedAt });
+  assertEquals(mergifyQueueState([status("Entered the queue", "2026-01-01T00:00:05Z")]).kind, "queued");
+  assertEquals(mergifyQueueState([status("✅ Merged into main", "2026-01-01T00:40:00Z")]).kind, "merged");
+  assertEquals(mergifyQueueState([status("Left the queue · `formal (tlc)` failed", "2026-01-01T00:40:00Z")]).kind, "left");
+  assertEquals(mergifyQueueState([c("someone", "Entered the queue", "2026-01-01T00:00:05Z")]).kind, "unknown");
+});
+
+test("classifyMergifyEnqueue #1216: a status comment edited to Merged after the enqueue window confirms", () => {
+  const cmd = c("jwulf", "@mergifyio queue", "2026-01-01T00:00:00Z", 10);
+  // Created by a PRIOR command (older id, before the window), edited in place after our command.
+  const status = { ...c("mergify[bot]", "✅ Merged into main", "2025-12-31T23:00:00Z", 5), updatedAt: "2026-01-01T00:30:00Z" };
+  assertEquals(classifyMergifyEnqueue([cmd, status], "2026-01-01T00:00:00Z", "@mergifyio queue", 10).kind, "confirmed");
 });

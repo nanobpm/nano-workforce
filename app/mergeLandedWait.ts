@@ -23,8 +23,10 @@ import { isoDuration } from "./reviewWait.ts";
  * it escalates to a human. Deliberately generous — a native GitHub merge queue legitimately takes a
  * while to build the prospective merged commit and run its required checks — while still bounded so a
  * never-enqueued PR (the Mergify-eligible-but-unqueued wedge, #556) surfaces to a human rather than
- * hanging forever. */
-export const DEFAULT_MERGE_LANDED_WAIT_TIMEOUT = "PT1H";
+ * hanging forever. PT2H (issue #1216): a serial Mergify queue (batch 1..5, ~20 min CI) was observed
+ * taking 27 min to 1 h 14 min, so PT1H escalated PRs that were still legitimately queued; and while
+ * Mergify still reports the PR queued, `pr.landed-probe` re-arms the wait instead of escalating. */
+export const DEFAULT_MERGE_LANDED_WAIT_TIMEOUT = "PT2H";
 
 /** Validate the operator-supplied merge-queue landing timeout (env
  * `NANO_PR_MERGE_LANDED_WAIT_TIMEOUT`, ISO-8601 duration), falling back to

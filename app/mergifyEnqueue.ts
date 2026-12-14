@@ -31,8 +31,25 @@ export function isMergifyBot(login: string): boolean {
 // when present, else (2) only the command-result headline (the first line of prose).
 const REJECTED_STATES = /^(dequeued|cancel+ed|failed|error)$/i;
 const CONFIRMED_STATES = /^(queued|waiting.*|merged|running|checks.*|pending)$/i;
-const REJECTED = /🛑|cancel+ed|\bfailed\b|not allowed|\berror\b|has been dequeued/i;
-const CONFIRMED = /queue requested|\bqueued\b|waiting for|merged/i;
+const REJECTED = /🛑|cancel+ed|\bfailed\b|not allowed|\berror\b|has been dequeued|left the queue/i;
+const CONFIRMED = /queue requested|\bqueued\b|waiting for|merged|entered the queue/i;
+// Headlines that mean "still in the queue" even though they contain a REJECTED word (issue #1216):
+// a repeat command ignored because the first is "already running", and a bisected batch "waiting
+// for the failed checks of #A" (other PRs' failures — this PR is still queued). Tested FIRST.
+const STILL_QUEUED = /already running|waiting for the failed checks/i;
+
+/** The command-result headline: the first non-quoted prose line (comments stripped). */
+function headlineOf(body: string): string {
+  return (
+    body
+      .replace(/<!--[\s\S]*?-->/g, "\n")
+      .split("\n")
+      // A `>`-quoted line is Mergify echoing the command (e.g. "> `queue`"), never the result.
+      .filter((l) => !/^\s*>/.test(l))
+      .map((l) => l.replace(/^[#\s]+/, "").trim())
+      .find((l) => l !== "") ?? ""
+  );
+}
 
 /** Pure: the verdict carried by ONE Mergify comment body, or `null` when it is not decisive. */
 export function classifyMergifyReply(body: string): "confirmed" | "rejected" | null {
@@ -41,17 +58,52 @@ export function classifyMergifyReply(body: string): "confirmed" | "rejected" | n
     if (REJECTED_STATES.test(state)) return "rejected";
     if (CONFIRMED_STATES.test(state)) return "confirmed";
   }
-  const headline =
-    body
-      .replace(/<!--[\s\S]*?-->/g, "\n")
-      .split("\n")
-      // A `>`-quoted line is Mergify echoing the command (e.g. "> `queue`"), never the result.
-      .filter((l) => !/^\s*>/.test(l))
-      .map((l) => l.replace(/^[#\s]+/, "").trim())
-      .find((l) => l !== "") ?? "";
+  const headline = headlineOf(body);
+  if (STILL_QUEUED.test(headline)) return "confirmed";
   if (REJECTED.test(headline)) return "rejected";
   if (CONFIRMED.test(headline)) return "confirmed";
   return null;
+}
+
+/** Pure: the headline of a Mergify comment says the PR was MERGED (e.g. "✅ Merged into main"). */
+export function isMergedReply(body: string): boolean {
+  if (classifyMergifyReply(body) !== "confirmed") return false;
+  const state = /"state"\s*:\s*"([^"]*)"/i.exec(body)?.[1];
+  if (state !== undefined) return /^merged$/i.test(state);
+  const headline = headlineOf(body);
+  return /\bmerged\b/i.test(headline) && !STILL_QUEUED.test(headline);
+}
+
+/** The latest time a comment's body was set: `updatedAt` when Mergify edited it in place. */
+function lastTouched(c: IssueComment): number {
+  const created = Date.parse(c.createdAt);
+  const updated = Date.parse(c.updatedAt ?? "");
+  if (Number.isFinite(updated) && (!Number.isFinite(created) || updated > created)) return updated;
+  return created;
+}
+
+export type MergifyQueueState =
+  | { kind: "queued"; detail: string }
+  | { kind: "merged"; detail: string }
+  | { kind: "left"; detail: string }
+  | { kind: "unknown" };
+
+/** Pure (issue #1216): the PR's CURRENT Mergify queue state, read from the body of Mergify's most
+ * recently created-or-edited decisive comment. Mergify edits its queue status comment in place
+ * ("Entered the queue" → "✅ Merged into main" / "Left the queue · X failed"), so the newest
+ * `updatedAt` wins regardless of when the comment was created. */
+export function mergifyQueueState(comments: readonly IssueComment[]): MergifyQueueState {
+  const mine = comments
+    .filter((c) => isMergifyBot(c.login) && Number.isFinite(lastTouched(c)))
+    .sort((a, b) => lastTouched(b) - lastTouched(a) || b.id - a.id);
+  for (const c of mine) {
+    const v = classifyMergifyReply(c.body);
+    if (v === null) continue;
+    const detail = excerpt(c.body);
+    if (v === "rejected") return { kind: "left", detail };
+    return isMergedReply(c.body) ? { kind: "merged", detail } : { kind: "queued", detail };
+  }
+  return { kind: "unknown" };
 }
 
 function excerpt(body: string): string {
@@ -88,9 +140,12 @@ export function classifyMergifyEnqueue(
   // visible (e.g. a crash between the write-ahead reservation and the POST). Without an anchor, an
   // OLDER command's acknowledgement inside the skew window could falsely confirm an unposted one.
   if (command && anchorId === -1) return { kind: "pending" };
+  // A Mergify status comment EDITED after the command (issue #1216: it is created once and updated
+  // in place) carries the current state even when it was created earlier, e.g. by a prior command.
+  const editedSince = (c: IssueComment) => Number.isFinite(Date.parse(c.updatedAt ?? "")) && Date.parse(c.updatedAt ?? "") >= since + 1000;
   const replies = comments
-    .filter((c) => isMergifyBot(c.login) && inWindow(c) && c.id > anchorId)
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id);
+    .filter((c) => isMergifyBot(c.login) && ((inWindow(c) && c.id > anchorId) || editedSince(c)))
+    .sort((a, b) => lastTouched(b) - lastTouched(a) || b.id - a.id);
   for (const c of replies) {
     const v = classifyMergifyReply(c.body);
     if (v !== null) return { kind: v, detail: excerpt(c.body) };

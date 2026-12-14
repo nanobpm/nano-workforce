@@ -218,6 +218,23 @@ test("pr.merge #1165: an enqueue already confirmed for this head is not re-poste
   });
 });
 
+test("pr.merge #1216: a retry never posts a second queue command while Mergify reports the PR in the queue", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let comments: any[] = [];
+    const h = mergifyHandler(() => comments);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    // 1st attempt: Mergify answers nothing in the bound → unconfirmed escalation.
+    assertEquals((await h(job, app)).mergeStatus, "blocked");
+    // Its status comment (created earlier, by a previous command) now says the PR is in the queue.
+    comments = [{ ...mergifyReply("Entered the queue", "2020-01-01T00:00:00Z"), id: 0 }];
+    for (const r of stores.merges) r.at = new Date(Date.now() - 3_600_000).toISOString(); // past the confirm bound
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 1);
+  });
+});
+
 test("pr.merge #1165: a LATER identical command never hides the saved attempt's confirmation (no duplicate post)", async () => {
   await withGithub(mergifyRoutes, async (calls) => {
     const { app, stores } = fakeApp();

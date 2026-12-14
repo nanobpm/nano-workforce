@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
-import { probeLanded } from "./worker.ts";
+import type { IssueComment } from "../../app/issuePrLink.ts";
+import { probeLanded as probe } from "./worker.ts";
+
+const noComments = async () => [];
+const probeLanded = async (...a: [string, number, string, Parameters<typeof probe>[3]]) =>
+  (await probe(...a, noComments)).landedVerdict;
 
 const base: PrState = {
   merged: false,
@@ -38,4 +43,38 @@ test("landed-probe: closed unmerged reads evicted", async () => {
 test("landed-probe: unreadable state is conservative (waiting)", async () => {
   assertEquals(await probeLanded("a/b", 1, "", fake(null)), "waiting");
   assertEquals(await probeLanded("a/b", 1, "", fake(null, true)), "waiting");
+});
+
+const mergify = (body: string, createdAt = "2026-12-01T00:00:00Z", updatedAt?: string): IssueComment => ({
+  id: 9,
+  body,
+  login: "mergify[bot]",
+  association: "NONE",
+  createdAt,
+  ...(updatedAt ? { updatedAt } : {}),
+});
+
+test("landed-probe #1216: Mergify still reports the PR queued → queued (extend, don't escalate)", async () => {
+  const out = await probe("a/b", 1, "", fake(base), async () => [mergify("Entered the queue")]);
+  assertEquals(out.landedVerdict, "queued");
+});
+test("landed-probe #1216: a status comment EDITED to waiting-on-others still reads queued", async () => {
+  const out = await probe("a/b", 1, "", fake(base), async () => [
+    mergify("Waiting for the failed checks of #2973", "2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z"),
+  ]);
+  assertEquals(out.landedVerdict, "queued");
+});
+test("landed-probe #1216: the PR LEFT the queue → waiting with Mergify's reason", async () => {
+  const out = await probe("a/b", 1, "", fake(base), async () => [
+    mergify("Entered the queue", "2026-12-01T00:00:00Z", "2026-12-01T00:30:00Z"),
+    { ...mergify("Left the queue · `formal (tlc)` failed", "2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z"), id: 8 },
+  ]);
+  assertEquals(out.landedVerdict, "waiting");
+  assertEquals(out.landedDetail.includes("Left the queue · `formal (tlc)` failed"), true);
+});
+test("landed-probe #1216: unreadable comments escalate as before (waiting)", async () => {
+  const out = await probe("a/b", 1, "", fake(base), async () => {
+    throw new Error("boom");
+  });
+  assertEquals(out.landedVerdict, "waiting");
 });

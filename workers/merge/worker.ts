@@ -52,7 +52,7 @@ import {
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
-import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS } from "../../app/mergifyEnqueue.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
 function parseCommentId(detail: string | null): number | null {
@@ -469,6 +469,13 @@ export function makeHandler(deps: {
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
       const headAfterLookup =
         priorEnqueue !== undefined ? await readHeadSha(repo, prNumber).catch(() => null) : headNow;
+      // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
+      // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
+      // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
+      const queueStateNow: MergifyQueueState =
+        priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
+          ? mergifyQueueState(priorComments)
+          : { kind: "unknown" };
       if (priorEnqueue !== undefined && priorComments === null) {
         // A prior same-head enqueue exists but its replies are unreadable: never re-post blind.
         outcome = "retry";
@@ -504,6 +511,12 @@ export function makeHandler(deps: {
               ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
               : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
         }
+      } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
+        // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
+        // #1216): Mergify answers it "ignored because it is already running", which is noise at
+        // best. Its current status comment is authoritative — park on the landing wait.
+        outcome = "queued";
+        detail = `already in the Mergify queue (${queueStateNow.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
       } else {
         const postedAt = new Date().toISOString();
         const enqueueRow = (idPart: string) => ({
