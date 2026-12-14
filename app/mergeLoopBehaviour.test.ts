@@ -1896,3 +1896,22 @@ test("a head change resets the stall budget and the pending-checks clock (#1215)
   assert(!completedElementIds(engine).has("merge-esc-conflict"), "the new head must start with a fresh budget");
   assertEquals(instanceVars(engine).stallHead, "h2");
 });
+
+test("a retry answer after a pending-checks timeout restarts the pending budget on the same head (#1215)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  const engine = await boot({
+    vars: { checksPendingTimeout: "PT20M" },
+    responses: { "pr.merge-stall-probe": realProbe(clock, () => pendingState("h1", ["build"])) },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await stepMinutes(engine, clock, 31);
+  await stepMinutes(engine, clock, 24);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  // The operator re-runs CI (head unchanged) and replies retry: the loop must grant a fresh budget.
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
+  await stepMinutes(engine, clock, 31 + 10); // re-armed wait + 10 min of a re-run that is still pending
+  const tasks = await engine.searchUserTasks({});
+  assertEquals(tasks.length, 1, "a retry on the same head must not re-escalate immediately");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable-repoll");
+  assertEquals(instanceVars(engine).pendingTimedOut, false);
+});

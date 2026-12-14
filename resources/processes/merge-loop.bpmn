@@ -531,6 +531,10 @@
           <zeebe:output source="=if answer = null or mergeState != &#34;conflict&#34; then null else (if trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;) then null else trim(answer))" target="mergeRebaseInstructions" />
           <zeebe:output source="=null" target="status" />
           <zeebe:output source="=null" target="ciBlockedReconciled" />
+          <zeebe:output source="=0" target="mergeStallRounds" />
+          <zeebe:output source="=null" target="checksPendingSince" />
+          <zeebe:output source="=null" target="pendingTimedOut" />
+          <zeebe:output source="=null" target="pendingHold" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_answerRecord</bpmn:incoming>
