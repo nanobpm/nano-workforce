@@ -29,6 +29,7 @@ import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
   classifyPrLiveness,
+  confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
   fetchLatestCopilotReview,
@@ -54,7 +55,7 @@ import {
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
-import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS } from "../../app/mergifyEnqueue.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
 function parseCommentId(detail: string | null): number | null {
@@ -122,6 +123,8 @@ export function makeHandler(deps: {
   readHeadSha: HeadReader;
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
+  /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
+  confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -133,6 +136,7 @@ export function makeHandler(deps: {
   const { readReview, readHeadSha } = deps;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
+  const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -160,7 +164,11 @@ export function makeHandler(deps: {
   // to the normal path rather than blocking a genuine merge.
   const pre = await fetchPrState(repo, prNumber, token).catch(() => null);
   const liveness = classifyPrLiveness(pre);
-  if (liveness === "merged") {
+  // Verify-before-terminal (issue #1221, PR #1224 review): `fetchPrState`'s `merged` is a weaker OR
+  // predicate, and a `merged` audit row alone makes the read model report terminal success. Only
+  // short-circuit when GitHub canonically confirms the merge (state MERGED + mergedAt); otherwise
+  // fall through to the normal protocol exactly like an unreadable state.
+  if (liveness === "merged" && (await confirmMerged(repo, prNumber, token).catch(() => null)) === true) {
     await recordMergedOnce(app.data, {
       pr_key: prKey,
       method: "already-merged",
@@ -469,10 +477,12 @@ export function makeHandler(deps: {
         // can never stretch past the confirmation bound or the job lease. A timed-out lookup is
         // treated as unreadable → retry without re-posting (fail closed).
         const windowLeft = Number.isFinite(priorAt) ? priorAt + confirmBoundMs - clock() : 0;
-        const priorComments =
-          priorEnqueue !== undefined
-            ? await boundedRead(() => readComments(repo, prNumber), windowLeft > 0 ? windowLeft : confirmBoundMs)
-            : null;
+        // Read the comments before EVERY prospective enqueue (review #1220): a maintainer may already
+        // have queued the PR with no local audit row, and Mergify's status comment then says so.
+        const priorComments = await boundedRead(
+          () => readComments(repo, prNumber),
+          priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs,
+        );
         const priorAnchorId = parseCommentId(
           typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
         );
@@ -489,12 +499,34 @@ export function makeHandler(deps: {
           priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-        const headAfterLookup =
-          priorEnqueue !== undefined ? await readHeadSha(repo, prNumber).catch(() => null) : headNow;
-        if (priorEnqueue !== undefined && priorComments === null) {
-          // A prior same-head enqueue exists but its replies are unreadable: never re-post blind.
+        const headAfterLookup = await readHeadSha(repo, prNumber).catch(() => null);
+        // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
+        // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
+        // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
+        // With no prior same-head row there is no enqueue time to scope to: only a CURRENT `queued`
+        // status counts then (a `merged` report on an open PR is a stale leftover).
+        // Only reports already visible at lookup time count (a snapshot can't hold a later reply).
+        const lookupAt = clock();
+        const unscoped =
+          priorEnqueue === undefined && priorComments !== null
+            ? mergifyQueueState(
+                priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
+              )
+            : null;
+        const queueStateNow: MergifyQueueState =
+          priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
+            ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
+            : unscoped !== null && unscoped.kind === "queued"
+            ? unscoped
+            : { kind: "unknown" };
+        if (priorComments === null) {
+          // The comment lookup is unreadable: never post blind — a prior same-head command may be
+          // awaiting its reply, or a maintainer may already have queued the PR (review #1220).
           outcome = "retry";
-          detail = `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`;
+          detail =
+            priorEnqueue !== undefined
+              ? `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`
+              : `could not read the PR comments to check Mergify's queue status; retrying without posting`;
         } else if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
           outcome = "retry";
           detail =
@@ -526,6 +558,12 @@ export function makeHandler(deps: {
                 ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
                 : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
           }
+        } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
+          // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
+          // #1216): Mergify answers it "ignored because it is already running", which is noise at
+          // best. Its current status comment is authoritative — park on the landing wait.
+          outcome = "queued";
+          detail = `already in the Mergify queue (${queueStateNow.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
         } else {
           const postedAt = new Date().toISOString();
           const enqueueRow = (idPart: string) => ({

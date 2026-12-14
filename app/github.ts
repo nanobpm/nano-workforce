@@ -2403,6 +2403,31 @@ export function requiredChecksVerdict(
   return "pass";
 }
 
+/** The OUTSTANDING (absent or still-pending) declared-required check names on this head — the same
+ * per-name evaluation as {@link requiredChecksVerdict}, so a missing required check counts as
+ * outstanding and an optional pending check does not (PR #1219 review). When requirements are
+ * unknown (no protocol / none declared) or the transport can't enumerate checks, falls back
+ * conservatively to every pending check name. */
+export function outstandingRequiredChecks(
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  protocol?: MergeProtocol,
+): string[] {
+  const required = protocol?.requiredChecks ?? [];
+  if (required.length === 0 || s.failingChecks < 0) return [...s.pendingCheckNames];
+  const present = new Set(s.presentCheckNames);
+  const pending = new Set(s.pendingCheckNames);
+  const out: string[] = [];
+  for (const rc of required) {
+    if (!present.has(rc.name)) {
+      out.push(rc.name);
+      continue;
+    }
+    const gates = s.checkGateConclusions[rc.name] ?? [];
+    if (pending.has(rc.name) || gates.some((g) => g === "")) out.push(rc.name);
+  }
+  return out;
+}
+
 /** True for Mergify's merge-queue check run (e.g. "Mergify Merge Queue" / "Mergify — Merge Queue"). */
 export function isMergifyQueueCheck(name: string): boolean {
   return /mergify/i.test(name) && /queue/i.test(name);
@@ -2578,6 +2603,53 @@ export function isTransientMergeRace(detail: string): boolean {
   );
 }
 
+/** Pure: does a live PR read CONFIRM the PR merged — `state === "MERGED"` AND a non-empty
+ * `mergedAt` (issue #1221)? The ONE predicate every terminal-`merged` write gates on. */
+export function isConfirmedMerged(view: { state?: string | null; mergedAt?: string | null } | null): boolean {
+  if (view === null) return false;
+  return String(view.state ?? "").toUpperCase() === "MERGED" && typeof view.mergedAt === "string" && view.mergedAt.trim() !== "";
+}
+
+/** Read whether GitHub confirms the PR merged (`gh pr view --json state,mergedAt`, or the REST pull
+ * on the token transport). `true`/`false` from a successful read; `null` when the PR could not be
+ * read (no transport, transport failure) — callers must not treat `null` as confirmation. */
+export async function confirmMergedOnGitHub(
+  repo: string,
+  number: number | string,
+  token: string,
+): Promise<boolean | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"]);
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      return isConfirmedMerged(JSON.parse(out) as { state?: string; mergedAt?: string | null });
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const j = (await r.json()) as { merged?: boolean; merged_at?: string | null; state?: string };
+    return isConfirmedMerged({ state: j.merged === true ? "MERGED" : (j.state ?? ""), mergedAt: j.merged_at ?? null });
+  } catch {
+    return null;
+  }
+}
+
+/** After a merge call reported success, report `merged` ONLY when GitHub confirms it (issue #1221);
+ * otherwise `queued`, so the merge loop parks on its bounded landed-or-timeout race (which re-probes
+ * and escalates if the PR never lands) instead of recording a terminal success GitHub denies. */
+async function verifiedMergeOutcome(
+  repo: string,
+  number: number | string,
+  token: string,
+  detail: string,
+): Promise<MergeResult> {
+  if ((await confirmMergedOnGitHub(repo, number, token)) === true) return { outcome: "merged", detail };
+  return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
+}
+
 /** Attempt to land the PR. Returns `merged` (landed now), `queued` (added to the repo's merge
  * queue — the poller then watches for it to land), `retry` (a transient base/head-moved race —
  * GitHub says to re-attempt on the settled base, no human needed), or `blocked` (GitHub refused —
@@ -2598,7 +2670,10 @@ export async function mergePr(
       const out = await runGh(args);
       // gh prints "… will be added to the merge queue" when the branch requires one.
       if (/merge queue/i.test(out)) return { outcome: "queued", detail: out.trim() };
-      return { outcome: "merged", detail: out.trim() || "merged" };
+      // A zero exit is NOT proof the PR landed (issue #1221): gh exits 0 when it enables auto-merge or
+      // hands the PR to an external queue without saying "merge queue", and the loop then recorded a
+      // terminal `merged` for a PR GitHub still reports OPEN (orphaning it). Verify before terminal.
+      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // A merge-queue-required branch surfaces as an error on older gh; treat as queued when the
@@ -2630,10 +2705,10 @@ export async function mergePr(
     // marking it merged prematurely.
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const body = (await r.json().catch(() => ({}))) as { merged?: boolean };
-    if (body.merged) return { outcome: "merged", detail: "merged" };
-    const st = await fetchPrState(repo, number, token).catch(() => null);
-    if (st?.merged) return { outcome: "merged", detail: "merged" };
-    return { outcome: "queued", detail: "merge accepted; PR not yet landed (awaiting merge queue)" };
+    // `merged: true` in the merge PUT's own response IS GitHub's confirmation that the merge commit
+    // exists; anything else is verified against the live PR before a terminal `merged` (issue #1221).
+    if (body.merged === true) return { outcome: "merged", detail: "merged" };
+    return await verifiedMergeOutcome(repo, number, token, "merge accepted");
   }
   const detail = `github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim();
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
@@ -3296,4 +3371,80 @@ export async function updatePrBranch(
   } catch {
     return false;
   }
+}
+
+/** An OPEN pull request as the orphan-PR sweep reads it (issue #1221). */
+export interface OpenPrSummary {
+  number: number;
+  url: string;
+  headRef: string;
+  body: string;
+  createdAt: string;
+}
+
+/** List EVERY OPEN pull request of a repo (head ref + body, for nwf-marker detection) — issue #1221's
+ * orphan sweep. Paginates through all open PRs on both transports (an old orphan beyond a fixed cap
+ * would otherwise never be examined), bounded by ONE deadline (`timeoutMs`) shared across the gh call
+ * / every REST page, so a stalled read throws into the sweep's incomplete-read guard instead of
+ * wedging the self-scheduling poller. `null` when no transport is usable. Throws on a transport
+ * failure or timeout so the caller logs and retries next sweep. */
+export const LIST_OPEN_PRS_TIMEOUT_MS = 120_000;
+
+export async function listOpenPrs(
+  repo: string,
+  token: string,
+  opts: { timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+): Promise<OpenPrSummary[] | null> {
+  const timeoutMs = opts.timeoutMs ?? LIST_OPEN_PRS_TIMEOUT_MS;
+  if (await useGh()) {
+    const out = await runGh(
+      [
+      "pr",
+      "list",
+      "--repo",
+      repo,
+      "--state",
+      "open",
+      "--json",
+        "number,url,headRefName,body,createdAt",
+        "--limit",
+        // gh paginates internally up to this; effectively "all open PRs".
+        "100000",
+      ],
+      { timeoutMs },
+    );
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string }[];
+    return arr.map((p) => ({
+      number: Number(p.number),
+      url: p.url ?? "",
+      headRef: p.headRefName ?? "",
+      body: p.body ?? "",
+      createdAt: p.createdAt ?? "",
+    }));
+  }
+  if (!token) return null;
+  const out: OpenPrSummary[] = [];
+  const signal = AbortSignal.timeout(timeoutMs);
+  for (let page = 1; ; page++) {
+    const r = await githubFetch(
+      `https://api.github.com/repos/${repo}/pulls?state=open&per_page=100&page=${page}`,
+      { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" }, signal },
+      opts.fetchImpl,
+    );
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
+    for (const p of arr) {
+      out.push({
+        number: Number(p.number),
+        url: p.html_url ?? "",
+        headRef: p.head?.ref ?? "",
+        body: p.body ?? "",
+        createdAt: p.created_at ?? "",
+      });
+    }
+    if (arr.length < 100) break;
+  }
+  return out;
 }

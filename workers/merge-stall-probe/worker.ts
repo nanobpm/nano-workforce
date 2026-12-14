@@ -18,8 +18,10 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
-import { classifyMergeability, classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
-import { loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
+import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -42,6 +44,18 @@ interface Out extends Record<string, unknown> {
   // gates its "required review approval" wording on this being 0 too (never claims a verified
   // blocker off a half-settled rollup).
   pendingChecks: number;
+  updatePending: boolean;
+  // Issue #1215 — per-head stall accounting. `stallRoundsNext` becomes `mergeStallRounds` (reset on a
+  // head change; NOT incremented while checks are merely pending inside `checksPendingTimeout`).
+  stallRoundsNext: number;
+  stallHead: string | null;
+  checksPendingSince: string | null;
+  /** Checks are pending on this head and still within the time budget — keep re-polling. */
+  pendingHold: boolean;
+  /** Checks stayed pending past the budget — escalate naming them. */
+  pendingTimedOut: boolean;
+  pendingChecksList: string;
+  pendingMinutes: number;
 }
 
 /** Injectable GitHub readers (tests stub them); the default export binds the real ones. */
@@ -53,17 +67,96 @@ export interface StallProbeDeps {
    * escalate) — the branch update is in flight and will move the head. Bounded by the remedy's own
    * window, so a never-applied update stops holding. */
   isUpdatePending: (repo: string, prNumber: number, headOid: string) => boolean;
+  /** Wall clock (ms) — injectable so tests drive the pending-checks budget with a fake clock. */
+  now: () => number;
+}
+
+/** Per-head stall accounting carried across probes in process variables (issue #1215). */
+export interface StallAccount {
+  stallRoundsNext: number;
+  stallHead: string | null;
+  checksPendingSince: string | null;
+  pendingHold: boolean;
+  pendingTimedOut: boolean;
+  pendingChecksList: string;
+  pendingMinutes: number;
+}
+
+/**
+ * Pure accounting of one probe (issue #1215). A head change resets the stall budget and the
+ * pending-checks clock. A `waiting` verdict with checks still pending is bounded by TIME
+ * (`timeout`, measured from the first probe that saw this head's checks pending) and is never
+ * charged to `mergeStallRounds`; once the time budget is spent the round counter is forced past
+ * `mergeStallMax` so `gw-merge-stall` escalates. Every other probe charges one stall round.
+ */
+export function accountStall(a: {
+  rounds: number;
+  max: number;
+  prevHead: string | null;
+  prevPendingSince: string | null;
+  head: string | null;
+  mergeState: string;
+  pendingNames: string[];
+  timeout: string;
+  nowMs: number;
+  /** The GitHub read failed: no head was observed, so the pending clock is preserved, not reset. */
+  unreadable?: boolean;
+}): StallAccount {
+  const headMoved = a.head !== null && a.head !== "" && a.head !== a.prevHead;
+  const baseRounds = headMoved ? 0 : a.rounds;
+  const stallHead = a.head !== null && a.head !== "" ? a.head : a.prevHead;
+  const sinceRaw = headMoved ? null : a.prevPendingSince;
+  const idle = { pendingHold: false, pendingTimedOut: false, pendingChecksList: "", pendingMinutes: 0 };
+  if (a.mergeState !== "waiting" || a.pendingNames.length === 0) {
+    // An unreadable probe observed nothing — keep the pending clock so a transient read failure
+    // can't grant a fresh pending budget (PR #1219 review).
+    const keepSince = a.unreadable === true ? sinceRaw : null;
+    return { stallRoundsNext: baseRounds + 1, stallHead, checksPendingSince: keepSince, ...idle };
+  }
+  const parsed = sinceRaw === null ? Number.NaN : Date.parse(sinceRaw);
+  const sinceMs = Number.isFinite(parsed) ? parsed : a.nowMs;
+  const elapsed = Math.max(0, a.nowMs - sinceMs);
+  const budget = isoDurationToMs(a.timeout, DEFAULT_CHECKS_PENDING_TIMEOUT);
+  const timedOut = elapsed >= budget;
+  return {
+    stallRoundsNext: timedOut ? Math.max(a.max, baseRounds) + 1 : baseRounds,
+    stallHead,
+    checksPendingSince: new Date(sinceMs).toISOString(),
+    pendingHold: !timedOut,
+    pendingTimedOut: timedOut,
+    pendingChecksList: a.pendingNames.join(", "),
+    pendingMinutes: Math.floor(elapsed / 60_000),
+  };
 }
 
 const realDeps: StallProbeDeps = {
   readState: (repo, prNumber, token) => fetchPrState(repo, prNumber, token, { withReviewThreads: true }),
-  readProtocol: (repo, token) => loadMergeProtocol(repo, token),
+  readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
+  now: () => Date.now(),
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   return async (job, app) => {
   const { repo, prNumber } = job.variables;
+  const v = job.variables;
+  const rounds = typeof v.mergeStallRounds === "number" ? v.mergeStallRounds : 0;
+  const max = typeof v.mergeStallMax === "number" ? v.mergeStallMax : 0;
+  const prevHead = v.stallHead ?? null;
+  const prevPendingSince = v.checksPendingSince ?? null;
+  const account = (head: string | null, mergeState: string, pendingNames: string[], unreadable = false): StallAccount =>
+    accountStall({
+      rounds,
+      max,
+      prevHead,
+      prevPendingSince,
+      head,
+      mergeState,
+      pendingNames,
+      timeout: v.checksPendingTimeout ?? DEFAULT_CHECKS_PENDING_TIMEOUT,
+      nowMs: deps.now(),
+      unreadable,
+    });
   const token = process.env.GITHUB_TOKEN ?? "";
 
   // Re-derive ground truth exactly as the poller does (service.ts block 2). Load the repo's merge
@@ -83,7 +176,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // `gw-merge-stall` would then keep bypassing the stall cap on the stale flag even after the
     // remedy's bounded hold expired. Returning `false` keeps a GitHub outage from turning the
     // bounded hold into an indefinite re-poll.
-    return { mergeState: "waiting", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0 };
+    return { mergeState: "waiting", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(null, "waiting", [], true) };
   }
   // Issue #951: re-read PR liveness BEFORE any verdict. A PR that already MERGED (e.g. a human
   // queued it while the loop waited) or was CLOSED must never reach an escalation: surface `ready`,
@@ -97,7 +190,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     });
     // `updatePending: false` here too: a terminal PR short-circuits the merge, so a stale hold
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
-    return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0 };
+    return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
   }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
   let mergeState = classifyMergeability(st, protocol ?? undefined);
@@ -136,6 +229,15 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     failingChecksList: st.failingCheckNames.join("\n"),
     reviewThreads: st.unresolvedThreads,
     pendingChecks: st.pendingCheckNames.length,
+    // An update-pending hold is the remedy's own bounded window, not a pending-CI wait.
+    // An unreadable policy (protocol === null) can't confirm a required check is gone, so it must not
+    // reset the pending clock on an unchanged head (PR #1219 review) — treat it like an unreadable probe.
+    ...account(
+      st.headRefOid || null,
+      mergeState,
+      updatePending ? [] : outstandingRequiredChecks(st, protocol ?? undefined),
+      protocol === null,
+    ),
   };
   };
 }

@@ -1,25 +1,50 @@
 // pr.mark-merged — the PR has landed (directly or via the merge queue). Record the terminal
 // `merged` state; the merge audit trail is written by pr.merge, so this only closes the row out.
+//
+// Verify-before-terminal (issue #1221): every path into this task (direct merge, `merge-landed`,
+// the landed-probe) converges here, so this is the ONE gate that refuses to record `merged` for a
+// PR GitHub still reports as not merged. A definite "not merged" read throws — an engine incident
+// on the merge loop (retryable once the PR really lands) instead of a silently orphaned open PR.
+// An UNREADABLE state (transport hiccup / no transport) does not block: the upstream paths already
+// verified the landing, and wedging a genuinely merged PR on a GitHub blip would be the worse failure.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { confirmMergedOnGitHub } from "../../app/github.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MarkMergedIn` in merge-loop.bpmn) — ADR 0040.
 type In = WorkerInputs["pr.mark-merged"];
 
-const handler: AppJobHandler<In> = async (job, app) => {
-  const now = new Date().toISOString();
-  await app.data.table("pull_requests", "pr_key").update(job.variables.prKey, {
-    status: "merged",
-    merged_at: now,
-    updated_at: now,
-  });
+export type ConfirmMerged = (repo: string, number: number, token: string) => Promise<boolean | null>;
 
-  // If this PR was the last of its epic to land, kick off the retrospective. Best-effort: a
-  // failure here (or no epic) must never fail marking the PR merged — the retro is advisory.
-  await maybeStartRetro(app.data, app.engine, job.variables.prKey, app.log);
+export function makeHandler(confirm: ConfirmMerged = confirmMergedOnGitHub): AppJobHandler<In> {
+  return async (job, app) => {
+    const prKey = job.variables.prKey;
+    const pr = parsePr(prKey);
+    if (pr !== null) {
+      const confirmed = await confirm(pr.repo, pr.number, process.env.GITHUB_TOKEN ?? "");
+      if (confirmed === false) {
+        throw new Error(
+          `refusing to mark ${prKey} merged: GitHub does not report it MERGED with a mergedAt (issue #1221). ` +
+            "Retry this incident once the PR has actually landed.",
+        );
+      }
+    }
+    const now = new Date().toISOString();
+    await app.data.table("pull_requests", "pr_key").update(prKey, {
+      status: "merged",
+      merged_at: now,
+      updated_at: now,
+    });
 
-  return {};
-};
+    // If this PR was the last of its epic to land, kick off the retrospective. Best-effort: a
+    // failure here (or no epic) must never fail marking the PR merged — the retro is advisory.
+    await maybeStartRetro(app.data, app.engine, prKey, app.log);
 
+    return {};
+  };
+}
+
+const handler = makeHandler();
 export default handler;
