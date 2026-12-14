@@ -9,6 +9,7 @@ import {
   isAssessmentAccepted,
   latestAcceptance,
   normalisePatch,
+  prDiffDelta,
   type PrSideDiff,
 } from "./humanAssessment.ts";
 
@@ -91,8 +92,8 @@ test("latestAcceptance picks the newest trusted marker", () => {
   assertEquals(got?.sha, "aaaaaaa");
 });
 
-test("normalisePatch drops CRLF but keeps hunk ranges and content whitespace", () => {
-  assertEquals(normalisePatch("@@ -1,2 +3,4 @@ fn x\r\n+a "), normalisePatch("@@ -1,2 +3,4 @@ fn x\n+a "));
+test("normalisePatch keeps carriage returns, hunk ranges and content whitespace", () => {
+  assert(normalisePatch("@@ -1 +1 @@\n+#!/bin/sh\r\n") !== normalisePatch("@@ -1 +1 @@\n+#!/bin/sh\n"), "a CR is source content");
   assert(normalisePatch("@@ -1 +1 @@\n+a") !== normalisePatch("@@ -9 +9 @@\n+a"), "hunk location is substantive");
   assert(normalisePatch("@@ -1 +1 @@\n+a ") !== normalisePatch("@@ -1 +1 @@\n+a"), "a trailing-space edit is substantive");
   assert(normalisePatch("@@ -1 +1 @@\n+a\n") !== normalisePatch("@@ -1 +1 @@\n+a"), "a trailing newline is substantive");
@@ -103,14 +104,21 @@ test("a carried marker naming a hyphenated bot never matches a partial login", (
 });
 
 test("parsePrSideDiff / parseMergeOnly read the compare API shape, failing closed", () => {
-  assertEquals(parsePrSideDiff({ files: [{ filename: "a", patch: "p", status: "modified" }] })?.get("a"), "p");
+  assertEquals(parsePrSideDiff({ files: [{ filename: "a", patch: "p", status: "modified" }] })?.get("a"), JSON.stringify(["modified", "", "p"]));
   assertEquals(parsePrSideDiff({ files: [{ filename: "a", status: "modified" }] })?.get("a"), null);
   assertEquals(parsePrSideDiff({}), null);
-  // A rename a→b and a file literally named "a -> b" collide on one key: fail closed, never overwrite.
+  // A duplicate filename never overwrites: fail closed.
+  assertEquals(parsePrSideDiff({ files: [{ filename: "a", status: "modified", patch: "p" }, { filename: "a", status: "modified", patch: "q" }] }), null);
+  const side = (f: Record<string, string>) => parsePrSideDiff({ files: [f] }) ?? new Map<string, string | null>();
+  // Emptying vs deleting a file with an identical patch must differ (status is compared).
+  assertEquals(prDiffDelta(side({ filename: "a", status: "modified", patch: "@@ -1 +0,0 @@\n-x" }), side({ filename: "a", status: "removed", patch: "@@ -1 +0,0 @@\n-x" })), ["a"]);
+  // A rename a→b vs an edit to a file literally named "a -> b" must differ (filenames are compared).
   assertEquals(
-    parsePrSideDiff({ files: [{ filename: "b", previous_filename: "a", status: "renamed", patch: "p" }, { filename: "a -> b", status: "modified", patch: "q" }] }),
-    null,
+    prDiffDelta(side({ filename: "b", previous_filename: "a", status: "renamed", patch: "p" }), side({ filename: "a -> b", status: "modified", patch: "p" })),
+    ["a -> b", "b"],
   );
+  // A rename from a different source must differ too.
+  assertEquals(prDiffDelta(side({ filename: "b", previous_filename: "a", status: "renamed", patch: "p" }), side({ filename: "b", previous_filename: "c", status: "renamed", patch: "p" })), ["b"]);
   assertEquals(parsePrSideDiff({ files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, patch: "p" })) }), null);
   for (const status of ["renamed", "removed"]) {
     assertEquals(parsePrSideDiff({ files: [{ filename: "a", previous_filename: "b", status }] })?.size, 1);

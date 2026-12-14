@@ -32,13 +32,12 @@ export function parsePrSideDiff(j: unknown): PrSideDiff | null {
     const patch = "patch" in f && typeof f.patch === "string" ? f.patch : null;
     const status = "status" in f && typeof f.status === "string" ? f.status : "";
     const prev = "previous_filename" in f && typeof f.previous_filename === "string" ? f.previous_filename : "";
-    // A rename keys on both names; an omitted patch is ALWAYS inconclusive (fail closed) — a renamed or
-    // removed binary can carry a content change GitHub does not render.
-    const key = status === "renamed" ? `${prev} -> ${f.filename}` : f.filename;
-    // Two entries can collide (a rename `a`→`b` and a file literally named `a -> b`): never overwrite —
-    // a discarded patch would hide a change, so a duplicate key is inconclusive (fail closed).
-    if (out.has(key)) return null;
-    out.set(key, patch);
+    // Key on the CURRENT filename (unique per compare, readable in a conflict list) and fold the
+    // structured status + previous filename into the compared value, so emptying vs deleting a file,
+    // or a rename `a`→`b` vs an edit to a file literally named `a -> b`, never compare equal. An
+    // omitted patch is ALWAYS inconclusive (fail closed) — a binary can hide a content change.
+    if (out.has(f.filename)) return null; // never overwrite: a discarded entry could hide a change
+    out.set(f.filename, patch === null ? null : JSON.stringify([status, prev, patch]));
   }
   return out;
 }

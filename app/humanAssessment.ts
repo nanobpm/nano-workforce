@@ -229,14 +229,14 @@ export function latestAcceptance(comments: readonly IssueComment[]): { sha: stri
   return best ? { sha: best.sha, login: best.login } : null;
 }
 
-/** Pure: normalise one file patch for comparison — only CRLF line endings are unified. Hunk headers
- * keep their line ranges and content whitespace is preserved, so a merge that only shifts line
- * numbers does NOT compare equal (it escalates, fail closed). */
+/** Pure: the comparison form of one file patch — the bytes verbatim. Hunk ranges, whitespace and
+ * carriage returns are all substantive (a CR can be source content, e.g. `#!/bin/sh\r`), so a merge
+ * that only shifts line numbers or line endings does NOT compare equal (it escalates, fail closed). */
 export function normalisePatch(patch: string): string {
   // Hunk line ranges are KEPT: with them stripped, an edit relocated between blocks with identical
   // patch context compares equal (a hand-resolved merge could carry an unassessed edit). A pure line
   // shift therefore no longer carries — it escalates (fail closed).
-  return patch.split(/\r?\n/).join("\n");
+  return patch;
 }
 
 /** One file of a PR-side diff: its normalised patch (null when GitHub omitted it — binary/too large). */
