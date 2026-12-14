@@ -5,9 +5,9 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
-import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
-import { makeHandler } from "./worker.ts";
+import { accountStall, makeHandler } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
@@ -39,6 +39,7 @@ async function run(st: PrState, protocol: MergeProtocol | null, isUpdatePending 
     readState: () => Promise.resolve(st),
     readProtocol: () => Promise.resolve(protocol),
     isUpdatePending: () => isUpdatePending,
+    now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
   const app: any = { log: noopLog() };
@@ -50,6 +51,7 @@ async function runNullRead(isUpdatePending = false): Promise<Record<string, unkn
     readState: () => Promise.reject(new Error("GitHub unreachable")),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => isUpdatePending,
+    now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
   const app: any = { log: noopLog() };
@@ -116,4 +118,97 @@ test("merge-stall-probe: a terminal (merged/closed) read clears updatePending (#
   const closed = await run(state({ state: "closed", mergeStateStatus: "UNKNOWN" }), null, true);
   assertEquals(closed.mergeState, "ready");
   assertEquals(closed.updatePending, false);
+});
+
+// ── Issue #1215: per-head stall accounting ──
+const base = { rounds: 2, max: 3, prevHead: "h1", prevPendingSince: null, head: "h1", timeout: "PT90M", nowMs: Date.parse("2026-12-14T01:00:00Z") };
+
+test("accountStall: a non-pending waiting probe charges one stall round", () => {
+  const a = accountStall({ ...base, mergeState: "waiting", pendingNames: [] });
+  assertEquals(a.stallRoundsNext, 3);
+  assertEquals(a.pendingHold, false);
+});
+
+test("accountStall: pending checks inside the timeout hold without charging the stall budget", () => {
+  const a = accountStall({ ...base, prevPendingSince: "2026-12-14T00:20:00Z", mergeState: "waiting", pendingNames: ["build"] });
+  assertEquals(a.stallRoundsNext, 2);
+  assertEquals(a.pendingHold, true);
+  assertEquals(a.pendingTimedOut, false);
+  assertEquals(a.checksPendingSince, "2026-12-14T00:20:00.000Z");
+  assertEquals(a.pendingMinutes, 40);
+});
+
+test("accountStall: the first pending observation starts the clock now", () => {
+  const a = accountStall({ ...base, mergeState: "waiting", pendingNames: ["build"] });
+  assertEquals(a.checksPendingSince, "2026-12-14T01:00:00.000Z");
+  assertEquals(a.pendingHold, true);
+});
+
+test("accountStall: pending past the timeout forces escalation and names the checks", () => {
+  const a = accountStall({ ...base, rounds: 0, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "waiting", pendingNames: ["build", "e2e"] });
+  assertEquals(a.pendingTimedOut, true);
+  assertEquals(a.pendingHold, false);
+  assertEquals(a.stallRoundsNext, 4); // > mergeStallMax
+  assertEquals(a.pendingChecksList, "build, e2e");
+  assertEquals(a.pendingMinutes, 120);
+});
+
+test("accountStall: a head change resets the stall rounds and the pending clock", () => {
+  const a = accountStall({ ...base, rounds: 3, head: "h2", prevPendingSince: "2026-12-13T20:00:00Z", mergeState: "waiting", pendingNames: ["build"] });
+  assertEquals(a.stallHead, "h2");
+  assertEquals(a.stallRoundsNext, 0);
+  assertEquals(a.checksPendingSince, "2026-12-14T01:00:00.000Z");
+  assertEquals(a.pendingHold, true);
+  const b = accountStall({ ...base, rounds: 3, head: "h2", mergeState: "waiting", pendingNames: [] });
+  assertEquals(b.stallRoundsNext, 1);
+});
+
+test("accountStall: an unreadable probe preserves the pending clock (no fresh budget)", () => {
+  const a = accountStall({ ...base, head: null, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "waiting", pendingNames: [], unreadable: true });
+  assertEquals(a.checksPendingSince, "2026-12-13T23:00:00Z");
+  const b = accountStall({ ...base, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "ready", pendingNames: [] });
+  assertEquals(b.checksPendingSince, null);
+});
+
+test("merge-stall-probe: an unreadable merge policy keeps the pending clock on an unchanged head (#1219)", async () => {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(null),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, stallHead: "abc", checksPendingSince: "2026-12-13T23:00:00Z" } };
+  const out = (await handler(job, { log: noopLog() } as any)) as Record<string, unknown>;
+  assertEquals(out.checksPendingSince, "2026-12-13T23:00:00Z");
+});
+
+test("loadMergeProtocolChecked: a failed refresh returns the last good policy, never the empty default (#1219)", async () => {
+  _clearMergeProtocolCache();
+  const block = "```merge-protocol\n{\"requiredChecks\":[\"build\"]}\n```";
+  const good = await loadMergeProtocolChecked("o/fail", "", (_r, p) => Promise.resolve(p === "AGENTS.md" ? block : null));
+  assertEquals(good?.requiredChecks.map((c) => c.name), ["build"]);
+  const never = await loadMergeProtocolChecked("o/other", "", () => Promise.reject(new Error("HTTP 502")));
+  assertEquals(never, null);
+  // Expire the cached o/fail entry, then fail its refresh: the last good policy must survive and
+  // the failed refresh must not re-stamp the cache, so the next call retries the read.
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 6 * 60_000;
+    let calls = 0;
+    const failing = () => {
+      calls++;
+      return Promise.reject(new Error("HTTP 502"));
+    };
+    const stale = await loadMergeProtocolChecked("o/fail", "", failing);
+    assertEquals(stale?.requiredChecks.map((c) => c.name), ["build"]);
+    assertEquals(calls, 1);
+    const retried = await loadMergeProtocolChecked("o/fail", "", failing);
+    assertEquals(retried?.requiredChecks.map((c) => c.name), ["build"]);
+    assertEquals(calls, 2);
+  } finally {
+    Date.now = realNow;
+  }
+  const absent = await loadMergeProtocolChecked("o/absent", "", () => Promise.resolve(null));
+  assertEquals(absent?.requiredChecks.length, 0);
+  _clearMergeProtocolCache();
 });

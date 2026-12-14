@@ -912,7 +912,12 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   rather than escalating (bounded by `NANO_PR_MAX_MERGE_STALL_ROUNDS`), and an
   unclassified/default verdict routes to auto-rebase (`gw-rebase`, bounded by its
   own `NANO_PR_MAX_REBASE_ROUNDS` budget); once either budget is exhausted the loop
-  escalates to a human (#774).
+  escalates to a human (#774). A `waiting` verdict whose required checks are
+  merely **pending** (CI still running) is NOT charged to the stall-round budget:
+  it is bounded by time instead (`NANO_PR_CHECKS_PENDING_TIMEOUT`, default `PT90M`,
+  measured from the first probe that saw the head's checks pending), and escalates
+  naming the pending checks and how long they've been pending. Both the stall
+  rounds and the pending clock reset whenever the PR head moves (#1215).
 - **Merge** — `pr.merge` attempts the merge (`NANO_PR_MERGE_METHOD`, default
   `squash`). GitHub auto-enqueues on merge-queue-required branches → the process
   waits for `merge-landed` (poller detects the landed PR). Every attempt is
