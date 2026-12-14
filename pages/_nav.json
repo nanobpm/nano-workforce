@@ -9,6 +9,18 @@
       { "label": "Connect over MCP", "page": "mcp" },
       { "label": "Lineage", "page": "lineage" },
       { "label": "Convergence", "page": "home" },
+      {
+        "label": "Unmanaged PRs",
+        "page": "unmanaged-prs",
+        "badge": {
+          "source": "app",
+          "table": "unmanaged_prs",
+          "filter": [],
+          "tone": "warn",
+          "refreshMs": 30000,
+          "hideWhenZero": true
+        }
+      },
       { "label": "Epics", "page": "epic" },
       { "label": "Feature", "page": "feature" },
       {

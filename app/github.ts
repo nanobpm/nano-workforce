@@ -2137,9 +2137,14 @@ export async function fetchPrHead(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null } | null> {
+  // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
+  // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
+  // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
+  const timeoutMs = opts.timeoutMs ?? 0;
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"]);
+    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null };
     const owner = j.headRepositoryOwner?.login;
@@ -2150,6 +2155,7 @@ export async function fetchPrHead(
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape

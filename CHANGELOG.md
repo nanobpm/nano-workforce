@@ -1,3 +1,9 @@
+## [0.251.0](https://github.com/nanobpm/nano-workforce/compare/v0.250.0...v0.251.0) (2026-12-14)
+
+### Features
+
+* **poller:** detect open PRs with no convergence loop and offer Adopt ([#1228](https://github.com/nanobpm/nano-workforce/issues/1228)) ([41d8ea9](https://github.com/nanobpm/nano-workforce/commit/41d8ea9a669daf6cbde74704cd0bfd7caa9247a1)), closes [#1223](https://github.com/nanobpm/nano-workforce/issues/1223)
+
 ## [0.250.0](https://github.com/nanobpm/nano-workforce/compare/v0.249.0...v0.250.0) (2026-12-14)
 
 ### Features
