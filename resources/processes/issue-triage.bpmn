@@ -223,6 +223,10 @@
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageVideoIn" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:output source="=null" target="reviewDecision" />
+          <zeebe:output source="=null" target="feedback" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>t_toRecordVideo</bpmn:incoming>
       <bpmn:outgoing>t_toReview</bpmn:outgoing>
