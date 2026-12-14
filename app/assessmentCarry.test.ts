@@ -1,5 +1,6 @@
 // Issue #1052: carry an accepted closer-look assessment across merge-only heads.
 import { test } from "node:test";
+import { hasAgentAttributionLine, isRunOwnComment, markdownProseLines } from "./operatorFeedback.ts";
 import { assert, assertEquals, assertStringIncludes, assertThrows } from "#test-assert";
 import { compareMergeBase, parseMergeOnly, parsePrSideDiff as parseWithModes, parseTreeModes } from "./assessmentCarry.ts";
 import {
@@ -98,6 +99,23 @@ test("markers in HTML quote/pre blocks and lazy blockquote continuations are nev
   assertEquals(latestAcceptance([c(`> quote\n\nnano-assessment: accept ${s7}`)])?.sha, s7);
   assertEquals(latestAcceptance([c(`<pre>x</pre>\nnano-assessment: accept ${s7}`)])?.sha, s7);
   assertEquals(latestAcceptance([c(`<blockquote>\nx\n</blockquote>\nnano-assessment: accept ${s7}`)])?.sha, s7);
+  // A real lazy continuation (with a preceding lazy line) is still rejected.
+  assertEquals(latestAcceptance([c(`> quote\nmore\nnano-assessment: accept ${s7}`)]), null);
+});
+
+test("a block-start line ends a blockquote's lazy continuation (agent marker after a quote)", () => {
+  for (const body of [
+    "> quoted\n<!-- nano-agent -->",
+    "> please fix X\nDone.\n<!-- nano-agent -->",
+    "> fixed\n<!-- nano-agent-attribution -->",
+    "> q\n# Heading\n<!-- nano-agent -->",
+    "> q\n- item\n\n<!-- nano-agent -->",
+  ]) {
+    assert(hasAgentAttributionLine(body), body);
+    assert(isRunOwnComment(body), body);
+  }
+  assert(!hasAgentAttributionLine("> <!-- nano-agent -->"));
+  assertEquals(markdownProseLines("> q\nlazy\n# H"), ["# H"]);
 });
 
 test("exact-head acceptance wins without any compare", async () => {

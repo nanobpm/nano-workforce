@@ -169,7 +169,10 @@ export function markdownProseLines(body: string): string[] {
       inQuote = true;
       continue;
     }
-    if (inQuote) continue;
+    // A lazy continuation only exists when the line could NOT start a new block: an HTML block/comment,
+    // heading, thematic break or list item interrupts the quoted paragraph and renders outside it.
+    if (inQuote && !/^ {0,3}(<|#{1,6}(\s|$)|([-*_])( *\3){2,} *$|[-+*](\s|$)|\d{1,9}[.)](\s|$))/.test(l)) continue;
+    inQuote = false;
     const html = /^ {0,3}<(blockquote|pre|textarea|script|style|code)(?=[\s>]|$)/i.exec(l);
     if (html) {
       const close = new RegExp(`</${html[1]}\\s*>`, "i");
