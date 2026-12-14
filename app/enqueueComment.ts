@@ -13,7 +13,9 @@ import { classifyGithubError, type GithubFailure } from "./githubTransient.ts";
 export type EnqueuePostAttempt = { ok: true; id: number | null } | { ok: false; error: unknown };
 
 export type EnqueuePostOutcome =
-  | { ok: true; id: number | null; attempts: number; adopted: boolean }
+  /** `postedAt` = when THIS command landed (the successful attempt's start, or the adopted comment's
+   * own `createdAt`) — the confirmation anchor, never the original reservation time. */
+  | { ok: true; id: number | null; attempts: number; adopted: boolean; postedAt: string }
   | { ok: false; attempts: number; reason: string; failure: GithubFailure; aborted?: false }
   /** `beforeRetry` vetoed a retry (e.g. the PR head moved during backoff): nothing more was posted. */
   | { ok: false; attempts: number; reason: string; aborted: true }
@@ -21,11 +23,11 @@ export type EnqueuePostOutcome =
    * the in-job wait budget (posting earlier would ignore it), or the post may have landed but the
    * comments lookup could not be read. `uncertain` = the command may be on the PR — keep the write-ahead
    * anchor for reconciliation and never repost blindly. */
-  | { ok: false; attempts: number; reason: string; deferred: true; uncertain: boolean };
+  | { ok: false; attempts: number; reason: string; deferred: true; uncertain: boolean; retryAt: string | null };
 
 /** `findPosted` answer: the landed comment, `null` (lookup read OK, no match), or `"unknown"` (the
  * lookup itself failed — NOT evidence the post is absent). */
-export type PostedProbe = { id: number | null } | null | "unknown";
+export type PostedProbe = { id: number | null; createdAt?: string | null } | null | "unknown";
 
 export const ENQUEUE_POST_MAX_ATTEMPTS = 4;
 export const ENQUEUE_POST_BASE_DELAY_MS = 2_000;
@@ -70,15 +72,25 @@ export async function postEnqueueCommentWithRetry(opts: {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now;
   let attempt = 0;
+  let firstAttemptAt = "";
+  const adopt = (landed: { id: number | null; createdAt?: string | null }): EnqueuePostOutcome => ({
+    ok: true,
+    id: landed.id,
+    attempts: attempt,
+    adopted: true,
+    postedAt: landed.createdAt && Number.isFinite(Date.parse(landed.createdAt)) ? landed.createdAt : firstAttemptAt,
+  });
   for (;;) {
     attempt++;
+    const attemptAt = new Date(now()).toISOString();
+    if (attempt === 1) firstAttemptAt = attemptAt;
     let res: EnqueuePostAttempt;
     try {
       res = await opts.post();
     } catch (error) {
       res = { ok: false, error };
     }
-    if (res.ok) return { ok: true, id: res.id, attempts: attempt, adopted: false };
+    if (res.ok) return { ok: true, id: res.id, attempts: attempt, adopted: false, postedAt: attemptAt };
     const failure = classifyGithubError(res.error);
     const reason = enqueueFailureReason(res.error);
     const probe = async (): Promise<PostedProbe> => opts.findPosted().catch((): PostedProbe => "unknown");
@@ -88,13 +100,14 @@ export async function postEnqueueCommentWithRetry(opts: {
       reason: `${reason} — and the PR comments could not be read to check whether the post landed`,
       deferred: true,
       uncertain: true,
+      retryAt: failure.retryAt ? failure.retryAt.toISOString() : null,
     });
     if (!failure.transient || attempt >= max) {
       // Even on the last/permanent failure a timed-out post may have landed: adopt it rather than block.
       if (failure.transient) {
         const landed = await probe();
         if (landed === "unknown") return uncertain();
-        if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
+        if (landed) return adopt(landed);
       }
       return {
         ok: false,
@@ -108,19 +121,20 @@ export async function postEnqueueCommentWithRetry(opts: {
     if (delay === null) {
       const landed = await probe();
       if (landed === "unknown") return uncertain();
-      if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
+      if (landed) return adopt(landed);
       return {
         ok: false,
         attempts: attempt,
         reason: `${reason} — GitHub's retry deadline exceeds the in-job wait budget (${maxDelay} ms); deferring`,
         deferred: true,
         uncertain: false,
+        retryAt: failure.retryAt ? failure.retryAt.toISOString() : null,
       };
     }
     await sleep(delay);
     const landed = await probe();
     if (landed === "unknown") return uncertain();
-    if (landed) return { ok: true, id: landed.id, attempts: attempt, adopted: true };
+    if (landed) return adopt(landed);
     if (opts.beforeRetry) {
       const veto = await opts.beforeRetry().catch((e: unknown) => `precondition re-check failed: ${String(e)}`);
       if (veto !== null) return { ok: false, attempts: attempt, reason: veto, aborted: true };
@@ -149,5 +163,16 @@ export function findPostedCommand(
     const at = Date.parse(c.createdAt);
     return Number.isFinite(at) && at >= since && isExactCommand(c.body, command);
   });
-  return hit ? { id: Number.isSafeInteger(hit.id) && hit.id > 0 ? hit.id : null } : null;
+  return hit ? { id: Number.isSafeInteger(hit.id) && hit.id > 0 ? hit.id : null, createdAt: hit.createdAt } : null;
+}
+
+/** A deferred enqueue's persisted GitHub retry deadline (`retry-at=<iso>` in its audit detail). */
+export const RETRY_AT_TOKEN = "retry-at=";
+export function retryAtToken(iso: string | null): string {
+  return iso ? ` ${RETRY_AT_TOKEN}${iso}` : "";
+}
+export function parseRetryAt(detail: string | null): number | null {
+  const m = /\bretry-at=(\S+)/.exec(detail ?? "");
+  const t = m ? Date.parse(m[1]) : Number.NaN;
+  return Number.isFinite(t) ? t : null;
 }

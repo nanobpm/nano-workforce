@@ -1277,3 +1277,36 @@ test("pr.merge #1239: a timed-out post whose comment landed is not reposted", as
     assertEquals(calls.filter(isPost).length, 1);
   });
 });
+
+test("pr.merge #1240: a persisted GitHub retry deadline blocks a later invocation from posting early", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({
+      id: 1,
+      pr_key: "acme/widgets#7",
+      outcome: "enqueue-abandoned",
+      method: "queue-comment",
+      detail: `not retried yet: secondary limit retry-at=${new Date(Date.now() + 120_000).toISOString()} ${reviewHeadToken("abcdef1234567")}`,
+      at: new Date().toISOString(),
+    });
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    assertEquals(calls.filter(isPost).length, 0);
+  });
+});
+
+test("pr.merge #1240: an elapsed retry deadline lets the enqueue post again", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({
+      id: 1,
+      pr_key: "acme/widgets#7",
+      outcome: "enqueue-abandoned",
+      method: "queue-comment",
+      detail: `not retried yet: secondary limit retry-at=${new Date(Date.now() - 1_000).toISOString()} ${reviewHeadToken("abcdef1234567")}`,
+      at: new Date().toISOString(),
+    });
+    await retryHandler(() => [mergifyReply("Queue requested")])(job7(), app);
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});

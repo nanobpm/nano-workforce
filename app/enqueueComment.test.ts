@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findPostedCommand, isExactCommand, postEnqueueCommentWithRetry, type EnqueuePostAttempt } from "./enqueueComment.ts";
+import { findPostedCommand, isExactCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken, type EnqueuePostAttempt } from "./enqueueComment.ts";
+import { ghIncludeError, parseGhIncludeOutput } from "./github.ts";
 import { GithubReadError } from "./githubTransient.ts";
 
 const noSleep = async () => {};
@@ -11,8 +12,17 @@ test("#1239: a transient failure then success posts once and reports enqueued", 
     { ok: true, id: 42 },
   ];
   let posts = 0;
-  const out = await postEnqueueCommentWithRetry({ post: async () => seq[posts++]!, findPosted: async () => null, sleep: noSleep });
-  assert.deepEqual(out, { ok: true, id: 42, attempts: 2, adopted: false });
+  let t = 1_000;
+  const out = await postEnqueueCommentWithRetry({
+    post: async () => seq[posts++]!,
+    findPosted: async () => null,
+    sleep: async (ms) => {
+      t += ms;
+    },
+    now: () => t,
+  });
+  // postedAt is the SUCCESSFUL attempt's time (after the 2 s backoff), not the first attempt's.
+  assert.deepEqual(out, { ok: true, id: 42, attempts: 2, adopted: false, postedAt: new Date(3_000).toISOString() });
   assert.equal(posts, 2);
 });
 
@@ -38,10 +48,11 @@ test("#1239: a timed-out post that actually landed is adopted, not reposted", as
       posts++;
       return { ok: false, error: new GithubReadError("gh: timed out", { timedOut: true }) };
     },
-    findPosted: async () => ({ id: 7 }),
+    findPosted: async () => ({ id: 7, createdAt: "2026-12-14T12:00:05Z" }),
     sleep: noSleep,
   });
-  assert.deepEqual(out, { ok: true, id: 7, attempts: 1, adopted: true });
+  // An adopted comment anchors confirmation on its OWN createdAt.
+  assert.deepEqual(out, { ok: true, id: 7, attempts: 1, adopted: true, postedAt: "2026-12-14T12:00:05Z" });
   assert.equal(posts, 1);
 });
 
@@ -67,7 +78,7 @@ test("#1239: transient failures are bounded and honour retry-after", async () =>
 test("#1239: findPostedCommand matches only the command posted since the attempt", () => {
   const at = "2026-12-14T12:00:00Z";
   assert.equal(findPostedCommand([{ id: 1, body: "@mergifyio queue", createdAt: "2026-12-14T11:00:00Z" }], "@mergifyio queue", at), null);
-  assert.deepEqual(findPostedCommand([{ id: 2, body: "@mergifyio queue\n\n<!-- x -->", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), { id: 2 });
+  assert.deepEqual(findPostedCommand([{ id: 2, body: "@mergifyio queue\n\n<!-- x -->", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), { id: 2, createdAt: "2026-12-14T12:00:01Z" });
   assert.equal(findPostedCommand(null, "@mergifyio queue", at), "unknown");
   assert.equal(findPostedCommand([{ id: 3, body: "@mergifyio queueing is broken", createdAt: "2026-12-14T12:00:01Z" }], "@mergifyio queue", at), null);
 });
@@ -123,6 +134,15 @@ test("#1239: a retry-after beyond the wait budget defers instead of posting earl
   assert.equal(posts, 1);
   assert.deepEqual(delays, []);
   assert.ok(!out.ok && "deferred" in out && out.uncertain === false);
+  // GitHub's deadline is carried out so the caller can persist it across invocations.
+  assert.ok(!out.ok && "deferred" in out && out.retryAt === new Date(121_000).toISOString());
+});
+
+test("#1240: parseRetryAt round-trips retryAtToken and ignores absent/garbage", () => {
+  const iso = "2026-12-14T12:02:00.000Z";
+  assert.equal(parseRetryAt(`not retried yet: x${retryAtToken(iso)} head=abc`), Date.parse(iso));
+  assert.equal(parseRetryAt(`not retried yet: x${retryAtToken(null)}`), null);
+  assert.equal(parseRetryAt("retry-at=garbage"), null);
 });
 
 for (const [name, findPosted] of [
@@ -160,4 +180,16 @@ test("#1239: isExactCommand allows only trailing HTML markers", () => {
   assert.equal(isExactCommand("@mergifyio queue\n<!-- a -->\n<!-- b -->\n", "@mergifyio queue"), true);
   assert.equal(isExactCommand("@mergifyio queueing is broken", "@mergifyio queue"), false);
   assert.equal(isExactCommand("@mergifyio queue now <!-- a -->", "@mergifyio queue"), false);
+});
+
+test("#1240: gh -i output yields status + Retry-After for the classifier", () => {
+  const out = "HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\nX-Ratelimit-Remaining: 4000\r\n\r\n{\"message\":\"secondary rate limit\"}";
+  const p = parseGhIncludeOutput(out);
+  assert.equal(p.status, 403);
+  assert.equal(p.headers.get("retry-after"), "60");
+  assert.equal(p.body, '{"message":"secondary rate limit"}');
+  const err = ghIncludeError(out, "gh: You have exceeded a secondary rate limit (HTTP 403)", new Date(1_000));
+  assert.equal(err.status, 403);
+  assert.equal(err.retryAt?.getTime(), 61_000);
+  assert.equal(parseGhIncludeOutput("no headers").status, null);
 });

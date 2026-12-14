@@ -26,7 +26,7 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
-import { findPostedCommand, postEnqueueCommentWithRetry } from "../../app/enqueueComment.ts";
+import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import {
   classifyPrLiveness,
   confirmMergedOnGitHub,
@@ -474,6 +474,16 @@ export function makeHandler(deps: {
         )
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
       const clock = deps.enqueueConfirm?.now ?? Date.now;
+      // The newest deferral for this head that carries GitHub's retry deadline (persisted across invocations).
+      const pendingRetryAt = [...prior]
+        .filter(
+          (r) =>
+            String(r.outcome ?? "") === "enqueue-abandoned" &&
+            String(r.method ?? "") === "queue-comment" &&
+            parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
+        )
+        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+        .map((r) => parseRetryAt(typeof r.detail === "string" ? r.detail : null))[0] ?? null;
       const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
       const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
       // The preliminary reply lookup is paginated and can be slow: bound it by what is left of the
@@ -568,6 +578,10 @@ export function makeHandler(deps: {
         // best. Its current status comment is authoritative — park on the landing wait.
         outcome = "queued";
         detail = `already in the Mergify queue (${queueStateNow.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+      } else if (pendingRetryAt !== null && pendingRetryAt > clock()) {
+        // GitHub advertised a retry deadline on an earlier invocation: never post before it.
+        outcome = "retry";
+        detail = `GitHub asked to retry the enqueue comment after ${new Date(pendingRetryAt).toISOString()}; deferring`;
       } else {
         const postedAt = new Date().toISOString();
         const enqueueRow = (idPart: string) => ({
@@ -603,7 +617,10 @@ export function makeHandler(deps: {
           // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
           const postOutcome = await postEnqueueCommentWithRetry({
             post: () => enqueueViaComment(repo, prNumber, token, comment),
-            findPosted: async () => findPostedCommand(await readComments(repo, prNumber), comment, postedAt),
+            // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
+            // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
+            findPosted: async () =>
+              findPostedCommand(await boundedRead(() => readComments(repo, prNumber), confirmBoundMs), comment, postedAt),
             // A retry can come minutes later: re-check the head before each one so a push during the
             // backoff never gets a queue command for an unreviewed head.
             beforeRetry: async () => {
@@ -613,7 +630,7 @@ export function makeHandler(deps: {
             },
             ...deps.enqueueRetry,
           });
-          const posted = postOutcome.ok ? { id: postOutcome.id } : null;
+          const posted = postOutcome.ok ? { id: postOutcome.id, at: postOutcome.postedAt } : null;
           const ok = posted !== null;
           if (!postOutcome.ok) {
             console.warn(
@@ -625,7 +642,7 @@ export function makeHandler(deps: {
             // non-fatal — the row still anchors the reply by text from `postedAt`.
             await app.data
               .table("merges", "id")
-              .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
+              .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail, at: posted.at })
               .catch(() => undefined);
           }
           if (!postOutcome.ok && "deferred" in postOutcome) {
@@ -636,7 +653,7 @@ export function makeHandler(deps: {
                 .table("merges", "id")
                 .update(Number(enqueueRowId), {
                   outcome: "enqueue-abandoned",
-                  detail: `not retried yet: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
+                  detail: `not retried yet: ${postOutcome.reason}${retryAtToken(postOutcome.retryAt)} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
             }
@@ -670,9 +687,11 @@ export function makeHandler(deps: {
             // with the specific reason now rather than after the 1 h landing timeout.
             const v = await awaitMergifyEnqueue({
               readComments: () => readComments(repo, prNumber),
-              postedAt,
+              // Anchor on when THIS command landed, not the reservation: a status comment edited
+              // during the backoff must not confirm/reject a command Mergify has not answered yet.
+              postedAt: posted.at,
               command: comment,
-              commandId: posted?.id ?? null,
+              commandId: posted.id,
               ...deps.enqueueConfirm,
             });
             if (v.kind === "confirmed") {
