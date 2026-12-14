@@ -80,7 +80,7 @@ import {
   useGh,
 } from "./github.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
-import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
@@ -559,6 +559,7 @@ export type TrackedPullRequest = PullRequest & { derived_status: string };
  * `status` — for any terminal-edge classification (delivery/promotion/feature reconciliation), so an
  * out-of-band-terminated PR (whose base row is still `converging`) is correctly seen as `abandoned`.
  * Worker-written terminals (`merged`/`converged`) pass through unchanged. Writes stay on `prs`. */
+const PR_TRACKING_VIEW = trackingTargetFor("pull_requests").view;
 export const prsTracking = (data: DataLayer) =>
   derivedTrackingTable<TrackedPullRequest>(data, "pull_requests", "pr_key");
 const escs = (data: DataLayer) => data.table<Escalation>("escalations", "id");
@@ -4935,7 +4936,8 @@ export async function pollFeatureDelivery(
              AND (? <> 'merged' OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND (p."status" = 'merged' OR p."merged_at" IS NOT NULL))
                   OR EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = ? AND m."outcome" = 'merged'))
              AND ((? IS NULL AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ?))
-                  OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."status" IS ? AND p."process_key" IS ?))`,
+                  OR EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."status" IS ? AND p."process_key" IS ?
+                    AND EXISTS (SELECT 1 FROM "${PR_TRACKING_VIEW}" v WHERE v."pr_key" = p."pr_key" AND v."derived_status" IS ?)))`,
           // PR-loop pin (issue #1222 review): the verdict was derived from the PREloaded PR row, so write
           // only while that row is still the same snapshot (base status + loop `process_key`, or still
           // absent). A concurrent `submitPr` reopen/re-enroll swaps the row, making a stale verdict
@@ -4956,6 +4958,9 @@ export async function pollFeatureDelivery(
             run.pr_key,
             trackedPr ? trackedPr.status : null,
             trackedPr ? (trackedPr.process_key ?? null) : null,
+            // Derived-verdict pin: a concurrent confirmed `pr.merge` audit can flip the VIEW's
+            // `derived_status` (e.g. `abandoned` → `merged`) without touching base status/process_key.
+            trackedPr ? trackedPr.derived_status : null,
           ],
         );
       }

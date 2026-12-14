@@ -90,11 +90,12 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       // The delivery-reconcile CAS (issue #1222 review): write only while the run is still the read
       // status AND, for a terminal `merged`, while the PR is still recorded landed (row or audit).
       if (/UPDATE "feature_runs" SET "status" = \?, "delivery_label" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "status" = \?/.test(sql)) {
-        const [status, label, updated_at, feature_key, expect_status, run_pr, run_proc, , pr_key, , snap_key, , , snap_status, snap_proc] =
+        const [status, label, updated_at, feature_key, expect_status, run_pr, run_proc, , pr_key, , snap_key, , , snap_status, snap_proc, snap_derived] =
           params;
         const livePr = (stores.pull_requests ?? []).find((p) => p.pr_key === pr_key);
         const pinned =
-          snap_key == null ? livePr == null : livePr != null && livePr.status === snap_status && (livePr.process_key ?? null) === snap_proc;
+          snap_key == null ? livePr == null : livePr != null && livePr.status === snap_status && (livePr.process_key ?? null) === snap_proc &&
+              (params.length < 16 || (livePr.merged_at != null ? "merged" : (livePr.derived_status ?? livePr.status)) === snap_derived);
         const landed =
           (stores.pull_requests ?? []).some((p) => p.pr_key === pr_key && (p.status === "merged" || p.merged_at != null)) ||
           (stores.merges ?? []).some((m) => m.pr_key === pr_key && m.outcome === "merged");
@@ -783,6 +784,28 @@ test("#1222 review: a stale abandoned verdict never detaches a feature whose PR 
         const rows = await t.find(where);
         // The PR was preloaded `abandoned`; a concurrent submitPr reopens it with a fresh loop.
         Object.assign(stores.pull_requests[0], { status: "converging", process_key: "new" });
+        return rows;
+      },
+    };
+  };
+  await pollFeatureDelivery(data, STUB_ENGINE);
+  assertEquals(stores.feature_runs[0].status, "converging");
+});
+
+test("#1222 review: a stale abandoned verdict never overwrites a PR whose merge was confirmed mid-pass", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#9", status: "converging", pr_key: "o/r#19", process_key: "p1", delivery_label: null }];
+  // Base row unchanged by the merge audit; only the derived VIEW flips abandoned -> merged.
+  stores.pull_requests = [{ pr_key: "o/r#19", status: "converging", process_key: "loop", derived_status: "abandoned" }];
+  const table = data.table.bind(data);
+  (data as any).table = (n: string, pk?: string) => {
+    const t: any = table(n, pk);
+    if (n !== "feature_runs") return t;
+    return {
+      ...t,
+      async find(where: any) {
+        const rows = await t.find(where);
+        stores.pull_requests[0].merged_at = "2026-12-14T00:00:00Z";
         return rows;
       },
     };
