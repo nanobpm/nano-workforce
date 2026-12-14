@@ -18,6 +18,7 @@ import {
   decidedTriageKeys,
   ISSUE_LABELLING_PROCESS_ID,
   ISSUE_LABELLING_REVIEW_ELEMENT,
+  issueLabellingDecisions,
   issueLabellingEnabled,
   issueLabellingMaxIssues,
   issueLabellingRepos,
@@ -39,6 +40,24 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const active = await app.engine.searchProcessInstances({ processDefinitionId: ISSUE_LABELLING_PROCESS_ID, state: "ACTIVE" });
   // Only an instance PARKED on its open review user task is exempt — an `escalated` ledger row alone does
   // not prove that (the apply worker writes it mid-batch, and may still be running or retrying).
+  // The definition/state search returns only ONE default page, so an escalated row's live owner can be
+  // missing from it. Confirm every escalated owner outside that page with a KEY-filtered (paginated)
+  // query before treating it as lost; if this read throws, the tick fails and keeps every exclusion.
+  const pageKeys = new Set(active.map((i) => String(i.processInstanceKey)));
+  const escalatedOwners = new Set(
+    (await issueLabellingDecisions(app.data).all())
+      .filter((r) => r.status === "escalated" && r.process_key !== null && !pageKeys.has(r.process_key))
+      .map((r) => String(r.process_key)),
+  );
+  if (escalatedOwners.size > 0) {
+    const confirmed = await app.engine.searchProcessInstances({ processInstanceKeys: [...escalatedOwners], state: "ACTIVE" });
+    for (const i of confirmed) {
+      if (!pageKeys.has(String(i.processInstanceKey))) {
+        pageKeys.add(String(i.processInstanceKey));
+        active.push(i);
+      }
+    }
+  }
   const others = active.filter((i) => String(i.processInstanceKey) !== selfKey);
   const running: typeof others = [];
   for (const i of others) {
@@ -52,9 +71,9 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
 
   const token = process.env.GITHUB_TOKEN ?? "";
   const max = issueLabellingMaxIssues();
-  // `active` is the engine's confirmed ACTIVE set (the search threw otherwise), so an escalated row owned
-  // by an instance outside it has lost its review task and is safely retryable.
-  const decided = await decidedTriageKeys(app.data, new Set(active.map((i) => String(i.processInstanceKey))));
+  // `pageKeys` holds every escalated owner the engine confirmed ACTIVE (key-filtered above; the search
+  // threw otherwise), so an escalated row owned by an instance outside it has lost its review task.
+  const decided = await decidedTriageKeys(app.data, pageKeys);
   const candidates: TriageCandidate[] = [];
   for (const repo of repos) {
     if (!isRepoSlug(repo)) {

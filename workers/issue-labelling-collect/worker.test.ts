@@ -39,7 +39,7 @@ const issue = (n: number, labels: string[] = [], extra: Record<string, unknown> 
 type Out = { candidateCount: number; candidates: string[]; agentSlaTimeout?: string; skippedReason?: string };
 
 async function withApp(
-  opts: { env: Record<string, string>; gh: Gh; active?: string[]; parked?: string[] },
+  opts: { env: Record<string, string>; gh: Gh; active?: string[]; parked?: string[]; offPage?: string[] },
   fn: (run: () => Promise<Out>, data: DataLayer) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-triage-col-"));
@@ -52,7 +52,15 @@ async function withApp(
   globalThis.fetch = fakeFetch(opts.gh);
   try {
     const engine = {
-      searchProcessInstances: () => Promise.resolve([...(opts.active ?? []), "PI-THIS"].map((processInstanceKey) => ({ processInstanceKey, state: "ACTIVE" }))),
+      // The definition/state search returns one page (`active` + self); `offPage` instances are ACTIVE but
+      // only visible to a key-filtered query.
+      searchProcessInstances: (q: { processInstanceKeys?: string[] }) =>
+        Promise.resolve(
+          (q.processInstanceKeys
+            ? [...(opts.active ?? []), ...(opts.offPage ?? []), "PI-THIS"].filter((k) => q.processInstanceKeys?.includes(k))
+            : [...(opts.active ?? []), "PI-THIS"]
+          ).map((processInstanceKey) => ({ processInstanceKey, state: "ACTIVE" })),
+        ),
       searchUserTasks: (q: { processInstanceKey: string }) =>
         Promise.resolve((opts.parked ?? []).includes(q.processInstanceKey) ? [{ elementId: "issue-labelling-review", processInstanceKey: q.processInstanceKey }] : []),
     };
@@ -148,5 +156,20 @@ test("an escalated row whose instance is no longer ACTIVE (review task lost) is 
     await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "escalated", labels: ["bug"], processKey: "PI-GONE" });
     await recordTriageDecision(data, { repo: "o/r", issue: 4, status: "escalated", labels: ["bug"], processKey: "PI-LIVE" });
     assertEquals((await run()).candidates.map((c) => JSON.parse(c).issue), [1, 5]);
+  });
+});
+
+test("an escalated owner missing from the ACTIVE page but confirmed live by key keeps its issues excluded", async () => {
+  await withApp({ env: ON, gh: gh(), offPage: ["PI-OLD"], parked: ["PI-OLD"] }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "escalated", labels: ["bug"], processKey: "PI-OLD" });
+    const out = await run();
+    assertEquals(out.candidates.map((c) => JSON.parse(c).issue), [4, 5]);
+  });
+});
+
+test("an off-page escalated owner still mid-apply (no open review task) blocks the tick", async () => {
+  await withApp({ env: ON, gh: gh(), offPage: ["PI-OLD"] }, async (run, data) => {
+    await recordTriageDecision(data, { repo: "o/r", issue: 1, status: "escalated", labels: ["bug"], processKey: "PI-OLD" });
+    assertEquals((await run()).skippedReason, "previous tick still running");
   });
 });
