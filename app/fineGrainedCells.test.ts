@@ -258,7 +258,7 @@ test("plan-fanout.bpmn converges each opened slice PR inside the epic via a call
   // bare `=autoMerge` variable forward (an agent-clobbered variable must not reach the policy). The
   // quote entity is serializer-dependent (`&quot;` vs `&#34;`), so match either.
   assert(
-    /<zeebe:input\b[^>]*\bsource="=not \(action = (&quot;|&#34;)abandon\1\)"[^>]*\btarget="autoMerge"/.test(convergeCall),
+    /<zeebe:input\b[^>]*\bsource="=not \(trialAction = (&quot;|&#34;)abandon\1\)"[^>]*\btarget="autoMerge"/.test(convergeCall),
     "converge-cell-call maps the narrow-only abandon signal to autoMerge (round 3)",
   );
   assert(

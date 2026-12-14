@@ -301,6 +301,7 @@
         <zeebe:ioMapping>
           <zeebe:input source="=featureKey" target="featureKey" />
           <zeebe:input source="=if (is defined(note)) then note else null" target="note" />
+          <zeebe:output source="=null" target="note" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toBlockedAck</bpmn:incoming>

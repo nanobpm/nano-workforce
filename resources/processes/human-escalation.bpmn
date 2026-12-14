@@ -7,6 +7,8 @@
           <nano:extend name="question" type="string" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="escalationSlaTimeout" type="string" />
+          <nano:extend name="resolution" type="string" optional="true" />
+          <nano:extend name="answer" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>
