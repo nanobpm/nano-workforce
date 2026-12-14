@@ -678,8 +678,11 @@ export function makeHandler(deps: {
                 .catch(() => undefined);
             }
             outcome = "retry";
-            // A deferral that only honours GitHub's retry deadline is a cooldown, not a lost race.
-            cooldown = !postOutcome.uncertain && postOutcome.retryAt !== null;
+            // This pass made a real post attempt (every helper deferral follows >= 1 attempt), so it is
+            // charged to the merge-retry budget even when GitHub advertised a retry deadline: a
+            // repeatedly rate-limited post must still escalate. Only the no-attempt pendingRetryAt
+            // gate above is a free cooldown.
+            cooldown = false;
             detail = `${postOutcome.reason}; re-verifying before enqueue`;
           } else if (!postOutcome.ok && postOutcome.aborted === true) {
             await app.data

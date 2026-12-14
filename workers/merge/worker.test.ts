@@ -1318,3 +1318,25 @@ test("pr.merge #1240: the attempt mapping never charges a cooldown-only retry to
   const bpmn = readFileSync(new URL("../../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
   assertEquals(/mergeStatus = &#34;retry&#34; and mergeCooldown != true then mergeRetryRound \+ 1/.test(bpmn), true);
 });
+
+test("pr.merge #1240: a post attempt that GitHub rate-limits is charged to the merge budget (no free cooldown)", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    // An attempt was made: a repeatedly rate-limited post must still exhaust the bounded retry
+    // budget and escalate, so only the no-attempt pendingRetryAt gate is a free cooldown.
+    assertEquals(out.mergeCooldown, false);
+    assertEquals(calls.filter(isPost).length >= 1, true);
+  });
+});
