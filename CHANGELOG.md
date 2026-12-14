@@ -1,3 +1,9 @@
+## [0.252.2](https://github.com/nanobpm/nano-workforce/compare/v0.252.1...v0.252.2) (2026-12-14)
+
+### Bug Fixes
+
+* **merge:** record merged only from GitHub ground truth; reset and self-heal falsely-merged rows ([#1227](https://github.com/nanobpm/nano-workforce/issues/1227)) ([59db116](https://github.com/nanobpm/nano-workforce/commit/59db11638592f6168f0fcddba60279fca297a53e)), closes [#1222](https://github.com/nanobpm/nano-workforce/issues/1222)
+
 ## [0.252.1](https://github.com/nanobpm/nano-workforce/compare/v0.252.0...v0.252.1) (2026-12-14)
 
 ### Bug Fixes
