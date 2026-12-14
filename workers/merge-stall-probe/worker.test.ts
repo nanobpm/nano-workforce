@@ -162,3 +162,10 @@ test("accountStall: a head change resets the stall rounds and the pending clock"
   const b = accountStall({ ...base, rounds: 3, head: "h2", mergeState: "waiting", pendingNames: [] });
   assertEquals(b.stallRoundsNext, 1);
 });
+
+test("accountStall: an unreadable probe preserves the pending clock (no fresh budget)", () => {
+  const a = accountStall({ ...base, head: null, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "waiting", pendingNames: [], unreadable: true });
+  assertEquals(a.checksPendingSince, "2026-12-13T23:00:00Z");
+  const b = accountStall({ ...base, prevPendingSince: "2026-12-13T23:00:00Z", mergeState: "ready", pendingNames: [] });
+  assertEquals(b.checksPendingSince, null);
+});

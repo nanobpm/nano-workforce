@@ -18,7 +18,7 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
-import { classifyMergeability, classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
+import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
@@ -99,6 +99,8 @@ export function accountStall(a: {
   pendingNames: string[];
   timeout: string;
   nowMs: number;
+  /** The GitHub read failed: no head was observed, so the pending clock is preserved, not reset. */
+  unreadable?: boolean;
 }): StallAccount {
   const headMoved = a.head !== null && a.head !== "" && a.head !== a.prevHead;
   const baseRounds = headMoved ? 0 : a.rounds;
@@ -106,7 +108,10 @@ export function accountStall(a: {
   const sinceRaw = headMoved ? null : a.prevPendingSince;
   const idle = { pendingHold: false, pendingTimedOut: false, pendingChecksList: "", pendingMinutes: 0 };
   if (a.mergeState !== "waiting" || a.pendingNames.length === 0) {
-    return { stallRoundsNext: baseRounds + 1, stallHead, checksPendingSince: null, ...idle };
+    // An unreadable probe observed nothing — keep the pending clock so a transient read failure
+    // can't grant a fresh pending budget (PR #1219 review).
+    const keepSince = a.unreadable === true ? sinceRaw : null;
+    return { stallRoundsNext: baseRounds + 1, stallHead, checksPendingSince: keepSince, ...idle };
   }
   const parsed = sinceRaw === null ? Number.NaN : Date.parse(sinceRaw);
   const sinceMs = Number.isFinite(parsed) ? parsed : a.nowMs;
@@ -139,7 +144,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   const max = typeof v.mergeStallMax === "number" ? v.mergeStallMax : 0;
   const prevHead = v.stallHead ?? null;
   const prevPendingSince = v.checksPendingSince ?? null;
-  const account = (head: string | null, mergeState: string, pendingNames: string[]): StallAccount =>
+  const account = (head: string | null, mergeState: string, pendingNames: string[], unreadable = false): StallAccount =>
     accountStall({
       rounds,
       max,
@@ -150,6 +155,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       pendingNames,
       timeout: v.checksPendingTimeout ?? DEFAULT_CHECKS_PENDING_TIMEOUT,
       nowMs: deps.now(),
+      unreadable,
     });
   const token = process.env.GITHUB_TOKEN ?? "";
 
@@ -170,7 +176,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // `gw-merge-stall` would then keep bypassing the stall cap on the stale flag even after the
     // remedy's bounded hold expired. Returning `false` keeps a GitHub outage from turning the
     // bounded hold into an indefinite re-poll.
-    return { mergeState: "waiting", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(null, "waiting", []) };
+    return { mergeState: "waiting", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(null, "waiting", [], true) };
   }
   // Issue #951: re-read PR liveness BEFORE any verdict. A PR that already MERGED (e.g. a human
   // queued it while the loop waited) or was CLOSED must never reach an escalation: surface `ready`,
@@ -224,7 +230,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     reviewThreads: st.unresolvedThreads,
     pendingChecks: st.pendingCheckNames.length,
     // An update-pending hold is the remedy's own bounded window, not a pending-CI wait.
-    ...account(st.headRefOid || null, mergeState, updatePending ? [] : st.pendingCheckNames),
+    ...account(st.headRefOid || null, mergeState, updatePending ? [] : outstandingRequiredChecks(st, protocol ?? undefined)),
   };
   };
 }
