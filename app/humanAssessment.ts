@@ -229,9 +229,9 @@ export function latestAcceptance(comments: readonly IssueComment[]): { sha: stri
   return best ? { sha: best.sha, login: best.login } : null;
 }
 
-/** Pure: normalise one file patch so a merge from base that only SHIFTS line numbers compares equal —
- * hunk headers lose their line ranges (keeping any section text). Content whitespace is preserved (a
- * trailing space can be meaningful); only CRLF line endings are unified. */
+/** Pure: normalise one file patch for comparison — only CRLF line endings are unified. Hunk headers
+ * keep their line ranges and content whitespace is preserved, so a merge that only shifts line
+ * numbers does NOT compare equal (it escalates, fail closed). */
 export function normalisePatch(patch: string): string {
   // Hunk line ranges are KEPT: with them stripped, an edit relocated between blocks with identical
   // patch context compares equal (a hand-resolved merge could carry an unassessed edit). A pure line
