@@ -1,3 +1,32 @@
+## [0.249.0](https://github.com/nanobpm/nano-workforce/compare/v0.248.2...v0.249.0) (2026-12-14)
+
+### Features
+
+* **converge:** shadow-score the converge gate to gather calibration data ([#1218](https://github.com/nanobpm/nano-workforce/issues/1218)) ([a4b918f](https://github.com/nanobpm/nano-workforce/commit/a4b918ff99ea849e37c97b06c73195f8703b22c1)), closes [#811](https://github.com/nanobpm/nano-workforce/issues/811)
+
+## [0.248.2](https://github.com/nanobpm/nano-workforce/compare/v0.248.1...v0.248.2) (2026-12-14)
+
+### Bug Fixes
+
+* **merge:** stop false Mergify enqueue escalations and extend the landing wait while queued ([#1220](https://github.com/nanobpm/nano-workforce/issues/1220)) ([db0a749](https://github.com/nanobpm/nano-workforce/commit/db0a749b108b7071dcee4bac405731facbe2e30d)), closes [#1216](https://github.com/nanobpm/nano-workforce/issues/1216)
+* **merge:** verify MERGED before terminal merged; add orphan-PR sweep ([#1224](https://github.com/nanobpm/nano-workforce/issues/1224)) ([543093c](https://github.com/nanobpm/nano-workforce/commit/543093c7eec46eb1f27863ab989eaa45c0afe716)), closes [#1221](https://github.com/nanobpm/nano-workforce/issues/1221)
+
+## [0.248.1](https://github.com/nanobpm/nano-workforce/compare/v0.248.0...v0.248.1) (2026-12-14)
+
+### Bug Fixes
+
+* **cockpit:** follow an active task's live worker from the Transcript link ([#949](https://github.com/nanobpm/nano-workforce/issues/949)) ([97384e3](https://github.com/nanobpm/nano-workforce/commit/97384e3293248e97a661c5d5d113b112caa585c4)), closes [#948](https://github.com/nanobpm/nano-workforce/issues/948) [#544](https://github.com/nanobpm/nano-workforce/issues/544) [#948](https://github.com/nanobpm/nano-workforce/issues/948)
+
+## [0.248.0](https://github.com/nanobpm/nano-workforce/compare/v0.247.3...v0.248.0) (2026-12-14)
+
+### Features
+
+* **skills:** add an HTTP-only operator skill for agents without MCP ([#906](https://github.com/nanobpm/nano-workforce/issues/906)) ([fbe2cfc](https://github.com/nanobpm/nano-workforce/commit/fbe2cfcb698be4689858e378db0dd70fcef4337b)), closes [#904](https://github.com/nanobpm/nano-workforce/issues/904)
+
+### Bug Fixes
+
+* **merge-loop:** bound pending required checks by time, reset stall budget on head change ([#1219](https://github.com/nanobpm/nano-workforce/issues/1219)) ([c052f61](https://github.com/nanobpm/nano-workforce/commit/c052f61a5a8fcd6184161cbc7f4b9ef5384291b4)), closes [#1215](https://github.com/nanobpm/nano-workforce/issues/1215)
+
 ## [0.247.3](https://github.com/nanobpm/nano-workforce/compare/v0.247.2...v0.247.3) (2026-12-14)
 
 ### Bug Fixes

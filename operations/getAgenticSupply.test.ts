@@ -208,7 +208,13 @@ test("#713: the correlation registry is demoted to drill-in context — a link a
   const correlation = currentCorrelation();
   assert(correlation !== undefined, "the correlation family installs the singleton");
   // A correlation link (drill-in context) WITHOUT a claim: visibility must NOT light up from it.
-  correlation.link("wk-a", "6494", { processInstanceKey: "4612", bpmnProcessId: "plan-fanout", elementId: "implement-task", planKey: "o/r#142" });
+  correlation.link("wk-a", "6494", {
+    processInstanceKey: "4612",
+    bpmnProcessId: "plan-fanout",
+    elementId: "implement-task",
+    planKey: "o/r#142",
+    rootProcessInstanceKey: "4600",
+  });
   try {
     const res = (await handler(input(), app)) as {
       status: number;
@@ -230,6 +236,8 @@ test("#713: the correlation registry is demoted to drill-in context — a link a
     assertEquals(c.processDefinitionId, "plan-fanout");
     assert(!("bpmnProcessId" in c), "#972: the BPMN process id rides only under its Camunda name");
     assertEquals(c.planKey, "o/r#142");
+    // #948: the root key must survive the wire projection, or the cockpit cannot follow a callActivity child.
+    assertEquals(c.rootProcessInstanceKey, "4600");
   } finally {
     correlationFamily.teardown?.();
     family.teardown?.();

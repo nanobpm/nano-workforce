@@ -59,3 +59,17 @@ export function mergeableRepollInterval(
 ): string {
   return isoDuration(raw, def);
 }
+
+/** How long required checks may stay PENDING on one head before the merge loop escalates (issue
+ * #1215). The 2-minute × `mergeStallMax` stall budget is sized for GitHub's transient
+ * `mergeable=UNKNOWN` (seconds, #774) — a real CI run takes tens of minutes, so pending-check
+ * re-polls are bounded by this TIME budget instead, measured from the first probe that saw the
+ * head's checks pending. Seeded as the `checksPendingTimeout` process variable. */
+export const DEFAULT_CHECKS_PENDING_TIMEOUT = "PT90M";
+
+export function checksPendingTimeout(
+  raw: string | undefined,
+  def: string = DEFAULT_CHECKS_PENDING_TIMEOUT,
+): string {
+  return isoDuration(raw, def);
+}

@@ -84,7 +84,7 @@ import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
+import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -96,9 +96,11 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
 import {
   admitPlan,
   capabilityGates,
+  ESCALATION_SLA_TIMEOUT,
   inboundPlanDeps,
   type Plan,
   planReviews,
@@ -346,6 +348,10 @@ export const MERGEABLE_WAIT_TIMEOUT = mergeableWaitTimeout(
 export const MERGEABLE_REPOLL_INTERVAL = mergeableRepollInterval(
   process.env.NANO_PR_MERGEABLE_REPOLL_INTERVAL,
 );
+
+/** Time budget for required checks pending on one head before the merge loop escalates (issue
+ * #1215) — seeded as `checksPendingTimeout`; see `checksPendingTimeout` in app/mergeableWait.ts. */
+export const CHECKS_PENDING_TIMEOUT = checksPendingTimeout(process.env.NANO_PR_CHECKS_PENDING_TIMEOUT);
 
 /** Cooldown (ms) between the poller's automatic Copilot re-request nudges for a single waiting PR.
  * Copilot dismisses re-requests, so the poller retries — but not on every tick; this throttles it
@@ -1404,6 +1410,12 @@ export async function startMerge(
       mergeableRepollInterval: MERGEABLE_REPOLL_INTERVAL,
       mergeStallRounds: 0,
       mergeStallMax: MAX_MERGE_STALL_ROUNDS,
+      // Pending-checks clock (issue #1215): the probe tracks the head it last saw and when its checks
+      // were first seen pending; both reset when the head moves.
+      checksPendingTimeout: CHECKS_PENDING_TIMEOUT,
+      stallHead: null,
+      checksPendingSince: null,
+      stallRoundsNext: null,
       // Head-current review request budget (issue #939): see REVIEW_REQUEST_WAIT.
       reviewRequestRound: 0,
       reviewRequestMax: MAX_REVIEW_REQUESTS,
@@ -6315,6 +6327,33 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
   }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);
+  // Issue #1221: the orphan-PR sweep — open nwf PRs no live loop owns raise ONE escalation (throttled).
+  try {
+    await pollOrphanPrSweep(
+      async () =>
+        (await prsTracking(data).all()).map((r) => ({
+          pr_key: String(r.pr_key),
+          derived_status: String(r.derived_status ?? ""),
+          repo: String(r.repo ?? ""),
+        })),
+      engine,
+      featureEscalationsOrphanStore(featureEscalations(data)),
+      token,
+      ESCALATION_SLA_TIMEOUT,
+      {
+        readLinkedPrKeys: async () =>
+          (
+            await data
+              .open()
+              .query<{ k: string | null }>(
+                `SELECT pr_link_want_pr_key AS k FROM feature_runs WHERE pr_link_want_pr_key IS NOT NULL UNION SELECT pr_linked_pr_key FROM feature_runs WHERE pr_linked_pr_key IS NOT NULL`,
+              )
+          ).map((r) => String(r.k)),
+      },
+    );
+  } catch (err) {
+    console.error(`[poller] orphan-PR sweep: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** One full poll pass: advance the review stage, the merge stage, the wave-merge barrier, and

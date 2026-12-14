@@ -316,6 +316,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "How long the merge loop waits before re-deriving mergeability when `gw-mergeable` sees an async-`UNKNOWN` `\"waiting\"` verdict, instead of escalating to a human (#774; bounded by `NANO_PR_MAX_MERGE_STALL_ROUNDS`; FEEL/ISO-8601 duration).",
   },
+  NANO_PR_CHECKS_PENDING_TIMEOUT: {
+    category: "env",
+    name: "NANO_PR_CHECKS_PENDING_TIMEOUT",
+    owner: "app/service.ts",
+    semantics:
+      "How long the merge loop lets a PR's checks stay pending on one head (measured from the first probe that saw them pending; reset when the head moves) before escalating with the pending check names. Pending-check re-polls are NOT charged to `NANO_PR_MAX_MERGE_STALL_ROUNDS` (#1215; FEEL/ISO-8601 duration).",
+    default: "PT90M",
+  },
   NANO_PR_AUTO_MERGE: {
     category: "env",
     name: "NANO_PR_AUTO_MERGE",

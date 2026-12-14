@@ -28,6 +28,8 @@
 // Plus the terminate semantics the refactor had to preserve: `MergeAbandoned`
 // terminates the whole instance (it stays at the root, not inside a sub-process).
 import { after, test } from "node:test";
+import type { PrState } from "./github.ts";
+import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { readFileSync } from "node:fs";
 import {
@@ -96,6 +98,14 @@ const DEFAULT_VARS: Record<string, unknown> = {
   mergeableRepollInterval: "PT2M",
   mergeStallRounds: 0,
   mergeStallMax: 3,
+  checksPendingTimeout: "PT90M",
+  stallHead: null,
+  checksPendingSince: null,
+  stallRoundsNext: null,
+  pendingHold: null,
+  pendingTimedOut: null,
+  pendingChecksList: null,
+  pendingMinutes: null,
   reviewRequestRound: 0,
   reviewRequestMax: 3,
   reviewRequestWait: "PT10M",
@@ -273,6 +283,36 @@ test("a landing timeout on a PR evicted from the queue re-arms the merge poller 
   await engine.advanceTime(LANDED_WAIT_MS + 1);
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
   assert(!completedElementIds(engine).has("merge-esc-landed"), "an evicted PR re-arms rather than escalating");
+});
+
+test("a landing timeout on a PR Mergify still reports QUEUED keeps waiting instead of escalating (#1216)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.landed-probe": { landedVerdict: "queued", landedDetail: "Entered the queue" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElements("wait-landed", "wait-landed-timeout");
+  assert(!completedElementIds(engine).has("merge-esc-landed"), "a still-queued PR must not escalate");
+  await engine.publishMessage({ name: "merge-landed", correlationKey: "pr-1" });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasCompletedElements("mark-merged");
+});
+
+test("a landing timeout on a PR that LEFT the Mergify queue escalates quoting Mergify's reason (#1216)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.landed-probe": { landedVerdict: "waiting", landedDetail: "Mergify: Left the queue · `formal (tlc)` failed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Left the queue · `formal (tlc)` failed");
 });
 
 test("answering the landing-timeout escalation re-arms the merge poller (#556)", async () => {
@@ -1794,4 +1834,114 @@ test("a `fix:` answer to a CI-blocked escalation still routes to fix-ci with a f
   assertEquals(fixJobs.length, 1);
   assertStringIncludes(String(fixJobs[0].appendPrompt), "fix: bump the node version");
   assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
+});
+
+// ── Issue #1215: pending required checks are bounded by TIME, not the 2-minute stall budget ──
+// Drives the REAL `pr.merge-stall-probe` handler (fake GitHub + fake clock) through the model so the
+// worker's per-head accounting and the BPMN gateway/escalation are exercised together.
+
+function pendingState(head: string, pending: string[]): PrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: pending.length > 0 ? "BLOCKED" : "CLEAN",
+    failingChecks: 0,
+    failingCheckNames: [],
+    presentCheckNames: ["build", "e2e"],
+    pendingCheckNames: pending,
+    checkGateConclusions: {},
+    totalChecks: 2,
+    isDraft: false,
+    headRefOid: head,
+    mergeQueueEntry: null,
+    unresolvedThreads: 0,
+  };
+}
+
+function realProbe(clock: { ms: number }, read: () => PrState): Responder {
+  const handler = makeStallProbe({
+    readState: () => Promise.resolve(read()),
+    readProtocol: () => Promise.resolve(null),
+    isUpdatePending: () => false,
+    now: () => clock.ms,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  return (job) => handler(job as any, { log: { info() {}, warn() {}, error() {}, debug() {} } } as any) as unknown as Output;
+}
+
+async function stepMinutes(engine: WasmEngineClient, clock: { ms: number }, minutes: number): Promise<void> {
+  for (let i = 0; i < minutes; i++) {
+    clock.ms += 60_000;
+    await engine.advanceTime(60_000);
+  }
+}
+
+test("checks pending for 40 minutes then green land without escalation (#1215)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  let st = pendingState("h1", ["build", "e2e"]);
+  const engine = await boot({
+    responses: { "pr.merge-stall-probe": realProbe(clock, () => st), "pr.merge": { mergeStatus: "merged" } },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await stepMinutes(engine, clock, 31); // mergeable-wait timer → first probe sees pending
+  await stepMinutes(engine, clock, 40); // ~20 re-polls, far past mergeStallMax=3
+  assert(!completedElementIds(engine).has("merge-esc-conflict"), "pending CI must not exhaust the stall budget");
+  st = pendingState("h1", []);
+  await stepMinutes(engine, clock, 3);
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .hasCompleted()
+    .hasNoIncident()
+    .hasCompletedElements("attempt-merge", "mark-merged");
+  assert(!completedElementIds(engine).has("merge-esc-conflict"));
+});
+
+test("checks pending past checksPendingTimeout escalate naming the pending checks (#1215)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  const engine = await boot({
+    vars: { checksPendingTimeout: "PT20M" },
+    responses: { "pr.merge-stall-probe": realProbe(clock, () => pendingState("h1", ["build", "e2e"])) },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await stepMinutes(engine, clock, 31);
+  await stepMinutes(engine, clock, 24);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "build, e2e", "the escalation names the pending checks");
+  assertStringIncludes(q, "pending for", "the escalation says how long they have been pending");
+  assert(!q.includes("never settled"), "a timed-out pending check is not 'mergeability never settled'");
+});
+
+test("a head change resets the stall budget and the pending-checks clock (#1215)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  let st = pendingState("h1", ["build"]);
+  const engine = await boot({
+    vars: { checksPendingTimeout: "PT20M" },
+    responses: { "pr.merge-stall-probe": realProbe(clock, () => st) },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await stepMinutes(engine, clock, 31);
+  await stepMinutes(engine, clock, 15); // 15 of 20 minutes spent on h1
+  st = pendingState("h2", ["build"]); // a fix/rebase push moved the head → new CI run
+  await stepMinutes(engine, clock, 15); // 30 min total, but only ~15 on h2
+  assert(!completedElementIds(engine).has("merge-esc-conflict"), "the new head must start with a fresh budget");
+  assertEquals(instanceVars(engine).stallHead, "h2");
+});
+
+test("a retry answer after a pending-checks timeout restarts the pending budget on the same head (#1215)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  const engine = await boot({
+    vars: { checksPendingTimeout: "PT20M" },
+    responses: { "pr.merge-stall-probe": realProbe(clock, () => pendingState("h1", ["build"])) },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await stepMinutes(engine, clock, 31);
+  await stepMinutes(engine, clock, 24);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  // The operator re-runs CI (head unchanged) and replies retry: the loop must grant a fresh budget.
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
+  await stepMinutes(engine, clock, 31 + 10); // re-armed wait + 10 min of a re-run that is still pending
+  const tasks = await engine.searchUserTasks({});
+  assertEquals(tasks.length, 1, "a retry on the same head must not re-escalate immediately");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable-repoll");
+  assertEquals(instanceVars(engine).pendingTimedOut, false);
 });

@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchRepoFile, fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
+import { fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
@@ -216,21 +216,35 @@ export function _clearMergeProtocolCache(): void {
  * Best-effort: any fetch/parse failure yields DEFAULT_MERGE_PROTOCOL, so a merge never wedges on
  * a missing or malformed descriptor. Results are cached per repo for a few minutes. */
 export async function loadMergeProtocol(repo: string, token: string): Promise<MergeProtocol> {
+  return (await loadMergeProtocolChecked(repo, token)) ?? DEFAULT_MERGE_PROTOCOL;
+}
+
+/** Like {@link loadMergeProtocol}, but distinguishes an UNREADABLE policy from a confirmed one
+ * (PR #1219 review). A confirmed-absent descriptor still yields DEFAULT_MERGE_PROTOCOL; a READ
+ * FAILURE (auth / rate limit / 5xx / network) never caches the empty default — it returns the last
+ * successfully read policy for the repo (even past its TTL), or `null` when none was ever read, so a
+ * caller can't mistake a failed refresh for "no required checks". */
+export async function loadMergeProtocolChecked(
+  repo: string,
+  token: string,
+  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
+): Promise<MergeProtocol | null> {
   const hit = cache.get(repo);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.protocol;
 
   let protocol = DEFAULT_MERGE_PROTOCOL;
   try {
-    const agents = await fetchRepoFile(repo, "AGENTS.md", token).catch(() => null);
+    const agents = await fetchFile(repo, "AGENTS.md", token);
     const block = agents ? extractProtocolBlock(agents) : null;
     if (block !== null) {
       protocol = parseMergeProtocol(parseJsonLoose(block));
     } else {
-      const json = await fetchRepoFile(repo, ".github/merge-protocol.json", token).catch(() => null);
+      const json = await fetchFile(repo, ".github/merge-protocol.json", token);
       if (json !== null) protocol = parseMergeProtocol(parseJsonLoose(json));
     }
   } catch {
-    protocol = DEFAULT_MERGE_PROTOCOL;
+    // Unreadable: keep the last good policy (don't refresh its timestamp, so the next call retries).
+    return hit ? hit.protocol : null;
   }
 
   cache.set(repo, { at: Date.now(), protocol });

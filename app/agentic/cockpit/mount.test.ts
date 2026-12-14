@@ -482,6 +482,73 @@ test("#833: a process-focus route live-drills the worker running a job of a CHIL
   }
 });
 
+test("#948: the focus live-drills a job in a child the engine has no AgentInstance for yet, via its root", async () => {
+  // The common active-task case: the agent job runs in a callActivity child (`implement-cell`) that
+  // has NO engine AgentInstance for the focus to discover it through, so only the correlation's
+  // server-resolved root names the linked run.
+  const seen: string[] = [];
+  const restore = installEnv(
+    focusStub({
+      correlations: [{ jobKey: "j9", stream: "wk-b/j9", processInstanceKey: "pi-unlisted-child", rootProcessInstanceKey: PI_ROOT }],
+      seen,
+    }),
+  );
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    const handle = mountCockpit(document.getElementById("root"), OPTS);
+    try {
+      await settle();
+      const terminal = document.querySelector(".cockpit-terminal");
+      assertEquals(terminal?.getAttribute("data-terminal-mode"), "live", "the running child job is live-drilled");
+      assert(StubWebSocket.instances.length > 0, "a relay socket was opened for the focused job");
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("#948: every live child sharing the focused root is remembered, so parallel completions all replay", async () => {
+  // Two unlisted callActivity children run under the focused root; both finish before the next poll.
+  // The replay scan must still query the SECOND child (not just the one that was drilled into).
+  const seen: string[] = [];
+  const correlations: unknown[] = [
+    { jobKey: "ja", stream: "wk-a/ja", processInstanceKey: "pi-child-a", rootProcessInstanceKey: PI_ROOT },
+    { jobKey: "jb", stream: "wk-b/jb", processInstanceKey: "pi-child-b", rootProcessInstanceKey: PI_ROOT },
+  ];
+  const replay = {
+    stream: "wk-b/jb",
+    from: 0,
+    gap: false,
+    nextOffset: 1,
+    entries: [{ offset: 0, chunk: envChunk("message", { role: "assistant", text: "child b finished" }) }],
+  };
+  const transcripts = [
+    { stream: "wk-b/jb", lifecycle: "ephemeral", status: "completed", createdAt: "2024-01-02T00:00:00Z", nextOffset: 1, byteLength: 10, chunkCount: 1, processInstanceKey: "pi-child-b" },
+  ];
+  const restore = installEnv(focusStub({ correlations, transcripts, replay, seen }));
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, refreshMs: 5 });
+    try {
+      await settle();
+      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "live");
+      correlations.length = 0; // both children complete before the next poll
+      for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 10));
+      assert(seen.some((u) => u.includes("processInstanceKey=pi-child-b")), "the second child's captures are scanned");
+      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
+      assert((document.querySelector('[data-terminal="host"]')?.textContent ?? "").includes("child b finished"));
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});
+
 test("#833: with no live job, the process focus replays the newest captured transcript of that process", async () => {
   const replay = {
     stream: "wk-a/j9",
