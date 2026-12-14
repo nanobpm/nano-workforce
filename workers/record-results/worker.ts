@@ -32,7 +32,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // enrolled its opened slices converge-ONLY (the operator's explicit merge opt-out for the wave)
   // — record that terminal outcome honestly rather than a generic "dispatched to convergence"
   // success. `trialAction` is the trial-merge decision variable; it is absent on every other path.
-  const abandoned = job.variables.trialAction === "abandon";
+  // Legacy fallback: plan-fanout instances started on the previous model still carry the decision
+  // as `action` (their RecordResultsIn supplied `action`). Prefer `trialAction`; honour `action`
+  // only when `trialAction` is absent, until those in-flight instances drain.
+  const vars: Record<string, unknown> = job.variables;
+  const decision = vars.trialAction ?? vars.action;
+  const abandoned = decision === "abandon";
 
   // Categorical no-work guard (issue #86): the epic reached its finalizer having opened ZERO PRs —
   // an empty plan (e.g. the planner agent could not persist its result), or every task
