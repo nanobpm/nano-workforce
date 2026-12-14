@@ -103,6 +103,12 @@ export type TriageVerdict =
  *  lowercased: a capitalisation change in config can't bypass the decided-issue ledger. */
 export const triageKey = (repo: string, issue: number): string => `${repo.toLowerCase()}#${issue}`;
 
+/** Normalise a stored `owner/repo#N` key (legacy rows may carry mixed-case repos) to the `triageKey` form. */
+export const normaliseTriageKey = (key: string): string => {
+  const i = key.lastIndexOf("#");
+  return i < 0 ? key.toLowerCase() : `${key.slice(0, i).toLowerCase()}${key.slice(i)}`;
+};
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -243,7 +249,7 @@ export const issueLabellingDecisions = (data: DataLayer) => data.table<IssueLabe
  *  retried, so they are NOT in the set. */
 export async function decidedTriageKeys(data: DataLayer): Promise<Set<string>> {
   const rows = await issueLabellingDecisions(data).all();
-  return new Set(rows.filter((r) => r.status !== "failed").map((r) => r.triage_key));
+  return new Set(rows.filter((r) => r.status !== "failed").map((r) => normaliseTriageKey(r.triage_key)));
 }
 
 /** Upsert one decision (idempotent on `owner/repo#N`, so a job retry overwrites in place). */

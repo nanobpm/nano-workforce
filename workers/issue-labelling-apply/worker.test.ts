@@ -119,3 +119,12 @@ test("persists the agent's self-reported friction notes", async () => {
     assertEquals(rows.map((r) => r.what), ["slow labels api"]);
   });
 });
+
+test("a proposal echoing the repo in different case still matches its candidate", async () => {
+  const gh: Gh = { labels: { "o/r": ["bug"] }, posts: [] };
+  await withApp(gh, async (run, data) => {
+    const out = await run({ candidates: [cand(5)], proposals: JSON.stringify([prop(5, ["bug"], 0.9, "O/R")]) });
+    assertEquals(out, { appliedCount: 1, escalatedCount: 0, rejectedCount: 0 });
+    assertEquals((await ledger(data))["o/r#5"].status, "applied");
+  });
+});

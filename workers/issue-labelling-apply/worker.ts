@@ -16,6 +16,7 @@ import {
   parseCandidates,
   parseProposals,
   recordTriageDecision,
+  triageKey,
   validateProposal,
 } from "../../app/issueLabelling.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -30,11 +31,11 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   await captureFrictionFromJob(app.data, job);
   const processKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
   const candidates = parseCandidates(job.variables.candidates);
-  const claimed = new Set(candidates.map((c) => `${c.repo}#${c.issue}`));
+  const claimed = new Set(candidates.map((c) => triageKey(c.repo, c.issue)));
   // First proposal per issue wins; proposals for unclaimed issues never match a candidate below.
   const byKey = new Map<string, IssueLabellingProposal>();
   for (const p of parseProposals(job.variables.proposals)) {
-    const key = `${p.repo}#${p.issue}`;
+    const key = triageKey(p.repo, p.issue);
     if (!byKey.has(key)) byKey.set(key, p);
   }
 
@@ -58,7 +59,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   let rejectedCount = 0;
   for (const c of candidates) {
     const base = { repo: c.repo, issue: c.issue, title: c.title, url: c.url, processKey };
-    const proposal = byKey.get(`${c.repo}#${c.issue}`);
+    const proposal = byKey.get(triageKey(c.repo, c.issue));
     if (!proposal) {
       await recordTriageDecision(app.data, { ...base, status: "rejected", labels: [], reason: "agent returned no proposal" });
       rejectedCount++;

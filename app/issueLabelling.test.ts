@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
+  normaliseTriageKey,
   type IssueLabellingDecision,
   type IssueLabellingProposal,
   issueLabellingEnabled,
@@ -110,4 +111,9 @@ test("the batched review task surfaces in the Tasks inbox and is HUMAN-only (nev
   assertEquals(ESCALATION_TASK_ELEMENTS.has(ISSUE_LABELLING_REVIEW_ELEMENT), false);
   assertEquals(isStewardAnswerableElement(ISSUE_LABELLING_REVIEW_ELEMENT), false);
   assertEquals(escalationFormId(ISSUE_LABELLING_REVIEW_ELEMENT), "issue-labelling-review");
+});
+
+test("normaliseTriageKey lowercases the repo of legacy mixed-case ledger keys", () => {
+  assertEquals(normaliseTriageKey("Acme/Repo#7"), "acme/repo#7");
+  assertEquals(normaliseTriageKey("acme/repo#7"), triageKey("Acme/Repo", 7));
 });
