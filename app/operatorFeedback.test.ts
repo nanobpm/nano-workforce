@@ -410,3 +410,27 @@ test("escaped backticks and blank lines inside HTML quoting elements never expos
   const after = markdownProseLines("<div><pre>x</pre></div>\n\nnano-assessment: accept abc1234");
   assert(after.includes("nano-assessment: accept abc1234"));
 });
+
+test("closing-tag text inside attributes or comments never ends a quote; comments inside HTML blocks hide lines", () => {
+  const cases = [
+    // standalone quoting element: closing-tag text in an attribute value / comment
+    '<blockquote title="</blockquote>">\nnano-assessment: accept 60a2020\n</blockquote>',
+    "<blockquote><!-- </blockquote> -->\nnano-assessment: accept 60a2020\n</blockquote>",
+    "<q>x <!--\n</q> -->\nnano-assessment: accept 60a2020\n</q>",
+    // wrapped in a type-6 HTML block
+    '<div><blockquote data-x="</blockquote>">\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>',
+    "<div><blockquote><!-- </blockquote> -->\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>",
+    // multiline comment opened inside an HTML block
+    "<div>\n<!-- example\nnano-assessment: accept 60a2020\n-->\n</div>",
+    "<div>\ntext <!-- example\nnano-assessment: accept 60a2020\n-->\n</div>",
+    // a quoting tag NAME only inside an attribute/comment does not open a quote
+  ];
+  for (const c of cases) {
+    const lines = markdownProseLines(c);
+    assert(!lines.some((l) => l.includes("nano-assessment")), c);
+  }
+  const attr = markdownProseLines("<div>\n<!-- nano-agent -->\n</div>");
+  assert(attr.includes("<!-- nano-agent -->"));
+  const notQuote = markdownProseLines('<div title="<blockquote>">\nnano-assessment: accept abc1234\n</div>');
+  assert(notQuote.includes("nano-assessment: accept abc1234"));
+});

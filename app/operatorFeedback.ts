@@ -139,6 +139,37 @@ const PARAGRAPH_INTERRUPT = new RegExp(
 
 const QUOTING_TAG = /<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i;
 
+/** Pure: the tag-significant text of one line — complete HTML comments removed and quoted attribute
+ *  values blanked, so tag text inside a comment or attribute (`title="</blockquote>"`) never moves a
+ *  quotation depth. `opensComment` reports a `<!--` left unclosed on the line (its tail is dropped).
+ *  The ONE HTML-token filter every depth counter and quoting-tag test shares (Copilot review of #1217). */
+function scrubHtml(text: string, inComment = false): { text: string; opensComment: boolean } {
+  let rest = text;
+  let out = "";
+  if (inComment) {
+    const end = rest.indexOf("-->");
+    if (end < 0) return { text: "", opensComment: true };
+    rest = rest.slice(end + 3);
+  }
+  for (;;) {
+    const at = rest.indexOf("<!--");
+    if (at < 0) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, at);
+    const end = rest.indexOf("-->", at + 4);
+    if (end < 0) return { text: blankAttrs(out), opensComment: true };
+    rest = rest.slice(end + 3);
+  }
+  return { text: blankAttrs(out), opensComment: false };
+}
+
+const blankAttrs = (text: string): string =>
+  text.replace(/<\/?[A-Za-z][^\s/>]*(?:\s+[^\s"'=<>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g, (tag) =>
+    tag.replace(/"[^"]*"|'[^']*'/g, '""'),
+  );
+
 /** Pure: the lines of a Markdown `body` that are prose — fenced blocks (``` / ~~~) and indented code
  *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
  *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
@@ -150,9 +181,13 @@ export function markdownProseLines(body: string): string[] {
   // Nesting-aware: the block ends only when the OUTERMOST tag closes (nested `<blockquote>`s).
   let htmlTag: string | null = null;
   let htmlDepth = 0;
-  const tagDelta = (tag: string, text: string): number =>
-    (text.match(new RegExp(`<${tag}(?=[\\s>]|$)`, "gi")) ?? []).length -
-    (text.match(new RegExp(`</${tag}\\s*>`, "gi")) ?? []).length;
+  const tagDelta = (tag: string, raw: string): number => {
+    const text = scrubHtml(raw).text;
+    return (
+      (text.match(new RegExp(`<${tag}(?=[\\s>]|$)`, "gi")) ?? []).length -
+      (text.match(new RegExp(`</${tag}\\s*>`, "gi")) ?? []).length
+    );
+  };
   // True while inside a Markdown blockquote paragraph: a `>` line, then its LAZY continuation lines
   // (non-blank lines with no `>`) until a blank line — CommonMark renders those as quoted text too.
   let inQuote = false;
@@ -194,17 +229,29 @@ export function markdownProseLines(body: string): string[] {
   // its lines are skipped up to the closing `-->` (Copilot review of #1217). A single-line comment
   // (e.g. the `<!-- nano-agent -->` attribution) stays a prose line.
   let inHtmlComment = false;
-  const quoteDelta = (text: string): number =>
-    (text.match(/<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/gi) ?? []).length -
-    (text.match(/<\/(blockquote|pre|textarea|script|style|code|q)\s*>/gi) ?? []).length;
-  for (const l of body.split(/\r?\n/)) {
+  const quoteDelta = (raw: string): number => {
+    const text = scrubHtml(raw).text;
+    return (
+      (text.match(/<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/gi) ?? []).length -
+      (text.match(/<\/(blockquote|pre|textarea|script|style|code|q)\s*>/gi) ?? []).length
+    );
+  };
+  for (let l of body.split(/\r?\n/)) {
     if (inHtmlComment) {
-      if (l.includes("-->")) inHtmlComment = false;
-      continue;
+      const end = l.indexOf("-->");
+      if (end < 0) continue;
+      inHtmlComment = false;
+      // Inside an HTML/quoting block the comment's tail is still that block's text (its tags count);
+      // in plain prose the closing line stays hidden (fail closed).
+      if (!inHtmlBlock && htmlTag === null) continue;
+      l = l.slice(end + 3);
     }
     if (inHtmlBlock) {
+      // A comment opened inside an HTML block hides the following lines too (Copilot review of #1217).
+      const opens = scrubHtml(l).opensComment;
       if (quoteDepth > 0) {
         quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
+        inHtmlComment = opens;
         continue;
       }
       if (l.trim() === "") {
@@ -213,14 +260,16 @@ export function markdownProseLines(body: string): string[] {
         out.push(l);
         continue;
       }
-      if (QUOTING_TAG.test(l)) htmlQuoting = true;
+      if (QUOTING_TAG.test(scrubHtml(l).text)) htmlQuoting = true;
       quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
-      if (!htmlQuoting) out.push(l);
+      inHtmlComment = opens;
+      if (!htmlQuoting && !opens) out.push(l);
       continue;
     }
     if (htmlTag !== null) {
       htmlDepth += tagDelta(htmlTag, l);
       if (htmlDepth <= 0) htmlTag = null;
+      inHtmlComment = scrubHtml(l).opensComment;
       continue;
     }
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
@@ -266,14 +315,16 @@ export function markdownProseLines(body: string): string[] {
         htmlTag = html[1];
         htmlDepth = depth;
       }
+      inHtmlComment = scrubHtml(l).opensComment;
       continue;
     }
     if (new RegExp(`^ {0,3}</?(${HTML_BLOCK_TAGS})(?=[\\s/>]|$)`, "i").test(l)) {
       inHtmlBlock = true;
-      htmlQuoting = QUOTING_TAG.test(l);
+      htmlQuoting = QUOTING_TAG.test(scrubHtml(l).text);
       quoteDepth = Math.max(0, quoteDelta(l));
       tickOpen = null;
-      if (!htmlQuoting) out.push(l);
+      inHtmlComment = scrubHtml(l).opensComment;
+      if (!htmlQuoting && !inHtmlComment) out.push(l);
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;
