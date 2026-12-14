@@ -1130,3 +1130,15 @@ test("pr.merge #1165: a replayed await is bounded by what is LEFT of the prior c
     assertEquals(slept, 1_000);
   });
 });
+
+test("pr.merge #1220: a PR a maintainer already queued (no local audit row) gets no queue command", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const h = mergifyHandler(() => [mergifyReply("Entered the queue", past)]);
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    assertEquals(await h(job, app), { mergeStatus: "queued" });
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 0);
+  });
+});

@@ -447,10 +447,12 @@ export function makeHandler(deps: {
       // can never stretch past the confirmation bound or the job lease. A timed-out lookup is
       // treated as unreadable → retry without re-posting (fail closed).
       const windowLeft = Number.isFinite(priorAt) ? priorAt + confirmBoundMs - clock() : 0;
-      const priorComments =
-        priorEnqueue !== undefined
-          ? await boundedRead(() => readComments(repo, prNumber), windowLeft > 0 ? windowLeft : confirmBoundMs)
-          : null;
+      // Read the comments before EVERY prospective enqueue (review #1220): a maintainer may already
+      // have queued the PR with no local audit row, and Mergify's status comment then says so.
+      const priorComments = await boundedRead(
+        () => readComments(repo, prNumber),
+        priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs,
+      );
       const priorAnchorId = parseCommentId(
         typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
       );
@@ -467,14 +469,25 @@ export function makeHandler(deps: {
         priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
       // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
       // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-      const headAfterLookup =
-        priorEnqueue !== undefined ? await readHeadSha(repo, prNumber).catch(() => null) : headNow;
+      const headAfterLookup = await readHeadSha(repo, prNumber).catch(() => null);
       // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
       // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
       // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
+      // With no prior same-head row there is no enqueue time to scope to: only a CURRENT `queued`
+      // status counts then (a `merged` report on an open PR is a stale leftover).
+      // Only reports already visible at lookup time count (a snapshot can't hold a later reply).
+      const lookupAt = clock();
+      const unscoped =
+        priorEnqueue === undefined && priorComments !== null
+          ? mergifyQueueState(
+              priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
+            )
+          : null;
       const queueStateNow: MergifyQueueState =
         priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
           ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
+          : unscoped !== null && unscoped.kind === "queued"
+          ? unscoped
           : { kind: "unknown" };
       if (priorEnqueue !== undefined && priorComments === null) {
         // A prior same-head enqueue exists but its replies are unreadable: never re-post blind.

@@ -137,3 +137,24 @@ test("mergifyQueueState: scoped to the current enqueue, ignoring stale and 'alre
   // Unparseable scope fails closed.
   assertEquals(mergifyQueueState([status("Entered the queue", "2026-01-02T00:00:05Z")], "").kind, "unknown");
 });
+
+test("classifyMergifyEnqueue #1220: an edit in the same second as a sub-second post is an acknowledgement", () => {
+  const cmd = { ...c("jwulf", "@mergifyio queue", "2026-01-01T00:00:00Z", 10) };
+  const status = { ...c("mergify[bot]", "Entered the queue", "2025-12-31T23:00:00Z", 5), updatedAt: "2026-01-01T00:00:00Z" };
+  assertEquals(classifyMergifyEnqueue([status, cmd], "2026-01-01T00:00:00.750Z", "@mergifyio queue", 10).kind, "confirmed");
+});
+
+test("classifyMergifyEnqueue #1220: an unedited older reply (updatedAt == createdAt) never bypasses the anchor", () => {
+  const old = { ...c("mergify[bot]", "Entered the queue", "2026-01-01T00:00:00Z", 5), updatedAt: "2026-01-01T00:00:00Z" };
+  assertEquals(classifyMergifyEnqueue([old], "2026-01-01T00:00:00.500Z", "@mergifyio queue", 10).kind, "pending");
+});
+
+test("mergifyQueueState/classify #1220: a superseded report linking its replacement is never the active one", () => {
+  const live = { ...c("mergify[bot]", "Entered the queue", "2026-01-01T00:10:00Z", 20), updatedAt: "2026-01-01T00:10:00Z" };
+  const old = {
+    ...c("mergify[bot]", "🛑 Left the queue · superseded by https://github.com/o/r/pull/1#issuecomment-20", "2026-01-01T00:00:00Z", 5),
+    updatedAt: "2026-01-01T00:20:00Z",
+  };
+  assertEquals(mergifyQueueState([old, live]).kind, "queued");
+  assertEquals(classifyMergifyEnqueue([old, live], "2026-01-01T00:09:00Z", "@mergifyio queue", 15).kind, "confirmed");
+});

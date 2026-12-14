@@ -82,6 +82,28 @@ function lastTouched(c: IssueComment): number {
   return created;
 }
 
+/** Pure (review #1220): drop Mergify reports SUPERSEDED by a newer one. Mergify edits an old
+ * `dequeued` report to link its replacement (`#issuecomment-<id>`), which bumps its `updatedAt`
+ * above the live report; a report linking a newer Mergify comment is never the active one. */
+export function activeMergifyReports(comments: readonly IssueComment[]): IssueComment[] {
+  const mine = comments.filter((c) => isMergifyBot(c.login));
+  const ids = new Set(mine.map((c) => c.id));
+  return mine.filter((c) => {
+    for (const m of c.body.matchAll(/issuecomment-(\d+)/g)) {
+      const id = Number(m[1]);
+      if (id > c.id && ids.has(id)) return false;
+    }
+    return true;
+  });
+}
+
+/** A comment's `updatedAt` only when it is a real edit (strictly after creation). */
+function editedAt(c: IssueComment): number {
+  const created = Date.parse(c.createdAt);
+  const updated = Date.parse(c.updatedAt ?? "");
+  return Number.isFinite(updated) && Number.isFinite(created) && updated > created ? updated : Number.NaN;
+}
+
 export type MergifyQueueState =
   | { kind: "queued"; detail: string }
   | { kind: "merged"; detail: string }
@@ -97,8 +119,8 @@ export function mergifyQueueState(comments: readonly IssueComment[], since?: str
   // a stale leftover from an earlier cycle and says nothing about the queue now (1 s skew allowed).
   const sinceMs = since === undefined ? Number.NEGATIVE_INFINITY : Date.parse(since) - 1000;
   if (since !== undefined && !Number.isFinite(sinceMs)) return { kind: "unknown" };
-  const mine = comments
-    .filter((c) => isMergifyBot(c.login) && Number.isFinite(lastTouched(c)) && lastTouched(c) >= sinceMs)
+  const mine = activeMergifyReports(comments)
+    .filter((c) => Number.isFinite(lastTouched(c)) && lastTouched(c) >= sinceMs)
     // An "already running" notice only answers a duplicate COMMAND; it is not a queue status.
     .filter((c) => !/already running/i.test(headlineOf(c.body)))
     .sort((a, b) => lastTouched(b) - lastTouched(a) || b.id - a.id);
@@ -148,9 +170,12 @@ export function classifyMergifyEnqueue(
   if (command && anchorId === -1) return { kind: "pending" };
   // A Mergify status comment EDITED after the command (issue #1216: it is created once and updated
   // in place) carries the current state even when it was created earlier, e.g. by a prior command.
-  const editedSince = (c: IssueComment) => Number.isFinite(Date.parse(c.updatedAt ?? "")) && Date.parse(c.updatedAt ?? "") >= since + 1000;
-  const replies = comments
-    .filter((c) => isMergifyBot(c.login) && ((inWindow(c) && c.id > anchorId) || editedSince(c)))
+  // GitHub timestamps are second-granular: compare a REAL edit (updatedAt > createdAt) against the
+  // post time floored to the second, so an edit in the same second as the command still counts.
+  const postedFloor = Math.floor(Date.parse(postedAt) / 1000) * 1000;
+  const editedSince = (c: IssueComment) => Number.isFinite(editedAt(c)) && editedAt(c) >= postedFloor;
+  const replies = activeMergifyReports(comments)
+    .filter((c) => ((inWindow(c) && c.id > anchorId) || editedSince(c)))
     .sort((a, b) => lastTouched(b) - lastTouched(a) || b.id - a.id);
   for (const c of replies) {
     const v = classifyMergifyReply(c.body);
