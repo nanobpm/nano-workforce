@@ -2148,6 +2148,84 @@ components:
             - $ref: "#/components/schemas/AgentInstance"
           description: The owning instance summary (rolled-up metrics + lifecycle), when the engine still
             reports it. Absent when the instance is unknown/aged out.
+    UnmanagedPrsList:
+      type: object
+      required: [items, page, repos]
+      properties:
+        page:
+          type: object
+          required: [totalItems]
+          properties:
+            totalItems:
+              type: integer
+        repos:
+          type: array
+          description: Each watched repo's latest scan outcome (a failed read reports `error`, never a silent zero).
+          items:
+            type: object
+            required: [repo, scannedAt, error]
+            properties:
+              repo:
+                type: string
+              scannedAt:
+                type: string
+                nullable: true
+              error:
+                type: string
+                nullable: true
+        items:
+          type: array
+          items:
+            type: object
+            required: [prKey, repo, number, url, classification]
+            properties:
+              prKey:
+                type: string
+              repo:
+                type: string
+              number:
+                type: integer
+              title:
+                type: string
+                nullable: true
+              url:
+                type: string
+              author:
+                type: string
+                nullable: true
+              classification:
+                type: string
+                enum: [orphaned, bot, external]
+              headRef:
+                type: string
+                nullable: true
+              draft:
+                type: boolean
+              ciState:
+                type: string
+                nullable: true
+              mergeable:
+                type: string
+                nullable: true
+              createdAt:
+                type: string
+                nullable: true
+              ageDays:
+                type: integer
+              scannedAt:
+                type: string
+    AdoptPrIntent:
+      description: Adopt an unmanaged open PR (issue 1223) — start its convergence loop (deduped on prKey).
+      type: object
+      additionalProperties: false
+      required: [pr]
+      properties:
+        pr:
+          type: string
+          description: 'PR reference: owner/repo#123 or a PR URL.'
+        autoMerge:
+          type: boolean
+          description: Merge after convergence (gated by NANO_PR_AUTO_MERGE). Omitted = the global default.
     IntermittentTestsList:
       type: object
       required: [items, page, generatedAt]
@@ -6510,6 +6588,77 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "503":
           description: The app has no data source configured, so there is nothing to reconcile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /unmanaged-prs:
+    get:
+      operationId: listUnmanagedPrs
+      x-cli:
+        command: [unmanaged-prs]
+      summary: Open PRs in watched repos with no convergence loop here — orphaned, bot or external (issue 1223).
+      description: >-
+        Served from the poller's hourly orphan scan (one GitHub list call per watched repo).
+        `refresh=true` forces a scan first. Adopt one with `adoptPr`.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: "true → re-scan the watched repos before answering."
+      responses:
+        "200":
+          description: The unmanaged open PRs and each repo's scan outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnmanagedPrsList"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/adopt-pr:
+    post:
+      operationId: adoptPr
+      x-cli:
+        command: [adopt]
+        positional: [pr]
+      summary: Adopt an unmanaged open PR — start its convergence loop (deduped on prKey, so it never starts two) and drop it from the unmanaged list (issue 1223).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              # BEGIN generated:mcp-body source=#/components/schemas/AdoptPrIntent (scripts/inline-mcp-bodies.ts — do not hand-edit)
+              description: Adopt an unmanaged open PR (issue 1223) — start its convergence loop (deduped on prKey).
+              type: object
+              additionalProperties: false
+              required:
+                - pr
+              properties:
+                pr:
+                  type: string
+                  description: 'PR reference: owner/repo#123 or a PR URL.'
+                autoMerge:
+                  type: boolean
+                  description: Merge after convergence (gated by NANO_PR_AUTO_MERGE). Omitted = the global default.
+              # END generated:mcp-body
+      responses:
+        "202":
+          description: The loop was started (or an already-running loop was adopted).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmitResult"
+        "400":
+          description: The PR reference could not be parsed, or autoMerge is not a boolean.
           content:
             application/json:
               schema:

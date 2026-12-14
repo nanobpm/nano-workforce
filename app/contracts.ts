@@ -217,6 +217,22 @@ export const ENV_CONTRACTS = {
       "Comma-separated `owner/name` repos whose open `intermittent-test` issues the app lists for the operator's hourly sweep (issue #1182): refreshed by the poller (`refreshIntermittentTests`) and served by GET /app/api/intermittent-tests. Empty/unset means none.",
     default: "",
   },
+  NANO_UNMANAGED_PR_SCAN_INTERVAL: {
+    category: "env",
+    name: "NANO_UNMANAGED_PR_SCAN_INTERVAL",
+    owner: "app/unmanagedPrs.ts",
+    semantics:
+      "How often the poller's orphan scan (issue #1223) lists each watched repo's (`NANO_WORKFORCE_WATCHED_REPOS`) open PRs — ONE GitHub call per repo per scan — and records the ones with no convergence loop here in `unmanaged_prs` (ISO-8601 duration). A malformed or zero value falls back to the default.",
+    default: "PT1H",
+  },
+  NANO_UNMANAGED_PR_AUTO_ADOPT: {
+    category: "env",
+    name: "NANO_UNMANAGED_PR_AUTO_ADOPT",
+    owner: "app/unmanagedPrs.ts",
+    semantics:
+      "Opt-in per-repo auto-adopt policy for unmanaged open PRs (issue #1223): `owner/repo=bot,orphaned;owner/other=orphaned` (classes: bot | orphaned | external). The orphan scan starts a convergence loop for each matching non-draft PR — bot PRs auto-merge for patch/minor and converge-only for majors; others use the default merge policy. Empty/unset = off (operators adopt by hand).",
+    default: "",
+  },
   NANO_TRIAGE_REPLY_TIMEOUT: {
     category: "env",
     name: "NANO_TRIAGE_REPLY_TIMEOUT",

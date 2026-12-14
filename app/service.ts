@@ -14,7 +14,7 @@ import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudi
 import { AGENT_SLA_JOB_TYPES, deliveryNodeActivationJobType, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
-import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -32,7 +32,7 @@ import {
   CONFORMANCE_ESCALATION_ELEMENT,
   conformanceEscalationQuestion,
 } from "./conformance.ts";
-import { envContract, readEnvOr } from "./contracts.ts";
+import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
@@ -122,7 +122,7 @@ import {
   readinessPollEvery,
   readinessTimeout,
 } from "./readiness.ts";
-import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
+import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // The repository-provisioning envelope builder lives in its own module (app/repoEnvelope.ts) so the
 // PRE-PR implementation dispatch (`feature.ts`/`plan.ts`) can reuse the ONE canonical implementation
 // without a `plan.ts ↔ service.ts` import cycle (issue #684). Imported for the PR-based callers
@@ -146,6 +146,7 @@ import {
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
+import { deleteUnmanagedRow, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
@@ -776,6 +777,10 @@ function withPrSubmitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
  * recorded as the PR's merge-stage dependency set. Concurrent calls for the SAME PR are serialized
  * (see {@link withPrSubmitLock}) so a poll pass racing a worker redelivery can't mint two convergence
  * instances for one PR; the loser observes the winner's claim and returns `alreadyRunning`. */
+/** Deadline for `submitPr`'s best-effort metadata reads: enrichment is optional, so a stalled GitHub
+ *  read must abort rather than block the caller (e.g. the poller's auto-adopt, issue #1223). */
+const SUBMIT_META_TIMEOUT_MS = 30_000;
+
 export async function submitPr(
   data: DataLayer,
   engine: EngineClient,
@@ -865,7 +870,14 @@ async function submitPrCritical(
   // settled PR — the internal hand-off channel never may. A partially-failed hand-off's retry
   // against a keyless NON-terminal row still works (that row is not terminal, so it falls through
   // and re-enrolls via the phantom-row path).
-  const trackedTerminal = trackedExisting != null && TERMINAL_STATUSES.includes(trackedExisting.derived_status);
+  // A reconcile-ORPHANED row (issue #1223 review: its engine instance vanished / the engine was reset,
+  // the row keeps its dead `process_key`) has no live owner either, so it is resubmittable exactly like
+  // a terminal one — otherwise its stale key reads as "already running" forever and nothing restarts it.
+  const trackedTerminal =
+    trackedExisting != null &&
+    (TERMINAL_STATUSES.includes(trackedExisting.derived_status) ||
+      trackedExisting.derived_status === ORPHANED_STATUS ||
+      existing?.status === ORPHANED_STATUS);
   const handingBack =
     handoffFrom != null && existing?.process_key != null && existing.process_key === handoffFrom && !trackedTerminal;
   if (handoffFrom != null && trackedTerminal) {
@@ -940,7 +952,7 @@ async function submitPrCritical(
     {
       const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
       try {
-        const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "");
+        const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "", SUBMIT_META_TIMEOUT_MS);
         if (meta) for (const k of parseDependsOn(meta.body)) depKeys.add(k);
       } catch (err) {
         console.warn(`[submit] ${parsed.prKey} adopt meta fetch: ${err}`);
@@ -983,7 +995,7 @@ async function submitPrCritical(
   let baseRef: string | null = null;
   const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
   try {
-    const meta = await fetchPrMeta(parsed.repo, parsed.number, token);
+    const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
     if (meta) {
       title = meta.title;
       headRef = meta.headRef;
@@ -6194,6 +6206,157 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
   lastFrictionTick = nowMs;
 }
 
+/** The unmanaged-PR scan's view of one repo's tracked PRs (issue #1223): `managed` = a row whose loop
+ *  is live (active, not orphaned) or finished-but-kept (`converged` — handed to a human merge);
+ *  `known` = ANY row this app ever tracked (abandoned/orphaned → the open PR is `orphaned`). */
+export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Promise<TrackedIndex> {
+  // Case-insensitive (GitHub repo names are): a loop submitted as `acme/app#42` must index the
+  // watched `Acme/App`'s PR, incl. historical mixed-case rows. Keys are `identityOf` form.
+  const managed = new Set<string>();
+  const known = new Set<string>();
+  const want = identityOf(repo);
+  for (const p of await prsTracking(data).find({})) {
+    if (identityOf(p.repo) !== want) continue;
+    known.add(identityOf(p.pr_key));
+    if (isManagedPrRow(p)) managed.add(identityOf(p.pr_key));
+  }
+  return { managed, known };
+}
+
+/** Whether a tracked row has a LIVE loop driving it (issue #1223). Defined POSITIVELY — the derived
+ *  status is an in-flight stage of the loop (the manifest's active set) WITH a dispatched instance
+ *  (`process_key` set — a keyless active row is a partial enrollment whose `createInstance` failed, so
+ *  nothing drives it), or `converged` (parked for merge/approval; needs no live instance). Every other
+ *  shape (abandoned, orphaned, failed/cancelled, an unknown status) fails closed to "not managed". */
+export function isManagedPrRow(p: { derived_status: string; process_key?: string | null }): boolean {
+  if (p.derived_status === "converged") return true;
+  return activeStatusesFor("pull_requests").includes(p.derived_status) && p.process_key != null && p.process_key !== "";
+}
+
+/** Whether Adopt must NOT (re)start a loop for this tracked row: it is already managed, or it landed.
+ *  A locally-`merged` row is only settled when GitHub CONFIRMS the merge (#1223 review): the local
+ *  terminal state can disagree with GitHub (the mismatch app/orphanPrSweep.ts handles), and a PR that
+ *  is still open must stay adoptable. An unreadable state (`null`) THROWS a retryable error (#1223 review):
+ *  treating it as settled would let Adopt (and the auto-adopt scan) drop the unmanaged row with no loop. */
+async function adoptionSettled(
+  p: { derived_status: string; process_key?: string | null } | null | undefined,
+  confirmMerged: () => Promise<boolean | null>,
+): Promise<boolean> {
+  if (p == null) return false;
+  if (isManagedPrRow(p)) return true;
+  if (p.derived_status !== "merged") return false;
+  const merged = await confirmMerged();
+  if (merged == null) throw new Error("could not confirm the PR's merge state on GitHub — retry Adopt later");
+  return merged;
+}
+
+/** Reads whether GitHub reports the PR merged (`null` = unreadable). Injectable for tests. */
+export type AdoptMergedReader = (repo: string, number: number) => Promise<boolean | null>;
+
+/** Bounded state-only read (#1223 review): Adopt is awaited by the poller's auto-adopt, so the merged
+ *  confirmation must not run the unbounded, enrichment-heavy `fetchPrState`. A stalled/unreadable
+ *  read yields `null`, on which `adoptionSettled` throws a retryable error (the PR stays listed). */
+export const defaultAdoptMergedReader: AdoptMergedReader = async (repo, number) => {
+  const st = await lookupMissingPr(repo, number, readEnv("GITHUB_TOKEN") ?? "");
+  // `not_found`/unknown → `null` (fails closed); only an answered state is a verdict.
+  return st === "merged" ? true : st === "open" || st === "closed" ? false : null;
+};
+
+/** A locally-`merged` row GitHub reports OPEN is restarted by Adopt; `submitPr` clears `merged_at`, but
+ *  the canonical derivation (app/prTrackingReadModel.ts `landedEdge`) ALSO reads `merged` from any
+ *  `merges.outcome='merged'` audit — which would keep the fresh loop reading `merged` and let a replayed
+ *  Adopt start a second instance (#1223 review). Retag the contradicted audit (kept for history, not
+ *  deleted) so the derivation reflects GitHub's truth before the restart. */
+export const CONTRADICTED_MERGE_OUTCOME = "merged-contradicted";
+async function retireContradictedMergeAudit(data: DataLayer, prKey: string): Promise<void> {
+  await data.open().exec("UPDATE merges SET outcome = ? WHERE pr_key = ? AND outcome = 'merged'", [CONTRADICTED_MERGE_OUTCOME, prKey]);
+}
+
+/** Adopt an unmanaged open PR (issue #1223): start its convergence loop through the ONE canonical
+ *  `submitPr`, then drop its `unmanaged_prs` row once management is established. Serialized per PR on
+ *  the SAME auto-accept policy lock `startConvergenceLoop` uses, and inside it:
+ *    - an already-managed (live or `converged`) or merged PR is NOT restarted (a replayed Adopt must
+ *      not reopen a converged PR or replace its merge intent) — it reports `alreadyRunning`;
+ *    - a NEWLY admitted run clears any stale per-run `autoAcceptAfterRounds` override a previous run
+ *      left behind (Adopt supplies no opt-in, so the repo default must apply).
+ *  `autoMerge` undefined = the global default policy. */
+export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null } | null>;
+
+/** Deadline for Adopt's fork preflight head read: it is awaited by the poller's auto-adopt, so a
+ *  stalled read must abort (leaving the PR listed) rather than block `pollOnce` (#1223 review). */
+export const ADOPT_HEAD_TIMEOUT_MS = SUBMIT_META_TIMEOUT_MS;
+
+export const defaultAdoptHeadReader: AdoptHeadReader = (repo, number) =>
+  fetchPrHead(repo, number, readEnv("GITHUB_TOKEN") ?? "", { timeoutMs: ADOPT_HEAD_TIMEOUT_MS });
+
+/** Reject a cross-repo (fork) PR BEFORE enrollment (issue #1223 review): the convergence loop's first
+ *  task (`capture-head`) throws for a fork head, so admitting one would report success, drop its
+ *  unmanaged row, and wedge the loop. Mirrors capture-head's rule exactly (a resolved head ref whose
+ *  owning repo differs — or is unresolvable, e.g. a deleted fork — is unsupported). An unreadable PR
+ *  (`null`) is left to the loop, which fails it loudly the same way. */
+export async function assertAdoptableHead(repo: string, number: number, readHead: AdoptHeadReader): Promise<void> {
+  const refs = await readHead(repo, number);
+  if (refs?.headRef && identityOf(refs.headRepo ?? "") !== identityOf(repo)) {
+    throw new Error(`${repo}#${number} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PRs cannot be adopted (fork workspaces are unsupported)`);
+  }
+}
+
+export async function adoptUnmanagedPr(
+  data: DataLayer,
+  engine: EngineClient,
+  requested: ParsedPr,
+  autoMerge: boolean | undefined,
+  readHead: AdoptHeadReader = defaultAdoptHeadReader,
+  readMerged: AdoptMergedReader = defaultAdoptMergedReader,
+) {
+  // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
+  await assertAdoptableHead(requested.repo, requested.number, readHead);
+  // The policy lock is keyed on the lowercase identity, so every case variant queues here; resolve the
+  // EXISTING tracked identity INSIDE it, so a queued caller sees a row a case-variant caller just
+  // admitted and never starts a second loop.
+  const want = identityOf(requested.prKey);
+  let parsed = requested;
+  const result = await withKeyLock(autoAcceptPolicyLockKey(requested.prKey), async () => {
+    const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
+    parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
+    const confirm = () => readMerged(parsed.repo, parsed.number);
+    const row = await prsTracking(data).get(parsed.prKey);
+    if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
+    // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
+    if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
+    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
+    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
+    return r;
+  });
+  // Only drop the row once a loop actually owns the PR — never on a no-op submit.
+  // Post-submit: a row a fresh loop now owns is managed; a still-`merged` row (submit no-op) is
+  // re-confirmed against GitHub so an open PR is never dropped from the list without a loop.
+  if (await adoptionSettled(await prsTracking(data).get(parsed.prKey), () => readMerged(parsed.repo, parsed.number))) {
+    await deleteUnmanagedRow(data.open(), parsed.prKey);
+    if (requested.prKey !== parsed.prKey) await deleteUnmanagedRow(data.open(), requested.prKey);
+  }
+  return result;
+}
+
+/** The orphan-scan poller pass (issue #1223): rate-limited inside `scanUnmanagedPrs`; best-effort. */
+export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, opts: { force?: boolean; autoAdopt?: boolean } = {}): Promise<void> {
+  try {
+    await scanUnmanagedPrs({
+      force: opts.force,
+      autoAdopt: opts.autoAdopt,
+      db: data.open(),
+      tracked: (repo) => unmanagedTrackedIndex(data, repo),
+      adopt: async (prKey, autoMerge) => {
+        const parsed = parsePr(prKey);
+        if (!parsed) throw new Error(`unparseable PR key ${prKey}`);
+        return adoptUnmanagedPr(data, engine, parsed, autoMerge);
+      },
+    });
+  } catch (err) {
+    console.error(`[poller] unmanaged-prs: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 /** The GitHub-consuming follow-up stages of {@link pollOnce} (quota-paced with the others). */
 async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token: string): Promise<void> {
   // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
@@ -6274,6 +6437,8 @@ export async function pollOnce(
   }
   await pollFeatureDelivery(data, engine, { github });
   if (github) await pollGithubFollowUps(data, engine, token);
+  // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
+  if (github) await pollUnmanagedPrs(data, engine);
   await pollLineage(data);
   await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or
