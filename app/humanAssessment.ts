@@ -24,16 +24,24 @@ export function assessmentAcceptMarker(head: string): string {
   return `${ASSESSMENT_ACCEPT_PREFIX} ${head}`;
 }
 
+/** The open-issue / open-finding COUNT labels `parseReviewOpenFindings` emits from a review's summary
+ * sections (`"1 open issue"`, `"3 open findings"`). Alongside a 🔵 verdict they are part of that verdict
+ * (issue #1205): the count lives in the frozen overview body, not in any resolvable thread. */
+const OPEN_COUNT_LABEL_RE = /^\d+ open (?:issues?|findings?)$/;
+
 /** Pure: is the ONLY thing blocking a head-current review the "Needs a closer look" verdict? True
- * only when the (reconciled) findings are exactly that verdict AND the live thread set is READABLE
- * with no unresolved thread. Anything else (a count, "changes recommended", an open thread, an
- * unreadable thread set) stays on the ordinary findings path — fail closed. */
+ * only when the (reconciled) findings carry that verdict — optionally with the verdict's own
+ * open-issue/open-finding COUNT (issue #1205: `["needs a closer look", "1 open issue"]` used to fall
+ * onto the ordinary findings path, which never reads the `nano-assessment: accept` comment, so every
+ * answer re-escalated) — AND the live thread set is READABLE with no unresolved thread. Anything else
+ * ("changes recommended", a count without the 🔵 verdict, an open thread, an unreadable thread set)
+ * stays on the ordinary findings path — fail closed. */
 export function isAssessmentOnly(
   findings: readonly string[],
   threads: readonly { isResolved: boolean }[] | null,
 ): boolean {
-  if (findings.length === 0) return false;
-  if (!findings.every((f) => f === NEEDS_CLOSER_LOOK)) return false;
+  if (!findings.includes(NEEDS_CLOSER_LOOK)) return false;
+  if (!findings.every((f) => f === NEEDS_CLOSER_LOOK || OPEN_COUNT_LABEL_RE.test(f))) return false;
   if (threads === null) return false;
   return threads.every((t) => t.isResolved);
 }
@@ -77,8 +85,7 @@ export function assessmentQuestion(args: {
 }): string {
   const sha7 = args.head.slice(0, 7);
   const lead =
-    `The head-current Copilot review of ${args.head} says "Needs a closer look" with no open thread and no ` +
-    `open-issue count — it asks for a HUMAN assessment, which no agent push can clear. ` +
+    `The head-current Copilot review of ${args.head} says "Needs a closer look" with no open thread — it asks for a HUMAN assessment, which no agent push can clear. ` +
     (args.verdict ? `Reviewer verdict: "${args.verdict}". ` : "") +
     (args.conflicts ? conflictsNote(args.conflicts) : "");
   if (args.channel === "comment") {

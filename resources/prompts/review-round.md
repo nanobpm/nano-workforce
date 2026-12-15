@@ -161,6 +161,10 @@ Because several agents may run on the same host at once:
    no reviewer comments to act on — is an **`addressed`** round (see the return table).
 4. **Reply in-thread** to each comment you addressed or pushed back on, one reply
    per comment, so the trail lives on the PR.
+   **Never reply twice on the same thread:** if a thread already carries your earlier
+   reply recording the decision (e.g. "accepted, tracked in #N") and nothing new has
+   been said since, do **not** post it again — a re-dispatched round re-reads the same
+   frozen review, and a duplicate reply only adds noise.
 5. **Resolve the thread** for every comment you handled — every *fix*, *nitpick*,
    and every *push back* you consider closed. Resolving keeps the PR's "unresolved"
    count honest, so the next round (and any human) sees only what is genuinely open.

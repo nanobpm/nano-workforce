@@ -369,8 +369,8 @@ export function makeHandler(deps: {
         review.body,
         threadsRead.filter((t) => !isAgentAttributedThread(t)),
       );
-      // HUMAN ASSESSMENT (issue #1037): a 🔵 "Needs a closer look" verdict with no open thread and no
-      // open-issue count is a request for a HUMAN — never a fix round (an agent push cannot clear it:
+      // HUMAN ASSESSMENT (issue #1037): a 🔵 "Needs a closer look" verdict with no open thread (its own
+      // overview open-issue count included, issue #1205) is a request for a HUMAN — never a fix round (an agent push cannot clear it:
       // every new head gets a fresh review free to say the same thing). A trusted
       // `nano-assessment: accept <sha>` PR comment for THIS head clears it; otherwise block with an
       // assessment question (escalates to a human, never the ack-only auto-retry path).
