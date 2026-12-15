@@ -32,6 +32,9 @@ export interface QueueEvictionDeps {
   readComments: () => Promise<IssueComment[] | null>;
   /** Post a PR comment; true when accepted. */
   postComment: (body: string) => Promise<boolean>;
+  /** The outstanding enqueue attempt's time (ledger `since`): a Mergify `left` report older than it
+   * describes an EARLIER entry, never the current one (PR #1137 review). */
+  since?: string;
 }
 
 export type QueueEvictionResult = { kind: "removed"; detail: string } | { kind: "pending"; detail: string };
@@ -49,7 +52,7 @@ export async function evictFromLandingQueue(deps: QueueEvictionDeps): Promise<Qu
   if (protocol.land.method === "mergify-queue") {
     const comments = await deps.readComments();
     if (comments === null) return { kind: "pending", detail: "PR comments unreadable" };
-    const state = mergifyQueueState(comments);
+    const state = mergifyQueueState(comments, deps.since);
     if (state.kind === "left") return { kind: "removed", detail: `Mergify reports the PR left the queue (${state.detail})` };
     // Post the cancel command at most once per Mergify QUEUE status: an outstanding dequeue newer
     // than Mergify's latest queue report is awaiting its reply — don't spam a duplicate. Command

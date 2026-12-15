@@ -112,3 +112,13 @@ test("mergify PR #1137 review: a refusal echoing OUR dequeue stays pending witho
   assertEquals(r.detail, "Mergify refused the dequeue command");
   assertEquals(log, []);
 });
+
+test("mergify: a `left` report older than the outstanding enqueue is not a removal of the new entry", async () => {
+  const left = c(3, "mergify[bot]", '<!-- {"state": "dequeued"} -->\nThe pull request has been dequeued', "2026-12-01T00:02:00Z");
+  const log: string[] = [];
+  const r = await evictFromLandingQueue(
+    deps({ loadProtocol: async () => MERGIFY, readComments: async () => [queued, left], since: "2026-12-01T00:10:00Z" }, log),
+  );
+  assertEquals(r.kind, "pending");
+  assertEquals(log, [`post:${MERGIFY_DEQUEUE_COMMAND}`]);
+});

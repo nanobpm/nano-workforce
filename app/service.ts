@@ -3810,6 +3810,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
           readComments: () => listIssueComments(repo, Number(number), token),
           postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+          since: (await hasOutstandingQueueEntry(data, prKey))?.since,
         });
         if (eviction.kind !== "removed") {
           console.log(`[poller] queued PR awaits dequeue (dependency ${pendingDep} open; ${eviction.detail}) -> ${prKey}`);
@@ -3833,10 +3834,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // canonical classifier for both.
       if (queuedVerdict(st) === "evicted") {
         const reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
-        // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
-        // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
-        // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
-        await recordDequeued(data, prKey, `evicted: ${reason}`, now());
+        // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
+        // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
+        // of withdrawal, so the ledger entry stays outstanding and overlap barriers keep holding until
+        // a liveness check reports it gone.
+        if (st.mergeQueueEntry === false) await recordDequeued(data, prKey, `evicted: ${reason}`, now());
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
