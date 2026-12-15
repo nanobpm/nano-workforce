@@ -286,6 +286,10 @@
       "handler": "workers/delivery-connector/worker.ts"
     },
     {
+      "taskType": "pr.delivery-precheck",
+      "handler": "workers/delivery-precheck/worker.ts"
+    },
+    {
       "taskType": "pr.record-feature-implementing",
       "handler": "workers/record-feature-implementing/worker.ts"
     },

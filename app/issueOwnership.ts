@@ -18,6 +18,8 @@
 // {@link flagUnownedOpenIssue} decision flags the terminal-but-open row (see service.ts
 // `pollUnownedSkippedFeatures`).
 
+import { SUPERSEDED_LABEL } from "./deliveryPrecheck.ts";
+
 export type IssueState = "open" | "closed" | null;
 
 export type SkippedResolution =
@@ -53,6 +55,8 @@ export function resolveSkippedFeature(input: {
  * change. An open issue gets flagged; a closed issue clears a stale flag; an unknown state (read
  * failure) changes nothing (retry next pass). Pure and idempotent. */
 export function flagUnownedOpenIssue(currentLabel: string | null, issueState: IssueState): string | null {
+  // Issue #1254: an epic-superseded run is owned by its sub-issues — its open issue is expected.
+  if (currentLabel === SUPERSEDED_LABEL) return null;
   if (issueState === "open") return currentLabel === UNOWNED_OPEN_ISSUE_LABEL ? null : UNOWNED_OPEN_ISSUE_LABEL;
   if (issueState === "closed" && currentLabel === UNOWNED_OPEN_ISSUE_LABEL) return "issue closed";
   return null;

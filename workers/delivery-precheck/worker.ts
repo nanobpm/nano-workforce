@@ -1,0 +1,50 @@
+// pr.delivery-precheck — cheap pre-dispatch check before the implement cell (issue #1254).
+//
+// A claimed single-issue run whose issue is already closed, already delivered by a merged PR (including
+// one merged from this run's own, since-deleted `feat/<task.id>` branch), or split into an epic with
+// sub-issues must not spend a full implement job only to end as an escalated `skipped`. This worker
+// reads GitHub (app/deliveryPrecheck.ts), and on a non-`none` verdict settles the run here: one
+// evidence comment on the issue (closing it when merged-PR evidence delivers an open issue), the
+// `feature_runs` row completed as `skipped` with an `already delivered` / `superseded by epic` label,
+// and `deliveryVerdict` routes the token straight to End (feature.bpmn `gw-delivered`). Every read
+// fails OPEN: an unreadable fact dispatches exactly as before.
+import type { AppJobHandler } from "@nanobpm/urban";
+import { ALREADY_DELIVERED_LABEL, type DeliveryVerdict, precheckIssueDelivery, SUPERSEDED_LABEL, settleIssueWithEvidence } from "../../app/deliveryPrecheck.ts";
+import { featureRuns } from "../../app/feature.ts";
+import { githubRest } from "../../app/github.ts";
+import { sliceBranchCreate } from "../../app/repoEnvelope.ts";
+import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
+
+type In = WorkerInputs["pr.delivery-precheck"];
+interface Out extends Record<string, unknown> {
+  deliveryVerdict: DeliveryVerdict;
+}
+
+const handler: AppJobHandler<In, Out> = async (job, app) => {
+  const { featureKey, repo, issueNumber } = job.variables;
+  // Only a CLAIMED single-issue run implements and closes its own issue; anything else dispatches.
+  if (job.variables.claimIssue !== true || !repo || !issueNumber) return { deliveryVerdict: "none" };
+  const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
+  const taskId = job.variables.task?.id;
+  const branch = sliceBranchCreate(taskId) ?? undefined;
+  const d = await precheckIssueDelivery(rest, repo, issueNumber, branch);
+  app.log.info("delivery-precheck", { featureKey, verdict: d.verdict, close: d.close });
+  if (d.verdict === "none") return { deliveryVerdict: "none" };
+  try {
+    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close);
+  } catch (e) {
+    // Best-effort: the verdict stands (the facts were read); a failed comment/close never dispatches.
+    app.log.warn("delivery-precheck: evidence comment/close failed", { featureKey, error: String(e) });
+  }
+  if (await featureRuns(app.data).get(featureKey)) {
+    await featureRuns(app.data).update(featureKey, {
+      status: "skipped",
+      outcome: d.evidence,
+      delivery_label: d.verdict === "superseded" ? SUPERSEDED_LABEL : ALREADY_DELIVERED_LABEL,
+      updated_at: new Date().toISOString(),
+    });
+  }
+  return { deliveryVerdict: d.verdict };
+};
+
+export default handler;

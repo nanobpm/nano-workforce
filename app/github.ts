@@ -3605,7 +3605,7 @@ export interface GhIssue {
  *  is usable (token mode without a token); throws on a transport/HTTP failure. The path is built by
  *  the caller from a validated `owner/repo` (see {@link isRepoSlug}) and integers only, and `gh` is
  *  invoked with an argument vector (no shell), so datastore values cannot inject a command. */
-async function githubJson(method: "GET" | "POST", path: string, token: string, body?: unknown): Promise<unknown | null> {
+async function githubJson(method: "GET" | "POST" | "PATCH", path: string, token: string, body?: unknown): Promise<unknown | null> {
   if (await useGh()) {
     const args = ["api", "--method", method, path];
     if (body !== undefined) args.push("--input", "-");
@@ -3620,6 +3620,11 @@ async function githubJson(method: "GET" | "POST", path: string, token: string, b
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   return await r.json();
+}
+
+/** A REST seam bound to `token` (issue #1254, app/deliveryPrecheck.ts `Rest`). */
+export function githubRest(token: string): (method: "GET" | "POST" | "PATCH", path: string, body?: unknown) => Promise<unknown> {
+  return (method, path, body) => githubJson(method, path, token, body);
 }
 
 /** `runGh` with a stdin payload (for `gh api --input -`). Same no-shell argument vector. */
