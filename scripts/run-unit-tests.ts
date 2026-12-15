@@ -12,6 +12,7 @@
  *   TEST_CONCURRENCY      parallel files (default: available CPUs)
  */
 import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { pathToFileURL } from "node:url";
 
@@ -23,13 +24,19 @@ export function positiveIntEnv(name: string, raw: string | undefined, fallback: 
   return n;
 }
 
-/** The default file set: every tracked or untracked-but-not-ignored `*.test.ts`. */
+/**
+ * Filter a `git ls-files` listing to runnable test paths. `--cached` still lists a file deleted from
+ * the working tree until the deletion is staged, so a path must also EXIST on disk.
+ */
+export function filterDiscovered(listing: string, exists: (f: string) => boolean = existsSync): string[] {
+  return listing.split("\n").filter((f) => f.length > 0 && !f.startsWith("node_modules/") && exists(f));
+}
+
+/** The default file set: every tracked or untracked-but-not-ignored `*.test.ts` present in the working tree. */
 function discover(): string[] {
-  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "*.test.ts"], {
-    encoding: "utf8",
-  })
-    .split("\n")
-    .filter((f) => f.length > 0 && !f.startsWith("node_modules/"));
+  return filterDiscovered(
+    execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "*.test.ts"], { encoding: "utf8" }),
+  );
 }
 
 export interface FileResult {

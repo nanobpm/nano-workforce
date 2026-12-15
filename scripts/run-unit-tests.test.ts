@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { activeChildren, killActiveChildren, positiveIntEnv, runFile } from "./run-unit-tests.ts";
+import { activeChildren, filterDiscovered, killActiveChildren, positiveIntEnv, runFile } from "./run-unit-tests.ts";
 
 test("a file that never exits is killed (with its node --test grandchild) and reported TIMEOUT", async () => {
   const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-"));
@@ -50,3 +50,12 @@ test("killActiveChildren kills in-flight worker groups (runner interrupted by a 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("filterDiscovered drops paths deleted from the working tree (still --cached until staged)", () => {
+  const listing = "a.test.ts\nnode_modules/x.test.ts\ngone.test.ts\n\nb.test.ts\n";
+  assert.deepEqual(
+    filterDiscovered(listing, (f) => f !== "gone.test.ts"),
+    ["a.test.ts", "b.test.ts"],
+  );
+});
+
