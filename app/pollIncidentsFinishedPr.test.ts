@@ -84,7 +84,7 @@ async function run(prState: { merged: boolean; state: string } | null, withFinis
       });
     }
     if (u.endsWith(`/pulls/${NUMBER}`)) {
-      return prState ? json({ ...prState, mergeable_state: "clean", head: { sha: "abc" } }) : json({}, 502);
+      return prState ? json({ ...prState, merged_at: prState.merged ? "2026-12-01T00:00:00Z" : null, mergeable_state: "clean", head: { sha: "abc" } }) : json({}, 502);
     }
     return json({}, 404);
   }) as typeof fetch;

@@ -11,7 +11,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -47,6 +47,13 @@ function memTable(rows: any[], key: string) {
 // an optional ordering token so the fence-ordering test can assert the reset runs AFTER `process_key`.
 function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: string[]) {
   return {
+    // `landedRevision` (issue #1222) snapshots a PR's landed state via raw SELECTs; serve them from the
+    // in-memory stores by table + pr_key (the snapshot is only compared for equality).
+    query: async (sql: string, params: any[] = []) => {
+      const table = /FROM "(\w+)"/.exec(sql)?.[1];
+      if (table === undefined) throw new Error(`unexpected query sql: ${sql}`);
+      return (stores[table]?.rows ?? []).filter((r) => r.pr_key === params[0]);
+    },
     exec: async (sql: string, params: any[] = []) => {
       if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) {
         ops?.push("adjudication-delete");
@@ -84,6 +91,22 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
           }
         }
         return { changed };
+      }
+      if (/^UPDATE merges SET outcome = \? WHERE pr_key = \? AND outcome = 'merged'$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.merges?.rows ?? []) {
+          if (r.pr_key === params[1] && r.outcome === "merged") {
+            r.outcome = params[0];
+            changed++;
+          }
+        }
+        return { changed };
+      }
+      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) = lower\(\?\)$/.test(sql)) {
+        const store = stores.unmanaged_prs;
+        const before = store?.rows.length ?? 0;
+        if (store) store.rows = store.rows.filter((r) => String(r.pr_key).toLowerCase() !== String(params[0]).toLowerCase());
+        return { changed: before - (store?.rows.length ?? 0) };
       }
       throw new Error(`unexpected exec sql: ${sql}`);
     },
@@ -3543,5 +3566,152 @@ test("submitPr: fresh starts re-resolve the SLA; hand-offs/re-enrollments keep t
     await submitPr(data, engine, linked, [], PERSISTED_MAX_ROUNDS, false, "owner/repo#7");
     assertEquals(vars()?.agentSlaTimeout, "PT6H", "a continuation keeps the PR's own explicit budget over the feature's");
     assertEquals(vars()?.agentSlaSource, "explicit");
+  });
+});
+
+// Issue #1223: Adopt reuses submitPr's per-prKey dedupe — adopting the same unmanaged PR twice (two
+// operator clicks, or a click racing the auto-adopt pass) starts EXACTLY one loop, and drops the row.
+test("adoptUnmanagedPr starts exactly one convergence loop and drops the unmanaged row (#1223)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#42";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: { rows: [], key: "pr_key" },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+      unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    let calls = 0;
+    const engine = {
+      createInstance: async () => {
+        const id = ++calls;
+        await new Promise((r) => setTimeout(r, 5));
+        return { processInstanceKey: `PI-${id}` };
+      },
+    } as any;
+    const parsed = { repo: "owner/repo", number: 42, url: "https://github.com/owner/repo/pull/42", prKey: PR_KEY };
+    const results = await Promise.all([adoptUnmanagedPr(data, engine, parsed, undefined), adoptUnmanagedPr(data, engine, parsed, undefined)]);
+    assertEquals(calls, 1, "two adopts of one PR create exactly one convergence instance");
+    assertEquals(results.filter((r: any) => r.alreadyRunning === true).length, 1);
+    assertEquals(stores.unmanaged_prs.rows.length, 0, "the adopted PR leaves the unmanaged list");
+  });
+});
+
+// Issue #1223 review: Adopt must (a) never restart a converged PR, (b) actually restart a
+// reconcile-orphaned row that still holds its dead `process_key` (and only drop the row once a loop
+// owns it), and (c) clear a previous run's stale per-run auto-accept override for a NEW run.
+function adoptFixture(row: any | null, policy: any[] = []) {
+  const PR_KEY = "owner/repo#43";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    pull_requests: { rows: row ? [{ pr_key: PR_KEY, repo: "owner/repo", number: 43, ...row }] : [], key: "pr_key" },
+    escalations: { rows: [], key: "id" },
+    pr_adjudications: { rows: [], key: "id" },
+    pr_dependencies: { rows: [], key: "pr_key" },
+    auto_accept_policies: { rows: policy, key: "subject_key" },
+    unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
+    merges: { rows: [{ id: 1, pr_key: PR_KEY, outcome: "merged" }, { id: 2, pr_key: PR_KEY, outcome: "queued" }], key: "id" },
+  };
+  const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+  let calls = 0;
+  const engine = { createInstance: async () => ({ processInstanceKey: `PI-${++calls}` }), searchProcessInstances: async () => [] } as any;
+  const parsed = { repo: "owner/repo", number: 43, url: "https://github.com/owner/repo/pull/43", prKey: PR_KEY };
+  return { stores, data, engine, parsed, calls: () => calls };
+}
+
+test("adoptUnmanagedPr does not restart an already-converged PR (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture({ status: "converged", process_key: "PI-old", merge_requested: 0 });
+    const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, true);
+    assertEquals(r.alreadyRunning, true);
+    assertEquals(f.calls(), 0, "no new loop for a converged PR");
+    assertEquals(f.stores.pull_requests.rows[0].merge_requested, 0, "its converge-only intent is untouched");
+  });
+});
+
+test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, but not a confirmed merge (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const stale = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+    await adoptUnmanagedPr(stale.data, stale.engine, stale.parsed, undefined, async () => null, async () => false);
+    assertEquals(stale.calls(), 1, "an open PR with a stale local merged state is restarted");
+    assertEquals(stale.stores.unmanaged_prs.rows.length, 0);
+    assertEquals(
+      stale.stores.merges.rows.map((r: any) => r.outcome),
+      ["merged-contradicted", "queued"],
+      "the contradicted merged audit is retired so the canonical derivation no longer reads `merged`",
+    );
+    const done = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+    const r: any = await adoptUnmanagedPr(done.data, done.engine, done.parsed, undefined, async () => null, async () => true);
+    assertEquals(r.alreadyRunning, true, "a confirmed merge holds the replay guard");
+    assertEquals(done.calls(), 0);
+    assertEquals(done.stores.merges.rows[0].outcome, "merged", "a confirmed merge keeps its audit");
+    // An UNKNOWN confirmation is a retryable error: no loop, no audit change, and the row stays listed.
+    const unk = adoptFixture({ status: "merged", process_key: "PI-old", merged_at: "x" });
+    await assertRejects(() => adoptUnmanagedPr(unk.data, unk.engine, unk.parsed, undefined, async () => null, async () => null), Error, "merge state");
+    assertEquals(unk.calls(), 0);
+    assertEquals(unk.stores.merges.rows[0].outcome, "merged");
+    assertEquals(unk.stores.unmanaged_prs.rows.length, 1, "an unknown merge confirmation never drops the unmanaged row");
+  });
+});
+
+test("adoptUnmanagedPr via an alternate-case reference drops the scan's row (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture(null);
+    f.stores.unmanaged_prs.rows = [{ pr_key: "Owner/Repo#43", repo: "Owner/Repo" }];
+    await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null);
+    assertEquals(f.calls(), 1);
+    assertEquals(f.stores.unmanaged_prs.rows.length, 0, "case-insensitive delete");
+  });
+});
+
+test("adoptUnmanagedPr restarts a reconcile-orphaned row that keeps its dead process_key (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture({ status: "orphaned", process_key: "PI-dead" });
+    const r: any = await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined);
+    assertEquals(f.calls(), 1, "a fresh loop is started");
+    assertEquals(r.alreadyRunning === true, false);
+    assertEquals(f.stores.unmanaged_prs.rows.length, 0, "dropped only once a loop owns it");
+  });
+});
+
+test("adoptUnmanagedPr clears a previous run's stale auto-accept override for a new run (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture({ status: "abandoned", process_key: "PI-old" }, [{ subject_key: "owner/repo#43", after_rounds: 3 }]);
+    await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined);
+    assertEquals(f.calls(), 1);
+    assertEquals(f.stores.auto_accept_policies.rows.length, 0, "the new run inherits no stale override");
+  });
+});
+
+// Issue #1223 review: a fork PR must be rejected BEFORE enrollment (capture-head throws for it), and the
+// unmanaged row must stay listed so a human sees it.
+test("adoptUnmanagedPr rejects a cross-repo (fork) PR and keeps it listed (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    for (const headRepo of ["someone/repo", null]) {
+      const f = adoptFixture(null);
+      await assertRejects(
+        () => adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => ({ headRef: "patch-1", headRepo })),
+        Error,
+        "fork",
+      );
+      assertEquals(f.calls(), 0, "no loop for a fork");
+      assertEquals(f.stores.unmanaged_prs.rows.length, 1, "the fork stays in the unmanaged list");
+    }
+    const same = adoptFixture(null);
+    await adoptUnmanagedPr(same.data, same.engine, same.parsed, undefined, async () => ({ headRef: "x", headRepo: "OWNER/Repo" }));
+    assertEquals(same.calls(), 1, "a same-repo head (case-insensitive) is adoptable");
+  });
+});
+
+// Issue #1223 review: concurrent first-time adopts of case variants resolve identity INSIDE the shared
+// lowercase policy lock, so exactly one loop starts.
+test("concurrent case-variant adopts start exactly one loop (#1223 review)", async () => {
+  await withGithubOff(async () => {
+    const f = adoptFixture(null);
+    const upper = { repo: "Owner/Repo", number: 43, url: "https://github.com/Owner/Repo/pull/43", prKey: "Owner/Repo#43" };
+    const results: any[] = await Promise.all([adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null), adoptUnmanagedPr(f.data, f.engine, upper, undefined, async () => null)]);
+    assertEquals(f.calls(), 1, "one loop across case variants");
+    assertEquals(f.stores.pull_requests.rows.length, 1);
+    assertEquals(results.filter((r) => r.alreadyRunning === true).length, 1);
   });
 });

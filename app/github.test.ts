@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -1933,4 +1933,54 @@ test("outstandingRequiredChecks: absent required counts, optional pending does n
   const protocol = protocolWith({ requiredChecks: reqChecks("build", "lint") });
   assertEquals(outstandingRequiredChecks(s, protocol), ["build"]);
   assertEquals(outstandingRequiredChecks(s), ["opt"]);
+});
+
+// Issue #896: the eligible-issue limit must not be cut off by a raw page cap — 1,200 ineligible newer
+// issues (12 full pages) must not starve an older eligible one on page 13.
+test("listOpenIssues: paginates past ineligible pages until the eligible limit or exhaustion", async () => {
+  let calls = 0;
+  const stub = ((url: string | URL | Request) => {
+    calls++;
+    const page = Number(new URL(String(url)).searchParams.get("page"));
+    const rows =
+      page <= 12
+        ? Array.from({ length: 100 }, (_, i) => ({ number: page * 1000 + i, title: "t", labels: [{ name: "bug" }] }))
+        : [{ number: 7, title: "old", labels: [] }];
+    return Promise.resolve(new Response(JSON.stringify(rows), { status: 200 }));
+  }) as typeof fetch;
+  const got = await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 5, "t0ken", (i) => i.labels.length === 0));
+  assertEquals(got?.map((i) => i.number), [7]);
+  assertEquals(calls, 13);
+});
+
+// Issue #896 (round 5): the exported reader enforces its documented limit itself — it stops reading
+// at `limit` eligible issues instead of returning a whole page and relying on downstream slicing.
+test("listOpenIssues: returns at most `limit` issues and stops fetching once reached", async () => {
+  let calls = 0;
+  const stub = ((url: string | URL | Request) => {
+    calls++;
+    const page = Number(new URL(String(url)).searchParams.get("page"));
+    const rows = Array.from({ length: 100 }, (_, i) => ({ number: page * 1000 + i, title: "t", labels: [] }));
+    return Promise.resolve(new Response(JSON.stringify(rows), { status: 200 }));
+  }) as typeof fetch;
+  const got = await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 3, "t0ken"));
+  assertEquals(got?.map((i) => i.number), [1000, 1001, 1002]);
+  assertEquals(calls, 1);
+  const big = await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 150, "t0ken"));
+  assertEquals(big?.length, 150);
+  assertEquals(await withTitleFetch(stub, "t0ken", () => listOpenIssues("owner/repo", 0, "t0ken")), []);
+  await assertRejects(() => listOpenIssues("owner/repo", -1, "t0ken"));
+});
+
+test("#1222 review: restMergeView rejects every inconsistent REST merge read (shared by fetchPrState + confirmMergedOnGitHub)", () => {
+  // merged:true on a non-closed PR → unknown, never a confirmation.
+  assertEquals(restMergeView({ merged: true, state: "open", merged_at: "2026-12-01T00:00:00Z" }), null);
+  // merged:true without merged_at → unknown.
+  assertEquals(restMergeView({ merged: true, state: "closed", merged_at: null }), null);
+  // merged_at on an unmerged closed/open PR → unknown.
+  assertEquals(restMergeView({ merged: false, state: "closed", merged_at: "2026-12-01T00:00:00Z" }), null);
+  assertEquals(restMergeView({ merged: false, state: "open", merged_at: "2026-12-01T00:00:00Z" }), null);
+  // Consistent reads pass through.
+  assertEquals(restMergeView({ merged: true, state: "closed", merged_at: "2026-12-01T00:00:00Z" }), { state: "MERGED", mergedAt: "2026-12-01T00:00:00Z" });
+  assertEquals(restMergeView({ merged: false, state: "open", merged_at: null }), { state: "open", mergedAt: null });
 });

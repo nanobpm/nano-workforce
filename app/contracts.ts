@@ -217,6 +217,22 @@ export const ENV_CONTRACTS = {
       "Comma-separated `owner/name` repos whose open `intermittent-test` issues the app lists for the operator's hourly sweep (issue #1182): refreshed by the poller (`refreshIntermittentTests`) and served by GET /app/api/intermittent-tests. Empty/unset means none.",
     default: "",
   },
+  NANO_UNMANAGED_PR_SCAN_INTERVAL: {
+    category: "env",
+    name: "NANO_UNMANAGED_PR_SCAN_INTERVAL",
+    owner: "app/unmanagedPrs.ts",
+    semantics:
+      "How often the poller's orphan scan (issue #1223) lists each watched repo's (`NANO_WORKFORCE_WATCHED_REPOS`) open PRs — ONE GitHub call per repo per scan — and records the ones with no convergence loop here in `unmanaged_prs` (ISO-8601 duration). A malformed or zero value falls back to the default.",
+    default: "PT1H",
+  },
+  NANO_UNMANAGED_PR_AUTO_ADOPT: {
+    category: "env",
+    name: "NANO_UNMANAGED_PR_AUTO_ADOPT",
+    owner: "app/unmanagedPrs.ts",
+    semantics:
+      "Opt-in per-repo auto-adopt policy for unmanaged open PRs (issue #1223): `owner/repo=bot,orphaned;owner/other=orphaned` (classes: bot | orphaned | external). The orphan scan starts a convergence loop for each matching non-draft PR — bot PRs auto-merge for patch/minor and converge-only for majors; others use the default merge policy. Empty/unset = off (operators adopt by hand).",
+    default: "",
+  },
   NANO_TRIAGE_REPLY_TIMEOUT: {
     category: "env",
     name: "NANO_TRIAGE_REPLY_TIMEOUT",
@@ -272,6 +288,28 @@ export const ENV_CONTRACTS = {
     semantics:
       "Minimum age (ms) an open escalation must reach before the steward considers it, so a human already answering wins (issue #889).",
     default: "300000",
+  },
+  NANO_ISSUE_LABELLING: {
+    category: "env",
+    name: "NANO_ISSUE_LABELLING",
+    owner: "app/issueLabelling.ts",
+    semantics:
+      "Issue-triage master switch (issue #896): `on`/`1`/`true`/`yes` enables the daily `issue-labelling` tick; anything else (or unset) makes each timer-started instance a no-op. OFF by default.",
+    default: "off",
+  },
+  NANO_ISSUE_LABELLING_REPOS: {
+    category: "env",
+    name: "NANO_ISSUE_LABELLING_REPOS",
+    owner: "app/issueLabelling.ts",
+    semantics:
+      "Comma-separated `owner/repo` list the issue-labelling tick scans for unlabelled open issues (issue #896). Empty → nothing is triaged.",
+  },
+  NANO_ISSUE_LABELLING_MAX_ISSUES: {
+    category: "env",
+    name: "NANO_ISSUE_LABELLING_MAX_ISSUES",
+    owner: "app/issueLabelling.ts",
+    semantics: "Maximum untriaged issues collected per repo per issue-labelling tick (issue #896), bounding agent work and label writes.",
+    default: "20",
   },
   NANO_PR_REVIEW_NUDGE_MINUTES: {
     category: "env",
@@ -764,6 +802,14 @@ export const TYPE_CONTRACTS = {
     semantics:
       "One entry of the OPTIONAL `friction` array in the canonical agent result every `senior:*` job writes to `AGENT_RESULT_FILE` / `report_outcome` (issue #1101): `{ what, turnsLost?, surface, suggestedFix?, targetRepo? }`, `surface` one of `FIX_SURFACES`. One shape for every job type (no per-job variant). Validated + redacted by `parseFrictionNotes`, captured from the propagated `friction` process variable by `captureFrictionFromJob` (the record worker after each agent task; idempotent by hash(processInstanceKey, note)) into `friction_self_reports`, and read by the collector as the `self_reported` signal kind. The prompt paragraph asking for it is the ONE `FRICTION_NOTES_PROMPT` in app/frictionNotes.ts.",
     module: "app/friction.ts",
+  },
+  IssueLabellingProposal: {
+    category: "type",
+    name: "IssueLabellingProposal",
+    owner: "app/issueLabelling.ts",
+    semantics:
+      "One agent-proposed classification of a GitHub issue (issue #896): `{ repo, issue, labels[], confidence (0..1), rationale, duplicateOf? }`. The issue-labelling agent returns these as DATA; the host validates (label allowlist, deny-list, cap, confidence threshold, claim fence) before any write. The planned pre-plan classifier gate (#242) must reuse this shape rather than invent a second issue-classification verdict.",
+    module: "app/issueLabelling.ts",
   },
   PermissionPolicy: {
     category: "type",

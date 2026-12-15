@@ -90,7 +90,7 @@ async function run(prState: { merged: boolean; state: string }, opts: Opts = {})
     if (u.includes(`/pulls/${NUMBER}/reviews`) && opts.reviewsFail) return json({ message: "bad gateway" }, 502);
     if (u.includes(`/pulls/${NUMBER}/reviews`)) return json(opts.reviews ?? []); // default: review requested, none arrived
     if (u.includes("/git/ref")) return json({ object: { sha: "e597b399" } });
-    if (u.endsWith(`/pulls/${NUMBER}`)) return json({ ...prState, mergeable_state: "clean", head: { sha: "e597b399" } });
+    if (u.endsWith(`/pulls/${NUMBER}`)) return json({ ...prState, merged_at: prState.merged ? "2026-12-01T00:00:00Z" : null, mergeable_state: "clean", head: { sha: "e597b399" } });
     return json({}, 404);
   }) as typeof fetch;
   try {

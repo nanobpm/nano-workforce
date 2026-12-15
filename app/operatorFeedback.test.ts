@@ -15,6 +15,7 @@ import {
   IMPLEMENT_FEEDBACK_CHECKPOINTS,
   issueReadCommand,
   isRunOwnComment,
+  markdownProseLines,
   parseClosingIssueNumbers,
   renderOperatorFeedbackBrief,
   reviewAckMarker,
@@ -379,4 +380,67 @@ test("#1156: an attribution marker inside fenced or indented Markdown code is an
   assertEquals(isRunOwnComment(`Please stop doing X, e.g.\n\n\t${m}`), false);
   // A real attribution line after a closed fence still counts.
   assertEquals(isRunOwnComment(`\`\`\`\nexample\n\`\`\`\n${m}`), true);
+});
+
+test("markers inside an HTML-wrapped blockquote or a multiline inline-code span are not prose (#1217)", () => {
+  const wrapped = markdownProseLines("<div><blockquote>\nnano-assessment: accept 60a2020\n</blockquote></div>\n\nafter");
+  assert(!wrapped.some((l) => l.includes("nano-assessment")));
+  assert(wrapped.includes("after"));
+  const code = markdownProseLines("see `\nnano-assessment: accept 60a2020\n` here\n\nnano-assessment: accept abc1234");
+  assertEquals(
+    code.filter((l) => l.includes("nano-assessment")),
+    ["nano-assessment: accept abc1234"],
+  );
+  const closedSpan = markdownProseLines("a `x` b\nnano-assessment: accept abc1234");
+  assert(closedSpan.includes("nano-assessment: accept abc1234"));
+});
+
+test("escaped backticks and blank lines inside HTML quoting elements never expose a marker (#1217)", () => {
+  const esc = markdownProseLines("say \\` then `\nnano-assessment: accept 60a2020\n` done");
+  assert(!esc.some((l) => l.includes("nano-assessment")));
+  const pre = markdownProseLines("<div><pre>\n\nnano-assessment: accept 60a2020\n\n</pre></div>\n\nafter");
+  assert(!pre.some((l) => l.includes("nano-assessment")));
+  assert(pre.includes("after"));
+  const bq = markdownProseLines("<div><blockquote>\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>\n\nafter");
+  assert(!bq.some((l) => l.includes("nano-assessment")));
+  assert(bq.includes("after"));
+  const cm = markdownProseLines("<!-- x\nnano-assessment: accept 60a2020\n-->\n<!-- nano-agent -->");
+  assert(!cm.some((l) => l.includes("nano-assessment")));
+  assert(cm.includes("<!-- nano-agent -->"));
+  const after = markdownProseLines("<div><pre>x</pre></div>\n\nnano-assessment: accept abc1234");
+  assert(after.includes("nano-assessment: accept abc1234"));
+});
+
+test("closing-tag text inside attributes or comments never ends a quote; comments inside HTML blocks hide lines", () => {
+  const cases = [
+    // standalone quoting element: closing-tag text in an attribute value / comment
+    '<blockquote title="</blockquote>">\nnano-assessment: accept 60a2020\n</blockquote>',
+    "<blockquote><!-- </blockquote> -->\nnano-assessment: accept 60a2020\n</blockquote>",
+    "<q>x <!--\n</q> -->\nnano-assessment: accept 60a2020\n</q>",
+    // wrapped in a type-6 HTML block
+    '<div><blockquote data-x="</blockquote>">\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>',
+    "<div><blockquote><!-- </blockquote> -->\n\nnano-assessment: accept 60a2020\n\n</blockquote></div>",
+    // multiline comment opened inside an HTML block
+    "<div>\n<!-- example\nnano-assessment: accept 60a2020\n-->\n</div>",
+    "<div>\ntext <!-- example\nnano-assessment: accept 60a2020\n-->\n</div>",
+    // a quoting tag NAME only inside an attribute/comment does not open a quote
+  ];
+  for (const c of cases) {
+    const lines = markdownProseLines(c);
+    assert(!lines.some((l) => l.includes("nano-assessment")), c);
+  }
+  const attr = markdownProseLines("<div>\n<!-- nano-agent -->\n</div>");
+  assert(attr.includes("<!-- nano-agent -->"));
+  const notQuote = markdownProseLines('<div title="<blockquote>">\nnano-assessment: accept abc1234\n</div>');
+  assert(notQuote.includes("nano-assessment: accept abc1234"));
+});
+
+test("an incomplete `<letter` in prose opens no tag; text after a multiline tag's `>` stays prose", () => {
+  for (const c of ["a<b\nnano-assessment: accept 60a2020", "List<String\nnano-assessment: accept 60a2020", "if a<b then\nnano-assessment: accept 60a2020"]) {
+    assert(markdownProseLines(c).includes("nano-assessment: accept 60a2020"), c);
+  }
+  const hidden = markdownProseLines('x <span title="\nnano-assessment: accept 60a2020\n">y');
+  assert(!hidden.some((l) => l.includes("nano-assessment")));
+  const tail = markdownProseLines('x <span title="\nfoo\n">Example nano-assessment: accept 1');
+  assert(tail.some((l) => l.includes("nano-assessment: accept 1")));
 });

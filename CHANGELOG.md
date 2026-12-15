@@ -1,3 +1,40 @@
+## [0.252.3](https://github.com/nanobpm/nano-workforce/compare/v0.252.2...v0.252.3) (2026-12-14)
+
+### Bug Fixes
+
+* **feature:** escalate a skipped run whose issue is still open ([#1245](https://github.com/nanobpm/nano-workforce/issues/1245)) ([6f8ce0f](https://github.com/nanobpm/nano-workforce/commit/6f8ce0f2295a79eab6789ebe898d4b642bc60bc3)), closes [#1243](https://github.com/nanobpm/nano-workforce/issues/1243)
+
+## [0.252.2](https://github.com/nanobpm/nano-workforce/compare/v0.252.1...v0.252.2) (2026-12-14)
+
+### Bug Fixes
+
+* **merge:** record merged only from GitHub ground truth; reset and self-heal falsely-merged rows ([#1227](https://github.com/nanobpm/nano-workforce/issues/1227)) ([59db116](https://github.com/nanobpm/nano-workforce/commit/59db11638592f6168f0fcddba60279fca297a53e)), closes [#1222](https://github.com/nanobpm/nano-workforce/issues/1222)
+
+## [0.252.1](https://github.com/nanobpm/nano-workforce/compare/v0.252.0...v0.252.1) (2026-12-14)
+
+### Bug Fixes
+
+* **merge:** retry transient enqueue-comment failures and report the reason ([#1240](https://github.com/nanobpm/nano-workforce/issues/1240)) ([c1da879](https://github.com/nanobpm/nano-workforce/commit/c1da8791d112ed84c1c56b74cbf033ffa13976b8)), closes [#1239](https://github.com/nanobpm/nano-workforce/issues/1239)
+
+## [0.252.0](https://github.com/nanobpm/nano-workforce/compare/v0.251.0...v0.252.0) (2026-12-14)
+
+### Features
+
+* **assessment:** carry an accepted closer-look assessment across merge-only heads ([#1217](https://github.com/nanobpm/nano-workforce/issues/1217)) ([6bd3db6](https://github.com/nanobpm/nano-workforce/commit/6bd3db6f718e9d074bff92bf90aed245ec52a544)), closes [#1052](https://github.com/nanobpm/nano-workforce/issues/1052)
+
+## [0.251.0](https://github.com/nanobpm/nano-workforce/compare/v0.250.0...v0.251.0) (2026-12-14)
+
+### Features
+
+* **poller:** detect open PRs with no convergence loop and offer Adopt ([#1228](https://github.com/nanobpm/nano-workforce/issues/1228)) ([41d8ea9](https://github.com/nanobpm/nano-workforce/commit/41d8ea9a669daf6cbde74704cd0bfd7caa9247a1)), closes [#1223](https://github.com/nanobpm/nano-workforce/issues/1223)
+
+## [0.250.0](https://github.com/nanobpm/nano-workforce/compare/v0.249.0...v0.250.0) (2026-12-14)
+
+### Features
+
+* **inbox:** open repeatable escalation/decision tasks with blank inputs ([#919](https://github.com/nanobpm/nano-workforce/issues/919)) ([c6455a0](https://github.com/nanobpm/nano-workforce/commit/c6455a0018324b9dd39171d336b80d29f29df0ea)), closes [nano-ide#603](https://github.com/nanobpm/nano-ide/issues/603) [#915](https://github.com/nanobpm/nano-workforce/issues/915)
+* **labelling:** daily opt-in issue labelling with propose-then-apply validation ([#1226](https://github.com/nanobpm/nano-workforce/issues/1226)) ([f9f8eb4](https://github.com/nanobpm/nano-workforce/commit/f9f8eb475ff173f5cb9f4c48c895cac3c18e25de)), closes [#896](https://github.com/nanobpm/nano-workforce/issues/896)
+
 ## [0.249.0](https://github.com/nanobpm/nano-workforce/compare/v0.248.2...v0.249.0) (2026-12-14)
 
 ### Features

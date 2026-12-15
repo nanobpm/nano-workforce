@@ -23,8 +23,10 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
+import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
+import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import {
   classifyPrLiveness,
   confirmMergedOnGitHub,
@@ -41,12 +43,14 @@ import {
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import {
+  type AssessmentAcceptance,
+  type AssessmentCarryReader,
+  acceptanceFor,
   assessmentFixCompletionId,
   assessmentFixCompletionToken,
   assessmentQuestion,
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
-  isAssessmentAccepted,
   isAssessmentOnly,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
@@ -71,6 +75,9 @@ type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
   mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings";
+  /** On `retry`: true when the pass only waited out GitHub's advertised retry deadline (no merge
+   * attempt was made), so the model does NOT charge it to the merge-attempt budget. */
+  mergeCooldown?: boolean;
   status?: string;
   question?: string;
   /** The head the backstop found unreviewed (issue #1034) — named in the review escalation. */
@@ -84,6 +91,10 @@ interface Out extends Record<string, unknown> {
 // `null` = unverifiable). Injectable so tests drive the missing/stale/head-current matrix without
 // a transport.
 export type MergeReviewReader = (repo: string, prNumber: number) => Promise<{ body: string; commitId: string | null } | null>;
+
+/** Absolute budget for the enqueue post phase: the 600 s `pr.merge` timeout (nano.app.json) minus the
+ * 3 min confirmation wait and a safety margin. */
+export const ENQUEUE_POST_PHASE_BUDGET_MS = 6 * 60_000;
 
 const defaultReadReview: MergeReviewReader = (repo, prNumber) =>
   fetchLatestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
@@ -116,6 +127,13 @@ export function makeHandler(deps: {
   readComments?: MergeCommentsReader;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
+  /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
+  carry?: {
+    reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
+    post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+  };
+  /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
+  enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -128,6 +146,7 @@ export function makeHandler(deps: {
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
+  const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -334,14 +353,22 @@ export function makeHandler(deps: {
       });
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
     }
+    const acceptance: AssessmentAcceptance =
+      acceptedBefore || decision === "accept" || comments === null
+        ? { kind: "none" }
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber));
+    if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
     if (acceptedBefore) {
       openFindings = [];
-    } else if (decision === "accept" || (comments !== null && isAssessmentAccepted(comments, headTrimmed))) {
+    } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "assessment-accepted",
         method: "human-assessment",
-        detail: `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
+        detail:
+          acceptance.kind === "carried"
+            ? `a human acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
+            : `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
         at: now,
       });
       openFindings = [];
@@ -357,7 +384,13 @@ export function makeHandler(deps: {
       return {
         mergeStatus: "blocked",
         status: "blocked",
-        question: assessmentQuestion({ repo, prNumber, head: headTrimmed, verdict }),
+        question: assessmentQuestion({
+          repo,
+          prNumber,
+          head: headTrimmed,
+          verdict,
+          conflicts: acceptance.kind === "conflicts" ? acceptance : null,
+        }),
       };
     }
   }
@@ -408,6 +441,7 @@ export function makeHandler(deps: {
   const method = protocol?.land.method ?? "gh-merge";
 
   let outcome: "merged" | "queued" | "blocked" | "retry";
+  let cooldown = false;
   let detail: string;
   let auditMethod: string;
 
@@ -448,6 +482,19 @@ export function makeHandler(deps: {
         )
         .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
       const clock = deps.enqueueConfirm?.now ?? Date.now;
+      // ONE absolute deadline for the whole post phase (lookups, attempts, backoffs, probes), leaving
+      // room for the confirmation wait inside the 600 s job timeout — never a fresh budget per probe.
+      const postPhaseDeadline = clock() + ENQUEUE_POST_PHASE_BUDGET_MS;
+      // The newest deferral for this head that carries GitHub's retry deadline (persisted across invocations).
+      const pendingRetryAt = [...prior]
+        .filter(
+          (r) =>
+            String(r.outcome ?? "") === "enqueue-abandoned" &&
+            String(r.method ?? "") === "queue-comment" &&
+            parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
+        )
+        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+        .map((r) => parseRetryAt(typeof r.detail === "string" ? r.detail : null))[0] ?? null;
       const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
       const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
       // The preliminary reply lookup is paginated and can be slow: bound it by what is left of the
@@ -542,6 +589,11 @@ export function makeHandler(deps: {
         // best. Its current status comment is authoritative — park on the landing wait.
         outcome = "queued";
         detail = `already in the Mergify queue (${queueStateNow.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+      } else if (pendingRetryAt !== null && pendingRetryAt > clock()) {
+        // GitHub advertised a retry deadline on an earlier invocation: never post before it.
+        outcome = "retry";
+        cooldown = true;
+        detail = `GitHub asked to retry the enqueue comment after ${new Date(pendingRetryAt).toISOString()}; deferring`;
       } else {
         const postedAt = new Date().toISOString();
         const enqueueRow = (idPart: string) => ({
@@ -558,7 +610,10 @@ export function makeHandler(deps: {
         // The reservation write can be slow: re-read the head AFTER it and immediately before the
         // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
         // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
-        const headBeforePost = await readHeadSha(repo, prNumber).catch(() => null);
+        const headBeforePost = await boundedRead(
+          () => readHeadSha(repo, prNumber),
+          Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+        ).catch(() => null);
         if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
           await app.data
             .table("merges", "id")
@@ -573,36 +628,98 @@ export function makeHandler(deps: {
               ? `head could not be re-read before posting the enqueue command; re-verifying before enqueue`
               : `head moved from ${verifiedHead} to ${headBeforePost} before posting the enqueue command; re-verifying before enqueue`;
         } else {
-          const posted = await enqueueViaComment(repo, prNumber, token, comment);
+          // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
+          // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
+          const postOutcome = await postEnqueueCommentWithRetry({
+            post: () => enqueueViaComment(repo, prNumber, token, comment),
+            // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
+            // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
+            findPosted: async () =>
+              findPostedCommand(
+                await boundedRead(
+                  () => readComments(repo, prNumber),
+                  Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+                ),
+                comment,
+                postedAt,
+              ),
+            remainingMs: () => postPhaseDeadline - clock(),
+            // A retry can come minutes later: re-check the head before each one so a push during the
+            // backoff never gets a queue command for an unreviewed head.
+            beforeRetry: async () => {
+              const h = await readHeadSha(repo, prNumber).catch(() => null);
+              if (h === null) return "head could not be re-read before retrying the enqueue command";
+              return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+            },
+            ...deps.enqueueRetry,
+          });
+          const posted = postOutcome.ok ? { id: postOutcome.id, at: postOutcome.postedAt } : null;
           const ok = posted !== null;
+          if (!postOutcome.ok) {
+            console.warn(
+              `[pr.merge] enqueue comment post failed for ${prKey} (process ${String(job.processInstanceKey ?? "?")}, attempts=${postOutcome.attempts}): ${postOutcome.reason}`,
+            );
+          }
           if (posted !== null && posted.id !== null) {
             // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
             // non-fatal — the row still anchors the reply by text from `postedAt`.
             await app.data
               .table("merges", "id")
-              .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail })
+              .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail, at: posted.at })
               .catch(() => undefined);
           }
-          if (!ok) {
+          if (!postOutcome.ok && "deferred" in postOutcome) {
+            // Not a known failure: defer to a later pass. An UNCERTAIN post keeps its write-ahead row
+            // (`enqueue-posted`) as the anchor so reconciliation finds it instead of a blind repost.
+            if (!postOutcome.uncertain) {
+              await app.data
+                .table("merges", "id")
+                .update(Number(enqueueRowId), {
+                  outcome: "enqueue-abandoned",
+                  detail: `not retried yet: ${postOutcome.reason}${retryAtToken(postOutcome.retryAt)} ${reviewHeadToken(verifiedHead ?? "")}`,
+                })
+                .catch(() => undefined);
+            }
+            outcome = "retry";
+            // This pass made a real post attempt (every helper deferral follows >= 1 attempt), so it is
+            // charged to the merge-retry budget even when GitHub advertised a retry deadline: a
+            // repeatedly rate-limited post must still escalate. Only the no-attempt pendingRetryAt
+            // gate above is a free cooldown.
+            cooldown = false;
+            detail = `${postOutcome.reason}; re-verifying before enqueue`;
+          } else if (!postOutcome.ok && postOutcome.aborted === true) {
+            await app.data
+              .table("merges", "id")
+              .update(Number(enqueueRowId), {
+                outcome: "enqueue-abandoned",
+                detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
+              })
+              .catch(() => undefined);
+            outcome = "retry";
+            detail = `${postOutcome.reason}; re-verifying before enqueue`;
+          } else if (!ok) {
+            const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
             // Correct the write-ahead row: the command was never posted, so it must neither audit as
             // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
             await app.data
               .table("merges", "id")
               .update(Number(enqueueRowId), {
                 outcome: "enqueue-failed",
-                detail: `post failed: "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
+                detail: `post failed: "${comment}" — ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`,
               })
               .catch(() => undefined);
             outcome = "blocked";
-            detail = `failed to post enqueue comment "${comment}"`;
+            detail = `failed to post enqueue comment "${comment}": ${failReason}`;
           } else {
             // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
             // with the specific reason now rather than after the 1 h landing timeout.
             const v = await awaitMergifyEnqueue({
               readComments: () => readComments(repo, prNumber),
-              postedAt,
+              // Anchor on when THIS command landed, not the reservation: a status comment edited
+              // during the backoff must not confirm/reject a command Mergify has not answered yet.
+              postedAt: posted.at,
               command: comment,
-              commandId: posted?.id ?? null,
+              commandId: posted.id,
               ...deps.enqueueConfirm,
             });
             if (v.kind === "confirmed") {
@@ -657,7 +774,7 @@ export function makeHandler(deps: {
     // retry → a transient base/head-moved race (GitHub told us to re-attempt). Re-enter the merge
     // loop on the settled base via the model's bounded retry gate — NO human escalation, NO
     // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
-    retry: async () => ({ mergeStatus: "retry" }),
+    retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
     // blocked → hand the escalation machinery a concrete question.
     blocked: async (o) => ({
       mergeStatus: "blocked",
@@ -671,7 +788,14 @@ export function makeHandler(deps: {
   return handler;
 }
 
-const handler = makeHandler({ readReview: defaultReadReview, readHeadSha: defaultReadHead });
+const handler = makeHandler({
+  readReview: defaultReadReview,
+  readHeadSha: defaultReadHead,
+  carry: {
+    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  },
+});
 export default handler;
 
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */
