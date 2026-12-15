@@ -1,3 +1,9 @@
+## [0.253.1](https://github.com/nanobpm/nano-workforce/compare/v0.253.0...v0.253.1) (2026-12-15)
+
+### Bug Fixes
+
+* adopt engine-wasm 0.22 — detect open waits at event-based gateways ([#1248](https://github.com/nanobpm/nano-workforce/issues/1248)) ([d0aeb78](https://github.com/nanobpm/nano-workforce/commit/d0aeb786d17097bca534fc102068e9dacdd660e8)), closes [nano-bpm#3111](https://github.com/nanobpm/nano-bpm/issues/3111)
+
 ## [0.253.0](https://github.com/nanobpm/nano-workforce/compare/v0.252.3...v0.253.0) (2026-12-15)
 
 ### Features
