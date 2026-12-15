@@ -40,11 +40,6 @@ export interface FileResult {
   output: string;
 }
 
-/**
- * Run one file under a wall-clock budget. `node --test` runs the file in a GRANDCHILD that inherits
- * our pipes, so the child is spawned as its own process-group leader and the WHOLE group is killed on
- * timeout; we also resolve on 'exit' after a timeout so a surviving pipe holder can never hang us.
- */
 /** Process groups of in-flight workers, killed if the runner itself is interrupted. */
 export const activeChildren = new Set<number>();
 
@@ -63,6 +58,11 @@ export function killActiveChildren(): void {
   activeChildren.clear();
 }
 
+/**
+ * Run one file under a wall-clock budget. `node --test` runs the file in a GRANDCHILD that inherits
+ * our pipes, so the child is spawned as its own process-group leader and the WHOLE group is killed on
+ * timeout; we also resolve on 'exit' after a timeout so a surviving pipe holder can never hang us.
+ */
 export function runFile(file: string, fileTimeoutMs: number, execPath: string = process.execPath): Promise<FileResult> {
   return new Promise((resolve) => {
     const started = Date.now();
