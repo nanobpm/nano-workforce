@@ -481,11 +481,24 @@ test("pollTriageReplies: a reply before the reply subscription opens is retained
   stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
   const notYet: typeof app.engine = Object.create(app.engine);
   notYet.searchElementInstanceWaitStates = async () => [];
+  // Stub the element search too: the inherited one throws on `Object.create`'s private-field access,
+  // which the poller would swallow and still return 0 — masking the no-open-wait path under test.
+  notYet.searchElementInstances = async () => [];
   let published = 0;
   notYet.publishMessage = async () => {
     published += 1;
   };
-  assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  const errors: unknown[] = [];
+  const realError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args);
+  };
+  try {
+    assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  } finally {
+    console.error = realError;
+  }
+  assertEquals(errors, [], "the no-open-wait path is taken cleanly, not via a swallowed error");
   assertEquals(published, 0, "never published into the void");
   assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "awaiting_author");
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "delivered once the wait is open");
@@ -797,4 +810,18 @@ test("triage_runs_view (the page read model): a committed operator cancel reads 
   const page = JSON.parse(readFileSync(join(APP_ROOT, "pages/triage.page.json"), "utf8")) as { body?: unknown };
   const text = JSON.stringify(page);
   assert(text.includes('"table":"triage_runs_view"') && text.includes('"field":"effective_status"'), "the page renders the effective status");
+});
+
+test("pollTriageReplies: an open reply wait is detected on the event-based gateway (engine-wasm 0.22+) and on the catch (0.21) (#1247)", async () => {
+  for (const elementId of ["gw-reply", "wait-reply"]) {
+    const { app, stub } = await parkedOnReply();
+    stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+    // Hide the MESSAGE wait-state park (the 0.22 gateway-held subscription the wait-state read misses)
+    // and report the given element as the active wait instead.
+    // Patch the real client in place (an Object.create proxy breaks its #private fields on publish).
+    const engine = app.engine;
+    engine.searchElementInstanceWaitStates = async () => [];
+    engine.searchElementInstances = async (f) => [{ elementInstanceKey: "1", processInstanceKey: String(f?.processInstanceKey), elementId, state: "ACTIVE" }];
+    assertEquals(await pollTriageReplies(app.db, engine, stub.github), 1, `the reply is delivered while ${elementId} is the active wait`);
+  }
 });

@@ -29,6 +29,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "../app/escalationSteward.ts";
 import { pollUserTasks } from "../app/service.ts";
 
@@ -61,8 +62,10 @@ function takenFlows(app: TestApp): string[] {
 /** Start one steward tick and settle it. `engine.createInstance` is the same door the production
  *  poller (`pollEscalationSteward`) uses; driving it directly keeps the tick deterministic (no
  *  dependence on the 30-min interval / the testkit's virtual clock). */
+// Seed agentSlaTimeout exactly as the production start (pollEscalationSteward) does: engine-wasm 0.22
+// raises an incident on a NULL boundary-timer duration instead of silently not arming it.
 async function runStewardTick(app: TestApp): Promise<void> {
-  await app.engine.createInstance({ processDefinitionId: ESCALATION_STEWARD_PROCESS_ID, variables: { minAgeMs: 0 } });
+  await app.engine.createInstance({ processDefinitionId: ESCALATION_STEWARD_PROCESS_ID, variables: { minAgeMs: 0, agentSlaTimeout: AGENT_SLA_TIMEOUT } });
   await app.settle();
 }
 

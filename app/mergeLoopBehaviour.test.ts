@@ -242,7 +242,7 @@ test("a queued merge parks on the event gateway; the landed message marks it mer
   const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElements("wait-landed", "wait-evicted", "wait-landed-timeout");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("eg-landed");
   await engine.publishMessage({ name: "merge-landed", correlationKey: "pr-1" });
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasCompletedElements("mark-merged");
 });
@@ -254,7 +254,7 @@ test("a queued merge that never lands escalates when the landing timeout fires (
   const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-landed");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("eg-landed");
   await engine.advanceTime(LANDED_WAIT_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-landed");
@@ -282,7 +282,7 @@ test("a landing timeout on a PR evicted from the queue re-arms the merge poller 
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
   await engine.advanceTime(LANDED_WAIT_MS + 1);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   assert(!completedElementIds(engine).has("merge-esc-landed"), "an evicted PR re-arms rather than escalating");
 });
 
@@ -296,7 +296,7 @@ test("a landing timeout on a PR Mergify still reports QUEUED keeps waiting inste
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
   await engine.advanceTime(LANDED_WAIT_MS + 1);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElements("wait-landed", "wait-landed-timeout");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("eg-landed");
   assert(!completedElementIds(engine).has("merge-esc-landed"), "a still-queued PR must not escalate");
   await engine.publishMessage({ name: "merge-landed", correlationKey: "pr-1" });
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasCompletedElements("mark-merged");
@@ -323,7 +323,7 @@ test("answering the landing-timeout escalation re-arms the merge poller (#556)",
   await engine.advanceTime(LANDED_WAIT_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "queued it manually, retry" });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
 });
 
 // ---------------------------------------------------------------------------
@@ -343,7 +343,7 @@ test("wait-mergeable races merge-ready against a timer (no bare catch) (#636)", 
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElements("wait-mergeable", "wait-mergeable-timeout");
+    .hasActiveElement("gw-merge-wait");
 });
 
 test("a dead poller's PR is probed on timeout and advances to merge — never wedges (#636)", async () => {
@@ -357,7 +357,7 @@ test("a dead poller's PR is probed on timeout and advances to merge — never we
     },
   });
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .hasCompleted()
@@ -379,7 +379,7 @@ test("a CONFLICTING PR whose poller never signalled reaches the rebase arm via t
   await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("merge-stall-probe", "rebase") // reached the rebase arm via the timeout path
     .hasVariable("rebaseRound", 1);
 });
@@ -528,7 +528,7 @@ test("a blocked PR probed on timeout reaches the CI-fix arm via the timeout path
   await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("merge-stall-probe", "fix-ci")
     .hasVariable("ciFixRound", 1);
 });
@@ -713,7 +713,7 @@ test("a DIRTY PR with absent required checks reaches SP_rebase via the stall pro
   await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("merge-stall-probe", "rebase") // the rebase agent ran — SP_rebase was reached
     .hasVariable("rebaseRound", 1);
   assert(!completedElementIds(engine).has("merge-esc-conflict"), "a DIRTY PR must rebase, not escalate 'needs approval'");
@@ -859,13 +859,13 @@ test("answering 'retry' on a DIRTY PR's escalation re-arms the poller, which re-
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   // The human replies "retry" — the answer reconciles then re-arms the poller.
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   // The re-armed poller now classifies the DIRTY PR as `conflict` (absent required checks no
   // longer outrank DIRTY) and the rebase agent is dispatched.
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("record-merge-answer", "rebase")
     .hasVariable("rebaseRound", 1);
 });
@@ -929,7 +929,7 @@ test("answering the review-threads escalation re-arms the merge poller (#921)", 
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "resolved the threads" });
   // Re-armed at the poller wait — not merged yet (the poller must re-derive)…
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   // …then the re-derived ready verdict lands the merge with no human in the loop.
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", reviewThreads: 0 } });
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("attempt-merge", "mark-merged");
@@ -1017,7 +1017,7 @@ test("an evicted queued merge re-arms the poller rather than completing", async 
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
   await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1" });
   // back at the poller's wait, not merged
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   assert(!completedElementIds(engine).has("mark-merged"), "an evicted merge must not mark-merged");
 });
 
@@ -1031,7 +1031,7 @@ test("a transient retry re-arms the poller within budget and advances the retry 
   // 1st attempt: retry (base moved) → within budget → re-arm → 2nd attempt: merged
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
   // the retry re-armed and re-polled; feed a second mergeable so the 2nd attempt runs
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   assert(!completedElementIds(engine).has("merge-esc-attempt"), "a within-budget retry must NOT escalate");
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted();
@@ -1077,7 +1077,7 @@ test("#939: a missing head-current review requests one itself, waits, and merges
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("request-review");
   assertEquals(instanceVars(engine).reviewRequestRound, 1);
   await engine.advanceTime(REVIEW_REQUEST_WAIT_MS + 1);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasCompletedElements("mark-merged");
   assert(!completedElementIds(engine).has("merge-esc-attempt"), "an automatable review gap must never escalate");
@@ -1166,7 +1166,7 @@ test("a fixed CI verdict runs the agent, advances the fix counter, and re-arms t
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("fix-ci")
     .hasVariable("ciFixRound", 1); // the fix counter advanced across the sub-process boundary
   const done = completedElementIds(engine);
@@ -1176,7 +1176,7 @@ test("a fixed CI verdict runs the agent, advances the fix counter, and re-arms t
 test("a reattempt CI verdict re-arms the poller and never pages a human (#134)", async () => {
   const engine = await boot({ responses: { "senior:fix-ci": { status: "reattempt" } } });
   await driveToCiFix(engine);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   const done = completedElementIds(engine);
   assert(!done.has("merge-esc-attempt") && !done.has("merge-esc-conflict"), "a reattempt must not escalate");
 });
@@ -1184,7 +1184,7 @@ test("a reattempt CI verdict re-arms the poller and never pages a human (#134)",
 test("a no-verdict CI result reconciles from ground truth (re-arm), not escalation (#134)", async () => {
   const engine = await boot({ responses: { "senior:fix-ci": { summary: "unclear" } } }); // no `status`
   await driveToCiFix(engine);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   assert(!completedElementIds(engine).has("merge-esc-attempt"), "a missing status must not escalate");
 });
 
@@ -1194,7 +1194,7 @@ test("a blocked CI verdict with nothing pushed reconciles once before escalating
   // ci-reconcile re-arms and re-checks mergeable; it does not escalate on the first block
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("ci-reconcile")
     .hasVariable("ciBlockedReconciled", true); // the one-shot reconcile is marked spent
   assert(!completedElementIds(engine).has("merge-esc-attempt"), "the first block episode must reconcile, not page a human");
@@ -1212,7 +1212,7 @@ test("a fix-ci agent echoing ciBlockedReconciled:true cannot skip the one-shot g
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("ci-reconcile") // the reconcile STILL runs — the agent's echo was pinned out
     .hasVariable("ciBlockedReconciled", true);
   assert(!completedElementIds(engine).has("merge-esc-attempt"), "an agent-forged reconciled flag must not skip the first reconcile");
@@ -1236,7 +1236,7 @@ test("a fix-ci agent echoing seeded timeouts cannot clobber the re-armed merge/S
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasVariable("agentSlaTimeout", "PT30M")
     .hasVariable("landedWaitTimeout", "PT30M")
     .hasVariable("mergeableWaitTimeout", "PT30M")
@@ -1256,7 +1256,7 @@ test("a fix-ci agent echoing round/abandonUrl cannot corrupt the converged round
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasVariable("round", 2)
     .hasVariable("abandonUrl", "http://host/app/api/hooks/abandon?token=tok-seeded");
 });
@@ -1274,7 +1274,7 @@ test("a CI-fix that discovers a dependency records it and waits on the other PR"
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-deps")
+    .hasActiveElement("gw-deps-wait")
     .hasCompletedElements("record-merge-dep"); // a waiting-on-pr verdict records the dependency
 });
 
@@ -1314,7 +1314,7 @@ test("a conflict runs the bounded rebase agent and a rebased result re-arms the 
   await driveToRebase(engine);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("rebase") // a conflict runs the rebase agent, not page a human
     .hasVariable("rebaseRound", 1); // the rebase counter advanced across the sub-process boundary
 });
@@ -1355,7 +1355,7 @@ test("a rebase that cannot resolve escalates with a conflict question", async ()
 test("a no-verdict rebase result reconciles from ground truth, not escalation (#134)", async () => {
   const engine = await boot({ responses: { "senior:rebase": { summary: "unclear" } } }); // no `status`
   await driveToRebase(engine);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   assert(!completedElementIds(engine).has("merge-esc-attempt"), "a missing rebase status must not escalate");
 });
 
@@ -1471,7 +1471,7 @@ test("a spoofed agentSlaJobType surviving the CI-reconcile re-check route is scr
   await driveToCiFix(engine); // blocked/pushed:false → ci-reconcile → end_ci_recheck → re-check mergeable
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("ci-reconcile")
     .hasVariable("ciBlockedReconciled", true);
   assert(!completedElementIds(engine).has("merge-esc-conflict"), "the reconcile pass must not escalate yet");
@@ -1496,7 +1496,7 @@ test("an escalation parks on the native user task; answering it reconciles then 
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("record-merge-answer"); // answering runs the pr.answer-escalation reconcile
 });
 
@@ -1505,7 +1505,7 @@ test("a persist-escalation that opens nothing (escalated:false) re-enters the po
     responses: { "senior:rebase": { status: "blocked" }, "pr.persist-escalation": { escalated: false } },
   });
   await driveToRebase(engine);
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   const openTasks = await engine.searchUserTasks({});
   assert(
     !openTasks.some((t) => t.elementId === "wait-merge-answer"),
@@ -1624,7 +1624,7 @@ test("a `fix:` answer with a hung (pending, not failing) check dispatches a fix-
   assertStringIncludes(String(fixJobs[0].appendPrompt), answer);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("record-merge-answer", "fix-ci", "arm-merge")
     .hasVariable("ciFixRound", 1);
   // The operator's instructions are one-shot: re-arming clears them so a later automatic CI-fix
@@ -1658,7 +1658,7 @@ for (const answer of ["retry", "accept", "fixed it upstream, retry"]) {
     assertEquals(fixRuns, 0);
     assertThatInstance(engine, byProcessId("merge-loop"))
       .isActive()
-      .hasActiveElement("wait-mergeable")
+      .hasActiveElement("gw-merge-wait")
       .hasCompletedElements("record-merge-answer", "arm-merge")
       .hasVariable("ciFixRound", 0);
   });
@@ -1671,7 +1671,7 @@ test("a blocked operator fix that pushed nothing reconciles and clears the one-s
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: kill the hung job" });
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("fix-ci", "ci-reconcile");
   assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null, "a later automatic round must not replay the answer");
 });
@@ -1706,7 +1706,7 @@ test("an operator fix answer resets a stale ciBlockedReconciled so a blocked att
 
 test("wait-deps races a timer: a dependency that never merges escalates instead of wedging (#1134)", async () => {
   const engine = await boot({ vars: { depsWaitTimeout: "PT1H" } });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElements("wait-deps", "wait-deps-timeout");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-deps-wait");
   await engine.advanceTime(60 * 60 * 1000 + 1);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
@@ -1723,7 +1723,7 @@ test("a land-time deps-pending result re-parks at the bounded dependency wait (#
     .isActive()
     .hasNoIncident()
     .hasCompletedElements("attempt-merge")
-    .hasActiveElements("wait-deps", "wait-deps-timeout");
+    .hasActiveElement("gw-deps-wait");
 });
 
 // ---------------------------------------------------------------------------
@@ -1760,7 +1760,7 @@ test("an instructed answer to a budget-exhausted conflict escalation runs the re
   assertStringIncludes(String(rebaseJobs[0].appendPrompt), answer);
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("record-merge-answer", "rebase", "arm-merge")
     // The operator-directed round got a fresh budget: reset to 0, then this round counted.
     .hasVariable("rebaseRound", 1);
@@ -1799,7 +1799,7 @@ for (const answer of ["retry", "Accept", "retry."]) {
     assertEquals(rebaseRuns, 0);
     assertThatInstance(engine, byProcessId("merge-loop"))
       .isActive()
-      .hasActiveElement("wait-mergeable")
+      .hasActiveElement("gw-merge-wait")
       .hasCompletedElements("record-merge-answer", "arm-merge")
       .hasVariable("rebaseRound", 2);
   });
@@ -1838,7 +1838,7 @@ test("an agent-blocked rebase escalation answered with instructions re-runs the 
   assertStringIncludes(String(rebaseJobs[1].appendPrompt), "main's retry() wins");
   assertThatInstance(engine, byProcessId("merge-loop"))
     .isActive()
-    .hasActiveElement("wait-mergeable")
+    .hasActiveElement("gw-merge-wait")
     .hasCompletedElements("merge-esc-attempt", "record-merge-answer", "arm-merge")
     .hasVariable("rebaseRound", 1);
 });
@@ -1984,7 +1984,7 @@ test("a dependency-wait timeout answered with retry resumes without an incident 
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
   assertEquals((await engine.searchIncidents()).length, 0, "the retry must not raise an incident");
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
 });
 
 // ---------------------------------------------------------------------------
@@ -2005,7 +2005,7 @@ test("a repeat merge escalation opens with a blank answer — the previous answe
   const first = (await engine.searchUserTasks({})).find((t) => t.elementId === "wait-merge-answer");
   assert(first?.processInstanceKey, "the first escalation is open");
   await engine.completeUserTask(first.userTaskKey, { answer: "queued it manually, retry" });
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
 
   await escalateViaLandingTimeout();
   const open = (await engine.openUserTasks()).filter((t) => t.elementId === "wait-merge-answer");
@@ -2049,7 +2049,7 @@ test("consumed merge-escalation guidance is not re-injected into a later, unrela
   await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "fix: skip the flaky lint job; fix build only" });
   await driveToCiFix(engine);
   assertStringIncludes(String(seen[1]?.appendPrompt ?? ""), "skip the flaky lint job", "the guided retry receives it");
-  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("wait-mergeable");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
   assert(instanceVars(engine).answer == null, "the agent consumed the answer, so it is cleared");
   await engine.publishMessage({
     name: "merge-ready",

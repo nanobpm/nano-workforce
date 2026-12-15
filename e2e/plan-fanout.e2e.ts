@@ -656,7 +656,9 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         // and must be parked at `wait-caps-resolved` (the feature agent has NOT run yet).
         const parked = takenFlows(app);
         assert.ok(
-          parked.includes("w_gw_needs->w_gw_caps") && parked.includes("w_gw_caps->wait-caps-resolved"),
+          // engine-wasm 0.22+: the token parks AT the event-based gateway; an arm's flow is taken only
+          // when that arm's event fires.
+          parked.includes("w_gw_needs->w_gw_caps") && !parked.includes("w_gw_caps->wait-caps-resolved"),
           `task with needs routed through the barrier gateway to wait-caps-resolved (flows: ${parked.join(", ")})`,
         );
         assert.ok(
@@ -725,8 +727,12 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         assert.equal(featureRan, false, "the agent is not dispatched while parked at the barrier");
         const parked = takenFlows(app);
         assert.ok(
-          parked.includes("w_gw_caps->wait-caps-resolved") && parked.includes("w_gw_caps->wait-caps-timeout"),
-          `both barrier arms are armed by the event-based gateway (flows: ${parked.join(", ")})`,
+          // engine-wasm 0.22+: the token waits AT the event-based gateway (both arms armed there); no arm
+          // flow is taken until one event fires.
+          parked.includes("w_gw_needs->w_gw_caps") &&
+            !parked.includes("w_gw_caps->wait-caps-resolved") &&
+            !parked.includes("w_gw_caps->wait-caps-timeout"),
+          `the token is parked at the barrier event-based gateway (flows: ${parked.join(", ")})`,
         );
         assert.ok(!parked.includes("wait-caps-timeout->feature-escalation"), "the timeout has not fired yet");
 

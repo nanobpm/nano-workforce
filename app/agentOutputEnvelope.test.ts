@@ -119,8 +119,12 @@ function instanceVars(engine: WasmEngineClient): Record<string, unknown> {
 
 /** Read one variable's deserialized value via the engine read channel — works on a COMPLETED instance. */
 async function variableValue(engine: WasmEngineClient, processInstanceKey: string, name: string): Promise<unknown> {
-  const rows = await engine.searchVariables({ processInstanceKey, name });
-  const row = rows.find((v) => v.name === name);
+  // Read the PROCESS-ROOT scope only. Since @nanobpm/engine-wasm 0.21 the variable search also
+  // returns same-named rows from retained task-local scopes (e.g. the agent's raw echo on the
+  // `classify-scope` element), so a scope-blind `find` could return the un-guarded local copy
+  // instead of the engine-owned process variable the snapshot/restore guard protects.
+  const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name });
+  const row = rows.find((v) => v.name === name && String(v.scopeKey) === String(processInstanceKey));
   assert(row, `expected variable ${name} to be present`);
   return JSON.parse(row.value);
 }
