@@ -5,20 +5,25 @@
 // implement cell is entered, `pr.delivery-precheck` (feature.bpmn) reads GitHub cheaply and stops the
 // run when the issue:
 //   • is already CLOSED                                         → `already-delivered`;
-//   • is closed by / cross-referenced from a MERGED PR that closes it, or the run's own deterministic
-//     branch (`feat/<task.id>`) was merged and then deleted (so the agent's `git ls-remote` would
+//   • is closed by / cross-referenced from a MERGED PR that closes it, or a closing PR from the run's own
+//     deterministic branch (`feat/<task.id>`) was merged and then deleted — evidence merged before the
+//     issue's latest reopen is ignored, so reopening re-triggers delivery (so the agent's `git ls-remote` would
 //     wrongly read a first run)                                 → `already-delivered`;
 //   • has become an EPIC with sub-issues                        → `superseded` (the sub-issues own it).
 // The run completes with that verdict and an evidence comment on the issue — never an escalation.
 //
 // The same evidence reader backs {@link verifyDeliveredClaim}: when the implement agent itself reports
 // `skipped` because "scope already delivered" and links a merged PR, record-feature verifies the link
-// (the PR is merged AND it closes/references this issue) and closes the issue with that evidence,
+// (the PR is merged after the issue's latest reopen AND carries a closing keyword for it — the same
+// rule the precheck applies) and closes the issue with that evidence,
 // escalating only when the claim cannot be verified.
 //
 // Every GitHub read goes through an injected {@link Rest} seam so the decision logic is tested against
 // fake GitHub responses. Reads FAIL OPEN at pre-dispatch (an unreadable fact never blocks dispatch —
 // the run proceeds exactly as before this check existed).
+
+import { parseIssue } from "./issueParse.ts";
+import { parsePr } from "./prParse.ts";
 
 /** One REST call (`path` is relative to the API root). `null` when no transport is usable. */
 export type Rest = (method: "GET" | "POST" | "PATCH", path: string, body?: unknown) => Promise<unknown>;
@@ -92,44 +97,80 @@ export function classifyIssueDelivery(issueKey: string, facts: IssueDeliveryFact
 }
 
 function prRefFromUrl(url: string): { repo: string; number: number } | null {
-  const m = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(url);
-  return m ? { repo: m[1], number: Number(m[2]) } : null;
+  const p = parsePr(url);
+  return p && url.includes("/pull/") ? { repo: p.repo, number: p.number } : null;
 }
 
-/** Merged PRs that cross-reference the issue AND carry a closing keyword for it (timeline read). A
- *  `Part of #N` / `Refs #N` merged PR is deliberately NOT evidence — a split slice never closes. */
-async function mergedClosingCrossRefs(rest: Rest, repo: string, n: number): Promise<MergedPrRef[]> {
-  const out: MergedPrRef[] = [];
+/** Timestamp (ms) of the issue's latest `reopened` timeline event, `0` when never reopened. Evidence
+ *  merged at or before a reopen is STALE: a human reopened the issue to ask for more work, so an old
+ *  merged PR must not close it again. Throws when the timeline is unreadable (callers decide). */
+function latestReopenedAt(timeline: unknown[]): number {
+  let at = 0;
+  for (const ev of timeline) {
+    const e = rec(ev);
+    if (e?.event !== "reopened") continue;
+    const t = Date.parse(strOf(e.created_at));
+    if (Number.isFinite(t) && t > at) at = t;
+  }
+  return at;
+}
+
+/** Was the PR merged strictly after the issue's latest reopen? */
+const mergedAfter = (mergedAt: string, reopenedAt: number): boolean => {
+  if (!mergedAt) return false;
+  if (reopenedAt === 0) return true;
+  const t = Date.parse(mergedAt);
+  return Number.isFinite(t) && t > reopenedAt;
+};
+
+/** The issue's whole timeline (paged). Throws when the first page is unreadable. */
+async function readTimeline(rest: Rest, repo: string, n: number): Promise<unknown[]> {
+  const all: unknown[] = [];
   for (let page = 1; page <= 10; page++) {
     const arr = await rest("GET", `repos/${repo}/issues/${n}/timeline?per_page=100&page=${page}`);
-    if (!Array.isArray(arr)) break;
-    for (const ev of arr) {
-      const e = rec(ev);
-      if (e?.event !== "cross-referenced") continue;
-      const src = rec(rec(e.source)?.issue);
-      const pr = rec(src?.pull_request);
-      if (!src || !pr || !strOf(pr.merged_at)) continue;
-      const url = strOf(src.html_url);
-      const ref = prRefFromUrl(url);
-      if (!ref) continue;
-      const text = `${strOf(src.title)}\n${strOf(src.body)}`;
-      if (!closesIssue(text, repo, n, ref.repo)) continue;
-      const prKey = `${ref.repo}#${ref.number}`;
-      if (!out.some((p) => p.prKey === prKey)) out.push({ prKey, url, via: "closing-reference" });
+    if (!Array.isArray(arr)) {
+      if (page === 1) throw new Error(`timeline for ${repo}#${n} is unreadable`);
+      break;
     }
+    all.push(...arr);
     if (arr.length < 100) break;
+  }
+  return all;
+}
+
+/** Merged PRs that cross-reference the issue AND carry a closing keyword for it, merged after the
+ *  issue's latest reopen. A `Part of #N` / `Refs #N` merged PR is deliberately NOT evidence — a split
+ *  slice never closes. */
+function mergedClosingCrossRefs(timeline: unknown[], repo: string, n: number, reopenedAt: number): MergedPrRef[] {
+  const out: MergedPrRef[] = [];
+  for (const ev of timeline) {
+    const e = rec(ev);
+    if (e?.event !== "cross-referenced") continue;
+    const src = rec(rec(e.source)?.issue);
+    const pr = rec(src?.pull_request);
+    if (!src || !pr || !mergedAfter(strOf(pr.merged_at), reopenedAt)) continue;
+    const url = strOf(src.html_url);
+    const ref = prRefFromUrl(url);
+    if (!ref) continue;
+    const text = `${strOf(src.title)}\n${strOf(src.body)}`;
+    if (!closesIssue(text, repo, n, ref.repo)) continue;
+    const prKey = `${ref.repo}#${ref.number}`;
+    if (!out.some((p) => p.prKey === prKey)) out.push({ prKey, url, via: "closing-reference" });
   }
   return out;
 }
 
-/** A merged PR whose head was the run's deterministic branch (survives the branch's deletion). */
-async function mergedHeadPr(rest: Rest, repo: string, branch: string): Promise<MergedPrRef | null> {
+/** A merged PR whose head was the run's deterministic branch (survives the branch's deletion). Held to
+ *  the SAME rule as a cross-reference: it must carry a closing keyword for the issue (a `Part of #N`
+ *  partial from the branch is not delivery) and be merged after the latest reopen. */
+async function mergedHeadPr(rest: Rest, repo: string, n: number, branch: string, reopenedAt: number): Promise<MergedPrRef | null> {
   const owner = repo.split("/")[0];
   const arr = await rest("GET", `repos/${repo}/pulls?state=closed&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=30`);
   if (!Array.isArray(arr)) return null;
   for (const p of arr) {
     const pr = rec(p);
-    if (!pr || !strOf(pr.merged_at)) continue;
+    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt)) continue;
+    if (!closesIssue(`${strOf(pr.title)}\n${strOf(pr.body)}`, repo, n, repo)) continue;
     return { prKey: `${repo}#${numOf(pr.number)}`, url: strOf(pr.html_url), via: "head-branch" };
   }
   return null;
@@ -160,14 +201,18 @@ export async function gatherIssueDeliveryFacts(
           if (!Array.isArray(arr)) return [];
           return arr.flatMap((s) => {
             const u = strOf(rec(s)?.html_url);
-            const m = /github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)/.exec(u);
-            return m ? [`${m[1]}#${m[2]}`] : [];
+            const iss = u.includes("/issues/") ? parseIssue(u) : null;
+            return iss ? [iss.planKey] : [];
           });
         }, [])
       : [];
-  const mergedPrs = await safe(() => mergedClosingCrossRefs(rest, repo, n), []);
-  if (branch) {
-    const head = await safe(() => mergedHeadPr(rest, repo, branch), null);
+  // An unreadable timeline means the reopen history is unknown, so NO merged-PR evidence is trusted
+  // (fail open to dispatch) — neither cross-references nor the head-branch PR.
+  const timeline = await safe(() => readTimeline(rest, repo, n), null);
+  const reopenedAt = timeline ? latestReopenedAt(timeline) : 0;
+  const mergedPrs = timeline ? mergedClosingCrossRefs(timeline, repo, n, reopenedAt) : [];
+  if (branch && timeline) {
+    const head = await safe(() => mergedHeadPr(rest, repo, n, branch, reopenedAt), null);
     if (head && !mergedPrs.some((p) => p.prKey === head.prKey)) mergedPrs.push(head);
   }
   return { state, subIssues, subIssueCount, mergedPrs };
@@ -191,8 +236,14 @@ export async function settleIssueWithEvidence(
   evidence: string,
   close: boolean,
 ): Promise<void> {
-  await rest("POST", `repos/${repo}/issues/${n}/comments`, { body: evidenceCommentBody(verdict, evidence, close) });
-  if (close) await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
+  // A `null` reply means no usable transport (token mode without a token): the write did NOT happen,
+  // so fail loudly rather than let a caller treat an unposted comment / still-open issue as settled.
+  const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body: evidenceCommentBody(verdict, evidence, close) });
+  if (posted === null || posted === undefined) throw new Error(`evidence comment on ${repo}#${n} was not posted (no GitHub transport)`);
+  if (close) {
+    const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
+    if (closed === null || closed === undefined) throw new Error(`closing ${repo}#${n} did not happen (no GitHub transport)`);
+  }
 }
 
 /** Pre-dispatch decision for a single-issue run (`branch` = `feat/<task.id>`). */
@@ -214,16 +265,33 @@ export function extractPrRefs(text: string, repo: string): Array<{ repo: string;
   const push = (r: string, num: number) => {
     if (!out.some((o) => o.repo.toLowerCase() === r.toLowerCase() && o.number === num)) out.push({ repo: r, number: num });
   };
-  for (const m of text.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/g)) push(m[1], Number(m[2]));
-  const stripped = text.replace(/https?:\/\/\S+/g, " ");
-  for (const m of stripped.matchAll(/(?:^|[\s(])([\w.-]+\/[\w.-]+)?#(\d+)\b/g)) push(m[1] ?? repo, Number(m[2]));
+  // Tokenise and hand each token to the ONE canonical PR grammar (app/prParse.ts) — no local regex.
+  for (const raw of text.split(/[\s,;()[\]<>"'`]+/)) {
+    const tok = raw.replace(/[.:!?]+$/, "");
+    if (!tok) continue;
+    if (/^https?:\/\//i.test(tok) || /^(?:www\.)?github\.com\//i.test(tok)) {
+      const p = tok.includes("/pull/") ? parsePr(tok) : null;
+      if (p) push(p.repo, p.number);
+      continue;
+    }
+    const p = parsePr(tok.startsWith("#") ? `${repo}${tok}` : tok);
+    if (p) push(p.repo, p.number);
+  }
   return out;
 }
 
-/** Verify an agent's "scope already delivered" claim: some PR it links is MERGED and touches the
- *  issue (closes it, or cross-references it from its title/body). `null` when unverifiable. */
+/** Verify an agent's "scope already delivered" claim with the SAME evidence rule as the precheck: some
+ *  PR it links is MERGED after the issue's latest reopen AND carries a closing keyword for the issue
+ *  (a `Part of #N` slice does not verify). `null` when unverifiable — including an unreadable timeline
+ *  (fail closed: this path closes the issue, so unknown reopen history must escalate instead). */
 export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, summary: string): Promise<string | null> {
   const verified: string[] = [];
+  let reopenedAt: number;
+  try {
+    reopenedAt = latestReopenedAt(await readTimeline(rest, repo, n));
+  } catch {
+    return null;
+  }
   for (const ref of extractPrRefs(summary, repo)) {
     if (ref.repo.toLowerCase() === repo.toLowerCase() && ref.number === n) continue; // the issue itself
     let pr: Record<string, unknown> | null = null;
@@ -232,13 +300,8 @@ export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, 
     } catch {
       continue;
     }
-    if (!pr || !strOf(pr.merged_at)) continue;
-    const text = `${strOf(pr.title)}\n${strOf(pr.body)}`;
-    const sameRepo = ref.repo.toLowerCase() === repo.toLowerCase();
-    const mentions =
-      closesIssue(text, repo, n, ref.repo) ||
-      new RegExp(`(?:${escapeRe(repo)}#|/${escapeRe(repo)}/issues/${sameRepo ? "|#" : ""})${n}(?!\\d)`, "i").test(text);
-    if (!mentions) continue;
+    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt)) continue;
+    if (!closesIssue(`${strOf(pr.title)}\n${strOf(pr.body)}`, repo, n, ref.repo)) continue;
     verified.push(`- ${strOf(pr.html_url) || `${ref.repo}#${ref.number}`} (merged)`);
   }
   return verified.length > 0 ? [`${repo}#${n} is delivered by merged pull request(s):`, ...verified].join("\n") : null;

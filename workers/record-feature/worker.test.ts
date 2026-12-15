@@ -449,6 +449,7 @@ function stubDeliveredClaim(pr: { merged_at: string | null; body: string }) {
     const u = new URL(String(url));
     calls.push(`${method} ${u.pathname}`);
     if (method === "GET" && /\/issues\/7$/.test(u.pathname)) return new Response(JSON.stringify({ state: "open" }), { status: 200 });
+    if (method === "GET" && /\/issues\/7\/timeline$/.test(u.pathname)) return new Response("[]", { status: 200 });
     if (method === "GET" && /\/pulls\/3027$/.test(u.pathname)) {
       return new Response(JSON.stringify({ ...pr, title: "feat: x", html_url: "https://github.com/owner/repo/pull/3027" }), { status: 200 });
     }

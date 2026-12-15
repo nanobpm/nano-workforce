@@ -78,7 +78,7 @@ test("branch deleted but a merged PR from it exists → delivered, not a first r
   const { rest, calls } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [],
-    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", html_url: "https://github.com/o/r/pull/9" }],
+    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", title: "t", body: "Closes #5", html_url: "https://github.com/o/r/pull/9" }],
   });
   const d = await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5");
   assertEquals(d.verdict, "already-delivered");
@@ -103,11 +103,11 @@ test("settleIssueWithEvidence comments with the evidence and closes only when as
 
 test("verifyDeliveredClaim: merged + touches the issue verifies; otherwise null", async () => {
   const pr = (merged: boolean, body: string) => ({ merged_at: merged ? "x" : null, title: "t", body, html_url: "https://github.com/o/r/pull/9" });
-  const ok = fakeRest({ "GET repos/o/r/pulls/9": pr(true, "Closes #5") });
+  const ok = fakeRest({ "GET repos/o/r/pulls/9": pr(true, "Closes #5"), "GET repos/o/r/issues/5/timeline": [] });
   assert((await verifyDeliveredClaim(ok.rest, REPO, 5, "already delivered by #9")) !== null);
-  const unmerged = fakeRest({ "GET repos/o/r/pulls/9": pr(false, "Closes #5") });
+  const unmerged = fakeRest({ "GET repos/o/r/pulls/9": pr(false, "Closes #5"), "GET repos/o/r/issues/5/timeline": [] });
   assertEquals(await verifyDeliveredClaim(unmerged.rest, REPO, 5, "delivered by o/r#9"), null);
-  const unrelated = fakeRest({ "GET repos/o/r/pulls/9": pr(true, "Closes #6") });
+  const unrelated = fakeRest({ "GET repos/o/r/pulls/9": pr(true, "Closes #6"), "GET repos/o/r/issues/5/timeline": [] });
   assertEquals(await verifyDeliveredClaim(unrelated.rest, REPO, 5, "https://github.com/o/r/pull/9"), null);
   assertEquals(await verifyDeliveredClaim(ok.rest, REPO, 5, "no link at all"), null);
 });
@@ -127,4 +127,78 @@ test("helpers: closing keywords and PR-ref extraction", () => {
 
 test("an epic-superseded run is not flagged as an unowned open issue", () => {
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open"), null);
+});
+
+const reopened = (at: string) => ({ event: "reopened", created_at: at });
+const xrefAt = (n: number, body: string, mergedAt: string) => ({
+  event: "cross-referenced",
+  source: { issue: { html_url: `https://github.com/o/r/pull/${n}`, title: "t", body, pull_request: { merged_at: mergedAt } } },
+});
+
+test("a REOPENED issue is not re-closed by a closing PR merged before the reopen — dispatch", async () => {
+  const { rest, calls } = fakeRest({
+    "GET repos/o/r/issues/5": openIssue,
+    "GET repos/o/r/issues/5/timeline": [xrefAt(3, "Fixes #5", "2026-12-01T00:00:00Z"), reopened("2026-12-05T00:00:00Z")],
+    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-02T00:00:00Z", title: "t", body: "Closes #5", html_url: "https://github.com/o/r/pull/9" }],
+  });
+  const d = await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5");
+  assertEquals(d.verdict, "none");
+  assert(!calls.some((c) => c.startsWith("PATCH")));
+});
+
+test("a reopened issue IS delivered by a closing PR merged after the reopen", async () => {
+  const { rest } = fakeRest({
+    "GET repos/o/r/issues/5": openIssue,
+    "GET repos/o/r/issues/5/timeline": [reopened("2026-12-05T00:00:00Z"), xrefAt(3, "Fixes #5", "2026-12-06T00:00:00Z")],
+    "GET repos/o/r/pulls": [],
+  });
+  assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "already-delivered");
+});
+
+test("a merged 'Part of' PR from the run's own branch is NOT evidence — dispatch", async () => {
+  const { rest } = fakeRest({
+    "GET repos/o/r/issues/5": openIssue,
+    "GET repos/o/r/issues/5/timeline": [],
+    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", title: "t", body: "Part of #5", html_url: "https://github.com/o/r/pull/9" }],
+  });
+  assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "none");
+});
+
+test("an unreadable timeline trusts no merged-PR evidence (head-branch included) — dispatch", async () => {
+  const { rest } = fakeRest({
+    "GET repos/o/r/issues/5": openIssue,
+    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", title: "t", body: "Closes #5", html_url: "https://github.com/o/r/pull/9" }],
+  });
+  assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "none");
+});
+
+test("verifyDeliveredClaim uses the precheck rule: 'Part of', pre-reopen, or unreadable timeline → null", async () => {
+  const pr = (body: string, mergedAt = "2026-12-01T00:00:00Z") => ({ merged_at: mergedAt, title: "t", body, html_url: "https://github.com/o/r/pull/9" });
+  const partOf = fakeRest({ "GET repos/o/r/pulls/9": pr("Part of #5"), "GET repos/o/r/issues/5/timeline": [] });
+  assertEquals(await verifyDeliveredClaim(partOf.rest, REPO, 5, "delivered by #9"), null);
+  const mention = fakeRest({ "GET repos/o/r/pulls/9": pr("see o/r#5"), "GET repos/o/r/issues/5/timeline": [] });
+  assertEquals(await verifyDeliveredClaim(mention.rest, REPO, 5, "delivered by #9"), null);
+  const stale = fakeRest({ "GET repos/o/r/pulls/9": pr("Closes #5"), "GET repos/o/r/issues/5/timeline": [reopened("2026-12-05T00:00:00Z")] });
+  assertEquals(await verifyDeliveredClaim(stale.rest, REPO, 5, "delivered by #9"), null);
+  const noTimeline = fakeRest({ "GET repos/o/r/pulls/9": pr("Closes #5") });
+  assertEquals(await verifyDeliveredClaim(noTimeline.rest, REPO, 5, "delivered by #9"), null);
+});
+
+test("settleIssueWithEvidence throws when the comment or close has no transport (null reply)", async () => {
+  const noComment: Rest = async () => null;
+  let threw = false;
+  try {
+    await settleIssueWithEvidence(noComment, REPO, 5, "already-delivered", "E", true);
+  } catch {
+    threw = true;
+  }
+  assert(threw, "comment with no transport must throw");
+  const noClose: Rest = async (method) => (method === "POST" ? {} : null);
+  threw = false;
+  try {
+    await settleIssueWithEvidence(noClose, REPO, 5, "already-delivered", "E", true);
+  } catch {
+    threw = true;
+  }
+  assert(threw, "close with no transport must throw");
 });
