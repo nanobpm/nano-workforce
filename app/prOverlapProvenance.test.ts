@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { renderOverlapSection } from "./prOverlap.ts";
-import { addOverlapDependency, NeedDependencyLocks, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
+import { addOverlapDependency, NeedDependencyLocks, queuedFollowerBarrier, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 
@@ -29,7 +29,15 @@ function realDeps() {
   };
   const data = {
     open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }),
-    table: (name: string) => ({ all: () => q.query(`SELECT * FROM "${name}"`) }),
+    table: (name: string) => ({
+      all: () => q.query(`SELECT * FROM "${name}"`),
+      find: (where: Record<string, unknown>) => {
+        const cols = Object.keys(where);
+        const sql = `SELECT * FROM "${name}"${cols.length ? ` WHERE ${cols.map((c) => `"${c}" = ?`).join(" AND ")}` : ""}`;
+        return q.query(sql, Object.values(where));
+      },
+      get: async (key: string) => (await q.query(`SELECT * FROM "${name}" WHERE "pr_key" = ?`, [key]))[0],
+    }),
   } as unknown as DataLayer;
   const source = (pr: string, dep: string) =>
     (db.prepare(`SELECT source FROM pr_dependencies WHERE pr_key = ? AND depends_on_key = ?`).get(pr, dep) as { source: string | null } | undefined)?.source;
@@ -132,4 +140,18 @@ test("a dependency rewrite that adds an edge to ANOTHER PR holds that PR's depen
   await landing;
   assertEquals(attempts, 2);
   assertEquals(events, ["rewrite-commit", "b-land-check"]);
+});
+
+test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landing barrier until A's dequeue is confirmed", async () => {
+  const { data, db } = realDeps();
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','queued'), ('o/r#2','waiting_deps')`);
+  await addOverlapDependency(data, "o/r#2", "o/r#1"); // automatic B(#2) -> A(#1); A enqueued
+  await unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies); // declared A -> B reverses it
+  // The dequeue of A is still pending (A remains `queued`): B must not be released.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2"), "o/r#1");
+  // Withdrawal confirmed: A leaves `queued` (flipped to `merging`) — the barrier lifts.
+  db.exec(`UPDATE pull_requests SET status = 'merging' WHERE pr_key = 'o/r#1'`);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2"), null);
+  db.close();
 });

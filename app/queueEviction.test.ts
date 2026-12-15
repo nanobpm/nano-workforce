@@ -79,3 +79,12 @@ test("mergify: unreadable comments stay pending", async () => {
   const r = await evictFromLandingQueue(deps({ loadProtocol: async () => MERGIFY, readComments: async () => null }));
   assertEquals(r.kind, "pending");
 });
+
+test("mergify: a REFUSED dequeue command (Command not allowed) stays pending, never removed", async () => {
+  const dq = c(2, "jwulf", MERGIFY_DEQUEUE_COMMAND, "2026-12-01T00:01:00Z");
+  const refused = c(3, "mergify[bot]", "> dequeue\n\n## Command not allowed\n\nYou are not allowed to run this command", "2026-12-01T00:02:00Z");
+  const log: string[] = [];
+  const r = await evictFromLandingQueue(deps({ loadProtocol: async () => MERGIFY, readComments: async () => [queued, dq, refused] }, log));
+  assertEquals(r.kind, "pending");
+  assertEquals(log, []);
+});

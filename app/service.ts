@@ -3427,6 +3427,15 @@ export async function ensureHeadReviewRequested(
   return result;
 }
 
+/** A still-`queued` PR that depends on `prKey` (it must be withdrawn from its landing queue before
+ * `prKey` may land), or null. See {@link firstPendingDependency}. */
+export async function queuedFollowerBarrier(data: DataLayer, prKey: string): Promise<string | null> {
+  for (const d of await deps(data).find({ depends_on_key: prKey })) {
+    if ((await prs(data).get(d.pr_key))?.status === "queued") return d.pr_key;
+  }
+  return null;
+}
+
 /** The first recorded dependency of `prKey` that still blocks it from landing, or null when every
  * dependency has merged (or is a moot automatic overlap edge, which is retired here). The ONE
  * dependency check shared by the poller's `waiting_deps` pass and the `pr.merge` worker's
@@ -3457,7 +3466,11 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
     }
     return d.depends_on_key;
   }
-  return null;
+  // Landing barrier (PR #1137 review): a PR that is still QUEUED yet now waits on `prKey` (e.g. a
+  // declared A -> B reversed an automatic B -> A while A sat in the queue) must be withdrawn before
+  // `prKey` may land — otherwise both are in flight and A can land first. Derived from live state, so
+  // it lifts exactly when the queued pass confirms A's removal (A leaves `queued`).
+  return await queuedFollowerBarrier(data, prKey);
 }
 
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {

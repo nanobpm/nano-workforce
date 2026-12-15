@@ -108,7 +108,20 @@ export type MergifyQueueState =
   | { kind: "queued"; detail: string }
   | { kind: "merged"; detail: string }
   | { kind: "left"; detail: string }
+  /** Mergify REFUSED a command (e.g. "Command not allowed"): says nothing about queue membership. */
+  | { kind: "refused"; detail: string }
   | { kind: "unknown" };
+
+// A command-result headline that REJECTS the command itself (PR #1137 review) — distinct from a queue
+// status reporting the PR left the queue. Only consulted when no structured queue `"state"` exists.
+const COMMAND_REFUSED = /not allowed|\berror\b|forbidden|not permitted|insufficient permission/i;
+
+/** Pure: a rejected Mergify reply that refuses a COMMAND rather than reporting a queue departure. */
+export function isCommandRefusal(body: string): boolean {
+  if (/"state"\s*:\s*"[^"]*"/i.test(body)) return false;
+  const headline = headlineOf(body);
+  return COMMAND_REFUSED.test(headline) && !/left the queue|has been dequeued/i.test(headline);
+}
 
 /** Pure (issue #1216): the PR's CURRENT Mergify queue state, read from the body of Mergify's most
  * recently created-or-edited decisive comment. Mergify edits its queue status comment in place
@@ -128,7 +141,7 @@ export function mergifyQueueState(comments: readonly IssueComment[], since?: str
     const v = classifyMergifyReply(c.body);
     if (v === null) continue;
     const detail = excerpt(c.body);
-    if (v === "rejected") return { kind: "left", detail };
+    if (v === "rejected") return isCommandRefusal(c.body) ? { kind: "refused", detail } : { kind: "left", detail };
     return isMergedReply(c.body) ? { kind: "merged", detail } : { kind: "queued", detail };
   }
   return { kind: "unknown" };

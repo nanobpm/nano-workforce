@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { assertEquals } from "../test/assert.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply, mergifyQueueState } from "./mergifyEnqueue.ts";
+import type { IssueComment } from "./issuePrLink.ts";
 
 const posted = "2026-12-05T06:27:47Z";
 const c = (login: string, body: string, createdAt: string, id = 1) => ({ id, login, body, association: "NONE", createdAt });
@@ -157,4 +158,10 @@ test("mergifyQueueState/classify #1220: a superseded report linking its replacem
   };
   assertEquals(mergifyQueueState([old, live]).kind, "queued");
   assertEquals(classifyMergifyEnqueue([old, live], "2026-01-01T00:09:00Z", "@mergifyio queue", 15).kind, "confirmed");
+});
+
+test("mergifyQueueState PR #1137 review: a command refusal is `refused`, not `left`", () => {
+  const m = (body: string): IssueComment => ({ id: 9, login: "mergify[bot]", body, association: "NONE", createdAt: "2026-01-01T00:00:00Z" });
+  assertEquals(mergifyQueueState([m("## Command not allowed\nnope")]).kind, "refused");
+  assertEquals(mergifyQueueState([m("Left the queue · `ci` failed")]).kind, "left");
 });

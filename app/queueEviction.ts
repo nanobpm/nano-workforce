@@ -5,7 +5,8 @@
 // retries, bounded by the process's `landedWaitTimeout` escalation.
 //
 //   • `mergify-queue` repos: post the cancel command (`@mergifyio dequeue`) and confirm from Mergify's
-//     own queue status (`mergifyQueueState` → `left`). The native `dequeuePullRequest` mutation cannot
+//     own queue status (`mergifyQueueState` → `left`); a refused command
+//     (`refused`, e.g. "Command not allowed") is never a removal. The native `dequeuePullRequest` mutation cannot
 //     withdraw a Mergify queue entry.
 //   • every other repo (native GitHub merge queue): `dequeuePullRequest`. An accepted dequeue is a
 //     confirmed removal; a REFUSED one (`false`) counts only when ground-truth membership reports the
@@ -50,6 +51,9 @@ export async function evictFromLandingQueue(deps: QueueEvictionDeps): Promise<Qu
     if (comments === null) return { kind: "pending", detail: "PR comments unreadable" };
     const state = mergifyQueueState(comments);
     if (state.kind === "left") return { kind: "removed", detail: `Mergify reports the PR left the queue (${state.detail})` };
+    // A REFUSED command (e.g. "Command not allowed") is not a removal: the PR may still be queued.
+    // Stay pending without re-posting (no comment spam); the landing-wait timeout escalates it.
+    if (state.kind === "refused") return { kind: "pending", detail: `Mergify refused the dequeue command (${state.detail})` };
     // Post the cancel command at most once per Mergify status: an outstanding (unanswered) dequeue
     // newer than Mergify's latest report is awaiting its reply — don't spam a duplicate.
     const latestReport = Math.max(Number.NEGATIVE_INFINITY, ...activeMergifyReports(comments).map(lastTouched));
