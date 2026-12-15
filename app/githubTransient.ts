@@ -330,7 +330,7 @@ export function endGithubQuotaPass(): void {
 }
 
 /** The latest future reset among consumed pools observed exhausted (null when none is). */
-function observedExhaustedReset(now: Date = new Date()): Date | null {
+export function observedExhaustedReset(now: Date = new Date()): Date | null {
   let best: Date | null = null;
   for (const q of pools.values()) {
     if (!q.consumed || q.remaining !== 0 || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;

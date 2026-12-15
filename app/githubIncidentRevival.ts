@@ -15,7 +15,7 @@ import type { EngineClient } from "@nanobpm/urban";
 
 type IncidentSummary = Awaited<ReturnType<EngineClient["searchIncidents"]>>[number];
 
-import { classifyGithubError, transientRetryDelaySeconds } from "./githubTransient.ts";
+import { classifyGithubError, observedExhaustedReset, transientRetryDelaySeconds } from "./githubTransient.ts";
 
 /** How many times one incident (by job) is revived before it is left for a human. */
 export const MAX_REVIVALS = 5;
@@ -28,6 +28,12 @@ interface RevivalState {
   attempts: number;
   /** When the incident was first seen / last revived — the backoff counts from here. */
   lastAt: number;
+  /** The incident whose recovery deadline is pinned below (a re-failure raises a new incident key). */
+  incidentKey: string;
+  /** The recovery deadline inferred ONCE, when this incident was first seen. Re-classifying the
+   * stored message on later ticks would let the window fallback attach a healthy pool's NEXT reset
+   * to the old failure and postpone revival forever; only a genuinely exhausted pool may extend it. */
+  deadline: number | null;
 }
 
 /** Per-job revival ledger (keyed by jobKey: a revived job that fails again raises a NEW incident key
@@ -51,12 +57,18 @@ export function decideRevival(inc: IncidentSummary, now: Date = new Date(), rand
   const key = inc.jobKey;
   let st = ledger.get(key);
   if (!st) {
-    st = { attempts: 0, lastAt: now.getTime() };
+    st = { attempts: 0, lastAt: now.getTime(), incidentKey: inc.incidentKey, deadline: failure.retryAt?.getTime() ?? null };
     ledger.set(key, st);
+  } else if (st.incidentKey !== inc.incidentKey) {
+    // A revived job failed again: a NEW failure, so infer its deadline afresh (once).
+    st.incidentKey = inc.incidentKey;
+    st.deadline = failure.retryAt?.getTime() ?? null;
   }
   if (st.attempts >= MAX_REVIVALS) return { revive: false, reason: "exhausted" };
-  // Never revive while the token is still known to be exhausted (an observed or advertised reset).
-  if (failure.retryAt !== null && failure.retryAt.getTime() > now.getTime()) return { revive: false, reason: "waiting" };
+  // Never revive before the deadline pinned at first sight, nor while a pool is CURRENTLY exhausted.
+  const exhausted = observedExhaustedReset(now)?.getTime() ?? null;
+  const until = Math.max(st.deadline ?? 0, exhausted ?? 0);
+  if (until > now.getTime()) return { revive: false, reason: "waiting" };
   // Bounded backoff since first sight / the last revival (no reset known → exponential, ≥30s).
   const backoffMs = transientRetryDelaySeconds({ ...failure, retryAt: null }, st.attempts, now, rand) * 1000;
   if (now.getTime() - st.lastAt < backoffMs) return { revive: false, reason: "waiting" };

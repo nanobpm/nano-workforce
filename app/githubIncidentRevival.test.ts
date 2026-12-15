@@ -128,3 +128,37 @@ test("revival: a confirmed primary limit with a positive cached sample waits for
   decideRevival(inc(), n0);
   assert.deepEqual(decideRevival(inc(), at(30)), { revive: false, reason: "waiting" });
 });
+
+test("revival: a fresh healthy-window sample after the reset does not re-extend the pinned deadline (#1252)", () => {
+  const n0 = new Date();
+  const at = (mins: number) => new Date(n0.getTime() + mins * 60_000);
+  const sample = (remaining: number, reset: Date, now: Date) => {
+    const h = new Map([
+      ["x-ratelimit-resource", "graphql"],
+      ["x-ratelimit-remaining", String(remaining)],
+      ["x-ratelimit-limit", "5000"],
+      ["x-ratelimit-reset", String(Math.floor(reset.getTime() / 1000))],
+    ]);
+    recordGithubQuota({ get: (k: string) => h.get(k) ?? null }, now);
+  };
+  sample(1200, at(10), n0);
+  decideRevival(inc(), n0);
+  assert.deepEqual(decideRevival(inc(), at(5)), { revive: false, reason: "waiting" });
+  // Quota reset; the next healthy window's sample must not be attached to the old failure.
+  sample(4900, at(70), at(11));
+  assert.equal(decideRevival(inc(), at(12)).revive, true);
+});
+
+test("revival: a currently exhausted pool still holds revival past the pinned deadline (#1252)", () => {
+  const n0 = new Date();
+  const at = (mins: number) => new Date(n0.getTime() + mins * 60_000);
+  decideRevival(inc(), n0);
+  const h = new Map([
+    ["x-ratelimit-resource", "graphql"],
+    ["x-ratelimit-remaining", "0"],
+    ["x-ratelimit-limit", "5000"],
+    ["x-ratelimit-reset", String(Math.floor(at(60).getTime() / 1000))],
+  ]);
+  recordGithubQuota({ get: (k: string) => h.get(k) ?? null }, at(1));
+  assert.deepEqual(decideRevival(inc(), at(10)), { revive: false, reason: "waiting" });
+});
