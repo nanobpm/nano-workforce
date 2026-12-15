@@ -11,6 +11,7 @@ import {
   isAssessmentOnly,
   NEEDS_CLOSER_LOOK,
 } from "./humanAssessment.ts";
+import { type ReviewThread, reconcileReviewOpenFindings } from "./github.ts";
 import { escalatedWaitReason, reviewHeadToken, reviewWaitReason } from "./reviewWait.ts";
 
 const HEAD = "68de21c0aaaabbbbccccddddeeeeffff00001111";
@@ -21,7 +22,13 @@ test("isAssessmentOnly: only the closer-look verdict with a readable, fully-reso
   assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK], [{ isResolved: true }]), true);
   assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK], [{ isResolved: false }]), false);
   assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK], null), false);
-  assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK, "1 open issue"], []), false);
+  // Issue #1205: the verdict's own open-issue count (frozen in the overview body) is part of the verdict.
+  assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK, "1 open issue"], []), true);
+  assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK, "2 open findings"], [{ isResolved: true }]), true);
+  assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK, "1 open issue"], [{ isResolved: false }]), false);
+  assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK, "1 open issue"], null), false);
+  assertEquals(isAssessmentOnly(["1 open issue"], []), false);
+  assertEquals(isAssessmentOnly([NEEDS_CLOSER_LOOK, "changes recommended", "1 open issue"], []), false);
   assertEquals(isAssessmentOnly(["changes recommended"], []), false);
   assertEquals(isAssessmentOnly([], []), false);
 });
@@ -106,4 +113,25 @@ test("assessmentHeadFromQuestion recognises the persisted converge-gate and merg
 test("assessmentFixCompletionToken round-trips through a detail string", () => {
   assertEquals(assessmentFixCompletionId(`re-entering ${assessmentFixCompletionToken(42)}`), 42);
   assertEquals(assessmentFixCompletionId("no token"), null);
+});
+
+test("issue #1205: the #917 review (🔵 verdict + 1 open issue, every thread resolved) takes the assessment path", () => {
+  const body = [
+    "## Pull request overview",
+    "",
+    "### 🔵 Needs a closer look",
+    "",
+    "The change looks plausible but a human should confirm the retry semantics.",
+    "",
+    "<details>",
+    "<summary><strong>1 open issue</strong></summary>",
+    "",
+    "- Retry budget may be exceeded on slow brokers.",
+    "</details>",
+  ].join("\n");
+  const threads: ReviewThread[] = Array.from({ length: 13 }, () => ({ isResolved: true, path: "src/a.ts", bodies: ["fixed"] }));
+  const findings = reconcileReviewOpenFindings(body, threads);
+  assertEquals(findings, [NEEDS_CLOSER_LOOK, "1 open issue"]);
+  assertEquals(isAssessmentOnly(findings, threads), true);
+  assertEquals(isAssessmentAccepted([c("nano-assessment: accept 68de21c")], HEAD), true);
 });
