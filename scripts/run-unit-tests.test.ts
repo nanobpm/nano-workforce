@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { activeChildren, filterDiscovered, killActiveChildren, positiveIntEnv, runFile } from "./run-unit-tests.ts";
+import { activeChildren, filterDiscovered, killActiveChildren, positiveIntEnv, runFile, splitArgs } from "./run-unit-tests.ts";
 
 test("a file that never exits is killed (with its node --test grandchild) and reported TIMEOUT", async () => {
   const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-"));
@@ -59,3 +59,26 @@ test("filterDiscovered drops paths deleted from the working tree (still --cached
   );
 });
 
+
+test("splitArgs: -- flags are forwarded, the rest are files; flag-only argv leaves files empty (discover)", () => {
+  assert.deepEqual(splitArgs(["--test-name-pattern=X"]), { flags: ["--test-name-pattern=X"], files: [] });
+  assert.deepEqual(splitArgs(["--test-skip-pattern", "slow", "a.test.ts"]), {
+    flags: ["--test-skip-pattern", "slow"],
+    files: ["a.test.ts"],
+  });
+  assert.deepEqual(splitArgs(["a.test.ts", "b.test.ts"]), { flags: [], files: ["a.test.ts", "b.test.ts"] });
+});
+
+test("runFile forwards a name pattern to the node --test child", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rut-flags-"));
+  try {
+    const file = join(dir, "f.test.ts");
+    writeFileSync(file, 'import { test } from "node:test";\ntest("keep", () => {});\ntest("drop", () => { throw new Error("ran"); });\n');
+    const unfiltered = await runFile(file, 60000);
+    assert.notEqual(unfiltered.code, 0);
+    const r = await runFile(file, 60000, process.execPath, ["--test-name-pattern=keep"]);
+    assert.equal(r.code, 0, r.output);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

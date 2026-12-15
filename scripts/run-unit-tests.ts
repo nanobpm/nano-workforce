@@ -7,7 +7,9 @@
  * kills any file that exceeds the budget, and reports it BY NAME — so one hanging file fails fast
  * instead of eating a sandbox's 30-minute budget. It also prints the slowest files.
  *
- * Usage: node --experimental-strip-types scripts/run-unit-tests.ts [file ...]
+ * Usage: node --experimental-strip-types scripts/run-unit-tests.ts [--node-test-flag ...] [file ...]
+ *   Args starting with `--` (e.g. `--test-name-pattern=X`) are forwarded to every `node --test`
+ *   child; the rest are files (none → discover every test file).
  *   TEST_FILE_TIMEOUT_MS  per-file budget (default 300000 = 5 min; the slowest file is ~2.5 min)
  *   TEST_CONCURRENCY      parallel files (default: available CPUs)
  */
@@ -30,6 +32,39 @@ export function positiveIntEnv(name: string, raw: string | undefined, fallback: 
  */
 export function filterDiscovered(listing: string, exists: (f: string) => boolean = existsSync): string[] {
   return listing.split("\n").filter((f) => f.length > 0 && !f.startsWith("node_modules/") && exists(f));
+}
+
+/** `node --test` flags whose value may be the NEXT argv entry (`--test-name-pattern X`). */
+const VALUE_FLAGS = new Set([
+  "--test-name-pattern",
+  "--test-skip-pattern",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-concurrency",
+  "--test-timeout",
+  "--test-shard",
+  "--import",
+  "--require",
+  "--conditions",
+]);
+
+/** Split runner argv into flags forwarded to each `node --test` child and the explicit file list. */
+export function splitArgs(argv: readonly string[]): { flags: string[]; files: string[] } {
+  const flags: string[] = [];
+  const files: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === undefined) continue;
+    if (a.startsWith("--")) {
+      flags.push(a);
+      const next = argv[i + 1];
+      if (!a.includes("=") && VALUE_FLAGS.has(a) && next !== undefined) {
+        flags.push(next);
+        i++;
+      }
+    } else files.push(a);
+  }
+  return { flags, files };
 }
 
 /** The default file set: every tracked or untracked-but-not-ignored `*.test.ts` present in the working tree. */
@@ -70,10 +105,15 @@ export function killActiveChildren(): void {
  * our pipes, so the child is spawned as its own process-group leader and the WHOLE group is killed on
  * timeout; we also resolve on 'exit' after a timeout so a surviving pipe holder can never hang us.
  */
-export function runFile(file: string, fileTimeoutMs: number, execPath: string = process.execPath): Promise<FileResult> {
+export function runFile(
+  file: string,
+  fileTimeoutMs: number,
+  execPath: string = process.execPath,
+  flags: readonly string[] = [],
+): Promise<FileResult> {
   return new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn(execPath, ["--experimental-strip-types", "--test", file], {
+    const child = spawn(execPath, ["--experimental-strip-types", "--test", ...flags, file], {
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
       // Drop a parent test runner's NODE_TEST_* context so the child is a standalone `node --test` run.
@@ -116,15 +156,15 @@ export function runFile(file: string, fileTimeoutMs: number, execPath: string = 
 async function main(): Promise<void> {
   const fileTimeoutMs = positiveIntEnv("TEST_FILE_TIMEOUT_MS", process.env.TEST_FILE_TIMEOUT_MS, 300000);
   const concurrency = positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism());
-  const args = process.argv.slice(2);
-  const files = args.length > 0 ? args : discover();
+  const { flags, files: explicit } = splitArgs(process.argv.slice(2));
+  const files = explicit.length > 0 ? explicit : discover();
   const queue = [...files];
   const results: FileResult[] = [];
   const started = Date.now();
   await Promise.all(
     Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
       for (let f = queue.shift(); f !== undefined; f = queue.shift()) {
-        const r = await runFile(f, fileTimeoutMs);
+        const r = await runFile(f, fileTimeoutMs, process.execPath, flags);
         results.push(r);
         const tag = r.timedOut ? "TIMEOUT" : r.code === 0 ? "ok" : "FAIL";
         process.stdout.write(`${tag.padEnd(7)} ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${f}\n`);
