@@ -13,18 +13,26 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
+import { pathToFileURL } from "node:url";
 
-const fileTimeoutMs = Number(process.env.TEST_FILE_TIMEOUT_MS ?? "300000");
-const concurrency = Math.max(1, Number(process.env.TEST_CONCURRENCY ?? availableParallelism()));
+/** Parse a positive-integer env knob; an unset value takes the default, an invalid one THROWS (fail closed). */
+export function positiveIntEnv(name: string, raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  return n;
+}
 
-/** The default file set: every tracked `*.test.ts` (what bare `node --test` discovers). */
+/** The default file set: every tracked or untracked-but-not-ignored `*.test.ts`. */
 function discover(): string[] {
-  return execFileSync("git", ["ls-files", "*.test.ts"], { encoding: "utf8" })
+  return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "*.test.ts"], {
+    encoding: "utf8",
+  })
     .split("\n")
     .filter((f) => f.length > 0 && !f.startsWith("node_modules/"));
 }
 
-interface FileResult {
+export interface FileResult {
   file: string;
   ms: number;
   code: number | null;
@@ -32,12 +40,27 @@ interface FileResult {
   output: string;
 }
 
-function runFile(file: string): Promise<FileResult> {
+/**
+ * Run one file under a wall-clock budget. `node --test` runs the file in a GRANDCHILD that inherits
+ * our pipes, so the child is spawned as its own process-group leader and the WHOLE group is killed on
+ * timeout; we also resolve on 'exit' after a timeout so a surviving pipe holder can never hang us.
+ */
+export function runFile(file: string, fileTimeoutMs: number): Promise<FileResult> {
   return new Promise((resolve) => {
     const started = Date.now();
     const child = spawn(process.execPath, ["--experimental-strip-types", "--test", file], {
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      // Drop a parent test runner's NODE_TEST_* context so the child is a standalone `node --test` run.
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))),
     });
+    let settled = false;
+    const finish = (code: number | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ file, ms: Date.now() - started, code, timedOut, output });
+    };
     let output = "";
     child.stdout.on("data", (d: Buffer) => {
       output += d.toString();
@@ -48,16 +71,23 @@ function runFile(file: string): Promise<FileResult> {
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      try {
+        if (child.pid !== undefined && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
     }, fileTimeoutMs);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ file, ms: Date.now() - started, code, timedOut, output });
+    child.on("exit", (code) => {
+      if (timedOut) finish(code);
     });
+    child.on("close", (code) => finish(code));
   });
 }
 
 async function main(): Promise<void> {
+  const fileTimeoutMs = positiveIntEnv("TEST_FILE_TIMEOUT_MS", process.env.TEST_FILE_TIMEOUT_MS, 300000);
+  const concurrency = positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism());
   const args = process.argv.slice(2);
   const files = args.length > 0 ? args : discover();
   const queue = [...files];
@@ -66,7 +96,7 @@ async function main(): Promise<void> {
   await Promise.all(
     Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
       for (let f = queue.shift(); f !== undefined; f = queue.shift()) {
-        const r = await runFile(f);
+        const r = await runFile(f, fileTimeoutMs);
         results.push(r);
         const tag = r.timedOut ? "TIMEOUT" : r.code === 0 ? "ok" : "FAIL";
         process.stdout.write(`${tag.padEnd(7)} ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${f}\n`);
@@ -80,10 +110,21 @@ async function main(): Promise<void> {
   const slowest = [...results].sort((a, b) => b.ms - a.ms).slice(0, 10);
   process.stdout.write(`\n${results.length} files in ${((Date.now() - started) / 1000).toFixed(0)}s (concurrency ${concurrency}); slowest:\n`);
   for (const r of slowest) process.stdout.write(`  ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${r.file}\n`);
+  if (files.length === 0 || results.length !== files.length) {
+    process.stdout.write(`\nran ${results.length} of ${files.length} file(s) — refusing to pass\n`);
+    process.exitCode = 1;
+  }
   if (failed.length > 0) {
     process.stdout.write(`\n${failed.length} file(s) failed or timed out: ${failed.map((r) => r.file).join(", ")}\n`);
     process.exitCode = 1;
   }
 }
 
-await main();
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    await main();
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+  }
+}
