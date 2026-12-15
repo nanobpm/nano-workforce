@@ -1,3 +1,9 @@
+## [0.253.0](https://github.com/nanobpm/nano-workforce/compare/v0.252.3...v0.253.0) (2026-12-15)
+
+### Features
+
+* **merge:** detect overlapping in-flight PRs and serialise them ([#1137](https://github.com/nanobpm/nano-workforce/issues/1137)) ([8217822](https://github.com/nanobpm/nano-workforce/commit/82178226688db6102679b2e4cdc3bda3a17a4a08)), closes [#1134](https://github.com/nanobpm/nano-workforce/issues/1134)
+
 ## [0.252.3](https://github.com/nanobpm/nano-workforce/compare/v0.252.2...v0.252.3) (2026-12-14)
 
 ### Bug Fixes

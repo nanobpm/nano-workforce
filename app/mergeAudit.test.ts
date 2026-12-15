@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
+import { outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -80,4 +80,34 @@ test("recordUnlessRepeat: a non-wait row breaks the cycle — history before it 
   await data.table("merges", "id").insert({ pr_key: PR, outcome: "blocked", method: "m", detail: "ci red", at: "t" });
   await recordUnlessRepeat(data, pending);
   assertEquals(rows.length, 3);
+});
+
+test("queueEntryOutstanding PR #1137 review: a queued row stays outstanding until a later dequeued/merged row", () => {
+  assertEquals(queueEntryOutstanding([]), false);
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "queued" }]), true);
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "queued" }, { id: 2, outcome: "blocked" }]), true);
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "queued" }, { id: 2, outcome: "dequeued" }]), false);
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "queued" }, { id: 2, outcome: "merged" }]), false);
+  assertEquals(queueEntryOutstanding([{ id: 2, outcome: "dequeued" }, { id: 3, outcome: "queued" }]), true);
+  // An unconfirmed Mergify command (write-ahead `enqueue-posted` + `blocked`) can still enqueue the PR.
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "enqueue-posted" }, { id: 2, outcome: "blocked" }]), true);
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "enqueue-posted" }, { id: 2, outcome: "dequeued" }]), false);
+  // The anchor is the NEWEST outstanding attempt's time.
+  assertEquals(
+    outstandingQueueEntry([
+      { id: 1, outcome: "queued", at: "2026-12-01T00:00:00Z" },
+      { id: 2, outcome: "dequeued" },
+      { id: 3, outcome: "enqueue-posted", at: "2026-12-02T00:00:00Z" },
+    ]),
+    { since: "2026-12-02T00:00:00Z" },
+  );
+  // A later summary `queued` row stamped with the (earlier) invocation start keeps the
+  // write-ahead enqueue time as the anchor.
+  assertEquals(
+    outstandingQueueEntry([
+      { id: 1, outcome: "enqueue-posted", at: "2026-12-02T00:00:05Z" },
+      { id: 2, outcome: "queued", at: "2026-12-02T00:00:00Z" },
+    ]),
+    { since: "2026-12-02T00:00:05Z" },
+  );
 });
