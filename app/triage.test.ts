@@ -481,11 +481,24 @@ test("pollTriageReplies: a reply before the reply subscription opens is retained
   stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
   const notYet: typeof app.engine = Object.create(app.engine);
   notYet.searchElementInstanceWaitStates = async () => [];
+  // Stub the element search too: the inherited one throws on `Object.create`'s private-field access,
+  // which the poller would swallow and still return 0 — masking the no-open-wait path under test.
+  notYet.searchElementInstances = async () => [];
   let published = 0;
   notYet.publishMessage = async () => {
     published += 1;
   };
-  assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  const errors: unknown[] = [];
+  const realError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args);
+  };
+  try {
+    assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  } finally {
+    console.error = realError;
+  }
+  assertEquals(errors, [], "the no-open-wait path is taken cleanly, not via a swallowed error");
   assertEquals(published, 0, "never published into the void");
   assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "awaiting_author");
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "delivered once the wait is open");
