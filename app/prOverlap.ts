@@ -19,6 +19,7 @@
 //     never wedge the follower.
 import type { DataLayer } from "@nanobpm/urban";
 import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
+import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { deriveExclusions } from "./mergeExclusion.ts";
 import { parsePr } from "./prParse.ts";
 
@@ -261,6 +262,8 @@ export async function isOverlapEdgeMoot(
   io: {
     fetchState?: typeof fetchPrState;
     fetchLeader?: (prKey: string) => Promise<OverlapLeaderRow | null>;
+    /** Whether the leader may still sit in its external landing queue (default: the `merges` ledger). */
+    queueOutstanding?: (prKey: string) => Promise<boolean>;
   } = {},
 ): Promise<boolean> {
   // Provenance, fail closed: only an edge that is EXCLUSIVELY automatic may be waived. An explicit
@@ -277,7 +280,15 @@ export async function isOverlapEdgeMoot(
   if (!rows.some((r) => r.relation === "waits-on")) return false;
   const parsed = parsePr(depKey);
   if (!parsed) return true;
+  // A leader that may still be in its external landing queue can still LAND (PR #1137 review): a
+  // cancel / escalation changes its row without withdrawing the queue entry. Keep the edge blocking
+  // until GitHub reports it terminal (closed here; merged is handled by the caller's merged check)
+  // or the withdrawal is confirmed (which clears the ledger entry).
   const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
+  if (leader?.status === "queued" || (await (io.queueOutstanding ?? ((k) => hasOutstandingQueueEntry(data, k)))(depKey))) {
+    const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
+    return classifyPrLiveness(st) === "closed";
+  }
   if (!leader) return true;
   if (leader.status === "abandoned" || leader.derived_status === "abandoned") return true;
   if (leader.status === "converged" && !leader.merge_requested) return true;

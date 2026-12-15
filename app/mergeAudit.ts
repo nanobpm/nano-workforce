@@ -71,3 +71,34 @@ export async function recordUnlessRepeat(data: DataLayer, row: MergeAuditRow): P
   await merges.insert({ ...row });
   return true;
 }
+
+/** Audit outcome recorded when a queued PR is CONFIRMED out of its landing queue (dequeued or
+ * evicted) — the ledger counterpart of the merge worker's `queued` row. */
+export const DEQUEUED_OUTCOME = "dequeued";
+
+/** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review). */
+export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string): Promise<void> {
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
+}
+
+/** Pure: whether an audit trail leaves an external landing-queue entry OUTSTANDING — its newest
+ * `queued` row is not followed by a confirmed `dequeued` or a `merged` row. Unlike the row's
+ * `status`, this survives an escalation / cancel that changes `status` without withdrawing the PR
+ * from its queue (PR #1137 review), so a barrier keyed on it clears only on confirmed withdrawal or
+ * landing. */
+export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown }[]): boolean {
+  let lastQueued = Number.NEGATIVE_INFINITY;
+  let lastCleared = Number.NEGATIVE_INFINITY;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (!Number.isFinite(id)) continue;
+    if (r.outcome === "queued") lastQueued = Math.max(lastQueued, id);
+    else if (r.outcome === DEQUEUED_OUTCOME || r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+  }
+  return lastQueued > lastCleared;
+}
+
+/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. */
+export async function hasOutstandingQueueEntry(data: DataLayer, prKey: string): Promise<boolean> {
+  return queueEntryOutstanding(await data.table("merges", "id").find({ pr_key: prKey }));
+}

@@ -89,6 +89,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
+import { hasOutstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -3427,11 +3428,30 @@ export async function ensureHeadReviewRequested(
   return result;
 }
 
-/** A still-`queued` PR that depends on `prKey` (it must be withdrawn from its landing queue before
- * `prKey` may land), or null. See {@link firstPendingDependency}. */
-export async function queuedFollowerBarrier(data: DataLayer, prKey: string): Promise<string | null> {
+/** A PR that depends on `prKey` and may still sit in its external landing queue (it must be
+ * withdrawn before `prKey` may land), or null. See {@link firstPendingDependency}. "May still sit"
+ * is `status === "queued"` OR an outstanding `queued` entry in the `merges` ledger: an escalation or
+ * cancel changes `status` without withdrawing the queue entry (PR #1137 review), so the barrier
+ * clears only on confirmed withdrawal (a `dequeued` row), landing, or GitHub reporting it terminal. */
+export async function queuedFollowerBarrier(
+  data: DataLayer,
+  prKey: string,
+  token = "",
+  io: { fetchState?: typeof fetchPrState } = {},
+): Promise<string | null> {
   for (const d of await deps(data).find({ depends_on_key: prKey })) {
-    if ((await prs(data).get(d.pr_key))?.status === "queued") return d.pr_key;
+    const status = (await prs(data).get(d.pr_key))?.status;
+    if (status === "merged") continue;
+    if (status === "queued") return d.pr_key;
+    if (!(await hasOutstandingQueueEntry(data, d.pr_key))) continue;
+    // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
+    // authoritative terminal state releases; unknown (no transport) fails closed.
+    const parsed = parsePr(d.pr_key);
+    const st = parsed ? await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token, { withMergeQueue: true }) : null;
+    const live = parsed ? classifyPrLiveness(st) : "closed";
+    // Terminal, or authoritatively absent from a native merge queue (e.g. a human dequeued it).
+    if (live === "closed" || live === "merged" || st?.mergeQueueEntry === false) continue;
+    return d.pr_key;
   }
   return null;
 }
@@ -3470,7 +3490,7 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
   // declared A -> B reversed an automatic B -> A while A sat in the queue) must be withdrawn before
   // `prKey` may land — otherwise both are in flight and A can land first. Derived from live state, so
   // it lifts exactly when the queued pass confirms A's removal (A leaves `queued`).
-  return await queuedFollowerBarrier(data, prKey);
+  return await queuedFollowerBarrier(data, prKey, token);
 }
 
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
@@ -3794,11 +3814,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           console.log(`[poller] queued PR awaits dequeue (dependency ${pendingDep} open; ${eviction.detail}) -> ${prKey}`);
           continue;
         }
-        await flipToMergingThenPublish(data, engine, prKey, "queued", {
-          name: "merge-evicted",
-          correlationKey: prKey,
-          variables: {},
-        });
+        if (
+          await flipToMergingThenPublish(data, engine, prKey, "queued", {
+            name: "merge-evicted",
+            correlationKey: prKey,
+            variables: {},
+          })
+        )
+          await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now());
         console.log(`[poller] queued PR dequeued (dependency ${pendingDep} still open) -> ${prKey}`);
         continue;
       }
@@ -3807,12 +3830,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
       // canonical classifier for both.
       if (queuedVerdict(st) === "evicted") {
-        await flipToMergingThenPublish(data, engine, prKey, "queued", {
-          name: "merge-evicted",
-          correlationKey: prKey,
-          variables: {},
-        });
         const reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+        if (
+          await flipToMergingThenPublish(data, engine, prKey, "queued", {
+            name: "merge-evicted",
+            correlationKey: prKey,
+            variables: {},
+          })
+        )
+          await recordDequeued(data, prKey, `evicted: ${reason}`, now());
         console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
       }
       // otherwise: still legitimately in the queue — keep waiting.

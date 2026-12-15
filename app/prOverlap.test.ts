@@ -382,3 +382,24 @@ test("refreshOverlapBodies: a hung body read/update is bounded (#1137 review)", 
   const io2 = { fetchBody: async () => "b", updateBody: () => new Promise<unknown>(() => {}) };
   await refreshOverlapBodies(data, [B.prKey], "", io2, 20);
 });
+
+test("isOverlapEdgeMoot PR #1137 review: a cancelled/escalated leader still in its landing queue keeps blocking until GitHub reports it closed", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  const open = async () => ({ merged: false, state: "open" }) as any;
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  const check = (row: any, queued: boolean, fetchState = open) =>
+    isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState, fetchLeader: async () => row, queueOutstanding: async () => queued });
+  // Cancelled while queued: base status frozen at `queued`, derived `abandoned` — still blocks.
+  assertEquals(await check({ status: "queued", derived_status: "abandoned" }, true), false);
+  // Escalated / abandoned / untracked with an outstanding queue entry — still blocks.
+  assertEquals(await check({ status: "escalated" }, true), false);
+  assertEquals(await check({ status: "abandoned" }, true), false);
+  assertEquals(await check(null, true), false);
+  assertEquals(await check({ status: "converged", merge_requested: 0 }, true), false);
+  // GitHub reports it closed → the entry is gone, so the edge is moot.
+  assertEquals(await check({ status: "queued", derived_status: "abandoned" }, true, closed), true);
+  // Withdrawal confirmed (ledger cleared) → the stopped leader is moot as before.
+  assertEquals(await check({ status: "abandoned" }, false), true);
+});

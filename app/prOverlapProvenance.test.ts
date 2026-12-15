@@ -146,6 +146,7 @@ test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landi
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','queued'), ('o/r#2','waiting_deps')`);
+  db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   await addOverlapDependency(data, "o/r#2", "o/r#1"); // automatic B(#2) -> A(#1); A enqueued
   await unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies); // declared A -> B reverses it
   // The dequeue of A is still pending (A remains `queued`): B must not be released.
@@ -153,5 +154,31 @@ test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landi
   // Withdrawal confirmed: A leaves `queued` (flipped to `merging`) — the barrier lifts.
   db.exec(`UPDATE pull_requests SET status = 'merging' WHERE pr_key = 'o/r#1'`);
   assertEquals(await queuedFollowerBarrier(data, "o/r#2"), null);
+  db.close();
+});
+
+test("PR #1137 review: an ESCALATED follower with an unwithdrawn queue entry keeps its leader behind the barrier", async () => {
+  const { data, db } = realDeps();
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','escalated'), ('o/r#2','waiting_deps')`);
+  db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','t1')`);
+  await unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies); // A(#1) waits on B(#2)
+  const open = async () => ({ merged: false, state: "open" }) as any;
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  // Escalated after a refused dequeue: still externally queued — B must not land.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: open }), "o/r#1");
+  // Unknown liveness (no transport) fails closed.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: async () => null }), "o/r#1");
+  // Authoritatively absent from the native merge queue (a human dequeued it) → released.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any }), null);
+  // GitHub reports A closed → its queue entry is gone.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: closed }), null);
+  // Confirmed withdrawal (a `dequeued` ledger row) lifts it without asking GitHub.
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','dequeued','queue','','t2')`);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: open }), null);
+  // A re-enqueue re-asserts it.
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','t3')`);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: open }), "o/r#1");
   db.close();
 });

@@ -88,3 +88,27 @@ test("mergify: a REFUSED dequeue command (Command not allowed) stays pending, ne
   assertEquals(r.kind, "pending");
   assertEquals(log, []);
 });
+
+test("mergify PR #1137 review: a refusal of an UNRELATED command never suppresses the dequeue", async () => {
+  const rebase = c(2, "contributor", "@mergifyio rebase", "2026-12-01T00:01:00Z");
+  const refused = c(3, "mergify[bot]", "> rebase\n\n## Command not allowed\n\nYou are not allowed to run this command", "2026-12-01T00:02:00Z");
+  const log: string[] = [];
+  const r = await evictFromLandingQueue(deps({ loadProtocol: async () => MERGIFY, readComments: async () => [queued, rebase, refused] }, log));
+  assertEquals(r.kind, "pending");
+  assertEquals(log, [`post:${MERGIFY_DEQUEUE_COMMAND}`]);
+  // Our dequeue posted after that unrelated refusal is still outstanding (awaiting its own reply).
+  const dq = c(4, "nano", MERGIFY_DEQUEUE_COMMAND, "2026-12-01T00:03:00Z");
+  const log2: string[] = [];
+  const r2 = await evictFromLandingQueue(deps({ loadProtocol: async () => MERGIFY, readComments: async () => [queued, rebase, refused, dq] }, log2));
+  assertEquals(r2.detail, "awaiting Mergify's reply to the dequeue command");
+  assertEquals(log2, []);
+});
+
+test("mergify PR #1137 review: a refusal echoing OUR dequeue stays pending without re-posting", async () => {
+  const dq = c(2, "nano", MERGIFY_DEQUEUE_COMMAND, "2026-12-01T00:01:00Z");
+  const refused = c(3, "mergify[bot]", "> dequeue\n\n## Command not allowed", "2026-12-01T00:02:00Z");
+  const log: string[] = [];
+  const r = await evictFromLandingQueue(deps({ loadProtocol: async () => MERGIFY, readComments: async () => [queued, dq, refused] }, log));
+  assertEquals(r.detail, "Mergify refused the dequeue command");
+  assertEquals(log, []);
+});

@@ -160,8 +160,11 @@ test("mergifyQueueState/classify #1220: a superseded report linking its replacem
   assertEquals(classifyMergifyEnqueue([old, live], "2026-01-01T00:09:00Z", "@mergifyio queue", 15).kind, "confirmed");
 });
 
-test("mergifyQueueState PR #1137 review: a command refusal is `refused`, not `left`", () => {
-  const m = (body: string): IssueComment => ({ id: 9, login: "mergify[bot]", body, association: "NONE", createdAt: "2026-01-01T00:00:00Z" });
-  assertEquals(mergifyQueueState([m("## Command not allowed\nnope")]).kind, "refused");
+test("mergifyQueueState PR #1137 review: a command refusal is membership-neutral, never `left`", () => {
+  const m = (body: string, id = 9, at = "2026-01-01T00:00:00Z"): IssueComment => ({ id, login: "mergify[bot]", body, association: "NONE", createdAt: at });
+  assertEquals(mergifyQueueState([m("## Command not allowed\nnope")]).kind, "unknown");
+  // A refusal of an unrelated command after a queue report does not mask the PR still being queued.
+  const queued = m("Entered the queue", 5, "2026-01-01T00:00:00Z");
+  assertEquals(mergifyQueueState([queued, m("> rebase\n\n## Command not allowed\nnope", 9, "2026-01-01T00:05:00Z")]).kind, "queued");
   assertEquals(mergifyQueueState([m("Left the queue · `ci` failed")]).kind, "left");
 });

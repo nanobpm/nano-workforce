@@ -5,8 +5,8 @@
 // retries, bounded by the process's `landedWaitTimeout` escalation.
 //
 //   • `mergify-queue` repos: post the cancel command (`@mergifyio dequeue`) and confirm from Mergify's
-//     own queue status (`mergifyQueueState` → `left`); a refused command
-//     (`refused`, e.g. "Command not allowed") is never a removal. The native `dequeuePullRequest` mutation cannot
+//     own queue status (`mergifyQueueState` → `left`); a refused command (e.g. "Command not
+//     allowed") is never a removal, and only a refusal of OUR dequeue suppresses a re-post. The native `dequeuePullRequest` mutation cannot
 //     withdraw a Mergify queue entry.
 //   • every other repo (native GitHub merge queue): `dequeuePullRequest`. An accepted dequeue is a
 //     confirmed removal; a REFUSED one (`false`) counts only when ground-truth membership reports the
@@ -16,7 +16,7 @@
 
 import type { IssueComment } from "./issuePrLink.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
-import { activeMergifyReports, isMergifyBot, mergifyQueueState } from "./mergifyEnqueue.ts";
+import { activeMergifyReports, classifyMergifyReply, echoedCommand, isCommandRefusal, isMergifyBot, mergifyQueueState } from "./mergifyEnqueue.ts";
 
 /** The Mergify command that cancels a queued PR. */
 export const MERGIFY_DEQUEUE_COMMAND = "@mergifyio dequeue";
@@ -51,16 +51,32 @@ export async function evictFromLandingQueue(deps: QueueEvictionDeps): Promise<Qu
     if (comments === null) return { kind: "pending", detail: "PR comments unreadable" };
     const state = mergifyQueueState(comments);
     if (state.kind === "left") return { kind: "removed", detail: `Mergify reports the PR left the queue (${state.detail})` };
-    // A REFUSED command (e.g. "Command not allowed") is not a removal: the PR may still be queued.
-    // Stay pending without re-posting (no comment spam); the landing-wait timeout escalates it.
-    if (state.kind === "refused") return { kind: "pending", detail: `Mergify refused the dequeue command (${state.detail})` };
-    // Post the cancel command at most once per Mergify status: an outstanding (unanswered) dequeue
-    // newer than Mergify's latest report is awaiting its reply — don't spam a duplicate.
-    const latestReport = Math.max(Number.NEGATIVE_INFINITY, ...activeMergifyReports(comments).map(lastTouched));
-    const outstanding = comments.some(
+    // Post the cancel command at most once per Mergify QUEUE status: an outstanding dequeue newer
+    // than Mergify's latest queue report is awaiting its reply — don't spam a duplicate. Command
+    // refusals are not queue reports (they may answer an unrelated command), so they don't count.
+    const reports = activeMergifyReports(comments);
+    const latestReport = Math.max(
+      Number.NEGATIVE_INFINITY,
+      ...reports.filter((c) => !isCommandRefusal(c.body)).map(lastTouched),
+    );
+    const dequeues = comments.filter(
       (c) => !isMergifyBot(c.login) && c.body.trim() === MERGIFY_DEQUEUE_COMMAND && lastTouched(c) > latestReport,
     );
-    if (outstanding) return { kind: "pending", detail: "awaiting Mergify's reply to the dequeue command" };
+    if (dequeues.length > 0) {
+      // A refusal correlated with THIS dequeue (newer than it, echoing `dequeue` or nothing) is not a
+      // removal: stay pending without re-posting; the landing-wait timeout escalates it. A refusal of
+      // any other command (e.g. a contributor's `@mergifyio rebase`) is ignored (PR #1137 review).
+      const firstDequeue = Math.min(...dequeues.map(lastTouched));
+      const refusal = reports.find(
+        (c) =>
+          isCommandRefusal(c.body) &&
+          classifyMergifyReply(c.body) === "rejected" &&
+          lastTouched(c) >= firstDequeue &&
+          (echoedCommand(c.body) === "" || /\bdequeue\b/i.test(echoedCommand(c.body))),
+      );
+      if (refusal) return { kind: "pending", detail: "Mergify refused the dequeue command" };
+      return { kind: "pending", detail: "awaiting Mergify's reply to the dequeue command" };
+    }
     const posted = await deps.postComment(MERGIFY_DEQUEUE_COMMAND);
     return { kind: "pending", detail: posted ? `posted "${MERGIFY_DEQUEUE_COMMAND}"` : "dequeue comment refused" };
   }
