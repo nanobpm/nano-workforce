@@ -1,3 +1,9 @@
+## [0.253.2](https://github.com/nanobpm/nano-workforce/compare/v0.253.1...v0.253.2) (2026-12-15)
+
+### Bug Fixes
+
+* **converge-gate:** honour nano-assessment accept on 'needs a closer look; N open issue' verdicts ([#1251](https://github.com/nanobpm/nano-workforce/issues/1251)) ([f9adcc2](https://github.com/nanobpm/nano-workforce/commit/f9adcc2e8669a7cb9ae88d2e85da85f8092a5ef8)), closes [#1205](https://github.com/nanobpm/nano-workforce/issues/1205)
+
 ## [0.253.1](https://github.com/nanobpm/nano-workforce/compare/v0.253.0...v0.253.1) (2026-12-15)
 
 ### Bug Fixes
