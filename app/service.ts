@@ -976,14 +976,33 @@ export function withOverlapLock<T>(repo: string, fn: () => Promise<T>): Promise<
   return withMergePolicyLock(`overlap:${repo}`, fn);
 }
 
+/** Whether a tracked peer can still land and so must be considered by a new enrollment's overlap
+ * pass (issue #1134). Non-terminal peers and mid-(re)enrollment peers are candidates; so is a
+ * TERMINAL (e.g. cancelled/abandoned) peer that still has an outstanding landing-queue entry
+ * (PR #1137 review): a cancel derives `abandoned` without withdrawing the queue entry, so the peer
+ * may still land and the newcomer must record its edge (released later by the shared liveness rule
+ * in {@link isOverlapEdgeMoot}). Only a merged peer, or a terminal one with no outstanding entry,
+ * is skipped. */
+export async function isOverlapCandidatePeer(
+  data: DataLayer,
+  peer: { pr_key: string; status: string; derived_status: string },
+  enrolling: ReadonlySet<string> = new Set(),
+): Promise<boolean> {
+  if (enrolling.has(peer.pr_key)) return true;
+  if (peer.status === "merged") return false;
+  if (!TERMINAL_STATUSES.includes(peer.derived_status)) return true;
+  return (await hasOutstandingQueueEntry(data, peer.pr_key)) !== null;
+}
+
 /** Run the overlap pass for a PR being enrolled (issue #1134). Best-effort: any failure is logged
  * and enrollment proceeds. */
 async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string) {
   try {
     const enrolling = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
-    const others = (await prsTracking(data).all())
-      .filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey)
-      .filter((p) => enrolling.has(p.pr_key) || (!TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged"))
+    const peers = (await prsTracking(data).all()).filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey);
+    const eligible = await Promise.all(peers.map((p) => isOverlapCandidatePeer(data, p, enrolling)));
+    const others = peers
+      .filter((_, i) => eligible[i])
       .map((p) => ({ prKey: p.pr_key, repo: p.repo, number: p.number, status: p.status, createdAt: p.created_at }));
     if (others.length === 0) return;
     const lane = await laneSerialisedPairs(data, parsed.prKey);

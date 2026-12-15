@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { renderOverlapSection } from "./prOverlap.ts";
-import { addOverlapDependency, NeedDependencyLocks, queuedFollowerBarrier, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
+import { addOverlapDependency, isOverlapCandidatePeer, NeedDependencyLocks, queuedFollowerBarrier, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 
@@ -200,5 +200,23 @@ test("PR #1137 review: an ESCALATED Mergify follower is released once Mergify re
   assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState, readComments: async () => [queued] }), "o/r#1");
   assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState, readComments: async () => null }), "o/r#1");
   assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState, readComments: async () => [queued, left] }), null);
+  db.close();
+});
+
+test("PR #1137 review: a CANCELLED peer whose queue entry is still outstanding stays an overlap candidate for a new enrollment", async () => {
+  const { data, db } = realDeps();
+  db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
+  const cancelled = { pr_key: "o/r#1", status: "queued", derived_status: "abandoned" };
+  // No ledger entry: a cancelled peer can never land — not a candidate.
+  assertEquals(await isOverlapCandidatePeer(data, cancelled), false);
+  // Enqueued, then cancelled without a confirmed withdrawal: it may still land — a candidate.
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','2026-12-15T00:00:00Z')`);
+  assertEquals(await isOverlapCandidatePeer(data, cancelled), true);
+  // Withdrawal confirmed: no longer a candidate.
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','dequeued','queue','','2026-12-15T00:01:00Z')`);
+  assertEquals(await isOverlapCandidatePeer(data, cancelled), false);
+  // Active and merged peers keep their existing treatment.
+  assertEquals(await isOverlapCandidatePeer(data, { pr_key: "o/r#3", status: "converging", derived_status: "converging" }), true);
+  assertEquals(await isOverlapCandidatePeer(data, { pr_key: "o/r#4", status: "merged", derived_status: "merged" }), false);
   db.close();
 });
