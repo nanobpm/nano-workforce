@@ -389,8 +389,9 @@ test("isOverlapEdgeMoot PR #1137 review: a cancelled/escalated leader still in i
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   const open = async () => ({ merged: false, state: "open" }) as any;
   const closed = async () => ({ merged: false, state: "closed" }) as any;
+  let comments: any[] = [];
   const check = (row: any, queued: boolean, fetchState = open) =>
-    isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState, fetchLeader: async () => row, queueOutstanding: async () => queued });
+    isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState, fetchLeader: async () => row, queueOutstanding: async () => queued, readComments: async () => comments });
   // Cancelled while queued: base status frozen at `queued`, derived `abandoned` — still blocks.
   assertEquals(await check({ status: "queued", derived_status: "abandoned" }, true), false);
   // Escalated / abandoned / untracked with an outstanding queue entry — still blocks.
@@ -400,6 +401,12 @@ test("isOverlapEdgeMoot PR #1137 review: a cancelled/escalated leader still in i
   assertEquals(await check({ status: "converged", merge_requested: 0 }, true), false);
   // GitHub reports it closed → the entry is gone, so the edge is moot.
   assertEquals(await check({ status: "queued", derived_status: "abandoned" }, true, closed), true);
+  // A confirmed native dequeue (`mergeQueueEntry === false`) is moot — same rule as the barrier.
+  assertEquals(await check({ status: "escalated" }, true, async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any), true);
+  // Mergify repo: its own newest status says the leader LEFT the queue → moot.
+  comments = [{ id: 1, login: "mergify[bot]", body: "### 🛑 Queue command cancelled", createdAt: "2026-12-05T07:00:00Z" }];
+  assertEquals(await check({ status: "escalated" }, true), true);
+  comments = [];
   // Withdrawal confirmed (ledger cleared) → the stopped leader is moot as before.
   assertEquals(await check({ status: "abandoned" }, false), true);
 });

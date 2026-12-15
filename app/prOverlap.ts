@@ -19,8 +19,10 @@
 //     never wedge the follower.
 import type { DataLayer } from "@nanobpm/urban";
 import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
+import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { deriveExclusions } from "./mergeExclusion.ts";
+import { mergifyQueueState } from "./mergifyEnqueue.ts";
 import { parsePr } from "./prParse.ts";
 
 /** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs). */
@@ -262,6 +264,7 @@ export async function isOverlapEdgeMoot(
   io: {
     fetchState?: typeof fetchPrState;
     fetchLeader?: (prKey: string) => Promise<OverlapLeaderRow | null>;
+    readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
     /** Whether the leader may still sit in its external landing queue (default: the `merges` ledger). */
     queueOutstanding?: (prKey: string) => Promise<boolean>;
   } = {},
@@ -286,14 +289,37 @@ export async function isOverlapEdgeMoot(
   // or the withdrawal is confirmed (which clears the ledger entry).
   const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
   if (leader?.status === "queued" || (await (io.queueOutstanding ?? ((k) => hasOutstandingQueueEntry(data, k)))(depKey))) {
-    const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
-    return classifyPrLiveness(st) === "closed";
+    return (await queueEntryLiveness(parsed.repo, parsed.number, token, io)) === "gone";
   }
   if (!leader) return true;
   if (leader.status === "abandoned" || leader.derived_status === "abandoned") return true;
   if (leader.status === "converged" && !leader.merge_requested) return true;
   const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
   return classifyPrLiveness(st) === "closed";
+}
+
+/** Whether a PR that may still sit in its external landing queue can still land — the ONE release
+ * rule shared by the overlap-edge waiver ({@link isOverlapEdgeMoot}) and the service's queued-follower
+ * barrier (PR #1137 review). `gone`: GitHub reports it closed, it is authoritatively absent from a
+ * native merge queue (`mergeQueueEntry === false`), or Mergify's own newest queue status says it
+ * `left` (a Mergify repo has no native queue, so `mergeQueueEntry` is never `false` there).
+ * `merged`: it landed. `live`: anything else — including unknown/unreadable state (fail closed). */
+export async function queueEntryLiveness(
+  repo: string,
+  number: number,
+  token: string,
+  io: {
+    fetchState?: typeof fetchPrState;
+    readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
+  } = {},
+): Promise<"gone" | "merged" | "live"> {
+  const st = await (io.fetchState ?? fetchPrState)(repo, number, token, { withMergeQueue: true });
+  const live = classifyPrLiveness(st);
+  if (live === "merged") return "merged";
+  if (live === "closed" || st?.mergeQueueEntry === false) return "gone";
+  const comments = await (io.readComments ?? listIssueComments)(repo, number, token).catch(() => null);
+  if (comments && mergifyQueueState(comments).kind === "left") return "gone";
+  return "live";
 }
 
 const defaultFetchLeader =

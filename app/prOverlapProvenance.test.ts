@@ -166,19 +166,39 @@ test("PR #1137 review: an ESCALATED follower with an unwithdrawn queue entry kee
   await unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies); // A(#1) waits on B(#2)
   const open = async () => ({ merged: false, state: "open" }) as any;
   const closed = async () => ({ merged: false, state: "closed" }) as any;
+  const noComments = async () => [];
+  const io = (fetchState: any) => ({ fetchState, readComments: noComments });
   // Escalated after a refused dequeue: still externally queued — B must not land.
-  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: open }), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(open)), "o/r#1");
   // Unknown liveness (no transport) fails closed.
-  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: async () => null }), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => null)), "o/r#1");
   // Authoritatively absent from the native merge queue (a human dequeued it) → released.
-  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any }), null);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any)), null);
   // GitHub reports A closed → its queue entry is gone.
-  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: closed }), null);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(closed)), null);
   // Confirmed withdrawal (a `dequeued` ledger row) lifts it without asking GitHub.
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','dequeued','queue','','t2')`);
-  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: open }), null);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(open)), null);
   // A re-enqueue re-asserts it.
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','t3')`);
-  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState: open }), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(open)), "o/r#1");
+  db.close();
+});
+
+test("PR #1137 review: an ESCALATED Mergify follower is released once Mergify reports it LEFT the queue", async () => {
+  const { data, db } = realDeps();
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','escalated'), ('o/r#2','waiting_deps')`);
+  db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','mergify-queue','','t1')`);
+  await unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies);
+  // Mergify repo: no native queue, so `mergeQueueEntry` is null (never `false`).
+  const fetchState = async () => ({ merged: false, state: "open", mergeQueueEntry: null }) as any;
+  const bot = (body: string, at: string) => ({ id: Date.parse(at), login: "mergify[bot]", body, createdAt: at }) as any;
+  const queued = bot("### ✅ Queued", "2026-12-05T06:00:00Z");
+  const left = bot("### 🛑 Queue command cancelled", "2026-12-05T07:00:00Z");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState, readComments: async () => [queued] }), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState, readComments: async () => null }), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", { fetchState, readComments: async () => [queued, left] }), null);
   db.close();
 });

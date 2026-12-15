@@ -124,6 +124,7 @@ import {
   isOverlapEdgeMoot,
   overlapEdgesClosingCycle,
   type PrOverlap,
+  queueEntryLiveness,
   readOverlapsByPr,
   recordOverlaps,
   refreshOverlapBodies,
@@ -3437,7 +3438,7 @@ export async function queuedFollowerBarrier(
   data: DataLayer,
   prKey: string,
   token = "",
-  io: { fetchState?: typeof fetchPrState } = {},
+  io: Parameters<typeof queueEntryLiveness>[3] = {},
 ): Promise<string | null> {
   for (const d of await deps(data).find({ depends_on_key: prKey })) {
     const status = (await prs(data).get(d.pr_key))?.status;
@@ -3446,11 +3447,9 @@ export async function queuedFollowerBarrier(
     if (!(await hasOutstandingQueueEntry(data, d.pr_key))) continue;
     // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
     // authoritative terminal state releases; unknown (no transport) fails closed.
+    // Shared release rule (closed / merged / off the native queue / Mergify reports `left`).
     const parsed = parsePr(d.pr_key);
-    const st = parsed ? await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token, { withMergeQueue: true }) : null;
-    const live = parsed ? classifyPrLiveness(st) : "closed";
-    // Terminal, or authoritatively absent from a native merge queue (e.g. a human dequeued it).
-    if (live === "closed" || live === "merged" || st?.mergeQueueEntry === false) continue;
+    if (!parsed || (await queueEntryLiveness(parsed.repo, parsed.number, token, io)) !== "live") continue;
     return d.pr_key;
   }
   return null;
