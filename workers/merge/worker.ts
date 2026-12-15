@@ -5,6 +5,8 @@
 //               via the bounded retry gate (no human, no remediation agent)
 //   • blocked — GitHub refused (conflict / failing gate / perms) → escalate to a human, who
 //               resolves it and replies to retry (the process re-arms and re-polls).
+//   • deps-pending — a recorded dependency has not merged yet (re-checked under the dependency
+//               lock at land time, issue #1134) → process re-parks at `wait-deps`
 // HOW it lands is governed by the target repo's published merge protocol (#43): a `mergify-queue`
 // repo (e.g. nanobpm/nano-bpm, auto-merge OFF) is landed by posting `@mergifyio queue` and
 // waiting for the queue, NOT a direct `gh pr merge` — which that repo refuses. The actual gh/API
@@ -66,7 +68,14 @@ function parseCommentId(detail: string | null): number | null {
 }
 
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
-import { abandonClosedPr, ensurePr, MERGE_ADMIN, MERGE_METHOD } from "../../app/service.ts";
+import {
+  abandonClosedPr,
+  ensurePr,
+  firstPendingDependency,
+  MERGE_ADMIN,
+  MERGE_METHOD,
+  withDependencyLock,
+} from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -74,7 +83,7 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
-  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings";
+  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending";
   /** On `retry`: true when the pass only waited out GitHub's advertised retry deadline (no merge
    * attempt was made), so the model does NOT charge it to the merge-attempt budget. */
   mergeCooldown?: boolean;
@@ -435,354 +444,368 @@ export function makeHandler(deps: {
     };
   }
 
-  // Load the repo protocol for every worker invocation. A retry after fix-ci/rebase is a fresh
-  // landing attempt, so land-method decisions must not be latched across earlier heads.
-  const protocol = await loadMergeProtocol(repo, token).catch(() => null);
-  const method = protocol?.land.method ?? "gh-merge";
+  // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap
+  // detected when a sibling enrolled, an agent-discovered prerequisite) must still hold this PR back.
+  // The check and the land run under the PR's dependency lock — the same lock every edge writer
+  // (`addOverlapDependency`, `unionDependencies`) takes — so no edge can be added between the check
+  // and the merge decision. A pending dependency parks the PR back at `wait-deps` (bounded by its
+  // escalating timer), never lands it.
+  return await withDependencyLock(prKey, async (): Promise<Out> => {
+    const pendingDep = await firstPendingDependency(app.data, prKey, token);
+    if (pendingDep !== null) {
+      await app.data.table("pull_requests", "pr_key").update(prKey, { status: "waiting_deps", updated_at: now });
+      app.log("info", `merge: ${prKey} still waits on ${pendingDep} — re-parking at wait-deps`, { prKey, pendingDep });
+      return { mergeStatus: "deps-pending" };
+    }
+    // Load the repo protocol for every worker invocation. A retry after fix-ci/rebase is a fresh
+    // landing attempt, so land-method decisions must not be latched across earlier heads.
+    const protocol = await loadMergeProtocol(repo, token).catch(() => null);
+    const method = protocol?.land.method ?? "gh-merge";
 
-  let outcome: "merged" | "queued" | "blocked" | "retry";
-  let cooldown = false;
-  let detail: string;
-  let auditMethod: string;
+    let outcome: "merged" | "queued" | "blocked" | "retry";
+    let cooldown = false;
+    let detail: string;
+    let auditMethod: string;
 
-  if (method === "mergify-queue") {
-    // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
-    // watch (service.ts block 3) then advances the process when the queue merges it.
-    const comment = protocol?.land.comment ?? "@mergifyio queue";
-    // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
-    // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
-    // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
-    const headNow = await readHeadSha(repo, prNumber).catch(() => null);
-    if (priorUnreadable) {
-      outcome = "retry";
-      detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
-    } else if (headNow === null || headNow.trim() !== verifiedHead) {
-      outcome = "retry";
-      detail =
-        headNow === null
-          ? `head could not be re-read after the review backstop; re-verifying before enqueue`
-          : `head moved from ${verifiedHead} to ${headNow} after the review backstop; re-verifying before enqueue`;
-    } else {
-      // Idempotent per head SHA (issue #1165): an enqueue already posted AND confirmed for THIS head
-      // is not re-posted (a duplicate command would re-trigger Mergify for nothing).
-      const priorEnqueue = [...prior]
-        .filter(
-          (r) =>
-            // `enqueue-posted` is written BEFORE confirmation (so an attempt whose reply arrived only
-            // after the confirm bound is still reconciled) and is the ONLY row carrying the posted
-            // command's comment id + exact post time — the reply anchor. A later `queued` row would
-            // drop the id and fall back to text anchoring a later duplicate command could hijack.
-            String(r.outcome ?? "") === "enqueue-posted" &&
-            String(r.method ?? "") === "queue-comment" &&
-            // Only a row that actually POSTED the command anchors the reply window: an
-            // `already enqueued` replay row carries a later `at` that would exclude the original
-            // acknowledgement and trigger a duplicate post on the next invocation.
-            !String(r.detail ?? "").startsWith("already enqueued") &&
-            parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
-        )
-        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
-      const clock = deps.enqueueConfirm?.now ?? Date.now;
-      // ONE absolute deadline for the whole post phase (lookups, attempts, backoffs, probes), leaving
-      // room for the confirmation wait inside the 600 s job timeout — never a fresh budget per probe.
-      const postPhaseDeadline = clock() + ENQUEUE_POST_PHASE_BUDGET_MS;
-      // The newest deferral for this head that carries GitHub's retry deadline (persisted across invocations).
-      const pendingRetryAt = [...prior]
-        .filter(
-          (r) =>
-            String(r.outcome ?? "") === "enqueue-abandoned" &&
-            String(r.method ?? "") === "queue-comment" &&
-            parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
-        )
-        .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
-        .map((r) => parseRetryAt(typeof r.detail === "string" ? r.detail : null))[0] ?? null;
-      const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
-      const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
-      // The preliminary reply lookup is paginated and can be slow: bound it by what is left of the
-      // prior command's confirm window (or one full bound once that has elapsed), so a redelivery
-      // can never stretch past the confirmation bound or the job lease. A timed-out lookup is
-      // treated as unreadable → retry without re-posting (fail closed).
-      const windowLeft = Number.isFinite(priorAt) ? priorAt + confirmBoundMs - clock() : 0;
-      // Read the comments before EVERY prospective enqueue (review #1220): a maintainer may already
-      // have queued the PR with no local audit row, and Mergify's status comment then says so.
-      const priorComments = await boundedRead(
-        () => readComments(repo, prNumber),
-        priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs,
-      );
-      const priorAnchorId = parseCommentId(
-        typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
-      );
-      const priorVerdict =
-        priorEnqueue !== undefined && priorComments !== null
-          ? classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? ""), comment, priorAnchorId).kind
-          : null;
-      const alreadyQueued = priorVerdict === "confirmed";
-      // Crash redelivery: a same-head command was posted (or write-ahead recorded) recently and
-      // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
-      // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
-      // still-unanswered command treated as lost and re-posted.
-      const priorAckPending =
-        priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
-      // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
-      // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-      const headAfterLookup = await readHeadSha(repo, prNumber).catch(() => null);
-      // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
-      // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
-      // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
-      // With no prior same-head row there is no enqueue time to scope to: only a CURRENT `queued`
-      // status counts then (a `merged` report on an open PR is a stale leftover).
-      // Only reports already visible at lookup time count (a snapshot can't hold a later reply).
-      const lookupAt = clock();
-      const unscoped =
-        priorEnqueue === undefined && priorComments !== null
-          ? mergifyQueueState(
-              priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
-            )
-          : null;
-      const queueStateNow: MergifyQueueState =
-        priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
-          ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
-          : unscoped !== null && unscoped.kind === "queued"
-          ? unscoped
-          : { kind: "unknown" };
-      if (priorComments === null) {
-        // The comment lookup is unreadable: never post blind — a prior same-head command may be
-        // awaiting its reply, or a maintainer may already have queued the PR (review #1220).
+    if (method === "mergify-queue") {
+      // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
+      // watch (service.ts block 3) then advances the process when the queue merges it.
+      const comment = protocol?.land.comment ?? "@mergifyio queue";
+      // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
+      // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
+      // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
+      const headNow = await readHeadSha(repo, prNumber).catch(() => null);
+      if (priorUnreadable) {
+        outcome = "retry";
+        detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
+      } else if (headNow === null || headNow.trim() !== verifiedHead) {
         outcome = "retry";
         detail =
-          priorEnqueue !== undefined
-            ? `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`
-            : `could not read the PR comments to check Mergify's queue status; retrying without posting`;
-      } else if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
-        outcome = "retry";
-        detail =
-          headAfterLookup === null
-            ? `head could not be re-read after the enqueue lookup; re-verifying before enqueue`
-            : `head moved from ${verifiedHead} to ${headAfterLookup} during the enqueue lookup; re-verifying before enqueue`;
-      } else if (alreadyQueued) {
-        outcome = "queued";
-        detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
-      } else if (priorAckPending) {
-        const v = await awaitMergifyEnqueue({
-          readComments: () => readComments(repo, prNumber),
-          postedAt: String(priorEnqueue?.at ?? ""),
-          command: comment,
-          commandId: priorAnchorId,
-          ...deps.enqueueConfirm,
-          // Replay waits only for what is LEFT of the original command's confirm bound, never a
-          // fresh full window: the deadline is anchored to the prior post, so a redelivery cannot
-          // stretch the confirmation (or the job lease) past the advertised bound.
-          timeoutMs: Math.max(0, priorAt + confirmBoundMs - clock()),
-        });
-        if (v.kind === "confirmed") {
-          outcome = "queued";
-          detail = `already enqueued for this head (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-        } else {
-          outcome = "blocked";
-          detail =
-            v.kind === "rejected"
-              ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-              : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
-        }
-      } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
-        // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
-        // #1216): Mergify answers it "ignored because it is already running", which is noise at
-        // best. Its current status comment is authoritative — park on the landing wait.
-        outcome = "queued";
-        detail = `already in the Mergify queue (${queueStateNow.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-      } else if (pendingRetryAt !== null && pendingRetryAt > clock()) {
-        // GitHub advertised a retry deadline on an earlier invocation: never post before it.
-        outcome = "retry";
-        cooldown = true;
-        detail = `GitHub asked to retry the enqueue comment after ${new Date(pendingRetryAt).toISOString()}; deferring`;
+          headNow === null
+            ? `head could not be re-read after the review backstop; re-verifying before enqueue`
+            : `head moved from ${verifiedHead} to ${headNow} after the review backstop; re-verifying before enqueue`;
       } else {
-        const postedAt = new Date().toISOString();
-        const enqueueRow = (idPart: string) => ({
-          pr_key: prKey,
-          outcome: "enqueue-posted",
-          method: "queue-comment",
-          detail: `posted "${comment}"${idPart} ${reviewHeadToken(verifiedHead ?? "")}`,
-          at: postedAt,
-        });
-        // Persist the attempt BEFORE posting (write-ahead): if the post succeeds but a later write
-        // fails or the worker dies, a retry still finds this row and reconciles Mergify's reply
-        // (text-anchored from `postedAt`) instead of posting a duplicate queue command.
-        const enqueueRowId = await app.data.table("merges", "id").insert(enqueueRow(""));
-        // The reservation write can be slow: re-read the head AFTER it and immediately before the
-        // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
-        // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
-        const headBeforePost = await boundedRead(
-          () => readHeadSha(repo, prNumber),
-          Math.min(confirmBoundMs, postPhaseDeadline - clock()),
-        ).catch(() => null);
-        if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
-          await app.data
-            .table("merges", "id")
-            .update(Number(enqueueRowId), {
-              outcome: "enqueue-abandoned",
-              detail: `not posted: head ${headBeforePost === null ? "unreadable" : `moved to ${headBeforePost}`} after reserving "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
-            })
-            .catch(() => undefined);
+        // Idempotent per head SHA (issue #1165): an enqueue already posted AND confirmed for THIS head
+        // is not re-posted (a duplicate command would re-trigger Mergify for nothing).
+        const priorEnqueue = [...prior]
+          .filter(
+            (r) =>
+              // `enqueue-posted` is written BEFORE confirmation (so an attempt whose reply arrived only
+              // after the confirm bound is still reconciled) and is the ONLY row carrying the posted
+              // command's comment id + exact post time — the reply anchor. A later `queued` row would
+              // drop the id and fall back to text anchoring a later duplicate command could hijack.
+              String(r.outcome ?? "") === "enqueue-posted" &&
+              String(r.method ?? "") === "queue-comment" &&
+              // Only a row that actually POSTED the command anchors the reply window: an
+              // `already enqueued` replay row carries a later `at` that would exclude the original
+              // acknowledgement and trigger a duplicate post on the next invocation.
+              !String(r.detail ?? "").startsWith("already enqueued") &&
+              parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
+          )
+          .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))[0];
+        const clock = deps.enqueueConfirm?.now ?? Date.now;
+        // ONE absolute deadline for the whole post phase (lookups, attempts, backoffs, probes), leaving
+        // room for the confirmation wait inside the 600 s job timeout — never a fresh budget per probe.
+        const postPhaseDeadline = clock() + ENQUEUE_POST_PHASE_BUDGET_MS;
+        // The newest deferral for this head that carries GitHub's retry deadline (persisted across invocations).
+        const pendingRetryAt = [...prior]
+          .filter(
+            (r) =>
+              String(r.outcome ?? "") === "enqueue-abandoned" &&
+              String(r.method ?? "") === "queue-comment" &&
+              parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
+          )
+          .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0))
+          .map((r) => parseRetryAt(typeof r.detail === "string" ? r.detail : null))[0] ?? null;
+        const confirmBoundMs = deps.enqueueConfirm?.timeoutMs ?? MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS;
+        const priorAt = Date.parse(String(priorEnqueue?.at ?? ""));
+        // The preliminary reply lookup is paginated and can be slow: bound it by what is left of the
+        // prior command's confirm window (or one full bound once that has elapsed), so a redelivery
+        // can never stretch past the confirmation bound or the job lease. A timed-out lookup is
+        // treated as unreadable → retry without re-posting (fail closed).
+        const windowLeft = Number.isFinite(priorAt) ? priorAt + confirmBoundMs - clock() : 0;
+        // Read the comments before EVERY prospective enqueue (review #1220): a maintainer may already
+        // have queued the PR with no local audit row, and Mergify's status comment then says so.
+        const priorComments = await boundedRead(
+          () => readComments(repo, prNumber),
+          priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs,
+        );
+        const priorAnchorId = parseCommentId(
+          typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
+        );
+        const priorVerdict =
+          priorEnqueue !== undefined && priorComments !== null
+            ? classifyMergifyEnqueue(priorComments, String(priorEnqueue.at ?? ""), comment, priorAnchorId).kind
+            : null;
+        const alreadyQueued = priorVerdict === "confirmed";
+        // Crash redelivery: a same-head command was posted (or write-ahead recorded) recently and
+        // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
+        // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
+        // still-unanswered command treated as lost and re-posted.
+        const priorAckPending =
+          priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
+        // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
+        // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
+        const headAfterLookup = await readHeadSha(repo, prNumber).catch(() => null);
+        // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
+        // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
+        // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
+        // With no prior same-head row there is no enqueue time to scope to: only a CURRENT `queued`
+        // status counts then (a `merged` report on an open PR is a stale leftover).
+        // Only reports already visible at lookup time count (a snapshot can't hold a later reply).
+        const lookupAt = clock();
+        const unscoped =
+          priorEnqueue === undefined && priorComments !== null
+            ? mergifyQueueState(
+                priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
+              )
+            : null;
+        const queueStateNow: MergifyQueueState =
+          priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
+            ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
+            : unscoped !== null && unscoped.kind === "queued"
+            ? unscoped
+            : { kind: "unknown" };
+        if (priorComments === null) {
+          // The comment lookup is unreadable: never post blind — a prior same-head command may be
+          // awaiting its reply, or a maintainer may already have queued the PR (review #1220).
           outcome = "retry";
           detail =
-            headBeforePost === null
-              ? `head could not be re-read before posting the enqueue command; re-verifying before enqueue`
-              : `head moved from ${verifiedHead} to ${headBeforePost} before posting the enqueue command; re-verifying before enqueue`;
-        } else {
-          // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
-          // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
-          const postOutcome = await postEnqueueCommentWithRetry({
-            post: () => enqueueViaComment(repo, prNumber, token, comment),
-            // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
-            // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
-            findPosted: async () =>
-              findPostedCommand(
-                await boundedRead(
-                  () => readComments(repo, prNumber),
-                  Math.min(confirmBoundMs, postPhaseDeadline - clock()),
-                ),
-                comment,
-                postedAt,
-              ),
-            remainingMs: () => postPhaseDeadline - clock(),
-            // A retry can come minutes later: re-check the head before each one so a push during the
-            // backoff never gets a queue command for an unreviewed head.
-            beforeRetry: async () => {
-              const h = await readHeadSha(repo, prNumber).catch(() => null);
-              if (h === null) return "head could not be re-read before retrying the enqueue command";
-              return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
-            },
-            ...deps.enqueueRetry,
+            priorEnqueue !== undefined
+              ? `could not read Mergify's reply to the prior enqueue for this head; retrying without re-posting`
+              : `could not read the PR comments to check Mergify's queue status; retrying without posting`;
+        } else if (headAfterLookup === null || headAfterLookup.trim() !== verifiedHead) {
+          outcome = "retry";
+          detail =
+            headAfterLookup === null
+              ? `head could not be re-read after the enqueue lookup; re-verifying before enqueue`
+              : `head moved from ${verifiedHead} to ${headAfterLookup} during the enqueue lookup; re-verifying before enqueue`;
+        } else if (alreadyQueued) {
+          outcome = "queued";
+          detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
+        } else if (priorAckPending) {
+          const v = await awaitMergifyEnqueue({
+            readComments: () => readComments(repo, prNumber),
+            postedAt: String(priorEnqueue?.at ?? ""),
+            command: comment,
+            commandId: priorAnchorId,
+            ...deps.enqueueConfirm,
+            // Replay waits only for what is LEFT of the original command's confirm bound, never a
+            // fresh full window: the deadline is anchored to the prior post, so a redelivery cannot
+            // stretch the confirmation (or the job lease) past the advertised bound.
+            timeoutMs: Math.max(0, priorAt + confirmBoundMs - clock()),
           });
-          const posted = postOutcome.ok ? { id: postOutcome.id, at: postOutcome.postedAt } : null;
-          const ok = posted !== null;
-          if (!postOutcome.ok) {
-            console.warn(
-              `[pr.merge] enqueue comment post failed for ${prKey} (process ${String(job.processInstanceKey ?? "?")}, attempts=${postOutcome.attempts}): ${postOutcome.reason}`,
-            );
+          if (v.kind === "confirmed") {
+            outcome = "queued";
+            detail = `already enqueued for this head (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+          } else {
+            outcome = "blocked";
+            detail =
+              v.kind === "rejected"
+                ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
+                : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
           }
-          if (posted !== null && posted.id !== null) {
-            // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
-            // non-fatal — the row still anchors the reply by text from `postedAt`.
-            await app.data
-              .table("merges", "id")
-              .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail, at: posted.at })
-              .catch(() => undefined);
-          }
-          if (!postOutcome.ok && "deferred" in postOutcome) {
-            // Not a known failure: defer to a later pass. An UNCERTAIN post keeps its write-ahead row
-            // (`enqueue-posted`) as the anchor so reconciliation finds it instead of a blind repost.
-            if (!postOutcome.uncertain) {
-              await app.data
-                .table("merges", "id")
-                .update(Number(enqueueRowId), {
-                  outcome: "enqueue-abandoned",
-                  detail: `not retried yet: ${postOutcome.reason}${retryAtToken(postOutcome.retryAt)} ${reviewHeadToken(verifiedHead ?? "")}`,
-                })
-                .catch(() => undefined);
-            }
-            outcome = "retry";
-            // This pass made a real post attempt (every helper deferral follows >= 1 attempt), so it is
-            // charged to the merge-retry budget even when GitHub advertised a retry deadline: a
-            // repeatedly rate-limited post must still escalate. Only the no-attempt pendingRetryAt
-            // gate above is a free cooldown.
-            cooldown = false;
-            detail = `${postOutcome.reason}; re-verifying before enqueue`;
-          } else if (!postOutcome.ok && postOutcome.aborted === true) {
+        } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
+          // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
+          // #1216): Mergify answers it "ignored because it is already running", which is noise at
+          // best. Its current status comment is authoritative — park on the landing wait.
+          outcome = "queued";
+          detail = `already in the Mergify queue (${queueStateNow.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+        } else if (pendingRetryAt !== null && pendingRetryAt > clock()) {
+          // GitHub advertised a retry deadline on an earlier invocation: never post before it.
+          outcome = "retry";
+          cooldown = true;
+          detail = `GitHub asked to retry the enqueue comment after ${new Date(pendingRetryAt).toISOString()}; deferring`;
+        } else {
+          const postedAt = new Date().toISOString();
+          const enqueueRow = (idPart: string) => ({
+            pr_key: prKey,
+            outcome: "enqueue-posted",
+            method: "queue-comment",
+            detail: `posted "${comment}"${idPart} ${reviewHeadToken(verifiedHead ?? "")}`,
+            at: postedAt,
+          });
+          // Persist the attempt BEFORE posting (write-ahead): if the post succeeds but a later write
+          // fails or the worker dies, a retry still finds this row and reconciles Mergify's reply
+          // (text-anchored from `postedAt`) instead of posting a duplicate queue command.
+          const enqueueRowId = await app.data.table("merges", "id").insert(enqueueRow(""));
+          // The reservation write can be slow: re-read the head AFTER it and immediately before the
+          // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
+          // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
+          const headBeforePost = await boundedRead(
+            () => readHeadSha(repo, prNumber),
+            Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+          ).catch(() => null);
+          if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
             await app.data
               .table("merges", "id")
               .update(Number(enqueueRowId), {
                 outcome: "enqueue-abandoned",
-                detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
+                detail: `not posted: head ${headBeforePost === null ? "unreadable" : `moved to ${headBeforePost}`} after reserving "${comment}" ${reviewHeadToken(verifiedHead ?? "")}`,
               })
               .catch(() => undefined);
             outcome = "retry";
-            detail = `${postOutcome.reason}; re-verifying before enqueue`;
-          } else if (!ok) {
-            const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
-            // Correct the write-ahead row: the command was never posted, so it must neither audit as
-            // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
-            await app.data
-              .table("merges", "id")
-              .update(Number(enqueueRowId), {
-                outcome: "enqueue-failed",
-                detail: `post failed: "${comment}" — ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`,
-              })
-              .catch(() => undefined);
-            outcome = "blocked";
-            detail = `failed to post enqueue comment "${comment}": ${failReason}`;
+            detail =
+              headBeforePost === null
+                ? `head could not be re-read before posting the enqueue command; re-verifying before enqueue`
+                : `head moved from ${verifiedHead} to ${headBeforePost} before posting the enqueue command; re-verifying before enqueue`;
           } else {
-            // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
-            // with the specific reason now rather than after the 1 h landing timeout.
-            const v = await awaitMergifyEnqueue({
-              readComments: () => readComments(repo, prNumber),
-              // Anchor on when THIS command landed, not the reservation: a status comment edited
-              // during the backoff must not confirm/reject a command Mergify has not answered yet.
-              postedAt: posted.at,
-              command: comment,
-              commandId: posted.id,
-              ...deps.enqueueConfirm,
+            // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
+            // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
+            const postOutcome = await postEnqueueCommentWithRetry({
+              post: () => enqueueViaComment(repo, prNumber, token, comment),
+              // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
+              // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
+              findPosted: async () =>
+                findPostedCommand(
+                  await boundedRead(
+                    () => readComments(repo, prNumber),
+                    Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+                  ),
+                  comment,
+                  postedAt,
+                ),
+              remainingMs: () => postPhaseDeadline - clock(),
+              // A retry can come minutes later: re-check the head before each one so a push during the
+              // backoff never gets a queue command for an unreviewed head.
+              beforeRetry: async () => {
+                const h = await readHeadSha(repo, prNumber).catch(() => null);
+                if (h === null) return "head could not be re-read before retrying the enqueue command";
+                return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+              },
+              ...deps.enqueueRetry,
             });
-            if (v.kind === "confirmed") {
-              outcome = "queued";
-              detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-            } else {
+            const posted = postOutcome.ok ? { id: postOutcome.id, at: postOutcome.postedAt } : null;
+            const ok = posted !== null;
+            if (!postOutcome.ok) {
+              console.warn(
+                `[pr.merge] enqueue comment post failed for ${prKey} (process ${String(job.processInstanceKey ?? "?")}, attempts=${postOutcome.attempts}): ${postOutcome.reason}`,
+              );
+            }
+            if (posted !== null && posted.id !== null) {
+              // Upgrade the write-ahead row's anchor with the posted comment's own id; a failure here is
+              // non-fatal — the row still anchors the reply by text from `postedAt`.
+              await app.data
+                .table("merges", "id")
+                .update(Number(enqueueRowId), { detail: enqueueRow(` comment-id=${posted.id}`).detail, at: posted.at })
+                .catch(() => undefined);
+            }
+            if (!postOutcome.ok && "deferred" in postOutcome) {
+              // Not a known failure: defer to a later pass. An UNCERTAIN post keeps its write-ahead row
+              // (`enqueue-posted`) as the anchor so reconciliation finds it instead of a blind repost.
+              if (!postOutcome.uncertain) {
+                await app.data
+                  .table("merges", "id")
+                  .update(Number(enqueueRowId), {
+                    outcome: "enqueue-abandoned",
+                    detail: `not retried yet: ${postOutcome.reason}${retryAtToken(postOutcome.retryAt)} ${reviewHeadToken(verifiedHead ?? "")}`,
+                  })
+                  .catch(() => undefined);
+              }
+              outcome = "retry";
+              // This pass made a real post attempt (every helper deferral follows >= 1 attempt), so it is
+              // charged to the merge-retry budget even when GitHub advertised a retry deadline: a
+              // repeatedly rate-limited post must still escalate. Only the no-attempt pendingRetryAt
+              // gate above is a free cooldown.
+              cooldown = false;
+              detail = `${postOutcome.reason}; re-verifying before enqueue`;
+            } else if (!postOutcome.ok && postOutcome.aborted === true) {
+              await app.data
+                .table("merges", "id")
+                .update(Number(enqueueRowId), {
+                  outcome: "enqueue-abandoned",
+                  detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
+                })
+                .catch(() => undefined);
+              outcome = "retry";
+              detail = `${postOutcome.reason}; re-verifying before enqueue`;
+            } else if (!ok) {
+              const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
+              // Correct the write-ahead row: the command was never posted, so it must neither audit as
+              // `posted` nor anchor a later prior-enqueue lookup (which only reads `enqueue-posted`).
+              await app.data
+                .table("merges", "id")
+                .update(Number(enqueueRowId), {
+                  outcome: "enqueue-failed",
+                  detail: `post failed: "${comment}" — ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`,
+                })
+                .catch(() => undefined);
               outcome = "blocked";
-              detail =
-                v.kind === "rejected"
-                  ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                  : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+              detail = `failed to post enqueue comment "${comment}": ${failReason}`;
+            } else {
+              // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
+              // with the specific reason now rather than after the 1 h landing timeout.
+              const v = await awaitMergifyEnqueue({
+                readComments: () => readComments(repo, prNumber),
+                // Anchor on when THIS command landed, not the reservation: a status comment edited
+                // during the backoff must not confirm/reject a command Mergify has not answered yet.
+                postedAt: posted.at,
+                command: comment,
+                commandId: posted.id,
+                ...deps.enqueueConfirm,
+              });
+              if (v.kind === "confirmed") {
+                outcome = "queued";
+                detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+              } else {
+                outcome = "blocked";
+                detail =
+                  v.kind === "rejected"
+                    ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
+                    : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+              }
             }
           }
         }
       }
+      auditMethod = "queue-comment";
+    } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {
+      // The repo requires a human to click Merge (`land.method=ui`); Merlin can't. This is the
+      // only decision-required land method — escalate rather than pretend.
+      outcome = "blocked";
+      detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
+      auditMethod = "ui";
+    } else {
+      const admin = method === "admin" || MERGE_ADMIN;
+      const res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      // No usable transport → treat as a block so a human is asked to configure/merge, rather than
+      // silently completing the process without landing the PR.
+      outcome = res?.outcome ?? "blocked";
+      detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
+      auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
     }
-    auditMethod = "queue-comment";
-  } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {
-    // The repo requires a human to click Merge (`land.method=ui`); Merlin can't. This is the
-    // only decision-required land method — escalate rather than pretend.
-    outcome = "blocked";
-    detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
-    auditMethod = "ui";
-  } else {
-    const admin = method === "admin" || MERGE_ADMIN;
-    const res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
-    // No usable transport → treat as a block so a human is asked to configure/merge, rather than
-    // silently completing the process without landing the PR.
-    outcome = res?.outcome ?? "blocked";
-    detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
-    auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
-  }
 
-  const auditRow = { pr_key: prKey, method: auditMethod, detail, at: now };
-  if (outcome === "merged") await recordMergedOnce(app.data, auditRow);
-  else await app.data.table("merges", "id").insert({ ...auditRow, outcome });
+    const auditRow = { pr_key: prKey, method: auditMethod, detail, at: now };
+    if (outcome === "merged") await recordMergedOnce(app.data, auditRow);
+    else await app.data.table("merges", "id").insert({ ...auditRow, outcome });
 
-  // Exhaustive dispatch on the land outcome. Modelled as a tagged value so
-  // `matchTags` forces a handler for every case — adding a new outcome to the
-  // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
-  // than silently falling through to the "blocked" branch.
-  const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
-  return await matchTags(tag(outcome, { detail }), {
-    queued: async () => {
-      await app.data.table("pull_requests", "pr_key").update(prKey, {
-        status: "queued",
-        updated_at: now,
-      });
-      return { mergeStatus: "queued" };
-    },
-    merged: async () => ({ mergeStatus: "merged" }),
-    // retry → a transient base/head-moved race (GitHub told us to re-attempt). Re-enter the merge
-    // loop on the settled base via the model's bounded retry gate — NO human escalation, NO
-    // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
-    retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
-    // blocked → hand the escalation machinery a concrete question.
-    blocked: async (o) => ({
-      mergeStatus: "blocked",
-      status: "blocked",
-      question:
-        `Automated merge was blocked: ${o.detail}. ` +
-        `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
-    }),
+    // Exhaustive dispatch on the land outcome. Modelled as a tagged value so
+    // `matchTags` forces a handler for every case — adding a new outcome to the
+    // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
+    // than silently falling through to the "blocked" branch.
+    const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
+    return await matchTags(tag(outcome, { detail }), {
+      queued: async () => {
+        await app.data.table("pull_requests", "pr_key").update(prKey, {
+          status: "queued",
+          updated_at: now,
+        });
+        return { mergeStatus: "queued" };
+      },
+      merged: async () => ({ mergeStatus: "merged" }),
+      // retry → a transient base/head-moved race (GitHub told us to re-attempt). Re-enter the merge
+      // loop on the settled base via the model's bounded retry gate — NO human escalation, NO
+      // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
+      retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
+      // blocked → hand the escalation machinery a concrete question.
+      blocked: async (o) => ({
+        mergeStatus: "blocked",
+        status: "blocked",
+        question:
+          `Automated merge was blocked: ${o.detail}. ` +
+          `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
+      }),
+    });
   });
   };
   return handler;

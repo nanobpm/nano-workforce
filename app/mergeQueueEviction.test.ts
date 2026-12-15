@@ -231,3 +231,21 @@ test("#703: a native queue with a present PR but no entry reads a genuine evicti
   );
   assertEquals(membership, false);
 });
+
+test("PR #1137 review: a DIRTY eviction with the entry still enrolled publishes merge-evicted but records no confirmed dequeue", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100)];
+  await withGithub({ mergeableState: "dirty", hasQueue: true, enrolled: true }, () => pollMerges(data, engine, "tok"));
+  assertEquals(messages.length, 1);
+  assertEquals(messages[0].name, "merge-evicted");
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 0);
+});
+
+test("PR #1137 review: an authoritative queue drop records the confirmed dequeue", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100)];
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false }, () => pollMerges(data, engine, "tok"));
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 1);
+});

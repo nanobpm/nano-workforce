@@ -110,6 +110,28 @@ export type MergifyQueueState =
   | { kind: "left"; detail: string }
   | { kind: "unknown" };
 
+// A command-result headline that REJECTS the command itself (PR #1137 review) — distinct from a queue
+// status reporting the PR left the queue. Only consulted when no structured queue `"state"` exists.
+const COMMAND_REFUSED = /not allowed|\berror\b|forbidden|not permitted|insufficient permission/i;
+
+/** Pure: a rejected Mergify reply that refuses a COMMAND rather than reporting a queue departure. */
+export function isCommandRefusal(body: string): boolean {
+  if (/"state"\s*:\s*"[^"]*"/i.test(body)) return false;
+  const headline = headlineOf(body);
+  return COMMAND_REFUSED.test(headline) && !/left the queue|has been dequeued/i.test(headline);
+}
+
+/** Pure: the command a Mergify reply echoes (its `>`-quoted lines, e.g. "> dequeue"), or "" when it
+ * echoes none. */
+export function echoedCommand(body: string): string {
+  return body
+    .split("\n")
+    .filter((l) => /^\s*>/.test(l))
+    .map((l) => l.replace(/^\s*>\s*/, "").replace(/`/g, "").trim())
+    .join(" ")
+    .trim();
+}
+
 /** Pure (issue #1216): the PR's CURRENT Mergify queue state, read from the body of Mergify's most
  * recently created-or-edited decisive comment. Mergify edits its queue status comment in place
  * ("Entered the queue" → "✅ Merged into main" / "Left the queue · X failed"), so the newest
@@ -128,6 +150,10 @@ export function mergifyQueueState(comments: readonly IssueComment[], since?: str
     const v = classifyMergifyReply(c.body);
     if (v === null) continue;
     const detail = excerpt(c.body);
+    // A REFUSED command (e.g. "Command not allowed") says nothing about queue membership — and may
+    // answer ANY command, e.g. a contributor's `@mergifyio rebase` (PR #1137 review) — so it never
+    // masks the newest real queue status: skip it.
+    if (v === "rejected" && isCommandRefusal(c.body)) continue;
     if (v === "rejected") return { kind: "left", detail };
     return isMergedReply(c.body) ? { kind: "merged", detail } : { kind: "queued", detail };
   }

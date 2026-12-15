@@ -71,3 +71,60 @@ export async function recordUnlessRepeat(data: DataLayer, row: MergeAuditRow): P
   await merges.insert({ ...row });
   return true;
 }
+
+/** Audit outcome recorded when a queued PR is CONFIRMED out of its landing queue (dequeued or
+ * evicted) — the ledger counterpart of the merge worker's `queued` row. */
+export const DEQUEUED_OUTCOME = "dequeued";
+
+/** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review). */
+export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string): Promise<void> {
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
+}
+
+/** Pure: the external landing-queue entry an audit trail leaves OUTSTANDING, or null. The newest
+ * `queued` row — or `enqueue-posted` write-ahead row (a Mergify command whose confirmation timed out
+ * can still enqueue the PR; PR #1137 review) — not followed by a confirmed `dequeued` or a `merged`
+ * row. Unlike the row's `status`, this survives an escalation / cancel that changes `status` without
+ * withdrawing the PR from its queue, so a barrier keyed on it clears only on confirmed withdrawal or
+ * landing. `since` is that attempt's time: a queue departure reported BEFORE it says nothing about
+ * the entry it may have created, so the liveness check anchors on it. */
+export function outstandingQueueEntry(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[],
+): { since?: string } | null {
+  let lastId = Number.NEGATIVE_INFINITY;
+  let lastCleared = Number.NEGATIVE_INFINITY;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (!Number.isFinite(id)) continue;
+    if (r.outcome === "queued" || r.outcome === "enqueue-posted") lastId = Math.max(lastId, id);
+    else if (r.outcome === DEQUEUED_OUTCOME || r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+  }
+  if (lastId <= lastCleared) return null;
+  // Anchor on the LATEST attempt time across every attempt row since the last clear, not the newest
+  // row's own time: the summary `queued` row carries the merge invocation's START time, which
+  // precedes its write-ahead `enqueue-posted` row — a departure between the two must not count as
+  // withdrawal of the new entry (PR #1137 review). An unparseable (legacy) time anchors nothing.
+  let since = Number.NEGATIVE_INFINITY;
+  let sinceAt: string | undefined;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (!Number.isFinite(id) || id <= lastCleared) continue;
+    if (r.outcome !== "queued" && r.outcome !== "enqueue-posted") continue;
+    const t = typeof r.at === "string" ? Date.parse(r.at) : Number.NaN;
+    if (Number.isFinite(t) && t > since) {
+      since = t;
+      sinceAt = String(r.at);
+    }
+  }
+  return sinceAt === undefined ? {} : { since: sinceAt };
+}
+
+/** Pure: whether {@link outstandingQueueEntry} finds an outstanding entry. */
+export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[]): boolean {
+  return outstandingQueueEntry(rows) !== null;
+}
+
+/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. */
+export async function hasOutstandingQueueEntry(data: DataLayer, prKey: string): Promise<{ since?: string } | null> {
+  return outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }));
+}
