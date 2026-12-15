@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { positiveIntEnv, runFile } from "./run-unit-tests.ts";
+import { activeChildren, killActiveChildren, positiveIntEnv, runFile } from "./run-unit-tests.ts";
 
 test("a file that never exits is killed (with its node --test grandchild) and reported TIMEOUT", async () => {
   const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-"));
@@ -24,4 +24,29 @@ test("positiveIntEnv: default when unset, value when valid, throws on invalid", 
   assert.equal(positiveIntEnv("X", "", 7), 7);
   assert.equal(positiveIntEnv("X", "3", 7), 3);
   for (const bad of ["abc", "0", "-1", "1.5", "NaN"]) assert.throws(() => positiveIntEnv("X", bad, 7), /positive integer/);
+});
+
+test("a worker spawn error is reported as a failed file, not a runner crash", async () => {
+  const r = await runFile("x.test.ts", 5000, "/nonexistent/node-binary");
+  assert.equal(r.timedOut, false);
+  assert.notEqual(r.code, 0);
+  assert.match(r.output, /spawn error/);
+  assert.equal(activeChildren.size, 0);
+});
+
+test("killActiveChildren kills in-flight worker groups (runner interrupted by a signal)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rut-sig-"));
+  try {
+    const file = join(dir, "hang.test.ts");
+    writeFileSync(file, 'import { test } from "node:test";\ntest("hang", () => new Promise(() => { setInterval(() => {}, 1e9); }));\n');
+    const p = runFile(file, 60000);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(activeChildren.size, 1);
+    killActiveChildren();
+    const r = await p;
+    assert.notEqual(r.code, 0);
+    assert.equal(activeChildren.size, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

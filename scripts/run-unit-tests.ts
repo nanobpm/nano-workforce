@@ -45,10 +45,28 @@ export interface FileResult {
  * our pipes, so the child is spawned as its own process-group leader and the WHOLE group is killed on
  * timeout; we also resolve on 'exit' after a timeout so a surviving pipe holder can never hang us.
  */
-export function runFile(file: string, fileTimeoutMs: number): Promise<FileResult> {
+/** Process groups of in-flight workers, killed if the runner itself is interrupted. */
+export const activeChildren = new Set<number>();
+
+function killGroup(pid: number): void {
+  try {
+    if (process.platform !== "win32") process.kill(-pid, "SIGKILL");
+    else process.kill(pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
+/** Kill every in-flight worker group (detached workers would otherwise outlive an interrupted runner). */
+export function killActiveChildren(): void {
+  for (const pid of activeChildren) killGroup(pid);
+  activeChildren.clear();
+}
+
+export function runFile(file: string, fileTimeoutMs: number, execPath: string = process.execPath): Promise<FileResult> {
   return new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn(process.execPath, ["--experimental-strip-types", "--test", file], {
+    const child = spawn(execPath, ["--experimental-strip-types", "--test", file], {
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
       // Drop a parent test runner's NODE_TEST_* context so the child is a standalone `node --test` run.
@@ -59,9 +77,16 @@ export function runFile(file: string, fileTimeoutMs: number): Promise<FileResult
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ file, ms: Date.now() - started, code, timedOut, output });
+      if (child.pid !== undefined) activeChildren.delete(child.pid);
+      resolve({ file, ms: Date.now() - started, code: code ?? (timedOut ? null : 1), timedOut, output });
     };
     let output = "";
+    if (child.pid !== undefined) activeChildren.add(child.pid);
+    // A spawn failure (ENOENT/EAGAIN/EMFILE) is an async 'error' event: report it as a failed file.
+    child.on("error", (err) => {
+      output += `spawn error: ${err.message}\n`;
+      finish(null);
+    });
     child.stdout.on("data", (d: Buffer) => {
       output += d.toString();
     });
@@ -71,12 +96,8 @@ export function runFile(file: string, fileTimeoutMs: number): Promise<FileResult
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (child.pid !== undefined && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+      if (child.pid !== undefined) killGroup(child.pid);
+      else child.kill("SIGKILL");
     }, fileTimeoutMs);
     child.on("exit", (code) => {
       if (timedOut) finish(code);
@@ -121,6 +142,12 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+    process.on(sig, () => {
+      killActiveChildren();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  }
   try {
     await main();
   } catch (err) {
