@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { renderOverlapSection } from "./prOverlap.ts";
-import { addOverlapDependency, isOverlapCandidatePeer, NeedDependencyLocks, queuedFollowerBarrier, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
+import { addOverlapDependency, isOverlapCandidatePeer, laneOrderedPeerKeys, NeedDependencyLocks, queuedFollowerBarrier, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 
@@ -145,6 +145,7 @@ test("a dependency rewrite that adds an edge to ANOTHER PR holds that PR's depen
 test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landing barrier until A's dequeue is confirmed", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','queued'), ('o/r#2','waiting_deps')`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   await addOverlapDependency(data, "o/r#2", "o/r#1"); // automatic B(#2) -> A(#1); A enqueued
@@ -160,6 +161,7 @@ test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landi
 test("PR #1137 review: an ESCALATED follower with an unwithdrawn queue entry keeps its leader behind the barrier", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','escalated'), ('o/r#2','waiting_deps')`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','t1')`);
@@ -188,6 +190,7 @@ test("PR #1137 review: an ESCALATED follower with an unwithdrawn queue entry kee
 test("PR #1137 review: an ESCALATED Mergify follower is released once Mergify reports it LEFT the queue", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','escalated'), ('o/r#2','waiting_deps')`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','mergify-queue','','t1')`);
@@ -218,5 +221,69 @@ test("PR #1137 review: a CANCELLED peer whose queue entry is still outstanding s
   // Active and merged peers keep their existing treatment.
   assertEquals(await isOverlapCandidatePeer(data, { pr_key: "o/r#3", status: "converging", derived_status: "converging" }), true);
   assertEquals(await isOverlapCandidatePeer(data, { pr_key: "o/r#4", status: "merged", derived_status: "merged" }), false);
+  db.close();
+});
+
+test("PR #1137 review: a CANCELLED queued follower releases its prerequisite once GitHub confirms the dequeue", async () => {
+  const { data, db } = realDeps();
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, cancelled INTEGER)`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN cancelled THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','queued',1), ('o/r#2','waiting_deps',0)`);
+  db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
+  db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','2026-12-15T00:00:00Z')`);
+  await unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies);
+  const io = (fetchState: any) => ({ fetchState, readComments: async () => [] });
+  // Still in the queue (or unknown): the barrier holds.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => ({ merged: false, state: "open" }))), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => null)), "o/r#1");
+  // Operator dequeued it: authoritative absence releases it.
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => ({ merged: false, state: "open", mergeQueueEntry: false }))), null);
+  // Without a ledger row (legacy) the same rule applies, unanchored.
+  db.exec(`DELETE FROM merges`);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => ({ merged: false, state: "open" }))), "o/r#1");
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => ({ merged: false, state: "closed" }))), null);
+  // A LIVE queued follower is still blocked without asking GitHub.
+  db.exec(`UPDATE pull_requests SET cancelled = 0 WHERE pr_key = 'o/r#1'`);
+  assertEquals(await queuedFollowerBarrier(data, "o/r#2", "", io(async () => ({ merged: false, state: "closed" }))), "o/r#1");
+  db.close();
+});
+
+test("PR #1137 review: only lane pairs the landing order actually ORDERS suppress an overlap edge", () => {
+  const siblings = [
+    { task_id: "a", pr_key: "o/r#1" },
+    { task_id: "b", pr_key: "o/r#2" },
+    { task_id: "c", pr_key: "o/r#3" },
+    { task_id: "x", pr_key: "o/r#9" }, // not in the lane
+  ];
+  // #3 is cancelled: in the lane but excluded from the effective landing order.
+  const decision = { laneTaskIds: ["a", "b", "c"], laneOrderPrKeys: ["o/r#1", "o/r#2"] };
+  assertEquals(laneOrderedPeerKeys(decision, siblings, "o/r#1"), ["o/r#2"]);
+  assertEquals(laneOrderedPeerKeys(decision, siblings, "o/r#3"), []);
+  // A re-enrolling member rejoins the order, so its pairs stay suppressed consistently.
+  const rejoining = (k: string) => k === "o/r#3";
+  assertEquals(laneOrderedPeerKeys(decision, siblings, "o/r#1", rejoining), ["o/r#2", "o/r#3"]);
+  assertEquals(laneOrderedPeerKeys(decision, siblings, "o/r#3", rejoining), ["o/r#1", "o/r#2"]);
+});
+
+test("PR #1137 review: adopting queued A with dependsOn [B] waits for B's held dependency lock (no barrier mid-land-check)", async () => {
+  const { data, db } = realDeps();
+  const events: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  // B's merge worker holds deps:B across its barrier check.
+  const landing = withDependencyLock("o/r#2", async () => {
+    events.push("b-check-start");
+    await gate;
+    events.push("b-check-end");
+  });
+  await new Promise((r) => setTimeout(r, 1));
+  const adopt = unionDependencies(data, "o/r#1", ["o/r#2"], "", noBodies).then(() => events.push("edge-written"));
+  const overlap = addOverlapDependency(data, "o/r#3", "o/r#2").then(() => events.push("overlap-written"));
+  await new Promise((r) => setTimeout(r, 5));
+  release();
+  await Promise.all([landing, adopt, overlap]);
+  assertEquals(events.slice(0, 2), ["b-check-start", "b-check-end"]);
   db.close();
 });

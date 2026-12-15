@@ -688,7 +688,9 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
   const touched = new Set<string>();
   // Under the PR's dependency lock so a resubmit's replacement is totally ordered with
   // `pollMerges`' read-then-publish of `deps-cleared` (issue #1007 review, round 7).
-  await withRewriteLocks(prKey, (held) =>
+  await withRewriteLocks(
+    prKey,
+    (held) =>
     data.open().tx(async (q) => {
       await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ?`, [prKey]);
       for (const depKey of keys) {
@@ -696,6 +698,7 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
       }
       for (const k of await retireOverlapCycles(q, prKey, keys, lane, held)) touched.add(k);
     }),
+    keys,
   );
   await refreshOverlapBodies(data, touched, token);
 }
@@ -731,7 +734,9 @@ export async function unionDependencies(
   // ONE transaction under the PR's dependency lock (issue #1007 review, round 6): a live adoption's
   // additions are atomic AND totally ordered with `pollMerges`' read-then-publish of `deps-cleared`,
   // so the poller can never clear a PR from a partial (or pre-addition) prerequisite set.
-  await withRewriteLocks(prKey, (held) =>
+  await withRewriteLocks(
+    prKey,
+    (held) =>
     data.open().tx(async (q) => {
       for (const depKey of add) {
         await q.exec(
@@ -742,6 +747,7 @@ export async function unionDependencies(
       }
       for (const k of await retireOverlapCycles(q, prKey, add, lane, held)) touched.add(k);
     }),
+    add,
   );
   await refreshOverlapBodies(data, touched, token, bodyIo);
 }
@@ -784,7 +790,9 @@ async function retireOverlapCycles(
     // A reversal ADDS a prerequisite to e.pr_key, so it must be serialised with THAT PR's land-time
     // dependency check (#1134 review): if its dependency lock isn't held, abort this transaction and
     // let withRewriteLocks retry holding it.
-    const missing = reversed.map((e) => e.pr_key).filter((k) => !held.has(k));
+    // Its PREREQUISITE's lock too (PR #1137 review): a reversed edge from a queued PR is an incoming
+    // queue barrier on e.depends_on_key, which that PR's land-time check must not miss.
+    const missing = [...new Set(reversed.flatMap((e) => [e.pr_key, e.depends_on_key]))].filter((k) => !held.has(k));
     if (missing.length > 0) throw new NeedDependencyLocks(missing);
     for (const e of reversed) {
       await q.exec(
@@ -814,8 +822,11 @@ export async function addOverlapDependency(
   overlapRows: readonly PrOverlap[] = [],
 ): Promise<boolean> {
   if (depKey === prKey) return false;
-  return withDependencyLock(prKey, () =>
-    withGraphLock(prKey, async () => {
+  // Both endpoints' dependency locks (PR #1137 review): the edge gates prKey AND, when prKey is
+  // queued, creates an incoming queue barrier on depKey that depKey's land-time check must see.
+  return withRewriteLocks(
+    prKey,
+    async () => {
       let added = false;
       await data.open().tx(async (q) => {
         const all = await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`);
@@ -829,7 +840,8 @@ export async function addOverlapDependency(
         added = true;
       });
       return added;
-    }),
+    },
+    [depKey],
   );
 }
 
@@ -855,8 +867,15 @@ export class NeedDependencyLocks extends Error {
  * key order, then the graph lock — the same `deps:` before `graph:` order every writer uses — so two
  * multi-PR rewrites can never deadlock. Grows the set and retries when the rewrite reports a missing
  * lock; bounded because the set only grows within one repo's finite graph. */
-export async function withRewriteLocks<T>(prKey: string, fn: (held: ReadonlySet<string>) => Promise<T>): Promise<T> {
-  const held = new Set([prKey]);
+export async function withRewriteLocks<T>(
+  prKey: string,
+  fn: (held: ReadonlySet<string>) => Promise<T>,
+  prerequisites: readonly string[] = [],
+): Promise<T> {
+  // Every prerequisite an edge write points at is locked up front (PR #1137 review): an edge from a
+  // queued PR is an incoming queue barrier on its prerequisite, which that PR's land-time check
+  // (under its own `deps:` lock) must observe before — or after — the write, never mid-way.
+  const held = new Set([prKey, ...prerequisites]);
   for (;;) {
     const ordered = [...held].sort();
     const run = (i: number): Promise<T> =>
@@ -1027,6 +1046,27 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
   }
 }
 
+/** Pure: `prKey`'s lane peers whose pairing the lane actually ORDERS (PR #1137 review). Only such a
+ * pair may skip an overlap edge: a member the effective landing order excludes (e.g. cancelled, yet
+ * still externally queued) gets no lane barrier, so it must keep its overlap dependency. A member
+ * mid-(re)enrollment (`rejoining`) counts as ordered — it rejoins the order as it enrolls, so its
+ * pairing stays consistent. */
+export function laneOrderedPeerKeys(
+  decision: { laneTaskIds: readonly string[]; laneOrderPrKeys: readonly string[] },
+  siblings: readonly { task_id: string; pr_key?: string | null }[],
+  prKey: string,
+  rejoining: (prKey: string) => boolean = () => false,
+): string[] {
+  const lane = new Set(decision.laneTaskIds);
+  const ordered = (k: string) => decision.laneOrderPrKeys.includes(k) || rejoining(k);
+  if (!ordered(prKey)) return [];
+  const out: string[] = [];
+  for (const t of siblings) {
+    if (lane.has(t.task_id) && t.pr_key && t.pr_key !== prKey && ordered(t.pr_key)) out.push(t.pr_key);
+  }
+  return out;
+}
+
 /** Pairs already ordered by a merge-exclusion lane (app/mergeTrain.ts) — the lane is the canonical
  * landing order, so overlap planning must not add a (possibly contradicting) edge between them
  * (issue #1134 review: A at `waiting_deps` on B while B is at `waiting_lane` behind A). */
@@ -1042,12 +1082,10 @@ async function laneSerialisedPairs(
     const decision = await mergeLaneDecisionForPr(data, prKey);
     if (!decision || decision.laneTaskIds.length <= 1) return out;
     for (const e of laneOrderEdges(decision.laneOrderPrKeys)) edgeSet.set(`${e.pr_key}->${e.depends_on_key}`, e);
-    const lane = new Set(decision.laneTaskIds);
     const task = (await planTasks(data).find({ pr_key: prKey }))[0];
     if (!task) return out;
-    for (const t of await planTasks(data).find({ plan_key: task.plan_key })) {
-      if (lane.has(t.task_id) && t.pr_key && t.pr_key !== prKey) out.add(t.pr_key);
-    }
+    const siblings = await planTasks(data).find({ plan_key: task.plan_key });
+    for (const k of laneOrderedPeerKeys(decision, siblings, prKey, (k) => k === selfKey || isEnrolling(k))) out.add(k);
     return out;
   };
   const mine = await peersOf(selfKey);
@@ -3460,10 +3498,16 @@ export async function queuedFollowerBarrier(
   io: Parameters<typeof queueEntryLiveness>[3] = {},
 ): Promise<string | null> {
   for (const d of await deps(data).find({ depends_on_key: prKey })) {
-    const status = (await prs(data).get(d.pr_key))?.status;
+    const row = await prsTracking(data).get(d.pr_key);
+    const status = row?.status;
     if (status === "merged") continue;
-    if (status === "queued") return d.pr_key;
-    const outstanding = await hasOutstandingQueueEntry(data, d.pr_key);
+    // A LIVE queued follower is driven by the queued pass. A CANCELLED one (derived terminal, base
+    // still `queued`) is not — cancellation drops its `merge-evicted` subscription — so it must go
+    // through the same liveness check as any other unwithdrawn entry, or an operator dequeue never
+    // releases its prerequisite (PR #1137 review).
+    const cancelled = row !== undefined && TERMINAL_STATUSES.includes(row.derived_status);
+    if (status === "queued" && !cancelled) return d.pr_key;
+    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key)) ?? (status === "queued" ? {} : null);
     if (outstanding === null) continue;
     // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
     // authoritative terminal state releases; unknown (no transport) fails closed.

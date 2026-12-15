@@ -101,4 +101,13 @@ test("queueEntryOutstanding PR #1137 review: a queued row stays outstanding unti
     ]),
     { since: "2026-12-02T00:00:00Z" },
   );
+  // A later summary `queued` row stamped with the (earlier) invocation start keeps the
+  // write-ahead enqueue time as the anchor.
+  assertEquals(
+    outstandingQueueEntry([
+      { id: 1, outcome: "enqueue-posted", at: "2026-12-02T00:00:05Z" },
+      { id: 2, outcome: "queued", at: "2026-12-02T00:00:00Z" },
+    ]),
+    { since: "2026-12-02T00:00:05Z" },
+  );
 });
