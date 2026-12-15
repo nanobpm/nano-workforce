@@ -137,16 +137,16 @@ test("convergence-loop golden has arbitrary-graph features the structured builde
   // round-entry head capture (`capture-head`) is the loop head sitting BEFORE `review-round`, so it
   // is `capture-head` that absorbs the back-edges (f_start, the review loop, the answer resume, the
   // #786 husk auto-retry, the #796 bounded auto-ack re-entry f_ackRetry, and the #826 merge-approval
-  // change request f_revise); `review-round` then takes its single `f_capture` in-edge. A serviceTask
+  // change request f_revise, and the #1252 GitHub-transient retry f_captureRetry); `review-round` then takes its single `f_capture` in-edge. A serviceTask
   // merging SIX back-edges directly is the arbitrary-graph shape the structured builder cannot emit —
   // the feature this asserts, now on `capture-head`.
-  assertEquals(between("capture-head", "serviceTask", "incoming"), 6, "capture-head should merge 6 flows on the task itself");
+  assertEquals(between("capture-head", "serviceTask", "incoming"), 7, "capture-head should merge 7 flows on the task itself");
   // #844: review-round also merges the bounded adversarial-findings back-edge (f_advFindings).
   assertEquals(between("review-round", "serviceTask", "incoming"), 2, "review-round takes f_capture + the f_advFindings back-edge");
   // (b) a single exclusive gateway forks FOUR heterogeneous-condition out-edges.
   assertEquals(between("gw-status", "exclusiveGateway", "outgoing"), 4, "gw-status should be a 4-way exclusive gateway");
-  // (c) a single exclusive gateway is at once a 6-way merge and a 2-way split.
-  assertEquals(between("gw-escalated", "exclusiveGateway", "incoming"), 6, "gw-escalated should merge 6 flows");
+  // (c) a single exclusive gateway is at once a 7-way merge and a 2-way split.
+  assertEquals(between("gw-escalated", "exclusiveGateway", "incoming"), 7, "gw-escalated should merge 7 flows");
   assertEquals(between("gw-escalated", "exclusiveGateway", "outgoing"), 2, "gw-escalated should also split 2 ways");
 });
 
@@ -154,8 +154,8 @@ test("convergence-loop golden has arbitrary-graph features the structured builde
 // (a): a `loop()` whose body starts with a task derives an exclusive-gateway
 // loop head that absorbs the back-edge (in>=2), leaving the task itself at
 // in=1. The golden instead merges its back-edges directly into `capture-head`
-// (capture-head in=6: f_start, f_reviewLoop, f_answerLoop, the #786 f_huskRetry, the #796
-// f_ackRetry re-entry, and the #826 f_revise) with no loop-head gateway — a shape the builder cannot express.
+// (capture-head in=7: f_start, f_reviewLoop, f_answerLoop, the #786 f_huskRetry, the #796
+// f_ackRetry re-entry, the #826 f_revise, and the #1252 f_captureRetry) with no loop-head gateway — a shape the builder cannot express.
 test("loop() inserts a gateway head, so back-edges cannot merge into a task", () => {
   const probe = defineFlow("loop-head-probe", (w) => {
     w.loop((b) => {

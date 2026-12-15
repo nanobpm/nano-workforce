@@ -89,7 +89,7 @@ export function githubHttpError(
 }
 
 const SECONDARY_RE = /secondary rate limit|abuse detection/i;
-const PRIMARY_RE = /api rate limit exceeded|rate limit exceeded|RATE_LIMITED|x-ratelimit-remaining:\s*0|\bHTTP 429\b|\bgithub 429\b|Too Many Requests/i;
+const PRIMARY_RE = /rate limit (?:already )?exceeded|RATE_LIMITED|x-ratelimit-remaining:\s*0|\bHTTP 429\b|\bgithub 429\b|Too Many Requests/i;
 const TIMEOUT_RE = /\btimed? ?out\b|ETIMEDOUT|ESOCKETTIMEDOUT|deadline exceeded|context deadline/i;
 const NETWORK_RE =
   /^terminated\b|\bterminated \(cause|UND_ERR_SOCKET|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|network is unreachable|connection reset|TLS handshake|unexpected EOF|could not resolve host|error connecting to|dial tcp|no such host|connection refused|broken pipe|network is down|no route to host/i;

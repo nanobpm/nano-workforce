@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import { MAX_REVIVALS, decideRevival, pollGithubTransientIncidents, resetIncidentRevivalForTests } from "./githubIncidentRevival.ts";
+import { recordGithubQuota, resetGithubBudgetForTests } from "./githubTransient.ts";
+
+const RATE =
+  "[capture-head] o/r#1 head branch unresolved — refusing to dispatch a review without a workspace (refs read failed: GraphQL: API rate limit already exceeded for user ID 1325943.)";
+
+const inc = (over: Record<string, unknown> = {}) => ({
+  incidentKey: "i1",
+  processInstanceKey: "p1",
+  jobKey: "j1",
+  errorType: "JOB_NO_RETRIES",
+  errorMessage: RATE,
+  state: "ACTIVE" as const,
+  ...over,
+});
+
+function fakeEngine(incidents: ReturnType<typeof inc>[]) {
+  const calls: string[] = [];
+  return {
+    calls,
+    engine: {
+      searchIncidents: async () => incidents,
+      updateJobRetries: async (i: { jobKey: string; retries: number }) => {
+        calls.push(`retries ${i.jobKey}=${i.retries}`);
+      },
+      resolveIncident: async (i: { incidentKey: string }) => {
+        calls.push(`resolve ${i.incidentKey}`);
+      },
+    },
+  };
+}
+
+beforeEach(() => {
+  resetIncidentRevivalForTests();
+  resetGithubBudgetForTests();
+});
+
+const t0 = new Date("2026-12-15T00:00:00Z");
+const later = (mins: number) => new Date(t0.getTime() + mins * 60_000);
+
+test("revival: a rate-limit incident is revived (retries 1 + resolve) after backoff once the quota has reset (#1252)", async () => {
+  const { engine, calls } = fakeEngine([inc()]);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, t0, () => 0.5), [], "first sight only starts the backoff");
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5), ["i1"]);
+  assert.deepEqual(calls, ["retries j1=1", "resolve i1"]);
+});
+
+test("revival: never revives before the advertised reset (#1252)", async () => {
+  const reset = later(60);
+  const h = new Map([
+    ["x-ratelimit-resource", "graphql"],
+    ["x-ratelimit-remaining", "0"],
+    ["x-ratelimit-limit", "5000"],
+    ["x-ratelimit-reset", String(Math.floor(reset.getTime() / 1000))],
+  ]);
+  recordGithubQuota({ get: (k: string) => h.get(k) ?? null }, t0);
+  decideRevival(inc(), t0);
+  const d = decideRevival(inc({ errorMessage: `${RATE} resets at ${Math.floor(reset.getTime() / 1000)}` }), later(30));
+  assert.deepEqual(d, { revive: false, reason: "waiting" });
+  assert.equal(decideRevival(inc({ errorMessage: `${RATE} resets at ${Math.floor(reset.getTime() / 1000)}` }), later(61)).revive, true);
+});
+
+test("revival: ignores non-GitHub and permanent failures (#1252)", () => {
+  assert.deepEqual(decideRevival(inc({ errorMessage: "boom: database is locked" }), t0), { revive: false, reason: "not-github" });
+  assert.deepEqual(decideRevival(inc({ errorMessage: "refs read failed: HTTP 401 bad credentials github" }), t0), { revive: false, reason: "permanent" });
+  assert.deepEqual(decideRevival(inc({ jobKey: undefined }), t0), { revive: false, reason: "not-github" });
+});
+
+test("revival: bounded per job — a persistently failing job is left for a human after MAX_REVIVALS (#1252)", async () => {
+  let minute = 0;
+  let revivals = 0;
+  for (let i = 0; i < MAX_REVIVALS + 3; i++) {
+    const { engine } = fakeEngine([inc({ incidentKey: `i${i}` })]);
+    minute += 120;
+    revivals += (await pollGithubTransientIncidents(engine, later(minute), () => 0.5)).length;
+  }
+  assert.equal(revivals, MAX_REVIVALS);
+  assert.deepEqual(decideRevival(inc({ incidentKey: "late" }), later(minute + 500)), { revive: false, reason: "exhausted" });
+});

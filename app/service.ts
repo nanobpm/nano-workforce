@@ -82,6 +82,7 @@ import {
   runGh,
   useGh,
 } from "./github.ts";
+import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
@@ -7066,6 +7067,13 @@ export async function pollOnce(
     await pollEscalationSteward(engine);
   } catch (err) {
     console.error(`[poller] escalation-steward tick: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #1252 backstop: revive incidents parked by a transient GitHub failure (rate-limit window,
+  // 5xx) once the quota has reset — engine-only, best-effort, bounded per job.
+  try {
+    for (const key of await pollGithubTransientIncidents(engine)) console.log(`[poller] incident ${key}: transient GitHub failure — retry restored and resolved (#1252)`);
+  } catch (err) {
+    console.error(`[poller] github-transient incidents: ${err instanceof Error ? err.message : String(err)}`);
   }
   // The friction sweep is likewise optional and best-effort (issue #1100).
   try {

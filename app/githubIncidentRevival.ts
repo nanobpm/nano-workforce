@@ -1,0 +1,100 @@
+// Poller backstop for GitHub-transient incidents (issue #1252).
+//
+// A GitHub quota window lasts up to an hour, but a job's immediate-retry budget burns in seconds. Any
+// worker that still THROWS on a transient GitHub read (a surface not yet migrated to a modelled retry
+// timer, or an instance started on an older definition) therefore parks its instance on a
+// `JOB_NO_RETRIES` incident that nothing ever clears — on 2026-12-15 twenty convergence loops sat
+// parked on `capture-head` long after the token had recovered.
+//
+// This idempotent poll pass finds ACTIVE job-backed incidents whose error message classifies (through
+// the ONE classifier, `classifyGithubError`) as a transient GitHub failure and, once the advertised
+// reset / observed exhausted pool has passed and a bounded backoff has elapsed, restores one retry and
+// resolves the incident. It is bounded per incident (`MAX_REVIVALS`) so a persistently failing job is
+// not revived forever: after the budget it stays parked for a human, exactly as before.
+import type { EngineClient } from "@nanobpm/urban";
+
+type IncidentSummary = Awaited<ReturnType<EngineClient["searchIncidents"]>>[number];
+
+import { classifyGithubError, transientRetryDelaySeconds } from "./githubTransient.ts";
+
+/** How many times one incident (by job) is revived before it is left for a human. */
+export const MAX_REVIVALS = 5;
+
+/** Only incidents that plausibly came from a GitHub read are candidates — the classifier's
+ * network/timeout causes are not GitHub-specific on their own. */
+const GITHUB_RE = /github|graphql|api\.github\.com|\bgh\b|rate limit/i;
+
+interface RevivalState {
+  attempts: number;
+  /** When the incident was first seen / last revived — the backoff counts from here. */
+  lastAt: number;
+}
+
+/** Per-job revival ledger (keyed by jobKey: a revived job that fails again raises a NEW incident key
+ * for the same job, and the budget must span them). Process-local; a restart re-grants the budget,
+ * which stays bounded per process lifetime. */
+const ledger = new Map<string, RevivalState>();
+
+/** Test hook. */
+export function resetIncidentRevivalForTests(): void {
+  ledger.clear();
+}
+
+export type RevivalDecision = { revive: true; attempt: number } | { revive: false; reason: "not-github" | "permanent" | "waiting" | "exhausted" };
+
+/** Pure decision for one incident at `now`. Records first sight in the ledger. */
+export function decideRevival(inc: IncidentSummary, now: Date = new Date(), rand: () => number = () => 0.5): RevivalDecision {
+  const msg = inc.errorMessage ?? "";
+  if (!inc.jobKey || msg === "" || !GITHUB_RE.test(msg)) return { revive: false, reason: "not-github" };
+  const failure = classifyGithubError(new Error(msg));
+  if (!failure.transient) return { revive: false, reason: "permanent" };
+  const key = inc.jobKey;
+  let st = ledger.get(key);
+  if (!st) {
+    st = { attempts: 0, lastAt: now.getTime() };
+    ledger.set(key, st);
+  }
+  if (st.attempts >= MAX_REVIVALS) return { revive: false, reason: "exhausted" };
+  // Never revive while the token is still known to be exhausted (an observed or advertised reset).
+  if (failure.retryAt !== null && failure.retryAt.getTime() > now.getTime()) return { revive: false, reason: "waiting" };
+  // Bounded backoff since first sight / the last revival (no reset known → exponential, ≥30s).
+  const backoffMs = transientRetryDelaySeconds({ ...failure, retryAt: null }, st.attempts, now, rand) * 1000;
+  if (now.getTime() - st.lastAt < backoffMs) return { revive: false, reason: "waiting" };
+  return { revive: true, attempt: st.attempts + 1 };
+}
+
+/** The poll pass: revive due GitHub-transient incidents. Returns the revived incident keys. */
+export async function pollGithubTransientIncidents(
+  engine: Pick<EngineClient, "searchIncidents" | "updateJobRetries" | "resolveIncident">,
+  now: Date = new Date(),
+  rand: () => number = Math.random,
+): Promise<string[]> {
+  const incidents = await engine.searchIncidents({ state: "ACTIVE" });
+  const revived: string[] = [];
+  const live = new Set<string>();
+  for (const inc of incidents) {
+    if (inc.jobKey) live.add(inc.jobKey);
+    const d = decideRevival(inc, now, rand);
+    if (!d.revive || !inc.jobKey) continue;
+    const st = ledger.get(inc.jobKey);
+    if (st) {
+      st.attempts = d.attempt;
+      st.lastAt = now.getTime();
+    }
+    try {
+      await engine.updateJobRetries({ jobKey: inc.jobKey, retries: 1 });
+      await engine.resolveIncident({ incidentKey: inc.incidentKey });
+      revived.push(inc.incidentKey);
+    } catch (err) {
+      console.error(`[poller] revive incident ${inc.incidentKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  // Forget jobs that have no active incident any more and were never revived (resolved by a human,
+  // instance cancelled). Revived jobs keep their count so a re-failure stays within the budget.
+  // A revived job's entry is dropped once it has stayed incident-free for a day.
+  for (const [k, st] of ledger) {
+    if (live.has(k)) continue;
+    if (st.attempts === 0 || now.getTime() - st.lastAt > 24 * 3600_000) ledger.delete(k);
+  }
+  return revived;
+}

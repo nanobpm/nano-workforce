@@ -78,7 +78,9 @@ test("capture-head still precedes review-round on every loop entry (the reset is
   }
   const capture = flat.match(/<bpmn:sequenceFlow[^>]*\bid="f_capture"[^>]*\/>/);
   assert(capture, "f_capture flow missing");
-  assertStringIncludes(capture![0], 'sourceRef="capture-head"');
+  // Issue #1252: capture-head → gw-capture (transient-retry gate, no output mapping) → f_capture.
+  assertStringIncludes(capture![0], 'sourceRef="gw-capture"');
+  assert(/<bpmn:sequenceFlow[^>]*\bid="f_toCaptureGate"[^>]*sourceRef="capture-head"[^>]*targetRef="gw-capture"/.test(flat), "capture-head must flow into gw-capture");
   // Issue #1023: the round-entry PR-liveness gate sits between capture-head and review-round. It
   // carries no output mapping, so the on-entry reset still reaches review-round untouched.
   assertStringIncludes(capture![0], 'targetRef="liveness-round"');
