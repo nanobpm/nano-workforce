@@ -22,6 +22,7 @@ function fakeEngine(incidents: ReturnType<typeof inc>[]) {
     calls,
     engine: {
       searchIncidents: async () => incidents,
+      searchProcessInstances: async () => [],
       updateJobRetries: async (i: { jobKey: string; retries: number }) => {
         calls.push(`retries ${i.jobKey}=${i.retries}`);
       },
@@ -37,13 +38,14 @@ beforeEach(() => {
   resetGithubBudgetForTests();
 });
 
+const OWN = () => ["p1"];
 const t0 = new Date("2026-12-15T00:00:00Z");
 const later = (mins: number) => new Date(t0.getTime() + mins * 60_000);
 
 test("revival: a rate-limit incident is revived (retries 1 + resolve) after backoff once the quota has reset (#1252)", async () => {
   const { engine, calls } = fakeEngine([inc()]);
-  assert.deepEqual(await pollGithubTransientIncidents(engine, t0, () => 0.5), [], "first sight only starts the backoff");
-  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5), ["i1"]);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, t0, () => 0.5, OWN), [], "first sight only starts the backoff");
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5, OWN), ["i1"]);
   assert.deepEqual(calls, ["retries j1=1", "resolve i1"]);
 });
 
@@ -74,7 +76,7 @@ test("revival: bounded per job — a persistently failing job is left for a huma
   for (let i = 0; i < MAX_REVIVALS + 3; i++) {
     const { engine } = fakeEngine([inc({ incidentKey: `i${i}` })]);
     minute += 120;
-    revivals += (await pollGithubTransientIncidents(engine, later(minute), () => 0.5)).length;
+    revivals += (await pollGithubTransientIncidents(engine, later(minute), () => 0.5, OWN)).length;
   }
   assert.equal(revivals, MAX_REVIVALS);
   assert.deepEqual(decideRevival(inc({ incidentKey: "late" }), later(minute + 500)), { revive: false, reason: "exhausted" });
@@ -84,6 +86,7 @@ test("revival: a failed engine write throttles but does NOT consume the budget (
   let fail = true;
   const engine = {
     searchIncidents: async () => [inc()],
+    searchProcessInstances: async () => [],
     updateJobRetries: async () => {
       if (fail) throw new Error("engine down");
     },
@@ -92,10 +95,10 @@ test("revival: a failed engine write throttles but does NOT consume the budget (
   let minute = 0;
   for (let i = 0; i < MAX_REVIVALS + 2; i++) {
     minute += 120;
-    assert.deepEqual(await pollGithubTransientIncidents(engine, later(minute), () => 0.5), []);
+    assert.deepEqual(await pollGithubTransientIncidents(engine, later(minute), () => 0.5, OWN), []);
   }
   fail = false;
-  assert.deepEqual(await pollGithubTransientIncidents(engine, later(minute + 120), () => 0.5), ["i1"]);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(minute + 120), () => 0.5, OWN), ["i1"]);
 });
 
 test("revival: a full unfiltered incident page also scans tracked instances so it cannot starve them (#1252)", async () => {
@@ -106,6 +109,7 @@ test("revival: a full unfiltered incident page also scans tracked instances so i
       seen.push(f);
       return f?.processInstanceKey === "p1" ? [inc()] : filler;
     },
+    searchProcessInstances: async () => [],
     updateJobRetries: async () => {},
     resolveIncident: async () => {},
   };
@@ -161,4 +165,29 @@ test("revival: a currently exhausted pool still holds revival past the pinned de
   ]);
   recordGithubQuota({ get: (k: string) => h.get(k) ?? null }, at(1));
   assert.deepEqual(decideRevival(inc(), at(10)), { revive: false, reason: "waiting" });
+});
+
+test("revival: never revives another application's incident on a shared broker (#1252)", async () => {
+  const foreign = inc({ incidentKey: "x1", jobKey: "xj", processInstanceKey: "other" });
+  const { engine, calls } = fakeEngine([foreign]);
+  await pollGithubTransientIncidents(engine, t0, () => 0.5, OWN);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5, OWN), []);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(10), () => 0.5, () => []), [], "no tracked instances → nothing owned");
+  assert.deepEqual(calls, []);
+});
+
+test("revival: a native child of a tracked instance is owned; an unrelated hierarchy is not (#1252)", async () => {
+  const child = inc({ incidentKey: "c1", jobKey: "cj", processInstanceKey: "child" });
+  const stranger = inc({ incidentKey: "s1", jobKey: "sj", processInstanceKey: "stranger" });
+  const { engine, calls } = fakeEngine([child, stranger]);
+  const full = {
+    ...engine,
+    searchProcessInstances: async () => [
+      { processInstanceKey: "child", state: "ACTIVE" as const, parentProcessInstanceKey: "mid", rootProcessInstanceKey: "p1" },
+      { processInstanceKey: "stranger", state: "ACTIVE" as const, rootProcessInstanceKey: "elsewhere" },
+    ],
+  };
+  await pollGithubTransientIncidents(full, t0, () => 0.5, OWN);
+  assert.deepEqual(await pollGithubTransientIncidents(full, later(5), () => 0.5, OWN), ["c1"]);
+  assert.deepEqual(calls, ["retries cj=1", "resolve c1"]);
 });

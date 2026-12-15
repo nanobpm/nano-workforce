@@ -81,26 +81,48 @@ export const INCIDENT_PAGE_SIZE = 100;
 /** Collect ACTIVE incidents. The unfiltered read is a single capped page, so when it comes back full
  * (unrelated / permanent / exhausted incidents could fill it and starve the rest), also query each
  * tracked process instance directly — a per-instance read cannot be crowded out by other instances. */
-async function activeIncidents(engine: Pick<EngineClient, "searchIncidents">, trackedInstances: () => Iterable<string>): Promise<IncidentSummary[]> {
+async function activeIncidents(engine: Pick<EngineClient, "searchIncidents">, tracked: ReadonlySet<string>): Promise<IncidentSummary[]> {
   const page = await engine.searchIncidents({ state: "ACTIVE" });
   if (page.length < INCIDENT_PAGE_SIZE) return page;
   const byKey = new Map(page.map((i) => [i.incidentKey, i]));
-  for (const pik of new Set(trackedInstances())) {
+  for (const pik of tracked) {
     for (const i of await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: pik })) byKey.set(i.incidentKey, i);
   }
   return [...byKey.values()];
 }
 
+/** Keep only incidents in a process instance Workforce verifiably OWNS: the instance itself, or its
+ * parent / root (a native call-activity child), is a tracked instance. On a shared broker the
+ * engine-wide incident search also returns OTHER applications' incidents, so ownership is fail-closed:
+ * an instance the engine cannot describe, or one outside the tracked hierarchy, is never revived. */
+async function ownedIncidents(
+  engine: Pick<EngineClient, "searchProcessInstances">,
+  incidents: IncidentSummary[],
+  tracked: ReadonlySet<string>,
+): Promise<IncidentSummary[]> {
+  if (tracked.size === 0 || incidents.length === 0) return [];
+  const unknown = [...new Set(incidents.map((i) => i.processInstanceKey).filter((k) => !tracked.has(k)))];
+  const owned = new Set<string>(tracked);
+  if (unknown.length > 0) {
+    for (const pi of await engine.searchProcessInstances({ processInstanceKeys: unknown })) {
+      const anc = [pi.parentProcessInstanceKey, pi.rootProcessInstanceKey];
+      if (unknown.includes(pi.processInstanceKey) && anc.some((k) => k !== undefined && tracked.has(k))) owned.add(pi.processInstanceKey);
+    }
+  }
+  return incidents.filter((i) => owned.has(i.processInstanceKey));
+}
+
 /** The poll pass: revive due GitHub-transient incidents. Returns the revived incident keys.
- * `trackedInstances` lists the process instances the app tracks (consulted only when the unfiltered
- * incident page is full). */
+ * `trackedInstances` lists the process instances the app tracks — the ownership boundary: only
+ * incidents in these instances (or their native children) are ever revived. */
 export async function pollGithubTransientIncidents(
-  engine: Pick<EngineClient, "searchIncidents" | "updateJobRetries" | "resolveIncident">,
-  now: Date = new Date(),
-  rand: () => number = Math.random,
-  trackedInstances: () => Iterable<string> = () => [],
+  engine: Pick<EngineClient, "searchIncidents" | "searchProcessInstances" | "updateJobRetries" | "resolveIncident">,
+  now: Date,
+  rand: () => number,
+  trackedInstances: () => Iterable<string>,
 ): Promise<string[]> {
-  const incidents = await activeIncidents(engine, trackedInstances);
+  const tracked = new Set(trackedInstances());
+  const incidents = await ownedIncidents(engine, await activeIncidents(engine, tracked), tracked);
   const revived: string[] = [];
   const live = new Set<string>();
   for (const inc of incidents) {
