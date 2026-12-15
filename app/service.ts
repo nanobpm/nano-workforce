@@ -3444,12 +3444,14 @@ export async function queuedFollowerBarrier(
     const status = (await prs(data).get(d.pr_key))?.status;
     if (status === "merged") continue;
     if (status === "queued") return d.pr_key;
-    if (!(await hasOutstandingQueueEntry(data, d.pr_key))) continue;
+    const outstanding = await hasOutstandingQueueEntry(data, d.pr_key);
+    if (outstanding === null) continue;
     // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
     // authoritative terminal state releases; unknown (no transport) fails closed.
     // Shared release rule (closed / merged / off the native queue / Mergify reports `left`).
     const parsed = parsePr(d.pr_key);
-    if (!parsed || (await queueEntryLiveness(parsed.repo, parsed.number, token, io)) !== "live") continue;
+    if (!parsed || (await queueEntryLiveness(parsed.repo, parsed.number, token, { ...io, since: outstanding.since })) !== "live")
+      continue;
     return d.pr_key;
   }
   return null;
@@ -3813,14 +3815,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           console.log(`[poller] queued PR awaits dequeue (dependency ${pendingDep} open; ${eviction.detail}) -> ${prKey}`);
           continue;
         }
-        if (
-          await flipToMergingThenPublish(data, engine, prKey, "queued", {
-            name: "merge-evicted",
-            correlationKey: prKey,
-            variables: {},
-          })
-        )
-          await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now());
+        // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
+        // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
+        // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
+        await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now());
+        await flipToMergingThenPublish(data, engine, prKey, "queued", {
+          name: "merge-evicted",
+          correlationKey: prKey,
+          variables: {},
+        });
         console.log(`[poller] queued PR dequeued (dependency ${pendingDep} still open) -> ${prKey}`);
         continue;
       }
@@ -3830,14 +3833,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // canonical classifier for both.
       if (queuedVerdict(st) === "evicted") {
         const reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
-        if (
-          await flipToMergingThenPublish(data, engine, prKey, "queued", {
-            name: "merge-evicted",
-            correlationKey: prKey,
-            variables: {},
-          })
-        )
-          await recordDequeued(data, prKey, `evicted: ${reason}`, now());
+        // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
+        // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
+        // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
+        await recordDequeued(data, prKey, `evicted: ${reason}`, now());
+        await flipToMergingThenPublish(data, engine, prKey, "queued", {
+          name: "merge-evicted",
+          correlationKey: prKey,
+          variables: {},
+        });
         console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
       }
       // otherwise: still legitimately in the queue — keep waiting.

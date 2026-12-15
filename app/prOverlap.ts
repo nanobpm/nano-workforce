@@ -266,7 +266,7 @@ export async function isOverlapEdgeMoot(
     fetchLeader?: (prKey: string) => Promise<OverlapLeaderRow | null>;
     readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
     /** Whether the leader may still sit in its external landing queue (default: the `merges` ledger). */
-    queueOutstanding?: (prKey: string) => Promise<boolean>;
+    queueOutstanding?: (prKey: string) => Promise<{ since?: string } | boolean | null>;
   } = {},
 ): Promise<boolean> {
   // Provenance, fail closed: only an edge that is EXCLUSIVELY automatic may be waived. An explicit
@@ -288,12 +288,21 @@ export async function isOverlapEdgeMoot(
   // until GitHub reports it terminal (closed here; merged is handled by the caller's merged check)
   // or the withdrawal is confirmed (which clears the ledger entry).
   const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
-  if (leader?.status === "queued" || (await (io.queueOutstanding ?? ((k) => hasOutstandingQueueEntry(data, k)))(depKey))) {
-    return (await queueEntryLiveness(parsed.repo, parsed.number, token, io)) === "gone";
+  // A STOPPED leader (untracked, cancelled, or converged without merge intent) is never re-armed, so
+  // once its queue entry is gone it can never land. An ACTIVELY managed leader evicted from its queue
+  // is re-armed by the queued poller and re-enqueued (PR #1137 review): queue absence must not waive
+  // its follower's edge — only a CLOSED-unmerged leader does.
+  const stopped =
+    !leader ||
+    leader.status === "abandoned" ||
+    leader.derived_status === "abandoned" ||
+    (leader.status === "converged" && !leader.merge_requested);
+  const outstanding = await (io.queueOutstanding ?? ((k) => hasOutstandingQueueEntry(data, k)))(depKey);
+  if (stopped && (leader?.status === "queued" || outstanding)) {
+    const since = typeof outstanding === "object" && outstanding !== null ? outstanding.since : undefined;
+    return (await queueEntryLiveness(parsed.repo, parsed.number, token, { ...io, since })) === "gone";
   }
-  if (!leader) return true;
-  if (leader.status === "abandoned" || leader.derived_status === "abandoned") return true;
-  if (leader.status === "converged" && !leader.merge_requested) return true;
+  if (stopped) return true;
   const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
   return classifyPrLiveness(st) === "closed";
 }
@@ -311,6 +320,8 @@ export async function queueEntryLiveness(
   io: {
     fetchState?: typeof fetchPrState;
     readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
+    /** When the outstanding enqueue attempt was made: an older Mergify departure cannot clear it. */
+    since?: string;
   } = {},
 ): Promise<"gone" | "merged" | "live"> {
   const st = await (io.fetchState ?? fetchPrState)(repo, number, token, { withMergeQueue: true });
@@ -318,7 +329,7 @@ export async function queueEntryLiveness(
   if (live === "merged") return "merged";
   if (live === "closed" || st?.mergeQueueEntry === false) return "gone";
   const comments = await (io.readComments ?? listIssueComments)(repo, number, token).catch(() => null);
-  if (comments && mergifyQueueState(comments).kind === "left") return "gone";
+  if (comments && mergifyQueueState(comments, io.since).kind === "left") return "gone";
   return "live";
 }
 

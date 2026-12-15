@@ -81,24 +81,36 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
   await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
 }
 
-/** Pure: whether an audit trail leaves an external landing-queue entry OUTSTANDING — its newest
- * `queued` row is not followed by a confirmed `dequeued` or a `merged` row. Unlike the row's
- * `status`, this survives an escalation / cancel that changes `status` without withdrawing the PR
- * from its queue (PR #1137 review), so a barrier keyed on it clears only on confirmed withdrawal or
- * landing. */
-export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown }[]): boolean {
-  let lastQueued = Number.NEGATIVE_INFINITY;
+/** Pure: the external landing-queue entry an audit trail leaves OUTSTANDING, or null. The newest
+ * `queued` row — or `enqueue-posted` write-ahead row (a Mergify command whose confirmation timed out
+ * can still enqueue the PR; PR #1137 review) — not followed by a confirmed `dequeued` or a `merged`
+ * row. Unlike the row's `status`, this survives an escalation / cancel that changes `status` without
+ * withdrawing the PR from its queue, so a barrier keyed on it clears only on confirmed withdrawal or
+ * landing. `since` is that attempt's time: a queue departure reported BEFORE it says nothing about
+ * the entry it may have created, so the liveness check anchors on it. */
+export function outstandingQueueEntry(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[],
+): { since?: string } | null {
+  let last: { id: number; at?: unknown } | null = null;
   let lastCleared = Number.NEGATIVE_INFINITY;
   for (const r of rows) {
     const id = Number(r.id);
     if (!Number.isFinite(id)) continue;
-    if (r.outcome === "queued") lastQueued = Math.max(lastQueued, id);
-    else if (r.outcome === DEQUEUED_OUTCOME || r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+    if (r.outcome === "queued" || r.outcome === "enqueue-posted") {
+      if (last === null || id > last.id) last = { id, at: r.at };
+    } else if (r.outcome === DEQUEUED_OUTCOME || r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
   }
-  return lastQueued > lastCleared;
+  if (last === null || last.id <= lastCleared) return null;
+  // An unparseable (legacy) time cannot anchor anything: fall back to the unanchored check.
+  return typeof last.at === "string" && Number.isFinite(Date.parse(last.at)) ? { since: last.at } : {};
+}
+
+/** Pure: whether {@link outstandingQueueEntry} finds an outstanding entry. */
+export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[]): boolean {
+  return outstandingQueueEntry(rows) !== null;
 }
 
 /** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. */
-export async function hasOutstandingQueueEntry(data: DataLayer, prKey: string): Promise<boolean> {
-  return queueEntryOutstanding(await data.table("merges", "id").find({ pr_key: prKey }));
+export async function hasOutstandingQueueEntry(data: DataLayer, prKey: string): Promise<{ since?: string } | null> {
+  return outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }));
 }

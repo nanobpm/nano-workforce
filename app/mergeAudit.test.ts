@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
+import { outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -89,4 +89,16 @@ test("queueEntryOutstanding PR #1137 review: a queued row stays outstanding unti
   assertEquals(queueEntryOutstanding([{ id: 1, outcome: "queued" }, { id: 2, outcome: "dequeued" }]), false);
   assertEquals(queueEntryOutstanding([{ id: 1, outcome: "queued" }, { id: 2, outcome: "merged" }]), false);
   assertEquals(queueEntryOutstanding([{ id: 2, outcome: "dequeued" }, { id: 3, outcome: "queued" }]), true);
+  // An unconfirmed Mergify command (write-ahead `enqueue-posted` + `blocked`) can still enqueue the PR.
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "enqueue-posted" }, { id: 2, outcome: "blocked" }]), true);
+  assertEquals(queueEntryOutstanding([{ id: 1, outcome: "enqueue-posted" }, { id: 2, outcome: "dequeued" }]), false);
+  // The anchor is the NEWEST outstanding attempt's time.
+  assertEquals(
+    outstandingQueueEntry([
+      { id: 1, outcome: "queued", at: "2026-12-01T00:00:00Z" },
+      { id: 2, outcome: "dequeued" },
+      { id: 3, outcome: "enqueue-posted", at: "2026-12-02T00:00:00Z" },
+    ]),
+    { since: "2026-12-02T00:00:00Z" },
+  );
 });

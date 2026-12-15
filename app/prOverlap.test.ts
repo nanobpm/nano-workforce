@@ -402,10 +402,22 @@ test("isOverlapEdgeMoot PR #1137 review: a cancelled/escalated leader still in i
   // GitHub reports it closed → the entry is gone, so the edge is moot.
   assertEquals(await check({ status: "queued", derived_status: "abandoned" }, true, closed), true);
   // A confirmed native dequeue (`mergeQueueEntry === false`) is moot — same rule as the barrier.
-  assertEquals(await check({ status: "escalated" }, true, async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any), true);
+  assertEquals(await check({ status: "abandoned" }, true, async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any), true);
+  // An ACTIVELY managed leader evicted from its queue is re-armed and re-enqueued: queue absence
+  // must not waive the edge (PR #1137 review) — only a closed-unmerged leader does.
+  const offQueue = async () => ({ merged: false, state: "open", mergeQueueEntry: false }) as any;
+  assertEquals(await check({ status: "queued" }, true, offQueue), false);
+  assertEquals(await check({ status: "escalated" }, true, offQueue), false);
+  assertEquals(await check({ status: "queued" }, true, closed), true);
   // Mergify repo: its own newest status says the leader LEFT the queue → moot.
   comments = [{ id: 1, login: "mergify[bot]", body: "### 🛑 Queue command cancelled", createdAt: "2026-12-05T07:00:00Z" }];
-  assertEquals(await check({ status: "escalated" }, true), true);
+  assertEquals(await check({ status: "abandoned" }, true), true);
+  assertEquals(await check({ status: "escalated" }, true), false);
+  // A departure OLDER than the outstanding enqueue attempt cannot clear it (PR #1137 review).
+  const checkSince = (since: string) =>
+    isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: open, fetchLeader: async () => ({ status: "abandoned" }), queueOutstanding: async () => ({ since }), readComments: async () => comments });
+  assertEquals(await checkSince("2026-12-05T08:00:00Z"), false);
+  assertEquals(await checkSince("2026-12-05T06:00:00Z"), true);
   comments = [];
   // Withdrawal confirmed (ledger cleared) → the stopped leader is moot as before.
   assertEquals(await check({ status: "abandoned" }, false), true);
