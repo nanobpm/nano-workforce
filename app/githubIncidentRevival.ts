@@ -63,13 +63,32 @@ export function decideRevival(inc: IncidentSummary, now: Date = new Date(), rand
   return { revive: true, attempt: st.attempts + 1 };
 }
 
-/** The poll pass: revive due GitHub-transient incidents. Returns the revived incident keys. */
+/** The engine's `searchIncidents` returns ONE server page of at most this many rows (no cursor). */
+export const INCIDENT_PAGE_SIZE = 100;
+
+/** Collect ACTIVE incidents. The unfiltered read is a single capped page, so when it comes back full
+ * (unrelated / permanent / exhausted incidents could fill it and starve the rest), also query each
+ * tracked process instance directly — a per-instance read cannot be crowded out by other instances. */
+async function activeIncidents(engine: Pick<EngineClient, "searchIncidents">, trackedInstances: () => Iterable<string>): Promise<IncidentSummary[]> {
+  const page = await engine.searchIncidents({ state: "ACTIVE" });
+  if (page.length < INCIDENT_PAGE_SIZE) return page;
+  const byKey = new Map(page.map((i) => [i.incidentKey, i]));
+  for (const pik of new Set(trackedInstances())) {
+    for (const i of await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: pik })) byKey.set(i.incidentKey, i);
+  }
+  return [...byKey.values()];
+}
+
+/** The poll pass: revive due GitHub-transient incidents. Returns the revived incident keys.
+ * `trackedInstances` lists the process instances the app tracks (consulted only when the unfiltered
+ * incident page is full). */
 export async function pollGithubTransientIncidents(
   engine: Pick<EngineClient, "searchIncidents" | "updateJobRetries" | "resolveIncident">,
   now: Date = new Date(),
   rand: () => number = Math.random,
+  trackedInstances: () => Iterable<string> = () => [],
 ): Promise<string[]> {
-  const incidents = await engine.searchIncidents({ state: "ACTIVE" });
+  const incidents = await activeIncidents(engine, trackedInstances);
   const revived: string[] = [];
   const live = new Set<string>();
   for (const inc of incidents) {
@@ -77,13 +96,13 @@ export async function pollGithubTransientIncidents(
     const d = decideRevival(inc, now, rand);
     if (!d.revive || !inc.jobKey) continue;
     const st = ledger.get(inc.jobKey);
-    if (st) {
-      st.attempts = d.attempt;
-      st.lastAt = now.getTime();
-    }
+    // The timestamp throttles every attempt (failed engine writes included); the BUDGET is consumed
+    // only once both writes succeed, so a transient engine-side failure cannot exhaust it.
+    if (st) st.lastAt = now.getTime();
     try {
       await engine.updateJobRetries({ jobKey: inc.jobKey, retries: 1 });
       await engine.resolveIncident({ incidentKey: inc.incidentKey });
+      if (st) st.attempts = d.attempt;
       revived.push(inc.incidentKey);
     } catch (err) {
       console.error(`[poller] revive incident ${inc.incidentKey}: ${err instanceof Error ? err.message : String(err)}`);

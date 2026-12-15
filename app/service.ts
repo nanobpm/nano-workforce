@@ -7071,7 +7071,12 @@ export async function pollOnce(
   // Issue #1252 backstop: revive incidents parked by a transient GitHub failure (rate-limit window,
   // 5xx) once the quota has reset — engine-only, best-effort, bounded per job.
   try {
-    for (const key of await pollGithubTransientIncidents(engine)) console.log(`[poller] incident ${key}: transient GitHub failure — retry restored and resolved (#1252)`);
+    for (const key of await pollGithubTransientIncidents(engine, new Date(), Math.random, () =>
+      data
+        .source()
+        .db.all<{ k: string }>(`SELECT DISTINCT process_key AS k FROM pull_requests WHERE process_key IS NOT NULL AND status IN (${PR_ACTIVE_STATUSES.map(() => "?").join(",")})`, [...PR_ACTIVE_STATUSES])
+        .map((r) => r.k),
+    )) console.log(`[poller] incident ${key}: transient GitHub failure — retry restored and resolved (#1252)`);
   } catch (err) {
     console.error(`[poller] github-transient incidents: ${err instanceof Error ? err.message : String(err)}`);
   }

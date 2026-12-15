@@ -79,3 +79,52 @@ test("revival: bounded per job — a persistently failing job is left for a huma
   assert.equal(revivals, MAX_REVIVALS);
   assert.deepEqual(decideRevival(inc({ incidentKey: "late" }), later(minute + 500)), { revive: false, reason: "exhausted" });
 });
+
+test("revival: a failed engine write throttles but does NOT consume the budget (#1252)", async () => {
+  let fail = true;
+  const engine = {
+    searchIncidents: async () => [inc()],
+    updateJobRetries: async () => {
+      if (fail) throw new Error("engine down");
+    },
+    resolveIncident: async () => {},
+  };
+  let minute = 0;
+  for (let i = 0; i < MAX_REVIVALS + 2; i++) {
+    minute += 120;
+    assert.deepEqual(await pollGithubTransientIncidents(engine, later(minute), () => 0.5), []);
+  }
+  fail = false;
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(minute + 120), () => 0.5), ["i1"]);
+});
+
+test("revival: a full unfiltered incident page also scans tracked instances so it cannot starve them (#1252)", async () => {
+  const filler = Array.from({ length: 100 }, (_, n) => inc({ incidentKey: `f${n}`, jobKey: `fj${n}`, processInstanceKey: `fp${n}`, errorMessage: "boom: unrelated" }));
+  const seen: unknown[] = [];
+  const engine = {
+    searchIncidents: async (f?: { processInstanceKey?: string }) => {
+      seen.push(f);
+      return f?.processInstanceKey === "p1" ? [inc()] : filler;
+    },
+    updateJobRetries: async () => {},
+    resolveIncident: async () => {},
+  };
+  await pollGithubTransientIncidents(engine, t0, () => 0.5, () => ["p1"]);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5, () => ["p1"]), ["i1"]);
+});
+
+test("revival: a confirmed primary limit with a positive cached sample waits for that sample's window reset (#1252)", () => {
+  // The classifier reads the quota cache against the wall clock, so anchor this test to it.
+  const n0 = new Date();
+  const at = (mins: number) => new Date(n0.getTime() + mins * 60_000);
+  const reset = at(50);
+  const h = new Map([
+    ["x-ratelimit-resource", "graphql"],
+    ["x-ratelimit-remaining", "1200"],
+    ["x-ratelimit-limit", "5000"],
+    ["x-ratelimit-reset", String(Math.floor(reset.getTime() / 1000))],
+  ]);
+  recordGithubQuota({ get: (k: string) => h.get(k) ?? null }, n0);
+  decideRevival(inc(), n0);
+  assert.deepEqual(decideRevival(inc(), at(30)), { revive: false, reason: "waiting" });
+});
