@@ -636,8 +636,20 @@ export function findAuthorReply(comments: readonly IssueComment[], author: strin
  *  reply already correlated (instance moved on) is never re-published. */
 async function awaitingReply(engine: EngineClient, processKey: string, runId: string): Promise<boolean> {
   const waits = await engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "MESSAGE" });
-  return waits.some((w) => w.waitStateType === "MESSAGE" && w.messageName === TRIAGE_REPLY_MESSAGE && (w.correlationKey === undefined || w.correlationKey === runId));
+  if (waits.some((w) => w.waitStateType === "MESSAGE" && w.messageName === TRIAGE_REPLY_MESSAGE && (w.correlationKey === undefined || w.correlationKey === runId))) {
+    return true;
+  }
+  // Issue #1247: from engine-wasm 0.22 (Zeebe parity) the token waits ON the event-based gateway,
+  // which holds the reply subscription — the `wait-reply` catch is not activated until the message
+  // fires, so a wait-state read joined to active elements can miss the park. An active `gw-reply`
+  // (0.22+) or `wait-reply` (0.21) element is the same open wait on either engine.
+  const active = await engine.searchElementInstances({ processInstanceKey: processKey, state: "ACTIVE" });
+  return active.some((e) => TRIAGE_REPLY_WAIT_ELEMENTS.has(e.elementId));
 }
+
+/** The element ids that denote "parked on the author-reply wait" across engine versions (#1247):
+ *  the event-based gateway (0.22+, Zeebe parity) or its message catch (0.21). */
+export const TRIAGE_REPLY_WAIT_ELEMENTS: ReadonlySet<string> = new Set(["gw-reply", "wait-reply"]);
 
 /** The poller pass (issue #1157): for every run parked on the author-reply wait, read the issue's
  *  comments and, when the author replied, publish `triage-author-reply` (correlated by the run's key)

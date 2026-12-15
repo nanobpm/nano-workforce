@@ -798,3 +798,17 @@ test("triage_runs_view (the page read model): a committed operator cancel reads 
   const text = JSON.stringify(page);
   assert(text.includes('"table":"triage_runs_view"') && text.includes('"field":"effective_status"'), "the page renders the effective status");
 });
+
+test("pollTriageReplies: an open reply wait is detected on the event-based gateway (engine-wasm 0.22+) and on the catch (0.21) (#1247)", async () => {
+  for (const elementId of ["gw-reply", "wait-reply"]) {
+    const { app, stub } = await parkedOnReply();
+    stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+    // Hide the MESSAGE wait-state park (the 0.22 gateway-held subscription the wait-state read misses)
+    // and report the given element as the active wait instead.
+    // Patch the real client in place (an Object.create proxy breaks its #private fields on publish).
+    const engine = app.engine;
+    engine.searchElementInstanceWaitStates = async () => [];
+    engine.searchElementInstances = async (f) => [{ elementInstanceKey: "1", processInstanceKey: String(f?.processInstanceKey), elementId, state: "ACTIVE" }];
+    assertEquals(await pollTriageReplies(app.db, engine, stub.github), 1, `the reply is delivered while ${elementId} is the active wait`);
+  }
+});
