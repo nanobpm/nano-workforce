@@ -92,6 +92,13 @@ test("feature.bpmn: every normal end releases the repo lock first", () => {
   assert.match(xml, /<zeebe:taskDefinition type="lock.release" \/>/);
 });
 
+test("feature.bpmn: the lock is released BEFORE the blocked human wait, not after it", () => {
+  const xml = readFileSync(join(APP_ROOT, "resources", "processes", "feature.bpmn"), "utf8");
+  const into = [...xml.matchAll(/<bpmn:sequenceFlow id="[^"]+"[^>]*sourceRef="([^"]+)" targetRef="feature-blocked"/g)].map((m) => m[1]);
+  assert.deepEqual(into, ["lock-release-blocked"]);
+  assert.match(xml, /<bpmn:serviceTask id="lock-release-blocked"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="lock.release" \/>/);
+});
+
 describe("feature.bpmn repo lock (issue #1315)", () => {
   let restoreGithub: (() => void) | undefined;
   before(() => {

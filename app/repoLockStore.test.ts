@@ -127,3 +127,21 @@ test("cancel: releaseRepoLocksForProcess frees the cancelled run's lock and gran
   assertEquals(published.map((m) => m.correlationKey), ["o/r#2"]);
   assertEquals(await releaseRepoLocksForProcess(data, engine, "p-unknown"), 0);
 });
+
+test("repo case does not split the lock set: an exclusive run on O/R waits behind a shared o/r holder", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  feature(raw, "o/r#2", "running", "p2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: "o/r", runKey: "o/r#1", mode: "shared" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: " O/R ", runKey: "o/r#2", mode: "exclusive" })).granted, false);
+  const rel = await releaseRepoLock(data, engine, { repo: "O/r", runKey: "o/r#1" });
+  assertEquals(rel, { released: true, granted: ["o/r#2"] });
+});
+
+test("repo case does not hide an implicit legacy holder tracked under a different case", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#9", "converging");
+  assertEquals((await implicitHolders(data, "O/R")).includes("o/r#9"), true);
+  feature(raw, "o/r#2", "running", "p2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: "O/R", runKey: "o/r#2", mode: "exclusive" })).granted, false);
+});

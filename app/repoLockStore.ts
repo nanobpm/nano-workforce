@@ -35,10 +35,15 @@ export function lockModeOf(raw: unknown): LockMode {
   return raw === "exclusive" ? "exclusive" : "shared";
 }
 
-const lockKey = (repo: string): string => `repo-lock:${repo.toLowerCase()}`;
+/** The ONE repo normalisation: GitHub repo names are case-insensitive, so every lock key, row, and
+ *  comparison uses the trimmed, lowercased form (queries also compare COLLATE NOCASE so mixed-case
+ *  rows in the tracked views still match). */
+export const normaliseRepo = (repo: string): string => repo.trim().toLowerCase();
+
+const lockKey = (repo: string): string => `repo-lock:${normaliseRepo(repo)}`;
 
 async function rowsFor(data: DataLayer, repo: string): Promise<RepoLockRow[]> {
-  return data.open().query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ?`, [repo]);
+  return data.open().query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
 }
 
 function toEntry(r: RepoLockRow): LockEntry {
@@ -67,10 +72,10 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
   const fv = trackingTargetFor("feature_runs");
   const pv = trackingTargetFor("pull_requests");
   const features = await db.query<TrackedFeature>(
-    `SELECT "feature_key", "pr_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "repo" = ?`,
+    `SELECT "feature_key", "pr_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "repo" = ? COLLATE NOCASE`,
     [repo],
   );
-  const prs = await db.query<TrackedPr>(`SELECT "pr_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ?`, [repo]);
+  const prs = await db.query<TrackedPr>(`SELECT "pr_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
   const featureActive = new Set(activeStatusesFor("feature_runs"));
   const prActive = new Set(activeStatusesFor("pull_requests"));
   const ownedPrs = new Set(features.filter((f) => locked.has(f.feature_key) && f.pr_key).map((f) => String(f.pr_key)));
@@ -88,7 +93,7 @@ async function regrant(data: DataLayer, engine: EngineClient | null, repo: strin
   const grants = planGrants(live.map(toEntry), await implicitHolders(data, repo, rows));
   const db = data.open();
   for (const runKey of grants) {
-    await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? AND "run_key" = ? AND "state" = 'queued'`, [ts, repo, runKey]);
+    await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [ts, repo, runKey]);
     await db.exec(`UPDATE "feature_runs" SET "status" = 'running', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?`, [ts, runKey, WAITING_LOCK_STATUS]);
   }
   if (engine) {
@@ -123,6 +128,7 @@ export async function acquireRepoLock(
   input: { repo: string; runKey: string; mode: LockMode; processKey?: string | null; now?: string },
 ): Promise<AcquireResult> {
   const ts = input.now ?? new Date().toISOString();
+  input = { ...input, repo: normaliseRepo(input.repo) };
   return withKeyLock(lockKey(input.repo), async () => {
     const db = data.open();
     await db.exec(
@@ -152,9 +158,10 @@ export async function releaseRepoLock(
   input: { repo: string; runKey: string; now?: string },
 ): Promise<{ released: boolean; granted: string[] }> {
   const ts = input.now ?? new Date().toISOString();
+  input = { ...input, repo: normaliseRepo(input.repo) };
   return withKeyLock(lockKey(input.repo), async () => {
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? AND "run_key" = ? AND "state" != '${RELEASED}'`,
+      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'`,
       [input.repo, input.runKey],
     );
     const granted = await regrant(data, engine, input.repo, ts);
