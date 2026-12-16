@@ -3958,8 +3958,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
     if (pr.status === "merged") continue;
     const { repo, number, pr_key: prKey } = pr;
     try {
+      // Under the merge worker's per-PR dependency lock (PR #1314 review): the worker holds it across
+      // its native `mergePr`, so an in-flight arm can't land between this read and the dequeue audit.
+      await withDependencyLock(prKey, async () => {
       const outstanding = await hasOutstandingQueueEntry(data, prKey);
-      if (outstanding === null) continue;
+      if (outstanding === null) return;
       const eviction = await evictFromLandingQueue({
         loadProtocol: () => loadMergeProtocolChecked(repo, token),
         dequeueNative: () => dequeuePr(repo, number, token),
@@ -3973,17 +3976,17 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (eviction.kind !== "removed") {
         console.log(`[poller] held ${pr.status} PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
         heldWithdrawalPending.add(prKey);
-        continue;
+        return;
       }
       await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
       console.log(`[poller] held ${pr.status} PR's outstanding queue entry withdrawn -> ${prKey}`);
+      });
     } catch (err) {
       console.warn(`[poller] held-PR queue withdrawal ${prKey}: ${err}`);
     }
   }
   for (const pr of await prs(data).find({ status: "queued" })) {
     const { repo, number, pr_key: prKey } = pr;
-    if (heldWithdrawalPending.has(prKey)) continue; // withdrawal already attempted this pass; retry next
     try {
       const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
@@ -3999,12 +4002,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // (it stays `queued`, scanned every pass) until removal is confirmed; then re-arm, where the
       // land-time worker refuses the held run and escalates.
       if (pr.merge_requested === 0) {
+        // Below the terminal pre-check (PR #1314 review): only duplicate withdrawal work is skipped,
+        // never a merged/closed reconciliation.
+        if (heldWithdrawalPending.has(prKey)) continue; // withdrawal already attempted this pass; retry next
         // Withdraw from the external queue FIRST (PR #1314 review): only the workflow advancement
         // below depends on an open `merge-evicted` subscription — an unavailable engine or a token
         // outside the wait must never leave the held PR in the queue to land. Skip it once removal is
         // already recorded (no outstanding entry), so a closed subscription gate below doesn't re-evict
         // and re-audit every pass.
         // A `queued` row with NO clearing ledger row (legacy / unaudited) still fails closed: evict.
+        const withdrawn = await withDependencyLock(prKey, async (): Promise<boolean> => {
         const heldOutstanding = await hasOutstandingQueueEntry(data, prKey);
         const removalRecorded =
           heldOutstanding === null &&
@@ -4022,10 +4029,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         });
         if (eviction.kind !== "removed") {
           console.log(`[poller] held queued PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
-          continue;
+          return false;
         }
         await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
         }
+        return true;
+        });
+        if (!withdrawn) continue;
         if (rest) {
           const owner = pr.process_key != null ? String(pr.process_key) : "";
           if (owner === "") continue;
