@@ -1,3 +1,9 @@
+## [0.255.2](https://github.com/nanobpm/nano-workforce/compare/v0.255.1...v0.255.2) (2026-12-16)
+
+### Bug Fixes
+
+* **overlap:** serialize per-PR body refresh so a stale refresh cannot overwrite corrected bodies ([#1281](https://github.com/nanobpm/nano-workforce/issues/1281)) ([7bba2af](https://github.com/nanobpm/nano-workforce/commit/7bba2afe715e53f66b0a155ecc29a38ea9cf9aec)), closes [#1232](https://github.com/nanobpm/nano-workforce/issues/1232)
+
 ## [0.255.1](https://github.com/nanobpm/nano-workforce/compare/v0.255.0...v0.255.1) (2026-12-16)
 
 ### Bug Fixes
