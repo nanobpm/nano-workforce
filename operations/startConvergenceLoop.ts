@@ -15,7 +15,7 @@
 
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { fetchIssueLabels } from "../app/github.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
@@ -82,7 +82,9 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   }
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
+  let autoAcceptBefore: number | null = null;
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+    if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
     const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
@@ -114,6 +116,9 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     if (typeof body.maxRounds === "number") req.maxRounds = maxRounds;
     if (customInstructions != null) req.customInstructions = customInstructions;
     if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
+    if (autoAccept.value !== undefined) req.autoAcceptAfterRounds = { from: autoAcceptBefore, to: autoAccept.value };
+    const slaRequested = Reflect.get(body, "agentSlaTimeout");
+    if (typeof slaRequested === "string" && slaRequested.trim() !== "") req.agentSlaTimeout = slaRequested;
     return {
       status: 200,
       body: {

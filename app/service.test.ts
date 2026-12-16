@@ -4108,6 +4108,7 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
       root_request_key: PR_KEY, merge_requested: 0, converged_at: null, max_rounds: 5,
       auto_resolve_escalations: 0, custom_instructions: 0, custom_instructions_text: null,
     };
+    const policies = new Map<string, number>();
     const stores: Record<string, { rows: unknown[]; key: string }> = {
       pull_requests: { rows: [live], key: "pr_key" },
       escalations: { rows: [], key: "id" },
@@ -4116,6 +4117,12 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     const data = {
       table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
       open: () => memOpen(stores),
+      source: () => ({
+        db: {
+          all: (_sql: string, [k]: unknown[]) => (policies.has(String(k)) ? [{ after_rounds: policies.get(String(k)) }] : []),
+          run: (_sql: string, [k, n]: unknown[]) => { policies.set(String(k), Number(n)); },
+        },
+      }),
     } as any;
     const engine = {
       createInstance: () => Promise.reject(new Error("must not start a second loop")),
@@ -4155,5 +4162,20 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(narrowed.body.reconciled.applied, [{ field: "autoMerge", from: true, to: false }]);
     assertEquals(narrowed.body.reconciled.unchanged.sort(), ["autoResolveEscalations", "dependsOn"]);
     assertEquals(narrowed.body.reconciled.ignored, []);
+
+    // autoAcceptAfterRounds IS applied to the live run; an explicit agentSlaTimeout is ignored.
+    const policy = await call({ pr: PR_KEY, autoAcceptAfterRounds: 3, agentSlaTimeout: "PT1H" });
+    assertEquals(policy.status, 200);
+    assertEquals(policy.body.reconciled.applied, [{ field: "autoAcceptAfterRounds", from: null, to: 3 }]);
+    assertEquals(policy.body.reconciled.ignored.map((i: any) => i.field), ["agentSlaTimeout"]);
+    const again = await call({ pr: PR_KEY, autoAcceptAfterRounds: 3 });
+    assertEquals(again.body.reconciled.unchanged, ["autoAcceptAfterRounds"]);
+
+    // A legacy row (merge_requested NULL): unknown intent gets its own reason, not "fixed once set".
+    (stores.pull_requests.rows[0] as any).merge_requested = null;
+    const legacy = await call({ pr: PR_KEY, autoMerge: true });
+    assertEquals(legacy.body.reconciled.ignored.length, 1);
+    assertEquals(legacy.body.reconciled.ignored[0].field, "autoMerge");
+    assertEquals(/unknown/.test(legacy.body.reconciled.ignored[0].reason), true);
   });
 });

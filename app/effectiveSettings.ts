@@ -118,6 +118,10 @@ export interface AdoptionRequest {
   maxRounds?: number;
   customInstructions?: string;
   dependsOn?: string[];
+  /** The per-run auto-accept threshold the caller sent, with the live loop's value before it. */
+  autoAcceptAfterRounds?: { from: number | null; to: number };
+  /** The caller sent an explicit `agentSlaTimeout` — a live loop keeps its own SLA. */
+  agentSlaTimeout?: string;
 }
 
 export interface ReconciledChange {
@@ -146,7 +150,12 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
     else if (from === to) out.unchanged.push(field);
     else out.applied.push({ field, from, to });
   };
-  if (req.autoMerge !== undefined) {
+  if (req.autoMerge !== undefined && after.autoMerge == null) {
+    out.ignored.push({
+      field: "autoMerge",
+      reason: "the live loop's merge intent is unknown (legacy row) — cancel and resubmit to set it",
+    });
+  } else if (req.autoMerge !== undefined) {
     scalar(
       "autoMerge",
       req.autoMerge,
@@ -172,6 +181,14 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
       field: "customInstructions",
       reason: "live run keeps its own — cancel and resubmit, or steer through a PR comment",
     });
+  }
+  if (req.autoAcceptAfterRounds !== undefined) {
+    const { from, to } = req.autoAcceptAfterRounds;
+    if (from === to) out.unchanged.push("autoAcceptAfterRounds");
+    else out.applied.push({ field: "autoAcceptAfterRounds", from, to });
+  }
+  if (req.agentSlaTimeout !== undefined) {
+    out.ignored.push({ field: "agentSlaTimeout", reason: "live run keeps its own agent SLA — cancel and resubmit to change it" });
   }
   if (req.dependsOn !== undefined) {
     const prior = new Set(report.dependsOnBefore);
