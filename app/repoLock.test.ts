@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type LockEntry, planGrants, releaseLock, requestLock } from "./repoLock.ts";
 
-const q = (runKey: string, mode: LockEntry["mode"], t: string, exempt = false): LockEntry => ({
+const q = (runKey: string, mode: LockEntry["mode"], t: string, dependents: readonly string[] = []): LockEntry => ({
   runKey,
   mode,
   state: "queued",
   requestedAt: t,
-  exempt,
+  dependents,
 });
 const h = (runKey: string, mode: LockEntry["mode"], t: string): LockEntry => ({ ...q(runKey, mode, t), state: "held" });
 
@@ -26,10 +26,10 @@ test("FIFO among exclusives", () => {
   assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("y", "exclusive", "3")]), []);
 });
 test("an exempt dependency bypasses writer priority", () => {
-  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("dep", "shared", "3", true), h("a", "shared", "1")]), ["dep"]);
+  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("dep", "shared", "3", ["x"]), h("a", "shared", "1")]), ["dep"]);
 });
 test("on an idle repo a queued exempt dependency is granted before the exclusive", () => {
-  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("dep", "shared", "3", true)]), ["dep"]);
+  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("dep", "shared", "3", ["x"])]), ["dep"]);
   assert.deepEqual(planGrants([h("dep", "shared", "3"), q("x", "exclusive", "2")]), []);
   assert.deepEqual(planGrants([q("x", "exclusive", "2")]), ["x"]);
 });
@@ -44,7 +44,7 @@ test("acquire and release are idempotent", () => {
 });
 
 test("an exempt dependency queued after its exclusive dependent is held is still granted", () => {
-  assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("dep", "shared", "3", true)]), ["dep"]);
+  assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("dep", "shared", "3", ["x"])]), ["dep"]);
 });
 
 test("a non-exempt shared request stays queued while an exclusive is held", () => {
@@ -53,21 +53,34 @@ test("a non-exempt shared request stays queued while an exclusive is held", () =
 
 test("an exempt exclusive dependency is scheduled before its queued exclusive dependent", () => {
   // Idle repo: X queued first, its exempt exclusive prerequisite D queued after → D first.
-  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("d", "exclusive", "3", true)]), ["d"]);
+  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("d", "exclusive", "3", ["x"])]), ["d"]);
   // While D holds, X (and everything else) waits: mutual exclusion is preserved.
-  const dHeld: LockEntry = { ...h("d", "exclusive", "3"), exempt: true };
+  const dHeld: LockEntry = { ...h("d", "exclusive", "3"), dependents: ["x"] };
   assert.deepEqual(planGrants([dHeld, q("x", "exclusive", "2"), q("s", "shared", "4")]), []);
 });
 test("an exempt exclusive dependency is granted while its exclusive dependent is held", () => {
-  assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("d", "exclusive", "3", true)]), ["d"]);
+  assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("d", "exclusive", "3", ["x"])]), ["d"]);
 });
 test("exempt exclusive dependencies stay mutually exclusive with each other and with exempt shared ones", () => {
-  assert.deepEqual(planGrants([h("x", "exclusive", "1"), q("d1", "exclusive", "2", true), q("d2", "exclusive", "3", true)]), ["d1"]);
-  const sHeld: LockEntry = { ...h("s", "shared", "2"), exempt: true };
-  assert.deepEqual(planGrants([h("x", "exclusive", "1"), sHeld, q("d", "exclusive", "3", true)]), []);
-  assert.deepEqual(planGrants([h("x", "exclusive", "1"), q("d", "exclusive", "2", true), q("s", "shared", "3", true)]), ["d"]);
+  assert.deepEqual(planGrants([h("x", "exclusive", "1"), q("d1", "exclusive", "2", ["x"]), q("d2", "exclusive", "3", ["x"])]), ["d1"]);
+  const sHeld: LockEntry = { ...h("s", "shared", "2"), dependents: ["x"] };
+  assert.deepEqual(planGrants([h("x", "exclusive", "1"), sHeld, q("d", "exclusive", "3", ["x"])]), []);
+  assert.deepEqual(planGrants([h("x", "exclusive", "1"), q("d", "exclusive", "2", ["x"]), q("s", "shared", "3", ["x"])]), ["d"]);
 });
 test("an exempt exclusive dependency still waits for non-dependent shared and legacy holders", () => {
-  assert.deepEqual(planGrants([h("a", "shared", "1"), q("d", "exclusive", "2", true)]), []);
-  assert.deepEqual(planGrants([q("d", "exclusive", "2", true)], ["legacy"]), []);
+  assert.deepEqual(planGrants([h("a", "shared", "1"), q("d", "exclusive", "2", ["x"])]), []);
+  assert.deepEqual(planGrants([q("d", "exclusive", "2", ["x"])], ["legacy"]), []);
+});
+test("a prerequisite does not bypass an unrelated exclusive holder (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    assert.deepEqual(planGrants([h("y", "exclusive", "1"), q("x", "exclusive", "2"), q("d", mode, "3", ["x"])]), []);
+  }
+});
+test("a prerequisite does not bypass an unrelated queued exclusive ahead of it (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    assert.deepEqual(planGrants([h("a", "shared", "1"), q("y", "exclusive", "2"), q("x", "exclusive", "3"), q("d", mode, "4", ["x"])]), []);
+  }
+});
+test("a queued exempt exclusive keeps writer priority over later readers", () => {
+  assert.deepEqual(planGrants([h("a", "shared", "1"), q("d", "exclusive", "2", ["x"]), q("s", "shared", "3"), q("x", "exclusive", "4")]), []);
 });
