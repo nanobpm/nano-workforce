@@ -33,6 +33,12 @@ test("classify: gh primary rate-limit 403 is transient", () => {
   assertEquals(f.cause, "rate-limit");
 });
 
+test("classify: gh GraphQL 'rate limit ALREADY exceeded' is a transient rate limit (#1252)", () => {
+  const f = classifyGithubError(new Error("refs read failed: GraphQL: API rate limit already exceeded for user ID 1325943."));
+  assertEquals(f.transient, true);
+  assertEquals(f.cause, "rate-limit");
+});
+
 test("classify: secondary rate limit is transient", () => {
   const f = classifyGithubError(new Error("You have exceeded a secondary rate limit. Please wait a few minutes (HTTP 403)"));
   assertEquals(f.transient, true);

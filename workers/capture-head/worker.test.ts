@@ -5,6 +5,8 @@ import { makeHandler } from "./worker.ts";
 const assertEquals = (a: unknown, b: unknown, m?: string) => assert.deepStrictEqual(a, b, m);
 
 // The worker reads only `job.variables`, so a bare stub job suffices.
+const NO_RETRY = { captureTransient: false, captureEscalate: false, captureRetryRound: 0 };
+
 const job = (variables: Record<string, unknown>) => ({ variables }) as never;
 
 test("capture-head: reads the head via the carried repo/prNumber and publishes it as roundEntryHead", async () => {
@@ -16,7 +18,7 @@ test("capture-head: reads the head via the carried repo/prNumber and publishes i
     },
   });
   const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
-  assertEquals(out, { roundEntryHead: "sha-abc" });
+  assertEquals(out, { roundEntryHead: "sha-abc", ...NO_RETRY });
   assertEquals(seen, ["o/r", 1], "the carried repo/prNumber drive the head read");
 });
 
@@ -29,7 +31,7 @@ test("capture-head: falls back to parsing the prKey when repo/prNumber are absen
     },
   });
   const out = await handler(job({ prKey: "owner/repo#42" }), {} as never);
-  assertEquals(out, { roundEntryHead: "sha-def" });
+  assertEquals(out, { roundEntryHead: "sha-def", ...NO_RETRY });
   assertEquals(seen, ["owner/repo", 42], "repo/prNumber resolved from the canonical prKey");
 });
 
@@ -38,7 +40,7 @@ test("capture-head: an unreadable head fails OPEN to the empty-string sentinel (
   // sentinel progress-check treats as no round-entry baseline (→ it falls back to last_round_head).
   const handler = makeHandler({ readHead: async () => null });
   const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
-  assertEquals(out, { roundEntryHead: "" });
+  assertEquals(out, { roundEntryHead: "", ...NO_RETRY });
 });
 
 test("capture-head: a THROWING head read is swallowed to the empty-string sentinel", async () => {
@@ -48,7 +50,7 @@ test("capture-head: a THROWING head read is swallowed to the empty-string sentin
     },
   });
   const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
-  assertEquals(out, { roundEntryHead: "" });
+  assertEquals(out, { roundEntryHead: "", ...NO_RETRY });
 });
 
 test("capture-head: an unresolvable target (unparseable prKey, no repo/prNumber) publishes the empty sentinel without calling the reader", async () => {
@@ -60,7 +62,7 @@ test("capture-head: an unresolvable target (unparseable prKey, no repo/prNumber)
     },
   });
   const out = await handler(job({ prKey: "not-a-pr-key" }), {} as never);
-  assertEquals(out, { roundEntryHead: "" });
+  assertEquals(out, { roundEntryHead: "", ...NO_RETRY });
   assertEquals(called, false, "no target ⇒ the head reader is never invoked");
 });
 
@@ -72,8 +74,8 @@ test("capture-head: always publishes roundEntryHead so a husk retry / new round 
   const handler = makeHandler({ readHead: async () => heads[i++] ?? null });
   const first = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
   const second = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never);
-  assertEquals(first, { roundEntryHead: "sha-1" });
-  assertEquals(second, { roundEntryHead: "sha-2" }, "the re-entry overwrites with a freshly-read head");
+  assertEquals(first, { roundEntryHead: "sha-1", ...NO_RETRY });
+  assertEquals(second, { roundEntryHead: "sha-2", ...NO_RETRY }, "the re-entry overwrites with a freshly-read head");
 });
 
 // Issue #1118: a PR-only convergence run seeded WITHOUT an agent-task envelope (submit-time meta read
@@ -124,4 +126,47 @@ test("capture-head: CLEARS the pinned sha (even with a valid entry head) so a la
   assertEquals(out["io.nanobpm.agentTask.repository.sha"], "");
   assertEquals(out.roundEntryHead, head, "roundEntryHead stays the progress baseline");
   assertEquals(out["io.nanobpm.agentTask.repository.ref"], "feat/x");
+});
+
+// Issue #1252: a GitHub quota window lasts up to an hour, but the immediate-retry budget burns in
+// seconds — a THROWN rate-limit parked every convergence loop on a JOB_NO_RETRIES incident.
+const RATE_LIMITED = "GraphQL: API rate limit already exceeded for user ID 1325943.";
+
+test("capture-head: a RATE-LIMITED refs read does NOT throw — it routes to the modelled retry timer (#1252)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error(RATE_LIMITED); } });
+  const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never);
+  assert.equal(out.captureTransient, true);
+  assert.equal(out.captureEscalate, false);
+  assert.equal(out.captureRetryRound, 1);
+  assert.match(String(out.captureRetryDelay), /^PT\d+S$/);
+});
+
+test("capture-head: the transient retry budget is bounded — exhausted, it escalates with the classified cause (#1252)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error(RATE_LIMITED); } });
+  const out = await handler(
+    job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true, captureRetryRound: 3, captureRetryMax: 3 }),
+    {} as never,
+  );
+  assert.equal(out.captureTransient, false);
+  assert.equal(out.captureEscalate, true);
+  assert.match(String(out.captureEscalateReason), /rate limit/i);
+  assert.match(String(out.captureEscalateReason), /Retried 3 time/);
+});
+
+test("capture-head: a successful capture resets the transient retry counter (#1252)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => ({ headRef: "feat/x", baseRef: "main", headRepo: "o/r" }) });
+  const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true, captureRetryRound: 2 }), {} as never);
+  assert.equal(out.captureTransient, false);
+  assert.equal(out.captureEscalate, false);
+  assert.equal(out.captureRetryRound, 0);
+});
+
+test("capture-head: a legacy definition (no retry arm) still FAILS the task on a transient read (#1252)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error(RATE_LIMITED); } });
+  await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never), /head branch unresolved/);
+});
+
+test("capture-head: a PERMANENT refs failure still fails the task even on a retry-capable definition (#1252)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error("HTTP 401 bad credentials"); } });
+  await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never), /refs read failed: HTTP 401/);
 });

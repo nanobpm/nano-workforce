@@ -36,6 +36,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
+import { classifyGithubError, describeGithubFailure, isoSeconds, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
 import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -92,6 +93,14 @@ export function agentTaskEnvelopeVars(
  * branch-ref-over-stale-`head.sha` reader progress-check uses (#786), keeping the entry-head and the
  * exit-head reads byte-for-byte comparable. The optional `readRefs` resolves the PR's
  * head/base branch names for the per-round agent-task envelope (#1118); it defaults to a GitHub meta read. */
+/** Consecutive transient-failure waits (each up to the advertised reset / a bounded backoff of up to
+ * 1h) before a transient refs-read failure escalates (issue #1252). Overridable per run via the
+ * `captureRetryMax` process variable. */
+export const CAPTURE_RETRY_MAX = 3;
+
+/** The reset values every NON-transient result carries, so a recovered round clears the counter. */
+const NO_RETRY = { captureTransient: false, captureEscalate: false, captureRetryRound: 0 } as const;
+
 export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader }): AppJobHandler<In, Out & Record<string, unknown>> {
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
@@ -104,14 +113,14 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     const ghRepo = repo ?? parsed?.repo;
     const ghNumber = typeof prNumber === "number" ? prNumber : parsed?.number;
     if (!ghRepo || typeof ghNumber !== "number") {
-      return { roundEntryHead: "" };
+      return { roundEntryHead: "", ...NO_RETRY };
     }
     // ALWAYS publish the variable so a husk retry / new round OVERWRITES any prior round's captured
     // head — it must never carry a stale entry SHA forward. An unreadable head yields the empty
     // string (the "unknown" sentinel), which progress-check treats as no round-entry baseline and
     // falls back to the persisted `last_round_head`; a non-empty string is the fresh entry baseline.
     const roundEntryHead = (await deps.readHead(ghRepo, ghNumber).catch(() => null)) ?? "";
-    if (!deps.readRefs) return { roundEntryHead };
+    if (!deps.readRefs) return { roundEntryHead, ...NO_RETRY };
     let refsError: unknown = null;
     const refs = await deps.readRefs(ghRepo, ghNumber).catch((e: unknown) => {
       refsError = e;
@@ -125,6 +134,35 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
       );
     }
     const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null);
+    if (Object.keys(envelope).length === 0 && refsError !== null) {
+      // TRANSIENT READ FAILURE (issue #1252): a rate-limit window lasts up to an hour, but the job's
+      // immediate-retry budget burns in seconds — throwing parked every loop on an incident. Within the
+      // budget, park on the process's FEEL-driven retry timer (`wait-capture-retry`) and re-enter this
+      // task; an exhausted budget escalates to a human. Only a definition carrying that arm seeds the
+      // `captureRetryCapable` marker — an older in-flight one falls through to the throw below.
+      const failure = classifyGithubError(refsError);
+      const v = job.variables;
+      if (v.captureRetryCapable === true && failure.transient) {
+        const attempt = typeof v.captureRetryRound === "number" ? v.captureRetryRound : 0;
+        const max = typeof v.captureRetryMax === "number" ? v.captureRetryMax : CAPTURE_RETRY_MAX;
+        if (attempt < max) {
+          return {
+            roundEntryHead,
+            captureTransient: true,
+            captureEscalate: false,
+            captureRetryDelay: isoSeconds(transientRetryDelaySeconds(failure, attempt)),
+            captureRetryRound: attempt + 1,
+          };
+        }
+        return {
+          roundEntryHead,
+          captureTransient: false,
+          captureEscalate: true,
+          captureRetryRound: 0,
+          captureEscalateReason: `Convergence paused: could not resolve ${ghRepo}#${ghNumber}'s head branch for the review workspace. Cause: ${describeGithubFailure(failure)} Retried ${attempt} time(s) with backoff before escalating. Underlying GitHub read error: ${failure.detail} (reply to resume the loop).`,
+        };
+      }
+    }
     if (Object.keys(envelope).length === 0) {
       // Fail the task (issue #1118): never dispatch an envelope-less review round with no workspace.
       // A thrown error retries the job, so a transient GitHub hiccup self-heals.
@@ -134,7 +172,7 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
         }`,
       );
     }
-    return { roundEntryHead, ...envelope };
+    return { roundEntryHead, ...NO_RETRY, ...envelope };
   };
 }
 
