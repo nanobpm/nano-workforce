@@ -1780,7 +1780,17 @@ export async function cancelPendingAutoMerge(
   const mode = githubTransport();
   const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
   if (!useGhHere && !token) return null;
+  // Fail closed on ANY GraphQL `errors` (PR #1314 review): a PARTIAL response can carry data with a
+  // nulled `autoMergeRequest` (that field FAILED — not "none armed"), or report a mutation that did
+  // not apply, so a response carrying errors is never interpreted; the hold stays pending.
   const call = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
+    const res = await rawCall(query, vars);
+    if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
+      throw new Error("GraphQL response carried errors");
+    }
+    return res;
+  };
+  const rawCall = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
     if (useGhHere) {
       const args = ["api", "graphql", "-f", `query=${query}`];
       for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);

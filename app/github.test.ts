@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -1983,4 +1983,56 @@ test("#1222 review: restMergeView rejects every inconsistent REST merge read (sh
   // Consistent reads pass through.
   assertEquals(restMergeView({ merged: true, state: "closed", merged_at: "2026-12-01T00:00:00Z" }), { state: "MERGED", mergedAt: "2026-12-01T00:00:00Z" });
   assertEquals(restMergeView({ merged: false, state: "open", merged_at: null }), { state: "open", mergedAt: null });
+});
+
+// PR #1314 review: a PARTIAL GraphQL response (`errors` alongside data with a nulled
+// `autoMergeRequest`) must never read as "no auto-merge armed" — fail closed on any `errors`,
+// for the lookup AND for the disable mutation.
+function graphqlSeq(responses: unknown[], seen: string[]): typeof fetch {
+  let i = 0;
+  return ((_url: string | URL | Request, init?: RequestInit) => {
+    seen.push(String(init?.body ?? ""));
+    const body = responses[Math.min(i++, responses.length - 1)];
+    return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+  }) as typeof fetch;
+}
+const prData = (armed: boolean) => ({
+  data: { repository: { pullRequest: { id: "PR_1", autoMergeRequest: armed ? { enabledAt: "t" } : null } } },
+});
+const errs = { errors: [{ message: "field failed" }] };
+
+test("cancelPendingAutoMerge: a partial lookup with errors and null autoMergeRequest fails closed", async () => {
+  const seen: string[] = [];
+  const r = await withTokenFetch(graphqlSeq([{ ...prData(false), ...errs }], seen), () =>
+    cancelPendingAutoMerge("o/r", 1, "tok"),
+  );
+  assertEquals(r, false);
+  assertEquals(seen.length, 1);
+});
+
+test("cancelPendingAutoMerge: a disable mutation answered with errors fails closed", async () => {
+  const seen: string[] = [];
+  const r = await withTokenFetch(graphqlSeq([prData(true), { data: null, ...errs }, prData(false)], seen), () =>
+    cancelPendingAutoMerge("o/r", 1, "tok"),
+  );
+  assertEquals(r, false);
+  assertEquals(seen.length, 2);
+});
+
+test("cancelPendingAutoMerge: a partial confirming re-read with errors fails closed", async () => {
+  const seen: string[] = [];
+  const r = await withTokenFetch(
+    graphqlSeq([prData(true), { data: { disablePullRequestAutoMerge: { clientMutationId: null } } }, { ...prData(false), ...errs }], seen),
+    () => cancelPendingAutoMerge("o/r", 1, "tok"),
+  );
+  assertEquals(r, false);
+});
+
+test("cancelPendingAutoMerge: clean disable then clean unarmed re-read resolves true", async () => {
+  const seen: string[] = [];
+  const r = await withTokenFetch(
+    graphqlSeq([prData(true), { data: { disablePullRequestAutoMerge: { clientMutationId: null } } }, prData(false)], seen),
+    () => cancelPendingAutoMerge("o/r", 1, "tok"),
+  );
+  assertEquals(r, true);
 });
