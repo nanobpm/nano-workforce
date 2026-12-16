@@ -2370,3 +2370,18 @@ test("converge-gate #1179: a current-head accept is honoured while an agent-only
   assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
   assertEquals((out.convergeBlockReason ?? "").includes("needs a closer look"), false);
 });
+
+test("converge-gate #1179: WITHOUT an accept, closer-look + an open agent-only thread keeps the ack-only resolution round first (no assessment escalation)", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  const handler = await makeUnderTest({
+    readThreads: async () => [{ ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->"] }],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals((out as any).assessmentPending ?? false, false);
+  assertEquals((out.convergeBlockReason ?? "").includes("a human assessment"), false);
+});

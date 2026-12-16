@@ -380,87 +380,91 @@ export function makeHandler(deps: {
           comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
         if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
-        // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
-        // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
-        // the escalation nor dispatches an agent round — it parks on the review wait until a new
-        // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
-        const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
-        const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-        const closerState = store ? store.read(closerKey) : null;
-        // REDELIVERY of the job that persisted the record was already replayed at entry (above).
-        // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
-        // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
-        // must still escalate (security / divergence / failing check / scoped-in). Off by default.
-        let autoNote = "";
-        let autoAccepted = false;
-        if (!accepted && deps.autoAccept) {
-          try {
-            const outcome = await deps.autoAccept(app, {
-              prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
-              repo: ghRepo,
-              prNumber: ghNumber,
-              head: headSha,
-              round: typeof job.variables.round === "number" ? job.variables.round : null,
-              reviewBody: review.body,
-            });
-            if (outcome?.decision === "accept") autoAccepted = true;
-            else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
-          } catch (err) {
-            // A transient failure reaches the gate's retry handler, never a human escalation (#1183).
-            if (classifyGithubError(err).transient) throw err;
-            autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
-          }
-        }
-        // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
-        // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
-        // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
-        // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
-        // agent round.
-        if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
-          const cutoff = readCutoff;
-          const out = {
-            convergeBlocked: false,
-            convergeBlockReason: "",
-            convergeAckOnly: false,
-            reviewStale: false,
-            assessmentPending: true,
-            reviewWaitCutoff: cutoff,
-            operatorFeedbackBrief: "",
-          };
-          // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
-          // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-          const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
-          // Superseded run: touch nothing durable — its token lives in a terminated instance.
-          if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
-          return out;
-        }
-        if (autoAccepted || accepted) {
-          // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
-          // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
-          if (!autoAccepted) {
+        // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it
+        // takes its ack-only resolution round first; the human is asked once the thread set is clean.
+        if (accepted || isAssessmentOnly(openFindings, threadsRead)) {
+          // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
+          // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
+          // the escalation nor dispatches an agent round — it parks on the review wait until a new
+          // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
+          const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
+          const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+          const closerState = store ? store.read(closerKey) : null;
+          // REDELIVERY of the job that persisted the record was already replayed at entry (above).
+          // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
+          // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
+          // must still escalate (security / divergence / failing check / scoped-in). Off by default.
+          let autoNote = "";
+          let autoAccepted = false;
+          if (!accepted && deps.autoAccept) {
             try {
-              reconcileAcceptCommentPosted(app.data, typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`, headSha);
-            } catch {
-              // No decision table/row (auto-accept never ran): nothing to reconcile.
+              const outcome = await deps.autoAccept(app, {
+                prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
+                repo: ghRepo,
+                prNumber: ghNumber,
+                head: headSha,
+                round: typeof job.variables.round === "number" ? job.variables.round : null,
+                reviewBody: review.body,
+              });
+              if (outcome?.decision === "accept") autoAccepted = true;
+              else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
+            } catch (err) {
+              // A transient failure reaches the gate's retry handler, never a human escalation (#1183).
+              if (classifyGithubError(err).transient) throw err;
+              autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
             }
           }
-          openFindings = [];
-        } else {
-          const out = {
-            convergeBlocked: true,
-            convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
-              repo: ghRepo,
-              prNumber: ghNumber,
-              head: headSha,
-              verdict: reviewVerdictExcerpt(review.body),
-              channel: "comment",
-              conflicts: acceptance.kind === "conflicts" ? acceptance : null,
-            })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
-            convergeAckOnly: false,
-            reviewStale: false,
-          };
-          if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
-          return out;
+          // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
+          // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
+          // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
+          // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
+          // agent round.
+          if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
+            const cutoff = readCutoff;
+            const out = {
+              convergeBlocked: false,
+              convergeBlockReason: "",
+              convergeAckOnly: false,
+              reviewStale: false,
+              assessmentPending: true,
+              reviewWaitCutoff: cutoff,
+              operatorFeedbackBrief: "",
+            };
+            // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
+            // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
+            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+            // Superseded run: touch nothing durable — its token lives in a terminated instance.
+            if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
+            return out;
+          }
+          if (autoAccepted || accepted) {
+            // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
+            // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
+            if (!autoAccepted) {
+              try {
+                reconcileAcceptCommentPosted(app.data, typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`, headSha);
+              } catch {
+                // No decision table/row (auto-accept never ran): nothing to reconcile.
+              }
+            }
+            openFindings = [];
+          } else {
+            const out = {
+              convergeBlocked: true,
+              convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
+                repo: ghRepo,
+                prNumber: ghNumber,
+                head: headSha,
+                verdict: reviewVerdictExcerpt(review.body),
+                channel: "comment",
+                conflicts: acceptance.kind === "conflicts" ? acceptance : null,
+              })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
+              convergeAckOnly: false,
+              reviewStale: false,
+            };
+            if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+            return out;
+          }
         }
       }
       if (openFindings.length > 0) {
