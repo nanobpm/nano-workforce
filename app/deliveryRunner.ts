@@ -130,7 +130,7 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
   | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; enrollment?: { target: string; dedupeKey: string } }
-  | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string }
+  | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
 
@@ -212,6 +212,9 @@ export async function prepareDeliveryGraph(
     escalationSlaTimeout: isoDuration(options.escalationSlaTimeout, DEFAULTS.escalationSlaTimeout),
     escalationAssignee: options.escalationAssignee ?? null,
   };
+  // Whether the run-level cadence is the built-in default (no valid dispatch override), so progress can
+  // report default provenance from the seed rather than infer it from the duration (issue #1080).
+  const probePollEveryDefaulted = isoDuration(options.probePollEvery, "") === "";
   const elementByNodeId = new Map(compiled.resolved.nodes.map((n) => [n.id, n.element]));
   // Required-emit subset per node (#761), derived from the SAME canonical `resolved.edges` the compiler's
   // `requiredEmitsByElement` gate uses — via the ONE shared {@link requiredEmitsByNodeId} derivation,
@@ -222,7 +225,7 @@ export async function prepareDeliveryGraph(
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
+    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, probePollEveryDefaulted, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
   }
   return {
     ok: true,
@@ -679,7 +682,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -736,6 +739,7 @@ function buildNodeInput(
         // `ctx.probeTimeout` (which itself honors the dispatch override / default) when undeclared.
         probeTimeout: declaredTimeout ? readinessTimeout(probe, {}) : ctx.probeTimeout,
         probePollEvery: declaredEvery ? readinessPollEvery(probe, {}) : ctx.probePollEvery,
+        probePollEveryDefaulted: !declaredEvery && ctx.probePollEveryDefaulted,
       };
     }
     case "human":

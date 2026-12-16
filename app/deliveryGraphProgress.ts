@@ -137,7 +137,10 @@ export function deriveNodeProgress(input: {
   userTasks: readonly UserTaskFact[];
   incidents: readonly IncidentFact[];
   processInstanceKey: string;
+  /** Per-wait-node cadence from the run seed; `undefined` = the seed is unavailable (cadence unknown). */
   pollEveryByNode?: Readonly<Record<string, string>>;
+  /** Wait nodes whose seeded cadence is the runner's default (no per-node or dispatch override). */
+  pollEveryDefaultedNodes?: ReadonlySet<string>;
   /** The run's process instance ended (COMPLETED/TERMINATED): unreached nodes are `skipped`, not `pending`. */
   instanceEnded?: boolean;
 }): DeliveryNodeProgress[] {
@@ -285,7 +288,7 @@ export function deriveNodeProgress(input: {
       activeElements: state === "active" || state === "escalated" || state === "failed" ? activeElements : [],
       boundFacts,
       lastProbe,
-      ...pollCadence(node, input.pollEveryByNode),
+      ...pollCadence(node, input.pollEveryByNode, input.pollEveryDefaultedNodes),
       childRunKeys,
       escalation,
       incident,
@@ -293,12 +296,19 @@ export function deriveNodeProgress(input: {
   });
 }
 
-/** A wait node's poll cadence: the configured one, else the compiler's default (flagged `pollEveryDefaulted`,
- * issue #1080). Non-wait nodes have none. */
-function pollCadence(node: ResolvedNodeRef, byNode: Readonly<Record<string, string>> | undefined): Pick<DeliveryNodeProgress, "pollEvery" | "pollEveryDefaulted"> {
-  if (node.kind !== "wait") return { pollEvery: null };
-  const configured = byNode && Object.hasOwn(byNode, node.id) ? byNode[node.id] : undefined;
-  return configured ? { pollEvery: configured } : { pollEvery: DEFAULT_PROBE_POLL_EVERY, pollEveryDefaulted: true };
+/** A wait node's poll cadence (issue #1080): the seeded one — flagged `pollEveryDefaulted` when the seed
+ * records it as the runner's default — else, for a seed that lacks the node, the compiler's default.
+ * An unavailable seed (`byNode` undefined) leaves the cadence unknown (`null`, no flag). Non-wait
+ * nodes have none. */
+function pollCadence(
+  node: ResolvedNodeRef,
+  byNode: Readonly<Record<string, string>> | undefined,
+  defaulted: ReadonlySet<string> | undefined,
+): Pick<DeliveryNodeProgress, "pollEvery" | "pollEveryDefaulted"> {
+  if (node.kind !== "wait" || byNode === undefined) return { pollEvery: null };
+  const configured = Object.hasOwn(byNode, node.id) ? byNode[node.id] : undefined;
+  if (!configured) return { pollEvery: DEFAULT_PROBE_POLL_EVERY, pollEveryDefaulted: true };
+  return defaulted?.has(node.id) ? { pollEvery: configured, pollEveryDefaulted: true } : { pollEvery: configured };
 }
 
 /** Render the graph's mermaid diagram annotated with per-node state classes. */
@@ -316,21 +326,29 @@ export function renderProgressMermaid(diagram: string, nodes: readonly DeliveryN
   return `${lines.join("\n")}\n`;
 }
 
-/** The per-wait-node configured poll cadence, read from the run-root `nodeInputs` seed. */
-function pollEveryFromSeed(raw: string | undefined, nodes: readonly ResolvedNodeRef[]): Record<string, string> {
+/** The per-wait-node poll cadence (and which of those the runner defaulted), read from the run-root
+ * `nodeInputs` seed. `undefined` when the seed is unavailable or unparseable — cadence unknown. */
+export function pollEveryFromSeed(
+  raw: string | undefined,
+  nodes: readonly ResolvedNodeRef[],
+): { byNode: Record<string, string>; defaulted: Set<string> } | undefined {
   const out: Record<string, string> = {};
-  if (raw === undefined) return out;
+  const defaulted = new Set<string>();
+  if (raw === undefined) return undefined;
   const seed = parseJson(raw);
-  if (seed === null || typeof seed !== "object") return out;
+  if (seed === null || typeof seed !== "object") return undefined;
   for (const n of nodes) {
     if (n.kind !== "wait") continue;
     const entry: unknown = Reflect.get(seed, n.element) ?? Reflect.get(seed, n.id);
     if (entry !== null && typeof entry === "object") {
       const every: unknown = Reflect.get(entry, "probePollEvery");
-      if (typeof every === "string" && every !== "") Object.defineProperty(out, n.id, { value: every, enumerable: true, writable: true, configurable: true });
+      if (typeof every === "string" && every !== "") {
+        Object.defineProperty(out, n.id, { value: every, enumerable: true, writable: true, configurable: true });
+        if (Reflect.get(entry, "probePollEveryDefaulted") === true) defaulted.add(n.id);
+      }
     }
   }
-  return out;
+  return { byNode: out, defaulted };
 }
 
 /** Load a run's per-node progress from the run row, its dispatched graph and engine truth. Null when no
@@ -378,6 +396,7 @@ export async function loadDeliveryGraphProgress(
   const nodeInputsVar = variables.find((v) => v.scopeKey === pik && v.name === "nodeInputs");
   // A truncated seed is a clipped preview: leave cadences unknown rather than parse partial JSON.
   const nodeInputs = nodeInputsVar?.isTruncated ? undefined : nodeInputsVar?.value;
+  const cadence = pollEveryFromSeed(nodeInputs, nodes);
   const progress = deriveNodeProgress({
     nodes,
     elements,
@@ -385,7 +404,8 @@ export async function loadDeliveryGraphProgress(
     userTasks,
     incidents,
     processInstanceKey: pik,
-    pollEveryByNode: pollEveryFromSeed(nodeInputs, nodes),
+    pollEveryByNode: cadence?.byNode,
+    pollEveryDefaultedNodes: cadence?.defaulted,
     instanceEnded: instanceState !== null && instanceState !== "ACTIVE",
   });
   return { ...base, instanceState, nodes: progress, mermaid: renderProgressMermaid(compiled.diagram, progress), truncated: read.truncated };

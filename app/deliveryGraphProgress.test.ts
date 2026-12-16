@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   deriveNodeProgress,
+  pollEveryFromSeed,
   ENGINE_MAX_CALLS,
   ENGINE_MAX_IN_FLIGHT,
   createReadLimiter,
@@ -704,4 +705,21 @@ test("issue #1080: after the wait times out, the last pre-timeout loop probe is 
     variables: loopVars,
   });
   assert.equal(escalated.find((n) => n.id === "landed")?.lastProbe?.preTimeout, true);
+});
+
+test("issue #1080: default provenance rides the runner seed, not the duration (an explicit PT15S is not defaulted)", () => {
+  const w = [{ id: "w", kind: "wait" as const, element: "n0", emits: [], dependsOn: [] }, { id: "x", kind: "wait" as const, element: "n1", emits: [], dependsOn: [] }];
+  const seed = pollEveryFromSeed(JSON.stringify({ n0: { probePollEvery: DEFAULT_PROBE_POLL_EVERY, probePollEveryDefaulted: true }, n1: { probePollEvery: DEFAULT_PROBE_POLL_EVERY, probePollEveryDefaulted: false } }), w);
+  const nodes = deriveNodeProgress({ nodes: w, processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: seed?.byNode, pollEveryDefaultedNodes: seed?.defaulted });
+  assert.deepEqual([nodes[0]?.pollEvery, nodes[0]?.pollEveryDefaulted], [DEFAULT_PROBE_POLL_EVERY, true]);
+  assert.deepEqual([nodes[1]?.pollEvery, nodes[1]?.pollEveryDefaulted], [DEFAULT_PROBE_POLL_EVERY, undefined]);
+});
+
+test("issue #1080: an unavailable or unparseable seed leaves the cadence unknown (null, no default flag)", () => {
+  const w = [{ id: "w", kind: "wait" as const, element: "n0", emits: [], dependsOn: [] }];
+  assert.equal(pollEveryFromSeed(undefined, w), undefined);
+  assert.equal(pollEveryFromSeed('{"n0":{"probePo', w), undefined);
+  const nodes = deriveNodeProgress({ nodes: w, processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: undefined });
+  assert.equal(nodes[0]?.pollEvery, null);
+  assert.equal(nodes[0]?.pollEveryDefaulted, undefined);
 });
