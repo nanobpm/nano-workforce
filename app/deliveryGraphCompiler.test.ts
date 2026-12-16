@@ -4546,3 +4546,34 @@ test("#1028 a converge/merge agent's lowered enrollment marks its self-bound pr 
   assert(bound.includes('status = "skipped"') || bound.includes("status = &quot;skipped&quot;"), "the self-bound fact keys off the node-local status");
   assert(bound.includes("skipped: true"), "a skipped agent's self-bound fact carries skipped: true");
 });
+
+// PR #1302 review (thread r4942850393): skip provenance must propagate THROUGH a wait — an agent that
+// skips completes `wait[issue, closed-by-pr-merged]` as skipped, and that wait's emitted `pr` must then
+// carry the skip marker into a downstream wait probe AND a downstream connector's boundFacts.
+test("#1028 a skipped wait publishes its skip marker so wait/connector consumers of its facts skip too", async () => {
+  const r = await compileOk({
+    name: "skip-chain",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "issue", type: "string" }] },
+      { id: "closed", kind: "wait", wait: { kind: "issue", target: "impl.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "closed.pr", match: { prState: "merged" } } },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge", payload: { pr: "closed.pr" } } },
+    ],
+    edges: [
+      { from: "impl.issue", to: "closed" },
+      { from: "closed.pr", to: "merged" },
+      { from: "closed.pr", to: "conv" },
+    ],
+  });
+  const closed = elementForNode(r.bpmn, "closed");
+  const merged = elementForNode(r.bpmn, "merged");
+  const conv = elementForNode(r.bpmn, "conv");
+  assert(r.bpmn.includes(`target="nodeSkipped_${closed}"`), "the wait publishes its skip marker");
+  assert(r.bpmn.includes('starts with(string(detail), "wait gate: skipped")'), "the marker keys off the skipped probe detail");
+  const sub = (el: string) => {
+    const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
+    return s.slice(0, s.indexOf("</zeebe:ioMapping>"));
+  };
+  assert(sub(merged).includes(`nodeSkipped_${closed} = true`), "the downstream wait probe is marked skipped from the upstream wait");
+  assert(/target="boundFacts"/.test(sub(conv)) && sub(conv).includes(`nodeSkipped_${closed} = true`), "the connector's bound fact is marked skipped");
+});

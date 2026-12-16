@@ -58,7 +58,7 @@ import {
 import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
-import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
+import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString, WAIT_SKIPPED_DETAIL_PREFIX } from "./readiness.ts";
 // `redactFreeText` now lives in the low-level `redactText.ts` helper (both this compiler and
 // `deliveryHuman.ts` import it there) to break the former `compiler ⇄ deliveryHuman` import cycle
 // (PR #863 review). Re-exported here so existing `./deliveryGraphCompiler.ts` consumers keep resolving it.
@@ -490,8 +490,11 @@ interface BoundInput {
   fromNode: string;
   fact: string;
   producerElement: string;
-  /** Issue #1028: the producer is an `agent` node, so its published `<producerElement>_status` can mark
-   * the fact as coming from a SKIPPED producer (see {@link producerSkippedFeel}). */
+  /** Issue #1028: the producer is a skip-capable node (agent / wait / connector), so its published
+   * `<producerElement>_status` can mark the fact as coming from a SKIPPED producer (see
+   * {@link producerSkippedFeel}). */
+  producerCanSkip: boolean;
+  /** The producer is an agent (its skip marker is its published `status`, else {@link nodeSkippedVar}). */
   producerIsAgent: boolean;
 }
 
@@ -507,8 +510,21 @@ export function agentStatusVar(element: string): string {
  * the nodes bound to them complete as no-ops instead of incident-ing / polling a null target (#1028). */
 export const AGENT_SKIPPED_STATUS = "skipped";
 
-/** FEEL that is `true` iff the bound fact's producer is an agent that reported `status: "skipped"`. */
+/** Issue #1028 (PR #1302 review): the root boolean a `wait`/`connector` node publishes when it completed
+ * as SKIPPED, so skip provenance propagates transitively (agent → wait → wait/connector). Deliberately
+ * NOT `<element>_<name>`-shaped: elements are `n<i>`, so `nodeSkipped_<el>` can never collide with a
+ * published `<element>_<fact>` emit (a wait/connector MAY emit a fact named `status`). */
+export function nodeSkippedVar(element: string): string {
+  return `nodeSkipped_${element}`;
+}
+
+/** FEEL that is `true` iff the bound fact's producer completed as skipped: an agent that reported
+ * `status: "skipped"`, or a wait/connector that published its {@link nodeSkippedVar} marker. */
 function producerSkippedFeel(b: BoundInput): string {
+  if (!b.producerIsAgent) {
+    const m = nodeSkippedVar(b.producerElement);
+    return `(is defined(${m}) and ${m} = true)`;
+  }
   const v = agentStatusVar(b.producerElement);
   return `(is defined(${v}) and ${v} = ${feelStr(AGENT_SKIPPED_STATUS)})`;
 }
@@ -801,8 +817,12 @@ export async function compileDeliveryGraphSemantic(
     const consumerEl = mustGet(elementById, edge.to);
     const producerEl = mustGet(elementById, edge.fromNode);
     const list = boundInputsByElement.get(consumerEl) ?? [];
-    const producerIsAgent = nodes.some((n) => n.id === edge.fromNode && n.kind === "agent");
-    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl, producerIsAgent });
+    // Issue #1028: every node kind that can complete as SKIPPED (an agent reporting `status: "skipped"`,
+    // a wait satisfied as skipped, a connector with nothing to enroll) publishes `<el>_status`, so the
+    // skip provenance propagates TRANSITIVELY through a chain (agent → wait → converge/wait).
+    const producerKind = nodes.find((n) => n.id === edge.fromNode)?.kind;
+    const producerCanSkip = producerKind !== undefined && producerKind !== "human";
+    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl, producerCanSkip, producerIsAgent: producerKind === "agent" });
     boundInputsByElement.set(consumerEl, list);
   }
   for (const list of boundInputsByElement.values()) {
@@ -1848,7 +1868,7 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
         const probeRef = cfg("probe").slice(1);
         const bound = `context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`;
         inputs.push({
-          source: boundTarget.producerIsAgent
+          source: boundTarget.producerCanSkip
             ? `=(if ${producerSkippedFeel(boundTarget)} then context put(${bound}, "skipped", true) else ${bound})`
             : `=${bound}`,
           target: "probe",
@@ -1969,7 +1989,7 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       const fact = `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
       // Issue #1028: an agent producer that SKIPPED marks its fact `skipped: true` (the key is present
       // only then, so a non-skipped fact keeps the plain `{from,name,value}` shape).
-      return b.producerIsAgent ? `(if ${producerSkippedFeel(b)} then context put(${fact}, "skipped", true) else ${fact})` : fact;
+      return b.producerCanSkip ? `(if ${producerSkippedFeel(b)} then context put(${fact}, "skipped", true) else ${fact})` : fact;
     });
     inputs.push({ source: `=[${entries.join(", ")}]`, target: "boundFacts" });
   }
@@ -2004,6 +2024,19 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     // Issue #1028: publish the agent's self-reported status so a consumer bound to its facts can tell a
     // SKIPPED producer (nothing to do, no PR) from an unbound fact and complete as a no-op.
     outputs.push({ source: guarded("status"), target: agentStatusVar(el) });
+  } else if (node.kind === "wait") {
+    // Issue #1028: a wait satisfied as SKIPPED (its target's producer skipped) publishes the skip marker
+    // too, so a node bound to the wait's emitted facts (e.g. `closingPr`) completes as a no-op instead
+    // of incident-ing on a null PR or polling a null target until timeout.
+    outputs.push({
+      source: `=if (is defined(detail) and detail != null and starts with(string(detail), ${feelStr(WAIT_SKIPPED_DETAIL_PREFIX)})) then true else null`,
+      target: nodeSkippedVar(el),
+    });
+  } else if (node.kind === "connector") {
+    outputs.push({
+      source: `=if (is defined(connectorOutcome) and connectorOutcome = ${feelStr(AGENT_SKIPPED_STATUS)}) then true else null`,
+      target: nodeSkippedVar(el),
+    });
   }
 
   const lines: string[] = ["        <zeebe:ioMapping>"];
