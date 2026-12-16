@@ -894,6 +894,27 @@ for (const [name, head] of [
   });
 }
 
+// #1198 review: missing ownership proof (no run-authored head, e.g. a re-push with `commits: []`) must
+// fail ownership validation for an EXISTING plan-local PR too — never adopt it as delivery-verified.
+for (const [name, pushedHead] of [
+  ["no run-authored head", undefined],
+  ["a blank run-authored head", "  "],
+  ["a null run-authored head", null],
+] as const) {
+  test(`reconcileImplement (#1198 review): plan-local open PR on feat/t1 with ${name} is NOT adopted`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead },
+      async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
 test("reconcileImplement (#1198 review): plan-local open PR on feat/t1 whose head IS this run's push is adopted", async () => {
   const d = deliverIo(2, undefined, { head: "abc123" });
   const res = await reconcileImplement(

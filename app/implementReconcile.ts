@@ -333,7 +333,7 @@ async function reconcileImplementCore(
       evidence: `ambiguous: ${ambiguous.prs.length} open PRs (${nums}) from ${ambiguous.branch} into ${base ?? "any base"}`,
     };
   }
-  if (adopt && adoptBranch && deliver && globallyUniqueIssueNumber(taskId) === null && str(input.pushedHead)) {
+  if (adopt && adoptBranch && deliver && globallyUniqueIssueNumber(taskId) === null) {
     // #1198 review: a plan-local branch name (`feat/t1`) is not globally unique, so an open PR on it may
     // be another plan's leftover — or the PR a prior pass created right before the branch moved (the
     // post-create re-read escalated, but the PR stayed open). Adopt it ONLY when the branch head is
