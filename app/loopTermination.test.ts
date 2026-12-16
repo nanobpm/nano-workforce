@@ -34,7 +34,9 @@ const SANCTIONED_CANCEL_SITES: Record<string, { count: number; outcome: string }
   //     settled merged/abandoned).
   // (b) `submitPr` rollback — cancels the instance THIS submit just created and never published as
   //     owner; the prior row (owner key + status) is restored, so the prior owner remains the outcome.
-  "app/service.ts": { count: 2, outcome: "terminatePrLoop door + submitPr rollback (prior owner restored)" },
+  // (c) `startMerge` failed handoff — cancels the merge instance THIS call just created when the lock
+  //     rebind / owner write fails, so the convergence owner (unchanged row) remains the outcome.
+  "app/service.ts": { count: 3, outcome: "terminatePrLoop door + submitPr/startMerge rollbacks (prior owner kept)" },
   // Delivery-graph reconcile-before-relaunch: not a PR loop; cancels a duplicate original under the
   // stale-claim CAS lease so the run is relaunched (the successor) at-most-once.
   "app/deliveryGraphRun.ts": { count: 1, outcome: "duplicate original retired; relaunch is the successor" },

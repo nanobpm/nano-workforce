@@ -1876,17 +1876,28 @@ export async function startMerge(
   if (processInstanceKey != null) {
     // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
     // is re-pointed at the merge loop: rebind it to the stable PR identity first (#1319).
-    const prior = (await prs(data).get(pr.prKey))?.process_key;
-    if (prior) await rebindRepoLocks(data, String(prior), pr.prKey);
-    await prs(data).update(pr.prKey, {
-      process_key: String(processInstanceKey),
-      // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
-      // merge (`pr.finalize`'s gate), so the merge-stage policy is known here — stamp it and the
-      // merge stage of `/status` never pays an engine read either.
-      merge_requested: 1,
-      merge_human_approval: 0,
-      updated_at: now(),
-    });
+    // A failed handoff must not leave an untracked merge instance running (PR #1331 review): the
+    // caller marks the PR `converged`, so reconciliation would release its lock under it. Cancel it.
+    try {
+      const prior = (await prs(data).get(pr.prKey))?.process_key;
+      if (prior) await rebindRepoLocks(data, String(prior), pr.prKey);
+      await prs(data).update(pr.prKey, {
+        process_key: String(processInstanceKey),
+        // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
+        // merge (`pr.finalize`'s gate), so the merge-stage policy is known here — stamp it and the
+        // merge stage of `/status` never pays an engine read either.
+        merge_requested: 1,
+        merge_human_approval: 0,
+        updated_at: now(),
+      });
+    } catch (err) {
+      try {
+        await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
+      } catch (cancelErr) {
+        console.warn(`[merge] ${pr.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+      }
+      throw err;
+    }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
 }

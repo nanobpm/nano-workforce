@@ -101,6 +101,21 @@ const fenced = new Map<string, number>();
 // Repos with an open fence. A reopening run may hold NO lock row (an implicit legacy holder) yet read
 // as `ended`/`merged` mid-reopen, so the reconciler plans no grants in a fenced repo at all.
 const fencedRepos = new Map<string, number>();
+// Fence-entry sequence (PR #1331 review): every repo fence entry stamps the repo with a fresh, monotonic
+// sequence number, so a reconciler pass can tell a fence that started AND finished while it awaited
+// (no longer open, but its snapshot is stale) from a quiet repo.
+let fenceSeq = 0;
+const repoFenceEntered = new Map<string, number>();
+
+/** The current fence-entry sequence; capture it before reading a snapshot. */
+export function lockFenceSeq(): number {
+  return fenceSeq;
+}
+
+/** Has `repo` been fenced since sequence `since` (open now, or entered — and maybe left — after it)? */
+export function repoFencedSince(repo: string, since: number): boolean {
+  return isRepoLockFenced(repo) || (repoFenceEntered.get(repo) ?? 0) > since;
+}
 
 function inc(m: Map<string, number>, k: string): void {
   m.set(k, (m.get(k) ?? 0) + 1);
@@ -130,7 +145,10 @@ export async function withLockFence<T>(
 ): Promise<T> {
   const ids = [...new Set(keys.filter((k): k is string => !!k))];
   for (const k of ids) inc(fenced, k);
-  if (repo) inc(fencedRepos, repo);
+  if (repo) {
+    inc(fencedRepos, repo);
+    repoFenceEntered.set(repo, ++fenceSeq);
+  }
   try {
     if (ids.length > 0) {
       await data

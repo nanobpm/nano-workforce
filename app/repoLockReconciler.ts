@@ -24,7 +24,7 @@ import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
-import { isLockFenced, isRepoLockFenced } from "./repoLockRows.ts";
+import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince } from "./repoLockRows.ts";
 import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 /** The message a waiting run's `wait-lock` catch correlates on (run key). */
@@ -72,6 +72,10 @@ export interface ReconcileDeps {
   /** Is a reopen in flight in `repo`? No grants are planned there this pass (the reopening run may
    *  hold no lock row yet read `ended`). Defaults to the in-process fence. */
   fencedRepo?: (repo: string) => boolean;
+  /** The fence-entry sequence and "fenced since" probe: a repo fenced at any point after the pass's
+   *  snapshot sequence (even a fence that already closed) is not granted in. Default: in-process. */
+  fenceSeq?: () => number;
+  repoFencedSince?: (repo: string, since: number) => boolean;
   now?: () => string;
 }
 
@@ -115,6 +119,11 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   const stale = new Set<string>();
   const isFenced = deps.fenced ?? isLockFenced;
   const isRepoFenced = deps.fencedRepo ?? isRepoLockFenced;
+  const fencedSince = deps.repoFencedSince ?? repoFencedSince;
+  // Captured BEFORE the snapshot: a reopen fenced after this point (including one that starts and
+  // finishes during an await below) invalidates the pass's view of its repo.
+  const seq = (deps.fenceSeq ?? lockFenceSeq)();
+  const repoMoved = (repo: string) => isRepoFenced(repo) || fencedSince(repo, seq);
   for (const row of await deps.locks()) {
     // A reopen is moving this run's identity: its read-model liveness is transiently terminal, so
     // neither release it nor plan grants in its repo from this snapshot (PR #1331 review).
@@ -133,12 +142,16 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   for (const r of live) byRepo.set(r.repo, [...(byRepo.get(r.repo) ?? []), r]);
   for (const r of live) if (r.state === "held" && !r.notified) await deliver(r.repo, r.runKey);
   for (const [repo, rows] of byRepo) {
-    if (stale.has(repo) || isRepoFenced(repo) || !rows.some((r) => r.state === "queued")) continue;
+    if (stale.has(repo) || repoMoved(repo) || !rows.some((r) => r.state === "queued")) continue;
     const legacy = legacyHolders(rows, await deps.inFlight(repo));
+    // Re-validate after the await: a reopen fenced meanwhile makes `legacy` (and `rows`) stale.
+    if (repoMoved(repo)) continue;
     result.legacy[repo] = legacy;
     const byKey = new Map(rows.map((r) => [r.runKey, r]));
     for (const runKey of planGrants(rows, legacy)) {
       const row = byKey.get(runKey);
+      // Checked synchronously right before each grant commit (a fence may open during a prior await).
+      if (repoMoved(repo)) break;
       // A failed CAS means the repo's rows moved since they were read: the rest of this plan was derived
       // from a stale snapshot, so stop granting in this repo until the next pass re-reads it.
       if (!row || !(await deps.grant(row, now()))) break;

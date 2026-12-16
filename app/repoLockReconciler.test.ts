@@ -700,3 +700,79 @@ test("submitPr cancels the new instance when entering the lock fence fails", asy
   assert.deepEqual(cancelled, ["p2"]);
   assert.equal(isRepoLockFenced("o/r"), false);
 });
+
+test("a reopen fenced (and even finished) while the pass awaits inFlight blocks grants from the stale snapshot", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/r", "o/r#9", "exclusive", "queued", "2");
+  const { engine } = fakeEngine();
+  const base = repoLockDeps(data, engine);
+  for (const mode of ["open", "closed"] as const) {
+    let release: (() => void) | undefined;
+    const deps = {
+      ...base,
+      inFlight: async (repo: string) => {
+        const held = new Promise<void>((res) => {
+          release = res;
+        });
+        const fence = withLockFence(data, repo, ["o/r#80"], () => held);
+        if (mode === "closed") {
+          release?.();
+          await fence;
+        }
+        return [];
+      },
+    };
+    const r = await reconcileRepoLocks(deps);
+    release?.();
+    assert.deepEqual(r.granted, [], `no grant with a fence ${mode} during the await`);
+    assert.deepEqual(locks(db).map((x) => ({ ...x })), [{ run_key: "o/r#9", state: "queued" }]);
+  }
+  // A quiet next pass grants as normal.
+  assert.deepEqual((await reconcileRepoLocks(base)).granted, [{ repo: "o/r", runKey: "o/r#9" }]);
+});
+
+test("startMerge cancels the new merge instance when the lock rebind handoff fails", async () => {
+  const { startMerge } = await import("./service.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#81", "converged", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  const failing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "open") {
+        return () => {
+          const h = target.open();
+          return new Proxy(h, {
+            get(t, p, r) {
+              if (p === "tx") {
+                return (fn: (q: { exec: (sql: string, params: unknown[]) => unknown }) => unknown) =>
+                  t.tx((q) =>
+                    fn({
+                      ...q,
+                      exec: (sql: string, params: unknown[]) => {
+                        if (/repo_locks/.test(sql)) throw new Error("rebind boom");
+                        return q.exec(sql, params);
+                      },
+                    }),
+                  );
+              }
+              return Reflect.get(t, p, r);
+            },
+          });
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  const cancelled: string[] = [];
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: "m2" }),
+    cancelInstance: async ({ processInstanceKey }: { processInstanceKey: string }) => {
+      cancelled.push(processInstanceKey);
+    },
+  } as unknown as EngineClient;
+  await withHermeticGithub(async () => {
+    await assert.rejects(startMerge(failing, engine, { repo: "o/r", number: 81, url: "https://github.com/o/r/pull/81", prKey: "o/r#81", round: 1 }), /rebind boom/);
+  });
+  assert.deepEqual(cancelled, ["m2"]);
+  assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#81'`).get()?.process_key, "p1");
+});
