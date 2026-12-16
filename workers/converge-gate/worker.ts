@@ -465,6 +465,11 @@ export function makeHandler(deps: {
             if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
             return out;
           }
+        } else {
+          // Unaccepted closer-look verdict with an open agent-only thread (#1179): the verdict is
+          // deferred, not a summary finding — clear it so the final gate takes the bounded ack-only
+          // resolution route; the human is asked once the thread set is clean.
+          openFindings = [];
         }
       }
       if (openFindings.length > 0) {
