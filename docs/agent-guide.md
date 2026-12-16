@@ -602,7 +602,7 @@ into the next agent:
       "human": { "prompt": "Run the manual OTP-authenticated `npm publish` for @acme/widget. Record the exact published version." },
       "emits": [ { "name": "publishedVersion", "type": "version" } ] },
     { "id": "open-pr-c", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo-3", "prompt": "Bump @acme/widget to the published version in acme/repo-3 and open a PR." },
+      "agent": { "jobType": "senior:feature", "repository": "acme/repo-3", "converge": true, "merge": true, "prompt": "Bump @acme/widget to the published version in acme/repo-3 and open a PR." },
       "emits": [ { "name": "pr", "type": "pr" } ] },
     { "id": "merge-c", "kind": "wait",
       "wait": { "kind": "pr", "target": "open-pr-c.pr", "match": { "prState": "merged" },
@@ -710,7 +710,7 @@ failed/garbled `gh` read is "not ready" (the bounded wait routes via `onTimeout`
       "wait": { "kind": "issue", "target": "acme/repo#102",
                 "poll": { "everyMs": 300000, "timeoutMs": 259200000 } } },
     { "id": "integrate", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo",
+      "agent": { "jobType": "senior:feature", "repository": "acme/repo", "converge": true, "merge": true,
                  "prompt": "Integrate the landed work from wait-a.pr." } }
   ],
   "edges": [
