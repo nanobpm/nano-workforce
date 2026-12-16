@@ -809,3 +809,43 @@ test("startFeature: the implement budget is echoed and persisted beside the glob
 test("startFeature: an over-cap agentSlaTimeout is rejected before anything is written (#1160)", async () => {
   await assertRejects(() => startWithLabels([], "PT9H"), Error, "PT8H");
 });
+
+// Issue #810 §A: the intake path writes `running`/`process_key=null` BEFORE awaiting `createInstance`,
+// and the already-active guard is null-blind by design (a keyless row is resubmittable). An interleaved
+// concurrent `startFeature` for the SAME key therefore saw `process_key=null`, bypassed the guard and
+// launched a DUPLICATE instance that orphaned the first. The launch is now serialized per feature key:
+// the second caller re-reads AFTER the first's key is installed and short-circuits `already-active`.
+test("startFeature: interleaved concurrent starts for one key launch exactly ONE instance (issue #810 §A)", async () => {
+  for (const seedPrior of [false, true]) {
+    const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
+    if (seedPrior) {
+      // Restart-in-place branch: a settled prior run is re-seeded.
+      stores.feature_runs.rows.push({ feature_key: PARSED.planKey, status: "merged", process_key: "PI-OLD", base_branch: "main" });
+    }
+    let created = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const engine = {
+      createInstance: async () => {
+        created += 1;
+        const n = created;
+        // Hold the FIRST launch inside the createInstance await — the TOCTOU window.
+        if (n === 1) await gate;
+        return { processInstanceKey: `PI-${n}` };
+      },
+    } as any;
+    const first = startFeature(memData(stores), engine, PARSED, "main", false, false);
+    // Let the first call reach the createInstance await (row written with process_key=null).
+    for (let i = 0; i < 50 && created === 0; i++) await new Promise((r) => setTimeout(r, 1));
+    const second = startFeature(memData(stores), engine, PARSED, "main", false, false);
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assertEquals(created, 1, `seedPrior=${seedPrior}: exactly one instance launched`);
+    assertEquals(a.outcome, "started");
+    assertEquals(b.outcome, "already-active");
+    assertEquals(b.processKey, "PI-1");
+    assertEquals(stores.feature_runs.rows.length, 1);
+    assertEquals(stores.feature_runs.rows[0].process_key, "PI-1");
+  }
+});

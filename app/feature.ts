@@ -102,6 +102,11 @@ export interface FeatureRun {
   /** Timestamp an operator dismissed a TERMINAL run (§5, `acknowledge-done`); NULL until then. When
    * set on a terminal row, `list_bucket` flips from 'active' to 'history'. Projection surface. */
   acknowledged_at: string | null;
+  /** Persisted ENGINE-COMPLETION marker (issue #810 §B, migration 171): stamped by the poller once this
+   * incarnation's engine instance is observed settled. An `opened` row is dismissable-terminal ONLY when
+   * set, so a still-live run (the `record-feature`→gateway→End window) is never offered Dismiss. Cleared
+   * on re-seed. */
+  engine_completed_at?: string | null;
   /** RETIRED as a write-time projection (issue #439): the pipeline `stage` is now DERIVED by the
    * `feature_read_model` VIEW (073) from `status`/`pr_key`/`converge`/`auto_merge`, mirroring
    * `deriveStage` (app/stage.ts). The Feature page binds the VIEW's `stage`, never this base column,
@@ -337,6 +342,27 @@ export async function foldCompletedFeatureRun(
   return res.changed > 0;
 }
 
+/** Stamp the persisted ENGINE-COMPLETION marker (issue #810 §B) on an `opened` run whose engine
+ * instance the poller has OBSERVED settled. The `feature_read_model` gates an `opened` row's
+ * dismissability on this marker, so it must only ever be written for the exact incarnation observed:
+ * the guarded UPDATE pins `process_key` (null-safe via `IS`, so a keyless row is stamped only while
+ * still keyless) + `status = 'opened'` + marker still NULL, so a concurrent `startFeature` re-seed
+ * (which resets `status`, swaps `process_key` and clears the marker) matches zero rows. Returns whether
+ * a row was stamped. */
+export async function stampFeatureEngineCompleted(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string | null,
+): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "engine_completed_at" = ? WHERE "feature_key" = ? AND "process_key" IS ? AND "status" = 'opened' AND "engine_completed_at" IS NULL`,
+      [new Date().toISOString(), featureKey, processKey],
+    );
+  return res.changed > 0;
+}
+
 /** Atomic incarnation-guarded settle of a run to `skipped` by the delivery precheck (#1254 review):
  * the `process_key` predicate lives IN the UPDATE, so a `startFeature` re-seed between any read and
  * this write (which NULLs then replaces `process_key`) matches zero rows. An empty `processKey` fails
@@ -483,7 +509,49 @@ export function featureTaskId(issueNumber: number): string {
  * short-circuits; a settled prior run is restarted in place. `baseBranch` is admitted at
  * the operation edge (`admitPlan`, ADR 0003) exactly as the epic path — this seam only
  * normalizes it again defensively before seeding the brief. */
-export async function startFeature(
+/** Per-feature-key launch serialization (issue #810 §A). The intake path writes the row to
+ * `running`/`process_key=null` BEFORE awaiting `createInstance` (load-bearing for the #808 fold guard),
+ * and the already-active guard is deliberately null-blind (a keyless row is a resubmittable phantom,
+ * #704). Without serialization an interleaved concurrent `startFeature` for the SAME key — reachable
+ * via the `startFeature` MCP tool — read that keyless row inside the window, bypassed the guard and
+ * launched a DUPLICATE instance that overwrote and orphaned the first. Chaining every launch for a key
+ * makes the whole read→classify→re-seed→createInstance→install-key sequence atomic with respect to
+ * other launches of that key: the next caller only reads AFTER the prior launch installed its
+ * `process_key`, so it classifies `already-active`. This is the intake twin of `withPrSubmitLock`
+ * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
+const featureLaunchChains = new Map<string, Promise<void>>();
+
+function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = featureLaunchChains.get(key) ?? Promise.resolve();
+  // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => undefined, () => undefined);
+  featureLaunchChains.set(key, tail);
+  tail.then(() => {
+    if (featureLaunchChains.get(key) === tail) featureLaunchChains.delete(key);
+  });
+  return run;
+}
+
+export function startFeature(
+  data: DataLayer,
+  engine: EngineClient,
+  parsed: ParsedIssue,
+  baseBranch: string,
+  converge: boolean,
+  autoMerge: boolean,
+  customInstructions: string | null = null,
+  readiness: FeatureReadinessOptions = {},
+  humanApproval = false,
+  autoResolveEscalations = false,
+  agentSlaOverride: string | null = null,
+): Promise<StartFeatureResult> {
+  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
+    startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride),
+  );
+}
+
+async function startFeatureSerialized(
   data: DataLayer,
   engine: EngineClient,
   parsed: ParsedIssue,
@@ -592,13 +660,8 @@ export async function startFeature(
       // guard match zero rows during the window, so the race collapses to a no-op. The new key is
       // written back once the instance is created.
       //
-      // DEFERRED (issue #810): nulling `process_key` across the `createInstance` await also opens a
-      // SECOND, distinct window — a concurrent `startFeature` for the same key sees `process_key=null`
-      // and, because the already-active guard is null-blind by design, can launch a DUPLICATE instance
-      // that orphans the first. This is a pre-existing intake-path race (the fresh-insert branch below
-      // already nulls the key the same way), out of scope for this reconciliation PR. The race-free fix
-      // — a launch-generation claim / serialized re-seed-and-recheck on the intake path — is tracked in
-      // issue #810; do NOT expand this PR back into the intake path to fix it here.
+      // The OTHER window this opens — a concurrent `startFeature` for the same key reading the keyless row
+      // and launching a duplicate — is closed by `withFeatureLaunchLock` (issue #810 §A).
       process_key: null,
       pr_key: null,
       // Issue #1071 review: drop the prior incarnation's projected agent lease atomically with the
@@ -619,6 +682,8 @@ export async function startFeature(
       // `deriveListBucket` flip the row to 'history' the moment it completes again, skipping the
       // intended operator dismissal. A fresh run must re-earn its tick-off.
       acknowledged_at: null,
+      // A fresh incarnation re-earns its engine-completion marker (issue #810 §B).
+      engine_completed_at: null,
       updated_at: ts,
     });
   } else {

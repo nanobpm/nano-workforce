@@ -117,21 +117,18 @@ export function deriveStage(run: StageInput): DerivedStage {
  * adapter is the TS lowering of that derivation, used off the write path (redispatch gating, tests).
  *
  * The `list_bucket` derivation is NOT a pure function of `status`/`acknowledged_at` alone: its
- * DISMISSABLE-terminal predicate ({@link featureDismissableTerminal}) also reads `converge`/`pr_key` to
- * carve out a mid-handoff `opened` transient (issue #808 follow-up). The optional `row` MUST therefore
- * carry those two columns for any `opened` input, or the TS oracle diverges from the SQL VIEW for the
- * mid-handoff case (SQL keeps it `active`; a converge/pr_key-blind oracle would drop an acked one to
- * `history`) — the exact SQL/TS parity gap the PR #809 review flagged. Omit `row` only for a status
- * that cannot be a mid-handoff `opened`. */
+ * DISMISSABLE-terminal predicate ({@link featureDismissableTerminal}) also reads the persisted
+ * `engine_completed_at` marker (issue #810 §B) to carve out an engine-live `opened` transient. The
+ * optional `row` MUST therefore carry it for any `opened` input, or the TS oracle diverges from the SQL
+ * VIEW (an absent marker means "not known settled" → NOT dismissable). */
 export function deriveListBucket(
   status: string,
   acknowledgedAt: string | null | undefined,
-  row?: { pr_key?: string | null; converge?: number | boolean | null },
+  row?: { engine_completed_at?: string | null },
 ): "active" | "history" {
   return evalDerived<"active" | "history">("list_bucket", {
     [EFFECTIVE_STATUS_COLUMN]: status,
     acknowledged_at: acknowledgedAt ?? null,
-    pr_key: row?.pr_key ?? null,
-    converge: row?.converge ?? null,
+    engine_completed_at: row?.engine_completed_at ?? null,
   });
 }

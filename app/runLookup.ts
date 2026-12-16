@@ -312,7 +312,7 @@ async function featureRollup(data: DataLayer, engine: Engine | undefined, featur
       rolledStatus = !child.terminal && child.incident ? child.status : terminalBasis;
     }
   }
-  const terminal = isFeatureDismissableTerminal({ derived_status: terminalBasis, converge: feature.converge, pr_key: feature.pr_key });
+  const terminal = isFeatureDismissableTerminal({ derived_status: terminalBasis, engine_completed_at: feature.engine_completed_at });
   return { children, child, delegating, terminalBasis, rolledStatus, terminal };
 }
 

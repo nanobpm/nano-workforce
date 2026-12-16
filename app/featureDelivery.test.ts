@@ -115,6 +115,18 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
         }
         return { changed };
       }
+      // The engine-completion marker stamp (issue #810 §B): null-safe `process_key IS ?` incarnation pin.
+      if (/UPDATE "feature_runs" SET "engine_completed_at" = \?/.test(sql)) {
+        const [at, feature_key, process_key] = params;
+        let changed = 0;
+        for (const r of stores.feature_runs ?? []) {
+          if (r.feature_key === feature_key && (r.process_key ?? null) === process_key && r.status === "opened" && r.engine_completed_at == null) {
+            r.engine_completed_at = at;
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {
         throw new Error(`memData mock: unhandled sql: ${sql}`);
       }
@@ -418,6 +430,8 @@ test("pollFeatureDelivery: a raise-only running run whose engine instance is COM
   // Red before the fix: it stays wedged at `running` in the Active bucket.
   assertEquals(stores.feature_runs[0].status, "opened");
   assertEquals(stores.feature_runs[0].delivery_label, "PR raised");
+  // Issue #810 §B: the COMPLETED fold also persists the engine-completion marker (dismissable now).
+  assertEquals(typeof stores.feature_runs[0].engine_completed_at, "string");
 });
 
 test("pollFeatureDelivery: a nothing-to-do running run whose instance is COMPLETED folds to skipped (issue #808)", async () => {
@@ -577,36 +591,47 @@ test("pollFeatureDelivery: a mid-handoff opened run whose instance is STILL ACTI
   assertEquals(stores.feature_runs[0].delivery_label, null);
 });
 
-test("pollFeatureDelivery: a FINISHED raise-only opened run (converge=0) is never queried by the handoff edge (PR #809)", async () => {
+// Issue #810 §B: `record-feature` writes `opened` BEFORE the instance runs its gateways to End, so a
+// raise-only / keyless `opened` row is briefly backed by a still-ACTIVE instance. The handoff edge (3)
+// never folds such a row, but the engine-completion edge (4) stamps `engine_completed_at` — the marker
+// the read model gates dismissability on — only once the instance is observed settled.
+for (const [name, shape] of [
+  ["raise-only (converge=0)", { pr_key: "o/r#5", converge: 0 }],
+  ["keyless (pr_key null)", { pr_key: null, converge: 1 }],
+] as const) {
+  test(`RED/GREEN pollFeatureDelivery: a ${name} opened run is NOT marked engine-completed while its instance is ACTIVE (issue #810 §B)`, async () => {
+    const { data, stores } = memData();
+    stores.feature_runs = [{ feature_key: "o/r#23", status: "opened", process_key: "pi-23", ...shape, delivery_label: null }];
+    stores.pull_requests = [];
+    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "pi-23", state: "ACTIVE" }] } as any;
+    await pollFeatureDelivery(data, engine);
+    assertEquals(stores.feature_runs[0].status, "opened", "never folded by the handoff edge");
+    assertEquals(stores.feature_runs[0].engine_completed_at ?? null, null, "still live — not dismissable yet");
+  });
+  test(`pollFeatureDelivery: a ${name} opened run is marked engine-completed once its instance settled (issue #810 §B)`, async () => {
+    for (const snap of [[], [{ processInstanceKey: "pi-23", state: "COMPLETED" }]]) {
+      const { data, stores } = memData();
+      stores.feature_runs = [{ feature_key: "o/r#23", status: "opened", process_key: "pi-23", ...shape, delivery_label: null }];
+      stores.pull_requests = [];
+      const engine = { searchProcessInstances: async () => snap } as any;
+      await pollFeatureDelivery(data, engine);
+      assertEquals(stores.feature_runs[0].status, "opened", "the delivery outcome is unchanged");
+      assertEquals(typeof stores.feature_runs[0].engine_completed_at, "string", "the marker is stamped");
+    }
+  });
+}
+
+test("pollFeatureDelivery: an opened run with an UNKNOWN instance state is spared (no marker), and a keyless-process row is stamped (issue #810 §B)", async () => {
   const { data, stores } = memData();
   stores.feature_runs = [
-    { feature_key: "o/r#23", status: "opened", process_key: "pi-23", pr_key: "o/r#5", converge: 0, delivery_label: null },
+    { feature_key: "o/r#1", status: "opened", process_key: "pi-1", pr_key: "o/r#5", converge: 0 },
+    { feature_key: "o/r#2", status: "opened", process_key: null, pr_key: "o/r#6", converge: 0 },
   ];
   stores.pull_requests = [];
-  let queried = false;
-  const engine = { searchProcessInstances: async () => { queried = true; return []; } } as any;
-
+  const engine = { searchProcessInstances: async () => [{ processInstanceKey: "pi-1", state: "" }] } as any;
   await pollFeatureDelivery(data, engine);
-
-  // A raise-only opened is genuinely terminal + dismissable — the handoff edge must not touch it.
-  assertEquals(queried, false);
-  assertEquals(stores.feature_runs[0].status, "opened");
-});
-
-test("pollFeatureDelivery: a keyless opened run (pr_key null) is never queried by the handoff edge (PR #809)", async () => {
-  const { data, stores } = memData();
-  stores.feature_runs = [
-    { feature_key: "o/r#24", status: "opened", process_key: "pi-24", pr_key: null, converge: 1, delivery_label: null },
-  ];
-  stores.pull_requests = [];
-  let queried = false;
-  const engine = { searchProcessInstances: async () => { queried = true; return []; } } as any;
-
-  await pollFeatureDelivery(data, engine);
-
-  // A keyless opened never satisfied the gateway's prKey!=null and fell through to End — terminal.
-  assertEquals(queried, false);
-  assertEquals(stores.feature_runs[0].status, "opened");
+  assertEquals(stores.feature_runs[0].engine_completed_at ?? null, null);
+  assertEquals(typeof stores.feature_runs[1].engine_completed_at, "string");
 });
 
 test("pollFeatureDelivery: a mid-handoff opened run already folded abandoned out of band is not re-queried (PR #809)", async () => {
