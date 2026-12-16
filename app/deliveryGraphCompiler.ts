@@ -181,7 +181,7 @@ export function skipExemptEmits(
   if (producer.agent !== undefined && agentEnrollmentTarget(producer.agent) !== null) exempt.add("pr");
   for (const e of edges) {
     if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
-    if (skipAwareConsumer(e.to, nodes, edges, memo)) exempt.add(e.fromFact);
+    if (skipAwareEdge(e, nodes, edges, memo)) exempt.add(e.fromFact);
     else blocked.add(e.fromFact);
   }
   for (const f of blocked) exempt.delete(f);
@@ -221,28 +221,50 @@ export function skipNullableEmits(
   return exempt;
 }
 
-/** Whether `id` completes as a skip no-op WITHOUT handing a null required fact to a skip-blind node.
- * A converge connector or a `wait` is skip-aware itself but, when skipped, publishes null for each of
- * its own emits — so it is aware only if EVERY fact-qualified consumer of its emits is (transitively)
- * skip-aware too (PR #1302 reviews r4948720822, r4949120311). Results are memoised in `memo`; a node
- * still being evaluated is pre-marked `false`, so a cycle fails closed. Unknown kinds fail closed. */
-function skipAwareConsumer(
-  id: string,
-  nodes: readonly DeliveryNode[],
-  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
-  memo: Map<string, boolean>,
-): boolean {
+type SkipEdge = { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined };
+
+/** Whether the fact-qualified edge `e` hands a skipped producer's null fact to a consumer that turns it
+ * into a skip no-op. Binding-specific (PR #1302 review r4951061834): the consumer must take its
+ * skip-aware TARGET from exactly this fact — a `wait` whose `wait.target` is `<from>.<fact>`, or a
+ * converge connector whose `payload.pr` names it (or, omitted, auto-binds it as the sole source,
+ * mirroring `skippedConvergeSources`). A consumer polling a literal or binding a different input runs
+ * despite the null fact, so the edge keeps the non-null gate. Then the consumer's own downstream must
+ * be skip-aware too ({@link skipAwareConsumer}). */
+function skipAwareEdge(e: SkipEdge, nodes: readonly DeliveryNode[], edges: readonly SkipEdge[], memo: Map<string, boolean>): boolean {
+  if (e.fromFact === undefined) return false;
+  const ref = `${e.fromNode}.${e.fromFact}`;
+  const consumer = nodes.find((n) => n.id === e.to);
+  let binds = false;
+  if (consumer?.kind === "wait") {
+    const target: unknown = consumer.wait.target;
+    binds = typeof target === "string" && target.trim() === ref;
+  } else if (consumer?.kind === "connector" && isConvergeTarget(consumer.connector.target.trim())) {
+    const payload: unknown = consumer.connector.payload;
+    const pr: unknown = typeof payload === "object" && payload !== null ? Reflect.get(payload, "pr") : undefined;
+    if (typeof pr === "string" && pr.trim() !== "") binds = pr.trim() === ref;
+    else {
+      const incoming = edges.filter((x) => x.to === consumer.id && x.fromFact !== undefined);
+      const named = incoming.filter((x) => x.fromFact === "pr");
+      const sources = named.length > 0 ? named : incoming;
+      binds = sources.length === 1 && sources[0] === e;
+    }
+  }
+  return binds && skipAwareConsumer(e.to, nodes, edges, memo);
+}
+
+/** Whether node `id` (already known to bind a skipped fact as its target) completes as a skip no-op
+ * WITHOUT handing a null required fact to a skip-blind node. A skipped wait/converge connector
+ * publishes null for each of its own emits — so it is aware only if EVERY fact-qualified edge out of it
+ * is (transitively, binding-specifically) skip-aware too (PR #1302 reviews r4948720822, r4949120311).
+ * Memoised per node; a node still being evaluated is pre-marked `false`, so a cycle fails closed. */
+function skipAwareConsumer(id: string, nodes: readonly DeliveryNode[], edges: readonly SkipEdge[], memo: Map<string, boolean>): boolean {
   const cached = memo.get(id);
   if (cached !== undefined) return cached;
   memo.set(id, false);
-  const consumer = nodes.find((n) => n.id === id);
-  let aware = false;
-  if (consumer?.kind === "connector") aware = isConvergeTarget(consumer.connector.target.trim());
-  else if (consumer?.kind === "wait") aware = true;
   // A skipped wait/connector publishes null for its emits, so a guarded split on them with no default
   // would strand at the gateway (PR #1302 review r4949884875): such a node is not skip-aware.
-  if (aware) aware = !hasGuardsWithoutDefault(id, edges);
-  if (aware) aware = edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareConsumer(e.to, nodes, edges, memo));
+  let aware = !hasGuardsWithoutDefault(id, edges);
+  if (aware) aware = edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareEdge(e, nodes, edges, memo));
   memo.set(id, aware);
   return aware;
 }

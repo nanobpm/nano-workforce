@@ -4764,8 +4764,12 @@ test("#1028 the skip-aware traversal is memoised across reconverging waits", () 
   }
   nodes.push({ id: "sink", kind: "connector", connector: { target: "converge", payload: {} } });
   for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: "sink" });
+  // Each wait binds only `prev[0]`'s fact, so the cross edges are not binding-specific and the
+  // exemption is (correctly) withheld — the point here is that the traversal terminates quickly.
+  const started = Date.now();
   const exempt = skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, edges);
-  assert(exempt.has("issue"), "an all-skip-aware reconverging chain is exempt");
+  assert(!exempt.has("issue"), "a non-binding cross edge withholds the exemption");
+  assert(Date.now() - started < 1000, "the memoised traversal stays linear");
 });
 
 // PR #1302 review r4949884875: a skipped wait/converge connector publishes null for its emits, so a
@@ -4811,4 +4815,27 @@ test("#1028 the producer gate accepts a skipped null pr and requires pr for ever
   assertEquals(evalClause({ status: "done", pr: null }), false, "done with a null pr is rejected");
   assertEquals(evalClause({ status: "opened" }), false, "opened with no pr is rejected");
   assertEquals(evalClause({ status: "done", pr: "o/r#1" }), true, "done with a PR is accepted");
+});
+
+// PR #1302 review r4951061834: the exemption is binding-specific — a consumer that does not take its
+// skip-aware target from the skipped fact runs despite the null, so the fact keeps its non-null gate.
+test("#1028 the skip exemption requires the consumer to bind the fact as its target", () => {
+  const a = { id: "a", kind: "agent", agent: {} } as const;
+  const edge = [{ fromNode: "a", fromFact: "pr", to: "w" }];
+  const wait = (target: string): Parameters<typeof skipExemptEmits>[1][number][] => [{ id: "w", kind: "wait", wait: { kind: "pr", target, match: { prState: "merged" } } } as Parameters<typeof skipExemptEmits>[1][number]];
+  assert(!skipExemptEmits(a, wait("o/r#123"), edge).has("pr"), "a wait on a literal keeps the gate");
+  assert(skipExemptEmits(a, wait("a.pr"), edge).has("pr"), "a wait bound to a.pr is exempt");
+  const conn = (payload: Record<string, unknown>): Parameters<typeof skipExemptEmits>[1][number][] => [{ id: "w", kind: "connector", connector: { target: "converge", payload } } as Parameters<typeof skipExemptEmits>[1][number]];
+  assert(!skipExemptEmits(a, conn({ pr: "o/r#1" }), edge).has("pr"), "a converge connector on a literal keeps the gate");
+  assert(!skipExemptEmits(a, conn({ pr: "b.pr" }), edge).has("pr"), "a converge connector bound to another input keeps the gate");
+  assert(skipExemptEmits(a, conn({ pr: "a.pr" }), edge).has("pr"), "a converge connector bound to a.pr is exempt");
+  assert(skipExemptEmits(a, conn({}), edge).has("pr"), "an omitted payload.pr auto-binds the sole pr fact");
+  const twoIn = [...edge, { fromNode: "b", fromFact: "pr", to: "w" }];
+  assert(!skipExemptEmits(a, conn({}), twoIn).has("pr"), "an ambiguous auto-bind keeps the gate");
+  // Transitive: a wait bound to a.pr feeding a wait that polls a literal keeps the gate.
+  const chain = [
+    { id: "w", kind: "wait", wait: { kind: "pr", target: "a.pr", match: { prState: "merged" } }, emits: [{ name: "pr", type: "pr" }] },
+    { id: "x", kind: "wait", wait: { kind: "pr", target: "o/r#9", match: { prState: "merged" } } },
+  ] as Parameters<typeof skipExemptEmits>[1][number][];
+  assert(!skipExemptEmits(a, chain, [...edge, { fromNode: "w", fromFact: "pr", to: "x" }]).has("pr"), "transitive literal keeps the gate");
 });
