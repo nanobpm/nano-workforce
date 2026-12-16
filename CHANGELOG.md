@@ -1,3 +1,28 @@
+## [0.258.0](https://github.com/nanobpm/nano-workforce/compare/v0.257.0...v0.258.0) (2026-12-16)
+
+### Features
+
+* **lock:** repo lock for exclusive work (Part of [#1290](https://github.com/nanobpm/nano-workforce/issues/1290)) ([#1309](https://github.com/nanobpm/nano-workforce/issues/1309)) ([62fc156](https://github.com/nanobpm/nano-workforce/commit/62fc156a9d75f3339c836da196a3981ca3e73a11))
+
+## [0.257.0](https://github.com/nanobpm/nano-workforce/compare/v0.256.2...v0.257.0) (2026-12-16)
+
+### Features
+
+* **reconcile:** open PRs for plan-local-id slice branches via verified per-run ownership ([#1295](https://github.com/nanobpm/nano-workforce/issues/1295)) ([5d9dc04](https://github.com/nanobpm/nano-workforce/commit/5d9dc0441e92da2e355d55de40c3f61e51d7497a)), closes [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198)
+
+## [0.256.2](https://github.com/nanobpm/nano-workforce/compare/v0.256.1...v0.256.2) (2026-12-16)
+
+### Bug Fixes
+
+* **feature:** escalate a stalled readiness preflight when onTimeout = escalate ([#1304](https://github.com/nanobpm/nano-workforce/issues/1304)) ([abb88a5](https://github.com/nanobpm/nano-workforce/commit/abb88a50bd69a06afd426efdd57fbcf71d2c87b1)), closes [#1147](https://github.com/nanobpm/nano-workforce/issues/1147) [#1244](https://github.com/nanobpm/nano-workforce/issues/1244)
+
+## [0.256.1](https://github.com/nanobpm/nano-workforce/compare/v0.256.0...v0.256.1) (2026-12-16)
+
+### Bug Fixes
+
+* **delivery-graph:** multi-emit wait escalation Continue must not release consumers without their facts ([#1277](https://github.com/nanobpm/nano-workforce/issues/1277)) ([a6012f6](https://github.com/nanobpm/nano-workforce/commit/a6012f66e3f6b87418f33738fb39964fe5b4ba6d)), closes [#878](https://github.com/nanobpm/nano-workforce/issues/878)
+* **tests:** keep per-file test reports and bound the outer queue by --test-concurrency ([#1306](https://github.com/nanobpm/nano-workforce/issues/1306)) ([e3efa3a](https://github.com/nanobpm/nano-workforce/commit/e3efa3a6b82165164fd9f8eab7e785b2a0166e8b)), closes [#1261](https://github.com/nanobpm/nano-workforce/issues/1261)
+
 ## [0.256.0](https://github.com/nanobpm/nano-workforce/compare/v0.255.5...v0.256.0) (2026-12-16)
 
 ### Features

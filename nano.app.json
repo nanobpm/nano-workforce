@@ -288,6 +288,10 @@
     {
       "taskType": "pr.delivery-precheck",
       "handler": "workers/delivery-precheck/worker.ts"
+      },
+      {
+      "taskType": "pr.record-feature-abandoned",
+      "handler": "workers/record-feature-abandoned/worker.ts"
     },
     {
       "taskType": "pr.record-feature-implementing",

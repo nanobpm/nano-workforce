@@ -22,7 +22,7 @@
 // mid-implementation, or ended without a result), it opens a DRAFT PR from the branch and adopts it —
 // never re-running the implementation (auto-retry) or escalating already-delivered work.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { supervisorPush } from "../../app/authFaultEscalation.ts";
+import { runAuthoredHead, supervisorPush } from "../../app/authFaultEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
 import { type ReconcileImplementResult, reconcileImplement } from "../../app/implementReconcile.ts";
@@ -38,6 +38,8 @@ interface In extends Record<string, unknown> {
   implementRetried?: unknown;
   /** The branch the agent's result reported it pushed (issue #1011) — looked up before `feat/<task.id>`. */
   reportedBranch?: unknown;
+  /** Recorded by `pr.slice-branch` at slice start (issue #1198): the slice branch was confirmed absent. */
+  sliceBranchAbsentAtStart?: unknown;
 }
 
 /** The cell's deterministic branch is `feat/<task.id>`; `task` is the implement-cell's slice object.
@@ -64,6 +66,7 @@ export function resolveReportedBranch(vars: Record<string, unknown>): string | u
 const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
+  const push = supervisorPush(job.variables);
   const res = await reconcileImplement(
     {
       status: job.variables.status,
@@ -76,7 +79,12 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
       retried: job.variables.implementRetried,
       branch: resolveReportedBranch(job.variables),
       // Issue #1193: a false "restore GitHub auth" escalation (supervisor pushed) reconciles, not pages.
-      supervisorPushed: supervisorPush(job.variables).pushed,
+      supervisorPushed: push.pushed,
+      // Issue #1198: the supervisor's pushed head proves per-run ownership of a plan-local slice branch.
+      // Only a head THIS run authored counts — a re-push of an unchanged leftover head is not ownership.
+      pushedHead: runAuthoredHead(job.variables),
+      // ...and only when THIS run created the branch (confirmed absent at slice start) — fail closed.
+      branchAbsentAtStart: job.variables.sliceBranchAbsentAtStart,
     },
     listPrsForHead,
     process.env.GITHUB_TOKEN ?? "",

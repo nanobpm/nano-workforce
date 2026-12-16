@@ -583,15 +583,18 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
   test("keyless opened: a wave-1 slice that omits `pr` is reconciled from GitHub, so wave 2 still dispatches (issue #1011)", async () => {
     // The #1011 defect: wave-1's agent reported `opened` without a `pr` key; the empty merge-target set
     // cleared the wave vacuously and the dependant was skipped ("dependency not opened") → NO_WORK_DISPATCHED.
-    githubState.openPrs.set("feat/t1", { number: 225, base: "epic/e2e" });
+    // The wave-1 slice uses a globally-unique `issue-<N>` id: since #1198 an open PR on a PLAN-LOCAL branch
+    // (`feat/t1`) is adopted only with per-run ownership proof, which a keyless result without a supervisor
+    // push cannot supply — that fail-closed path is covered in app/implementReconcile.test.ts.
+    githubState.openPrs.set("feat/issue-71", { number: 225, base: "epic/e2e" });
     const dispatched: string[] = [];
     try {
       await withApp(
         {
           "senior:plan": () => ({
             tasks: [
-              { id: "t1", title: "T1", prompt: "do t1" },
-              { id: "t2", title: "T2", prompt: "do t2", dependsOn: ["t1"] },
+              { id: "issue-71", title: "T1", prompt: "do t1" },
+              { id: "t2", title: "T2", prompt: "do t2", dependsOn: ["issue-71"] },
             ],
           }),
           "senior:plan-review": approveReview,
@@ -599,21 +602,21 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
             const task = (job.variables as { task?: { id?: string } }).task;
             dispatched.push(String(task?.id));
             // t1 omits `pr` (the defect); t2 reports a keyed PR.
-            return task?.id === "t1" ? { status: "opened", summary: "opened via gh" } : { status: "opened", pr: "owner/repo#226" };
+            return task?.id === "issue-71" ? { status: "opened", summary: "opened via gh" } : { status: "opened", pr: "owner/repo#226" };
           },
         },
         async ({ app, planKey }) => {
           await assertThatDb(app)
             .table("plan_tasks")
-            .hasRow({ plan_key: planKey, task_id: "t1", status: "opened", pr_key: "owner/repo#225" });
+            .hasRow({ plan_key: planKey, task_id: "issue-71", status: "opened", pr_key: "owner/repo#225" });
           // The wave gate (poller) releases wave 2 once t1's PR merges — publish it directly here.
           await app.engine.publishMessage({ name: "wave-merged", correlationKey: planKey, variables: {} });
           await settleFully(app);
-          assert.deepEqual(dispatched, ["t1", "t2"], "wave 2's dependant was dispatched");
+          assert.deepEqual(dispatched, ["issue-71", "t2"], "wave 2's dependant was dispatched");
         },
       );
     } finally {
-      githubState.openPrs.delete("feat/t1");
+      githubState.openPrs.delete("feat/issue-71");
     }
   });
 
