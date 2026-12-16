@@ -66,15 +66,18 @@ export function renderLineChartSvg(labels, lines, opts = {}) {
     });
     if (run.length) runs.push(run);
     for (const r of runs) parts.push(`<polyline class="${esc(cls)}" data-series="${esc(line.name)}" points="${r.join(" ")}"/>`);
-    if (opts.points !== false) {
-      line.values.forEach((v, i) => {
-        if (typeof v !== "number" || !Number.isFinite(v)) return;
+    const finite = (v) => typeof v === "number" && Number.isFinite(v);
+    line.values.forEach((v, i) => {
+      if (!finite(v)) return;
+      // An isolated value is a one-point polyline (invisible), so it always gets a marker.
+      const isolated = !finite(line.values[i - 1]) && !finite(line.values[i + 1]);
+      if (opts.points !== false || isolated) {
         const title = line.title ? line.title(i, v) : `${labels[i]}: ${v}`;
         parts.push(
           `<circle class="pt${line.cls ? ` ${esc(line.cls)}` : ""}" cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="3"><title>${esc(title)}</title></circle>`,
         );
-      });
-    }
+      }
+    });
   }
   const legend = lines.length > 1
     ? lines.map((l, i) => `<text class="legend ${esc(l.cls ?? "")}" x="${pad.l + i * 140}" y="${pad.t - 4}">${esc(l.name)}</text>`).join("")

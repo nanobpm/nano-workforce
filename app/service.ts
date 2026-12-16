@@ -4030,6 +4030,7 @@ export async function pollAgentActivationsImpl(
   const seen: CapacityJob[] = [];
   const liveJobKeys: string[] = [];
   let complete = false;
+  let observationFailed = false;
   for (let guard = 0; guard < 1000; guard++) {
     let items: JobSearchItem[] = [];
     try {
@@ -4073,6 +4074,7 @@ export async function pollAgentActivationsImpl(
         seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null });
       } catch (err) {
         console.error(`[poller] agent-activation upsert ${pik}:${key}: ${err}`);
+        observationFailed = true; // this job is missing from `seen`: the sweep is no longer a full picture
       }
     }
     if (items.length < limit) {
@@ -4082,7 +4084,8 @@ export async function pollAgentActivationsImpl(
     from += items.length;
   }
   // Only a COMPLETE sweep is a true picture of the queue; a partial one would record a false drop.
-  if (complete) sampleCapacity(data, seen, Date.now(), liveJobKeys);
+  // An observation failure drops a fetched job from `seen`, which would also read as a false drop.
+  if (complete && !observationFailed) sampleCapacity(data, seen, Date.now(), liveJobKeys);
 }
 
 let lastCapacityRollupHour = -1;

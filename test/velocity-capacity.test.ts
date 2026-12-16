@@ -98,3 +98,31 @@ test("mountCapacity refetches on a filter change and stops after cleanup", async
   assert(host.innerHTML.includes("No capacity samples"));
   stop();
 });
+
+test("an isolated value keeps a marker even when point markers are disabled", async () => {
+  const { renderLineChartSvg } = await import("../pages/velocity/chart.js");
+  const svg = renderLineChartSvg(["a", "b", "c", "d"], [{ name: "w", values: [null, 5, null, null] }], { points: false });
+  assertEquals((svg.match(/<circle/g) ?? []).length, 1);
+  const run = renderLineChartSvg(["a", "b", "c"], [{ name: "w", values: [1, 2, 3] }], { points: false });
+  assert(!run.includes("<circle"));
+});
+
+test("mountCapacity restores focus to the filter the user was on after a re-render", async () => {
+  let focusedFilter: string | undefined;
+  const fakeFetch = async () => ({ ok: true, json: async () => ({ since: "24h", jobTypes: [], hosts: [], tiles: { deepestQueue: 0 }, series: [] }) });
+  const active = { dataset: { filter: "range" } };
+  const host = {
+    innerHTML: "",
+    ownerDocument: { activeElement: active },
+    contains: (el: unknown) => el === active,
+    querySelector: (sel: string) => ({ focus: () => { focusedFilter = sel; } }),
+    addEventListener: () => {},
+  };
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 60_000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(focusedFilter, '[data-filter="range"]');
+  } finally {
+    stop();
+  }
+});

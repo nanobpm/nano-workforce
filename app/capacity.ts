@@ -590,10 +590,12 @@ export function capacitySummary(
   opts: { since: CapacityRange; nowMs: number; jobType?: string | null; host?: string | null },
 ): CapacitySummary {
   const toMs = opts.nowMs;
-  const fromMs = toMs - RANGE_MS[opts.since];
+  const source = opts.since === "24h" ? "raw" : "hourly";
+  // Hourly rows are whole-hour aggregates, so an hourly range starts on an hour boundary: every
+  // numerator, denominator and reported bound then covers the same whole hours (no mis-scaling).
+  const fromMs = source === "raw" ? toMs - RANGE_MS[opts.since] : hourFloor(toMs - RANGE_MS[opts.since]);
   const jobType = opts.jobType && opts.jobType.length > 0 ? opts.jobType : null;
   const host = opts.host && opts.host.length > 0 ? opts.host : null;
-  const source = opts.since === "24h" ? "raw" : "hourly";
   const knownTypes = new Set<string>([
     ...db.all<{ job_type: string }>("SELECT DISTINCT job_type FROM capacity_samples").map((r) => r.job_type),
     ...db.all<{ job_type: string }>("SELECT DISTINCT job_type FROM capacity_hourly").map((r) => r.job_type),
@@ -604,9 +606,11 @@ export function capacitySummary(
   if (source === "raw") {
     // Hours before the first sample are unknown, not idle: the series starts where data starts.
     const first = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM capacity_samples")[0]?.ts ?? null;
-    const startMs = first ? Math.max(hourFloor(fromMs), hourFloor(Date.parse(first))) : toMs;
+    const firstMs = first ? Date.parse(first) : toMs;
+    const startMs = first ? Math.max(hourFloor(fromMs), hourFloor(firstMs)) : toMs;
     for (let h = startMs; h < toMs; h += HOUR_MS) {
-      const a = Math.max(h, fromMs);
+      // Every metric AND the coverage start at the first sample: unobserved time is unknown, not zero.
+      const a = Math.max(h, fromMs, firstMs);
       const b = Math.min(h + HOUR_MS, toMs);
       const rows = types.map((t) => {
         const m = computeWindow(db, t, a, b, host ?? undefined);
@@ -623,21 +627,19 @@ export function capacitySummary(
           wait_p90_s: m.waitP90S,
         };
       });
-      // The very first bucket is covered only from the first sample, not from the hour's start.
-      const covA = first ? Math.max(a, Date.parse(first)) : a;
-      points.push(foldHour(new Date(h).toISOString(), rows, Math.max(0, b - covA) / 60_000, host ? hostSlotMinutes(db, host, a, b) : undefined));
+      points.push(foldHour(new Date(h).toISOString(), rows, Math.max(0, b - a) / 60_000, host ? hostSlotMinutes(db, host, a, b) : undefined));
     }
   } else {
     const rows = db.all<HourlyRow>(
       `SELECT * FROM capacity_hourly WHERE hour >= ? AND hour < ?${jobType ? " AND job_type = ?" : ""} ORDER BY hour`,
-      jobType ? [new Date(hourFloor(fromMs)).toISOString(), new Date(toMs).toISOString(), jobType] : [new Date(hourFloor(fromMs)).toISOString(), new Date(toMs).toISOString()],
+      jobType ? [new Date(fromMs).toISOString(), new Date(toMs).toISOString(), jobType] : [new Date(fromMs).toISOString(), new Date(toMs).toISOString()],
     );
     const byHour = new Map<string, HourlyRow[]>();
     for (const r of rows) byHour.set(r.hour, [...(byHour.get(r.hour) ?? []), r]);
     for (const [t, rs] of byHour) {
       const h = Date.parse(t);
       const hostMin = host && h >= toMs - RAW_RETENTION_MS ? hostSlotMinutes(db, host, h, h + HOUR_MS) : undefined;
-      points.push(foldHour(t, rs, Math.max(0, Math.min(h + HOUR_MS, toMs) - Math.max(h, fromMs)) / 60_000, hostMin));
+      points.push(foldHour(t, rs, Math.max(0, Math.min(h + HOUR_MS, toMs) - h) / 60_000, hostMin));
     }
   }
   // The denominator is the time actually covered by buckets, matching the numerators' bounds.

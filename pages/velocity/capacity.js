@@ -113,7 +113,11 @@ export function mountCapacity(host, opts = {}) {
   function render(html) {
     if (disposed || html === last) return;
     last = html;
+    // Replacing the markup drops keyboard focus; restore it to the same filter control.
+    const active = host.ownerDocument?.activeElement;
+    const focused = active && host.contains?.(active) ? active.dataset?.filter : undefined;
     host.innerHTML = html;
+    if (focused) host.querySelector?.(`[data-filter="${focused}"]`)?.focus?.();
   }
   async function refresh() {
     const mine = ++seq;

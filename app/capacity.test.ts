@@ -220,3 +220,22 @@ test("capacitySummary normalises a partial bucket by its real duration", () => {
   assertEquals(s.series.at(-1)?.idleSlots, 6);
   assertEquals(s.tiles.pctTimeIdle, 100);
 });
+
+test("capacitySummary: the first raw bucket averages the queue only over observed time", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(4, 0, 2, 2, 0), iso(T0 + 30 * 60_000));
+  const s = capacitySummary(db, { since: "24h", nowMs: T0 + H });
+  assertEquals(s.series.at(-1)?.queued, 4);
+});
+
+test("capacitySummary: an hourly range starts on an hour boundary so whole-hour totals are not mis-scaled", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(0, 0, 1, 1, 0), iso(T0 - 2 * H));
+  rollupCapacity(db, T0 + H);
+  // 7d before 10:45 is 10:45 seven days ago; data hour 08:00 sits well inside, but anchor the range so
+  // the FIRST data hour is the clipped one.
+  const nowMs = T0 - 2 * H + 7 * 24 * H + 45 * 60_000;
+  const s = capacitySummary(db, { since: "7d", nowMs });
+  assertEquals(s.from, iso(T0 - 2 * H));
+  assertEquals(s.series[0]?.idleSlots, 1);
+});
