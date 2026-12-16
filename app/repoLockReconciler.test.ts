@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { EngineClient } from "@nanobpm/urban";
+import { memDataFor } from "../test/worldDb.ts";
+import { LOCK_GRANTED_MESSAGE, legacyHolders, reconcileRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
+
+const NOW = "2026-12-16T00:00:00Z";
+
+function fresh() {
+  const files = readdirSync(fileURLToPath(new URL("../db/migrations", import.meta.url)))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  return memDataFor(files);
+}
+function seedRun(db: DatabaseSync, key: string, status: string, prKey: string | null = null) {
+  const [repo, n] = key.split("#");
+  db.prepare(
+    `INSERT INTO feature_runs(feature_key,repo,issue_number,issue_url,base_branch,status,pr_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+  ).run(key, repo, Number(n), "u", "main", status, prKey, NOW, NOW);
+}
+function seedPr(db: DatabaseSync, prKey: string, status: string, processKey: string | null = null) {
+  const [repo, n] = prKey.split("#");
+  db.prepare(
+    `INSERT INTO pull_requests (pr_key, repo, number, url, status, current_round, process_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+  ).run(prKey, repo, Number(n), "u", status, processKey, NOW, NOW);
+}
+function setRun(db: DatabaseSync, key: string, status: string) {
+  db.prepare(`UPDATE feature_runs SET status=? WHERE feature_key=?`).run(status, key);
+}
+function seedLock(db: DatabaseSync, repo: string, runKey: string, mode: string, state: string, at: string) {
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at) VALUES(?,?,?,?,?)`).run(repo, runKey, mode, state, at);
+}
+function locks(db: DatabaseSync) {
+  return db.prepare(`SELECT run_key, state FROM repo_locks ORDER BY run_key`).all();
+}
+function fakeEngine() {
+  const published: { name: string; correlationKey: string }[] = [];
+  const engine = {
+    publishMessage: async (m: { name: string; correlationKey: string }) => {
+      published.push({ name: m.name, correlationKey: m.correlationKey });
+    },
+  } as unknown as EngineClient;
+  return { engine, published };
+}
+
+test("a lock held by a run that ended is released; an unknown run's lock is kept", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#1", "abandoned");
+  seedLock(db, "o/r", "o/r#1", "shared", "held", "1");
+  seedLock(db, "o/r", "ghost", "shared", "held", "2");
+  const { engine } = fakeEngine();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.released, [{ repo: "o/r", runKey: "o/r#1" }]);
+  assert.deepEqual(
+    locks(db).map((x) => x.run_key),
+    ["ghost"],
+  );
+});
+
+test("releasing a stale holder grants the queued exclusive and publishes lock-granted", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#1", "merged");
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#1", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine, published } = fakeEngine();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+  assert.deepEqual(published, [{ name: LOCK_GRANTED_MESSAGE, correlationKey: "o/r#2" }]);
+  assert.equal(locks(db)[0]?.state, "held");
+  // Idempotent: a second pass grants and publishes nothing more.
+  const again = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(again.granted, []);
+  assert.equal(published.length, 1);
+});
+
+test("an exclusive request waits for a pre-existing in-flight run with no lock row until it ends", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#10", "running"); // legacy: started before the lock shipped
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine, published } = fakeEngine();
+  const r1 = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r1.granted, []);
+  assert.deepEqual(r1.legacy, { "o/r": ["o/r#10"] });
+  setRun(db, "o/r#10", "merged");
+  const r2 = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r2.granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+  assert.equal(published.length, 1);
+});
+
+test("an abandoned legacy run also unblocks the exclusive; other repos never block", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#10", "escalated");
+  seedRun(db, "x/y#1", "running");
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).granted, []);
+  setRun(db, "o/r#10", "abandoned");
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+});
+
+test("a run with a lock row is counted once, under any of its identities (feature, PR, process key)", () => {
+  const rows = [{ repo: "o/r", runKey: "pr:o/r#7", mode: "shared" as const, state: "held" as const, requestedAt: "1" }];
+  assert.deepEqual(legacyHolders(rows, [{ key: "o/r#3", ids: ["o/r#3", "pr:o/r#7", "123"] }, { key: "o/r#4", ids: ["o/r#4"] }]), ["o/r#4"]);
+});
+
+test("a feature run and its own PR count as one legacy holder; an unowned PR run counts too", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#3", "converging", "o/r#77");
+  seedPr(db, "o/r#77", "converging", "555");
+  seedPr(db, "o/r#88", "converging");
+  const { engine } = fakeEngine();
+  const holders = await repoLockDeps(data, engine).inFlight("o/r");
+  assert.deepEqual(
+    holders.map((h) => h.key),
+    ["o/r#3", "o/r#88"],
+  );
+  // A lock row under the PR loop's process key (a new-version cell of an old run) is the same run.
+  const rows = [{ repo: "o/r", runKey: "555", mode: "shared" as const, state: "held" as const, requestedAt: "1" }];
+  assert.deepEqual(legacyHolders(rows, holders), ["o/r#88"]);
+});
+
+test("a feature lock is held through its merge loop and released once its PR merges", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#3", "converging", "o/r#77");
+  seedPr(db, "o/r#77", "converging");
+  seedLock(db, "o/r", "o/r#3", "exclusive", "held", "1");
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  db.prepare(`UPDATE pull_requests SET status='merged' WHERE pr_key='o/r#77'`).run();
+  setRun(db, "o/r#3", "merged");
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#3" }]);
+});
+
+test("a grant whose row moved meanwhile is not published", async () => {
+  const published: string[] = [];
+  const r = await reconcileRepoLocks({
+    locks: async () => [{ repo: "o/r", runKey: "x", mode: "exclusive", state: "queued", requestedAt: "1" }],
+    liveness: async () => "live",
+    inFlight: async () => [],
+    release: async () => {},
+    grant: async () => false,
+    publishGranted: async (k) => {
+      published.push(k);
+    },
+  });
+  assert.deepEqual(r.granted, []);
+  assert.deepEqual(published, []);
+});

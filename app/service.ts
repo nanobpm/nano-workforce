@@ -153,6 +153,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { pollRepoLocks } from "./repoLockReconciler.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -7053,6 +7054,8 @@ export async function pollOnce(
     await pollPromotion(data, engine, token);
   }
   await pollFeatureDelivery(data, engine, { github });
+  // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
+  await pollRepoLocks(data, engine);
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
     try {
