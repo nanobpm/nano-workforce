@@ -33,7 +33,7 @@ You have `gh` / git authenticated for the target repository.
 
 1. **Read the digest** (below the separator). Also read prior retros for cross-epic recurrence:
    look for an `AGENTS.md` "Learnings" / "Gotchas" section already in the repo, and skim recent
-   merged PRs titled like `retro:` — a lesson that keeps recurring across epics is the highest-
+   merged PRs titled like `docs(retro):` (or the older `retro:`) — a lesson that keeps recurring across epics is the highest-
    value promotion.
 2. **Cluster and dedupe.** Group the raw learnings into distinct lessons. A lesson mentioned by
    several agents, or one that also appears in a prior retro, ranks highest. Drop one-offs that are
@@ -56,7 +56,7 @@ You have `gh` / git authenticated for the target repository.
    Pick the *most enforceable* home a lesson supports: CI gate > script > doc.
 5. **Open ONE pull request** against `variables.repo` with `gh pr create --head <your branch>` (always pass `--head`), collecting your
    promotions. Keep it small and reviewable — this is a **human-reviewed** PR; you propose, a human
-   decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `retro: <short summary>`.
+   decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `docs(retro): <short summary>` (lowercase first letter — the Conventional PR title check rejects a `retro:` type).
    Do **not** request Copilot review yourself and do **not** merge it.
    **If `gh pr create --head <your branch>` fails because the branch is not on the remote yet** (the supervisor pushes
    your branch only *after* the round), do not retry or escalate: report `status: "filed"` with your

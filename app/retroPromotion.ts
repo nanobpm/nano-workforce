@@ -62,7 +62,9 @@ function prKey(repo: string, number: number): string {
 export function retroPrTitle(summary: string | null): string {
   const s = (summary ?? "").split("\n")[0].trim();
   const short = s.length > 72 ? `${s.slice(0, 69)}...` : s;
-  return `retro: ${short || "promote epic learnings"}`;
+  const subject = short || "promote epic learnings";
+  // Conventional PR title (pr-title-lint.yml): a supported type and a lowercase-initial subject.
+  return `docs(retro): ${subject.charAt(0).toLowerCase()}${subject.slice(1)}`;
 }
 
 export async function reconcileRetroPromotion(

@@ -53,7 +53,7 @@ test("retroPromotion: opens a ready PR from a branch pushed ahead of base", asyn
   assertEquals(r, { pr: "o/r#77", retroBranch: "retro/x", retroPromotion: "opened" });
   assertEquals(created.length, 1);
   const c = created[0] as { head: string; base: string; title: string };
-  assertEquals([c.head, c.base, c.title], ["retro/x", "main", "retro: promoted lessons"]);
+  assertEquals([c.head, c.base, c.title], ["retro/x", "main", "docs(retro): promoted lessons"]);
 });
 
 test("retroPromotion: reads the branch from the harness agentResult envelope", async () => {
@@ -85,6 +85,7 @@ test("retroPromotion: stays pending when the branch is not pushed yet / not ahea
 test("retroPromotion: helpers", () => {
   assertEquals(reportedRetroBranch({ branch: " b ", agentResult: { branch: "e" } }), "b");
   assertEquals(reportedRetroBranch({}), null);
-  assertEquals(retroPrTitle(null), "retro: promote epic learnings");
-  assertEquals(retroPrTitle("x".repeat(100)).length, "retro: ".length + 72);
+  assertEquals(retroPrTitle("Promoted 3 lessons"), "docs(retro): promoted 3 lessons");
+  assertEquals(retroPrTitle(null), "docs(retro): promote epic learnings");
+  assertEquals(retroPrTitle("x".repeat(100)).length, "docs(retro): ".length + 72);
 });
