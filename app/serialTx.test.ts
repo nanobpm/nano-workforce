@@ -56,19 +56,20 @@ test("a failed serialTx rolls back and does not wedge the queue", async () => {
 
 test("no app/worker code opens a transaction except through serialTx (#1210 class guard)", () => {
   const offenders: string[] = [];
+  const SKIP = new Set(["node_modules", "nano-generated", "test", "e2e", ".git"]);
   const walk = (dir: string) => {
     for (const name of readdirSync(dir)) {
+      if (SKIP.has(name)) continue;
       const p = join(dir, name);
       if (statSync(p).isDirectory()) walk(p);
       else if (p.endsWith(".ts") && !p.endsWith(".test.ts") && !p.endsWith("serialTx.ts")) {
         readFileSync(p, "utf8").split("\n").forEach((line, i) => {
-          if (/\.tx\(/.test(line) && !line.trim().startsWith("//") && !line.trim().startsWith("*")) offenders.push(`${p}:${i + 1}`);
+          if (/\.tx\s*\(|\[["'`]tx["'`]\]\s*\(/.test(line) && !line.trim().startsWith("//") && !line.trim().startsWith("*")) offenders.push(`${p}:${i + 1}`);
         });
       }
     }
   };
-  for (const d of ["app", "workers", "actions"]) {
-    try { walk(d); } catch { /* absent dir */ }
-  }
+  // Every host .ts in the repo shares the one SQLite connection (#1210 adversarial review).
+  walk(".");
   assertEquals([...new Set(offenders)], []);
 });
