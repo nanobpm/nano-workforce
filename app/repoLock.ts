@@ -44,9 +44,12 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   // transitively): walk entries in FIFO order and emit each entry's queued prerequisites (depth-first,
   // themselves FIFO-ordered) immediately before it. This is a total, deterministic topological order,
   // so an unrelated exclusive can never sit between a dependent and its prerequisite chain.
+  // One prerequisite graph over held AND queued entries: a chain may alternate between held and
+  // queued runs (held X ← queued Y ← held Z ← queued W), so ordering must traverse both states.
   const byFifo = [...queuedRaw].sort(fifo);
+  const allByFifo = [...entries].sort(fifo);
   const prereqsOf = new Map<string, LockEntry[]>();
-  for (const e of byFifo)
+  for (const e of allByFifo)
     for (const d of e.dependents ?? []) {
       const list = prereqsOf.get(d) ?? [];
       list.push(e);
@@ -58,28 +61,11 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
     if (visited.has(e.runKey)) return; // also breaks dependency cycles
     visited.add(e.runKey);
     for (const p of prereqsOf.get(e.runKey) ?? []) visit(p);
-    queued.push(e);
+    if (e.state === "queued") queued.push(e);
   };
-  // A HELD dependent is the earliest anchor of all: its queued prerequisites go before every queued
-  // entry, or an unrelated exclusive queued behind the held run would deadlock against them.
-  // Held anchors are themselves visited in prerequisite order: a held prerequisite Y of a held X is
-  // anchored BEFORE X, so Y's queued prerequisites drain ahead of X's (Y can't finish without them).
-  const heldByFifo = entries.filter((e) => e.state === "held").sort(fifo);
-  const heldPrereqsOf = new Map<string, LockEntry[]>();
-  for (const h of heldByFifo)
-    for (const d of h.dependents ?? []) {
-      const list = heldPrereqsOf.get(d) ?? [];
-      list.push(h);
-      heldPrereqsOf.set(d, list);
-    }
-  const heldVisited = new Set<string>();
-  const visitHeld = (h: LockEntry): void => {
-    if (heldVisited.has(h.runKey)) return; // also breaks cycles among held runs
-    heldVisited.add(h.runKey);
-    for (const p of heldPrereqsOf.get(h.runKey) ?? []) visitHeld(p);
-    for (const p of prereqsOf.get(h.runKey) ?? []) visit(p);
-  };
-  for (const h of heldByFifo) visitHeld(h);
+  // HELD runs are the earliest anchors: their (transitive, held-or-queued) prerequisite chains drain
+  // before every other queued entry, or an unrelated exclusive would deadlock against them.
+  for (const e of allByFifo) if (e.state === "held") visit(e);
   for (const e of byFifo) visit(e);
   // Exclusive runs with a prerequisite still queued must wait for it (it is granted first).
   const pendingPrereqFor = new Set(queued.flatMap((e) => e.dependents ?? []));
