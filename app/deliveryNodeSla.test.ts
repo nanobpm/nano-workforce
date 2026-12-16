@@ -11,7 +11,7 @@ import { AGENT_SLA_CHECK_MAX_INTERVAL } from "./deliveryGraphCompiler.ts";
 import { agentSlaCheckEvery } from "./deliveryRunner.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
-const MIG = ["119_agent_job_activations.sql", "171_capacity_samples.sql"];
+const MIG = ["119_agent_job_activations.sql", "173_capacity_samples.sql"];
 const key = deliveryNodeActivationJobType("senior:feature", "n0_task");
 
 test("never-activated delivery node job → not expired (queue time never escalates)", async () => {

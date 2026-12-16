@@ -1,4 +1,4 @@
--- 171_capacity_samples.sql — issue #1262: worker idle capacity and queue depth over time.
+-- 173_capacity_samples.sql — issue #1262: worker idle capacity and queue depth over time.
 --
 -- The cockpit supply view is a live snapshot, and `agent_job_activations` (119) keeps one attempt
 -- per (instance, job type). Neither answers "how much of the time do workers sit idle while work

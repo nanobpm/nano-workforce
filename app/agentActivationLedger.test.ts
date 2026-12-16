@@ -14,7 +14,7 @@ import { agentActivationLedgerKey } from "./service.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 function ledger() {
-  return memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]).data;
+  return memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]).data;
 }
 
 test("first observation of a queued job records first_seen_at, no activation", async () => {
@@ -147,7 +147,7 @@ test("readiness probes are excluded from the ledger; agent delivery-graph leaves
 });
 
 test("pruning deletes ledger rows unchanged for 30 days and keeps recent ones", async () => {
-  const { data, db } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   const now = Date.parse("2026-12-16T00:00:00.000Z");
   const old = new Date(now - 31 * 86_400_000).toISOString();
   const recent = new Date(now - 86_400_000).toISOString();
@@ -166,7 +166,7 @@ test("pruning deletes ledger rows unchanged for 30 days and keeps recent ones", 
 });
 
 test("pruning keeps a still-open job's rows even when unchanged for 30 days", async () => {
-  const { data, db } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   const now = Date.parse("2026-12-16T00:00:00.000Z");
   const old = new Date(now - 31 * 86_400_000).toISOString();
   await recordAgentJobObservation(data, { processInstanceKey: "LIVE", jobType: "senior:feature", worker: null, jobKey: "L1", now: old });
@@ -186,9 +186,9 @@ test("a compiled agent node whose job type has no colon still records its activa
   assertEquals(agentActivationLedgerKey({ type: "pr.delivery-connector", elementId: "c1_task", processDefinitionId: dg }), null);
 });
 
-test("migration 172 backfills agent_job_attempts from the activation ledger on upgrade (issue #1262)", async () => {
+test("migration 174 backfills agent_job_attempts from the activation ledger on upgrade (issue #1262)", async () => {
   const { readFileSync } = await import("node:fs");
-  const { data, db } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   const ins = db.prepare(
     "INSERT INTO agent_job_activations (id, process_instance_key, job_type, first_seen_at, activated_at, worker, job_key, updated_at) VALUES (?,?,?,?,?,?,?,?)",
   );
@@ -196,7 +196,7 @@ test("migration 172 backfills agent_job_attempts from the activation ledger on u
   ins.run("PI-R:senior:feature@n1_task", "PI-R", "senior:feature@n1_task", "t-seen", "t-act", "agent-a", "JR", "t-act");
   ins.run("PI-N:senior:feature", "PI-N", "senior:feature", "t0", null, null, null, "t0");
   db.prepare("INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, updated_at) VALUES ('JX','PI-X','senior:feature','keep','keep')").run();
-  const sql = readFileSync(new URL("../db/migrations/172_backfill_agent_job_attempts.sql", import.meta.url), "utf8");
+  const sql = readFileSync(new URL("../db/migrations/174_backfill_agent_job_attempts.sql", import.meta.url), "utf8");
   db.exec(sql);
   db.exec(sql); // idempotent
   const q = await agentJobAttempts(data).get("JQ");

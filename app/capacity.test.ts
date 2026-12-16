@@ -18,7 +18,7 @@ import {
 
 function memDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/171_capacity_samples.sql", import.meta.url)), "utf8"));
+  raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/173_capacity_samples.sql", import.meta.url)), "utf8"));
   return {
     exec: (sql: string) => raw.exec(sql),
     // biome-ignore lint/suspicious/noExplicitAny: test shim over node:sqlite

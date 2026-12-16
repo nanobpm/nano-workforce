@@ -10,7 +10,7 @@ import handler from "./getCapacitySummary.ts";
 
 function app(): AppApi {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(new URL("../db/migrations/171_capacity_samples.sql", import.meta.url), "utf8"));
+  raw.exec(readFileSync(new URL("../db/migrations/173_capacity_samples.sql", import.meta.url), "utf8"));
   const db = {
     exec: (sql: string) => raw.exec(sql),
     run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])),

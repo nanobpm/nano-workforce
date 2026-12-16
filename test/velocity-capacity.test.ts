@@ -16,7 +16,7 @@ const MOUNT_JS = readFileSync(`${ROOT}pages/velocity/mount.js`, "utf8");
 
 function seededSummary() {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(`${ROOT}db/migrations/171_capacity_samples.sql`, "utf8"));
+  raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
   const db = {
     exec: (sql: string) => raw.exec(sql),
     run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])) as never,

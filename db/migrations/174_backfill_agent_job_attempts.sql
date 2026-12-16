@@ -1,4 +1,4 @@
--- 172_backfill_agent_job_attempts.sql — issue #1262: seed `agent_job_attempts` (171) from the existing
+-- 174_backfill_agent_job_attempts.sql — issue #1262: seed `agent_job_attempts` (171) from the existing
 -- activation ledger (119) on upgrade.
 --
 -- Without this, an install upgraded with jobs in flight starts `agent_job_attempts` empty, so the
