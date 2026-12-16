@@ -1276,10 +1276,14 @@ escalation user task** (`delivery-human-task__<el>__esc`, and the agent-only
   target — may instead satisfy it by entering the coerced `value` (the value field stays inert
   for a node declaring two or more emits even when only one is required, matching
   `declaredEmits.length === 1 && emits.length === 1` in the compiler).
-  (A **wait** gate owing **two or more**
+  (A **wait** gate declaring **two or more**
   emits is a special case: it has no Retry exit and its single value field can resume
-  none of them, so its escalation grows **no** validation gate at all and Continue simply
-  acknowledges and proceeds to the node end — see issue #863 — rather than looping forever.)
+  none of them, so its escalation grows **no** validation gate (a re-park loop with no
+  escape, issue #863). It still **fails closed** (issue #878): Continue **re-arms the gate** —
+  the escalation's return flow loops back into the probe loop under a fresh `probeTimeout`
+  bound — and never proceeds to the node end, so no fact-qualified consumer is released
+  with null facts. The node stays parked (probing, re-escalating on each elapsed bound)
+  until a ready probe binds every fact; to give up, cancel the run.)
   Because the form
   captures `value` as textfield **text**, the single-emit resume **coerces/validates it to
   the emit's declared type** before publishing (`escalationResumeValueFeel`): a `boolean`

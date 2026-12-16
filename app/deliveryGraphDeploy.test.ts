@@ -1205,3 +1205,62 @@ test("#1083 deploy+route: a nested split runs each inner arm once, merges, and c
   assertEquals(r.state, "COMPLETED");
   assertEquals(r.runs, { decide: 1, inner: 0, x: 0, y: 0, merge: 0, skip: 1, done: 1 });
 });
+
+test("#878 deploy+route: a multi-emit wait escalation Continue re-arms (fresh bound, re-escalates) and the consumer only runs once a ready probe binds EVERY fact", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    // Probe phases: 0 = not ready; 1 = ready but mergedSha unbound (must NOT release); 2 = fully bound.
+    let phase = 0;
+    let consumerInput: Record<string, unknown> | null = null;
+    await engine.registerWorker("pr.readiness-probe", async () =>
+      phase === 0 ? { ready: false, detail: "not yet" } : phase === 1 ? { ready: true, detail: "ready-no-sha" } : { ready: true, mergedSha: "deadbeefcafe", detail: "merged" },
+    );
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job: { variables?: Record<string, unknown> }) => {
+      consumerInput = job.variables ?? {};
+      return {};
+    });
+    const graph: DeliveryGraph = {
+      name: "multi-emit re-arm",
+      nodes: [
+        { id: "watch", kind: "wait", wait: { kind: "pr", target: "owner/repo#42", match: { prState: "merged" }, onTimeout: "escalate" }, emits: [{ name: "mergedSha", type: "string" }, { name: "note", type: "string" }] },
+        { id: "consume", kind: "connector", connector: { target: "npm:install", dedupeKey: "consume-878" } },
+      ],
+      edges: [{ from: "watch.mergedSha", to: "consume" }, { from: "watch.note", to: "consume" }],
+    };
+    const run = await runDeliveryGraph(engine, graph, { probeTimeout: "PT10M", probePollEvery: "PT1M", escalationSlaTimeout: "PT24H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    const escTasks = async () => (await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).filter((t) => isDeliveryEscalationTwin(t.elementId ?? ""));
+    const tick = async (ms: number) => {
+      for (let i = 0; i < ms / 60_000; i++) {
+        await engine.advanceTime(60_000);
+        await engine.drain();
+      }
+    };
+
+    await engine.drain();
+    await tick(11 * 60_000);
+    let esc = await escTasks();
+    assertEquals(esc.length, 1, "the not-ready wait escalates at its probeTimeout bound");
+    await engine.completeUserTask(esc[0].userTaskKey, { note: "continue" });
+    await engine.drain();
+    assertEquals(consumerInput, null, "Continue while not ready must NOT release the consumer");
+    assertEquals((await escTasks()).length, 0, "Continue re-arms: no escalation until the fresh bound elapses");
+    // Ready but a fact unbound: still must not release; the fresh bound re-escalates.
+    phase = 1;
+    await tick(11 * 60_000);
+    assertEquals(consumerInput, null, "a ready probe that binds no mergedSha must NOT release the consumer");
+    esc = await escTasks();
+    assertEquals(esc.length, 1, "the fresh bound re-escalates");
+    await engine.completeUserTask(esc[0].userTaskKey, { note: "continue" });
+    phase = 2;
+    await engine.drain();
+    await tick(2 * 60_000);
+    const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    assertEquals(pi?.state, "COMPLETED", "a fully bound ready probe completes the run");
+    assert(consumerInput !== null, "the consumer ran");
+    assertEquals(JSON.stringify(consumerInput).includes("deadbeefcafe"), true, `the consumer sees the bound mergedSha, saw ${JSON.stringify(consumerInput)}`);
+  } finally {
+    await engine.close();
+  }
+});
