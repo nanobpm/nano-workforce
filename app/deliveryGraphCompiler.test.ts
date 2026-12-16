@@ -4677,3 +4677,20 @@ test("#1028 a required emit consumed by a skip-unaware connector is not skip-exe
   const aware = gateFor((await compileOk(graph([conv, wait]))).bpmn, "pr");
   assert(aware.includes('status = "skipped") or (is defined(pr)'), "converge + wait consumers take the skip");
 });
+
+// PR #1302 adversarial review: the lowered converge/merge enrollment of a policy-flagged agent is an
+// edgeless skip-aware consumer of `pr`, so a skipped `converge: true` agent may still leave `pr` null —
+// unless a skip-unaware edge consumer also binds it.
+test("#1028 a policy-flagged agent's edgeless enrollment keeps pr skip-exempt", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const agent = { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do.", converge: true }, emits: [{ name: "pr", type: "pr" }] };
+  const alone = gateFor((await compileOk({ name: "flag-alone", nodes: [agent], edges: [] })).bpmn);
+  assert(alone.includes('status = "skipped") or (is defined(pr)'), "the enrollment alone takes the skip");
+  const slack = { id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } };
+  const withSlack = gateFor((await compileOk({ name: "flag-slack", nodes: [agent, slack], edges: [{ from: "a.pr", to: "notify" }] })).bpmn);
+  assert(!withSlack.includes('status = "skipped") or (is defined(pr)'), "a slack consumer still keeps the gate");
+});

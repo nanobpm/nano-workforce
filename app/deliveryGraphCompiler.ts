@@ -167,13 +167,15 @@ export function requiredEmitsByNodeId(
  * so it keeps the non-null producer gate. Fails closed: an unknown consumer kind is never skip-aware.
  */
 export function skipExemptEmits(
-  producer: { id: string; kind: string },
+  producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
   nodes: readonly DeliveryNode[],
   edges: readonly { fromNode: string; fromFact?: string | undefined; to: string }[],
 ): Set<string> {
   const exempt = new Set<string>();
   if (producer.kind !== "agent") return exempt;
   const blocked = new Set<string>();
+  // The lowered converge/merge enrollment has no edge but is a skip-aware converge consumer of `pr`.
+  if (producer.agent !== undefined && agentEnrollmentTarget(producer.agent) !== null) exempt.add("pr");
   for (const e of edges) {
     if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
     const consumer = nodes.find((n) => n.id === e.to);
