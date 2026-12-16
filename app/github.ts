@@ -2858,6 +2858,15 @@ async function verifiedMergeOutcome(
  * GitHub says to re-attempt on the settled base, no human needed), or `blocked` (GitHub refused —
  * a human must resolve it, then reply to retry). `null` when no transport is usable. Never throws
  * for a refused merge; only a genuine transport failure propagates. */
+/** Classify a non-queue, non-race `gh pr merge` failure. gh's own preflight refuses a PR it reads as
+ * "not mergeable" BEFORE issuing any merge mutation, so that refusal is a definitive block (no
+ * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
+ * error after GitHub accepted the request). Pure; unit-tested. */
+export function classifyGhMergeFailure(msg: string): MergeResult {
+  if (/\bis not mergeable\b/i.test(msg)) return { outcome: "blocked", detail: msg };
+  return { outcome: "blocked", detail: msg, uncertain: true };
+}
+
 export async function mergePr(
   repo: string,
   number: number | string,
@@ -2885,8 +2894,7 @@ export async function mergePr(
       // A base/head-moved race is transient (GitHub says to retry) — re-enter the merge loop
       // rather than escalate. Checked before the catch-all block so it is never swallowed as blocked.
       if (isTransientMergeRace(msg)) return { outcome: "retry", detail: msg };
-      // Unrecognised gh failure: could be a transport error AFTER GitHub accepted the request.
-      return { outcome: "blocked", detail: msg, uncertain: true };
+      return classifyGhMergeFailure(msg);
     }
   }
   if (!token) return null;
