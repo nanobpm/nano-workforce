@@ -5113,6 +5113,10 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        exclusive:
+          type: boolean
+          default: false
+          description: "Repo lock (#1315): `true` waits (status `waiting_lock`) until no other run holds the repo, then runs alone. Default shared."
     FeatureStartByUrl:
       type: object
       additionalProperties: false
@@ -5145,6 +5149,10 @@ components:
         allowSharedBase:
           type: boolean
           description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+        exclusive:
+          type: boolean
+          default: false
+          description: "Exclusive repo lock (#1315); default shared."
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
@@ -9056,6 +9064,10 @@ paths:
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this run's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+                    exclusive:
+                      type: boolean
+                      default: false
+                      description: 'Repo lock (#1315): `true` waits (status `waiting_lock`) until no other run holds the repo, then runs alone. Default shared.'
                 - type: object
                   additionalProperties: false
                   required:
@@ -9085,6 +9097,10 @@ paths:
                     allowSharedBase:
                       type: boolean
                       description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+                    exclusive:
+                      type: boolean
+                      default: false
+                      description: Exclusive repo lock (#1315); default shared.
                     agentSlaTimeout:
                       type: string
                       description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'

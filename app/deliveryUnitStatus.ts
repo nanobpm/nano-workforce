@@ -4,8 +4,8 @@
 // work driven to a delivery outcome* — in three separate representations, each with its OWN bespoke
 // status union:
 //
-//   * feature   — `FEATURE_RUN_STATUSES` (11: running/escalated/opened/converging/awaiting_operator/
-//                 merged/converged/blocked/skipped/failed/abandoned) — app/feature.ts
+//   * feature   — `FEATURE_RUN_STATUSES` (12: running/escalated/opened/converging/awaiting_operator/
+//                 merged/converged/blocked/skipped/failed/abandoned/waiting_lock) — app/feature.ts
 //   * epic      — the `plans` aggregate (`planning`/`dispatched`/`done`/`failed`/`abandoned`, the union
 //                 of `EPIC_LIVE_STATUSES` + `PLAN_TERMINAL_STATUSES`, app/delivery.ts + app/plan.ts)
 //                 AND its `plan_tasks` NODE status `PLAN_TASK_STATUSES` (7) — app/plan.ts
@@ -127,7 +127,7 @@ export const PLAN_STATUSES = [...EPIC_LIVE_STATUSES, ...PLAN_TERMINAL_STATUSES] 
 
 /**
  * Feature is the REFERENCE shape: every `FEATURE_RUN_STATUSES` member has a same-named canonical member,
- * so the map is the identity. The distinct feature waits survive intact — `escalated` (human),
+ * so the map is the identity (except `waiting_lock` → `waiting`, issue #1315). The distinct feature waits survive intact — `escalated` (human),
  * `awaiting_operator` (operator), and the terminal `blocked` (gave up) stay three different states.
  */
 export const FEATURE_STATUS_TO_UNIT: Record<FeatureRunStatus, DeliveryUnitStatus> = {
@@ -142,6 +142,8 @@ export const FEATURE_STATUS_TO_UNIT: Record<FeatureRunStatus, DeliveryUnitStatus
   skipped: "skipped",
   failed: "failed",
   abandoned: "abandoned",
+  // Parked on the per-repo lock (issue #1315) — a gate wait, like a lane/dependency barrier.
+  waiting_lock: "waiting",
 };
 
 /**
