@@ -13,6 +13,7 @@
 // message THAT wait correlates to; this test asserts the class over every (status × merged/closed).
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
+import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollMerges, withDependencyLock } from "./service.ts";
@@ -49,6 +50,11 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
+      query: async (sql: string, params: any[] = []) => {
+        const rows = memHeldQuery(stores, sql, params);
+        if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
+        return rows;
+      },
       exec: async (sql: string, params: any[] = []) => {
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`memData.open().exec: unsupported statement: ${sql}`);

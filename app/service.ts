@@ -92,7 +92,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -3123,6 +3123,26 @@ async function advanceIfTerminalOutOfBand(
   return true;
 }
 
+/** Reads a PR's human draft hold: `true` held, `false` not held, `null` unreadable (callers fail closed). */
+export type DraftHoldReader = (repo: string, number: number) => Promise<boolean | null>;
+
+/** The ONE draft-promotion decision of the merge poller's `"draft"` arm (issue #1140, PR #1314 review).
+ * The hold is consulted FIRST and fails closed (`null` = held), so no path reaches `markReady` for a
+ * PR a person converted back to draft. Returns `"held"` (publish nothing; the human's ready-for-review
+ * releases it), `"promoted"` (re-poll), or `"unpromoted"` (not validated, or the mark-ready was refused).
+ * Deps are injectable for tests. */
+export async function promoteDraftUnlessHeld(
+  repo: string,
+  number: number,
+  st: PrState,
+  protocol: MergeProtocol | undefined,
+  deps: { readDraftHold: DraftHoldReader; markReady: (repo: string, number: number) => Promise<boolean> },
+): Promise<"held" | "promoted" | "unpromoted"> {
+  if ((await deps.readDraftHold(repo, number)) !== false) return "held";
+  if (!draftPromotionReady(st, protocol)) return "unpromoted";
+  return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
+}
+
 /** Frugal-CI fresh-head-run self-heal, shared by the `"waiting"` and `"draft"` merge verdicts
  * (issue #454). Both verdicts feed the same {@link freshHeadRunAction} decision — when the repo's
  * merge protocol wants a fresh head run and this head has not been nudged yet, produce one
@@ -3144,18 +3164,61 @@ export async function maybeEnsureFreshHeadRun(
   st: PrState,
   pr: PullRequest,
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
+  readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
 ): Promise<boolean> {
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
     lastActionHeadRefOid: pr.fresh_head_run_head,
   });
   if (!action) return false;
+  // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
+  // promotion like any other and must honour the hold on EVERY caller, not only the ones that checked
+  // first. Fails closed: an unreadable timeline (`null`) counts as held.
+  if (action === "ready" && st.isDraft && (await readDraftHold(repo, number)) !== false) {
+    console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
+    return false;
+  }
   const ok = await ensure(repo, number, action).catch(() => false);
   if (ok && st.headRefOid) {
     await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
   }
   console.log(`[poller] ${verdict} -> fresh head run (${action}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;
+}
+
+/** How long a TERMINAL (`converged`/`abandoned`) held row stays eligible for the held-queue withdrawal
+ * pass after its last update. Live rows are always eligible. */
+export const HELD_WITHDRAWAL_TERMINAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The held (`merge_requested = 0`) rows whose landing-queue entry may still be outstanding (issue #1140,
+ * PR #1314 review). Bounded so the per-pass cost tracks the LIVE workload, not the ever-growing history
+ * of review-only loops: (1) one SQL read selects held, unmerged rows that ever recorded a queue attempt
+ * (`EXISTS` on the indexed `merges.pr_key`) and are either non-terminal or updated within
+ * {@link HELD_WITHDRAWAL_TERMINAL_WINDOW_MS}; (2) ONE batched ledger read for those keys (no N+1); (3)
+ * only rows with an {@link outstandingQueueEntry} are returned. Exported for tests. */
+export async function heldQueueWithdrawalCandidates(data: DataLayer, nowMs: number = Date.now()): Promise<PullRequest[]> {
+  const cutoff = new Date(nowMs - HELD_WITHDRAWAL_TERMINAL_WINDOW_MS).toISOString();
+  const db = data.open();
+  const rows = await db.query<PullRequest>(
+    `SELECT p.* FROM "pull_requests" p WHERE p."merge_requested" = 0 AND p."status" <> 'merged'
+       AND (p."status" NOT IN ('converged', 'abandoned') OR p."updated_at" >= ?)
+       AND EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = p."pr_key" AND m."outcome" IN ('queued', 'enqueue-posted'))
+     ORDER BY p."pr_key"`,
+    [cutoff],
+  );
+  if (rows.length === 0) return [];
+  const keys = rows.map((r) => r.pr_key);
+  const ledger = await db.query<{ id: number; pr_key: string; outcome: string; at: string; detail: string | null }>(
+    `SELECT "id", "pr_key", "outcome", "at", "detail" FROM "merges" WHERE "pr_key" IN (${keys.map(() => "?").join(", ")})`,
+    keys,
+  );
+  const byKey = new Map<string, typeof ledger>();
+  for (const m of ledger) {
+    const list = byKey.get(m.pr_key) ?? [];
+    list.push(m);
+    byKey.set(m.pr_key, list);
+  }
+  return rows.filter((r) => outstandingQueueEntry(byKey.get(r.pr_key) ?? [], nowMs) !== null);
 }
 
 /** Merge-stage poll pass (SPEC §11). Four durable waits, each keyed off the PR's `status`, are
@@ -3795,30 +3858,34 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // again — the human's release of the hold — resumes the normal merge arm. An unreadable
         // timeline fails CLOSED (treated as held): auto-promoting a draft we cannot prove is ours is
         // exactly how camunda-schema-bundler#67 was merged out from under its operator.
-        if ((await fetchDraftHold(repo, number, token)) !== false) {
+        // One timeline read per pass, shared by the promotion and the fresh-head-run self-heal.
+        let holdRead: Promise<boolean | null> | null = null;
+        const readDraftHold: DraftHoldReader = (r, n) => (holdRead ??= fetchDraftHold(r, n, token));
+        const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
+          readDraftHold,
+          markReady: (r, n) => markPullRequestReady(r, n, token),
+        });
+        if (promotion === "held") {
           console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
           continue;
         }
-        if (draftPromotionReady(st, protocol ?? undefined)) {
-          // Promote WITHOUT touching `fresh_head_run_head` (PR #968 review): that column is
-          // `maybeEnsureFreshHeadRun`'s one-shot de-dupe for the close/reopen CI-start, NOT a
-          // promotion marker. Recording the head here would make the NEXT `waiting` pass's
-          // `freshHeadRunAction` see "this head already nudged" and suppress the close/reopen a
-          // `freshHeadRun: "reopen"` repo needs to start CI on `opened`/`reopened`-only workflows —
-          // leaving branch-protection checks missing until escalation. No separate de-dupe is
-          // needed: a successful mark-ready flips `isDraft` false, so the next pass re-classifies
-          // the PR `waiting`/`ready` (never `draft`) and this branch is not re-entered; a REFUSED
-          // promotion falls through to the escalation below rather than looping.
-          const promoted = await markPullRequestReady(repo, number, token).catch(() => false);
-          if (promoted) {
-            console.log(`[poller] draft validated (green, no conflict, no open threads) -> promoted to ready -> ${prKey}`);
-            continue; // re-poll: the now-ready PR re-classifies and lands through the normal merge arm
-          }
-          // Promotion refused (missing permission / repo policy) — fall through to the actionable
-          // escalation rather than looping forever.
+        // Promote WITHOUT touching `fresh_head_run_head` (PR #968 review): that column is
+        // `maybeEnsureFreshHeadRun`'s one-shot de-dupe for the close/reopen CI-start, NOT a
+        // promotion marker. Recording the head here would make the NEXT `waiting` pass's
+        // `freshHeadRunAction` see "this head already nudged" and suppress the close/reopen a
+        // `freshHeadRun: "reopen"` repo needs to start CI on `opened`/`reopened`-only workflows —
+        // leaving branch-protection checks missing until escalation. No separate de-dupe is
+        // needed: a successful mark-ready flips `isDraft` false, so the next pass re-classifies
+        // the PR `waiting`/`ready` (never `draft`) and this branch is not re-entered; a REFUSED
+        // promotion falls through to the escalation below rather than looping.
+        if (promotion === "promoted") {
+          console.log(`[poller] draft validated (green, no conflict, no open threads) -> promoted to ready -> ${prKey}`);
+          continue; // re-poll: the now-ready PR re-classifies and lands through the normal merge arm
         }
+        // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
+        // actionable escalation rather than looping forever.
         if (protocol) {
-          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr)) {
+          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)) {
             continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
           }
         }
@@ -3854,7 +3921,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
         }
         if (protocol) {
-          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr);
+          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token));
         }
         continue; // GitHub still computing / checks pending
       }
@@ -3960,7 +4027,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   // every held row regardless of workflow status; only the ENGINE wake-up (the `queued` loop below)
   // is gated on an open subscription, never the withdrawal itself.
   const heldWithdrawalPending = new Set<string>(); // attempted above, not yet removed: no 2nd try this pass
-  for (const pr of await prs(data).find({ merge_requested: 0 })) {
+  // BOUNDED (PR #1314 review): never scan the whole review-only history. One indexed query selects only
+  // held rows that ever recorded a queue attempt and are live or recently updated; one batched ledger
+  // read then keeps only those with an OUTSTANDING entry — no per-PR lookup before the lock.
+  const heldCandidates = await heldQueueWithdrawalCandidates(data).catch((err) => {
+    console.warn(`[poller] held-PR queue withdrawal scan failed (retried next pass): ${err}`);
+    return [];
+  });
+  for (const pr of heldCandidates) {
     // `queued` rows are INCLUDED (PR #1314 review): the queued pass below gates its withdrawal on a
     // successful `fetchPrState`, so a failing/null state read there must not leave an outstanding
     // landing request un-cancelled. This pass needs no PR-state read; the queued pass then only
