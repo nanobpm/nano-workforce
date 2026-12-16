@@ -4253,5 +4253,33 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(legacy.body.reconciled.ignored.length, 1);
     assertEquals(legacy.body.reconciled.ignored[0].field, "autoMerge");
     assertEquals(/unknown/.test(legacy.body.reconciled.ignored[0].reason), true);
+
+    // Round budget: an explicit row value is reported as such; a repeat of the same value is unchanged.
+    assertEquals(legacy.body.effective.maxRoundsSource, "explicit");
+    const sameBudget = await call({ pr: PR_KEY, maxRounds: 5 });
+    assertEquals(sameBudget.body.reconciled.unchanged, ["maxRounds"], "a repeated, equal maxRounds is a no-op, not ignored");
+    assertEquals(sameBudget.body.reconciled.ignored, []);
+
+    // A legacy row with no max_rounds and no readable engine var: the default budget, labelled as such.
+    (stores.pull_requests.rows[0] as any).max_rounds = null;
+    const legacyDefault = await call({ pr: PR_KEY, maxRounds: MAX_ROUNDS });
+    assertEquals(legacyDefault.body.effective.maxRounds, MAX_ROUNDS);
+    assertEquals(legacyDefault.body.effective.maxRoundsSource, "legacy-default");
+    assertEquals(legacyDefault.body.reconciled.unchanged, ["maxRounds"]);
+    const legacyDiffers = await call({ pr: PR_KEY, maxRounds: 2 });
+    assertEquals(legacyDiffers.body.reconciled.ignored.map((i: any) => i.field), ["maxRounds"]);
+    assertEquals(legacyDiffers.body.reconciled.ignored[0].reason.includes(`(${MAX_ROUNDS}, the legacy default)`), true);
+
+    // A legacy row whose live instance was seeded with maxRounds=8: that is the effective budget.
+    engine.searchVariables = (q: any) =>
+      Promise.resolve(
+        q.name === "maxRounds" ? [{ name: "maxRounds", processInstanceKey: "PI-live", scopeKey: "PI-live", value: "8" }] : [],
+      );
+    const legacyEngine = await call({ pr: PR_KEY, maxRounds: 8 });
+    assertEquals(legacyEngine.body.effective.maxRounds, 8);
+    assertEquals(legacyEngine.body.effective.maxRoundsSource, "legacy-engine");
+    assertEquals(legacyEngine.body.reconciled.unchanged, ["maxRounds"]);
+    const legacyEngineDiffers = await call({ pr: PR_KEY, maxRounds: 3 });
+    assertEquals(legacyEngineDiffers.body.reconciled.ignored[0].reason.includes("(8, seeded on the legacy run)"), true);
   });
 });

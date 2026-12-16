@@ -73,7 +73,7 @@ test("deriveEffectiveSettings: blockedOn redacts credential-bearing probe target
 });
 
 test("reconcileAdoption: refused autoMerge reason names the requested direction (PR #1311)", () => {
-  const snap = { autoResolveEscalations: false, maxRounds: 10, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const snap = { autoResolveEscalations: false, maxRounds: 10, maxRoundsSource: "explicit" as const, hasCustomInstructions: false, customInstructionsLength: 0 };
   const merging = { ...snap, autoMerge: true };
   const reviewOnly = { ...snap, autoMerge: false };
   const narrow = reconcileAdoption({ autoMerge: false }, { before: merging, after: merging, dependsOnBefore: [], dependsOnAfter: [] });
@@ -81,4 +81,19 @@ test("reconcileAdoption: refused autoMerge reason names the requested direction 
   assertEquals(/no longer be narrowed/.test(narrow.ignored[0]?.reason ?? ""), true);
   const widen = reconcileAdoption({ autoMerge: true }, { before: reviewOnly, after: reviewOnly, dependsOnBefore: [], dependsOnAfter: [] });
   assertEquals(/enable auto-merge/.test(widen.ignored[0]?.reason ?? ""), true);
+});
+
+test("reconcileAdoption: a repeated maxRounds equal to the live budget is unchanged, a differing one is ignored with its origin (PR #1311)", () => {
+  const base = { autoMerge: true, autoResolveEscalations: false, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const legacy = { ...base, maxRounds: 20, maxRoundsSource: "legacy-default" as const };
+  const same = reconcileAdoption({ maxRounds: 20 }, { before: legacy, after: legacy, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(same.unchanged, ["maxRounds"]);
+  assertEquals(same.ignored, []);
+  const diff = reconcileAdoption({ maxRounds: 7 }, { before: legacy, after: legacy, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(diff.ignored.map((i) => i.field), ["maxRounds"]);
+  assertEquals(/\(20, the legacy default\)/.test(diff.ignored[0]?.reason ?? ""), true);
+  const explicit = { ...base, maxRounds: 5, maxRoundsSource: "explicit" as const };
+  const ex = reconcileAdoption({ maxRounds: 9 }, { before: explicit, after: explicit, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(/\(5, explicitly set\)/.test(ex.ignored[0]?.reason ?? ""), true);
+  assertEquals(reconcileAdoption({ maxRounds: 5 }, { before: explicit, after: explicit, dependsOnBefore: [], dependsOnAfter: [] }).unchanged, ["maxRounds"]);
 });

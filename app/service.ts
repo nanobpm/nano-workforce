@@ -1178,6 +1178,9 @@ export interface AdoptionSnapshot {
   autoMerge: boolean | null;
   autoResolveEscalations: boolean;
   maxRounds: number;
+  /** Where {@link maxRounds} came from: the row's explicit `max_rounds`, or — for a legacy row that
+   *  predates the column — the live instance's seeded `maxRounds` variable, else the default budget. */
+  maxRoundsSource: MaxRoundsSource;
   hasCustomInstructions: boolean;
   /** Trimmed length of the live run's custom instructions (0 when none / unknown). */
   customInstructionsLength: number;
@@ -1191,6 +1194,8 @@ export interface AdoptionReport {
   dependsOnAfter: string[];
 }
 
+export type MaxRoundsSource = "explicit" | "legacy-engine" | "legacy-default";
+
 export function adoptionSnapshotOf(row: {
   merge_requested?: number | null;
   auto_resolve_escalations?: number | null;
@@ -1202,6 +1207,7 @@ export function adoptionSnapshotOf(row: {
     autoMerge: row.merge_requested == null ? null : row.merge_requested === 1,
     autoResolveEscalations: row.auto_resolve_escalations === 1,
     maxRounds: persistedMaxRounds(row),
+    maxRoundsSource: typeof row.max_rounds === "number" && row.max_rounds > 0 ? "explicit" : "legacy-default",
     hasCustomInstructions:
       row.custom_instructions === 1 ||
       (typeof row.custom_instructions_text === "string" && row.custom_instructions_text.trim() !== ""),
@@ -1375,8 +1381,17 @@ async function submitPrCritical(
       legacyIntent = vars?.autoMerge ?? (vars?.convergeOnly === undefined ? null : !vars.convergeOnly);
       await hydrateLegacyMergePolicy(data, existing, vars);
     }
-    const withLegacy = (snap: AdoptionSnapshot): AdoptionSnapshot =>
-      snap.autoMerge == null && legacyIntent != null ? { ...snap, autoMerge: legacyIntent } : snap;
+    // A legacy row with no `max_rounds` reports the budget the LIVE instance was seeded with (its
+    // `maxRounds` variable), falling back to the default only when the engine has none — and says so.
+    const legacyMaxRounds =
+      typeof existing.max_rounds === "number" && existing.max_rounds > 0 ? null : await readLegacyMaxRounds(engine, existing.process_key);
+    const withLegacy = (snap: AdoptionSnapshot): AdoptionSnapshot => {
+      let out = snap.autoMerge == null && legacyIntent != null ? { ...snap, autoMerge: legacyIntent } : snap;
+      if (out.maxRoundsSource === "legacy-default" && legacyMaxRounds != null) {
+        out = { ...out, maxRounds: legacyMaxRounds, maxRoundsSource: "legacy-engine" };
+      }
+      return out;
+    };
     const adoptBefore = withLegacy(adoptionSnapshotOf(existing));
     const depsBefore = new Set(
       (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
@@ -2513,6 +2528,25 @@ let legacyProbeCursor = 0;
  *
  *  Skips the engine entirely when no active row carries a process key. Returns `undefined` when no
  *  engine was handed in or a batched read fails — the caller degrades every row to the default. */
+/** The `maxRounds` a legacy (pre-`max_rounds`) loop instance was seeded with, or null when unreadable. */
+async function readLegacyMaxRounds(
+  engine: Pick<EngineClient, "searchVariables"> | undefined,
+  processKey: string | null | undefined,
+): Promise<number | null> {
+  if (!engine || typeof engine.searchVariables !== "function" || !processKey) return null;
+  try {
+    const rows = await engine.searchVariables({ processInstanceKey: processKey, scopeKey: processKey, name: "maxRounds" });
+    for (const row of rows) {
+      if (row.name !== "maxRounds" || String(row.processInstanceKey) !== processKey || String(row.scopeKey) !== processKey) continue;
+      const v: unknown = JSON.parse(row.value);
+      if (typeof v === "number" && Number.isInteger(v) && v > 0) return clampRounds(v, MAX_ROUNDS);
+    }
+  } catch {
+    // Unreadable engine state: fall back to the default budget (reported as `legacy-default`).
+  }
+  return null;
+}
+
 async function readMergePolicyVars(
   engine: Pick<EngineClient, "searchVariables"> | undefined,
   activeKeys: readonly string[],

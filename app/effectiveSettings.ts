@@ -24,6 +24,9 @@ export interface EffectiveSettings {
   convergeOnly: boolean | null;
   /** The convergence round budget (convergence loops). `null` when not seeded. */
   maxRounds: number | null;
+  /** Adoption only (issue #1125): where `maxRounds` came from — explicit row value, a legacy run's
+   *  seeded engine variable, or the default budget for a legacy run with neither. */
+  maxRoundsSource?: "explicit" | "legacy-engine" | "legacy-default";
   /** The readiness-gate targets the run parks on before implementing; `null` when ungated. Each target is
    * REDACTED for display by the canonical {@link redactProbeTargetForDisplay} policy (a `command` probe
    * shows `<redacted>`, an `http` URL has its credentials stripped) — the raw target lives only in the
@@ -176,7 +179,19 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
     );
   }
   if (req.maxRounds !== undefined) {
-    scalar("maxRounds", req.maxRounds, before.maxRounds, after.maxRounds, "live run keeps its own round budget");
+    const origin =
+      after.maxRoundsSource === "explicit"
+        ? "explicitly set"
+        : after.maxRoundsSource === "legacy-engine"
+          ? "seeded on the legacy run"
+          : "the legacy default";
+    scalar(
+      "maxRounds",
+      req.maxRounds,
+      before.maxRounds,
+      after.maxRounds,
+      `live run keeps its own round budget (${after.maxRounds}, ${origin}) — cancel and resubmit to change it`,
+    );
   }
   if (req.customInstructions !== undefined && req.customInstructions.trim() !== "") {
     out.ignored.push({
@@ -211,6 +226,7 @@ export function adoptedEffectiveSettings(
     autoMerge: s.autoMerge,
     convergeOnly: s.autoMerge == null ? null : !s.autoMerge,
     maxRounds: s.maxRounds,
+    maxRoundsSource: s.maxRoundsSource,
     blockedOn: null,
     autoResolveEscalations: s.autoResolveEscalations,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },

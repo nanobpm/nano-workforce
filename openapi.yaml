@@ -2649,6 +2649,10 @@ components:
         maxRounds:
           type: integer
           nullable: true
+        maxRoundsSource:
+          type: string
+          enum: [explicit, legacy-engine, legacy-default]
+          description: "Adoption only (issue 1125): where maxRounds came from — the run's explicit value, a legacy run's seeded engine variable, or the default budget for a legacy run with neither."
         blockedOn:
           type: array
           nullable: true
