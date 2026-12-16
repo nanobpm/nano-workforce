@@ -5,7 +5,7 @@
 // resolves per cell (the same effective repo/base and run-scoped branch the harness envelope carries).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
-import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
+import { compareCommits, createPullRequest, fetchBranchHead, fetchDefaultBranch, listPrsForHead } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
 
 // Only names that are already node-LOCAL agent result vars (AGENT_RESULT_LOCAL_VARS) are returned, so
@@ -28,6 +28,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
       listPrs: listPrsForHead,
       branch: fetchBranchHead,
       compare: compareCommits,
+      defaultBranch: fetchDefaultBranch,
       createPr: (repo, head, base, title, body, draft, token) => createPullRequest(repo, head, base, title, body, token, { draft }),
     },
     process.env.GITHUB_TOKEN ?? "",

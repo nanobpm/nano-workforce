@@ -65,3 +65,25 @@ test("a thrown GitHub read is surfaced for classification and never reconciles",
   assertEquals(r.reconciled, false);
   assert(r.lookupError instanceof Error, "the failure is handed to the worker to classify");
 });
+
+test("a thrown compare or create is surfaced for retry classification, never swallowed into an escalation", async () => {
+  const cmpThrows: DeliveryPrIo = { ...io({}), compare: async () => { throw new Error("HTTP 502"); } };
+  const a = await reconcileDeliveryPr(BASE, cmpThrows, "t");
+  assertEquals(a.reconciled, false);
+  assert(a.lookupError instanceof Error, "compare failure reaches the worker");
+  const createThrows: DeliveryPrIo = { ...io({}), createPr: async () => { throw new Error("API rate limit exceeded"); } };
+  const b = await reconcileDeliveryPr(BASE, createThrows, "t");
+  assertEquals(b.reconciled, false);
+  assert(b.lookupError instanceof Error, "create failure reaches the worker");
+});
+
+test("an omitted base resolves the repository default branch before adopting/creating", async () => {
+  const x = { ...io({}), defaultBranch: async () => "trunk" };
+  const r = await reconcileDeliveryPr({ ...BASE, base: "" }, x, "t");
+  assertEquals(r.pr, "owner/repo#9");
+  assertEquals(x.creates, [{ draft: false, head: "feat/open-abc", base: "trunk" }]);
+  const unresolved = await reconcileDeliveryPr({ ...BASE, base: "" }, { ...io({}), defaultBranch: async () => null }, "t");
+  assertEquals(unresolved.reconciled, false);
+  const thrown = await reconcileDeliveryPr({ ...BASE, base: "" }, { ...io({}), defaultBranch: async () => { throw new Error("ETIMEDOUT"); } }, "t");
+  assert(thrown.lookupError instanceof Error, "default-branch failure reaches the worker");
+});

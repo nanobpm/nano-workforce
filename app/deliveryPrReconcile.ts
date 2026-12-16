@@ -9,8 +9,7 @@
 //
 // This module is that reconciliation, lowered by `deliveryGraphCompiler.ts` as `<el>_prr` between the
 // friction capture and the producer gate. It REUSES the implement-cell reconcile's canonical pieces —
-// the adoptable-PR verdict (`classifyAdoptablePrs`), the open-from-ahead-branch path
-// (`openPrFromAheadBranch`), the claimed-completion and false-auth-escalation predicates — over the
+// the adoptable-PR verdict (`classifyAdoptablePrs`), the claimed-completion and false-auth-escalation predicates — over the
 // cell's run-scoped `feat/<node.id>` branch (which the runner resolves, the same branch the harness cut).
 // Never worse than before: every unknown (lookup failure, ambiguity, missing inputs) passes the agent's
 // result through unchanged, so the producer gate escalates exactly as it did pre-#1201.
@@ -19,7 +18,7 @@ import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
 import type { BranchLookup, ComparisonLookup, OpenPrLookup, PrCreator } from "./featureReconcile.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
-import { classifyAdoptablePrs, openPrFromAheadBranch } from "./implementReconcile.ts";
+import { classifyAdoptablePrs } from "./implementReconcile.ts";
 
 export interface DeliveryPrReconcileInput {
   /** The cell's effective `owner/repo` (runner-resolved; blank on a repoless run). */
@@ -52,6 +51,9 @@ export interface DeliveryPrIo {
   branch: BranchLookup;
   compare: ComparisonLookup;
   createPr?: PrCreator;
+  /** Resolves the repo's default branch when no explicit base was supplied (a supported dispatch mode:
+   *  the harness then clones the default branch). */
+  defaultBranch?: (repo: string, token: string) => Promise<string | null>;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
@@ -94,12 +96,17 @@ export async function reconcileDeliveryPr(
   };
   if (!shouldReconcileDeliveryPr(input.status, input.question, input.pr)) return pass;
   const repo = str(input.repo);
-  const base = str(input.base);
+  let base = str(input.base);
   const branch = str(input.branch);
   const nodeId = str(input.nodeId) ?? "node";
-  if (!repo || !base || !branch) return { ...pass, evidence: "no repository/base/branch resolved for the cell" };
+  if (!repo || !branch) return { ...pass, evidence: "no repository/branch resolved for the cell" };
   const done = (n: number): DeliveryPrReconcileResult => ({ reconciled: true, pr: `${repo}#${n}`, status: "opened", question: null, evidence: null });
+  // Every GitHub call (default-branch resolve, listing, branch, compare, create) shares ONE catch so any
+  // thrown failure reaches the worker's transient-retry classification — never swallowed into an
+  // escalation. A lost create response retried this way is adopted by the listing on the next attempt.
   try {
+    if (!base && io.defaultBranch) base = str(await io.defaultBranch(repo, token));
+    if (!base) return { ...pass, evidence: "no base branch resolved for the cell" };
     const prs = await io.listPrs(repo, branch, token);
     // A `null` listing is an unavailable transport, not a confirmed "no PR" — never open a duplicate.
     if (prs === null) return { ...pass, evidence: "GitHub transport unavailable" };
@@ -110,14 +117,18 @@ export async function reconcileDeliveryPr(
     }
     const head = await io.branch(repo, branch, token);
     if (!head) return { ...pass, evidence: `no PR and no pushed branch ${branch}` };
+    // The branch is run-scoped (`runScopedBranch`), so it is owned by this cell — no commit-ref proof needed.
+    const cmp = await io.compare(repo, base, branch, token);
+    if (!cmp) return { ...pass, evidence: "GitHub transport unavailable" };
+    if (cmp.aheadBy <= 0) return { ...pass, evidence: `${branch} is not ahead of ${base}` };
+    if (!io.createPr) return { ...pass, evidence: `could not open a PR from ${branch}` };
+    // Ready (not draft) only when the agent vouched for its work with a terminal-success status.
+    const s = str(input.status);
+    const draft = !(s !== undefined && AGENT_TERMINAL_SUCCESS_STATUSES.includes(s));
+    const created = await io.createPr(repo, branch, base, deliveryPrTitle(nodeId), deliveryPrBody(nodeId, branch), draft, token);
+    if (!created || !Number.isFinite(created.number) || created.number <= 0) return { ...pass, evidence: `could not open a PR from ${branch}` };
+    return done(created.number);
   } catch (err) {
-    return { ...pass, evidence: `GitHub lookup failed for ${branch}`, lookupError: err };
+    return { ...pass, evidence: `GitHub call failed for ${branch}`, lookupError: err };
   }
-  // The branch is run-scoped (`runScopedBranch`), so it is owned by this cell — no commit-ref proof needed.
-  // Ready (not draft) only when the agent vouched for its work with a terminal-success status.
-  const s = str(input.status);
-  const draft = !(s !== undefined && AGENT_TERMINAL_SUCCESS_STATUSES.includes(s));
-  const outcome = await openPrFromAheadBranch(repo, branch, base, io, token, deliveryPrTitle(nodeId), deliveryPrBody(nodeId, branch), undefined, draft);
-  if (outcome.kind === "created") return done(outcome.number);
-  return { ...pass, evidence: outcome.kind === "notAhead" ? `${branch} is not ahead of ${base}` : `could not open a PR from ${branch}` };
 }
