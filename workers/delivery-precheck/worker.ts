@@ -20,6 +20,12 @@ interface Out extends Record<string, unknown> {
   deliveryVerdict: DeliveryVerdict;
 }
 
+/** Does the job of instance `jobProcessKey` own the run row whose `process_key` is `rowProcessKey`?
+ *  Fails closed: an unknown job key, a null row key (launch window) or a different key → false. */
+export function ownsRunIncarnation(rowProcessKey: string | number | null | undefined, jobProcessKey: string): boolean {
+  return jobProcessKey !== "" && rowProcessKey != null && String(rowProcessKey) === jobProcessKey;
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { featureKey, repo, issueNumber } = job.variables;
   // Only a CLAIMED single-issue run implements and closes its own issue; anything else dispatches.
@@ -39,7 +45,13 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     // Best-effort: the verdict stands (the facts were read); a failed comment/close never dispatches.
     app.log.warn("delivery-precheck: evidence comment/close failed", { featureKey, error: String(e) });
   }
-  if (await featureRuns(app.data).get(featureKey)) {
+  // Incarnation guard (#1254 review): `startFeature` reuses `feature_key`, so a cancelled job whose
+  // GitHub reads were still pending must not mark a REPLACEMENT run skipped. Only the row whose
+  // `process_key` is this job's instance is settled; a null key (a replacement still in its launch
+  // window) or a different key is left alone.
+  const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
+  const cur = await featureRuns(app.data).get(featureKey);
+  if (cur && ownsRunIncarnation(cur.process_key, pik)) {
     await featureRuns(app.data).update(featureKey, {
       status: "skipped",
       outcome: d.evidence,

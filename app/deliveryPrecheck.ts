@@ -69,14 +69,26 @@ const rec = (v: unknown): Record<string, unknown> | null =>
 const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
 const numOf = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 
-const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Does `text` carry a GitHub closing keyword for `repo#n` (bare `#n` counts only for the same repo)? */
+/** Does `text` carry a GitHub closing keyword for `repo#n` (bare `#n` counts only for the same repo)?
+ *  The WHOLE reference token after the keyword is parsed (issue #1254 review): a token is the
+ *  whitespace-delimited word minus trailing sentence punctuation, and it must parse completely —
+ *  bare `#<digits>` or the ONE `parseIssue` grammar — so a numeric prefix (`#5abc`, `o/r#5abc`,
+ *  `#50`) is never evidence for issue #5. */
 export function closesIssue(text: string, repo: string, n: number, prRepo: string): boolean {
-  const kw = "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)";
-  const full = `(?:${escapeRe(repo)}#|https://github\\.com/${escapeRe(repo)}/issues/)${n}`;
-  const bare = prRepo.toLowerCase() === repo.toLowerCase() ? `|#${n}` : "";
-  return new RegExp(`\\b${kw}:?\\s+(?:${full}${bare})(?!\\d)`, "i").test(text);
+  const re = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(\S+)/gi;
+  const sameRepo = prRepo.toLowerCase() === repo.toLowerCase();
+  for (const m of text.matchAll(re)) {
+    const token = (m[1] ?? "").replace(/[.,;:!?)\]}'"]+$/, "");
+    const bare = /^#(\d+)$/.exec(token);
+    if (bare) {
+      if (sameRepo && Number(bare[1]) === n) return true;
+      continue;
+    }
+    const ref = parseIssue(token);
+    if (ref && ref.number === n && ref.repo.toLowerCase() === repo.toLowerCase()) return true;
+  }
+  return false;
 }
 
 /** Pure decision over the gathered facts. Order: closed → epic → merged-PR evidence → none. */

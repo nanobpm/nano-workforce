@@ -88,7 +88,7 @@ import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } 
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
-import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
+import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { hasOutstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
@@ -7043,17 +7043,28 @@ export async function pollOnce(
         listSkipped: () => featureRuns(data).find({ status: "skipped" }),
         issueState: (repo, n) => fetchIssueState(repo, n, token),
         liveOwner: async (repo, n) => {
-          // A live epic plan for the issue itself, or a live run/plan on any open sub-issue (#1254).
+          // A live epic plan for the issue itself, or a live run/plan on any open sub-issue (#1254),
+          // read through the TRACKING views (a cancelled instance is `abandoned`) — and a converging
+          // run is live only while its PR is (isLiveDeliveryOwner).
+          const readers: DeliveryOwnerReaders = {
+            plan: (k) => plansTracking(data).get(k),
+            run: (k) => featureRunsTracking(data).get(k),
+            pr: (k) => prsTracking(data).get(k),
+            planActive: PLAN_ACTIVE_STATUSES,
+            runActive: FEATURE_ACTIVE_STATUSES,
+            prActive: PR_ACTIVE_STATUSES,
+          };
+          let unknown = false;
           const live = async (key: string): Promise<boolean> => {
-            const plan = await plans(data).get(key);
-            if (plan && PLAN_ACTIVE_STATUSES.includes(plan.status)) return true;
-            const run = await featureRuns(data).get(key);
-            return !!run && FEATURE_ACTIVE_STATUSES.some((s) => s === run.status);
+            const v = await isLiveDeliveryOwner(key, readers);
+            if (v === null) unknown = true;
+            return v === true;
           };
           if (await live(`${repo}#${n}`)) return true;
           const subs = await fetchSubIssueKeys(githubRest(token), repo, n);
           if (subs === null) return null;
           for (const key of subs) if (await live(key)) return true;
+          if (unknown) return null;
           return false;
         },
         setLabel: async (run, label) => {

@@ -132,6 +132,15 @@ test("helpers: closing keywords and PR-ref extraction", () => {
   assert(closesIssue("resolves o/r#5", REPO, 5, "x/y"));
   assert(!closesIssue("Closes #5", REPO, 5, "x/y"), "a bare #5 in another repo is not this issue");
   assert(!closesIssue("Closes #50", REPO, 5, REPO));
+  // A numeric PREFIX of an invalid token is not a reference (review r4940635496).
+  assert(!closesIssue("Closes #5abc", REPO, 5, REPO));
+  assert(!closesIssue("Closes o/r#5abc", REPO, 5, "x/y"));
+  assert(!closesIssue("Fixes https://github.com/o/r/issues/5abc", REPO, 5, "x/y"));
+  assert(!closesIssue("Closes o/r#5/x", REPO, 5, "x/y"));
+  // Sentence punctuation after a complete token still counts.
+  assert(closesIssue("This closes #5.", REPO, 5, REPO));
+  assert(closesIssue("(fixes o/r#5)", REPO, 5, "x/y"));
+  assert(closesIssue("Resolves: https://github.com/o/r/issues/5, thanks", REPO, 5, "x/y"));
   assertEquals(extractPrRefs("see https://github.com/a/b/pull/3 and x/y#4 and #5", REPO), [
     { repo: "a/b", number: 3 },
     { repo: "x/y", number: 4 },

@@ -132,3 +132,31 @@ export async function pollUnownedSkippedFeatures(deps: {
   }
   return flagged;
 }
+
+/** Readers {@link isLiveDeliveryOwner} consults — each returns the row as seen through its derived
+ *  TRACKING view (so a cancelled/terminated instance reads `abandoned`, not its frozen base status). */
+export interface DeliveryOwnerReaders {
+  plan: (key: string) => Promise<{ derived_status: string } | null | undefined>;
+  run: (key: string) => Promise<{ derived_status: string; pr_key?: string | null; pr_linked_pr_key?: string | null } | null | undefined>;
+  pr: (prKey: string) => Promise<{ derived_status: string } | null | undefined>;
+  planActive: readonly string[];
+  runActive: readonly string[];
+  prActive: readonly string[];
+}
+
+/** Is `key` (an `owner/repo#n` issue key) owned by a LIVE delivery unit (#1254)? A plan or run counts
+ *  only by its tracking-view `derived_status`. A run in PR convergence (`converging`) is live iff its
+ *  linked PR is still active; with no readable PR the answer is unknown (`null`), never a guess. */
+export async function isLiveDeliveryOwner(key: string, r: DeliveryOwnerReaders): Promise<boolean | null> {
+  const plan = await r.plan(key);
+  if (plan && r.planActive.includes(plan.derived_status)) return true;
+  const run = await r.run(key);
+  if (!run) return false;
+  if (run.derived_status === "converging") {
+    const prKey = run.pr_linked_pr_key || run.pr_key;
+    if (!prKey) return null;
+    const pr = await r.pr(prKey);
+    return pr ? r.prActive.includes(pr.derived_status) : null;
+  }
+  return r.runActive.includes(run.derived_status);
+}

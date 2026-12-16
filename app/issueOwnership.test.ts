@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import {
+  isLiveDeliveryOwner,
   flagUnownedOpenIssue,
   pollUnownedSkippedFeatures,
   resolveSkippedFeature,
@@ -88,4 +89,23 @@ test("flagging an acknowledged skipped run unowned clears the dismissal so it re
   assertEquals(unownedLabelPatch(UNOWNED_OPEN_ISSUE_LABEL, "t"), { delivery_label: UNOWNED_OPEN_ISSUE_LABEL, updated_at: "t", acknowledged_at: null });
   // Clearing the flag (issue closed) must not resurrect or drop an operator ack.
   assert(!("acknowledged_at" in unownedLabelPatch("issue closed", "t")));
+});
+
+test("isLiveDeliveryOwner reads tracking views and follows a converging run to its PR (#1254 review)", async () => {
+  const mk = (plan: Record<string, { derived_status: string }>, run: Record<string, { derived_status: string; pr_key?: string | null }>, pr: Record<string, { derived_status: string }>) => ({
+    plan: async (k: string) => plan[k] ?? null,
+    run: async (k: string) => run[k] ?? null,
+    pr: async (k: string) => pr[k] ?? null,
+    planActive: ["planning", "running"],
+    runActive: ["running", "escalated"],
+    prActive: ["converging", "waiting_review"],
+  });
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "running" } }, {}, {})), true);
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "abandoned" } }, {}, {})), false, "cancelled plan");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "abandoned" } }, {})), false, "cancelled run");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "running" } }, {})), true);
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "waiting_review" } })), true, "converging with live PR");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "abandoned" } })), false, "converging with dead PR");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: null } }, {})), null, "unknown PR");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, {}, {})), false);
 });
