@@ -1,3 +1,9 @@
+## [0.253.3](https://github.com/nanobpm/nano-workforce/compare/v0.253.2...v0.253.3) (2026-12-16)
+
+### Bug Fixes
+
+* **convergence:** survive GitHub quota windows in capture-head and revive transient incidents ([#1253](https://github.com/nanobpm/nano-workforce/issues/1253)) ([87c4730](https://github.com/nanobpm/nano-workforce/commit/87c47300b855ae53aace65794681659d0ec28993)), closes [#1252](https://github.com/nanobpm/nano-workforce/issues/1252)
+
 ## [0.253.2](https://github.com/nanobpm/nano-workforce/compare/v0.253.1...v0.253.2) (2026-12-15)
 
 ### Bug Fixes
