@@ -578,10 +578,11 @@ export async function reconcileEngineBackedWork(
   }
 
   const observedEpoch = observation.epoch;
-  const recordedEpoch = await readRecordedEpoch(src);
-  const regression = recordedEpoch != null && (observedEpoch == null || observedEpoch < recordedEpoch);
-
+  // Read the recorded epoch and decide regression INSIDE the queued transaction: two concurrent
+  // reconciliations must not both see the stale epoch and both run the regression cleanup.
   const result = await serialTx(src, async (t) => {
+    const recordedEpoch = await readRecordedEpoch(t);
+    const regression = recordedEpoch != null && (observedEpoch == null || observedEpoch < recordedEpoch);
     let orphaned: OrphanedRow[] = [];
     let reason: ReconcileReason;
     if (regression) {
@@ -594,8 +595,9 @@ export async function reconcileEngineBackedWork(
     }
     if (observedEpoch != null) await persistEpoch(t, observedEpoch, at);
     await recordRun(t, { runId, at, observedEpoch, recordedEpoch, reason, orphanedCount: orphaned.length });
-    return { reason, orphaned };
+    return { reason, orphaned, recordedEpoch };
   });
+  const recordedEpoch = result.recordedEpoch;
 
   if (result.reason === "epoch-regression") {
     opts.log?.warn(
