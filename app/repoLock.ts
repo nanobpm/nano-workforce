@@ -43,7 +43,9 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   const exemptQueued = queued.some((e) => e.mode === "shared" && e.exempt);
   for (const e of queued) {
     if (e.mode === "shared") {
-      if (e.exempt && !exclusiveHeld) {
+      // An exempt dependency is granted even while its exclusive dependent is held: the holder
+      // waits on it, so blocking it would deadlock the graph.
+      if (e.exempt) {
         grants.push(e.runKey);
         anyHeld = true;
         continue;

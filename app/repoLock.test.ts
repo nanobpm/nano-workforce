@@ -42,3 +42,11 @@ test("acquire and release are idempotent", () => {
   assert.equal(requestLock(once, { runKey: "a", mode: "shared", requestedAt: "2" }).length, 1);
   assert.deepEqual(releaseLock(releaseLock(once, "a"), "a"), []);
 });
+
+test("an exempt dependency queued after its exclusive dependent is held is still granted", () => {
+  assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("dep", "shared", "3", true)]), ["dep"]);
+});
+
+test("a non-exempt shared request stays queued while an exclusive is held", () => {
+  assert.deepEqual(planGrants([h("x", "exclusive", "2"), q("s", "shared", "3")]), []);
+});
