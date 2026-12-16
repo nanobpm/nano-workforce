@@ -1,3 +1,9 @@
+## [0.257.0](https://github.com/nanobpm/nano-workforce/compare/v0.256.2...v0.257.0) (2026-12-16)
+
+### Features
+
+* **reconcile:** open PRs for plan-local-id slice branches via verified per-run ownership ([#1295](https://github.com/nanobpm/nano-workforce/issues/1295)) ([5d9dc04](https://github.com/nanobpm/nano-workforce/commit/5d9dc0441e92da2e355d55de40c3f61e51d7497a)), closes [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198) [#1198](https://github.com/nanobpm/nano-workforce/issues/1198)
+
 ## [0.256.2](https://github.com/nanobpm/nano-workforce/compare/v0.256.1...v0.256.2) (2026-12-16)
 
 ### Bug Fixes
