@@ -1,3 +1,9 @@
+## [0.255.1](https://github.com/nanobpm/nano-workforce/compare/v0.255.0...v0.255.1) (2026-12-16)
+
+### Bug Fixes
+
+* **converge-shadow:** decorrelate hash sign from bucket and harden confusion matrix ([#1275](https://github.com/nanobpm/nano-workforce/issues/1275)) ([f423adc](https://github.com/nanobpm/nano-workforce/commit/f423adc6534f93191436414539a1003ec6611bcc)), closes [#1231](https://github.com/nanobpm/nano-workforce/issues/1231)
+
 ## [0.255.0](https://github.com/nanobpm/nano-workforce/compare/v0.254.0...v0.255.0) (2026-12-16)
 
 ### Features
