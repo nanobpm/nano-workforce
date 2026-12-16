@@ -50,6 +50,12 @@ export function authEnv(token: string): NodeJS.ProcessEnv {
   };
 }
 
+/** Pure: whether git's stderr reports an authentication/authorisation failure (bad/absent token,
+ * private repo unreadable — GitHub answers 401/403, or "repository not found" for an unreadable private repo). */
+export function isAuthFailure(stderr: string): boolean {
+  return /authentication failed|could not read username|terminal prompts disabled|\b40[13]\b|permission denied|repository not found|access denied/i.test(stderr);
+}
+
 const safeRepo = (repo: string) => /^[\w.-]+\/[\w.-]+$/.test(repo);
 
 /** Whether PRs `a` and `b` of `repo` merge cleanly together: true clean, false conflict, null when
@@ -82,7 +88,15 @@ export async function prHeadsMergeCleanly(
       timeoutMs,
       authEnv(token),
     );
-    if (fetched.code !== 0) return null;
+    if (fetched.code !== 0) {
+      // Fail closed (#1279 review): an auth failure (e.g. a private repo the token can't read) is
+      // NOT "no collision" — return unknown so the caller keeps the file rule (a dependency edge),
+      // and log it loudly so a mis-scoped token is visible instead of silently degrading the check.
+      if (isAuthFailure(fetched.stderr)) {
+        console.warn(`[overlap] ${repo} #${a}+#${b} merge-tree: git fetch authentication failed — treating as a possible collision`);
+      }
+      return null;
+    }
     return await mergeTreeClean(dir, `refs/nwf/pr/${a}`, `refs/nwf/pr/${b}`, timeoutMs);
   } catch {
     return null;

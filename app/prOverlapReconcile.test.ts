@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { mergeTreeClean, mergeTreeVerdict, authEnv } from "./mergeTreeCheck.ts";
+import { authEnv, isAuthFailure, mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -467,4 +467,14 @@ test("#1279 review: the projection reads the derived status (an out-of-band canc
   const view = await readOverlapsByPr(data);
   assertEquals(view.get("o/r#2")?.[0].otherState?.status, "abandoned");
   db.close();
+});
+
+test("isAuthFailure: a git fetch auth/permission failure is recognised (fails closed, #1279 review)", () => {
+  for (const e of [
+    "fatal: Authentication failed for 'https://github.com/o/r.git/'",
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
+    "fatal: unable to access '...': The requested URL returned error: 403",
+  ]) assertEquals(isAuthFailure(e), true, e);
+  assertEquals(isAuthFailure("fatal: couldn't find remote ref refs/pull/9/head"), false);
 });

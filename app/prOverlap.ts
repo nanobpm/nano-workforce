@@ -686,6 +686,7 @@ export async function refreshOverlapBodies(
   token: string,
   io: Pick<OverlapIo, "fetchBody" | "updateBody"> = defaultOverlapIo(async () => false),
   deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
+  retry: { attempts: number; baseDelayMs: number } = OVERLAP_BODY_RETRY,
 ): Promise<string[]> {
   const touched = new Set(keys);
   const refreshed: string[] = [];
@@ -704,18 +705,38 @@ export async function refreshOverlapBodies(
         console.warn(`[overlap] body refresh: ${err}`);
         return;
       }
-      try {
-        const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
-        if (body === null) return;
-        const next = renderOverlapSection(body, all.get(key) ?? []);
-        if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
-        refreshed.push(key);
-      } catch (err) {
-        console.warn(`[overlap] ${key} body: ${err}`);
+      // Retry with backoff (#1279 review): a failed refresh must not leave a released dependency
+      // wait displayed. After the last attempt the PR is recorded stale ({@link staleOverlapBodies})
+      // and the next poll pass retries it (its signature is not cached); a success clears the mark.
+      for (let attempt = 0; attempt < retry.attempts; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, retry.baseDelayMs * 2 ** (attempt - 1)));
+        try {
+          const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
+          if (body === null) throw new Error("body unavailable");
+          const next = renderOverlapSection(body, all.get(key) ?? []);
+          if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
+          refreshed.push(key);
+          staleBodies.delete(key);
+          return;
+        } catch (err) {
+          console.warn(`[overlap] ${key} body (attempt ${attempt + 1}/${retry.attempts}): ${err}`);
+        }
       }
+      staleBodies.set(key, new Date().toISOString());
+      console.warn(`[overlap] ${key} body: refresh failed after ${retry.attempts} attempts — marked stale, retried next pass`);
     });
   }
   return refreshed;
+}
+
+/** Body-refresh retry policy: attempts per PR per pass, exponential backoff from `baseDelayMs`. */
+export const OVERLAP_BODY_RETRY = { attempts: 3, baseDelayMs: 500 };
+
+const staleBodies = new Map<string, string>();
+/** PRs whose overlap section failed to refresh (prKey → ISO time first marked stale on the latest
+ * failure); cleared by the next successful refresh. */
+export function staleOverlapBodies(): ReadonlyMap<string, string> {
+  return staleBodies;
 }
 
 /** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the
