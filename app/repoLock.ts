@@ -38,6 +38,9 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   let anyHeld = held.length > 0 || legacy.length > 0;
   const grants: string[] = [];
   let exclusiveAhead = false;
+  // Exempt dependencies drain before any exclusive grant: granting the exclusive first would block
+  // its own queued dependency (exclusiveHeld) and deadlock a run that waits on it.
+  const exemptQueued = queued.some((e) => e.mode === "shared" && e.exempt);
   for (const e of queued) {
     if (e.mode === "shared") {
       if (e.exempt && !exclusiveHeld) {
@@ -49,7 +52,7 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
       grants.push(e.runKey);
       anyHeld = true;
     } else {
-      if (!exclusiveAhead && !anyHeld && !exclusiveHeld) {
+      if (!exclusiveAhead && !anyHeld && !exclusiveHeld && !exemptQueued) {
         grants.push(e.runKey);
         exclusiveHeld = true;
         anyHeld = true;

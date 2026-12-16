@@ -28,6 +28,11 @@ test("FIFO among exclusives", () => {
 test("an exempt dependency bypasses writer priority", () => {
   assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("dep", "shared", "3", true), h("a", "shared", "1")]), ["dep"]);
 });
+test("on an idle repo a queued exempt dependency is granted before the exclusive", () => {
+  assert.deepEqual(planGrants([q("x", "exclusive", "2"), q("dep", "shared", "3", true)]), ["dep"]);
+  assert.deepEqual(planGrants([h("dep", "shared", "3"), q("x", "exclusive", "2")]), []);
+  assert.deepEqual(planGrants([q("x", "exclusive", "2")]), ["x"]);
+});
 test("implicit legacy holders block an exclusive grant, counted once", () => {
   assert.deepEqual(planGrants([q("x", "exclusive", "2")], ["legacy-run"]), []);
   assert.deepEqual(planGrants([q("x", "exclusive", "2")], ["x"]), ["x"]);
