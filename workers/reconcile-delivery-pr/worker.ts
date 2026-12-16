@@ -4,6 +4,7 @@
 // this is the thin engine seam. `prReconcileRepo`/`Base`/`Branch` are literal inputs the runner
 // resolves per cell (the same effective repo/base and run-scoped branch the harness envelope carries).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, fetchDefaultBranch, listPrsForHead } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
@@ -23,6 +24,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
       status: v.status,
       question: v.question,
       pr: v.pr,
+      supervisorPushed: supervisorPush(v).pushed,
     },
     {
       listPrs: listPrsForHead,

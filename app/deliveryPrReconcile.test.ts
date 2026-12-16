@@ -39,7 +39,7 @@ test("opens a READY PR from the supervisor-pushed branch when the agent reported
 
 test("a false auth escalation (the sandbox could not push) reconciles into a DRAFT PR and clears the question", async () => {
   const x = io({});
-  const r = await reconcileDeliveryPr({ ...BASE, status: "escalated", question: "git push failed: could not read Username for 'https://github.com'" }, x, "t");
+  const r = await reconcileDeliveryPr({ ...BASE, status: "escalated", question: "git push failed: could not read Username for 'https://github.com'", supervisorPushed: true }, x, "t");
   assertEquals(r.reconciled, true);
   assertEquals(r.question, null);
   assertEquals(x.creates[0]?.draft, true);
@@ -86,4 +86,23 @@ test("an omitted base resolves the repository default branch before adopting/cre
   assertEquals(unresolved.reconciled, false);
   const thrown = await reconcileDeliveryPr({ ...BASE, base: "" }, { ...io({}), defaultBranch: async () => { throw new Error("ETIMEDOUT"); } }, "t");
   assert(thrown.lookupError instanceof Error, "default-branch failure reaches the worker");
+});
+
+test("an auth-only escalation is NOT overridden unless the supervisor's CURRENT push succeeded", async () => {
+  const q = "git push failed: could not read Username for 'https://github.com'";
+  const prs = [{ number: 3, url: "u", state: "open", baseRef: "main" }];
+  for (const supervisorPushed of [undefined, false]) {
+    const r = await reconcileDeliveryPr({ ...BASE, status: "escalated", question: q, supervisorPushed }, io({ prs }), "t");
+    assertEquals(r.reconciled, false);
+    assertEquals(r.question, q);
+  }
+});
+
+test("a rejected non-string status (false / 0) is preserved verbatim and never reconciled", async () => {
+  const prs = [{ number: 3, url: "u", state: "open", baseRef: "main" }];
+  for (const status of [false, 0]) {
+    const r = await reconcileDeliveryPr({ ...BASE, status }, io({ prs }), "t");
+    assertEquals(r.reconciled, false);
+    assertEquals(r.status, status);
+  }
 });
