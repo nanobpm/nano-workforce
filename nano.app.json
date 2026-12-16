@@ -254,6 +254,10 @@
       "handler": "workers/capture-friction/worker.ts"
     },
     {
+      "taskType": "pr.retro-promote-pr",
+      "handler": "workers/retro-promote-pr/worker.ts"
+    },
+    {
       "taskType": "pr.retro-record",
       "handler": "workers/retro-record/worker.ts"
     },

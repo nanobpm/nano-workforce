@@ -58,6 +58,10 @@ You have `gh` / git authenticated for the target repository.
    promotions. Keep it small and reviewable — this is a **human-reviewed** PR; you propose, a human
    decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `retro: <short summary>`.
    Do **not** request Copilot review yourself and do **not** merge it.
+   **If `gh pr create --head <your branch>` fails because the branch is not on the remote yet** (the supervisor pushes
+   your branch only *after* the round), do not retry or escalate: report `status: "filed"` with your
+   `branch` and **omit `pr`**. The retro process opens (or adopts) the promotion PR from your pushed
+   branch after the round.
 6. Clean up any scratch clone/worktree you created.
 
 ## When there's nothing worth promoting
@@ -76,19 +80,22 @@ environment variable:
 {
   "status": "filed",
   "summary": "Promoted 3 lessons: regen-before-build (AGENTS.md), nextest gate (CI), migration-order note (AGENTS.md).",
-  "pr": "owner/repo#789"
+  "pr": "owner/repo#789",
+  "branch": "retro/<short-slug>"
 }
 ```
 
 Rules:
 
 - `status` — one of:
-  - `filed` — you opened a promotion PR. Set `pr`.
+  - `filed` — you opened a promotion PR (set `pr`), or committed a promotion branch whose PR could
+    not be created yet because the branch was not pushed (omit `pr`, set `branch`).
   - `skipped` — nothing durable enough to promote. Explain in `summary`; omit `pr`.
   - `blocked` — you could not proceed (e.g. no write access to the target repo). Explain in
     `summary`; omit `pr`.
 - `pr` — the promotion PR as `owner/repo#<number>` (or its URL), for `filed`. Omit / null it
   otherwise.
+- `branch` — the promotion branch you committed to, for `filed` (always set it).
 - `summary` — a short human-readable result naming the lessons you promoted (or why you skipped).
 
 You are advisory: you never block a fleet, and every change you propose is a human's to accept.
