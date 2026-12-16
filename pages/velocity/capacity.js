@@ -1,0 +1,142 @@
+// pages/velocity/capacity.js — the Velocity tab's capacity section (issue #1262).
+//
+// Reads the ONE canonical capacity read, `GET /app/api/capacity` (operation `getCapacitySummary`,
+// app/capacity.ts — the same one `d8ctl` calls), and draws its tiles and hourly series with the
+// shared line-chart module (./chart.js) the merged-per-day chart uses. It derives nothing server-side.
+//
+// `renderCapacity` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM access
+// at load.
+import { esc, renderLineChartSvg } from "./chart.js";
+
+const POLL_MS = 30_000;
+// Anchored to this module's OWN url (served at `<appMount>/velocity/capacity.js`), so `../app/api/…`
+// lands on `<appMount>/app/api/…` standalone and under the console App-View proxy alike (#279/#467).
+const DEFAULT_DATA_URL = new URL("../app/api/capacity", import.meta.url).href;
+
+export const RANGES = ["24h", "7d", "30d", "90d"];
+
+/** The request URL for a filter selection. */
+export function capacityUrl(base, sel) {
+  const u = new URL(base);
+  u.searchParams.set("since", sel.since ?? "24h");
+  if (sel.jobType) u.searchParams.set("jobType", sel.jobType);
+  if (sel.host) u.searchParams.set("host", sel.host);
+  return u.href;
+}
+
+function pct(v) {
+  return v === null || v === undefined ? "—" : `${v}%`;
+}
+
+function dur(s) {
+  if (s === null || s === undefined) return "—";
+  if (s < 90) return `${s}s`;
+  if (s < 5400) return `${Math.round(s / 60)} min`;
+  return `${Math.round((s / 3600) * 10) / 10} h`;
+}
+
+function hourLabel(t, since) {
+  // 24h → HH:00; longer ranges → MM-DD.
+  return since === "24h" ? `${t.slice(11, 13)}:00` : t.slice(5, 10);
+}
+
+function select(name, value, options, allLabel) {
+  const opts = [allLabel === null ? "" : `<option value="">${esc(allLabel)}</option>`]
+    .concat(options.map((o) => `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(o)}</option>`))
+    .join("");
+  return `<label>${esc(name)} <select data-filter="${esc(name)}">${opts}</select></label>`;
+}
+
+/**
+ * The summary → the capacity section HTML (filters, tiles, charts). Pure.
+ * @param {any} s the getCapacitySummary body
+ */
+export function renderCapacity(s) {
+  const since = s.since ?? "24h";
+  const filters = `<div class="capacity-filters">${select("range", since, RANGES, null)}${select("jobType", s.jobType ?? "", s.jobTypes ?? [], "all job types")}${select("host", s.host ?? "", s.hosts ?? [], "all hosts")}</div>`;
+  const t = s.tiles ?? {};
+  const tile = (label, value, cls = "") => `<div class="tile${cls ? ` ${cls}` : ""}"><div class="tile-value">${esc(value)}</div><div class="tile-label">${esc(label)}</div></div>`;
+  const tiles = `<div class="capacity-tiles">${[
+    tile("time with idle capacity", pct(t.pctTimeIdle)),
+    tile("time with queued work", pct(t.pctTimeQueued)),
+    tile("idle while queued", pct(t.pctTimeIdleWhileQueued), "highlight"),
+    tile("p90 queue wait", dur(t.waitP90S)),
+    tile("deepest queue", String(t.deepestQueue ?? 0)),
+  ].join("")}</div>`;
+  const series = s.series ?? [];
+  if (!series.length) {
+    return `<div class="velocity capacity">${filters}${tiles}<p class="muted">No capacity samples recorded for this range yet.</p></div>`;
+  }
+  const labels = series.map((p) => hourLabel(p.t, since));
+  const at = (i) => series[i].t;
+  const chart = (title, lines, extra = {}) =>
+    `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}</section>`;
+  const charts = [
+    chart("Queue depth", [
+      { name: "avg queued", values: series.map((p) => p.queued), title: (i, v) => `${at(i)}: ${v} queued (avg)` },
+      { name: "max queued", values: series.map((p) => p.maxQueued), cls: "alt", title: (i, v) => `${at(i)}: ${v} queued (max)` },
+    ]),
+    chart("Oldest waiting job (minutes)", [
+      { name: "oldest", values: series.map((p) => Math.round(p.oldestQueuedAgeS / 6) / 10), title: (i, v) => `${at(i)}: ${v} min` },
+    ]),
+    chart("Idle vs busy slots", [
+      { name: "busy", values: series.map((p) => p.busySlots), title: (i, v) => `${at(i)}: ${v} busy` },
+      { name: "idle", values: series.map((p) => p.idleSlots), cls: "alt", title: (i, v) => `${at(i)}: ${v} idle` },
+    ]),
+    chart("Utilisation %", [{ name: "utilisation", values: series.map((p) => p.utilisationPct), title: (i, v) => `${at(i)}: ${v}%` }], { yMax: 100 }),
+    chart("Idle while queued (minutes per hour)", [
+      { name: "idle while queued", values: series.map((p) => p.idleWhileQueuedMinutes), cls: "highlight", title: (i, v) => `${at(i)}: ${v} min idle while queued` },
+    ]),
+    chart("Queue wait (minutes)", [
+      { name: "p50", values: series.map((p) => (p.waitP50S === null ? null : Math.round(p.waitP50S / 6) / 10)), title: (i, v) => `${at(i)}: p50 ${v} min` },
+      { name: "p90", values: series.map((p) => (p.waitP90S === null ? null : Math.round(p.waitP90S / 6) / 10)), cls: "alt", title: (i, v) => `${at(i)}: p90 ${v} min` },
+    ]),
+  ].join("");
+  return `<div class="velocity capacity">${filters}${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>${charts}</div>`;
+}
+
+/**
+ * Mount the polling capacity section into `host`. Filter changes refetch at once; the next poll is
+ * scheduled only after the current refresh settles; nothing renders after the returned cleanup runs.
+ */
+export function mountCapacity(host, opts = {}) {
+  const base = opts.dataUrl ?? DEFAULT_DATA_URL;
+  const fetchFn = opts.fetch ?? fetch;
+  const pollMs = opts.pollMs ?? POLL_MS;
+  const sel = { since: "24h", jobType: "", host: "" };
+  let disposed = false;
+  let timer;
+  let last;
+  let seq = 0;
+  function render(html) {
+    if (disposed || html === last) return;
+    last = html;
+    host.innerHTML = html;
+  }
+  async function refresh() {
+    const mine = ++seq;
+    try {
+      const res = await fetchFn(capacityUrl(base, sel));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      if (mine === seq) render(renderCapacity(body));
+    } catch (e) {
+      if (mine === seq) render(`<div class="velocity capacity"><p class="err">Could not load capacity: ${esc(e?.message ?? e)}</p></div>`);
+    }
+  }
+  async function loop() {
+    await refresh();
+    if (!disposed) timer = setTimeout(loop, pollMs);
+  }
+  host.addEventListener?.("change", (ev) => {
+    const key = ev?.target?.dataset?.filter;
+    if (!key) return;
+    sel[key === "range" ? "since" : key] = ev.target.value;
+    refresh();
+  });
+  loop();
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+  };
+}

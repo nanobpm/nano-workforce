@@ -59,3 +59,79 @@
   padding: 2px 12px 2px 0;
   text-align: left;
 }
+
+.velocity-chart .line.alt {
+  stroke: #f0b429;
+}
+
+.velocity-chart .pt.alt {
+  fill: #f0b429;
+}
+
+.velocity-chart .line.highlight {
+  stroke: #ff6b6b;
+  stroke-width: 3;
+}
+
+.velocity-chart .pt.highlight {
+  fill: #ff6b6b;
+}
+
+.velocity-chart .legend {
+  fill: #4ea1ff;
+  font-size: 11px;
+}
+
+.velocity-chart .legend.alt {
+  fill: #f0b429;
+}
+
+.velocity-chart .legend.highlight {
+  fill: #ff6b6b;
+}
+
+.capacity-filters {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.capacity-filters select {
+  background: #111821;
+  color: #d7e0ea;
+  border: 1px solid #1f2a36;
+}
+
+.capacity-tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.capacity-tiles .tile {
+  border: 1px solid #1f2a36;
+  border-radius: 6px;
+  padding: 8px 12px;
+  min-width: 140px;
+}
+
+.capacity-tiles .tile.highlight {
+  border-color: #ff6b6b;
+}
+
+.capacity-tiles .tile-value {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.capacity-tiles .tile-label {
+  color: #8a99aa;
+  font-size: 12px;
+}
+
+.capacity-chart h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 12px 0 4px;
+}

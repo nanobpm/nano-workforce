@@ -1,0 +1,632 @@
+// Worker capacity and queue-depth history (issue #1262).
+//
+// The cockpit supply view (app/agentic/cockpit/supply-view.ts) is a live snapshot, so it cannot say
+// how much of the time workers sat idle while work queued. This module keeps that history:
+//
+//   1. SAMPLER — {@link deriveCapacityState} turns the open agent jobs the activation poll already
+//      reads plus the live worker registry into one state per job type and one per host;
+//      {@link recordCapacitySamples} writes a row ONLY when a type's (queued, running, capable, idle)
+//      tuple (or a host's (slots, idle)) changes. A row holds until the next row for the same key, so
+//      quiet periods cost nothing and the time spent in each state can be reconstructed exactly.
+//   2. ROLLUP — {@link rollupCapacity} folds the raw step series into `capacity_hourly` (one row per
+//      job type × complete hour, upserted by `<job_type>|<hour>`), then applies retention: raw rows
+//      older than 48h are deleted (except each key's latest row, which carries the current state into
+//      the next hour) and hourly rows older than a year are deleted. Re-running it is a no-op, and an
+//      hour missed while the app was down is caught up on the next run.
+//   3. SUMMARY — {@link capacitySummary} is the ONE read the Velocity tab's capacity section and the
+//      `getCapacitySummary` operation share: tiles + an hourly series for a range.
+//
+// Slot model: the presence registry carries no per-worker slot capacity, and every nwf worker instance
+// runs one job at a time, so a live worker is ONE slot; it is busy while the claim registry holds a
+// current job for it. A worker can serve a job type when the type is an agent `<rank>:<task>` type
+// ({@link isAgentJobType}); every enrolled nwf worker serves every agent type today. The `serves`
+// seam lets a finer capability match slot in without changing the stored shape.
+//
+// Advisory only (ADR 0056): nothing here gates a flow or touches the engine.
+import type { SqliteDb } from "@nanobpm/agentic/presence";
+import type { CapacityPoint, CapacitySummary } from "../nano-generated/api-io.d.ts";
+import { jobTypeToRoutingToken } from "./agentic/vocab/job-types.ts";
+
+/** Raw samples are kept this long. */
+export const RAW_RETENTION_MS = 48 * 3_600_000;
+/** Hourly rollup rows are kept this long. */
+export const HOURLY_RETENTION_MS = 365 * 86_400_000;
+const HOUR_MS = 3_600_000;
+
+/** Whether a job type is an agent job (`<rank>:<task>`, e.g. `senior:feature`). Host jobs such as
+ * `pr.readiness-probe` are not, and are never sampled or recorded in the activation ledger. */
+export function isAgentJobType(jobType: string): boolean {
+  return jobTypeToRoutingToken(jobType) !== undefined;
+}
+
+/** One open (CREATED) agent job as the activation poll sees it. */
+export interface CapacityJob {
+  readonly type: string;
+  /** The leasing worker, or null while the job is queued. */
+  readonly worker: string | null;
+  /** When the job was first seen (ISO), used for the oldest queued age. */
+  readonly firstSeenAt: string | null;
+}
+
+/** One connected worker as the presence + claim registries report it. */
+export interface CapacityWorker {
+  readonly instance: string;
+  readonly host?: string;
+  readonly live: boolean;
+  /** Whether the worker currently holds a job. */
+  readonly busy: boolean;
+}
+
+export interface TypeState {
+  readonly jobType: string;
+  readonly queued: number;
+  readonly oldestQueuedAgeS: number;
+  readonly running: number;
+  readonly capableSlots: number;
+  readonly idleSlots: number;
+}
+
+export interface HostState {
+  readonly host: string;
+  readonly slots: number;
+  readonly idleSlots: number;
+}
+
+export interface CapacityState {
+  readonly types: readonly TypeState[];
+  readonly hosts: readonly HostState[];
+}
+
+/** Pure: derive the per-type and per-host capacity state. `baseTypes` are always included (so idle
+ * capacity is tracked even when a type has no open jobs); job types that are not agent types are
+ * dropped. */
+export function deriveCapacityState(
+  jobs: readonly CapacityJob[],
+  workers: readonly CapacityWorker[],
+  opts: {
+    now: number;
+    baseTypes?: readonly string[];
+    serves?: (worker: CapacityWorker, jobType: string) => boolean;
+  },
+): CapacityState {
+  const serves = opts.serves ?? (() => true);
+  const live = workers.filter((w) => w.live);
+  const types = new Set<string>((opts.baseTypes ?? []).filter(isAgentJobType));
+  for (const j of jobs) if (isAgentJobType(j.type)) types.add(j.type);
+  const out: TypeState[] = [];
+  for (const jobType of [...types].sort()) {
+    const mine = jobs.filter((j) => j.type === jobType);
+    const queuedJobs = mine.filter((j) => !j.worker);
+    let oldest = 0;
+    for (const j of queuedJobs) {
+      const t = j.firstSeenAt ? Date.parse(j.firstSeenAt) : Number.NaN;
+      if (Number.isFinite(t)) oldest = Math.max(oldest, Math.floor((opts.now - t) / 1000));
+    }
+    const capable = live.filter((w) => serves(w, jobType));
+    out.push({
+      jobType,
+      queued: queuedJobs.length,
+      oldestQueuedAgeS: Math.max(0, oldest),
+      running: mine.length - queuedJobs.length,
+      capableSlots: capable.length,
+      idleSlots: capable.filter((w) => !w.busy).length,
+    });
+  }
+  const byHost = new Map<string, { slots: number; idle: number }>();
+  for (const w of live) {
+    const host = w.host && w.host.length > 0 ? w.host : "unknown";
+    const h = byHost.get(host) ?? { slots: 0, idle: 0 };
+    h.slots++;
+    if (!w.busy) h.idle++;
+    byHost.set(host, h);
+  }
+  const hosts = [...byHost.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([host, h]) => ({ host, slots: h.slots, idleSlots: h.idle }));
+  return { types: out, hosts };
+}
+
+interface SampleRow {
+  job_type: string;
+  sampled_at: string;
+  queued: number;
+  oldest_queued_age_s: number;
+  running: number;
+  capable_slots: number;
+  idle_slots: number;
+}
+
+interface HostSampleRow {
+  host: string;
+  sampled_at: string;
+  slots: number;
+  idle_slots: number;
+}
+
+function latestSamples(db: SqliteDb): SampleRow[] {
+  return db.all<SampleRow>(
+    "SELECT s.* FROM capacity_samples s WHERE s.id = (SELECT MAX(id) FROM capacity_samples WHERE job_type = s.job_type)",
+  );
+}
+
+function latestHostSamples(db: SqliteDb): HostSampleRow[] {
+  return db.all<HostSampleRow>(
+    "SELECT s.* FROM capacity_host_samples s WHERE s.id = (SELECT MAX(id) FROM capacity_host_samples WHERE host = s.host)",
+  );
+}
+
+/** Write the state, change-only. A type (or host) that was sampled before but is absent now is closed
+ * with an all-zero row, so its last state does not stretch on forever. Returns rows written. */
+export function recordCapacitySamples(db: SqliteDb, state: CapacityState, nowIso: string): number {
+  let written = 0;
+  const prev = new Map(latestSamples(db).map((r) => [r.job_type, r]));
+  const current = new Map(state.types.map((t) => [t.jobType, t]));
+  for (const [jobType, r] of prev) {
+    if (!current.has(jobType) && (r.queued || r.running || r.capable_slots || r.idle_slots)) {
+      current.set(jobType, { jobType, queued: 0, oldestQueuedAgeS: 0, running: 0, capableSlots: 0, idleSlots: 0 });
+    }
+  }
+  for (const t of current.values()) {
+    const p = prev.get(t.jobType);
+    if (p && p.queued === t.queued && p.running === t.running && p.capable_slots === t.capableSlots && p.idle_slots === t.idleSlots) {
+      continue;
+    }
+    db.run(
+      "INSERT INTO capacity_samples (job_type, sampled_at, queued, oldest_queued_age_s, running, capable_slots, idle_slots) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [t.jobType, nowIso, t.queued, t.oldestQueuedAgeS, t.running, t.capableSlots, t.idleSlots],
+    );
+    written++;
+  }
+  const prevHosts = new Map(latestHostSamples(db).map((r) => [r.host, r]));
+  const hosts = new Map(state.hosts.map((h) => [h.host, h]));
+  for (const [host, r] of prevHosts) {
+    if (!hosts.has(host) && (r.slots || r.idle_slots)) hosts.set(host, { host, slots: 0, idleSlots: 0 });
+  }
+  for (const h of hosts.values()) {
+    const p = prevHosts.get(h.host);
+    if (p && p.slots === h.slots && p.idle_slots === h.idleSlots) continue;
+    db.run("INSERT INTO capacity_host_samples (host, sampled_at, slots, idle_slots) VALUES (?, ?, ?, ?)", [
+      h.host,
+      nowIso,
+      h.slots,
+      h.idleSlots,
+    ]);
+    written++;
+  }
+  return written;
+}
+
+/** The metrics of one job type over one window, from the raw step series. */
+export interface WindowMetrics {
+  avgQueued: number;
+  maxQueued: number;
+  maxOldestQueuedAgeS: number;
+  idleSlotMinutes: number;
+  busySlotMinutes: number;
+  capableSlotMinutes: number;
+  queuedMinutes: number;
+  idleMinutes: number;
+  idleWhileQueuedMinutes: number;
+  waitP50S: number | null;
+  waitP90S: number | null;
+  waitMaxS: number | null;
+  jobsStarted: number;
+}
+
+/** Nearest-rank percentile of a sorted list. */
+function percentile(sorted: readonly number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
+  return sorted[Math.min(sorted.length, rank) - 1];
+}
+
+/** Queue waits (seconds) of attempts of `jobType` (all agent types when null) activated in [from, to). */
+export function activationWaits(db: SqliteDb, jobType: string | null, fromIso: string, toIso: string): number[] {
+  const rows = db.all<{ first_seen_at: string; activated_at: string }>(
+    `SELECT first_seen_at, activated_at FROM agent_job_attempts
+      WHERE activated_at IS NOT NULL AND activated_at >= ? AND activated_at < ?${jobType ? " AND job_type = ?" : ""}`,
+    jobType ? [fromIso, toIso, jobType] : [fromIso, toIso],
+  );
+  return rows
+    .map((r) => Math.max(0, Math.round((Date.parse(r.activated_at) - Date.parse(r.first_seen_at)) / 1000)))
+    .filter((n) => Number.isFinite(n))
+    .sort((a, b) => a - b);
+}
+
+/** Pure arithmetic over a step series: `samples` sorted by time, the first one in effect at `from`
+ * (or later). `fleetIdle(t)` says whether the fleet had any idle slot at t, for idle-while-queued. */
+export function windowMetrics(
+  samples: readonly SampleRow[],
+  fromMs: number,
+  toMs: number,
+  fleetIdleSegments: readonly { from: number; to: number }[],
+  waits: readonly number[],
+): WindowMetrics {
+  const m: WindowMetrics = {
+    avgQueued: 0,
+    maxQueued: 0,
+    maxOldestQueuedAgeS: 0,
+    idleSlotMinutes: 0,
+    busySlotMinutes: 0,
+    capableSlotMinutes: 0,
+    queuedMinutes: 0,
+    idleMinutes: 0,
+    idleWhileQueuedMinutes: 0,
+    waitP50S: percentile(waits, 50),
+    waitP90S: percentile(waits, 90),
+    waitMaxS: waits.length ? waits[waits.length - 1] : null,
+    jobsStarted: waits.length,
+  };
+  const span = toMs - fromMs;
+  if (span <= 0) return m;
+  let queuedArea = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const start = Date.parse(s.sampled_at);
+    const end = i + 1 < samples.length ? Date.parse(samples[i + 1].sampled_at) : toMs;
+    const a = Math.max(fromMs, start);
+    const b = Math.min(toMs, end);
+    if (b <= a) continue;
+    const min = (b - a) / 60_000;
+    queuedArea += s.queued * (b - a);
+    m.maxQueued = Math.max(m.maxQueued, s.queued);
+    if (s.queued > 0) {
+      // The oldest job keeps ageing while the state holds: its age at the end of this piece.
+      m.maxOldestQueuedAgeS = Math.max(m.maxOldestQueuedAgeS, s.oldest_queued_age_s + Math.round((b - start) / 1000));
+      m.queuedMinutes += min;
+      for (const seg of fleetIdleSegments) {
+        const x = Math.max(a, seg.from);
+        const y = Math.min(b, seg.to);
+        if (y > x) m.idleWhileQueuedMinutes += (y - x) / 60_000;
+      }
+    }
+    m.idleSlotMinutes += s.idle_slots * min;
+    m.busySlotMinutes += Math.max(0, s.capable_slots - s.idle_slots) * min;
+    m.capableSlotMinutes += s.capable_slots * min;
+    if (s.idle_slots > 0) m.idleMinutes += min;
+  }
+  m.avgQueued = queuedArea / span;
+  return m;
+}
+
+/** Samples of `jobType` relevant to [from, to): the one in effect at `from` plus those inside. */
+function samplesFor(db: SqliteDb, jobType: string, fromIso: string, toIso: string): SampleRow[] {
+  const before = db.all<SampleRow>(
+    "SELECT * FROM capacity_samples WHERE job_type = ? AND sampled_at <= ? ORDER BY sampled_at DESC, id DESC LIMIT 1",
+    [jobType, fromIso],
+  );
+  const inside = db.all<SampleRow>(
+    "SELECT * FROM capacity_samples WHERE job_type = ? AND sampled_at > ? AND sampled_at < ? ORDER BY sampled_at, id",
+    [jobType, fromIso, toIso],
+  );
+  return [...before, ...inside];
+}
+
+/** Time segments in [from, to) during which the fleet (all hosts, optionally one) had an idle slot. */
+export function fleetIdleSegments(db: SqliteDb, fromMs: number, toMs: number, host?: string): { from: number; to: number }[] {
+  const fromIso = new Date(fromMs).toISOString();
+  const toIso = new Date(toMs).toISOString();
+  const hosts = host
+    ? [host]
+    : db.all<{ host: string }>("SELECT DISTINCT host FROM capacity_host_samples").map((r) => r.host);
+  const series = hosts.map((h) => {
+    const before = db.all<HostSampleRow>(
+      "SELECT * FROM capacity_host_samples WHERE host = ? AND sampled_at <= ? ORDER BY sampled_at DESC, id DESC LIMIT 1",
+      [h, fromIso],
+    );
+    const inside = db.all<HostSampleRow>(
+      "SELECT * FROM capacity_host_samples WHERE host = ? AND sampled_at > ? AND sampled_at < ? ORDER BY sampled_at, id",
+      [h, fromIso, toIso],
+    );
+    return [...before, ...inside];
+  });
+  const points = new Set<number>([fromMs, toMs]);
+  for (const s of series) for (const r of s) points.add(Math.max(fromMs, Math.min(toMs, Date.parse(r.sampled_at))));
+  const sorted = [...points].sort((a, b) => a - b);
+  const idleAt = (t: number) =>
+    series.some((s) => {
+      let v = 0;
+      for (const r of s) if (Date.parse(r.sampled_at) <= t) v = r.idle_slots;
+      return v > 0;
+    });
+  const out: { from: number; to: number }[] = [];
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    if (!idleAt(sorted[i])) continue;
+    const last = out[out.length - 1];
+    if (last && last.to === sorted[i]) last.to = sorted[i + 1];
+    else out.push({ from: sorted[i], to: sorted[i + 1] });
+  }
+  return out;
+}
+
+/** Metrics for one job type over [from, to) from the raw tables. */
+export function computeWindow(db: SqliteDb, jobType: string, fromMs: number, toMs: number, host?: string): WindowMetrics {
+  const fromIso = new Date(fromMs).toISOString();
+  const toIso = new Date(toMs).toISOString();
+  return windowMetrics(
+    samplesFor(db, jobType, fromIso, toIso),
+    fromMs,
+    toMs,
+    fleetIdleSegments(db, fromMs, toMs, host),
+    activationWaits(db, jobType, fromIso, toIso),
+  );
+}
+
+function hourFloor(ms: number): number {
+  return Math.floor(ms / HOUR_MS) * HOUR_MS;
+}
+
+/** Fold every complete hour not yet rolled up into `capacity_hourly`, then apply retention.
+ * Idempotent: rows are upserted by `<job_type>|<hour>` and only hours after the newest rolled hour
+ * are computed, so a re-run writes nothing new; a gap (app down) is caught up from raw data. */
+export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; rows: number; pruned: number } {
+  const currentHour = hourFloor(nowMs);
+  const newest = db.all<{ hour: string | null }>("SELECT MAX(hour) AS hour FROM capacity_hourly")[0]?.hour ?? null;
+  const earliest = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM capacity_samples")[0]?.ts ?? null;
+  let start: number | null = newest ? Date.parse(newest) + HOUR_MS : earliest ? hourFloor(Date.parse(earliest)) : null;
+  // Never reach back past what raw retention still covers.
+  if (start !== null) start = Math.max(start, hourFloor(nowMs - RAW_RETENTION_MS));
+  const types = db.all<{ job_type: string }>("SELECT DISTINCT job_type FROM capacity_samples ORDER BY job_type").map((r) => r.job_type);
+  let hours = 0;
+  let rows = 0;
+  const stamp = new Date(nowMs).toISOString();
+  for (let h = start ?? currentHour; h < currentHour; h += HOUR_MS) {
+    hours++;
+    const hourIso = new Date(h).toISOString();
+    for (const jobType of types) {
+      const m = computeWindow(db, jobType, h, h + HOUR_MS);
+      db.run(
+        `INSERT INTO capacity_hourly (id, job_type, hour, avg_queued, max_queued, max_oldest_queued_age_s,
+           idle_slot_minutes, busy_slot_minutes, capable_slot_minutes, queued_minutes, idle_minutes,
+           idle_while_queued_minutes, wait_p50_s, wait_p90_s, wait_max_s, jobs_started, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET avg_queued = excluded.avg_queued, max_queued = excluded.max_queued,
+           max_oldest_queued_age_s = excluded.max_oldest_queued_age_s, idle_slot_minutes = excluded.idle_slot_minutes,
+           busy_slot_minutes = excluded.busy_slot_minutes, capable_slot_minutes = excluded.capable_slot_minutes,
+           queued_minutes = excluded.queued_minutes, idle_minutes = excluded.idle_minutes,
+           idle_while_queued_minutes = excluded.idle_while_queued_minutes, wait_p50_s = excluded.wait_p50_s,
+           wait_p90_s = excluded.wait_p90_s, wait_max_s = excluded.wait_max_s, jobs_started = excluded.jobs_started,
+           updated_at = excluded.updated_at`,
+        [
+          `${jobType}|${hourIso}`,
+          jobType,
+          hourIso,
+          m.avgQueued,
+          m.maxQueued,
+          m.maxOldestQueuedAgeS,
+          m.idleSlotMinutes,
+          m.busySlotMinutes,
+          m.capableSlotMinutes,
+          m.queuedMinutes,
+          m.idleMinutes,
+          m.idleWhileQueuedMinutes,
+          m.waitP50S,
+          m.waitP90S,
+          m.waitMaxS,
+          m.jobsStarted,
+          stamp,
+        ],
+      );
+      rows++;
+    }
+  }
+  return { hours, rows, pruned: pruneCapacity(db, nowMs) };
+}
+
+/** Retention: raw rows older than 48h go (each key's latest row stays, as the carried-in state);
+ * hourly rows older than a year go. Returns rows deleted. */
+export function pruneCapacity(db: SqliteDb, nowMs: number): number {
+  const rawCut = new Date(nowMs - RAW_RETENTION_MS).toISOString();
+  const hourlyCut = new Date(nowMs - HOURLY_RETENTION_MS).toISOString();
+  let n = 0;
+  n += db.run(
+    "DELETE FROM capacity_samples WHERE sampled_at < ? AND id NOT IN (SELECT MAX(id) FROM capacity_samples GROUP BY job_type)",
+    [rawCut],
+  ).changes;
+  n += db.run(
+    "DELETE FROM capacity_host_samples WHERE sampled_at < ? AND id NOT IN (SELECT MAX(id) FROM capacity_host_samples GROUP BY host)",
+    [rawCut],
+  ).changes;
+  n += db.run("DELETE FROM capacity_hourly WHERE hour < ?", [hourlyCut]).changes;
+  return n;
+}
+
+// ── Summary (the one read the Velocity tab and the getCapacitySummary operation share) ─────────────
+
+export type CapacityRange = CapacitySummary["since"];
+const RANGE_MS: Record<CapacityRange, number> = {
+  "24h": 24 * HOUR_MS,
+  "7d": 7 * 24 * HOUR_MS,
+  "30d": 30 * 24 * HOUR_MS,
+  "90d": 90 * 24 * HOUR_MS,
+};
+
+export function parseCapacityRange(raw: string | null | undefined): CapacityRange | null {
+  const v = (raw ?? "24h").trim();
+  return v === "24h" || v === "7d" || v === "30d" || v === "90d" ? v : null;
+}
+
+interface HourlyRow {
+  job_type: string;
+  hour: string;
+  avg_queued: number;
+  max_queued: number;
+  max_oldest_queued_age_s: number;
+  idle_slot_minutes: number;
+  busy_slot_minutes: number;
+  queued_minutes: number;
+  idle_minutes: number;
+  idle_while_queued_minutes: number;
+  wait_p50_s: number | null;
+  wait_p90_s: number | null;
+}
+
+/** Fold several types' metrics for one hour into one point. Queue depth sums across types; slot and
+ * idle figures describe the shared fleet, so they take the max across types (the capable sets
+ * overlap, and summing would count a slot once per type it can serve). */
+function foldHour(t: string, rows: readonly Omit<HourlyRow, "job_type" | "hour">[], host?: HostSlotMinutes): CapacityPoint & {
+  queuedMinutes: number;
+  idleMinutes: number;
+} {
+  let queued = 0;
+  let maxQueued = 0;
+  let oldest = 0;
+  let idle = 0;
+  let busy = 0;
+  let iwq = 0;
+  let qm = 0;
+  let im = 0;
+  let p50: number | null = null;
+  let p90: number | null = null;
+  for (const r of rows) {
+    queued += r.avg_queued;
+    maxQueued += r.max_queued;
+    oldest = Math.max(oldest, r.max_oldest_queued_age_s);
+    idle = Math.max(idle, r.idle_slot_minutes);
+    busy = Math.max(busy, r.busy_slot_minutes);
+    iwq = Math.max(iwq, r.idle_while_queued_minutes);
+    qm = Math.max(qm, r.queued_minutes);
+    im = Math.max(im, r.idle_minutes);
+    if (r.wait_p50_s !== null) p50 = Math.max(p50 ?? 0, r.wait_p50_s);
+    if (r.wait_p90_s !== null) p90 = Math.max(p90 ?? 0, r.wait_p90_s);
+  }
+  if (host) {
+    idle = host.idle;
+    busy = host.busy;
+    im = host.idleMinutes;
+  }
+  const idleSlots = idle / 60;
+  const busySlots = busy / 60;
+  const total = idleSlots + busySlots;
+  return {
+    t,
+    queued: round2(queued),
+    maxQueued,
+    oldestQueuedAgeS: oldest,
+    idleSlots: round2(idleSlots),
+    busySlots: round2(busySlots),
+    utilisationPct: total > 0 ? round2((busySlots / total) * 100) : null,
+    idleWhileQueuedMinutes: round2(iwq),
+    waitP50S: p50,
+    waitP90S: p90,
+    queuedMinutes: qm,
+    idleMinutes: im,
+  };
+}
+
+interface HostSlotMinutes {
+  idle: number;
+  busy: number;
+  idleMinutes: number;
+}
+
+/** One host's slot minutes over [from, to) from the raw host samples. */
+function hostSlotMinutes(db: SqliteDb, host: string, fromMs: number, toMs: number): HostSlotMinutes {
+  const fromIso = new Date(fromMs).toISOString();
+  const toIso = new Date(toMs).toISOString();
+  const rows = [
+    ...db.all<HostSampleRow>(
+      "SELECT * FROM capacity_host_samples WHERE host = ? AND sampled_at <= ? ORDER BY sampled_at DESC, id DESC LIMIT 1",
+      [host, fromIso],
+    ),
+    ...db.all<HostSampleRow>(
+      "SELECT * FROM capacity_host_samples WHERE host = ? AND sampled_at > ? AND sampled_at < ? ORDER BY sampled_at, id",
+      [host, fromIso, toIso],
+    ),
+  ];
+  const out = { idle: 0, busy: 0, idleMinutes: 0 };
+  rows.forEach((r, i) => {
+    const a = Math.max(fromMs, Date.parse(r.sampled_at));
+    const b = Math.min(toMs, i + 1 < rows.length ? Date.parse(rows[i + 1].sampled_at) : toMs);
+    if (b <= a) return;
+    const min = (b - a) / 60_000;
+    out.idle += r.idle_slots * min;
+    out.busy += Math.max(0, r.slots - r.idle_slots) * min;
+    if (r.idle_slots > 0) out.idleMinutes += min;
+  });
+  return out;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/** The capacity summary for a range: 24h is computed from raw samples (hour buckets up to now);
+ * longer ranges read `capacity_hourly`. A host filter replaces the slot figures with that host's
+ * (host samples are raw-only, so it applies within the 48h raw window). */
+export function capacitySummary(
+  db: SqliteDb,
+  opts: { since: CapacityRange; nowMs: number; jobType?: string | null; host?: string | null },
+): CapacitySummary {
+  const toMs = opts.nowMs;
+  const fromMs = toMs - RANGE_MS[opts.since];
+  const jobType = opts.jobType && opts.jobType.length > 0 ? opts.jobType : null;
+  const host = opts.host && opts.host.length > 0 ? opts.host : null;
+  const source = opts.since === "24h" ? "raw" : "hourly";
+  const knownTypes = new Set<string>([
+    ...db.all<{ job_type: string }>("SELECT DISTINCT job_type FROM capacity_samples").map((r) => r.job_type),
+    ...db.all<{ job_type: string }>("SELECT DISTINCT job_type FROM capacity_hourly").map((r) => r.job_type),
+  ]);
+  const hosts = db.all<{ host: string }>("SELECT DISTINCT host FROM capacity_host_samples ORDER BY host").map((r) => r.host);
+  const types = jobType ? [jobType] : [...knownTypes].sort();
+  const points: ReturnType<typeof foldHour>[] = [];
+  if (source === "raw") {
+    // Hours before the first sample are unknown, not idle: the series starts where data starts.
+    const first = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM capacity_samples")[0]?.ts ?? null;
+    const startMs = first ? Math.max(hourFloor(fromMs), hourFloor(Date.parse(first))) : toMs;
+    for (let h = startMs; h < toMs; h += HOUR_MS) {
+      const a = Math.max(h, fromMs);
+      const b = Math.min(h + HOUR_MS, toMs);
+      const rows = types.map((t) => {
+        const m = computeWindow(db, t, a, b, host ?? undefined);
+        return {
+          avg_queued: m.avgQueued,
+          max_queued: m.maxQueued,
+          max_oldest_queued_age_s: m.maxOldestQueuedAgeS,
+          idle_slot_minutes: m.idleSlotMinutes,
+          busy_slot_minutes: m.busySlotMinutes,
+          queued_minutes: m.queuedMinutes,
+          idle_minutes: m.idleMinutes,
+          idle_while_queued_minutes: m.idleWhileQueuedMinutes,
+          wait_p50_s: m.waitP50S,
+          wait_p90_s: m.waitP90S,
+        };
+      });
+      points.push(foldHour(new Date(h).toISOString(), rows, host ? hostSlotMinutes(db, host, a, b) : undefined));
+    }
+  } else {
+    const rows = db.all<HourlyRow>(
+      `SELECT * FROM capacity_hourly WHERE hour >= ? AND hour < ?${jobType ? " AND job_type = ?" : ""} ORDER BY hour`,
+      jobType ? [new Date(hourFloor(fromMs)).toISOString(), new Date(toMs).toISOString(), jobType] : [new Date(hourFloor(fromMs)).toISOString(), new Date(toMs).toISOString()],
+    );
+    const byHour = new Map<string, HourlyRow[]>();
+    for (const r of rows) byHour.set(r.hour, [...(byHour.get(r.hour) ?? []), r]);
+    for (const [t, rs] of byHour) {
+      const h = Date.parse(t);
+      const hostMin = host && h >= toMs - RAW_RETENTION_MS ? hostSlotMinutes(db, host, h, h + HOUR_MS) : undefined;
+      points.push(foldHour(t, rs, hostMin));
+    }
+  }
+  const totalMin = points.length ? (toMs - Math.max(fromMs, Date.parse(points[0].t))) / 60_000 : 0;
+  const sum = (f: (p: (typeof points)[number]) => number) => points.reduce((s, p) => s + f(p), 0);
+  const pct = (v: number) => (totalMin > 0 ? round2(Math.min(100, (v / totalMin) * 100)) : null);
+  const waits = activationWaits(db, jobType, new Date(fromMs).toISOString(), new Date(toMs).toISOString());
+  return {
+    since: opts.since,
+    from: new Date(fromMs).toISOString(),
+    to: new Date(toMs).toISOString(),
+    jobType,
+    host,
+    source,
+    jobTypes: [...knownTypes].sort(),
+    hosts,
+    tiles: {
+      pctTimeIdle: pct(sum((p) => p.idleMinutes)),
+      pctTimeQueued: pct(sum((p) => p.queuedMinutes)),
+      pctTimeIdleWhileQueued: pct(sum((p) => p.idleWhileQueuedMinutes)),
+      waitP90S: waits.length ? percentile(waits, 90) : Math.max(0, ...points.map((p) => p.waitP90S ?? 0)) || null,
+      deepestQueue: Math.max(0, ...points.map((p) => p.maxQueued)),
+    },
+    series: points.map(({ queuedMinutes: _q, idleMinutes: _i, ...p }) => p),
+  };
+}

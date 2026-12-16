@@ -20,6 +20,7 @@
 // It never activates/completes a job, publishes a message, or gates a BPMN sequence flow — it only
 // enriches the human-facing escalation wording. A missing row (poller never observed the job) degrades
 // to "activation unknown", never an error.
+import type { SqliteDb } from "@nanobpm/agentic/presence";
 import type { DataLayer } from "@nanobpm/urban";
 
 /** The agent job types that today carry an interrupting SLA timer boundary whose elapse escalates to a
@@ -97,6 +98,7 @@ export async function recordAgentJobObservation(
   const id = agentActivationId(input.processInstanceKey, input.jobType);
   const worker = input.worker && input.worker.length > 0 ? input.worker : null;
   const jobKey = input.jobKey && input.jobKey.length > 0 ? input.jobKey : null;
+  if (jobKey) await recordAgentJobAttempt(data, { ...input, worker, jobKey });
   const existing = await table.get(id);
   if (!existing) {
     await table.insert({
@@ -158,4 +160,58 @@ export async function getAgentJobActivation(
  * keeps each node's activation fact distinct. The poller writes it; the node's SLA check reads it. */
 export function deliveryNodeActivationJobType(jobType: string, taskElementId: string): string {
   return `${jobType}@${taskElementId}`;
+}
+
+/** One row per engine job attempt (issue #1262): unlike {@link AgentJobActivation}, a retry never
+ * overwrites an earlier attempt, so every attempt's queue wait survives for the capacity rollup. */
+export interface AgentJobAttempt {
+  job_key: string;
+  process_instance_key: string;
+  /** The plain job type (a delivery-graph `@<el>` qualifier is stripped). */
+  job_type: string;
+  first_seen_at: string;
+  activated_at: string | null;
+  worker: string | null;
+  updated_at: string;
+}
+
+export const agentJobAttempts = (data: DataLayer) => data.table<AgentJobAttempt>("agent_job_attempts", "job_key");
+
+/** Append (or advance) the attempt row for one job key. First sight records `first_seen_at`; the
+ * first leasing worker records `activated_at`. Writes only on change. */
+export async function recordAgentJobAttempt(
+  data: DataLayer,
+  input: { processInstanceKey: string; jobType: string; worker: string | null; jobKey: string; now: string },
+): Promise<void> {
+  const table = agentJobAttempts(data);
+  const existing = await table.get(input.jobKey);
+  if (!existing) {
+    await table.insert({
+      job_key: input.jobKey,
+      process_instance_key: input.processInstanceKey,
+      job_type: input.jobType.split("@")[0],
+      first_seen_at: input.now,
+      activated_at: input.worker ? input.now : null,
+      worker: input.worker,
+      updated_at: input.now,
+    });
+    return;
+  }
+  if (input.worker && !existing.activated_at) {
+    await table.update(input.jobKey, { activated_at: input.now, worker: input.worker, updated_at: input.now });
+  }
+}
+
+/** Ledger rows untouched for this long are pruned. Every agent SLA budget is hours, so a row whose job
+ * has not been observed for 30 days belongs to a finished or cancelled instance. */
+export const ACTIVATION_LEDGER_RETENTION_MS = 30 * 86_400_000;
+
+/** Bounded pruning (issue #1262): delete activation and attempt rows last changed more than 30 days
+ * ago. Returns rows deleted. */
+export function pruneAgentActivationLedger(db: SqliteDb, nowMs: number): number {
+  const cut = new Date(nowMs - ACTIVATION_LEDGER_RETENTION_MS).toISOString();
+  return (
+    db.run("DELETE FROM agent_job_activations WHERE updated_at < ?", [cut]).changes +
+    db.run("DELETE FROM agent_job_attempts WHERE updated_at < ?", [cut]).changes
+  );
 }

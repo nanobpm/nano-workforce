@@ -30,7 +30,7 @@ function jobsFetch(items: JobItem[], opts: { ignoreTypeFilter?: boolean } = {}) 
 const headers = { "content-type": "application/json" };
 
 test("poll records a queued (unleased) agent job as not-yet-activated", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   globalThis.fetch = jobsFetch([
     { type: "senior:feature", processInstanceKey: "PI-10", state: "CREATED" },
@@ -46,7 +46,7 @@ test("poll records a queued (unleased) agent job as not-yet-activated", async ()
 });
 
 test("poll records an activation when a leasing worker appears, across passes", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   try {
     globalThis.fetch = jobsFetch([
@@ -68,7 +68,7 @@ test("poll records an activation when a leasing worker appears, across passes", 
 });
 
 test("poll defensively excludes a non-agent job even if the wire $in filter is ignored", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   globalThis.fetch = jobsFetch(
     [{ type: "pr.capture-head", processInstanceKey: "PI-12", worker: "host-internal", state: "CREATED" }],
@@ -83,7 +83,7 @@ test("poll defensively excludes a non-agent job even if the wire $in filter is i
 });
 
 test("poll skips an item with no process instance to key on", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   globalThis.fetch = jobsFetch([{ type: "senior:feature", state: "CREATED" }]) as typeof fetch;
   try {
@@ -95,7 +95,7 @@ test("poll skips an item with no process instance to key on", async () => {
 });
 
 test("poll leaves the ledger untouched when the engine search fails", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   globalThis.fetch = (() =>
     Promise.resolve(new Response("boom", { status: 500 }))) as typeof fetch;
@@ -112,7 +112,7 @@ test("poll records the merge-loop bounded agent jobs (senior:fix-ci, senior:reba
   // on its fix-ci and rebase agent tasks and routes the escalation through agentSlaEscalationQuestion
   // — but if AGENT_SLA_JOB_TYPES omits those job types the poller never observes them and every such
   // escalation degrades to "activation unknown" instead of the never-started/hung distinction.
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   globalThis.fetch = jobsFetch([
     { type: "senior:fix-ci", processInstanceKey: "PI-20", state: "CREATED" },
@@ -133,7 +133,7 @@ test("poll records the merge-loop bounded agent jobs (senior:fix-ci, senior:reba
 test("poll records jobs BEYOND the first page (pagination)", async () => {
   // Issue #881 review: a single first-page read lets long-lived jobs occupy the page every pass while
   // later jobs time out with no activation recorded. 450 queued jobs > one 200-item page must all land.
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const many: JobItem[] = Array.from({ length: 450 }, (_v, i) => ({
     type: "senior:feature",
     processInstanceKey: `PI-${i}`,
@@ -156,7 +156,7 @@ test("poll records jobs BEYOND the first page (pagination)", async () => {
 test("poll resets the ledger to a retry (new jobKey) so an earlier attempt's activation is not replayed", async () => {
   // Issue #881 review: a retrying agent task reuses (instance, jobType); a new engine jobKey is a new
   // attempt and must reset the activation the recorder reads.
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
   const prev = globalThis.fetch;
   try {
     globalThis.fetch = jobsFetch([
