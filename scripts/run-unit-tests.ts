@@ -11,7 +11,8 @@
  *   Args starting with `--` (e.g. `--test-name-pattern=X`) are forwarded to every `node --test`
  *   child; the rest are files (none → discover every test file).
  *   TEST_FILE_TIMEOUT_MS  per-file budget (default 300000 = 5 min; the slowest file is ~2.5 min)
- *   TEST_CONCURRENCY      parallel files (default: available CPUs)
+ *   TEST_CONCURRENCY      parallel files (default: available CPUs); `--test-concurrency=N` bounds it too
+ *   `--test-reporter-destination=out.xml` writes one report per file (`out.<file-tag>.xml`)
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -53,8 +54,6 @@ const VALUE_FLAGS = new Set([
  */
 const SUITE_LEVEL_FLAGS = new Map<string, string>([
   ["--test-shard", "shard 2/2 of one file runs nothing yet passes; shard the file list instead"],
-  ["--test-concurrency", "it would limit only each single-file child, not the suite; use TEST_CONCURRENCY"],
-  ["--test-reporter-destination", "every child would overwrite the same report; reports are not aggregated"],
 ]);
 
 /** Split runner argv into flags forwarded to each `node --test` child and the explicit file list. */
@@ -77,6 +76,59 @@ export function splitArgs(argv: readonly string[]): { flags: string[]; files: st
     } else files.push(a);
   }
   return { flags, files };
+}
+
+/** Read the LAST value of a forwarded flag (`--f=v` or `--f v`), or undefined. */
+function flagValue(flags: readonly string[], name: string): string | undefined {
+  let v: string | undefined;
+  for (let i = 0; i < flags.length; i++) {
+    const a = flags[i];
+    if (a === name) v = flags[i + 1];
+    else if (a?.startsWith(`${name}=`)) v = a.slice(name.length + 1);
+  }
+  return v;
+}
+
+/**
+ * The outer file-queue width: TEST_CONCURRENCY (or CPUs), further bounded by a caller-specified
+ * `--test-concurrency=N` — which is ALSO forwarded to each child — so the flag limits the suite,
+ * not just each single-file child (issue #1261).
+ */
+export function resolveConcurrency(flags: readonly string[], envConcurrency: number): number {
+  const raw = flagValue(flags, "--test-concurrency");
+  if (raw === undefined) return envConcurrency;
+  return Math.min(envConcurrency, positiveIntEnv("--test-concurrency", raw, envConcurrency));
+}
+
+/** A filesystem-safe, collision-free tag for a test file path. */
+function fileTag(file: string): string {
+  return file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+/**
+ * Rewrite every file `--test-reporter-destination` to a PER-FILE path (`<dest>.<file-tag>` before the
+ * extension) so children never overwrite one shared report (issue #1261). `stdout`/`stderr` are kept.
+ */
+export function perFileFlags(flags: readonly string[], file: string): string[] {
+  const rewrite = (dest: string): string => {
+    if (dest === "stdout" || dest === "stderr") return dest;
+    const slash = dest.lastIndexOf("/");
+    const dot = dest.lastIndexOf(".");
+    const tag = fileTag(file);
+    return dot > slash + 1 ? `${dest.slice(0, dot)}.${tag}${dest.slice(dot)}` : `${dest}.${tag}`;
+  };
+  const out: string[] = [];
+  const name = "--test-reporter-destination";
+  for (let i = 0; i < flags.length; i++) {
+    const a = flags[i];
+    if (a === undefined) continue;
+    if (a === name && flags[i + 1] !== undefined) {
+      out.push(a, rewrite(flags[i + 1] ?? ""));
+      i++;
+    } else if (a.startsWith(`${name}=`)) out.push(`${name}=${rewrite(a.slice(name.length + 1))}`);
+    else out.push(a);
+  }
+  return out;
 }
 
 /** The default file set: every tracked or untracked-but-not-ignored `*.test.ts` present in the working tree. */
@@ -167,8 +219,11 @@ export function runFile(
 
 async function main(): Promise<void> {
   const fileTimeoutMs = positiveIntEnv("TEST_FILE_TIMEOUT_MS", process.env.TEST_FILE_TIMEOUT_MS, 300000);
-  const concurrency = positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism());
   const { flags, files: explicit } = splitArgs(process.argv.slice(2));
+  const concurrency = resolveConcurrency(
+    flags,
+    positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism()),
+  );
   const files = explicit.length > 0 ? explicit : discover();
   const queue = [...files];
   const results: FileResult[] = [];
@@ -176,7 +231,7 @@ async function main(): Promise<void> {
   await Promise.all(
     Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
       for (let f = queue.shift(); f !== undefined; f = queue.shift()) {
-        const r = await runFile(f, fileTimeoutMs, process.execPath, flags);
+        const r = await runFile(f, fileTimeoutMs, process.execPath, perFileFlags(flags, f));
         results.push(r);
         const tag = r.timedOut ? "TIMEOUT" : r.code === 0 ? "ok" : "FAIL";
         process.stdout.write(`${tag.padEnd(7)} ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${f}\n`);
