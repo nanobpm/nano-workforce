@@ -16,7 +16,10 @@
       import { mountCapacity } from "./capacity.js";
 
       const cfg = window.__NANO_APP_VIEW__ ?? {};
-      mountCapacity(cfg.host ?? document.getElementById("capacity-root"), { dataUrl: cfg.dataUrl });
+      mountCapacity(cfg.host ?? document.getElementById("capacity-root"), {
+        dataUrl: cfg.dataUrl,
+        hookSecret: cfg.hookSecret,
+      });
     </script>
   </body>
 </html>

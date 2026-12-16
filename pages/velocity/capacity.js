@@ -102,6 +102,8 @@ export function renderCapacity(s) {
 export function mountCapacity(host, opts = {}) {
   const base = opts.dataUrl ?? DEFAULT_DATA_URL;
   const fetchFn = opts.fetch ?? fetch;
+  // A guarded deployment (NANO_PR_WEBHOOK_SECRET) rejects the read without `x-hook-secret`.
+  const init = opts.hookSecret ? { headers: { "x-hook-secret": opts.hookSecret } } : {};
   const pollMs = opts.pollMs ?? POLL_MS;
   const sel = { since: "24h", jobType: "", host: "" };
   let disposed = false;
@@ -116,7 +118,7 @@ export function mountCapacity(host, opts = {}) {
   async function refresh() {
     const mine = ++seq;
     try {
-      const res = await fetchFn(capacityUrl(base, sel));
+      const res = await fetchFn(capacityUrl(base, sel), init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
       if (mine === seq) render(renderCapacity(body));

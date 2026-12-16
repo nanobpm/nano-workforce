@@ -8,6 +8,7 @@ import type { SqliteDb } from "@nanobpm/agentic/presence";
 import { assert, assertEquals } from "#test-assert";
 import {
   capacitySummary,
+  pruneCapacity,
   deriveCapacityState,
   isAgentJobType,
   parseCapacityRange,
@@ -74,7 +75,7 @@ test("deriveCapacityState counts queued/running per type, capable/idle slots and
 test("sampler writes only on change: no row when nothing changed", () => {
   const db = memDb();
   assertEquals(recordCapacitySamples(db, state(1, 1, 2, 1), iso(T0)), 2);
-  assertEquals(recordCapacitySamples(db, state(1, 1, 2, 1), iso(T0 + 5000)), 0, "unchanged → nothing written");
+  assertEquals(recordCapacitySamples(db, state(1, 1, 2, 1, 5), iso(T0 + 5000)), 0, "unchanged (only ageing) → nothing written");
   assertEquals(count(db, "capacity_samples"), 1);
   assertEquals(recordCapacitySamples(db, state(2, 1, 2, 1), iso(T0 + 10_000)), 1, "type changed, host unchanged");
   assertEquals(count(db, "capacity_samples"), 2);
@@ -185,4 +186,37 @@ test("sampleCapacity (poller pass) records the sweep's jobs and is change-only a
     "SELECT * FROM capacity_samples WHERE job_type = 'senior:feature'",
   )[0];
   assertEquals([row.queued, row.oldest_queued_age_s], [1, 60]);
+});
+
+test("sampler records a re-anchored oldest queued job even when every count is unchanged", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(1, 1, 2, 1, 0), iso(T0));
+  // 10 min later the oldest job is a NEW arrival (age 30s), counts identical.
+  assertEquals(recordCapacitySamples(db, state(1, 1, 2, 1, 30), iso(T0 + 600_000)) >= 1, true);
+});
+
+test("pruneCapacity keeps each key's last pre-cutoff sample as the window's carried-in state", () => {
+  const db = memDb();
+  const now = T0 + 70 * 3_600_000;
+  recordCapacitySamples(db, state(1, 0, 2, 2, 0), iso(now - 60 * 3_600_000));
+  recordCapacitySamples(db, state(3, 0, 2, 2, 0), iso(now - 3_600_000));
+  pruneCapacity(db, now);
+  const rows = db.all<{ queued: number }>("SELECT queued FROM capacity_samples WHERE job_type = 'senior:feature' ORDER BY id");
+  assertEquals(rows.map((r) => r.queued), [1, 3]);
+});
+
+test("rollupCapacity catches up a long outage from raw data still present (pruning ran after)", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(1, 0, 2, 2, 0), iso(T0));
+  const now = T0 + 72 * 3_600_000;
+  const r = rollupCapacity(db, now);
+  assertEquals(r.hours, 72);
+});
+
+test("capacitySummary normalises a partial bucket by its real duration", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(0, 0, 6, 6, 0), iso(T0));
+  const s = capacitySummary(db, { since: "24h", nowMs: T0 + 15 * 60_000 });
+  assertEquals(s.series.at(-1)?.idleSlots, 6);
+  assertEquals(s.tiles.pctTimeIdle, 100);
 });

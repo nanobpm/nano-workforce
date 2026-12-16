@@ -207,11 +207,17 @@ export async function recordAgentJobAttempt(
 export const ACTIVATION_LEDGER_RETENTION_MS = 30 * 86_400_000;
 
 /** Bounded pruning (issue #1262): delete activation and attempt rows last changed more than 30 days
- * ago. Returns rows deleted. */
-export function pruneAgentActivationLedger(db: SqliteDb, nowMs: number): number {
+ * ago — except those of jobs still open (`liveJobKeys`, the complete sweep's job keys): `updated_at`
+ * is last-CHANGED, so a long-queued job unchanged for 30 days must keep its accumulated wait.
+ * Returns rows deleted. */
+export function pruneAgentActivationLedger(db: SqliteDb, nowMs: number, liveJobKeys: readonly string[] = []): number {
   const cut = new Date(nowMs - ACTIVATION_LEDGER_RETENTION_MS).toISOString();
+  const live = JSON.stringify([...new Set(liveJobKeys)]);
   return (
-    db.run("DELETE FROM agent_job_activations WHERE updated_at < ?", [cut]).changes +
-    db.run("DELETE FROM agent_job_attempts WHERE updated_at < ?", [cut]).changes
+    db.run(
+      "DELETE FROM agent_job_activations WHERE updated_at < ? AND (job_key IS NULL OR job_key NOT IN (SELECT value FROM json_each(?)))",
+      [cut, live],
+    ).changes +
+    db.run("DELETE FROM agent_job_attempts WHERE updated_at < ? AND job_key NOT IN (SELECT value FROM json_each(?))", [cut, live]).changes
   );
 }

@@ -143,6 +143,9 @@ interface HostSampleRow {
   idle_slots: number;
 }
 
+/** Second-granular ages make the derived anchor jitter by up to ~1s; a re-anchor is a bigger jump. */
+const ANCHOR_TOLERANCE_MS = 2_000;
+
 function latestSamples(db: SqliteDb): SampleRow[] {
   return db.all<SampleRow>(
     "SELECT s.* FROM capacity_samples s WHERE s.id = (SELECT MAX(id) FROM capacity_samples WHERE job_type = s.job_type)",
@@ -168,7 +171,15 @@ export function recordCapacitySamples(db: SqliteDb, state: CapacityState, nowIso
   }
   for (const t of current.values()) {
     const p = prev.get(t.jobType);
-    if (p && p.queued === t.queued && p.running === t.running && p.capable_slots === t.capableSlots && p.idle_slots === t.idleSlots) {
+    // The oldest queued job's anchor (when it was first seen) changing is a real change even with
+    // equal counts (one starts, another arrives); normal ageing keeps the anchor fixed, so it is skipped.
+    const sameAnchor =
+      p !== undefined &&
+      (p.queued === 0 ||
+        t.queued === 0 ||
+        Math.abs(Date.parse(p.sampled_at) - p.oldest_queued_age_s * 1000 - (Date.parse(nowIso) - t.oldestQueuedAgeS * 1000)) <
+        ANCHOR_TOLERANCE_MS);
+    if (p && sameAnchor && p.queued === t.queued && p.running === t.running && p.capable_slots === t.capableSlots && p.idle_slots === t.idleSlots) {
       continue;
     }
     db.run(
@@ -364,8 +375,9 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
   const newest = db.all<{ hour: string | null }>("SELECT MAX(hour) AS hour FROM capacity_hourly")[0]?.hour ?? null;
   const earliest = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM capacity_samples")[0]?.ts ?? null;
   let start: number | null = newest ? Date.parse(newest) + HOUR_MS : earliest ? hourFloor(Date.parse(earliest)) : null;
-  // Never reach back past what raw retention still covers.
-  if (start !== null) start = Math.max(start, hourFloor(nowMs - RAW_RETENTION_MS));
+  // Catch-up runs BEFORE pruning, so raw data for every missed hour is still present (pruning did
+  // not run while the app was down); only the hourly retention horizon bounds how far back to go.
+  if (start !== null) start = Math.max(start, hourFloor(nowMs - HOURLY_RETENTION_MS));
   const types = db.all<{ job_type: string }>("SELECT DISTINCT job_type FROM capacity_samples ORDER BY job_type").map((r) => r.job_type);
   let hours = 0;
   let rows = 0;
@@ -373,6 +385,10 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
   for (let h = start ?? currentHour; h < currentHour; h += HOUR_MS) {
     hours++;
     const hourIso = new Date(h).toISOString();
+    // One transaction per hour: `MAX(hour)` is the watermark, so an hour must land whole or not at all
+    // (a crash mid-hour would otherwise mark it rolled with some types missing, never revisited).
+    db.run("BEGIN");
+    try {
     for (const jobType of types) {
       const m = computeWindow(db, jobType, h, h + HOUR_MS);
       db.run(
@@ -409,23 +425,29 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
       );
       rows++;
     }
+      db.run("COMMIT");
+    } catch (err) {
+      db.run("ROLLBACK");
+      throw err;
+    }
   }
   return { hours, rows, pruned: pruneCapacity(db, nowMs) };
 }
 
-/** Retention: raw rows older than 48h go (each key's latest row stays, as the carried-in state);
+/** Retention: raw rows older than 48h go, except each key's last pre-cutoff row (the state carried
+ * into the retained window — keeping only the overall latest would leave the window's start unknown);
  * hourly rows older than a year go. Returns rows deleted. */
 export function pruneCapacity(db: SqliteDb, nowMs: number): number {
   const rawCut = new Date(nowMs - RAW_RETENTION_MS).toISOString();
   const hourlyCut = new Date(nowMs - HOURLY_RETENTION_MS).toISOString();
   let n = 0;
   n += db.run(
-    "DELETE FROM capacity_samples WHERE sampled_at < ? AND id NOT IN (SELECT MAX(id) FROM capacity_samples GROUP BY job_type)",
-    [rawCut],
+    "DELETE FROM capacity_samples WHERE sampled_at < ? AND id NOT IN (SELECT MAX(id) FROM capacity_samples WHERE sampled_at < ? GROUP BY job_type)",
+    [rawCut, rawCut],
   ).changes;
   n += db.run(
-    "DELETE FROM capacity_host_samples WHERE sampled_at < ? AND id NOT IN (SELECT MAX(id) FROM capacity_host_samples GROUP BY host)",
-    [rawCut],
+    "DELETE FROM capacity_host_samples WHERE sampled_at < ? AND id NOT IN (SELECT MAX(id) FROM capacity_host_samples WHERE sampled_at < ? GROUP BY host)",
+    [rawCut, rawCut],
   ).changes;
   n += db.run("DELETE FROM capacity_hourly WHERE hour < ?", [hourlyCut]).changes;
   return n;
@@ -464,9 +486,15 @@ interface HourlyRow {
 /** Fold several types' metrics for one hour into one point. Queue depth sums across types; slot and
  * idle figures describe the shared fleet, so they take the max across types (the capable sets
  * overlap, and summing would count a slot once per type it can serve). */
-function foldHour(t: string, rows: readonly Omit<HourlyRow, "job_type" | "hour">[], host?: HostSlotMinutes): CapacityPoint & {
+function foldHour(
+  t: string,
+  rows: readonly Omit<HourlyRow, "job_type" | "hour">[],
+  bucketMinutes: number,
+  host?: HostSlotMinutes,
+): CapacityPoint & {
   queuedMinutes: number;
   idleMinutes: number;
+  coveredMinutes: number;
 } {
   let queued = 0;
   let maxQueued = 0;
@@ -495,8 +523,10 @@ function foldHour(t: string, rows: readonly Omit<HourlyRow, "job_type" | "hour">
     busy = host.busy;
     im = host.idleMinutes;
   }
-  const idleSlots = idle / 60;
-  const busySlots = busy / 60;
+  // Normalise by the bucket's ACTUAL duration: a raw summary's current/first bucket is partial.
+  const div = bucketMinutes > 0 ? bucketMinutes : 60;
+  const idleSlots = idle / div;
+  const busySlots = busy / div;
   const total = idleSlots + busySlots;
   return {
     t,
@@ -511,6 +541,7 @@ function foldHour(t: string, rows: readonly Omit<HourlyRow, "job_type" | "hour">
     waitP90S: p90,
     queuedMinutes: qm,
     idleMinutes: im,
+    coveredMinutes: bucketMinutes,
   };
 }
 
@@ -592,7 +623,9 @@ export function capacitySummary(
           wait_p90_s: m.waitP90S,
         };
       });
-      points.push(foldHour(new Date(h).toISOString(), rows, host ? hostSlotMinutes(db, host, a, b) : undefined));
+      // The very first bucket is covered only from the first sample, not from the hour's start.
+      const covA = first ? Math.max(a, Date.parse(first)) : a;
+      points.push(foldHour(new Date(h).toISOString(), rows, Math.max(0, b - covA) / 60_000, host ? hostSlotMinutes(db, host, a, b) : undefined));
     }
   } else {
     const rows = db.all<HourlyRow>(
@@ -604,10 +637,11 @@ export function capacitySummary(
     for (const [t, rs] of byHour) {
       const h = Date.parse(t);
       const hostMin = host && h >= toMs - RAW_RETENTION_MS ? hostSlotMinutes(db, host, h, h + HOUR_MS) : undefined;
-      points.push(foldHour(t, rs, hostMin));
+      points.push(foldHour(t, rs, Math.max(0, Math.min(h + HOUR_MS, toMs) - Math.max(h, fromMs)) / 60_000, hostMin));
     }
   }
-  const totalMin = points.length ? (toMs - Math.max(fromMs, Date.parse(points[0].t))) / 60_000 : 0;
+  // The denominator is the time actually covered by buckets, matching the numerators' bounds.
+  const totalMin = points.reduce((n, p) => n + p.coveredMinutes, 0);
   const sum = (f: (p: (typeof points)[number]) => number) => points.reduce((s, p) => s + f(p), 0);
   const pct = (v: number) => (totalMin > 0 ? round2(Math.min(100, (v / totalMin) * 100)) : null);
   const waits = activationWaits(db, jobType, new Date(fromMs).toISOString(), new Date(toMs).toISOString());
@@ -627,6 +661,6 @@ export function capacitySummary(
       waitP90S: waits.length ? percentile(waits, 90) : Math.max(0, ...points.map((p) => p.waitP90S ?? 0)) || null,
       deepestQueue: Math.max(0, ...points.map((p) => p.maxQueued)),
     },
-    series: points.map(({ queuedMinutes: _q, idleMinutes: _i, ...p }) => p),
+    series: points.map(({ queuedMinutes: _q, idleMinutes: _i, coveredMinutes: _c, ...p }) => p),
   };
 }

@@ -16,6 +16,7 @@ import {
   agentJobAttempts,
   deliveryNodeActivationJobType,
   pruneAgentActivationLedger,
+  recordAgentJobAttempt,
   recordAgentJobObservation,
 } from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
@@ -4027,6 +4028,7 @@ export async function pollAgentActivationsImpl(
   let from = 0;
   // Issue #1262: the open agent jobs this sweep sees also feed the capacity sampler (no extra call).
   const seen: CapacityJob[] = [];
+  const liveJobKeys: string[] = [];
   let complete = false;
   for (let guard = 0; guard < 1000; guard++) {
     let items: JobSearchItem[] = [];
@@ -4054,17 +4056,19 @@ export async function pollAgentActivationsImpl(
     for (const j of items) {
       const key = agentActivationLedgerKey(j);
       const pik = j.processInstanceKey ?? "";
-      if (key == null || pik.length === 0) continue;
+      // Capacity (issue #1262) covers EVERY agent job, not only SLA-ledgered ones: a non-SLA agent
+      // job (e.g. `senior:plan`) skips the SLA ledger but still records its attempt and is sampled.
+      if (pik.length === 0 || (key == null && !isAgentJobType(j.type ?? ""))) continue;
       const worker = typeof j.worker === "string" && j.worker.length > 0 ? j.worker : null;
       const jobKey = typeof j.jobKey === "string" && j.jobKey.length > 0 ? j.jobKey : null;
+      if (jobKey) liveJobKeys.push(jobKey);
       try {
-        await recordAgentJobObservation(data, {
-          processInstanceKey: pik,
-          jobType: key,
-          worker,
-          jobKey,
-          now: now(), // per-observation, never a pass-start stamp
-        });
+        const stamp = now(); // per-observation, never a pass-start stamp
+        if (key != null) {
+          await recordAgentJobObservation(data, { processInstanceKey: pik, jobType: key, worker, jobKey, now: stamp });
+        } else if (jobKey) {
+          await recordAgentJobAttempt(data, { processInstanceKey: pik, jobType: j.type ?? "", worker, jobKey, now: stamp });
+        }
         const attempt = jobKey ? await agentJobAttempts(data).get(jobKey) : undefined;
         seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null });
       } catch (err) {
@@ -4078,14 +4082,19 @@ export async function pollAgentActivationsImpl(
     from += items.length;
   }
   // Only a COMPLETE sweep is a true picture of the queue; a partial one would record a false drop.
-  if (complete) sampleCapacity(data, seen, Date.now());
+  if (complete) sampleCapacity(data, seen, Date.now(), liveJobKeys);
 }
 
 let lastCapacityRollupHour = -1;
 
 /** Issue #1262: write the change-only capacity sample for this pass and, once per hour, fold complete
  * hours into `capacity_hourly` and prune the raw samples and the activation ledger. Best-effort. */
-export function sampleCapacity(data: DataLayer, jobs: readonly CapacityJob[], nowMs: number): void {
+export function sampleCapacity(
+  data: DataLayer,
+  jobs: readonly CapacityJob[],
+  nowMs: number,
+  liveJobKeys: readonly string[] = [],
+): void {
   const db = typeof data.source === "function" ? data.source()?.db : undefined;
   if (!db) return;
   try {
@@ -4105,7 +4114,7 @@ export function sampleCapacity(data: DataLayer, jobs: readonly CapacityJob[], no
     if (hour !== lastCapacityRollupHour) {
       lastCapacityRollupHour = hour;
       rollupCapacity(db, nowMs);
-      pruneAgentActivationLedger(db, nowMs);
+      pruneAgentActivationLedger(db, nowMs, liveJobKeys);
     }
   } catch (err) {
     console.error(`[poller] capacity sample: ${err instanceof Error ? err.message : String(err)}`);

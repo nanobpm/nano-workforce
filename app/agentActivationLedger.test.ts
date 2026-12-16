@@ -164,3 +164,18 @@ test("pruning deletes ledger rows unchanged for 30 days and keeps recent ones", 
   assert((await getAgentJobActivation(data, "NEW", "senior:feature")) !== undefined);
   assertEquals((await agentJobAttempts(data).find({})).map((a) => a.job_key), ["N1"]);
 });
+
+test("pruning keeps a still-open job's rows even when unchanged for 30 days", async () => {
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
+  const now = Date.parse("2026-12-16T00:00:00.000Z");
+  const old = new Date(now - 31 * 86_400_000).toISOString();
+  await recordAgentJobObservation(data, { processInstanceKey: "LIVE", jobType: "senior:feature", worker: null, jobKey: "L1", now: old });
+  const sqlite = {
+    run: (sql: string, params: unknown[] = []) => {
+      const r = db.prepare(sql).run(...(params as string[]));
+      return { changes: Number(r.changes), lastInsertRowid: r.lastInsertRowid };
+    },
+  };
+  assertEquals(pruneAgentActivationLedger(sqlite as never, now, ["L1"]), 0);
+  assert((await getAgentJobActivation(data, "LIVE", "senior:feature")) !== undefined);
+});
