@@ -1301,20 +1301,7 @@ async function submitPrCritical(
     //     could force a merge the operator never approved. (A review-only loop that already CONVERGED
     //     is terminal, so it never reaches this branch — it reopens below with the fresh run's intent.)
     {
-      const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
-      try {
-        const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "", SUBMIT_META_TIMEOUT_MS);
-        if (meta) for (const k of parseDependsOn(meta.body)) depKeys.add(k);
-      } catch (err) {
-        console.warn(`[submit] ${parsed.prKey} adopt meta fetch: ${err}`);
-      }
-      await unionDependencies(data, parsed.prKey, [...depKeys]);
-      if (
-        rootRequestKey != null &&
-        (existing.root_request_key == null || existing.root_request_key === parsed.prKey)
-      ) {
-        await table.update(parsed.prKey, { root_request_key: rootRequestKey });
-      }
+      const reconcileMergeIntent = async () => {
       // Merge stage (issue #1140): a loop that already converged is owned by its merge-loop instance
       // (`startMerge` re-pointed `process_key` and stamped `merge_requested = 1`). The merge-loop reads
       // no merge-intent variable, so the narrowing below never reached it — `--autoMerge=false`
@@ -1388,6 +1375,29 @@ async function submitPrCritical(
       if (!settled && !mergeIntent) {
         throw new Error(`[submit] ${parsed.prKey}: could not apply autoMerge=false to the adopted run (ownership kept changing); retry`);
       }
+      };
+      // A WITHDRAWAL lands before any lock wait or network read below (PR #1314 review):
+      // `unionDependencies` takes the PR's dependency lock, which the land-time `pr.merge` worker holds
+      // through landing, so a hold applied after it would only arrive once the worker had already
+      // re-read `merge_requested = 1` and merged. A RELEASE stays after the dependency union, so the
+      // restored intent never races ahead of a newly recorded prerequisite.
+      const withdrawing = !mergeIntent;
+      if (withdrawing) await reconcileMergeIntent();
+      const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
+      try {
+        const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "", SUBMIT_META_TIMEOUT_MS);
+        if (meta) for (const k of parseDependsOn(meta.body)) depKeys.add(k);
+      } catch (err) {
+        console.warn(`[submit] ${parsed.prKey} adopt meta fetch: ${err}`);
+      }
+      await unionDependencies(data, parsed.prKey, [...depKeys]);
+      if (
+        rootRequestKey != null &&
+        (existing.root_request_key == null || existing.root_request_key === parsed.prKey)
+      ) {
+        await table.update(parsed.prKey, { root_request_key: rootRequestKey });
+      }
+      if (!withdrawing) await reconcileMergeIntent();
     }
     return { prKey: parsed.prKey, alreadyRunning: true };
   }
