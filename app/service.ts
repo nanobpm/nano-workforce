@@ -106,6 +106,7 @@ import {
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
+import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
   admitPlan,
   capabilityGates,
@@ -123,6 +124,8 @@ import {
   defaultOverlapIo,
   detectPrOverlaps,
   isOverlapEdgeMoot,
+  type OverlapRelation,
+  overlapEdgeAction,
   overlapEdgesClosingCycle,
   type PrOverlap,
   queueEntryLiveness,
@@ -844,6 +847,119 @@ export async function addOverlapDependency(
     },
     [depKey],
   );
+}
+
+/** Seams for {@link reconcileOverlapLeaders} (tests). */
+export interface OverlapReconcileIo {
+  policy?: (repo: string) => Promise<OverlapPolicy>;
+  /** When the leader's open escalation was raised (oldest open PR user task), or null. */
+  escalatedSince?: (prKey: string) => Promise<string | null>;
+  nowMs?: () => number;
+  refreshBodies?: (keys: string[]) => Promise<void>;
+}
+
+/** Re-evaluate `prKey`'s AUTOMATIC overlap edges while it waits in the merge stage (issue #1279):
+ * the leader is no longer frozen at enrolment. Per edge `prKey -> leader` ({@link overlapEdgeAction}):
+ *   • flip — `prKey` reached the merge stage first: the edge is reversed (`leader -> prKey`) unless
+ *     that would close a cycle with the current graph plus the lane orderings, and the recorded
+ *     overlap direction follows;
+ *   • release — the head-of-line cap: the edge is dropped and the pair is recorded `released`.
+ * Runs on every poller pass over a `waiting_deps` PR, so a status change of either PR is picked up
+ * on the next pass. Best-effort: any failure is logged and the edge stays as it was. Returns the
+ * actions taken (for logs/tests). */
+export async function reconcileOverlapLeaders(
+  data: DataLayer,
+  prKey: string,
+  token: string,
+  io: OverlapReconcileIo = {},
+): Promise<{ leader: string; action: "flip" | "release" }[]> {
+  const done: { leader: string; action: "flip" | "release" }[] = [];
+  const edges = (await deps(data).find({ pr_key: prKey })).filter((d) => d.source === "overlap");
+  if (edges.length === 0) return done;
+  const self = await prsTracking(data).get(prKey);
+  if (!self) return done;
+  const parsed = parsePr(prKey);
+  const policy = parsed
+    ? await (io.policy ?? (async (repo: string) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY))(
+        parsed.repo,
+      ).catch(() => DEFAULT_OVERLAP_POLICY)
+    : DEFAULT_OVERLAP_POLICY;
+  const nowMs = (io.nowMs ?? Date.now)();
+  const lane = await laneEdgesBestEffort(data, prKey);
+  for (const d of edges) {
+    const leaderKey = d.depends_on_key;
+    if (isEnrolling(leaderKey)) continue;
+    const leader = await prsTracking(data).get(leaderKey);
+    if (!leader || leader.status === "merged" || TERMINAL_STATUSES.includes(leader.derived_status)) continue;
+    const escalatedSince =
+      leader.status === "escalated" ? await (io.escalatedSince ?? ((k: string) => oldestOpenEscalation(data, k)))(leaderKey) : null;
+    const leaderState = { status: leader.status, round: leader.current_round, escalatedSince };
+    try {
+      const action = await withRewriteLocks(
+        prKey,
+        (held) =>
+          data.open().tx(async (q): Promise<"keep" | "flip" | "release"> => {
+            const all = await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`);
+            const live = all.find((e) => e.pr_key === prKey && e.depends_on_key === leaderKey && e.source === "overlap");
+            if (!live) return "keep";
+            const rest = [...all.filter((e) => e !== live), ...lane];
+            const canFlip = !wouldCloseCycle(rest, leaderKey, prKey);
+            const act = overlapEdgeAction({ status: self.status }, leaderState, policy, nowMs, canFlip);
+            if (act === "keep") return act;
+            if (act === "flip" && !held.has(leaderKey)) throw new NeedDependencyLocks([leaderKey]);
+            await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [
+              prKey,
+              leaderKey,
+            ]);
+            if (act === "flip") {
+              await q.exec(
+                `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, 'overlap')
+                 ON CONFLICT ("pr_key", "depends_on_key") DO NOTHING`,
+                [leaderKey, prKey, now()],
+              );
+              await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'leads' WHERE "pr_key" = ? AND "other_key" = ?`, [prKey, leaderKey]);
+              await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'waits-on' WHERE "pr_key" = ? AND "other_key" = ?`, [leaderKey, prKey]);
+            } else {
+              await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'released' WHERE ("pr_key" = ? AND "other_key" = ?) OR ("pr_key" = ? AND "other_key" = ?)`, [
+                prKey,
+                leaderKey,
+                leaderKey,
+                prKey,
+              ]);
+            }
+            return act;
+          }),
+        [leaderKey],
+      );
+      if (action === "keep") continue;
+      done.push({ leader: leaderKey, action });
+      console.log(
+        action === "flip"
+          ? `[overlap] ${prKey} is ready before ${leaderKey} (${leader.status}): order flipped, ${leaderKey} now waits on ${prKey}`
+          : `[overlap] ${prKey} released from ${leaderKey} (${leader.status}, round ${leader.current_round}): head-of-line cap`,
+      );
+    } catch (err) {
+      console.warn(`[overlap] ${prKey} -> ${leaderKey} reconcile: ${err}`);
+    }
+  }
+  if (done.length > 0) {
+    const keys = [prKey, ...done.map((x) => x.leader)];
+    await (io.refreshBodies ?? ((k: string[]) => refreshOverlapBodies(data, k, token)))(keys).catch((err) =>
+      console.warn(`[overlap] ${prKey} body refresh: ${err}`),
+    );
+  }
+  return done;
+}
+
+/** When `prKey`'s currently open escalation was raised (its oldest open PR user task), or null. */
+async function oldestOpenEscalation(data: DataLayer, prKey: string): Promise<string | null> {
+  try {
+    const tasks = await userTasks(data).find({ subject_type: "pr", subject_key: prKey });
+    const ts = tasks.map((t) => String(t.created_at ?? "")).filter((x) => x !== "").sort();
+    return ts[0] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Serialise every mutation of a repo's dependency GRAPH (explicit writers and automatic overlap
@@ -1937,7 +2053,16 @@ export interface ActivePr {
   waitReason: string | null;
   /** Other in-flight PRs that change the same files (issue #1134). `waits-on`: this PR merges after
    * that one; `leads`: that one waits on this PR. */
-  overlaps: { prKey: string; relation: "waits-on" | "leads"; files: string[] }[];
+  overlaps: {
+    prKey: string;
+    relation: OverlapRelation;
+    files: string[];
+    /** The other PR's status and round (#1279), when tracked. */
+    otherStatus: string | null;
+    otherRound: number | null;
+    /** `waits-on` only: since when this PR has waited in `waiting_deps`. */
+    waitingSince: string | null;
+  }[];
 }
 
 /** Every tracked PR not in a terminal state (converged/abandoned), newest-updated first. Backs
@@ -2087,7 +2212,14 @@ export async function projectPrRows(
       incident,
       terminationReason: p.termination_reason ?? null,
       waitReason: waitReasonByPr.get(p.pr_key) ?? null,
-      overlaps: (overlapsByPr.get(p.pr_key) ?? []).map((o) => ({ prKey: o.other, relation: o.relation, files: o.files })),
+      overlaps: (overlapsByPr.get(p.pr_key) ?? []).map((o) => ({
+        prKey: o.other,
+        relation: o.relation,
+        files: o.files,
+        otherStatus: o.otherState?.status ?? null,
+        otherRound: o.otherState?.round ?? null,
+        waitingSince: o.waitingSince ?? null,
+      })),
     };
   });
 }
@@ -3608,6 +3740,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       };
       if (!(await depsWaitOpen())) continue;
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
+      // Readiness-first leaders + head-of-line cap (issue #1279): re-evaluate this PR's automatic
+      // overlap edges now that it is ready, before the dependency check below reads them.
+      await reconcileOverlapLeaders(data, prKey, token).catch((err) => console.warn(`[overlap] ${prKey}: ${err}`));
       // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
       const cleared = await withDependencyLock(prKey, async () => {

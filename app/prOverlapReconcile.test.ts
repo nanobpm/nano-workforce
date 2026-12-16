@@ -1,0 +1,301 @@
+// Issue #1279: readiness-first overlap leaders, real-collision check, ignored globs, head-of-line cap.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { DataLayer } from "@nanobpm/urban";
+import { assert, assertEquals } from "#test-assert";
+import { parseMergeProtocol } from "./mergeProtocol.ts";
+import { mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
+import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
+import {
+  detectPrOverlaps,
+  type OverlapIo,
+  overlapEdgeAction,
+  planOverlaps,
+  readOverlapsByPr,
+  renderOverlapSection,
+  significantFiles,
+} from "./prOverlap.ts";
+import { reconcileOverlapLeaders } from "./service.ts";
+
+const policy = DEFAULT_OVERLAP_POLICY;
+const NOW = Date.parse("2026-12-16T05:00:00Z");
+
+// ── pure rules ──────────────────────────────────────────────────────────────────────────────────
+
+test("readiness wins: the edge flips when the follower reaches the merge stage before its leader", () => {
+  assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: "waiting_review", round: 2 }, policy, NOW), "flip");
+  assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: "converging", round: 1 }, policy, NOW), "flip");
+  // A follower still in review does not flip.
+  assertEquals(overlapEdgeAction({ status: "waiting_review" }, { status: "converging", round: 1 }, policy, NOW), "keep");
+  // A leader that is in the merge stage itself keeps the lead (no ping-pong between two ready PRs).
+  for (const s of ["waiting_deps", "waiting_merge", "waiting_lane", "queued", "merging"])
+    assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 9 }, policy, NOW), "keep");
+});
+
+test("head-of-line cap: release after N rounds or M minutes of escalation when the flip is refused", () => {
+  const f = { status: "waiting_deps" };
+  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 4 }, policy, NOW, false), "keep");
+  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 5 }, policy, NOW, false), "release");
+  const esc = (min: number) => new Date(NOW - min * 60_000).toISOString();
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(10) }, policy, NOW, false), "keep");
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(31) }, policy, NOW, false), "release");
+  // Per-repo settings.
+  const custom = { maxLeaderRounds: 1, maxLeaderEscalatedMinutes: 5 };
+  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 2 }, custom, NOW, false), "release");
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(6) }, custom, NOW, false), "release");
+});
+
+test("ignored globs: tests, Markdown and docs never count; custom globs replace the defaults", () => {
+  assertEquals(
+    significantFiles(["src/a.ts", "tests/scenarios/deploy/deploy-local.md", "docs/api.html", "src/a.test.ts", "README.md", "package-lock.json"]),
+    ["src/a.ts"],
+  );
+  assertEquals(significantFiles(["src/a.ts", "tests/x.ts", "gen/out.ts"], ["gen/**"]), ["src/a.ts", "tests/x.ts"]);
+  // Lockfiles stay ignored even under custom globs.
+  assertEquals(significantFiles(["yarn.lock", "src/a.ts"], []), ["src/a.ts"]);
+  assert(globToRegExp("**/*.md").test("a/b/c.md"));
+  assert(globToRegExp("**/*.md").test("c.md"));
+  assert(!globToRegExp("src/*.ts").test("src/a/b.ts"));
+});
+
+test("per-repo overlap policy parses from the merge-protocol descriptor, defaulting invalid fields", () => {
+  const p = parseMergeProtocol({ overlap: { ignore: ["gen/**"], maxLeaderRounds: 2, maxLeaderEscalatedMinutes: "x" } });
+  assertEquals(p.overlap, { ignore: ["gen/**"], maxLeaderRounds: 2, maxLeaderEscalatedMinutes: 30 });
+  assertEquals(parseMergeProtocol({}).overlap, undefined);
+  assertEquals(parseOverlapPolicy(null), DEFAULT_OVERLAP_POLICY);
+});
+
+const A = { prKey: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", createdAt: "2026-11-30T00:00:00Z" };
+const B = { prKey: "o/r#2", repo: "o/r", number: 2, status: "converging", createdAt: "2026-11-30T01:00:00Z" };
+
+test("real-collision check: no edge when the heads merge cleanly (informational), an edge when they conflict", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  const clean = planOverlaps(B, [A], files, new Set(), () => false, { cleanPairs: new Set(["o/r#1|o/r#2"]) });
+  assertEquals(clean.map((o) => o.relation), ["informational", "informational"]);
+  const conflict = planOverlaps(B, [A], files, new Set(), () => false, { cleanPairs: new Set() });
+  assertEquals(conflict.map((o) => `${o.prKey}:${o.relation}`), ["o/r#2:waits-on", "o/r#1:leads"]);
+});
+
+function detectIo(clean: boolean | null, added: string[], informational: string[]): OverlapIo {
+  return {
+    fetchFiles: async () => ["src/profiles.ts"],
+    fetchBody: async () => null,
+    updateBody: async () => {},
+    addDependency: async (p, d) => {
+      added.push(`${p}->${d}`);
+      return true;
+    },
+    mergesCleanly: async () => clean,
+    recordInformational: async (rows) => {
+      informational.push(...rows.map((r) => `${r.prKey}~${r.other}`));
+    },
+  };
+}
+
+test("detectPrOverlaps: clean merge-tree → informational only; conflict or unknown → today's edge", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  for (const [verdict, edge] of [
+    [true, false],
+    [false, true],
+    [null, true],
+  ] as const) {
+    const added: string[] = [];
+    const info: string[] = [];
+    await detectPrOverlaps(data, B, [A], new Set(), "", detectIo(verdict, added, info));
+    assertEquals(added.length > 0, edge, `verdict ${verdict}`);
+    assertEquals(info.length > 0, !edge, `verdict ${verdict}`);
+  }
+});
+
+test("the 2026-11-30 case (overlapping source files with conflicting designs) still serialises", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const added: string[] = [];
+  await detectPrOverlaps(data, B, [A], new Set(), "", detectIo(false, added, []));
+  assertEquals(added, ["o/r#2->o/r#1"]);
+});
+
+test("mergeTreeClean: git merge-tree reports a clean merge and a conflict", async () => {
+  assertEquals(mergeTreeVerdict(0), true);
+  assertEquals(mergeTreeVerdict(1), false);
+  assertEquals(mergeTreeVerdict(128), null);
+  const dir = mkdtempSync(join(tmpdir(), "nwf-mt-"));
+  const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir });
+  try {
+    g("init", "-q", "-b", "main");
+    writeFileSync(join(dir, "f.txt"), "a\nb\nc\n");
+    g("add", ".");
+    g("commit", "-qm", "base");
+    g("checkout", "-qb", "x");
+    writeFileSync(join(dir, "f.txt"), "A\nb\nc\n");
+    g("commit", "-qam", "x");
+    g("checkout", "-q", "main");
+    g("checkout", "-qb", "y");
+    writeFileSync(join(dir, "f.txt"), "a\nb\nC\n");
+    g("commit", "-qam", "y");
+    g("checkout", "-q", "main");
+    g("checkout", "-qb", "z");
+    writeFileSync(join(dir, "f.txt"), "Z\nb\nc\n");
+    g("commit", "-qam", "z");
+    // Awaited before cleanup: removing the repo while git still runs would read as "unknown".
+    assertEquals(await Promise.all([mergeTreeClean(dir, "x", "y"), mergeTreeClean(dir, "x", "z"), mergeTreeClean(dir, "x", "nope")]), [true, false, null]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── reconcile against real SQLite ──────────────────────────────────────────────────────────────
+
+function realDb(prs: [string, string, number][]) {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE pr_dependencies (pr_key TEXT NOT NULL, depends_on_key TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY (pr_key, depends_on_key))`);
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT)`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
+  const q = {
+    async exec(sql: string, params: unknown[] = []) {
+      db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
+    async query(sql: string, params: unknown[] = []) {
+      return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
+  };
+  const data = {
+    open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }),
+    table: (name: string) => ({
+      all: () => q.query(`SELECT * FROM "${name}"`),
+      find: (where: Record<string, unknown>) => {
+        const cols = Object.keys(where);
+        const sql = `SELECT * FROM "${name}"${cols.length ? ` WHERE ${cols.map((c) => `"${c}" = ?`).join(" AND ")}` : ""}`;
+        return q.query(sql, Object.values(where));
+      },
+      get: async (key: string) => (await q.query(`SELECT * FROM "${name}" WHERE "pr_key" = ?`, [key]))[0],
+    }),
+  } as unknown as DataLayer;
+  const edge = (from: string, to: string) => {
+    db.prepare(`INSERT INTO pr_dependencies VALUES (?, ?, 't', 'overlap')`).run(from, to);
+    db.prepare(`INSERT INTO pr_overlaps VALUES (?, ?, 'waits-on', '["src/x.ts"]', 't'), (?, ?, 'leads', '["src/x.ts"]', 't')`).run(from, to, to, from);
+  };
+  const edges = () =>
+    (db.prepare(`SELECT pr_key || '->' || depends_on_key AS e FROM pr_dependencies ORDER BY 1`).all() as { e: string }[]).map((r) => r.e);
+  return { data, db, edge, edges };
+}
+
+const io = { policy: async () => DEFAULT_OVERLAP_POLICY, refreshBodies: async () => {}, nowMs: () => NOW };
+
+test("reconcile flips the edge when the follower is ready first, and the recorded direction follows", async () => {
+  const { data, db, edge, edges } = realDb([
+    ["o/r#1", "waiting_review", 2],
+    ["o/r#2", "waiting_deps", 5],
+  ]);
+  edge("o/r#2", "o/r#1");
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), [{ leader: "o/r#1", action: "flip" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2"]);
+  const view = await readOverlapsByPr(data);
+  assertEquals(view.get("o/r#1")?.[0].relation, "waits-on");
+  assertEquals(view.get("o/r#2")?.[0].relation, "leads");
+  assertEquals(view.get("o/r#2")?.[0].otherState, { status: "waiting_review", round: 2 });
+  // Idempotent: the follower is now the leader and has no edge left to reconcile.
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), []);
+  db.close();
+});
+
+test("no cycles after a flip: a flip that would close a cycle is refused (and the cap releases instead)", async () => {
+  const { data, db, edge, edges } = realDb([
+    ["o/r#1", "waiting_review", 7],
+    ["o/r#2", "waiting_deps", 1],
+    ["o/r#3", "waiting_review", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  // #2 also (explicitly, transitively) waits on #1 via #3, so #1 -> #2 would close a cycle.
+  db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#2','o/r#3','t',NULL), ('o/r#3','o/r#1','t',NULL)`);
+  // Leader round 7 > 4: released, never flipped into a cycle.
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), [{ leader: "o/r#1", action: "release" }]);
+  assertEquals(edges(), ["o/r#2->o/r#3", "o/r#3->o/r#1"]);
+  assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].relation, "released");
+  db.close();
+});
+
+test("a cycle-refused flip with a young leader keeps the edge", async () => {
+  const { data, db, edge, edges } = realDb([
+    ["o/r#1", "waiting_review", 2],
+    ["o/r#2", "waiting_deps", 1],
+    ["o/r#3", "waiting_review", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#2','o/r#3','t',NULL), ('o/r#3','o/r#1','t',NULL)`);
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), []);
+  assert(edges().includes("o/r#2->o/r#1"));
+  db.close();
+});
+
+test("an explicit dependency is never flipped or released", async () => {
+  const { data, db, edges } = realDb([
+    ["o/r#1", "escalated", 9],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#2','o/r#1','t',NULL)`);
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), []);
+  assertEquals(edges(), ["o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("replay of camunda/c8ctl 2026-12-16: the shared test scenario adds no edge, and #1345 is released from #1341", async () => {
+  const k = (n: number) => `camunda/c8ctl#${n}`;
+  // Enrolment with today's defaults: a scenario Markdown shared by #1341 and #1345 no longer serialises.
+  const files = new Map([
+    [k(1341), ["src/profiles.ts", "tests/scenarios/deploy/deploy-local.md"]],
+    [k(1345), ["src/cluster-errors.ts", "tests/scenarios/deploy/deploy-local.md"]],
+  ]);
+  const c = (n: number, status: string) => ({ prKey: k(n), status, createdAt: `2026-12-15T0${n % 10}:00:00Z` });
+  assertEquals(planOverlaps(c(1345, "converging"), [c(1341, "waiting_review")], files), []);
+  // The chain as recorded under the old rule: #1345 → #1341, #1352 → #1345, #1364 → #1352 …
+  const { data, db, edge, edges } = realDb([
+    [k(1341), "waiting_review", 2],
+    [k(1345), "waiting_deps", 5],
+    [k(1352), "waiting_deps", 2],
+    [k(1364), "waiting_deps", 1],
+    [k(1366), "waiting_deps", 1],
+    [k(1368), "waiting_deps", 1],
+  ]);
+  edge(k(1345), k(1341));
+  edge(k(1352), k(1345));
+  edge(k(1364), k(1352));
+  edge(k(1366), k(1364));
+  edge(k(1368), k(1366));
+  // The poller visits every waiting_deps PR; the followers of a merge-stage leader keep waiting.
+  for (const n of [1345, 1352, 1364, 1366, 1368]) await reconcileOverlapLeaders(data, k(n), "", io);
+  const after = edges();
+  assert(!after.includes(`${k(1345)}->${k(1341)}`), "#1345 released from #1341");
+  assert(after.includes(`${k(1341)}->${k(1345)}`), "#1341 now follows #1345");
+  // #1345 now has no prerequisite: the chain behind it drains as each head lands.
+  assertEquals(after.filter((e) => e.startsWith(`${k(1345)}->`)), []);
+  assert(after.includes(`${k(1352)}->${k(1345)}`));
+  db.close();
+});
+
+test("PR body and status say why a PR waits: leader, its status and round, waiting since", () => {
+  const body = renderOverlapSection("", [
+    {
+      prKey: "o/r#2",
+      other: "o/r#1",
+      relation: "waits-on",
+      files: ["src/x.ts"],
+      otherState: { status: "waiting_review", round: 3 },
+      waitingSince: "2026-12-16T01:00:00Z",
+    },
+    { prKey: "o/r#2", other: "o/r#3", relation: "informational", files: ["src/y.ts"] },
+  ]);
+  assert(body.includes("(waiting_review, round 3)"));
+  assert(body.includes("Waiting since 2026-12-16T01:00:00Z"));
+  assert(body.includes("merge cleanly together"));
+});
