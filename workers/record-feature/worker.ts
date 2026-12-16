@@ -30,9 +30,10 @@
 // draft one from the branch) and continues to the converge path; only a run with NO commit to
 // deliver parks for a human.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim } from "../../app/deliveryPrecheck.ts";
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
-import { compareCommits, createPullRequest, fetchBranchHead, fetchIssueState, listPrsForHead } from "../../app/github.ts";
+import { compareCommits, createPullRequest, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead } from "../../app/github.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
@@ -119,12 +120,28 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // that leaves the issue unowned and deadlocks every run gated on it closing. Reroute to the
   // `feature-blocked` operator escalation unless GitHub confirms the issue is closed (fail closed).
   let ownershipQuestion: string | undefined;
+  let deliveredLabel: string | undefined;
   if (status === "skipped" && job.variables.claimIssue === true) {
     const row = await featureRuns(app.data).get(featureKey);
     if (row?.repo && row.issue_number) {
       const issueState = await fetchIssueState(row.repo, row.issue_number, process.env.GITHUB_TOKEN ?? "");
       const res = resolveSkippedFeature({ issueKey: featureKey, issueState, summary });
-      if (res.status === "blocked") {
+      // Issue #1254: an agent that skipped because the scope is ALREADY delivered and linked the merged
+      // PR gets its claim VERIFIED (PR merged + touches this issue); a verified claim closes the issue
+      // with that evidence instead of escalating. Only an unverifiable claim still escalates.
+      if (res.status === "blocked" && issueState === "open" && summary) {
+        const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
+        const verified = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
+        if (verified) {
+          try {
+            await settleIssueWithEvidence(rest, row.repo, row.issue_number, "already-delivered", verified.evidence, true, verified.reopenedAt);
+            deliveredLabel = ALREADY_DELIVERED_LABEL;
+          } catch (e) {
+            app.log.warn("record-feature: closing a verified-delivered issue failed", { featureKey, error: String(e) });
+          }
+        }
+      }
+      if (res.status === "blocked" && deliveredLabel === undefined) {
         status = "blocked";
         ownershipQuestion = res.question;
       }
@@ -151,6 +168,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     status: rowStatus,
     pr_key: prKey,
     outcome: summary ?? null,
+    ...(deliveredLabel ? { delivery_label: deliveredLabel } : {}),
     updated_at: ts,
   });
   app.log.info("record-feature", { featureKey, featureStatus, rowStatus, prKey });

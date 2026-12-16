@@ -22,6 +22,7 @@ import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBo
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { deriveExclusions } from "./mergeExclusion.ts";
+import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { mergifyQueueState } from "./mergifyEnqueue.ts";
 import { parsePr } from "./prParse.ts";
 
@@ -508,24 +509,35 @@ export async function refreshOverlapBodies(
   deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
 ): Promise<void> {
   const touched = new Set(keys);
-  if (touched.size === 0) return;
-  let all: Map<string, PrOverlap[]>;
-  try {
-    all = await readOverlapsByPr(data);
-  } catch (err) {
-    console.warn(`[overlap] body refresh: ${err}`);
-    return;
-  }
   for (const key of touched) {
     const p = parsePr(key);
     if (!p) continue;
-    try {
-      const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
-      if (body === null) continue;
-      const next = renderOverlapSection(body, all.get(key) ?? []);
-      if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
-    } catch (err) {
-      console.warn(`[overlap] ${key} body: ${err}`);
-    }
+    // Serialise each PR's read-projection → fetch → update sequence (issue #1232): a refresh that
+    // snapshotted the projection before a later declaration corrected it must not overwrite the
+    // corrected body. The projection is read only AFTER acquiring the per-PR lock, so the last
+    // writer always renders the latest committed projection.
+    await withMergePolicyLock(overlapBodyLockKey(key), async () => {
+      let all: Map<string, PrOverlap[]>;
+      try {
+        all = await readOverlapsByPr(data);
+      } catch (err) {
+        console.warn(`[overlap] body refresh: ${err}`);
+        return;
+      }
+      try {
+        const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
+        if (body === null) return;
+        const next = renderOverlapSection(body, all.get(key) ?? []);
+        if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
+      } catch (err) {
+        console.warn(`[overlap] ${key} body: ${err}`);
+      }
+    });
   }
+}
+
+/** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the
+ * `overlap:<repo>` detection key and the `deps:<pr>` key so it never nests with either. */
+export function overlapBodyLockKey(prKey: string): string {
+  return `overlap-body:${prKey}`;
 }

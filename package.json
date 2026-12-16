@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-workforce",
-  "version": "0.253.3",
+  "version": "0.255.5",
   "description": "Nano Workforce — an Agent Graph Orchestration application for Agentic SDLC: durable BPMN processes that coordinate a graph of AI agents across the software delivery lifecycle.",
   "type": "module",
   "main": "main.ts",
@@ -61,7 +61,7 @@
     "check:cockpit-browser": "node --experimental-strip-types scripts/build-cockpit-browser.ts --check",
     "dev": "urban dev",
     "pretest": "urban gen",
-    "test": "node --experimental-strip-types --test",
+    "test": "node --experimental-strip-types scripts/run-unit-tests.ts",
     "pree2e": "urban gen",
     "e2e": "node --experimental-strip-types --test \"e2e/**/*.e2e.ts\"",
     "lint": "biome check app operations workers pages components scripts e2e main.ts",

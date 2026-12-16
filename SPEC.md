@@ -1547,6 +1547,22 @@ Proposals it is not confident about go to one batched human review per tick. It 
   `apply` writes the parked labels that still exist on the repo; `skip` records the issues as
   `skipped` so they are not proposed again.
 
+## 13.8 Single-issue delivery precheck (`feature.bpmn`) — issue #1254
+
+Before a claimed single-issue run (`claimIssue`) enters the implement cell, `pr.delivery-precheck`
+(`app/deliveryPrecheck.ts`) reads GitHub cheaply and stops the run when the issue is already
+**closed**, is closed by a **merged PR** (a cross-referencing merged PR carrying a closing keyword for
+it — a `Part of #N` slice does not count), was delivered from the run's own `feat/<task.id>` branch
+that has since been **merged and deleted**, or has become an **epic with sub-issues**. The run then
+completes as `skipped` with `delivery_label` `already delivered` / `superseded by epic`, the host
+posts one evidence comment (closing an open issue on merged-PR evidence; an epic stays open as its
+sub-issues' tracker and is not flagged as unowned), and `gw-delivered` routes straight to End — no
+implement job, no escalation. Every read fails open (dispatch proceeds as before).
+
+When the agent itself reports `skipped` with a merged-PR link (scope already delivered),
+`pr.record-feature` verifies it (PR merged and closing/referencing the issue) and closes the issue
+with that evidence; only an unverifiable claim takes the #1243 operator escalation.
+
 ## 14. Open questions / future
 
 - **Provisioning the existing PR branch** — resolved: the `c8ctl` host-git

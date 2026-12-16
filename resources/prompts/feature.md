@@ -274,7 +274,10 @@ Rules:
   - `blocked` — you could not proceed and are **giving up** (no human can help);
     explain in `summary`. Prefer `escalated` whenever a human answer would unblock
     you.
-  - `skipped` — nothing to do.
+  - `skipped` — nothing to do. If you skip because the scope is **already delivered**, put the
+    merged PR's URL in `summary` (e.g. `already delivered by https://github.com/o/r/pull/123`): the
+    app verifies it (merged, and closes/references this issue) and closes the issue with that
+    evidence instead of escalating. An unverifiable claim is escalated to an operator.
 - `pr` — the PR as `owner/repo#<number>` (or its URL). For `opened` it is the
   ready PR the app enrolls into the review-convergence loop automatically; for
   `escalated` it is the draft PR preserving your work. Omit / null it for

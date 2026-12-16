@@ -42,6 +42,14 @@ test("the HTTP operator skill bootstraps onto the live guide and keeps the guide
   assert(md.includes("convergeOnly"), "active PR loop control documented");
   assert(!/"autoResolveEscalations":true/.test(md), "no engine-only PUT of the durable escalation flag");
   assert(md.includes("only while the run is active"), "idempotency boundary stated");
+  assert(md.includes("localhost fallback needs explicit confirmation"), "localhost-only instance gated");
+  for (const kind of ["| PR (convergence loop) |", "| Feature |", "| Epic (plan fan-out) |", "| Delivery graph |"]) {
+    assert(md.includes(kind), `escalation opt-in table covers ${kind}`);
+  }
+  assert(!md.includes("never narrowed,\n  by a later submit"), "no blanket widen-only claim");
+  assert(md.includes("only batch-admission staging widens it"), "epic widen-only scoped to batch admission");
+  assert(md.includes("PRs its convergence connectors submit"), "delivery connector PR inheritance documented");
+  assert(md.includes("re-admission replaces the flag with the new value"), "feature re-admission narrows the flag");
   assert(md.includes("x-hook-secret"), "covers the shared-secret guard");
   assert(md.includes("$BASE/actions/cancel"), "cancels through the documented /app/api door");
   assert(!md.includes("${BASE%/api}/actions/cancel"), "no stale outside-/app/api cancel route");
@@ -49,4 +57,20 @@ test("the HTTP operator skill bootstraps onto the live guide and keeps the guide
   assert(md.includes('"$BASE/agent/skill"'), "defers routes to the canonical served skill");
   assert(md.includes("/v2/element-instances/<featureProcessKey>/variables"), "changes settings in place");
   assert(!/mcp/i.test(frontmatter(md).description.replace(/no MCP|MCP gateway/gi, "")), "HTTP only");
+});
+
+test("the writing-quality and triaging-issues seed skills ship (issue #659)", () => {
+  assert(dirs.includes("writing-quality") && dirs.includes("triaging-issues"));
+  const wq = readFileSync(join(SKILLS, "writing-quality", "SKILL.md"), "utf8");
+  assert(wq.includes("## AI tells to avoid") && wq.includes("## Plain-English alternatives"));
+  assert(/PR description/.test(frontmatter(wq).description), "routes on PR descriptions");
+  const tr = readFileSync(join(SKILLS, "triaging-issues", "SKILL.md"), "utf8");
+  assert(tr.includes("Never create or invent a\nlabel"), "never invent labels");
+  assert(tr.includes("gh label list"), "reads the repo's existing label vocabulary");
+  assert(tr.includes("--state closed"), "dedupes against closed issues too");
+  // Every repo-scoped gh command must name its repo, or it acts on the cwd checkout.
+  for (const cmd of tr.match(/gh (?:issue|label) [a-z]+[^`\n]*/g) ?? []) {
+    if (/^gh label create/.test(cmd)) continue; // only mentioned as forbidden
+    assert(/ -R /.test(cmd), `missing -R <owner/repo>: ${cmd}`);
+  }
 });
