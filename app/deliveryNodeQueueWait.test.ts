@@ -9,8 +9,8 @@ import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import { reservedDeliveryFactNames } from "./deliveryGraph.ts";
 import { agentQueueWait } from "./deliveryRunner.ts";
 import { escalationFormId } from "./agentCompletion.ts";
-import { GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryQueueEscalationTwin, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
-import { watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
+import { GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryQueueEscalationTwin, needsLiveDeliveryPrompt, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
+import { watchedJobAttempt, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 const MIG = ["119_agent_job_activations.sql"];
@@ -93,4 +93,32 @@ test("the queue alert twin is a recognised, acknowledge-only escalation; its res
   for (const name of ["queueWait", "agentQueueStarved", "agentQueueReason"]) {
     assertEquals(reservedDeliveryFactNames("agent").includes(name), true, name);
   }
+});
+
+test("a current attempt already leased by a worker is never alerted, even before its activation is ledgered", async () => {
+  const { data } = memDataFor(MIG);
+  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: null, jobKey: "J1", now: "2026-11-22T00:00:00Z" });
+  const r = await deliveryNodeQueueWaitCheck(data, { processInstanceKey: "PI", activationJobType: key, jobType: "senior:feature", queueWait: "PT2H", currentJobKey: "J1", currentWorker: "w9", capacity: { serving: 1, busy: 1 }, now: "2026-11-22T02:00:00Z" });
+  assertEquals(r.starved, false);
+});
+
+test("capacity: a ledger read failure leaves serving unknown even when busy is observed", async () => {
+  const { data } = memDataFor([]);
+  const engine = { searchJobs: async () => [] };
+  assertEquals(await observeAgentTypeCapacity(data, engine, "senior:feature"), { serving: null, busy: 0 });
+});
+
+test("watchedJobAttempt distinguishes found (with lease), confirmed absent, and inconclusive lookups", async () => {
+  const one = { searchJobs: async (f: { state?: string }) => (f.state === "CREATED" ? [{ jobKey: "J1", elementId: "n0_task", worker: "w1" }] : []) };
+  assertEquals(await watchedJobAttempt(one as never, "PI", "n0_task"), { status: "found", jobKey: "J1", worker: "w1" });
+  const none = { searchJobs: async () => [] };
+  assertEquals(await watchedJobAttempt(none as never, "PI", "n0_task"), { status: "absent" });
+  const two = { searchJobs: async (f: { state?: string }) => (f.state === "CREATED" ? [{ jobKey: "J1" }, { jobKey: "J2" }] : []) };
+  assertEquals(await watchedJobAttempt(two as never, "PI", "n0_task"), { status: "inconclusive" });
+  const broken = { searchJobs: async () => { throw new Error("down"); } };
+  assertEquals(await watchedJobAttempt(broken as never, "PI", "n0_task"), { status: "inconclusive" });
+});
+
+test("the live delivery prompt is fetched for a queue-alert twin", () => {
+  assertEquals(needsLiveDeliveryPrompt({}, "delivery-human-task__n0__esc__queue"), true);
 });

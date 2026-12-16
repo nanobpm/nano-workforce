@@ -290,12 +290,16 @@ export async function deliveryNodeQueueWaitCheck(
     jobType: string;
     queueWait: string;
     currentJobKey: string | null;
+    /** The worker the engine reports leasing the current attempt, if any — a lease is proof of a claim
+     * even before the poller records the activation in the ledger. */
+    currentWorker?: string | null;
     capacity: AgentTypeCapacity;
     now?: string;
   },
 ): Promise<{ starved: boolean; reason: string }> {
   const now = input.now ?? new Date().toISOString();
   if (input.currentJobKey === null) return { starved: false, reason: "" };
+  if (typeof input.currentWorker === "string" && input.currentWorker.length > 0) return { starved: false, reason: "" };
   let row: AgentJobActivation | undefined;
   try {
     row = input.processInstanceKey.length > 0
@@ -320,7 +324,8 @@ export async function deliveryNodeQueueWaitCheck(
 
 /** Observe the worker capacity for a job type (issue #1020), best-effort: distinct workers ever seen
  * activating it in the ledger (`serving`; a delivery-node row is keyed `<type>@<el>`) and distinct
- * workers currently leasing a live job of the type (`busy`). Each side degrades to `null` on failure. */
+ * workers currently leasing a live job of the type (`busy`). Each side degrades to `null` on its OWN
+ * read's failure (a ledger failure leaves `serving` unknown even when `busy` was observed). */
 export async function observeAgentTypeCapacity(
   data: DataLayer,
   engine: { searchJobs(filter: { type?: string; state?: string }): Promise<readonly { worker?: string }[]> },
@@ -344,7 +349,9 @@ export async function observeAgentTypeCapacity(
     for (const w of busyWorkers ?? []) workers.add(w);
     serving = workers.size;
   } catch {
-    serving = busyWorkers === null ? null : busyWorkers.size;
+    // Without the ledger the historical serving count is unknown — never report it as `busy.size`
+    // (which would claim "no worker has been observed" when the history just could not be read).
+    serving = null;
   }
   return { serving, busy: busyWorkers === null ? null : busyWorkers.size };
 }

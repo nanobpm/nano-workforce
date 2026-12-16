@@ -47,27 +47,46 @@ export function watchedTaskElement(checkElementId: string): string {
 export const WATCHED_JOB_STATE_TIERS = [["CREATED", "FAILED"], ["ERROR_THROWN"]] as const;
 export const WATCHED_JOB_STATES = WATCHED_JOB_STATE_TIERS.flat();
 
-/** The engine job key of the watched agent task's current attempt: the single job in the highest-priority
- * non-empty tier, or `null` when it cannot be pinned to exactly one job (none, several in that tier, or the
- * search failed) — the check then fails closed. */
-export async function currentWatchedJobKey(
+/** The watched agent task's current attempt, with the lookup's certainty kept explicit (issue #1020):
+ * `found` (exactly one job in the highest-priority non-empty tier, with its leasing worker if any),
+ * `absent` (every tier searched and empty — the job is confirmed gone), or `inconclusive` (the search
+ * failed, ids were blank, or several jobs share the winning tier). */
+export type WatchedJobAttempt =
+  | { status: "found"; jobKey: string; worker: string | null }
+  | { status: "absent" }
+  | { status: "inconclusive" };
+
+export async function watchedJobAttempt(
   engine: Pick<EngineClient, "searchJobs">,
   processInstanceKey: string,
   elementId: string,
-): Promise<string | null> {
-  if (processInstanceKey.length === 0 || elementId.length === 0) return null;
+): Promise<WatchedJobAttempt> {
+  if (processInstanceKey.length === 0 || elementId.length === 0) return { status: "inconclusive" };
   try {
     for (const tier of WATCHED_JOB_STATE_TIERS) {
       const jobs = (await Promise.all(tier.map((state) => engine.searchJobs({ processInstanceKey, elementId, state })))).flat();
       const byKey = new Map(jobs.map((j) => [j.jobKey, j]));
       const live = [...byKey.values()].filter((j) => j.elementId === undefined || j.elementId === elementId);
       if (live.length === 0) continue;
-      return live.length === 1 && live[0].jobKey.length > 0 ? live[0].jobKey : null;
+      if (live.length !== 1 || live[0].jobKey.length === 0) return { status: "inconclusive" };
+      const worker = typeof live[0].worker === "string" && live[0].worker.length > 0 ? live[0].worker : null;
+      return { status: "found", jobKey: live[0].jobKey, worker };
     }
-    return null;
+    return { status: "absent" };
   } catch {
-    return null;
+    return { status: "inconclusive" };
   }
+}
+
+/** The engine job key of the watched agent task's current attempt, or `null` when it cannot be pinned to
+ * exactly one job (absent or inconclusive) — the work-SLA check then fails closed. */
+export async function currentWatchedJobKey(
+  engine: Pick<EngineClient, "searchJobs">,
+  processInstanceKey: string,
+  elementId: string,
+): Promise<string | null> {
+  const attempt = await watchedJobAttempt(engine, processInstanceKey, elementId);
+  return attempt.status === "found" ? attempt.jobKey : null;
 }
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
@@ -79,15 +98,22 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     ? job.variables.watchedElement
     : null;
   const watched = explicit ?? watchedTaskElement(el);
-  const currentJobKey = await currentWatchedJobKey(app.engine, pik, watched);
+  const attempt = await watchedJobAttempt(app.engine, pik, watched);
+  const currentJobKey = attempt.status === "found" ? attempt.jobKey : null;
   const activationJobType = explicit !== null ? jobType : deliveryNodeActivationJobType(jobType, watched);
   const now = new Date(app.now()).toISOString();
   const queueWait = typeof job.variables.queueCheck === "string" ? job.variables.queueCheck : "";
   if (queueWait.length > 0) {
+    // An inconclusive lookup is NOT proof the job is gone: throw so the engine retries this check (with
+    // its retry backoff, an incident once exhausted) instead of silently ending the one-shot queue branch.
+    if (attempt.status === "inconclusive") {
+      throw new Error(`agent-queue-wait-check: could not pin the current attempt of ${watched} in ${pik || "<no instance>"}; retrying`);
+    }
     const capacity = await observeAgentTypeCapacity(app.data, app.engine, jobType);
     const { starved, reason } = await deliveryNodeQueueWaitCheck(app.data, {
       processInstanceKey: pik,
       currentJobKey,
+      currentWorker: attempt.status === "found" ? attempt.worker : null,
       activationJobType,
       jobType,
       queueWait,

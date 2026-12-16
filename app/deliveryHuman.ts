@@ -179,7 +179,7 @@ export function deliveryHumanContextQuestion(
  *  static fallback — the "no actionable information" escalations of instance 171774. A real human
  *  node (or its `__esc` twin) keeps its authored instruction label. */
 export function needsLiveDeliveryPrompt(humanLabels: Record<string, string> | undefined, elementId: string): boolean {
-  if (!/__(esc__wait|esc|contract)$/.test(elementId)) return false;
+  if (!/__(esc__wait|esc__queue|esc|contract)$/.test(elementId)) return false;
   const labels = humanLabels ?? {};
   const base = stripDeliveryEscalationTwinSuffix(elementId);
   return !(labels[elementId] ?? labels[base] ?? "").trim();
