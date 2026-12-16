@@ -709,6 +709,7 @@ test("startFeature: `effective` echoes exactly the seeded variables (issue #1059
     customInstructions: { present: true, length: vars.customInstructions.length },
     baseBranch: vars.baseBranch,
     agentSla: { timeout: vars.agentSlaTimeout, source: vars.agentSlaSource },
+    implementAgentSla: { timeout: vars.implementAgentSlaTimeout, source: vars.implementAgentSlaSource },
   });
   assertEquals(result.effective?.customInstructions.length, 5);
 });
@@ -766,6 +767,16 @@ test("startFeature: no explicit value and no size label ⇒ the global default (
   const { vars } = await startWithLabels(["bug"], null);
   assertEquals(vars.agentSlaTimeout, AGENT_SLA_TIMEOUT);
   assertEquals(vars.agentSlaSource, "default");
+});
+
+test("startFeature: the implement budget is echoed and persisted beside the global one (#1336)", async () => {
+  const { vars, stores, result } = await startWithLabels(["bug"], null);
+  const implement = { timeout: vars.implementAgentSlaTimeout, source: vars.implementAgentSlaSource };
+  assertEquals(result.effective?.agentSla, { timeout: AGENT_SLA_TIMEOUT, source: "default" });
+  assertEquals(result.effective?.implementAgentSla, implement);
+  assertEquals(stores.run_agent_sla.rows[0].timeout, AGENT_SLA_TIMEOUT);
+  assertEquals(stores.run_agent_sla.rows[0].implement_timeout, implement.timeout);
+  assertEquals(stores.run_agent_sla.rows[0].implement_source, implement.source);
 });
 
 test("startFeature: an over-cap agentSlaTimeout is rejected before anything is written (#1160)", async () => {

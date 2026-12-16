@@ -719,7 +719,7 @@ export async function startFeature(
     // that would degrade the agent to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
-  await recordRunAgentSla(data, parsed.planKey, agentSla);
+  await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded });
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
