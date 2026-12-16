@@ -131,10 +131,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       // with that evidence instead of escalating. Only an unverifiable claim still escalates.
       if (res.status === "blocked" && issueState === "open" && summary) {
         const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
-        const evidence = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
-        if (evidence) {
+        const verified = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
+        if (verified) {
           try {
-            await settleIssueWithEvidence(rest, row.repo, row.issue_number, "already-delivered", evidence, true);
+            await settleIssueWithEvidence(rest, row.repo, row.issue_number, "already-delivered", verified.evidence, true, verified.reopenedAt);
             deliveredLabel = ALREADY_DELIVERED_LABEL;
           } catch (e) {
             app.log.warn("record-feature: closing a verified-delivered issue failed", { featureKey, error: String(e) });

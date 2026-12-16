@@ -28,6 +28,18 @@ function fakeRest(routes: Record<string, unknown>): { rest: Rest; calls: string[
 }
 
 const openIssue = { state: "open", sub_issues_summary: { total: 0 } };
+/** A full REST pull that GitHub confirms merged into o/r (overridable). */
+const fullPr = (n: number, body: string, extra: Record<string, unknown> = {}) => ({
+  number: n,
+  html_url: `https://github.com/o/r/pull/${n}`,
+  title: "t",
+  body,
+  merged: true,
+  state: "closed",
+  merged_at: "2026-12-01",
+  base: { ref: "main", repo: { full_name: "o/r" } },
+  ...extra,
+});
 const xref = (n: number, body: string, merged: boolean) => ({
   event: "cross-referenced",
   source: { issue: { html_url: `https://github.com/o/r/pull/${n}`, title: "t", body, pull_request: { merged_at: merged ? "2026-12-01" : null } } },
@@ -44,6 +56,7 @@ test("an open issue closed by a MERGED PR's closing reference is already-deliver
   const { rest } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [xref(3027, "Fixes #5", true)],
+    "GET repos/o/r/pulls/3027": fullPr(3027, "Fixes #5"),
     "GET repos/o/r/pulls": [],
   });
   const d = await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5");
@@ -78,7 +91,7 @@ test("branch deleted but a merged PR from it exists → delivered, not a first r
   const { rest, calls } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [],
-    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", title: "t", body: "Closes #5", html_url: "https://github.com/o/r/pull/9" }],
+    "GET repos/o/r/pulls": [{ ...fullPr(9, "Closes #5"), merged: undefined }],
   });
   const d = await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5");
   assertEquals(d.verdict, "already-delivered");
@@ -103,7 +116,7 @@ test("settleIssueWithEvidence comments with the evidence and closes only when as
 });
 
 test("verifyDeliveredClaim: merged + touches the issue verifies; otherwise null", async () => {
-  const pr = (merged: boolean, body: string) => ({ merged_at: merged ? "x" : null, title: "t", body, html_url: "https://github.com/o/r/pull/9" });
+  const pr = (merged: boolean, body: string) => fullPr(9, body, merged ? {} : { merged: false, merged_at: null });
   const ok = fakeRest({ "GET repos/o/r/pulls/9": pr(true, "Closes #5"), "GET repos/o/r/issues/5/timeline": [] });
   assert((await verifyDeliveredClaim(ok.rest, REPO, 5, "already delivered by #9")) !== null);
   const unmerged = fakeRest({ "GET repos/o/r/pulls/9": pr(false, "Closes #5"), "GET repos/o/r/issues/5/timeline": [] });
@@ -140,7 +153,8 @@ test("a REOPENED issue is not re-closed by a closing PR merged before the reopen
   const { rest, calls } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [xrefAt(3, "Fixes #5", "2026-12-01T00:00:00Z"), reopened("2026-12-05T00:00:00Z")],
-    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-02T00:00:00Z", title: "t", body: "Closes #5", html_url: "https://github.com/o/r/pull/9" }],
+    "GET repos/o/r/pulls/3": fullPr(3, "Fixes #5", { merged_at: "2026-12-01T00:00:00Z" }),
+    "GET repos/o/r/pulls": [{ ...fullPr(9, "Closes #5", { merged_at: "2026-12-02T00:00:00Z" }), merged: undefined }],
   });
   const d = await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5");
   assertEquals(d.verdict, "none");
@@ -151,6 +165,7 @@ test("a reopened issue IS delivered by a closing PR merged after the reopen", as
   const { rest } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [reopened("2026-12-05T00:00:00Z"), xrefAt(3, "Fixes #5", "2026-12-06T00:00:00Z")],
+    "GET repos/o/r/pulls/3": fullPr(3, "Fixes #5", { merged_at: "2026-12-06T00:00:00Z" }),
     "GET repos/o/r/pulls": [],
   });
   assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "already-delivered");
@@ -160,7 +175,7 @@ test("a merged 'Part of' PR from the run's own branch is NOT evidence — dispat
   const { rest } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [],
-    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", title: "t", body: "Part of #5", html_url: "https://github.com/o/r/pull/9" }],
+    "GET repos/o/r/pulls": [{ ...fullPr(9, "Part of #5"), merged: undefined }],
   });
   assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "none");
 });
@@ -168,13 +183,13 @@ test("a merged 'Part of' PR from the run's own branch is NOT evidence — dispat
 test("an unreadable timeline trusts no merged-PR evidence (head-branch included) — dispatch", async () => {
   const { rest } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
-    "GET repos/o/r/pulls": [{ number: 9, merged_at: "2026-12-01", title: "t", body: "Closes #5", html_url: "https://github.com/o/r/pull/9" }],
+    "GET repos/o/r/pulls": [{ ...fullPr(9, "Closes #5"), merged: undefined }],
   });
   assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "none");
 });
 
 test("verifyDeliveredClaim uses the precheck rule: 'Part of', pre-reopen, or unreadable timeline → null", async () => {
-  const pr = (body: string, mergedAt = "2026-12-01T00:00:00Z") => ({ merged_at: mergedAt, title: "t", body, html_url: "https://github.com/o/r/pull/9" });
+  const pr = (body: string, mergedAt = "2026-12-01T00:00:00Z") => fullPr(9, body, { merged_at: mergedAt });
   const partOf = fakeRest({ "GET repos/o/r/pulls/9": pr("Part of #5"), "GET repos/o/r/issues/5/timeline": [] });
   assertEquals(await verifyDeliveredClaim(partOf.rest, REPO, 5, "delivered by #9"), null);
   const mention = fakeRest({ "GET repos/o/r/pulls/9": pr("see o/r#5"), "GET repos/o/r/issues/5/timeline": [] });
@@ -218,7 +233,7 @@ test("an incomplete timeline (unreadable later page, or page cap hit) is never t
       if (n === "fail") { if (page === 1) return full; throw new Error("500"); }
       return full;
     }
-    if (path.startsWith("repos/o/r/pulls/")) return { merged_at: "2026-12-01", title: "t", body: "Fixes #5", html_url: "u" };
+    if (path.startsWith("repos/o/r/pulls/")) return fullPr(3027, "Fixes #5");
     return [];
   };
   for (const rest of [pages("fail"), pages(0)]) {
@@ -238,12 +253,12 @@ test("settleIssueWithEvidence is idempotent: an already-posted evidence comment 
 });
 
 test("delivery evidence must have merged into the run's base: a PR merged into another branch is not delivery", async () => {
-  const pr = (n: number, ref: string) => ({ number: n, html_url: `https://github.com/o/r/pull/${n}`, title: "t", body: "Closes #5", merged_at: "2026-12-01", base: { ref } });
+  const pr = (n: number, ref: string) => fullPr(n, "Closes #5", { base: { ref, repo: { full_name: "o/r" } } });
   const { rest } = fakeRest({
     "GET repos/o/r/issues/5": openIssue,
     "GET repos/o/r/issues/5/timeline": [xref(7, "Closes #5", true)],
     "GET repos/o/r/pulls/7": pr(7, "epic/old"),
-    "GET repos/o/r/pulls": [pr(8, "epic/old")],
+    "GET repos/o/r/pulls": [{ ...pr(8, "epic/old"), merged: undefined }],
   });
   // cross-reference AND head-branch evidence both target epic/old → dispatch on main
   assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5", "main")).verdict, "none");
@@ -278,4 +293,43 @@ test("a superseded exemption lapses once the issue has no sub-issues left", () =
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", null), null);
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", 0), "issue still open — no live run owns it");
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "closed", 0), null);
+});
+
+test("merged-PR evidence must land in the ISSUE's repository: a PR merged into a fork's main is not delivery", async () => {
+  const fork = fullPr(7, "Closes o/r#5", { base: { ref: "main", repo: { full_name: "fork/r" } } });
+  const noRepo = fullPr(7, "Closes #5", { base: { ref: "main" } });
+  for (const pr of [fork, noRepo]) {
+    const { rest } = fakeRest({
+      "GET repos/o/r/issues/5": openIssue,
+      "GET repos/o/r/issues/5/timeline": [xref(7, "Closes #5", true)],
+      "GET repos/o/r/pulls/7": pr,
+      "GET repos/o/r/pulls": [{ ...pr, merged: undefined }],
+    });
+    assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5", "main")).verdict, "none");
+    assertEquals(await verifyDeliveredClaim(rest, REPO, 5, "done in #7", "main"), null);
+  }
+});
+
+test("a contradictory merge response (merged:false/open with merged_at, or merged:true while open) never verifies", async () => {
+  for (const extra of [{ merged: false, state: "open" }, { merged: false, state: "closed" }, { merged: true, state: "open" }]) {
+    const p = fullPr(7, "Closes #5", extra);
+    const { rest } = fakeRest({
+      "GET repos/o/r/issues/5": openIssue,
+      "GET repos/o/r/issues/5/timeline": [xref(7, "Closes #5", true)],
+      "GET repos/o/r/pulls/7": p,
+      "GET repos/o/r/pulls": [{ ...p, merged: undefined, state: "open" }],
+    });
+    assertEquals(await verifyDeliveredClaim(rest, REPO, 5, "done in #7"), null, JSON.stringify(extra));
+    assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "none", JSON.stringify(extra));
+  }
+});
+
+test("verifyDeliveredClaim returns the reopen epoch so each delivery cycle records its own evidence", async () => {
+  const at = "2026-12-05T00:00:00Z";
+  const { rest } = fakeRest({
+    "GET repos/o/r/issues/5/timeline": [{ event: "reopened", created_at: at }],
+    "GET repos/o/r/pulls/7": fullPr(7, "Closes #5", { merged_at: "2026-12-06T00:00:00Z" }),
+  });
+  const v = await verifyDeliveredClaim(rest, REPO, 5, "done in #7");
+  assertEquals(v?.reopenedAt, Date.parse(at));
 });

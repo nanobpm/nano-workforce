@@ -22,7 +22,9 @@
 // fake GitHub responses. Reads FAIL OPEN at pre-dispatch (an unreadable fact never blocks dispatch —
 // the run proceeds exactly as before this check existed).
 
+import { restMergeView } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
+import { isConfirmedMerged } from "./mergedTruth.ts";
 import { parsePr } from "./prParse.ts";
 
 /** One REST call (`path` is relative to the API root). `null` when no transport is usable. */
@@ -143,9 +145,28 @@ async function readTimeline(rest: Rest, repo: string, n: number): Promise<unknow
   throw new Error(`timeline for ${repo}#${n} exceeds ${TIMELINE_MAX_PAGES * 100} events (incomplete)`);
 }
 
-/** Did the PR merge into the run's delivery base? No base given → any base (legacy callers). */
-const intoBase = (pr: Record<string, unknown> | null, base: string | undefined): boolean =>
-  !base || strOf(rec(pr?.base)?.ref) === base;
+/** The ONE delivery predicate for a full REST pull object (issue #1254): GitHub CONFIRMS the merge
+ *  (the canonical {@link restMergeView} + {@link isConfirmedMerged} — a contradictory `merged:false` +
+ *  `merged_at` response is rejected), it merged strictly after the issue's latest reopen, its
+ *  DESTINATION repository is the issue's repository (a PR merged into a fork's `main` delivered nothing
+ *  here), and — when the run has a base — it merged into that base branch. Fails closed on any missing
+ *  field. */
+export function deliveredInto(pr: Record<string, unknown> | null, repo: string, reopenedAt: number, base: string | undefined): boolean {
+  if (!pr) return false;
+  const view = restMergeView({
+    merged: typeof pr.merged === "boolean" ? pr.merged : undefined,
+    merged_at: typeof pr.merged_at === "string" ? pr.merged_at : null,
+    state: typeof pr.state === "string" ? pr.state : undefined,
+  });
+  // A list response (`pulls?state=closed`) carries no `merged` flag: `state: closed` + `merged_at` is
+  // GitHub's merged shape there, so read it as MERGED only when state is closed.
+  const listMerged = pr.merged === undefined && strOf(pr.state).toLowerCase() === "closed" && strOf(pr.merged_at) !== "";
+  const mergedAt = isConfirmedMerged(view) ? strOf(view?.mergedAt) : listMerged ? strOf(pr.merged_at) : "";
+  if (!mergedAt || !mergedAfter(mergedAt, reopenedAt)) return false;
+  const dest = rec(pr.base);
+  if (strOf(rec(dest?.repo)?.full_name).toLowerCase() !== repo.toLowerCase()) return false;
+  return !base || strOf(dest?.ref) === base;
+}
 
 /** Merged PRs that cross-reference the issue AND carry a closing keyword for it, merged after the
  *  issue's latest reopen. A `Part of #N` / `Refs #N` merged PR is deliberately NOT evidence — a split
@@ -164,7 +185,7 @@ async function mergedClosingCrossRefs(
     if (e?.event !== "cross-referenced") continue;
     const src = rec(rec(e.source)?.issue);
     const pr = rec(src?.pull_request);
-    if (!src || !pr || !mergedAfter(strOf(pr.merged_at), reopenedAt)) continue;
+    if (!src || !pr || !strOf(pr.merged_at)) continue;
     const url = strOf(src.html_url);
     const ref = prRefFromUrl(url);
     if (!ref) continue;
@@ -172,17 +193,15 @@ async function mergedClosingCrossRefs(
     if (!closesIssue(text, repo, n, ref.repo)) continue;
     const prKey = `${ref.repo}#${ref.number}`;
     if (out.some((p) => p.prKey === prKey)) continue;
-    // The timeline's issue projection carries no base: a PR merged into some OTHER branch (e.g. a stale
-    // epic branch) never delivered to this run's base, so read the PR and require base === run base.
-    if (base) {
-      let full: Record<string, unknown> | null = null;
-      try {
-        full = rec(await rest("GET", `repos/${ref.repo}/pulls/${ref.number}`));
-      } catch {
-        continue;
-      }
-      if (!intoBase(full, base)) continue;
+    // The timeline's issue projection carries no merge flag, destination repo or base: read the full PR
+    // and hold it to the ONE delivery predicate (confirmed merge, after reopen, this repo, run base).
+    let full: Record<string, unknown> | null = null;
+    try {
+      full = rec(await rest("GET", `repos/${ref.repo}/pulls/${ref.number}`));
+    } catch {
+      continue;
     }
+    if (!deliveredInto(full, repo, reopenedAt, base)) continue;
     out.push({ prKey, url, via: "closing-reference" });
   }
   return out;
@@ -204,7 +223,7 @@ async function mergedHeadPr(
   if (!Array.isArray(arr)) return null;
   for (const p of arr) {
     const pr = rec(p);
-    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt) || !intoBase(pr, base)) continue;
+    if (!pr || !deliveredInto(pr, repo, reopenedAt, base)) continue;
     if (!closesIssue(`${strOf(pr.title)}\n${strOf(pr.body)}`, repo, n, repo)) continue;
     return { prKey: `${repo}#${numOf(pr.number)}`, url: strOf(pr.html_url), via: "head-branch" };
   }
@@ -359,7 +378,13 @@ export function extractPrRefs(text: string, repo: string): Array<{ repo: string;
  *  PR it links is MERGED after the issue's latest reopen AND carries a closing keyword for the issue
  *  (a `Part of #N` slice does not verify). `null` when unverifiable — including an unreadable timeline
  *  (fail closed: this path closes the issue, so unknown reopen history must escalate instead). */
-export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, summary: string, base?: string): Promise<string | null> {
+export async function verifyDeliveredClaim(
+  rest: Rest,
+  repo: string,
+  n: number,
+  summary: string,
+  base?: string,
+): Promise<{ evidence: string; reopenedAt: number } | null> {
   const verified: string[] = [];
   let reopenedAt: number;
   try {
@@ -375,9 +400,10 @@ export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, 
     } catch {
       continue;
     }
-    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt) || !intoBase(pr, base)) continue;
+    if (!pr || !deliveredInto(pr, repo, reopenedAt, base)) continue;
     if (!closesIssue(`${strOf(pr.title)}\n${strOf(pr.body)}`, repo, n, ref.repo)) continue;
     verified.push(`- ${strOf(pr.html_url) || `${ref.repo}#${ref.number}`} (merged)`);
   }
-  return verified.length > 0 ? [`${repo}#${n} is delivered by merged pull request(s):`, ...verified].join("\n") : null;
+  // The reopen epoch rides with the evidence so the settlement marker is per delivery cycle.
+  return verified.length > 0 ? { evidence: [`${repo}#${n} is delivered by merged pull request(s):`, ...verified].join("\n"), reopenedAt } : null;
 }

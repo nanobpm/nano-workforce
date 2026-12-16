@@ -451,7 +451,14 @@ function stubDeliveredClaim(pr: { merged_at: string | null; body: string }) {
     if (method === "GET" && /\/issues\/7$/.test(u.pathname)) return new Response(JSON.stringify({ state: "open" }), { status: 200 });
     if (method === "GET" && /\/issues\/7\/timeline$/.test(u.pathname)) return new Response("[]", { status: 200 });
     if (method === "GET" && /\/pulls\/3027$/.test(u.pathname)) {
-      return new Response(JSON.stringify({ ...pr, title: "feat: x", html_url: "https://github.com/owner/repo/pull/3027" }), { status: 200 });
+      return new Response(JSON.stringify({
+          ...pr,
+          merged: pr.merged_at !== null,
+          state: "closed",
+          base: { ref: "main", repo: { full_name: "owner/repo" } },
+          title: "feat: x",
+          html_url: "https://github.com/owner/repo/pull/3027",
+        }), { status: 200 });
     }
     if (method === "POST" && /\/issues\/7\/comments$/.test(u.pathname)) {
       posted.push(String(JSON.parse(String(init?.body ?? "{}")).body ?? ""));
