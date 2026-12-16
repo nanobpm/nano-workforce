@@ -66,6 +66,18 @@ describe("completion policy — authoring-time gate (#553)", () => {
     assert.equal(completionPolicyErrors(other).length, 1);
   });
 
+  test("only the producer selected by the connector's effective PR binding is exempt", () => {
+    const agent = (id: string) => ({ id, kind: "agent", agent: { jobType: "senior:feature" }, emits: [{ name: "pr", type: "pr" }] });
+    const conn = (payload?: Record<string, unknown>) => ({ id: "land", kind: "connector", connector: { target: "converge-merge", ...(payload ? { payload } : {}) } });
+    const ids = (g: unknown) => completionPolicyErrors(g).map((e) => e.path);
+    // A literal payload.pr enrolls that PR only — the feeding agent is NOT exempt.
+    assert.deepEqual(ids({ name: "lit", nodes: [agent("a"), conn({ pr: "acme/repo#99" })], edges: [{ from: "a.pr", to: "land" }] }), ["nodes[0].agent"]);
+    // Two producers, no explicit binding: ambiguous, nobody is enrolled.
+    assert.deepEqual(ids({ name: "two", nodes: [agent("a"), agent("b"), conn()], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land" }] }), ["nodes[0].agent", "nodes[1].agent"]);
+    // Two producers, explicit reference selects b: only a is flagged.
+    assert.deepEqual(ids({ name: "ref", nodes: [agent("a"), agent("b"), conn({ pr: "b.pr" })], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land" }] }), ["nodes[0].agent"]);
+  });
+
   test("land combined with merge / converge is rejected; an unknown land value is rejected", () => {
     const withConverge = validateDeliveryGraph(graphWith({ land: "none", converge: true }));
     assert(withConverge.some((e) => e.code === "land-policy-conflict" && e.path === "nodes[0].agent.land"));

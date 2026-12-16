@@ -23,6 +23,7 @@ import { TRANSCRIPT_URL_BASE_VAR } from "./agentic/transcript-url.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isEnvKey } from "./contracts.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
+import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
 import { isNodeLandValue, isRawConvergeMergeJobType, missingCompletionPolicyMessage, NODE_COMPLETION_POLICIES, NODE_LAND_VALUES } from "./nodePolicy.ts";
 import { parseIssue } from "./plan.ts";
 import { BACKOFFS, hasEmbeddedCredential, hasEmbeddedUrl, hasSchemeRelativeAuthority, isBackoff, isUrlShaped, redactEmbeddedCredentialUrl, redactEmbeddedSchemeRelativeUrl, redactEmbeddedUrl, redactString } from "./readiness.ts";
@@ -3477,17 +3478,35 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
   if (!isRecord(graph) || !Array.isArray(graph.nodes)) return [];
   const nodes: unknown[] = graph.nodes;
   const nodeFacts = deliveryNodeFacts(graph);
-  const convergeConnectors = new Set<string>();
+  // A converge connector enrolls exactly ONE PR: the one its effective binding selects. Mirror the
+  // runtime `resolveConvergePr` (one canonical binding rule — explicit `<node>.<fact>` reference, a
+  // literal `payload.pr`, or auto-binding of the single `pr`/sole bound fact) over SYMBOLIC values, so
+  // only the producer actually selected is exempt (a literal PR, or an ambiguous multi-producer feed,
+  // exempts nobody).
+  const convergeConnectors = new Map<string, unknown>();
   for (const node of nodes) {
     if (!isRecord(node) || node.kind !== "connector" || typeof node.id !== "string" || !isRecord(node.connector)) continue;
     const target = node.connector.target;
-    if (typeof target === "string" && isConvergeTarget(target.trim())) convergeConnectors.add(node.id);
+    if (typeof target === "string" && isConvergeTarget(target.trim())) {
+      convergeConnectors.set(node.id, isRecord(node.connector.payload) ? node.connector.payload.pr : undefined);
+    }
   }
-  const enrolledDownstream = new Set<string>();
+  const bound = new Map<string, BoundFact[]>();
   for (const edge of Array.isArray(graph.edges) ? graph.edges : []) {
     if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (!convergeConnectors.has(edge.to)) continue;
-    enrolledDownstream.add(resolveDeliveryFrom(edge.from, nodeFacts).nodeId);
+    const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
+    if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
+    const list = bound.get(edge.to) ?? [];
+    list.push({ from: nodeId, name: fact, value: { producer: nodeId } });
+    bound.set(edge.to, list);
+  }
+  const enrolledDownstream = new Set<string>();
+  for (const [connectorId, payloadPr] of convergeConnectors) {
+    const facts = bound.get(connectorId) ?? [];
+    const selected = resolveConvergePr(payloadPr, facts);
+    const hit = facts.find((b) => b.value === selected);
+    if (hit) enrolledDownstream.add(hit.from);
   }
   const errors: DeliveryGraphError[] = [];
   nodes.forEach((node, i) => {
