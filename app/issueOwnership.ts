@@ -29,6 +29,19 @@ export type SkippedResolution =
 /** The delivery label the poller stamps on a terminal `skipped` run whose issue is still open. */
 export const UNOWNED_OPEN_ISSUE_LABEL = "issue still open — no live run owns it";
 
+/** The flag for an epic-SUPERSEDED run whose issue is open with no live owner (#1254). Distinct from
+ * {@link UNOWNED_OPEN_ISSUE_LABEL} so the superseded provenance survives the flag: the poller keeps
+ * revalidating ownership and restores {@link SUPERSEDED_LABEL} once a live owner appears. */
+export const SUPERSEDED_UNOWNED_LABEL = `${SUPERSEDED_LABEL} — no live run owns it`;
+
+/** Whether `label` is one of the two "unowned open issue" flags. */
+export const isUnownedLabel = (label: string | null): boolean =>
+  label === UNOWNED_OPEN_ISSUE_LABEL || label === SUPERSEDED_UNOWNED_LABEL;
+
+/** Whether `label` carries epic-superseded provenance (exempt or flagged) — ownership is re-read. */
+export const isSupersededLabel = (label: string | null): boolean =>
+  label === SUPERSEDED_LABEL || label === SUPERSEDED_UNOWNED_LABEL;
+
 /** The ONE canonical operator question for a skipped run whose issue is still open. */
 export function unownedSkipQuestion(issueKey: string, state: IssueState, summary?: string): string {
   const why = state === null ? "its state could not be read from GitHub" : "it is still OPEN";
@@ -59,7 +72,14 @@ export function flagUnownedOpenIssue(currentLabel: string | null, issueState: Is
   // live epic plan for this issue, or a live feature run / plan on one of its open sub-issues. Attached
   // children alone are not ownership: undispatched children with no live run must surface as unowned
   // (`liveOwner === false`). An unknown answer (read failure / not supplied) changes nothing.
-  if (currentLabel === SUPERSEDED_LABEL && !(issueState === "open" && liveOwner === false)) return null;
+  // Both directions are revalidated: a flagged superseded run returns to the exemption once a live
+  // owner appears, so the warning never outlives the condition (PR #1258 review).
+  if (isSupersededLabel(currentLabel)) {
+    if (issueState === "closed") return currentLabel === SUPERSEDED_UNOWNED_LABEL ? "issue closed" : null;
+    if (issueState !== "open" || liveOwner === null || liveOwner === undefined) return null;
+    const want = liveOwner ? SUPERSEDED_LABEL : SUPERSEDED_UNOWNED_LABEL;
+    return currentLabel === want ? null : want;
+  }
   if (issueState === "open") return currentLabel === UNOWNED_OPEN_ISSUE_LABEL ? null : UNOWNED_OPEN_ISSUE_LABEL;
   if (issueState === "closed" && currentLabel === UNOWNED_OPEN_ISSUE_LABEL) return "issue closed";
   return null;
@@ -69,7 +89,7 @@ export function flagUnownedOpenIssue(currentLabel: string | null, issueState: Is
  * prior operator dismissal (`acknowledged_at`) so the row folds back to the Active list — a label alone
  * on a dismissed row stays hidden in History (PR #1245 review). Clearing the flag leaves the ack as-is. */
 export function unownedLabelPatch(label: string, at: string): { delivery_label: string; updated_at: string; acknowledged_at?: null } {
-  return label === UNOWNED_OPEN_ISSUE_LABEL ? { delivery_label: label, updated_at: at, acknowledged_at: null } : { delivery_label: label, updated_at: at };
+  return isUnownedLabel(label) ? { delivery_label: label, updated_at: at, acknowledged_at: null } : { delivery_label: label, updated_at: at };
 }
 
 /** Minimal row shape the reconcile pass reads (a `feature_runs` subset). */
@@ -122,41 +142,47 @@ export async function pollUnownedSkippedFeatures(deps: {
     checked.set(run.feature_key, now);
     const state = await deps.issueState(run.repo, run.issue_number);
     const subs =
-      run.delivery_label === SUPERSEDED_LABEL && state === "open" && deps.liveOwner
+      isSupersededLabel(run.delivery_label) && state === "open" && deps.liveOwner
         ? await deps.liveOwner(run.repo, run.issue_number).catch(() => null)
         : null;
     const label = flagUnownedOpenIssue(run.delivery_label, state, subs);
     if (label === null) continue;
     const wrote = await deps.setLabel(run, label);
-    if (wrote && label === UNOWNED_OPEN_ISSUE_LABEL) flagged.push(run.feature_key);
+    if (wrote && isUnownedLabel(label)) flagged.push(run.feature_key);
   }
   return flagged;
 }
 
 /** Readers {@link isLiveDeliveryOwner} consults — each returns the row as seen through its derived
- *  TRACKING view (so a cancelled/terminated instance reads `abandoned`, not its frozen base status). */
+ *  TRACKING view (so a cancelled/terminated instance reads `abandoned`, not its frozen base status).
+ *  `process_key` is the engine incarnation: an active status with no key is a failed/keyless launch,
+ *  not a live owner. A plan's `delivery` is the canonical `plan_read_model` rollup — a `done` plan
+ *  whose slice PRs are still `converging` still owns its issue. */
 export interface DeliveryOwnerReaders {
-  plan: (key: string) => Promise<{ derived_status: string } | null | undefined>;
-  run: (key: string) => Promise<{ derived_status: string; pr_key?: string | null; pr_linked_pr_key?: string | null } | null | undefined>;
-  pr: (prKey: string) => Promise<{ derived_status: string } | null | undefined>;
+  plan: (key: string) => Promise<{ derived_status: string; process_key?: string | null; delivery?: string | null } | null | undefined>;
+  run: (key: string) => Promise<{ derived_status: string; process_key?: string | null; pr_key?: string | null } | null | undefined>;
+  pr: (prKey: string) => Promise<{ derived_status: string; process_key?: string | null } | null | undefined>;
   planActive: readonly string[];
   runActive: readonly string[];
   prActive: readonly string[];
 }
 
 /** Is `key` (an `owner/repo#n` issue key) owned by a LIVE delivery unit (#1254)? A plan or run counts
- *  only by its tracking-view `derived_status`. A run in PR convergence (`converging`) is live iff its
- *  linked PR is still active; with no readable PR the answer is unknown (`null`), never a guess. */
+ *  only by its tracking-view `derived_status` AND a confirmed engine `process_key`; a plan also counts
+ *  while its slice delivery is `converging`. A run in PR convergence (`converging`) is live iff its
+ *  CURRENT `pr_key` (not the announced `pr_linked_pr_key`, which can lag a redispatch) is an active,
+ *  keyed PR; with no current PR or no readable PR row the answer is unknown (`null`), never a guess. */
 export async function isLiveDeliveryOwner(key: string, r: DeliveryOwnerReaders): Promise<boolean | null> {
+  const keyed = (row: { process_key?: string | null }): boolean => typeof row.process_key === "string" && row.process_key !== "";
   const plan = await r.plan(key);
-  if (plan && r.planActive.includes(plan.derived_status)) return true;
+  if (plan && plan.delivery === "converging") return true;
+  if (plan && r.planActive.includes(plan.derived_status) && keyed(plan)) return true;
   const run = await r.run(key);
   if (!run) return false;
   if (run.derived_status === "converging") {
-    const prKey = run.pr_linked_pr_key || run.pr_key;
-    if (!prKey) return null;
-    const pr = await r.pr(prKey);
-    return pr ? r.prActive.includes(pr.derived_status) : null;
+    if (!run.pr_key) return null;
+    const pr = await r.pr(run.pr_key);
+    return pr ? r.prActive.includes(pr.derived_status) && keyed(pr) : null;
   }
-  return r.runActive.includes(run.derived_status);
+  return r.runActive.includes(run.derived_status) && keyed(run);
 }

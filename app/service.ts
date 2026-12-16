@@ -7064,7 +7064,10 @@ export async function pollOnce(
           // read through the TRACKING views (a cancelled instance is `abandoned`) — and a converging
           // run is live only while its PR is (isLiveDeliveryOwner).
           const readers: DeliveryOwnerReaders = {
-            plan: (k) => plansTracking(data).get(k),
+            plan: async (k) => {
+              const p = await plansTracking(data).get(k);
+              return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
+            },
             run: (k) => featureRunsTracking(data).get(k),
             pr: (k) => prsTracking(data).get(k),
             planActive: PLAN_ACTIVE_STATUSES,

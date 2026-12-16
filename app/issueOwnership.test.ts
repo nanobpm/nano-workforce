@@ -92,7 +92,8 @@ test("flagging an acknowledged skipped run unowned clears the dismissal so it re
 });
 
 test("isLiveDeliveryOwner reads tracking views and follows a converging run to its PR (#1254 review)", async () => {
-  const mk = (plan: Record<string, { derived_status: string }>, run: Record<string, { derived_status: string; pr_key?: string | null }>, pr: Record<string, { derived_status: string }>) => ({
+  type Row = { derived_status: string; process_key?: string | null; pr_key?: string | null; pr_linked_pr_key?: string | null; delivery?: string | null };
+  const mk = (plan: Record<string, Row>, run: Record<string, Row>, pr: Record<string, Row>) => ({
     plan: async (k: string) => plan[k] ?? null,
     run: async (k: string) => run[k] ?? null,
     pr: async (k: string) => pr[k] ?? null,
@@ -100,12 +101,55 @@ test("isLiveDeliveryOwner reads tracking views and follows a converging run to i
     runActive: ["running", "escalated"],
     prActive: ["converging", "waiting_review"],
   });
-  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "running" } }, {}, {})), true);
-  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "abandoned" } }, {}, {})), false, "cancelled plan");
-  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "abandoned" } }, {})), false, "cancelled run");
-  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "running" } }, {})), true);
-  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "waiting_review" } })), true, "converging with live PR");
-  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "abandoned" } })), false, "converging with dead PR");
+  const K = { process_key: "pk" };
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "running", ...K } }, {}, {})), true);
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "abandoned", ...K } }, {}, {})), false, "cancelled plan");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "abandoned", ...K } }, {})), false, "cancelled run");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "running", ...K } }, {})), true);
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "waiting_review", ...K } })), true, "converging with live PR");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "abandoned", ...K } })), false, "converging with dead PR");
   assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: null } }, {})), null, "unknown PR");
   assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, {}, {})), false);
+});
+
+test("isLiveDeliveryOwner requires a confirmed process_key: failed/keyless launches are not owners (PR #1258 review)", async () => {
+  type Row = { derived_status: string; process_key?: string | null; pr_key?: string | null; pr_linked_pr_key?: string | null; delivery?: string | null };
+  const mk = (plan: Record<string, Row>, run: Record<string, Row>, pr: Record<string, Row>) => ({
+    plan: async (k: string) => plan[k] ?? null,
+    run: async (k: string) => run[k] ?? null,
+    pr: async (k: string) => pr[k] ?? null,
+    planActive: ["planning", "dispatched"],
+    runActive: ["running", "escalated"],
+    prActive: ["converging", "waiting_review"],
+  });
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "running", process_key: null } }, {})), false, "keyless running run");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "running", process_key: "" } }, {})), false, "empty-key running run");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({ "o/r#1": { derived_status: "planning", process_key: null } }, {}, {})), false, "keyless planning plan");
+  assertEquals(await isLiveDeliveryOwner("o/r#1", mk({}, { "o/r#1": { derived_status: "converging", pr_key: "o/r#9" } }, { "o/r#9": { derived_status: "waiting_review", process_key: null } })), false, "keyless PR");
+});
+
+test("isLiveDeliveryOwner uses the CURRENT pr_key, not the announced pr_linked_pr_key (PR #1258 review)", async () => {
+  const r = {
+    plan: async () => null,
+    run: async () => ({ derived_status: "converging", process_key: "pk", pr_key: "o/r#10", pr_linked_pr_key: "o/r#9" }),
+    pr: async (k: string) => (k === "o/r#10" ? { derived_status: "waiting_review", process_key: "p10" } : { derived_status: "merged", process_key: "p9" }),
+    planActive: [],
+    runActive: ["running"],
+    prActive: ["waiting_review"],
+  };
+  assertEquals(await isLiveDeliveryOwner("o/r#1", r), true);
+});
+
+test("isLiveDeliveryOwner counts a done plan whose slice PRs are still converging (PR #1258 review)", async () => {
+  const r = (delivery: string | null) => ({
+    plan: async () => ({ derived_status: "done", process_key: "pk", delivery }),
+    run: async () => null,
+    pr: async () => null,
+    planActive: ["planning", "dispatched"],
+    runActive: [],
+    prActive: [],
+  });
+  assertEquals(await isLiveDeliveryOwner("o/r#1", r("converging")), true);
+  assertEquals(await isLiveDeliveryOwner("o/r#1", r("landed")), false);
+  assertEquals(await isLiveDeliveryOwner("o/r#1", r(null)), false);
 });

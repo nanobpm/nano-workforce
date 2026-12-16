@@ -302,8 +302,14 @@ test("a superseded exemption holds only while a LIVE delivery owner exists (atta
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", true), null);
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", null), null);
   // children attached but none dispatched → no live owner → flagged unowned
-  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", false), "issue still open — no live run owns it");
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", false), "superseded by epic — no live run owns it");
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "closed", false), null);
+  // a FLAGGED superseded run is revalidated: a live owner restores the exemption (PR #1258 review)
+  const flagged = "superseded by epic — no live run owns it";
+  assertEquals(flagUnownedOpenIssue(flagged, "open", true), SUPERSEDED_LABEL);
+  assertEquals(flagUnownedOpenIssue(flagged, "open", false), null, "idempotent");
+  assertEquals(flagUnownedOpenIssue(flagged, "open", null), null, "unknown changes nothing");
+  assertEquals(flagUnownedOpenIssue(flagged, "closed", null), "issue closed");
 });
 
 test("fetchSubIssueKeys lists open sub-issues and fails closed (null) on an unreadable response", async () => {
