@@ -228,17 +228,17 @@ function escalationTaskElement(element: string, kind?: DeliveryNode["kind"]): st
   return `${DELIVERY_HUMAN_ELEMENT}__${element}${suffix}`;
 }
 
+/** Issue #1020: an agent node's queue-wait capacity alert twin (`delivery-human-task__<el>__esc__queue`). */
+function queueEscalationTaskElement(element: string): string {
+  return `${DELIVERY_HUMAN_ELEMENT}__${element}${DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX}`;
+}
+
 /** The BPMN element id an `agent` node's PRODUCER-CONTRACT escalation user task carries (issue #731) —
  * distinct from the `__esc` timeout twin so a node can carry both a bounded-timeout escalation AND a
  * post-completion contract-gate escalation without an id collision. Same human-completable convention
  * (`delivery-human-task__…` → recognised by `isDeliveryHumanElement`, routed onto the Tasks inbox), so
  * a producer that finishes without doing its job escalates AT that node and is answerable by a human
  * OR an agent. */
-/** Issue #1020: an agent node's queue-wait capacity alert twin (`delivery-human-task__<el>__esc__queue`). */
-function queueEscalationTaskElement(element: string): string {
-  return `${DELIVERY_HUMAN_ELEMENT}__${element}${DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX}`;
-}
-
 function contractEscalationTaskElement(element: string): string {
   return `${DELIVERY_HUMAN_ELEMENT}__${element}${DELIVERY_CONTRACT_TWIN_SUFFIX}`;
 }

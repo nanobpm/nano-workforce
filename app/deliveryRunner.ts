@@ -881,9 +881,6 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
   });
 }
 
-/** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at
- * {@link AGENT_SLA_CHECK_MAX_INTERVAL}, so an SLA overrun is detected within that interval regardless of
- * when the job activated relative to a check tick. */
 /** Issue #1020: the agent node's separate, LONGER queue-wait threshold — twice its work SLA (the same
  * 2× ratio as implement-cell's queue-starvation limit). Once a never-activated job has waited this long,
  * the node raises a non-cancelling capacity alert. Non-positive/invalid ⇒ {@link AGENT_QUEUE_WAIT_DEFAULT}. */
@@ -893,6 +890,9 @@ export function agentQueueWait(timeout: string): string {
   return `PT${Math.ceil((2 * ms) / 1000)}S`;
 }
 
+/** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at
+ * {@link AGENT_SLA_CHECK_MAX_INTERVAL}, so an SLA overrun is detected within that interval regardless of
+ * when the job activated relative to a check tick. */
 export function agentSlaCheckEvery(timeout: string): string {
   const ms = isoDurationToMs(timeout, AGENT_SLA_CHECK_MAX_INTERVAL);
   // A zero (or non-positive) cadence would re-fire immediately — fall back to the positive cap.
