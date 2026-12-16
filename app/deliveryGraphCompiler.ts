@@ -188,6 +188,39 @@ export function skipExemptEmits(
   return exempt;
 }
 
+/** The routing facts `nodeId`'s outgoing guards split on — empty when any outgoing edge is a `default`
+ * (a null routing fact then simply takes the else branch). ONE derivation shared by the compiled gate
+ * (`NodeWiring.guardFacts`) and {@link skipNullableEmits}. */
+export function producerGuardFacts(
+  nodeId: string,
+  edges: readonly { fromNode: string; when?: string | undefined; default?: boolean | undefined }[],
+  nodeFacts: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  if (edges.some((e) => e.fromNode === nodeId && e.default === true)) return new Set();
+  return new Set(
+    edges
+      .filter((e) => e.fromNode === nodeId && e.when !== undefined)
+      .map((e) => resolveDeliveryFrom(e.when ?? "", nodeFacts).fact)
+      .filter((f): f is string => f !== undefined),
+  );
+}
+
+/** Issue #1028 (PR #1302 review): the required emits a `skipped` agent may leave null — the canonical
+ * source for BOTH the compiled producer gate and the agent-facing producer contract (prompt), so the two
+ * can never disagree. {@link skipExemptEmits} minus the node's own routing facts (a null guard fact
+ * strands the run at the split, so the gate requires it even on a skip). Every NON-skipped outcome
+ * still needs every required emit non-null. */
+export function skipNullableEmits(
+  producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
+  nodeFacts: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  const exempt = skipExemptEmits(producer, nodes, edges);
+  for (const f of producerGuardFacts(producer.id, edges, nodeFacts)) exempt.delete(f);
+  return exempt;
+}
+
 /** Whether `id` completes as a skip no-op WITHOUT handing a null required fact to a skip-blind node.
  * A converge connector or a `wait` is skip-aware itself but, when skipped, publishes null for each of
  * its own emits — so it is aware only if EVERY fact-qualified consumer of its emits is (transitively)
@@ -788,15 +821,8 @@ export async function compileDeliveryGraphSemantic(
       joinExclusive: joinGateway !== undefined && joinExclusive,
       entry: joinGateway ?? element,
       exit: forkGateway ?? element,
-      guardFacts: new Set(
-        resolvedEdges.some((e) => e.fromNode === node.id && e.default === true)
-          ? []
-          : resolvedEdges
-          .filter((e) => e.fromNode === node.id && e.when !== undefined && e.default !== true)
-          .map((e) => resolveDeliveryFrom(e.when ?? "", nodeFacts).fact)
-          .filter((f): f is string => f !== undefined),
-      ),
-      skipExemptFacts: skipExemptEmits(node, nodes, resolvedEdges),
+      guardFacts: producerGuardFacts(node.id, resolvedEdges, nodeFacts),
+      skipExemptFacts: skipNullableEmits(node, nodes, resolvedEdges, nodeFacts),
     };
     wirings.push(wiring);
     wiringById.set(node.id, wiring);

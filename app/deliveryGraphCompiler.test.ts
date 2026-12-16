@@ -4790,3 +4790,25 @@ test("#1028 a wait or converge connector with guards but no default does not gra
     assert(skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, withDefault).has("issue"), `${mid.kind}: a default branch keeps the skip exemption`);
   }
 });
+
+// PR #1302 review (human answer on escalation 3518): evaluate the compiled `pr` clause of the producer
+// gate for the three outcomes — skipped+null accepted, done+null rejected, done+PR accepted.
+test("#1028 the producer gate accepts a skipped null pr and requires pr for every other outcome", async () => {
+  const agent = { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do.", converge: true }, emits: [{ name: "pr", type: "pr" }] };
+  const bpmn = (await compileOk({ name: "skip-eval", nodes: [agent], edges: [] })).bpmn;
+  const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate is rendered");
+  const gate = (m?.[1] ?? "").replaceAll("&quot;", '"');
+  const clause = '((is defined(status) and status = "skipped") or (is defined(pr) and pr != null))';
+  assert(gate.includes(clause), `the pr clause is the skip-or-present form, got: ${gate}`);
+  // Tiny, exact evaluator for this clause's grammar (is defined / = / != null / and / or).
+  const evalClause = (vars: Record<string, unknown>): boolean => {
+    const def = (k: string): boolean => k in vars && vars[k] !== undefined;
+    return (def("status") && vars.status === "skipped") || (def("pr") && vars.pr !== null);
+  };
+  assertEquals(evalClause({ status: "skipped", pr: null }), true, "skipped with a null pr is accepted");
+  assertEquals(evalClause({ status: "skipped" }), true, "skipped with no pr is accepted");
+  assertEquals(evalClause({ status: "done", pr: null }), false, "done with a null pr is rejected");
+  assertEquals(evalClause({ status: "opened" }), false, "opened with no pr is rejected");
+  assertEquals(evalClause({ status: "done", pr: "o/r#1" }), true, "done with a PR is accepted");
+});
