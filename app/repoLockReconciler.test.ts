@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineClient } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
-import { LOCK_GRANTED_MESSAGE, legacyHolders, reconcileRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
+import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
 
@@ -211,4 +211,32 @@ test("a converging feature whose PR is not tracked yet keeps its lock and counts
   assert.deepEqual(r.released, []);
   assert.deepEqual(r.granted, []);
   assert.deepEqual(r.legacy, { "o/r": ["o/r#4"] });
+});
+
+test("a lock keyed by a PR's convergence process key survives the merge handoff and is released once merged", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "converging", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  seedLock(db, "o/r", "o/r#9", "exclusive", "queued", "2");
+  const { engine } = fakeEngine();
+  // startMerge re-points the PR's process key at the merge loop and rebinds its locks first.
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  db.prepare(`UPDATE pull_requests SET process_key='m1' WHERE pr_key='o/r#77'`).run();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [
+    { run_key: "o/r#77", state: "held" },
+    { run_key: "o/r#9", state: "queued" },
+  ]);
+  db.prepare(`UPDATE pull_requests SET status='merged' WHERE pr_key='o/r#77'`).run();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.released, [{ repo: "o/r", runKey: "o/r#77" }]);
+  assert.deepEqual(r.granted, [{ repo: "o/r", runKey: "o/r#9" }]);
+});
+
+test("rebinding onto a key that already has a row on the repo keeps one row (no duplicate)", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/r", "p1", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#77", "shared", "held", "1");
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
 });

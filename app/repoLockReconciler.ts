@@ -203,6 +203,17 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient): ReconcileDe
   };
 }
 
+/** Rebind every lock row keyed by a process key that is about to be replaced (the merge handoff
+ *  re-points `pull_requests.process_key`) onto the run's stable identity, so the reconciler can still
+ *  resolve its liveness afterwards. A row already present under `toKey` on the same repo wins. */
+export async function rebindRepoLocks(data: DataLayer, fromKey: string, toKey: string): Promise<void> {
+  if (!fromKey || fromKey === toKey) return;
+  await data.open().tx(async (q) => {
+    await q.exec(`UPDATE OR IGNORE "repo_locks" SET "run_key" = ? WHERE "run_key" = ?`, [toKey, fromKey]);
+    await q.exec(`DELETE FROM "repo_locks" WHERE "run_key" = ?`, [fromKey]);
+  });
+}
+
 /** The poller pass: best-effort, logs and never throws. */
 export async function pollRepoLocks(data: DataLayer, engine: EngineClient): Promise<void> {
   try {

@@ -153,7 +153,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { pollRepoLocks } from "./repoLockReconciler.ts";
+import { pollRepoLocks, rebindRepoLocks } from "./repoLockReconciler.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1830,6 +1830,10 @@ export async function startMerge(
     },
   });
   if (processInstanceKey != null) {
+    // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
+    // is re-pointed at the merge loop: rebind it to the stable PR identity first (#1319).
+    const prior = (await prs(data).get(pr.prKey))?.process_key;
+    if (prior) await rebindRepoLocks(data, String(prior), pr.prKey);
     await prs(data).update(pr.prKey, {
       process_key: String(processInstanceKey),
       // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
