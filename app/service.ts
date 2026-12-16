@@ -78,6 +78,7 @@ import {
   isNotAPullRequestError,
   type MergeMethod,
   markPullRequestReady,
+  nativeMergeArmed,
   type PrState,
   removeCopilotReviewer,
   requestCopilotReview,
@@ -92,7 +93,17 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+
+/** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
+ * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
+export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe {
+  return async () => {
+    const p = parsePr(prKey);
+    return p === null ? null : nativeMergeArmed(p.repo, p.number, token);
+  };
+}
+
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -1009,11 +1020,12 @@ export async function isOverlapCandidatePeer(
   data: DataLayer,
   peer: { pr_key: string; status: string; derived_status: string },
   enrolling: ReadonlySet<string> = new Set(),
+  token = "",
 ): Promise<boolean> {
   if (enrolling.has(peer.pr_key)) return true;
   if (peer.status === "merged") return false;
   if (!TERMINAL_STATUSES.includes(peer.derived_status)) return true;
-  return (await hasOutstandingQueueEntry(data, peer.pr_key)) !== null;
+  return (await hasOutstandingQueueEntry(data, peer.pr_key, nativeArmProbeFor(peer.pr_key, token))) !== null;
 }
 
 /** Run the overlap pass for a PR being enrolled (issue #1134). Best-effort: any failure is logged
@@ -1022,7 +1034,7 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
   try {
     const enrolling = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     const peers = (await prsTracking(data).all()).filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey);
-    const eligible = await Promise.all(peers.map((p) => isOverlapCandidatePeer(data, p, enrolling)));
+    const eligible = await Promise.all(peers.map((p) => isOverlapCandidatePeer(data, p, enrolling, token)));
     const others = peers
       .filter((_, i) => eligible[i])
       .map((p) => ({ prKey: p.pr_key, repo: p.repo, number: p.number, status: p.status, createdAt: p.created_at }));
@@ -3218,7 +3230,9 @@ export async function heldQueueWithdrawalCandidates(data: DataLayer, nowMs: numb
     list.push(m);
     byKey.set(m.pr_key, list);
   }
-  return rows.filter((r) => outstandingQueueEntry(byKey.get(r.pr_key) ?? [], nowMs) !== null);
+  // Expired reservations are NOT reclaimed here (issue #1140): this is a superset pre-filter; the
+  // locked per-PR {@link hasOutstandingQueueEntry} asks GitHub before reclaiming one.
+  return rows.filter((r) => outstandingQueueEntry(byKey.get(r.pr_key) ?? [], nowMs, { reclaimExpired: false }) !== null);
 }
 
 /** Merge-stage poll pass (SPEC §11). Four durable waits, each keyed off the PR's `status`, are
@@ -3667,7 +3681,7 @@ export async function queuedFollowerBarrier(
     // releases its prerequisite (PR #1137 review).
     const cancelled = row !== undefined && TERMINAL_STATUSES.includes(row.derived_status);
     if (status === "queued" && !cancelled) return d.pr_key;
-    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key)) ?? (status === "queued" ? {} : null);
+    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key, nativeArmProbeFor(d.pr_key, token))) ?? (status === "queued" ? {} : null);
     if (outstanding === null) continue;
     // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
     // authoritative terminal state releases; unknown (no transport) fails closed.
@@ -4045,7 +4059,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // Under the merge worker's per-PR dependency lock (PR #1314 review): the worker holds it across
       // its native `mergePr`, so an in-flight arm can't land between this read and the dequeue audit.
       await withDependencyLock(prKey, async () => {
-      const outstanding = await hasOutstandingQueueEntry(data, prKey);
+      const outstanding = await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token));
       if (outstanding === null) return;
       const eviction = await evictFromLandingQueue({
         loadProtocol: () => loadMergeProtocolChecked(repo, token),
@@ -4096,7 +4110,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // and re-audit every pass.
         // A `queued` row with NO clearing ledger row (legacy / unaudited) still fails closed: evict.
         const withdrawn = await withDependencyLock(prKey, async (): Promise<boolean> => {
-        const heldOutstanding = await hasOutstandingQueueEntry(data, prKey);
+        const heldOutstanding = await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token));
         const removalRecorded =
           heldOutstanding === null &&
           (await data.table("merges", "id").find({ pr_key: prKey })).some((r) => r.outcome === DEQUEUED_OUTCOME);
@@ -4154,7 +4168,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
           readComments: () => listIssueComments(repo, Number(number), token),
           postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
-          since: (await hasOutstandingQueueEntry(data, prKey))?.since,
+          since: (await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token)))?.since,
         });
         if (eviction.kind !== "removed") {
           console.log(`[poller] queued PR awaits dequeue (dependency ${pendingDep} open; ${eviction.detail}) -> ${prKey}`);

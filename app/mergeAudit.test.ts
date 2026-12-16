@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
+import { hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -20,6 +20,11 @@ function fakeData(rows: Row[] = []): { data: DataLayer; rows: Row[] } {
       }
       rows.push({ ...r, id: next++ });
       return next - 1;
+    },
+    update: async (id: unknown, patch: Row) => {
+      const r = rows.find((x) => x.id === id);
+      if (r) Object.assign(r, patch);
+      return r ? 1 : 0;
     },
     delete: async (id: unknown) => {
       const i = rows.findIndex((r) => r.id === id);
@@ -124,4 +129,38 @@ test("native merge reservation: withdrawal releases it, an expired one is reclai
   // A Mergify comment enqueue is a real queue entry, not a lease: it never expires.
   const posted = { id: 3, outcome: "enqueue-posted", at, detail: "posted comment 42" };
   assertEquals(queueEntryOutstanding([posted], t0 + 10 * NATIVE_RESERVATION_TTL_MS), true);
+});
+
+// Issue #1140 operator decision: never expire a native reservation whose PR has an armed native
+// merge. GitHub is asked before reclaiming; armed renews the lease, verified-unarmed reclaims, and
+// an unknown answer (or no probe) keeps it outstanding.
+test("hasOutstandingQueueEntry: an expired reservation with armed auto-merge is renewed, not reclaimed", async () => {
+  const at = "2026-12-17T10:00:00.000Z";
+  const later = Date.parse(at) + 2 * NATIVE_RESERVATION_TTL_MS;
+  const { data, rows } = fakeData([{ id: 1, pr_key: "o/r#1", outcome: "enqueue-posted", at, detail: "native merge attempt reviewed-head:abc" }]);
+  let asked = 0;
+  const armed = async () => (asked++, true);
+  assertEquals((await hasOutstandingQueueEntry(data, "o/r#1", armed, later)) !== null, true);
+  assertEquals(asked, 1);
+  assertEquals(rows[0]?.at, new Date(later).toISOString()); // lease renewed
+  // Renewed: within the fresh lease it is outstanding without asking GitHub again.
+  assertEquals((await hasOutstandingQueueEntry(data, "o/r#1", armed, later + 60_000)) !== null, true);
+  assertEquals(asked, 1);
+});
+
+test("hasOutstandingQueueEntry: an expired reservation with no armed merge is reclaimed", async () => {
+  const at = "2026-12-17T10:00:00.000Z";
+  const later = Date.parse(at) + 2 * NATIVE_RESERVATION_TTL_MS;
+  const { data, rows } = fakeData([{ id: 1, pr_key: "o/r#1", outcome: "enqueue-posted", at, detail: "native merge attempt reviewed-head:abc" }]);
+  assertEquals(await hasOutstandingQueueEntry(data, "o/r#1", async () => false, later), null);
+  assertEquals(rows[0]?.at, at);
+});
+
+test("hasOutstandingQueueEntry: an unknown or failing probe (or none) keeps an expired reservation outstanding", async () => {
+  const at = "2026-12-17T10:00:00.000Z";
+  const later = Date.parse(at) + 2 * NATIVE_RESERVATION_TTL_MS;
+  const seed = () => fakeData([{ id: 1, pr_key: "o/r#1", outcome: "enqueue-posted", at, detail: "native merge attempt reviewed-head:abc" }]).data;
+  assertEquals((await hasOutstandingQueueEntry(seed(), "o/r#1", async () => null, later)) !== null, true);
+  assertEquals((await hasOutstandingQueueEntry(seed(), "o/r#1", () => Promise.reject(new Error("x")), later)) !== null, true);
+  assertEquals((await hasOutstandingQueueEntry(seed(), "o/r#1", undefined, later)) !== null, true);
 });

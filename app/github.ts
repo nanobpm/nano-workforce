@@ -1774,23 +1774,30 @@ export async function cancelPendingAutoMerge(
   token: string,
   timeoutMs = 15_000,
 ): Promise<boolean | null> {
-  const [owner, name] = repo.split("/");
-  const lookup =
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id autoMergeRequest{enabledAt}}}}";
   const mutation = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}";
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  const before = await readNativeMergeArm(call, repo, number);
+  if (before === undefined) return false; // fail closed: never call an unreadable state "cancelled"
+  if (!before.armed) return true;
+  try {
+    await call(mutation, { id: before.id });
+  } catch {
+    return false;
+  }
+  const after = await readNativeMergeArm(call, repo, number);
+  return after !== undefined && !after.armed;
+}
+
+type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
+
+/** A GraphQL caller over the active transport that THROWS on any `errors` (PR #1314 review): a PARTIAL
+ * response can carry data with a nulled `autoMergeRequest` (that field FAILED — not "none armed"), so a
+ * response carrying errors is never interpreted. `null` with no usable transport. */
+async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGraphql | null> {
   const mode = githubTransport();
   const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
   if (!useGhHere && !token) return null;
-  // Fail closed on ANY GraphQL `errors` (PR #1314 review): a PARTIAL response can carry data with a
-  // nulled `autoMergeRequest` (that field FAILED — not "none armed"), or report a mutation that did
-  // not apply, so a response carrying errors is never interpreted; the hold stays pending.
-  const call = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
-    const res = await rawCall(query, vars);
-    if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
-      throw new Error("GraphQL response carried errors");
-    }
-    return res;
-  };
   const rawCall = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
     if (useGhHere) {
       const args = ["api", "graphql", "-f", `query=${query}`];
@@ -1806,31 +1813,56 @@ export async function cancelPendingAutoMerge(
     if (!r.ok) throw await githubHttpErrorFrom(r);
     return await r.json();
   };
-  /** `undefined` = unreadable; otherwise the PR id and whether an auto-merge request is armed. */
-  const read = async (): Promise<{ id: string; armed: boolean } | undefined> => {
-    let looked: unknown;
-    try {
-      looked = await call(lookup, { o: owner, r: name, n: Number(number) });
-    } catch {
-      return undefined;
+  return async (query, vars) => {
+    const res = await rawCall(query, vars);
+    if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
+      throw new Error("GraphQL response carried errors");
     }
-    const pr =
-      isRecord(looked) && isRecord(looked.data) && isRecord(looked.data.repository) && isRecord(looked.data.repository.pullRequest)
-        ? looked.data.repository.pullRequest
-        : undefined;
-    if (!pr || typeof pr.id !== "string" || !("autoMergeRequest" in pr)) return undefined;
-    return { id: pr.id, armed: pr.autoMergeRequest != null };
+    return res;
   };
-  const before = await read();
-  if (before === undefined) return false; // fail closed: never call an unreadable state "cancelled"
-  if (!before.armed) return true;
+}
+
+/** The ONE reader of a PR's native merge arm: its node id, whether a GitHub auto-merge request is armed,
+ * and whether it sits in the native merge queue. `undefined` when unreadable (fail closed). */
+async function readNativeMergeArm(
+  call: StrictGraphql,
+  repo: string,
+  number: number | string,
+  withQueue = false,
+): Promise<{ id: string; armed: boolean; inQueue: boolean | null } | undefined> {
+  const [owner, name] = repo.split("/");
+  const lookup = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id autoMergeRequest{enabledAt}${withQueue ? " mergeQueueEntry{id}" : ""}}}}`;
+  let looked: unknown;
   try {
-    await call(mutation, { id: before.id });
+    looked = await call(lookup, { o: owner, r: name, n: Number(number) });
   } catch {
-    return false;
+    return undefined;
   }
-  const after = await read();
-  return after !== undefined && !after.armed;
+  const pr =
+    isRecord(looked) && isRecord(looked.data) && isRecord(looked.data.repository) && isRecord(looked.data.repository.pullRequest)
+      ? looked.data.repository.pullRequest
+      : undefined;
+  if (!pr || typeof pr.id !== "string" || !("autoMergeRequest" in pr)) return undefined;
+  // An OMITTED `mergeQueueEntry` is not a verified absence — only an explicit `null` is.
+  const inQueue = "mergeQueueEntry" in pr ? pr.mergeQueueEntry != null : null;
+  return { id: pr.id, armed: pr.autoMergeRequest != null, inQueue };
+}
+
+/** Whether GitHub will still land the PR on its own (issue #1140 operator decision): `true` when an
+ * auto-merge request is armed OR the PR sits in the native merge queue, `false` when verifiably
+ * neither, `null` when unknown (no transport / unreadable). Gates reclaiming an expired native merge
+ * reservation: only a verified `false` lets it expire. */
+export async function nativeMergeArmed(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  const state = await readNativeMergeArm(call, repo, number, true);
+  if (state === undefined) return null;
+  return state.armed ? true : state.inQueue;
 }
 
 /** Read GROUND-TRUTH native-merge-queue membership for a PR the merge loop enqueued (parked at

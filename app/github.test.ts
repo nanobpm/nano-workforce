@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2035,6 +2035,20 @@ test("cancelPendingAutoMerge: clean disable then clean unarmed re-read resolves 
     () => cancelPendingAutoMerge("o/r", 1, "tok"),
   );
   assertEquals(r, true);
+});
+
+// Issue #1140 operator decision: an expired native reservation is reclaimed only when GitHub
+// VERIFIABLY reports no armed auto-merge and no merge-queue entry.
+const armData = (armed: boolean, queue: unknown) => ({
+  data: { repository: { pullRequest: { id: "PR_1", autoMergeRequest: armed ? { enabledAt: "t" } : null, mergeQueueEntry: queue } } },
+});
+test("nativeMergeArmed: armed auto-merge, queued, neither, omitted queue field, errors", async () => {
+  const run = (body: unknown) => withTokenFetch(graphqlSeq([body], []), () => nativeMergeArmed("o/r", 1, "tok"));
+  assertEquals(await run(armData(true, null)), true);
+  assertEquals(await run(armData(false, { id: "Q" })), true);
+  assertEquals(await run(armData(false, null)), false);
+  assertEquals(await run(prData(false)), null); // omitted mergeQueueEntry is not a verified absence
+  assertEquals(await run({ ...armData(false, null), ...errs }), null);
 });
 
 // PR #1314 review: the draft-hold timeline read runs inside pollMerges, so an unbounded read would

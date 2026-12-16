@@ -866,7 +866,7 @@ export function makeHandler(deps: {
       // (PR #1314 review): an operator withdrawal landing while the insert was pending must still win.
       // The reservation is ALWAYS released in `finally` (a refusal, a throw, any non-queued answer)
       // unless the attempt ended queued, uncertain or threw mid-call; a crashed holder is bounded by the lease
-      // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts).
+      // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts), which never reclaims it while GitHub reports an armed merge.
       let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean } | undefined;
       // Whether the external call was issued: a THROW from `mergePr` (a reset/timeout after GitHub
       // accepted the request) is as uncertain as an `uncertain` answer, so it must keep the entry.
