@@ -241,9 +241,11 @@ export async function deliveryNodeSlaCheck(
   };
 }
 
-/** Worker capacity for one agent job type (issue #1020), best-effort: `serving` is how many distinct
- * workers have been observed leasing this job type (the activation ledger), `busy` how many of them
- * currently hold a live leased job of that type (the engine job read model). `null` ⇒ unknown. */
+/** Worker capacity for one agent job type (issue #1020), best-effort LOWER BOUNDS: `serving` is how many
+ * distinct workers are on record leasing this job type (the activation ledger keeps only each node's
+ * LATEST attempt, so a queued retry drops the earlier attempt's worker — not full history), `busy` how
+ * many currently hold a live leased job of that type (the engine search returns a single page, so leased
+ * jobs beyond it are not seen). `null` ⇒ unknown. The alert text words both as lower bounds. */
 export interface AgentTypeCapacity {
   serving: number | null;
   busy: number | null;
@@ -267,8 +269,8 @@ export function buildQueueWaitAlertReason(input: {
   const capacity = serving === null
     ? `worker capacity for ${input.jobType} is unknown`
     : serving === 0
-      ? `no worker has been observed serving ${input.jobType}`
-      : `${serving} worker${serving === 1 ? " is" : "s are"} serving it, ${busy ?? "an unknown number"} ${busy === 1 ? "is" : "are"} busy`;
+      ? `no worker is currently on record serving ${input.jobType}`
+      : `at least ${serving} worker${serving === 1 ? " is" : "s are"} on record serving it, ${busy === null ? "an unknown number" : `at least ${busy}`} ${busy === 1 ? "is" : "are"} busy`;
   return (
     `No worker picked up \`${input.jobType}\` for ${waited} (queue-wait threshold ${input.queueWait} ≈ ` +
     `${humanizeIsoDuration(input.queueWait)}); ${capacity}. The job has NOT been cancelled — it keeps its ` +

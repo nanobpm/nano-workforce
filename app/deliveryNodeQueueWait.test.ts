@@ -25,15 +25,15 @@ test("the alert names the job type, the wait and the worker capacity, and says t
     now: "2026-11-22T02:05:00Z",
   });
   assertStringIncludes(r, "No worker picked up `senior:feature` for 2h 5m");
-  assertStringIncludes(r, "3 workers are serving it, 3 are busy");
+  assertStringIncludes(r, "at least 3 workers are on record serving it, at least 3 are busy");
   assertStringIncludes(r, "NOT been cancelled");
 });
 
 test("the alert degrades honestly when capacity is unknown or zero", () => {
   const base = { jobType: "senior:x", queueWait: "PT1H", firstSeenAt: null, now: "2026-11-22T02:00:00Z" };
   assertStringIncludes(buildQueueWaitAlertReason({ ...base, capacity: { serving: null, busy: null } }), "worker capacity for senior:x is unknown");
-  assertStringIncludes(buildQueueWaitAlertReason({ ...base, capacity: { serving: 0, busy: 0 } }), "no worker has been observed serving senior:x");
-  assertStringIncludes(buildQueueWaitAlertReason({ ...base, capacity: { serving: 1, busy: 0 } }), "1 worker is serving it, 0 are busy");
+  assertStringIncludes(buildQueueWaitAlertReason({ ...base, capacity: { serving: 0, busy: 0 } }), "no worker is currently on record serving senior:x");
+  assertStringIncludes(buildQueueWaitAlertReason({ ...base, capacity: { serving: 1, busy: 0 } }), "at least 1 worker is on record serving it, at least 0 are busy");
 });
 
 test("still-queued current attempt → starved with the capacity reason", async () => {
@@ -41,7 +41,7 @@ test("still-queued current attempt → starved with the capacity reason", async 
   await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: null, jobKey: "J1", now: "2026-11-22T00:00:00Z" });
   const r = await deliveryNodeQueueWaitCheck(data, { processInstanceKey: "PI", activationJobType: key, jobType: "senior:feature", queueWait: "PT2H", currentJobKey: "J1", capacity: { serving: 2, busy: 2 }, now: "2026-11-22T02:00:00Z" });
   assertEquals(r.starved, true);
-  assertStringIncludes(r.reason, "2 workers are serving it, 2 are busy");
+  assertStringIncludes(r.reason, "at least 2 workers are on record serving it, at least 2 are busy");
 });
 
 test("an activated current attempt is never alerted; a gone job (no current key) is never alerted", async () => {
