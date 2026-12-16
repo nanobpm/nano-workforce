@@ -57,7 +57,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
-import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
+import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import {
   FRICTION_PROCESS_ID,
@@ -4610,7 +4610,7 @@ export async function pollFeatureJobActivationImpl(
   for (const run of await featureRunsTracking(data).all()) {
     const clear = async () => {
       if (run.active_worker || run.lease_until) {
-        await featureRuns(data).update(run.feature_key, { active_worker: null, lease_until: null, updated_at: now() });
+        await projectFeatureLease(data, run.feature_key, run.process_key ?? null, run.status, null, null);
       }
     };
     if (run.derived_status !== "running" || !run.process_key) {
@@ -4653,7 +4653,7 @@ export async function pollFeatureJobActivationImpl(
     const worker = activated?.worker ?? null;
     const leaseUntil = activated?.deadline ?? null;
     if (worker !== (run.active_worker ?? null) || leaseUntil !== (run.lease_until ?? null)) {
-      await featureRuns(data).update(run.feature_key, { active_worker: worker, lease_until: leaseUntil, updated_at: now() });
+      await projectFeatureLease(data, run.feature_key, run.process_key, run.status, worker, leaseUntil);
     }
   }
 }

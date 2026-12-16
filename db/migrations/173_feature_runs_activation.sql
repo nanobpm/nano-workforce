@@ -1,4 +1,4 @@
--- 171_feature_runs_activation.sql — issue #1071: the implementation agent's worker/lease.
+-- 173_feature_runs_activation.sql — issue #1071: the implementation agent's worker/lease.
 --
 -- Before a feature opens its PR there is no tracked `pull_requests` row, so `GET /run?key=`
 -- reported `activeWorker`/`leaseUntil` null even while an agent held the implement-cell

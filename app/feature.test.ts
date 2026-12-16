@@ -204,6 +204,17 @@ test("startFeature: a re-seed refreshes the persisted custom-instructions text (
   assertEquals(stores.feature_runs.rows[0].custom_instructions, "second steering", "the fresh run's steering wins on a re-seed");
 });
 
+test("startFeature: a re-seed clears the prior run's projected agent lease (issue #1071 review)", async () => {
+  const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
+  const data = memData(stores);
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }) } as any;
+  await startFeature(data, engine, PARSED, "main", false, false);
+  Object.assign(stores.feature_runs.rows[0], { process_key: null, status: "failed", active_worker: "old-agent", lease_until: "2024-01-01T00:00:00Z" });
+  await startFeature(data, engine, PARSED, "main", false, false);
+  assertEquals(stores.feature_runs.rows[0].active_worker, null);
+  assertEquals(stores.feature_runs.rows[0].lease_until, null);
+});
+
 test("startFeature: seeds the single task slice + base-branch brief onto the instance", async () => {
   let captured: any = null;
   const engine = {

@@ -69,6 +69,16 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      if (/^UPDATE "feature_runs" SET "active_worker" = \?, "lease_until" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "process_key" IS \? AND "status" = \?$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.feature_runs?.rows ?? []) {
+          if (r.feature_key === params[3] && (r.process_key ?? null) === params[4] && r.status === params[5]) {
+            Object.assign(r, { active_worker: params[0], lease_until: params[1], updated_at: params[2] });
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (/^UPDATE "pull_requests" SET "merge_human_approval" = 1, "human_approval_submitted" = 1 WHERE "pr_key" = \? AND "process_key" = \? AND "converged_at" IS NULL$/.test(sql)) {
         let changed = 0;
         for (const r of stores.pull_requests?.rows ?? []) {
@@ -3940,4 +3950,30 @@ test("pollFeatureJobActivation surfaces the implement-cell agent lease on a runn
   assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
   assertEquals(stopped.active_worker, null);
   assertEquals(stopped.lease_until, null);
+});
+
+test("pollFeatureJobActivation never publishes an old instance's lease onto a re-seeded run (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null as string | null, lease_until: null as string | null, updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const inner = featureActivationFetch(
+    { "F-1": ["CELL-1"] },
+    { "CELL-1": [{ type: "senior:feature", worker: "old-agent", deadline: "2024-01-01T02:00:00Z", state: "CREATED" }] },
+  );
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    // startFeature re-seeds the row mid-walk: the old key is replaced.
+    run.process_key = "F-NEW";
+    return inner(url, init);
+  }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, null, "the replaced run must not inherit the old agent");
+  assertEquals(run.lease_until, null);
 });

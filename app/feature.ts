@@ -358,6 +358,27 @@ export async function settleSkippedFeatureRun(
   return res.changed > 0;
 }
 
+/** Guarded lease projection (issue #1071 review): write the observed agent lease only if the row is
+ * still the SAME incarnation we read (same `process_key` + `status`). The poller awaits engine calls
+ * between reading and writing, during which `startFeature` may re-seed the row; an unguarded write
+ * would publish the old instance's worker onto the replacement run. Returns whether a row changed. */
+export async function projectFeatureLease(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string | null,
+  status: string,
+  worker: string | null,
+  leaseUntil: string | null,
+): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "active_worker" = ?, "lease_until" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" IS ? AND "status" = ?`,
+      [worker, leaseUntil, new Date().toISOString(), featureKey, processKey, status],
+    );
+  return res.changed > 0;
+}
+
 /** Outcome of {@link settlePrecheckedFeatureRun}: `settled` (this incarnation's row was written),
  *  `pending-key` (the row exists but `startFeature` has not yet published its `process_key`, so the
  *  decision must NOT be dropped — the caller retries), or `stale` (another incarnation / no row). */
@@ -580,6 +601,10 @@ export async function startFeature(
       // issue #810; do NOT expand this PR back into the intake path to fix it here.
       process_key: null,
       pr_key: null,
+      // Issue #1071 review: drop the prior incarnation's projected agent lease atomically with the
+      // process-key reset, so the new run's lookup never shows the old agent.
+      active_worker: null,
+      lease_until: null,
       converge: converge ? 1 : 0,
       auto_merge: autoMerge ? 1 : 0,
       human_approval: humanApproval ? 1 : 0,
