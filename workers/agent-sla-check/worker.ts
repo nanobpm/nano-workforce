@@ -11,8 +11,8 @@
 //     loop arms the next timer fire and the job keeps running.
 import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { deliveryNodeActivationJobType } from "../../app/agentActivationLedger.ts";
-import { deliveryNodeSlaCheck } from "../../app/agentSlaEscalation.ts";
-import type { AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
+import { deliveryNodeQueueWaitCheck, deliveryNodeSlaCheck, observeAgentTypeCapacity } from "../../app/agentSlaEscalation.ts";
+import type { AGENT_QUEUE_WAIT_RESULT_VARS, AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
 
 interface In extends Record<string, unknown> {
   jobType?: string | null;
@@ -23,13 +23,20 @@ interface In extends Record<string, unknown> {
   watchedElement?: string | null;
   /** Issue #1159: the cell's queue-starvation limit has elapsed (see `deliveryNodeSlaCheck`). */
   starved?: boolean | null;
+  /** Issue #1020: QUEUE-WAIT mode. Set (to the elapsed queue-wait threshold) only on a delivery-graph
+   * agent node's `<el>_qChk` task: the check then reports whether the current attempt is still
+   * unclaimed (`agentQueueStarved`) with a capacity-specific `agentQueueReason`, and never touches the
+   * work-SLA verdict. */
+  queueCheck?: string | null;
 }
 // Keys derive from AGENT_SLA_CHECK_RESULT_VARS (reserved agent emit names) so they cannot drift.
-type Out = Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[1], string>;
+type SlaOut = Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[1], string>;
+type QueueOut = Record<(typeof AGENT_QUEUE_WAIT_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_QUEUE_WAIT_RESULT_VARS)[1], string>;
+type Out = SlaOut | QueueOut;
 
-/** The SLA-check element id is `<el>_slaChk`; the watched agent leaf is `<el>_task`. */
+/** The SLA-check element id is `<el>_slaChk` (or the queue-wait check `<el>_qChk`, issue #1020); the watched agent leaf is `<el>_task`. */
 export function watchedTaskElement(checkElementId: string): string {
-  return `${checkElementId.replace(/_slaChk$/, "")}_task`;
+  return `${checkElementId.replace(/_(slaChk|qChk)$/, "")}_task`;
 }
 
 /** Job states an UNFINISHED attempt of the watched task can be in, in PRIORITY tiers. A live attempt
@@ -73,16 +80,33 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     : null;
   const watched = explicit ?? watchedTaskElement(el);
   const currentJobKey = await currentWatchedJobKey(app.engine, pik, watched);
+  const activationJobType = explicit !== null ? jobType : deliveryNodeActivationJobType(jobType, watched);
+  const now = new Date(app.now()).toISOString();
+  const queueWait = typeof job.variables.queueCheck === "string" ? job.variables.queueCheck : "";
+  if (queueWait.length > 0) {
+    const capacity = await observeAgentTypeCapacity(app.data, app.engine, jobType);
+    const { starved, reason } = await deliveryNodeQueueWaitCheck(app.data, {
+      processInstanceKey: pik,
+      currentJobKey,
+      activationJobType,
+      jobType,
+      queueWait,
+      capacity,
+      now,
+    });
+    app.log.info("agent-queue-wait-check", { pik, el, watched, jobType, starved, ...capacity });
+    return { agentQueueStarved: starved, agentQueueReason: reason };
+  }
   const { expired, reason } = await deliveryNodeSlaCheck(app.data, {
     processInstanceKey: pik,
     currentJobKey,
-    activationJobType: explicit !== null ? jobType : deliveryNodeActivationJobType(jobType, watched),
+    activationJobType,
     jobType,
     sla,
     starved: job.variables.starved === true,
     // The injected app clock (virtual under the testkit, live in production) — never wall-clock, so
     // `now` shares the time base of the ledger's `activated_at` and the engine's timers.
-    now: new Date(app.now()).toISOString(),
+    now,
   });
   app.log.info("agent-sla-check", { pik, el, watched, jobType, expired });
   return { agentSlaExpired: expired, agentSlaReason: reason };

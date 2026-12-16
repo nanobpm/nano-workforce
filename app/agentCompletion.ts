@@ -24,7 +24,7 @@ import { readFileSync } from "node:fs";
 import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
-import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
@@ -206,7 +206,7 @@ export function escalationFormId(elementId: string): string | undefined {
   // retry-capable ESCALATION_FORM. Mapping the wait twin to ESCALATION_FORM would denormalise a bogus
   // "Retry this step" onto its Tasks row (the wait process silently ignores `decision`) whenever the
   // engine omits `formKey` (PR #863 review, app/agentCompletion.ts:186).
-  if (isDeliveryWaitEscalationTwin(elementId)) return GENERIC_HUMAN_FORM;
+  if (isDeliveryWaitEscalationTwin(elementId) || isDeliveryQueueEscalationTwin(elementId)) return GENERIC_HUMAN_FORM;
   return ESCALATION_FORM_BY_ELEMENT[elementId] ?? (isDeliveryEscalationTwin(elementId) ? ESCALATION_FORM : undefined);
 }
 

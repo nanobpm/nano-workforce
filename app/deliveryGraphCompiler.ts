@@ -55,7 +55,7 @@ import {
   stripXmlInvalidChars,
   validateDeliveryGraph,
 } from "./deliveryGraph.ts";
-import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
+import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
@@ -205,6 +205,10 @@ export const DELIVERY_NODE_DEFAULT_TIMEOUT = "PT1H";
  * detection delay to that interval (a shorter SLA is checked at its own length). */
 export const AGENT_SLA_CHECK_MAX_INTERVAL = "PT5M";
 
+/** Issue #1020: the fallback queue-wait threshold for a never-activated agent-node job (twice the
+ * default node SLA). The runner normally seeds `agentQueueWait(timeout)` per node. */
+export const AGENT_QUEUE_WAIT_DEFAULT = "PT2H";
+
 /** The BPMN element id a `human` node's inlined user task carries. One user task per human node (the
  * compiled one-shot inlines each), so the id is per-node (`delivery-human-task__<element>`) — the
  * `isDeliveryHumanElement` convention (single source of truth in `deliveryHuman.ts`) is what keeps it
@@ -230,6 +234,11 @@ function escalationTaskElement(element: string, kind?: DeliveryNode["kind"]): st
  * (`delivery-human-task__…` → recognised by `isDeliveryHumanElement`, routed onto the Tasks inbox), so
  * a producer that finishes without doing its job escalates AT that node and is answerable by a human
  * OR an agent. */
+/** Issue #1020: an agent node's queue-wait capacity alert twin (`delivery-human-task__<el>__esc__queue`). */
+function queueEscalationTaskElement(element: string): string {
+  return `${DELIVERY_HUMAN_ELEMENT}__${element}${DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX}`;
+}
+
 function contractEscalationTaskElement(element: string): string {
   return `${DELIVERY_HUMAN_ELEMENT}__${element}${DELIVERY_CONTRACT_TWIN_SUFFIX}`;
 }
@@ -1779,6 +1788,9 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       // derived by the runner from the SAME resolved timeout) — falls back to the max interval so a
       // hand-seeded instance still gets a bounded, non-zero cadence.
       inputs.push({ source: `=if (is defined(${cfg("slaCheckEvery").slice(1)}) and ${cfg("slaCheckEvery").slice(1)} != null) then ${cfg("slaCheckEvery").slice(1)} else ${feelStr(AGENT_SLA_CHECK_MAX_INTERVAL)}`, target: "slaCheckEvery" });
+      // Issue #1020: the separate, LONGER queue-wait threshold (runner-derived `agentQueueWait`), falling
+      // back to the default so a hand-seeded instance never arms a null (instant) timer.
+      inputs.push({ source: `=if (is defined(${cfg("queueWait").slice(1)}) and ${cfg("queueWait").slice(1)} != null) then ${cfg("queueWait").slice(1)} else ${feelStr(AGENT_QUEUE_WAIT_DEFAULT)}`, target: "queueWait" });
       // Stage 0 transcript correlation (#543): seed the transcript URL base so the completing fleet
       // worker can append its own jobKey-scoped stream and emit `transcriptUrl` (below). `transcriptUrlBase`
       // is a top-level launch variable (deliveryRunner) — guarded so a hand-seeded instance without it
@@ -2374,7 +2386,7 @@ function serviceBodyLines(
         // The SLA check is a SERIAL loop (fork → timer → check → timer), not a cycle boundary, so at
         // most ONE `pr.agent-sla-check` job can ever be pending: a queued/incidented check holds the
         // loop's single token and no further timer is armed until it completes.
-        `        <bpmn:parallelGateway id="${el}_wfork"><bpmn:incoming>${el}_wf</bpmn:incoming><bpmn:outgoing>${el}_w0</bpmn:outgoing><bpmn:outgoing>${el}_wl</bpmn:outgoing></bpmn:parallelGateway>`,
+        `        <bpmn:parallelGateway id="${el}_wfork"><bpmn:incoming>${el}_wf</bpmn:incoming><bpmn:outgoing>${el}_w0</bpmn:outgoing><bpmn:outgoing>${el}_wl</bpmn:outgoing><bpmn:outgoing>${el}_wq</bpmn:outgoing></bpmn:parallelGateway>`,
         ...taskLines([`${el}_w0`], `${el}_w1`, "        "),
                 // TERMINATE (scoped to `<el>_work`): the agent's completion must cancel any still-pending SLA
         // check (queued/incidented `pr.agent-sla-check` job), or its live token would keep `<el>_work`
@@ -2387,6 +2399,7 @@ function serviceBodyLines(
         `          <bpmn:timerEventDefinition id="${el}_ted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration></bpmn:timerEventDefinition>`,
         "        </bpmn:intermediateCatchEvent>",
         ...agentSlaCheckLines(el, reservedFlagTargets),
+        ...agentQueueWaitLines(el, nodeId, descriptor, taskName, reservedFlagTargets),
         `  ${flow(`${el}_wf`, `${el}_wstart`, `${el}_wfork`)}`,
         `  ${flow(`${el}_wl`, `${el}_wfork`, `${el}_be`)}`,
         `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_task`)}`,
@@ -2503,7 +2516,7 @@ function serviceBodyLines(
  * ledger: while the job is still queued (or its activation is not yet observed) or its work budget
  * (`activated_at + nodeTimeout`) has not elapsed, it reports `false` and loops back to the single timer to arm the next check — the
  * LIVE job is never cancelled or re-queued, so a lease racing the check is harmless and queue time never
- * escalates (queue / capacity alerting is #1020). Once the budget has elapsed since activation it
+ * escalates (queue / capacity alerting is the separate non-cancelling {@link agentQueueWaitLines} branch, #1020). Once the budget has elapsed since activation it
  * reports `true` into `<el>_slaExpired`, which fires the interrupting conditional boundary on
  * `<el>_work` into the timeout escalation, whose context carries `<el>_slaReason` (worker + activation
  * time). Outputs are node-scoped (root-published, like `contractMet`, so the condition reads them on
@@ -2526,6 +2539,52 @@ function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): str
     `  ${flow(`${el}_i2`, `${el}_be`, `${el}_slaChk`)}`,
     // Loop back to the ONE timer: the next check is armed only after this one completes.
     `  ${flow(`${el}_s0`, `${el}_slaChk`, `${el}_be`)}`,
+  ];
+}
+
+/** The agent-node QUEUE-WAIT / capacity alert (issue #1020): a third, NON-cancelling branch inside
+ * `<el>_work`. A single `=queueWait` timer (the separate, longer threshold the runner seeds — see
+ * `agentQueueWait`) runs `pr.agent-sla-check` in queue mode; when the watched job's current attempt is
+ * still unclaimed it parks a capacity alert (`…__esc__queue`, generic acknowledge-only form) naming the job type,
+ * the wait, and the observed worker capacity. The agent job is NEVER cancelled or re-queued — it keeps
+ * its queue position — and the alert sits on a plain end, so the agent's completion (the scope's
+ * TERMINATE end) or the work-SLA boundary withdraws an unanswered alert. One alert per attempt. */
+function agentQueueWaitLines(el: string, nodeId: string, descriptor: string, taskName: string, reservedTargets: readonly string[]): string[] {
+  const starvedVar = nodeControlVar(el, "queueStarved", reservedTargets);
+  const reasonVar = nodeControlVar(el, "queueReason", reservedTargets);
+  const alert = queueEscalationTaskElement(el);
+  const context = `=${feelStr(`Node ${nodeId} (${descriptor}) is still waiting for a worker: `)} + (if (is defined(${reasonVar}) and ${reasonVar} != null) then string(${reasonVar}) else "")`;
+  return [
+    `        <bpmn:intermediateCatchEvent id="${el}_qt" name="Queue-wait threshold">`,
+    `          <bpmn:incoming>${el}_wq</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_q0</bpmn:outgoing>`,
+    `          <bpmn:timerEventDefinition id="${el}_qted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=queueWait</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:serviceTask id="${el}_qChk" name="Still unclaimed by any worker?">`,
+    "          <bpmn:extensionElements>",
+    '            <zeebe:taskDefinition type="pr.agent-sla-check" />',
+    "            <zeebe:ioMapping>",
+    '              <zeebe:input source="=queueWait" target="queueCheck" />',
+    `              <zeebe:output source="=agentQueueReason" target="${reasonVar}" />`,
+    `              <zeebe:output source="=agentQueueStarved = true" target="${starvedVar}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_q0</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_q1</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `        <bpmn:exclusiveGateway id="${el}_qg" name="still queued?" default="${el}_q2">`,
+    `          <bpmn:incoming>${el}_q1</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_q2</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${el}_q3</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    ...escalationTaskLines(alert, nodeId, [`${el}_q3`], `${el}_q4`, context, { displayName: `${taskName} — no worker capacity` }),
+    `        <bpmn:endEvent id="${el}_qend"><bpmn:incoming>${el}_q2</bpmn:incoming><bpmn:incoming>${el}_q4</bpmn:incoming></bpmn:endEvent>`,
+    `  ${flow(`${el}_wq`, `${el}_wfork`, `${el}_qt`)}`,
+    `  ${flow(`${el}_q0`, `${el}_qt`, `${el}_qChk`)}`,
+    `  ${flow(`${el}_q1`, `${el}_qChk`, `${el}_qg`)}`,
+    `  ${flow(`${el}_q2`, `${el}_qg`, `${el}_qend`)}`,
+    `        <bpmn:sequenceFlow id="${el}_q3" name="unclaimed" sourceRef="${el}_qg" targetRef="${alert}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${starvedVar} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `  ${flow(`${el}_q4`, alert, `${el}_qend`)}`,
   ];
 }
 
