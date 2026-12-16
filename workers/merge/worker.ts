@@ -34,6 +34,7 @@ import {
   confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
+  fetchDraftHold,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -134,6 +135,8 @@ export function makeHandler(deps: {
   readHeadSha: HeadReader;
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
+  /** Human draft-hold reader (issue #1140); tests stub it. */
+  readDraftHold?: (repo: string, number: number) => Promise<boolean | null>;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -152,6 +155,7 @@ export function makeHandler(deps: {
   };
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
+  const readDraftHold = deps.readDraftHold ?? ((r: string, n: number) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""));
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
@@ -217,6 +221,30 @@ export function makeHandler(deps: {
       "PR was closed on GitHub without merging (e.g. superseded) — abandoning the merge loop",
     );
     return { mergeStatus: "abandoned" };
+  }
+
+  // OPERATOR HOLD (issue #1140): the land-time choke point every path to `attempt-merge` crosses (the
+  // poller's `merge-ready`, the stall probe, a retry reply). Two holds refuse the landing outright:
+  //   • merge intent withdrawn — the row's `merge_requested` projection is 0 (an adopted
+  //     `--autoMerge=false` resubmit narrowed the merge stage);
+  //   • a HUMAN draft hold — the PR is a draft that a person converted back to draft (or whose
+  //     timeline is unreadable: fail CLOSED). A draft is never landed, and the worker never un-drafts.
+  // Both escalate (blocked) so the human who placed the hold decides; nothing is queued or merged.
+  const holdRow = await app.data.table("pull_requests", "pr_key").get(prKey).catch(() => undefined);
+  const intentWithdrawn = holdRow != null && Reflect.get(holdRow, "merge_requested") === 0;
+  const draftHeld = pre?.isDraft === true && (await readDraftHold(repo, prNumber).catch(() => null)) !== false;
+  if (intentWithdrawn || draftHeld) {
+    const detail = intentWithdrawn
+      ? "merge intent was withdrawn for this run (autoMerge=false) — the merge stage is on hold"
+      : "the PR is a draft placed on hold by a person (converted to draft) — a draft hold is never overridden";
+    await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail, at: now });
+    return {
+      mergeStatus: "blocked",
+      status: "blocked",
+      question: intentWithdrawn
+        ? `Merge refused: ${detail}. Re-run converge with autoMerge=true to release the hold and reply to retry, or cancel the run.`
+        : `Merge refused: ${detail}. Mark the PR ready for review (gh pr ready ${prNumber} --repo ${repo}) to release the hold and reply to retry, or cancel the run.`,
+    };
   }
 
   // MERGE-LOOP BACKSTOP (issue #923 §3): refuse to land without a HEAD-CURRENT Copilot review. The

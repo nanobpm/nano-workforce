@@ -1695,6 +1695,29 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
   });
 });
 
+// Issue #1140: `--autoMerge=false` against a loop already in its MERGE stage (converged, `process_key`
+// re-pointed at the merge-loop, which reads no merge-intent variable) must withdraw merge intent on the
+// durable projection that /status, the merge poller and the land-time worker read — camunda-schema-
+// bundler#67 answered "reconciled" yet kept `merge.effective=true` and merged.
+test("a review-only adopter withdraws merge intent from a loop in its merge stage (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    assertEquals(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "merge intent withdrawn on the merge stage");
+    assertEquals(merging.narrowed, [], "the merge-loop instance itself is not written to");
+    assertEquals((await rows.get(pr.prKey))?.auto_resolve_escalations ?? 0, 0, "the steward opt-in is untouched");
+
+    // A plain resubmit (no explicit autoMerge) does NOT release the hold; an explicit autoMerge=true does.
+    await submitPr(merging.data, merging.engine, pr);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "an implicit default never releases the hold");
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "explicit autoMerge=true releases the hold");
+  });
+});
+
 // Steward opt-in is monotonic too (issue #889 review): an opted-in caller adopting a live loop widens
 // the durable subject row to opted-in (the steward reads `auto_resolve_escalations` off the row, not a
 // process variable), and a non-opted-in retry must never downgrade an already-opted-in row. This is

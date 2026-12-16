@@ -75,6 +75,8 @@ all required checks pass); better, push your fix and let the convergence loop ow
    pushes don't re-run CI, produce a fresh head run as documented (typically
    `gh pr ready` for a draft, or close+reopen), so a fresh `pull_request` run
    validates your fix.
+   **Never `gh pr ready` a PR a person converted to draft** — a human draft is a
+   merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
 
 ## Return contract
 

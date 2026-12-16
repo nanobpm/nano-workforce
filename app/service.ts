@@ -64,6 +64,7 @@ import {
   ensurePromotionPr,
   fetchBranchHead,
   fetchDefaultBranch,
+  fetchDraftHold,
   fetchIssueState,
   fetchLatestCopilotReview,
   fetchPrHead,
@@ -1307,6 +1308,20 @@ async function submitPrCritical(
         (existing.root_request_key == null || existing.root_request_key === parsed.prKey)
       ) {
         await table.update(parsed.prKey, { root_request_key: rootRequestKey });
+      }
+      // Merge stage (issue #1140): a loop that already converged is owned by its merge-loop instance
+      // (`startMerge` re-pointed `process_key` and stamped `merge_requested = 1`). The merge-loop reads
+      // no merge-intent variable, so the narrowing below never reached it — `--autoMerge=false`
+      // answered "reconciled" while `/status` kept `merge.effective=true` and the PR merged. Withdraw
+      // the intent on the durable projection instead: the merge poller and the land-time `pr.merge`
+      // worker both refuse a `merge_requested = 0` row. An EXPLICIT `autoMerge: true` resubmit restores
+      // it (that is the operator's release of the hold — the merge stage was already approved for
+      // merge once, so restoring it cannot force a merge the operator never asked for).
+      if (existing.converged_at != null) {
+        const wanted = !mergeIntent ? 0 : autoMerge === true ? 1 : null;
+        if (wanted !== null && existing.merge_requested !== wanted) {
+          await table.update(parsed.prKey, { merge_requested: wanted });
+        }
       }
       if (!mergeIntent && existing.converged_at == null && existing.merge_requested !== 0) {
         const loopKey = existing.process_key;
@@ -3676,6 +3691,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         console.log(`[poller] merge owner terminal (cancelled) — leaving ${prKey} abandoned, no merge message published`);
         continue;
       }
+      // MERGE-INTENT HOLD (issue #1140): an operator who re-ran `converge --autoMerge=false` against a
+      // loop already in its merge stage withdrew merge intent (`submitPrCritical` stamps
+      // `merge_requested = 0` on the adopted merge-loop row). Publish nothing that could advance it to
+      // `attempt-merge`; the land-time worker refuses it too (workers/merge), so the stall-probe path
+      // cannot land it either. The row stays scanned, so a later `--autoMerge=true` resubmit resumes it.
+      if (pr.merge_requested === 0) {
+        console.log(`[poller] merge intent withdrawn (autoMerge=false) -> holding, not merging -> ${prKey}`);
+        continue;
+      }
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
@@ -3700,6 +3724,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // NOT yet validated (red/pending checks, open threads, a conflict, or an unreadable state) —
         // escalate with an ACTIONABLE "mark it ready" message, instead of `continue`-looping forever
         // or surfacing GitHub's opaque "blocked" refusal.
+        // HUMAN DRAFT HOLD (issue #1140): a PR a person converted back to draft is a merge hold, never
+        // a recovered draft awaiting promotion. Neither remedy (1) nor (2) may un-draft it, and nothing
+        // is published: the row stays `waiting_merge` (still scanned every pass), so marking it ready
+        // again — the human's release of the hold — resumes the normal merge arm. An unreadable
+        // timeline fails CLOSED (treated as held): auto-promoting a draft we cannot prove is ours is
+        // exactly how camunda-schema-bundler#67 was merged out from under its operator.
+        if ((await fetchDraftHold(repo, number, token)) !== false) {
+          console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
+          continue;
+        }
         if (draftPromotionReady(st, protocol ?? undefined)) {
           // Promote WITHOUT touching `fresh_head_run_head` (PR #968 review): that column is
           // `maybeEnsureFreshHeadRun`'s one-shot de-dupe for the close/reopen CI-start, NOT a

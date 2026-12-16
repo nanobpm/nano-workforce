@@ -16,7 +16,7 @@
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
-import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
+import { adoptedConvergenceWarning, customInstructionsWarnings } from "../app/effectiveSettings.ts";
 import { fetchIssueLabels } from "../app/github.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -101,7 +101,7 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   });
   const adopted = "alreadyRunning" in result && result.alreadyRunning === true;
   if (adopted) {
-    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [ADOPTED_CONVERGENCE_WARNING] } };
+    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [adoptedConvergenceWarning({ autoMerge, autoResolveEscalations })] } };
   }
   const warnings: string[] = [];
   if (typeof body.maxRounds === "number" && body.maxRounds !== maxRounds) {

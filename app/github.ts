@@ -885,7 +885,7 @@ export async function fetchReviewThreads(
 
   const fetchPage = async (after: string | null): Promise<ReviewThreadsResponse> => {
     if (useGh) {
-      const args = ["api", "graphql", "-f", `query=${query}`, "-F", `o=${owner}`, "-F", `r=${name}`, "-F", `n=${number}`];
+      const args = ["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-F", `after=${after}`);
       const out = await runGh(args);
       const payload: unknown = JSON.parse(out);
@@ -3739,6 +3739,57 @@ export async function fetchIssueState(
     });
     if (!r.ok) return null;
     return norm(await r.json());
+  } catch {
+    return null;
+  }
+}
+
+/** A draft-state timeline event as the draft-hold classifier reads it (issue #1140). */
+export interface DraftTimelineEvent {
+  /** `ConvertToDraftEvent` (someone converted an open PR to draft) or `ReadyForReviewEvent`. */
+  type: string;
+}
+
+/** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)
+ *
+ * The app only ever opens a PR AS a draft (a recovered PR, issue #967) — it never CONVERTS an open
+ * PR to draft. So a `ConvertToDraftEvent` that is the latest draft-state transition on the timeline
+ * means a person deliberately pulled the PR back to draft: that is a merge hold the poller must never
+ * override (no mark-ready promotion, no `gh pr ready` fresh-head-run self-heal, no merge). A draft
+ * with NO convert event (born draft) is the app's own recovered draft and stays promotable after
+ * validation. `null` (timeline unreadable) is returned as `null` — callers fail CLOSED on it. */
+export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null): boolean | null {
+  if (events === null) return null;
+  const last = events[events.length - 1];
+  return last?.type === "ConvertToDraftEvent";
+}
+
+/** Read the PR's draft-state transitions (oldest → newest) and classify a human draft hold
+ * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
+ * caller fails closed (treats the draft as held). Never throws. */
+export async function fetchDraftHold(repo: string, number: number | string, token: string): Promise<boolean | null> {
+  const [owner, name] = repo.split("/");
+  const query =
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+  const parse = (raw: unknown): boolean | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    const nodes = Reflect.get(Reflect.get(Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {}, "timelineItems") ?? {}, "nodes");
+    if (!Array.isArray(nodes)) return null;
+    return classifyDraftHold(nodes.map((n: unknown) => ({ type: String((n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : "") ?? "") })));
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`]);
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
   } catch {
     return null;
   }

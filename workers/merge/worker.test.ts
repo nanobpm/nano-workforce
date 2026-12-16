@@ -1398,3 +1398,54 @@ test("pr.merge #1240: a post attempt that GitHub rate-limits is charged to the m
     assertEquals(calls.filter(isPost).length >= 1, true);
   });
 });
+
+// Issue #1140: the land-time operator-hold choke point. camunda-schema-bundler#67 was merged after
+// its operator (a) re-ran converge with autoMerge=false and (b) converted the PR to draft.
+function holdHandler(draftHold: boolean | null) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+    readHeadSha: async () => "reviewedhead",
+    readDraftHold: async () => draftHold,
+  });
+}
+function holdRoutes(draft: boolean) {
+  return (url: string): Response | null => {
+    if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }));
+    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, state: "open", draft, mergeable_state: "clean" }));
+    return null;
+  };
+}
+
+test("pr.merge #1140: refuses to land when merge intent was withdrawn (merge_requested = 0)", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 0 });
+    const out = (await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("autoMerge=false"), true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+    assertEquals(stores.merges.at(-1)?.method, "operator-hold");
+  });
+});
+
+test("pr.merge #1140: never lands a draft a person converted to draft (human hold)", async () => {
+  for (const hold of [true, null]) {
+    await withGithub(holdRoutes(true), async (calls) => {
+      const { app } = fakeApp();
+      const out = (await holdHandler(hold)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(String(out.question).includes("gh pr ready"), true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url) || /graphql/.test(c.url)), false);
+    });
+  }
+});
+
+test("pr.merge #1140: a non-held, merge-requested PR still lands", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const out = (await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "merged");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), true);
+  });
+});

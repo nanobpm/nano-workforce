@@ -94,9 +94,19 @@ export const ALREADY_RUNNING_WARNING =
 
 /** The warning for an ADOPTED convergence loop: the live run keeps its own budget/instructions, but a
  * resubmission still reconciles a narrower merge policy, an escalation-steward opt-in, and new
- * dependencies onto it (`submitPrCritical`, app/service.ts), so "NOT applied" would be false there. */
-export const ADOPTED_CONVERGENCE_WARNING =
-  "a convergence loop is already active for this PR — it was adopted: autoMerge=false/convergeOnly, autoResolveEscalations=true and new dependsOn entries were reconciled onto the live run; maxRounds and customInstructions were NOT applied (the live run keeps its own)";
+ * dependencies onto it (`submitPrCritical`, app/service.ts), so "NOT applied" would be false there.
+ *
+ * Issue #1140: the warning names ONLY what THIS request actually asked for — the old static text
+ * claimed `autoResolveEscalations=true` was reconciled on every adoption, so an operator who never
+ * asked for it read it as having been switched on. */
+export function adoptedConvergenceWarning(req: { autoMerge: boolean | undefined; autoResolveEscalations: boolean }): string {
+  const applied: string[] = [];
+  if (req.autoMerge === false) applied.push("autoMerge=false (merge intent withdrawn, including a loop already in its merge stage)");
+  else if (req.autoMerge === true) applied.push("autoMerge=true (restores merge intent only on a loop already in its merge stage)");
+  if (req.autoResolveEscalations) applied.push("autoResolveEscalations=true");
+  applied.push("new dependsOn entries");
+  return `a convergence loop is already active for this PR — it was adopted: ${applied.join(", ")} reconciled onto the live run; autoResolveEscalations is unchanged unless requested; maxRounds and customInstructions were NOT applied (the live run keeps its own)`;
+}
 
 /** Warn when supplied custom instructions were normalised away (blank) or trimmed. */
 export function customInstructionsWarnings(requested: unknown): string[] {
