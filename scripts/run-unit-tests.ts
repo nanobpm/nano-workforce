@@ -47,6 +47,16 @@ const VALUE_FLAGS = new Set([
   "--conditions",
 ]);
 
+/**
+ * Flags whose meaning is SUITE-level and silently breaks when forwarded to each single-file child.
+ * Rejected loudly rather than forwarded.
+ */
+const SUITE_LEVEL_FLAGS = new Map<string, string>([
+  ["--test-shard", "shard 2/2 of one file runs nothing yet passes; shard the file list instead"],
+  ["--test-concurrency", "it would limit only each single-file child, not the suite; use TEST_CONCURRENCY"],
+  ["--test-reporter-destination", "every child would overwrite the same report; reports are not aggregated"],
+]);
+
 /** Split runner argv into flags forwarded to each `node --test` child and the explicit file list. */
 export function splitArgs(argv: readonly string[]): { flags: string[]; files: string[] } {
   const flags: string[] = [];
@@ -55,10 +65,9 @@ export function splitArgs(argv: readonly string[]): { flags: string[]; files: st
     const a = argv[i];
     if (a === undefined) continue;
     if (a.startsWith("--")) {
-      // Sharding is meaningless per single-file child (shard 2/2 of one file runs nothing yet passes).
-      if (a === "--test-shard" || a.startsWith("--test-shard=")) {
-        throw new Error("--test-shard is not supported by the per-file runner; shard the file list instead");
-      }
+      const name = a.split("=", 1)[0] ?? a;
+      const why = SUITE_LEVEL_FLAGS.get(name);
+      if (why !== undefined) throw new Error(`${name} is not supported by the per-file runner: ${why}`);
       flags.push(a);
       const next = argv[i + 1];
       if (!a.includes("=") && VALUE_FLAGS.has(a) && next !== undefined) {

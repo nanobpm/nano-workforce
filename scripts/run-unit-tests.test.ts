@@ -87,3 +87,10 @@ test("splitArgs: --test-shard is rejected (per-file children would silently run 
   assert.throws(() => splitArgs(["--test-shard=2/2"]), /--test-shard/);
   assert.throws(() => splitArgs(["--test-shard", "2/2"]), /--test-shard/);
 });
+
+test("splitArgs: suite-level flags that break per-file are rejected (both forms)", () => {
+  for (const f of ["--test-concurrency", "--test-reporter-destination"]) {
+    assert.throws(() => splitArgs([`${f}=1`]), new RegExp(f));
+    assert.throws(() => splitArgs([f, "1"]), new RegExp(f));
+  }
+});
