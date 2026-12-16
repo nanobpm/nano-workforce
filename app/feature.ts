@@ -25,7 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
-import { releaseRepoLocksOf } from "./repoLockRows.ts";
+import { rebindRepoLocks, releaseRepoLocksOf } from "./repoLockRows.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -550,8 +550,14 @@ export async function startFeature(
   );
   if (trackedExisting) {
     // Issue #1319: the prior (terminal) incarnation's lock row is keyed by the process key this re-seed
-    // NULLs; once it moves on the reconciler could never resolve it again. Release it first.
-    await releaseRepoLocksOf(data, trackedExisting.process_key);
+    // NULLs; once it moves on the reconciler could never resolve it again. A restart is also allowed from
+    // `converging`, whose handed-off PR may still be in flight (e.g. waiting_merge): rebind the lock onto
+    // the PR key so it keeps its exclusive hold until the PR itself ends. With no PR, release it.
+    if (trackedExisting.pr_key && trackedExisting.process_key) {
+      await rebindRepoLocks(data, trackedExisting.process_key, trackedExisting.pr_key);
+    } else {
+      await releaseRepoLocksOf(data, trackedExisting.process_key);
+    }
     await table.update(parsed.planKey, {
       status: "running",
       base_branch: base,

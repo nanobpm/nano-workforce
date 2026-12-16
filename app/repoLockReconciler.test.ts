@@ -293,6 +293,19 @@ test("restart before the poll: a terminal feature's process-key lock is released
   await releaseRepoLocksOf(data, null);
 });
 
+test("restart of a converging feature: its in-flight PR keeps the exclusive lock (rebound to the PR key)", async () => {
+  const { data, db } = fresh();
+  const { engine } = fakeEngine();
+  seedRun(db, "o/r#4", "converging");
+  seedPr(db, "o/r#88", "waiting_merge", "p9");
+  db.prepare(`UPDATE feature_runs SET process_key='9101', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
+  seedLock(db, "o/r", "9101", "exclusive", "held", "1");
+  await rebindRepoLocks(data, "9101", "o/r#88"); // startFeature's re-seed step when a PR was handed off
+  db.prepare(`UPDATE feature_runs SET status='running', process_key='9102', pr_key=NULL WHERE feature_key='o/r#4'`).run();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  assert.deepEqual(locks(db).map((l) => l.run_key), ["o/r#88"]);
+});
+
 test("restart before the poll: a resubmitted PR's old process-key lock stays resolvable and is released when it ends", async () => {
   const { data, db } = fresh();
   seedPr(db, "o/r#77", "converged", "p1");
