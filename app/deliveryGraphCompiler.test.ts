@@ -4694,3 +4694,29 @@ test("#1028 a policy-flagged agent's edgeless enrollment keeps pr skip-exempt", 
   const withSlack = gateFor((await compileOk({ name: "flag-slack", nodes: [agent, slack], edges: [{ from: "a.pr", to: "notify" }] })).bpmn);
   assert(!withSlack.includes('status = "skipped") or (is defined(pr)'), "a slack consumer still keeps the gate");
 });
+
+// PR #1302 review (thread r4948720822): a skipped wait publishes null for its own emits, so a wait is a
+// skip-aware consumer only when every fact-qualified consumer downstream of it is (transitively) too.
+test("#1028 a wait feeding a skip-unaware consumer does not grant the skip exemption", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(issue\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (sinkTarget: string) => ({
+    name: `chain-${sinkTarget}`,
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "issue", type: "url" }] },
+      { id: "w", kind: "wait", wait: { kind: "issue", target: "a.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "sink", kind: "connector", connector: { target: sinkTarget, payload: { pr: "w.pr" } } },
+    ],
+    edges: [
+      { from: "a.issue", to: "w" },
+      { from: "w.pr", to: "sink" },
+    ],
+  });
+  const slack = gateFor((await compileOk(graph("slack"))).bpmn);
+  assert(!slack.includes('status = "skipped") or (is defined(issue)'), "wait → slack keeps the non-null gate");
+  const conv = gateFor((await compileOk(graph("converge-merge"))).bpmn);
+  assert(conv.includes('status = "skipped") or (is defined(issue)'), "wait → converge takes the skip");
+});

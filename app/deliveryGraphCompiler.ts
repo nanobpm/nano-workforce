@@ -160,7 +160,7 @@ export function requiredEmitsByNodeId(
 
 /**
  * Issue #1028 (PR #1302 review): the required emits of `producer` that a `skipped` agent may leave null.
- * A fact is exempt only when EVERY consumer that binds it can complete as a skip no-op: a
+ * A fact is exempt only when EVERY consumer that binds it (transitively through waits) can complete as a skip no-op: a
  * `connector` with a converge target (`skippedConvergeSources`) or a `wait` (late-bound probe target,
  * `skippedTargetDetail`); a policy-flagged agent's lowered enrollment is itself a skip-aware converge
  * connector. Any other consumer (a non-converge connector, a human, an agent) ignores the skip marker,
@@ -178,15 +178,31 @@ export function skipExemptEmits(
   if (producer.agent !== undefined && agentEnrollmentTarget(producer.agent) !== null) exempt.add("pr");
   for (const e of edges) {
     if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
-    const consumer = nodes.find((n) => n.id === e.to);
-    const aware =
-      consumer !== undefined &&
-      (consumer.kind === "wait" || (consumer.kind === "connector" && isConvergeTarget(consumer.connector.target.trim())));
-    if (aware) exempt.add(e.fromFact);
+    if (skipAwareConsumer(e.to, nodes, edges, new Set([producer.id]))) exempt.add(e.fromFact);
     else blocked.add(e.fromFact);
   }
   for (const f of blocked) exempt.delete(f);
   return exempt;
+}
+
+/** Whether `id` completes as a skip no-op WITHOUT handing a null required fact to a skip-blind node.
+ * A converge connector is a sink for the skip. A `wait` is skip-aware but, when skipped, publishes
+ * null for each of its own emits — so it is aware only if EVERY fact-qualified consumer of the wait's
+ * emits is (transitively) skip-aware too (PR #1302 review r4948720822). Fails closed on unknown kinds
+ * and on a cycle. */
+function skipAwareConsumer(
+  id: string,
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string }[],
+  seen: Set<string>,
+): boolean {
+  if (seen.has(id)) return false;
+  const consumer = nodes.find((n) => n.id === id);
+  if (consumer === undefined) return false;
+  if (consumer.kind === "connector") return isConvergeTarget(consumer.connector.target.trim());
+  if (consumer.kind !== "wait") return false;
+  const next = new Set(seen).add(id);
+  return edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareConsumer(e.to, nodes, edges, next));
 }
 
 export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boolean }): string | null {
