@@ -521,7 +521,7 @@ export function featureTaskId(issueNumber: number): string {
  * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
 const featureLaunchChains = new Map<string, Promise<void>>();
 
-function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = featureLaunchChains.get(key) ?? Promise.resolve();
   // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.
   const run = prev.then(fn, fn);
@@ -617,7 +617,11 @@ async function startFeatureSerialized(
   if (
     trackedExisting &&
     trackedExisting.process_key != null &&
-    !FEATURE_TERMINAL_STATUSES.some((s) => s === trackedExisting.derived_status)
+    (!FEATURE_TERMINAL_STATUSES.some((s) => s === trackedExisting.derived_status) ||
+      // `record-feature` writes `opened` BEFORE the instance reaches its End event (issue #810 §B), so
+      // an `opened` incarnation WITHOUT the engine-completion marker may still be live: never launch a
+      // second instance over it. Edge (4)/(2) of the poller stamps the marker once it settles.
+      (trackedExisting.derived_status === "opened" && trackedExisting.engine_completed_at == null))
   ) {
     return {
       featureKey: parsed.planKey,

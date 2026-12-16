@@ -57,7 +57,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
-import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted } from "./feature.ts";
+import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import {
   FRICTION_PROCESS_ID,
@@ -6616,8 +6616,14 @@ export async function pollFeatureDelivery(
         const state = match ? String(match.state ?? "").trim().toUpperCase() : null;
         if (state === "ACTIVE") continue;
         if (state !== null && !ENGINE_TERMINAL_STATES.has(state)) continue;
+        await stampFeatureEngineCompleted(data, run.feature_key, processKey);
+      } else {
+        // A null `process_key` may be a launch still awaiting `createInstance` (PR #1329 review), not a
+        // settled phantom: stamp it UNDER the same per-key launch lock, so it runs only after any in-flight
+        // launch settled. The stamp's `process_key IS NULL` CAS is then a no-op once the key is installed,
+        // and only a genuinely keyless phantom is stamped.
+        await withFeatureLaunchLock(run.feature_key.toLowerCase(), () => stampFeatureEngineCompleted(data, run.feature_key, null));
       }
-      await stampFeatureEngineCompleted(data, run.feature_key, run.process_key ?? null);
     } catch (err) {
       console.error(`[poller] feature engine-completion ${run.feature_key}: ${err}`);
     }

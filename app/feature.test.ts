@@ -370,7 +370,7 @@ test("startFeature: a settled run is restarted in place (status reset, pr/outcom
       rows: [
         {
           feature_key: "owner/repo#42",
-          status: "opened",
+          status: "opened", engine_completed_at: "2026-01-01T00:00:00.000Z",
           process_key: "PI-OLD",
           pr_key: "owner/repo#100",
           outcome: "prior run",
@@ -407,7 +407,7 @@ test("startFeature: the re-seed window nulls process_key so a concurrent COMPLET
         feature_key: "owner/repo#42",
         repo: "owner/repo",
         issue_number: 42,
-        status: "opened", // a prior settled incarnation
+        status: "opened", engine_completed_at: "2026-01-01T00:00:00.000Z", // a prior settled incarnation
         process_key: "PI-OLD",
         pr_key: "owner/repo#100",
         delivery_label: "PR raised",
@@ -611,7 +611,7 @@ test("startFeature: coalesces title to the key when the fetch yields nothing (in
 test("startFeature: repopulates a non-blank title on the in-place restart (update path)", async () => {
   const stores = {
     feature_runs: {
-      rows: [{ feature_key: "owner/repo#42", status: "opened", title: null, process_key: "PI-OLD" }],
+      rows: [{ feature_key: "owner/repo#42", status: "opened", engine_completed_at: "2026-01-01T00:00:00.000Z", title: null, process_key: "PI-OLD" }],
       key: "feature_key",
     },
   };
@@ -847,5 +847,22 @@ test("startFeature: interleaved concurrent starts for one key launch exactly ONE
     assertEquals(b.processKey, "PI-1");
     assertEquals(stores.feature_runs.rows.length, 1);
     assertEquals(stores.feature_runs.rows[0].process_key, "PI-1");
+  }
+});
+
+test("startFeature: an `opened` run WITHOUT the engine-completion marker is already-active, never relaunched (PR #1329 review)", async () => {
+  for (const marker of [null, "2026-01-01T00:00:00.000Z"]) {
+    const stores = { feature_runs: { rows: [{ feature_key: PARSED.planKey, status: "opened", process_key: "PI-LIVE", base_branch: "main", engine_completed_at: marker }] as any[], key: "feature_key" } };
+    let created = 0;
+    const engine = { createInstance: async () => { created += 1; return { processInstanceKey: "PI-NEW" }; } } as any;
+    const r = await startFeature(memData(stores), engine, PARSED, "main", false, false);
+    if (marker === null) {
+      assertEquals(r.outcome, "already-active");
+      assertEquals(r.processKey, "PI-LIVE");
+      assertEquals(created, 0);
+    } else {
+      assertEquals(r.outcome, "started");
+      assertEquals(created, 1);
+    }
   }
 });
