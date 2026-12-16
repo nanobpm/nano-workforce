@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { EngineClient } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
 import { startFeature } from "./feature.ts";
+import { coalesceLockRows } from "./repoLockRows.ts";
 import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
@@ -374,4 +375,22 @@ test("restart before the poll: a resubmitted PR's old process-key lock stays res
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
   db.prepare(`UPDATE pull_requests SET status='abandoned' WHERE pr_key='o/r#77'`).run();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#77" }]);
+});
+
+test("coalescing a held shared row with a queued exclusive row stays a held SHARED lock", () => {
+  const merged = coalesceLockRows([
+    { repo: "o/r", mode: "shared", state: "held", requested_at: "2", granted_at: "3", notified_at: "4" },
+    { repo: "o/r", mode: "exclusive", state: "queued", requested_at: "1", granted_at: null, notified_at: null },
+  ]);
+  assert.equal(merged.mode, "shared");
+  assert.equal(merged.state, "held");
+});
+
+test("coalescing queued-only rows keeps the strongest requested mode", () => {
+  const merged = coalesceLockRows([
+    { repo: "o/r", mode: "shared", state: "queued", requested_at: "2", granted_at: null, notified_at: null },
+    { repo: "o/r", mode: "exclusive", state: "queued", requested_at: "1", granted_at: null, notified_at: null },
+  ]);
+  assert.equal(merged.mode, "exclusive");
+  assert.equal(merged.state, "queued");
 });

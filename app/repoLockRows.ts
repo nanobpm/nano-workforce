@@ -68,7 +68,9 @@ export function coalesceLockRows(rows: readonly LockRowShape[]): Omit<LockRowSha
   const held = rows.filter((r) => r.state === "held");
   const isHeld = held.length > 0;
   return {
-    mode: rows.some((r) => r.mode === "exclusive") ? "exclusive" : "shared",
+    // Mode comes from the GRANTED rows when any is held: a queued exclusive request must never be
+    // promoted into a held exclusive lock that was never granted (it would break mutual exclusion).
+    mode: (isHeld ? held : rows).some((r) => r.mode === "exclusive") ? "exclusive" : "shared",
     state: isHeld ? "held" : "queued",
     requested_at: minOf(rows.map((r) => r.requested_at)) ?? "",
     granted_at: isHeld ? minOf(held.map((r) => r.granted_at)) : null,
