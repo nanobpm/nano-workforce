@@ -753,3 +753,12 @@ test("#1028 a skipped agent and the no-op connector / wait downstream of it show
   const by = new Map(nodes.map((n) => [n.id, n.state]));
   assert.deepEqual(Object.fromEntries(by), { "open-1": "skipped", land: "skipped", merged: "skipped", after: "satisfied" });
 });
+
+test("#1028 readEngineFacts reads each agent's status so a completed skipped agent projects as skipped", async () => {
+  const elements: ElementInstanceFact[] = [{ elementId: "n1", elementInstanceKey: "2", state: "COMPLETED" }];
+  const variables: VariableFact[] = [{ name: "n1_status", value: '"skipped"', scopeKey: PIK }];
+  const read = await readEngineFacts(pagedEngine({ elements, variables }), PIK, NODES);
+  assert(read.variables.some((v) => v.name === "n1_status"), "the agent status var is read on the /status path");
+  const by = new Map(deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).map((n) => [n.id, n]));
+  assert.equal(by.get("build")?.state, "skipped");
+});

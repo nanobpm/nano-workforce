@@ -4528,3 +4528,21 @@ test("#1031 a consumer of a `merge: true` agent activates only after the merged-
   }
   assert(r.bpmn.includes('target="mergedSha"'), "the gate binds the merge fact");
 });
+
+test("#1028 a converge/merge agent's lowered enrollment marks its self-bound pr fact skipped from the node-local status", async () => {
+  const graph = {
+    name: "skip-enroll",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "gate", kind: "wait", wait: { kind: "pr", target: "impl.pr", match: { prState: "merged" } } },
+    ],
+    edges: [{ from: "impl.pr", to: "gate" }],
+  };
+  const r = await compileOk(graph);
+  const el = elementForNode(r.bpmn, "impl");
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`));
+  const bound = task.slice(0, task.indexOf("</bpmn:serviceTask>"));
+  assert(/target="boundFacts"/.test(bound), "the enrollment carries a boundFacts input");
+  assert(bound.includes('status = "skipped"') || bound.includes("status = &quot;skipped&quot;"), "the self-bound fact keys off the node-local status");
+  assert(bound.includes("skipped: true"), "a skipped agent's self-bound fact carries skipped: true");
+});

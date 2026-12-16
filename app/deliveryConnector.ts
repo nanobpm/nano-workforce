@@ -91,7 +91,9 @@ export function skippedConvergeSources(payloadPr: unknown, boundFacts: readonly 
     sources = named.length > 0 ? named : boundFacts.length === 1 ? boundFacts : [];
   }
   if (sources.length === 0) return null;
-  if (!sources.every((b) => b.skipped === true && b.value == null)) return null;
+  // A skipped producer's blank string (`""`/whitespace) is "no PR" too — mirrors the readiness probe.
+  const absent = (v: unknown) => v == null || (typeof v === "string" && v.trim() === "");
+  if (!sources.every((b) => b.skipped === true && absent(b.value))) return null;
   return [...new Set(sources.map((b) => b.from))];
 }
 

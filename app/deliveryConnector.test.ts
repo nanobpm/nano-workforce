@@ -254,3 +254,10 @@ test("#1028 skippedConvergeSources: a non-skipped null pr, a bound value, or a l
   assertEquals(skippedConvergeSources("o/r#1", [{ from: "a", name: "pr", value: null, skipped: true }]), null);
   assertEquals(skippedConvergeSources(undefined, []), null);
 });
+
+test("#1028 skippedConvergeSources: a SKIPPED producer's blank/whitespace pr is a no-op source", () => {
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: "", skipped: true }]), ["a"]);
+  assertEquals(skippedConvergeSources(undefined, [{ from: "a", name: "pr", value: "  ", skipped: true }]), ["a"]);
+  // A blank pr from a NON-skipped producer stays on the fail-closed path.
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: "", skipped: false }]), null);
+});

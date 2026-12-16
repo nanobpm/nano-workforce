@@ -2604,7 +2604,7 @@ function enrollmentLines(el: string, nodeId: string, target: string, incoming: r
     // The enrollment target PR is the node's own `pr` (see the doc above). `context put` builds the
     // payload the worker's `readConvergeInput` parses; a null `pr` fails closed there.
     `            <zeebe:input ${attr("source", '=context put({}, "pr", if (is defined(pr)) then pr else null)')} target="payload" />`,
-    `            <zeebe:input ${attr("source", `=[{from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null}]`)} target="boundFacts" />`,
+    `            <zeebe:input ${attr("source", `=[if (is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)}) then {from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null, skipped: true} else {from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null}]`)} target="boundFacts" />`,
     // The connector config is bound at THIS task's scope straight from the runner-seeded
     // `nodeInputs.<el>.enrollment` block — never from a subProcess-scoped variable that an agent emit
     // (`target`/`dedupeKey` are valid emit names) or the retry reset could overwrite/clear.

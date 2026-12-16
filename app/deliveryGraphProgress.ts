@@ -539,6 +539,8 @@ export async function readEngineFacts(
   for (const n of nodes) {
     for (const f of n.emits) rootNames.add(`${n.element}_${f.name}`);
     if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) rootNames.add(`${n.element}_${f}`);
+    // Issue #1028: the agent's published status, so a completed skipped agent projects as `skipped`.
+    if (n.kind === "agent") rootNames.add(agentStatusVar(n.element));
   }
   // The engine may return keys as numbers despite the typed shape; normalise every key to a string so root
   // (`scopeKey === pik`) and node-local (`varsByScope.get(elementInstanceKey)`) lookups share one representation.
