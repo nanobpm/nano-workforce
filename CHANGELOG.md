@@ -1,3 +1,13 @@
+## [0.255.3](https://github.com/nanobpm/nano-workforce/compare/v0.255.2...v0.255.3) (2026-12-16)
+
+### Bug Fixes
+
+* **convergence:** find owned native-child incidents past a full global incident page ([#1282](https://github.com/nanobpm/nano-workforce/issues/1282)) ([4389d39](https://github.com/nanobpm/nano-workforce/commit/4389d39eb8fd5d537faf17aef445a159ceb986f0)), closes [#1260](https://github.com/nanobpm/nano-workforce/issues/1260)
+
+### Documentation
+
+* **skills:** confirm localhost-fallback side effects; escalation opt-in per run type ([#1278](https://github.com/nanobpm/nano-workforce/issues/1278)) ([44bd688](https://github.com/nanobpm/nano-workforce/commit/44bd68808e677c97c600fbbbac3686b42f9543d5)), closes [#1225](https://github.com/nanobpm/nano-workforce/issues/1225)
+
 ## [0.255.2](https://github.com/nanobpm/nano-workforce/compare/v0.255.1...v0.255.2) (2026-12-16)
 
 ### Bug Fixes
