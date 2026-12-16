@@ -17,6 +17,11 @@ import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 
+/** The identity half of an adoption result (issue #1125 added `processKey`/`adoption` alongside). */
+function adoptHead(r: any) {
+  return { prKey: r.prKey, alreadyRunning: r.alreadyRunning };
+}
+
 function memTable(rows: any[], key: string) {
   return {
     get: (k: any) => Promise.resolve(rows.find((r) => r[key] === k) ?? null),
@@ -1690,7 +1695,7 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
   await withGithubOff(async () => {
     const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
     const live = adoptLoop("converging", "ACTIVE");
-    assertEquals(await submitPr(live.data, live.engine, pr, [], 20, false, null, true), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, true)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(live.narrowed, [{ scopeKey: "PI-LOOP", variables: { humanApproval: true } }]);
 
     const ungated = adoptLoop("converging", "ACTIVE");
@@ -1709,7 +1714,7 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
     );
 
     const merging = adoptLoop("waiting_deps", "ACTIVE", "2026-01-01T00:00:00.000Z");
-    assertEquals(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, true), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, true)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(merging.narrowed, [], "the live merge-loop of a finalized PR is never written to");
 
     const ended = adoptLoop("converging", "COMPLETED");
@@ -1821,10 +1826,7 @@ test("steward opt-in adoption is monotonic: an opted-in adopter upgrades a live 
     // Live loop started WITHOUT the opt-in (auto_resolve_escalations unset → 0).
     const live = adoptLoop("converging", "ACTIVE");
     // An opted-in adopter (autoResolveEscalations = true, the 9th arg) must widen the row to opted-in.
-    assertEquals(
-      await submitPr(live.data, live.engine, pr, [], 20, false, null, false, true),
-      { prKey: pr.prKey, alreadyRunning: true },
-    );
+    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, false, true)), { prKey: pr.prKey, alreadyRunning: true });
     const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
     assertEquals(row?.auto_resolve_escalations, 1, "opted-in adopter upgrades the live row to opted-in");
   });
@@ -1837,10 +1839,7 @@ test("steward opt-in adoption never downgrades: an opted-out retry leaves an opt
     const live = adoptLoop("converging", "ACTIVE");
     (live.data.table("pull_requests", "pr_key") as any).update(pr.prKey, { auto_resolve_escalations: 1 });
     // A non-opted-in adopter (autoResolveEscalations = false) must NOT clear the existing opt-in.
-    assertEquals(
-      await submitPr(live.data, live.engine, pr, [], 20, false, null, false, false),
-      { prKey: pr.prKey, alreadyRunning: true },
-    );
+    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, false, false)), { prKey: pr.prKey, alreadyRunning: true });
     const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
     assertEquals(row?.auto_resolve_escalations, 1, "an opted-out retry never downgrades an opted-in row");
   });
@@ -4094,4 +4093,67 @@ test("pollFeatureJobActivation: a complete walk with no leased job clears the le
   }
   assertEquals(run.active_worker, null);
   assertEquals(run.lease_until, null);
+});
+// Issue #1125: a repeat submit of a live loop through the convergence door is 200 OK with the LIVE
+// processInstanceKey, `effective` read back from the row projection (`merge_requested` & co — what
+// `/status` and finalize read), and an accurate applied/unchanged/ignored split. Includes an
+// `autoMerge:true` request against a review-only loop, whose merge intent is fixed once set.
+test("startConvergenceLoop repeat submit adopts the live loop with an accurate reconcile report (#1125)", async () => {
+  const { default: startConvergenceLoop } = await import("../operations/startConvergenceLoop.ts");
+  const { noopLog } = await import("../test/log.ts");
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#91";
+    const live = {
+      pr_key: PR_KEY, repo: "owner/repo", number: 91, status: "converging", process_key: "PI-live",
+      root_request_key: PR_KEY, merge_requested: 0, converged_at: null, max_rounds: 5,
+      auto_resolve_escalations: 0, custom_instructions: 0, custom_instructions_text: null,
+    };
+    const stores: Record<string, { rows: unknown[]; key: string }> = {
+      pull_requests: { rows: [live], key: "pr_key" },
+      escalations: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = {
+      table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      open: () => memOpen(stores),
+    } as any;
+    const engine = {
+      createInstance: () => Promise.reject(new Error("must not start a second loop")),
+      searchProcessInstances: () =>
+        Promise.resolve([{ processInstanceKey: "PI-live", state: "ACTIVE", processDefinitionId: "convergence-loop" }]),
+      setVariables: () => Promise.resolve({}),
+    } as any;
+    const app = { data, engine, log: noopLog() } as any;
+    const call = (body: Record<string, unknown>) =>
+      startConvergenceLoop({ req: {} as any, params: {}, query: {}, body } as any, app) as Promise<any>;
+
+    const res = await call({
+      pr: PR_KEY, autoMerge: true, maxRounds: 9, autoResolveEscalations: true,
+      customInstructions: "steer", dependsOn: ["owner/repo#89"],
+    });
+    assertEquals(res.status, 200);
+    assertEquals(res.body.outcome, "adopted");
+    assertEquals(res.body.processInstanceKey, "PI-live", "the caller is handed the live run");
+    assertEquals(res.body.effective.autoMerge, false, "merge intent is fixed once set — still review-only");
+    assertEquals(res.body.effective.convergeOnly, true);
+    assertEquals(res.body.effective.maxRounds, 5);
+    assertEquals(res.body.effective.autoResolveEscalations, true);
+    assertEquals(res.body.effective.customInstructions.present, false);
+    assertEquals(res.body.warnings, [], "no free-text warning");
+    assertEquals(res.body.reconciled.ignored.map((i: any) => i.field).sort(), ["autoMerge", "customInstructions", "maxRounds"]);
+    assertEquals(res.body.reconciled.applied, [
+      { field: "autoResolveEscalations", from: false, to: true },
+      { field: "dependsOn", from: [], to: ["owner/repo#89"] },
+    ]);
+    assertEquals(res.body.reconciled.unchanged, []);
+
+    // A review-only caller against an auto-merging loop: the narrowing IS applied and reported.
+    (stores.pull_requests.rows[0] as any).merge_requested = 1;
+    const narrowed = await call({ pr: PR_KEY, autoMerge: false, autoResolveEscalations: true, dependsOn: ["owner/repo#89"] });
+    assertEquals(narrowed.status, 200);
+    assertEquals(narrowed.body.effective.autoMerge, false);
+    assertEquals(narrowed.body.reconciled.applied, [{ field: "autoMerge", from: true, to: false }]);
+    assertEquals(narrowed.body.reconciled.unchanged.sort(), ["autoResolveEscalations", "dependsOn"]);
+    assertEquals(narrowed.body.reconciled.ignored, []);
+  });
 });

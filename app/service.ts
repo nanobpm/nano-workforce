@@ -1171,6 +1171,44 @@ async function laneSerialisedPairs(
  *  read must abort rather than block the caller (e.g. the poller's auto-adopt, issue #1223). */
 const SUBMIT_META_TIMEOUT_MS = 30_000;
 
+/** The live loop's settings, as read from the SAME row projection `/status` and finalize read
+ *  (`merge_requested`, `auto_resolve_escalations`, `max_rounds`, `custom_instructions`). Issue #1125. */
+export interface AdoptionSnapshot {
+  /** `null` for a legacy row whose merge intent predates the projection. */
+  autoMerge: boolean | null;
+  autoResolveEscalations: boolean;
+  maxRounds: number;
+  hasCustomInstructions: boolean;
+  /** Trimmed length of the live run's custom instructions (0 when none / unknown). */
+  customInstructionsLength: number;
+}
+
+/** Before/after of an adoption of a live convergence loop (issue #1125). */
+export interface AdoptionReport {
+  before: AdoptionSnapshot;
+  after: AdoptionSnapshot;
+  dependsOnBefore: string[];
+  dependsOnAfter: string[];
+}
+
+export function adoptionSnapshotOf(row: {
+  merge_requested?: number | null;
+  auto_resolve_escalations?: number | null;
+  max_rounds?: number | null;
+  custom_instructions?: number | null;
+  custom_instructions_text?: string | null;
+}): AdoptionSnapshot {
+  return {
+    autoMerge: row.merge_requested == null ? null : row.merge_requested === 1,
+    autoResolveEscalations: row.auto_resolve_escalations === 1,
+    maxRounds: persistedMaxRounds(row),
+    hasCustomInstructions:
+      row.custom_instructions === 1 ||
+      (typeof row.custom_instructions_text === "string" && row.custom_instructions_text.trim() !== ""),
+    customInstructionsLength: typeof row.custom_instructions_text === "string" ? row.custom_instructions_text.trim().length : 0,
+  };
+}
+
 export async function submitPr(
   data: DataLayer,
   engine: EngineClient,
@@ -1327,6 +1365,12 @@ async function submitPrCritical(
     // the flag off the SUBJECT row (`optInByProcessKey`), not a process variable, so the durable row
     // update is the whole propagation — no `setVariables` is needed (or possible: the loop never reads
     // it). Idempotent; a retry against our own opted-in loop is a no-op write.
+    // Issue #1125: snapshot the live run's settings BEFORE reconciliation so the door can report an
+    // accurate applied/unchanged/ignored split (never a fixed string).
+    const adoptBefore = adoptionSnapshotOf(existing);
+    const depsBefore = new Set(
+      (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
+    );
     if (autoResolveEscalations && existing.auto_resolve_escalations !== 1) {
       await table.update(parsed.prKey, { auto_resolve_escalations: 1 });
     }
@@ -1447,7 +1491,17 @@ async function submitPrCritical(
       }
       if (!withdrawing) await reconcileMergeIntent();
     }
-    return { prKey: parsed.prKey, alreadyRunning: true };
+    const after = await table.get(parsed.prKey);
+    const depsAfter = (await deps(data).find({ pr_key: parsed.prKey }))
+      .map((d) => d.depends_on_key)
+      .filter((k): k is string => typeof k === "string");
+    const adoption: AdoptionReport = {
+      before: adoptBefore,
+      after: adoptionSnapshotOf(after ?? existing),
+      dependsOnBefore: [...depsBefore].sort(),
+      dependsOnAfter: [...new Set(depsAfter)].sort(),
+    };
+    return { prKey: parsed.prKey, alreadyRunning: true, processKey: (after ?? existing).process_key ?? existing.process_key, adoption };
   }
 
   // Best-effort GitHub read: the title labels the row and the body may carry `Depends-on:` refs.

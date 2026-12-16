@@ -16,7 +16,7 @@
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
-import { adoptedConvergenceWarning, customInstructionsWarnings } from "../app/effectiveSettings.ts";
+import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { fetchIssueLabels } from "../app/github.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -101,7 +101,31 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   });
   const adopted = "alreadyRunning" in result && result.alreadyRunning === true;
   if (adopted) {
-    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [adoptedConvergenceWarning({ autoMerge, autoResolveEscalations })] } };
+    // Issue #1125: an idempotent repeat submit is 200 OK with the LIVE run and a structured report
+    // of what took effect — read back from the row projection `/status` and finalize use.
+    const adoption = "adoption" in result ? result.adoption : undefined;
+    const processInstanceKey = "processKey" in result && typeof result.processKey === "string" ? result.processKey : null;
+    if (!adoption) {
+      return { status: 200, body: { outcome: "adopted", prKey: parsed.prKey, alreadyRunning: true, processInstanceKey, warnings: [] } };
+    }
+    const req: AdoptionRequest = {};
+    if (autoMerge !== undefined) req.autoMerge = autoMerge;
+    if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
+    if (typeof body.maxRounds === "number") req.maxRounds = maxRounds;
+    if (customInstructions != null) req.customInstructions = customInstructions;
+    if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
+    return {
+      status: 200,
+      body: {
+        outcome: "adopted",
+        prKey: parsed.prKey,
+        alreadyRunning: true,
+        processInstanceKey,
+        effective: adoptedEffectiveSettings(adoption.after),
+        reconciled: reconcileAdoption(req, adoption),
+        warnings: [],
+      },
+    };
   }
   const warnings: string[] = [];
   if (typeof body.maxRounds === "number" && body.maxRounds !== maxRounds) {
@@ -111,5 +135,5 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     warnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
   }
   warnings.push(...customInstructionsWarnings(body.customInstructions));
-  return { status: 202, body: { ...withProcessInstanceKey(result), warnings } };
+  return { status: 202, body: { ...withProcessInstanceKey(result), outcome: "started", warnings } };
 });

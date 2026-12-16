@@ -12,6 +12,7 @@
 
 import { redactProbeTargetForDisplay } from "./deliveryGraphCompiler.ts";
 import { handleOfIssueStateCommand } from "./featureReadiness.ts";
+import type { AdoptionReport, AdoptionSnapshot } from "./service.ts";
 
 /** The effective settings of a started run, as seeded on its engine instance. */
 export interface EffectiveSettings {
@@ -110,6 +111,90 @@ export function adoptedConvergenceWarning(req: { autoMerge: boolean | undefined;
   if (req.autoResolveEscalations) applied.push("autoResolveEscalations=true");
   applied.push("new dependsOn entries");
   return `a convergence loop is already active for this PR — it was adopted: ${applied.join(", ")} reconciled onto the live run; autoResolveEscalations is unchanged unless requested; maxRounds and customInstructions were NOT applied (the live run keeps its own)`;
+/** What a caller asked an adoption to change — only the fields it actually SENT (issue #1125). */
+export interface AdoptionRequest {
+  autoMerge?: boolean;
+  autoResolveEscalations?: boolean;
+  maxRounds?: number;
+  customInstructions?: string;
+  dependsOn?: string[];
+}
+
+export interface ReconciledChange {
+  field: string;
+  from: unknown;
+  to: unknown;
+}
+export interface IgnoredField {
+  field: string;
+  reason: string;
+}
+/** The structured adoption report: what took effect, what already matched, and what the live run
+ *  refused. Derived from the row projection read back AFTER reconciliation — never a fixed string. */
+export interface Reconciled {
+  applied: ReconciledChange[];
+  unchanged: string[];
+  ignored: IgnoredField[];
+}
+
+/** Build the applied/unchanged/ignored split for an adopted convergence loop (issue #1125). */
+export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport): Reconciled {
+  const out: Reconciled = { applied: [], unchanged: [], ignored: [] };
+  const { before, after } = report;
+  const scalar = (field: string, want: unknown, from: unknown, to: unknown, reason: string) => {
+    if (to !== want) out.ignored.push({ field, reason });
+    else if (from === to) out.unchanged.push(field);
+    else out.applied.push({ field, from, to });
+  };
+  if (req.autoMerge !== undefined) {
+    scalar(
+      "autoMerge",
+      req.autoMerge,
+      before.autoMerge,
+      after.autoMerge,
+      "merge intent is fixed once set: a live loop can only be narrowed to review-only — cancel and resubmit to enable auto-merge",
+    );
+  }
+  if (req.autoResolveEscalations !== undefined) {
+    scalar(
+      "autoResolveEscalations",
+      req.autoResolveEscalations,
+      before.autoResolveEscalations,
+      after.autoResolveEscalations,
+      "the escalation-steward opt-in is monotonic: a live loop cannot be opted out — cancel and resubmit",
+    );
+  }
+  if (req.maxRounds !== undefined) {
+    scalar("maxRounds", req.maxRounds, before.maxRounds, after.maxRounds, "live run keeps its own round budget");
+  }
+  if (req.customInstructions !== undefined && req.customInstructions.trim() !== "") {
+    out.ignored.push({
+      field: "customInstructions",
+      reason: "live run keeps its own — cancel and resubmit, or steer through a PR comment",
+    });
+  }
+  if (req.dependsOn !== undefined) {
+    const prior = new Set(report.dependsOnBefore);
+    if (report.dependsOnAfter.some((k) => !prior.has(k))) {
+      out.applied.push({ field: "dependsOn", from: report.dependsOnBefore, to: report.dependsOnAfter });
+    } else out.unchanged.push("dependsOn");
+  }
+  return out;
+}
+
+/** The live run's effective settings after an adoption, in the canonical {@link EffectiveSettings} shape. */
+export function adoptedEffectiveSettings(s: AdoptionSnapshot): EffectiveSettings {
+  return {
+    converge: null,
+    autoMerge: s.autoMerge,
+    convergeOnly: s.autoMerge == null ? null : !s.autoMerge,
+    maxRounds: s.maxRounds,
+    blockedOn: null,
+    autoResolveEscalations: s.autoResolveEscalations,
+    customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
+    baseBranch: null,
+    agentSla: null,
+  };
 }
 
 /** Warn when supplied custom instructions were normalised away (blank) or trimmed. */
