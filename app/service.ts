@@ -3708,6 +3708,7 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
       !isEnrolling(d.depends_on_key) &&
       (await isOverlapEdgeMoot(data, d, token, {
         fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
+        queueOutstanding: (k) => hasOutstandingQueueEntry(data, k, nativeArmProbeFor(k, token)),
       }))
     ) {
       // Retire the waived automatic edge (#1134 review) so a later re-enrollment of the dead
@@ -4065,8 +4066,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         loadProtocol: () => loadMergeProtocolChecked(repo, token),
         dequeueNative: () => dequeuePr(repo, number, token),
         cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
-        nativeMembership: async () =>
-          (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
+        nativeMembership: () => nativeMergeArmed(repo, number, token),
         readComments: () => listIssueComments(repo, Number(number), token),
         postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
         since: outstanding.since,
@@ -4119,8 +4119,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           loadProtocol: () => loadMergeProtocolChecked(repo, token),
           dequeueNative: () => dequeuePr(repo, number, token),
           cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
-          nativeMembership: async () =>
-            (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
+          nativeMembership: () => nativeMergeArmed(repo, number, token),
           readComments: () => listIssueComments(repo, Number(number), token),
           postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
           since: heldOutstanding?.since,
@@ -4164,8 +4163,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           loadProtocol: () => loadMergeProtocolChecked(repo, token),
           dequeueNative: () => dequeuePr(repo, number, token),
           cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
-          nativeMembership: async () =>
-            (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
+          nativeMembership: () => nativeMergeArmed(repo, number, token),
           readComments: () => listIssueComments(repo, Number(number), token),
           postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
           since: (await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token)))?.since,

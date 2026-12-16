@@ -284,7 +284,41 @@ test("PR #1314 review: a held queued PR with a closed subscription gate is evict
     globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
       if (new URL(String(url)).pathname.includes("/contents/")) return Promise.resolve(new Response("{}", { status: 404 }));
       if (String(init?.body ?? "").includes("autoMergeRequest")) {
-        const body = { data: { repository: { pullRequest: { id: "PR_1", autoMergeRequest: null } } } };
+        // Answer `mergeQueueEntry` too when the query selects it (nativeMergeArmed's absence probe).
+        const withQueue = String(init?.body ?? "").includes("mergeQueueEntry");
+        const pr = withQueue ? { id: "PR_1", autoMergeRequest: null, mergeQueueEntry: null } : { id: "PR_1", autoMergeRequest: null };
+        const body = { data: { repository: { pullRequest: pr } } };
+        return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+      }
+      return base(url, init);
+    }) as typeof fetch;
+    await pollMerges(data, engine, "tok", rest);
+    await pollMerges(data, engine, "tok", rest);
+  });
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 1);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+test("PR #1314 review: a held queued PR on a repo WITHOUT a native queue records the verified absence (no stranded withdrawal)", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  // Keyless (no process_key) → the `merge-evicted` subscription gate always `continue`s, so the row
+  // stays `queued` and is rescanned every pass.
+  stores["pull_requests"] = [{ ...queuedRow("o/r#100", 100), merge_requested: 0 }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const rest = { restAddress: "http://engine.invalid", auth: undefined } as any;
+  await withGithub({ mergeableState: "blocked", hasQueue: false, enrolled: false }, async () => {
+    const base = globalThis.fetch;
+    // No repo merge protocol file → the default (native) protocol is read, not "unreadable".
+    // No pending auto-merge to cancel.
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).pathname.includes("/contents/")) return Promise.resolve(new Response("{}", { status: 404 }));
+      if (String(init?.body ?? "").includes("autoMergeRequest")) {
+        // Answer `mergeQueueEntry` too when the query selects it (nativeMergeArmed's absence probe).
+        const withQueue = String(init?.body ?? "").includes("mergeQueueEntry");
+        const pr = withQueue ? { id: "PR_1", autoMergeRequest: null, mergeQueueEntry: null } : { id: "PR_1", autoMergeRequest: null };
+        const body = { data: { repository: { pullRequest: pr } } };
         return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
       }
       return base(url, init);
