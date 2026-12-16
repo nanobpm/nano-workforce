@@ -18,6 +18,7 @@
 //   3. FILE (`pr.friction-file` → {@link fileFindings}) — deterministic host code. Dedupes by
 //      fingerprint against the open `friction` issues, applies the occurrence/run thresholds, and
 //      opens or comments. The agent never writes to GitHub itself.
+
 import { createHash } from "node:crypto";
 import type { AgentHistoryRecord, AgentInstanceSummary, DataLayer, EngineClient } from "@nanobpm/urban";
 import { publicBaseUrl } from "./blackboard.ts";
@@ -25,6 +26,7 @@ import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+import { serialTx } from "./serialTx.ts";
 
 /** The friction-sweep BPMN process id (resources/processes/friction-sweep.bpmn). */
 export const FRICTION_PROCESS_ID = "friction-sweep";
@@ -493,7 +495,7 @@ export async function captureFrictionFromJob(data: DataLayer, job: FrictionJob, 
     const jobKey = job.jobKey != null && String(job.jobKey) !== "" ? String(job.jobKey) : null;
     const at = now.toISOString();
     let inserted = 0;
-    await data.open().tx(async (t) => {
+    await serialTx(data.open(), async (t) => {
       for (const n of notes) {
         const id = createHash("sha256")
           .update(JSON.stringify([pik ?? "", n.what, n.surface, n.turnsLost ?? null, n.suggestedFix ?? null, n.targetRepo ?? null]))
@@ -1095,7 +1097,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const counts = countByKind(signals);
   const at = deps.now.toISOString();
   const status: CollectResult["status"] = signals.length > 0 ? "collected" : "noop";
-  const superseded = await data.open().tx(async (t) => {
+  const superseded = await serialTx(data.open(), async (t) => {
     const cas =
       priorWatermark === null
         ? await t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])

@@ -167,6 +167,7 @@ import {
   reviewWaitTimeout,
 } from "./reviewWait.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
+import { serialTx } from "./serialTx.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
 import { deleteUnmanagedRow, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
@@ -692,7 +693,7 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
   await withRewriteLocks(
     prKey,
     (held) =>
-    data.open().tx(async (q) => {
+    serialTx(data.open(), async (q) => {
       await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ?`, [prKey]);
       for (const depKey of keys) {
         await q.exec(`INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)`, [prKey, depKey, ts]);
@@ -738,7 +739,7 @@ export async function unionDependencies(
   await withRewriteLocks(
     prKey,
     (held) =>
-    data.open().tx(async (q) => {
+    serialTx(data.open(), async (q) => {
       for (const depKey of add) {
         await q.exec(
           `INSERT INTO "pr_dependencies" ("pr_key", "depends_on_key", "created_at", "source") VALUES (?, ?, ?, NULL)
@@ -829,7 +830,7 @@ export async function addOverlapDependency(
     prKey,
     async () => {
       let added = false;
-      await data.open().tx(async (q) => {
+      await serialTx(data.open(), async (q) => {
         const all = await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`);
         if (wouldCloseCycle([...all, ...extraEdges], prKey, depKey)) return;
         await q.exec(
@@ -6738,7 +6739,7 @@ export async function pollUserTasks(
     // with retired rows — a rolled-back heal is simply retried by a later pass. Retiring by the captured
     // snapshot ids (never a fresh `status=open` re-read) means a just-opened escalation is left untouched.
     const db = data.open();
-    await db.tx(async (t) => {
+    await serialTx(db, async (t) => {
       const flipped = await t.exec(
         `UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'escalated' AND "process_key" IS ? AND "updated_at" IS ?`,
         [at, pr.pr_key, snapshotProcessKey, snapshotUpdatedAt],

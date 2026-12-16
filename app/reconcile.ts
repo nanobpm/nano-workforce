@@ -55,6 +55,7 @@ import type { DataLayer, GatewayDataSource as DataSource, InstanceTracking } fro
 import { type EngineAuth, type EngineRest, engineFetch } from "./engineAuth.ts";
 import type { TopologyProbe } from "./enginePreflight.ts";
 import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor } from "./instanceTracking.ts";
+import { serialTx } from "./serialTx.ts";
 
 /** The defined terminal state a reset-orphaned engine-backed row is driven to. Deliberately DISTINCT
  *  from a binding's natural terminal (`abandoned`/`failed`/…) so an operator can tell a row that was
@@ -580,7 +581,7 @@ export async function reconcileEngineBackedWork(
   const recordedEpoch = await readRecordedEpoch(src);
   const regression = recordedEpoch != null && (observedEpoch == null || observedEpoch < recordedEpoch);
 
-  const result = await src.tx(async (t) => {
+  const result = await serialTx(src, async (t) => {
     let orphaned: OrphanedRow[] = [];
     let reason: ReconcileReason;
     if (regression) {
@@ -640,7 +641,7 @@ export async function reconcileEngineBackedWork(
  *     instance the engine positively confirms is gone is orphaned. Without a cross-check (omitted) the
  *     pass falls back to projection-only.
  *   • SHORT TRANSACTION — the cross-check is network I/O, so the candidate SELECT and every probe run
- *     OUTSIDE `src.tx(...)`; the transaction covers only the guarded UPDATE + provenance writes. A
+ *     OUTSIDE `serialTx(src, ...)`; the transaction covers only the guarded UPDATE + provenance writes. A
  *     slow or unreachable engine therefore cannot hold the SQLite write lock open (for up to the
  *     probe's timeout per candidate row), stalling other writers or boot. The guards make the split
  *     safe: a row that went terminal, or an instance that reappeared in the projection, between the
@@ -670,7 +671,7 @@ export async function reconcileVanishedInstances(
   const candidates = await selectVanishedCandidates(src, nowMs, graceMs);
   const confirmedGone = await confirmVanishedGone(candidates, opts.engineActive);
 
-  const orphaned = await src.tx(async (t) => {
+  const orphaned = await serialTx(src, async (t) => {
     const rows = await orphanVanishedCandidates(t, confirmedGone, runId, at);
     const reason: ReconcileReason = rows.length > 0 ? "instance-vanished" : "no-op";
     await recordRun(t, { runId, at, observedEpoch: null, recordedEpoch: null, reason, orphanedCount: rows.length });
