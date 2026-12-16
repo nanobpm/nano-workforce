@@ -4773,7 +4773,16 @@ export async function pollCapabilityGatesImpl(
           }
 
           // One deterministic provenance lookup (NOT a wait loop): has the capability shipped?
-          const result = await probeOnce(probeInput.probe, exec, env);
+          // Catch per need (issue #1141 review): a permanent ProbeUnobservableError on one need must
+          // not skip reconciling (gate start + probe) the remaining needs of this task.
+          let result: Awaited<ReturnType<typeof probeOnce>>;
+          try {
+            result = await probeOnce(probeInput.probe, exec, env);
+          } catch (err) {
+            console.error(`[poller] capability-gate ${gateKey} probe: ${err}`);
+            allResolved = false;
+            continue;
+          }
           const artifact = result.bind?.resolvedArtifact;
           if (result.ready && artifact) {
             await gateTable.update(gateKey, { status: "resolved", resolved_artifact: artifact, updated_at: now() });

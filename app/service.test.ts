@@ -3275,6 +3275,46 @@ test("pollCapabilityGatesImpl: two needs sharing a capabilityRef across packages
   assertEquals(published.length, 0, "barrier NOT released while either need is unresolved");
 });
 
+test("pollCapabilityGatesImpl: a permanent probe failure on one need still reconciles the remaining needs (#1141)", async () => {
+  const PLAN_KEY = "owner/repo#13";
+  const PI = "PI-1141";
+  const TASK = "gap-g";
+  const barrierKey = `${PLAN_KEY}:${TASK}`;
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, process_key: PI }], key: "plan_key" },
+    plan_task_needs: {
+      rows: [
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban-testkit", verify_command: null },
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban", verify_command: null },
+      ],
+      key: "plan_key",
+    },
+    capability_gates: { rows: [], key: "gate_key" },
+  };
+  const data = capsDataLayer(stores);
+  const { engine, created, published } = capsEngine();
+  const ok = capsProbeExec(true).exec;
+  let n = 0;
+  const exec = {
+    httpGet: ok.httpGet,
+    run: (command: string) =>
+      n++ === 0 ? Promise.resolve({ code: 1, stdout: "", stderr: "HTTP 404: Not Found" }) : ok.run(command),
+  };
+  const headers = { "content-type": "application/json" };
+  const open = new Set<string>([`${PI}|${barrierKey}`]);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = capsSubscriptionFetch(open) as typeof fetch;
+  try {
+    await pollCapabilityGatesImpl(data, engine, "http://engine/v2", headers, exec, {});
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(created.length, 2, "the second need's readiness-gate is still started");
+  const second = stores.capability_gates.rows.find((r) => r.gate_key.endsWith(":@nanobpm/urban"));
+  assertEquals(second?.status, "resolved", "the second need is still probed");
+  assertEquals(published.length, 0, "barrier NOT released while the first need is unobservable");
+});
+
 test("pollCapabilityGatesImpl: scopes the barrier subscription search server-side by correlationKey (#290)", async () => {
   // Regression for the page-limit false negative: the capability barrier opens ONE subscription per
   // task, so a plan with many parked siblings can overflow a process+message-only search page and omit
