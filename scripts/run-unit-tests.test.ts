@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import {
   activeChildren,
@@ -9,10 +10,14 @@ import {
   fileTag,
   MAX_TAG_LENGTH,
   filterDiscovered,
+  junitOnStdout,
   killActiveChildren,
+  mergeJunit,
   perFileFlags,
   positiveIntEnv,
+  reporterOwnsStdout,
   resolveConcurrency,
+  resolveReporters,
   runFile,
   splitArgs,
 } from "./run-unit-tests.ts";
@@ -107,12 +112,94 @@ test("splitArgs: --test-concurrency and --test-reporter-destination are forwarde
   }
 });
 
-test("resolveConcurrency: --test-concurrency bounds the outer queue; never widens TEST_CONCURRENCY", () => {
-  assert.equal(resolveConcurrency([], 8), 8);
-  assert.equal(resolveConcurrency(["--test-concurrency=2"], 8), 2);
-  assert.equal(resolveConcurrency(["--test-concurrency", "3"], 8), 3);
-  assert.equal(resolveConcurrency(["--test-concurrency=16"], 4), 4);
-  assert.throws(() => resolveConcurrency(["--test-concurrency=0"], 4), /--test-concurrency/);
+test("resolveConcurrency: precedence is CLI > env > config > default (an explicit limit is never overridden)", () => {
+  assert.equal(resolveConcurrency([], undefined, undefined, 8), 8);
+  assert.equal(resolveConcurrency([], undefined, 5, 8), 5);
+  assert.equal(resolveConcurrency([], "3", 5, 8), 3);
+  assert.equal(resolveConcurrency([], "", 5, 8), 5);
+  assert.equal(resolveConcurrency(["--test-concurrency=2"], "3", 5, 8), 2);
+  assert.equal(resolveConcurrency(["--test-concurrency", "16"], "3", 5, 4), 16);
+  assert.equal(resolveConcurrency(["--test-concurrency=1", "--test-concurrency=6"], "3", 5, 8), 6);
+  assert.throws(() => resolveConcurrency(["--test-concurrency=0"], "3", 5, 4), /--test-concurrency/);
+  assert.throws(() => resolveConcurrency([], "x", 5, 4), /TEST_CONCURRENCY/);
+});
+
+test("resolveReporters: builtins pass, a present custom module resolves, a missing one fails clearly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-rep-"));
+  try {
+    writeFileSync(join(dir, "rep.mjs"), "export default async function* (s) { for await (const _ of s) yield ''; }\n");
+    assert.equal(resolveReporters(["--test-reporter=junit", "--test-reporter", "spec"], dir).size, 0);
+    assert.equal(resolveReporters(["--test-reporter=./rep.mjs"], dir).get("./rep.mjs"), join(dir, "rep.mjs"));
+    assert.throws(() => resolveReporters(["--test-reporter=./missing.mjs"], dir), /--test-reporter "\.\/missing\.mjs": module not found/);
+    assert.throws(() => resolveReporters(["--test-reporter", "no-such-reporter-pkg-xyz"], dir), /cannot resolve reporter module/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reporterOwnsStdout / junitOnStdout: explicit stdout or an unpaired reporter owns stdout", () => {
+  assert.equal(reporterOwnsStdout([]), false);
+  assert.equal(reporterOwnsStdout(["--test-reporter=junit"]), true);
+  assert.equal(reporterOwnsStdout(["--test-reporter=junit", "--test-reporter-destination=r.xml"]), false);
+  assert.equal(reporterOwnsStdout(["--test-reporter=spec", "--test-reporter-destination=stdout"]), true);
+  assert.equal(junitOnStdout(["--test-reporter=junit"]), true);
+  assert.equal(junitOnStdout(["--test-reporter=junit", "--test-reporter-destination=r.xml"]), false);
+  assert.equal(junitOnStdout(["--test-reporter=spec", "--test-reporter=junit", "--test-reporter-destination=stdout", "--test-reporter-destination=stdout"]), true);
+});
+
+/** Minimal well-formedness check: one root element, every tag balanced. */
+function assertWellFormedXml(xml: string): void {
+  const body = xml.replace(/^<\?xml[^?]*\?>\s*/u, "").replace(/<!--[\s\S]*?-->/gu, "").trim();
+  const stack: string[] = [];
+  let roots = 0;
+  const re = /<(\/?)([A-Za-z_][\w.:-]*)[^>]*?(\/?)>/gu;
+  let last = 0;
+  for (let m = re.exec(body); m !== null; m = re.exec(body)) {
+    if (stack.length === 0) assert.equal(body.slice(last, m.index).trim(), "", `text outside the root: ${body.slice(last, m.index)}`);
+    const [, close, name, self] = m;
+    if (close === "/") assert.equal(stack.pop(), name, `unbalanced </${name}>`);
+    else if (self !== "/") {
+      if (stack.length === 0) roots++;
+      stack.push(name ?? "");
+    } else if (stack.length === 0) roots++;
+    last = re.lastIndex;
+  }
+  assert.equal(stack.length, 0, "unclosed tags");
+  assert.equal(body.slice(last).trim(), "", "trailing text after the root");
+  assert.equal(roots, 1, "exactly one root element");
+}
+
+test("mergeJunit folds per-file documents into one well-formed document", () => {
+  const doc = (n: string) => `<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n<testcase name="${n}"/>\n</testsuites>\n`;
+  const merged = mergeJunit([doc("a"), doc("b"), "truncated <testsu"]);
+  assertWellFormedXml(merged);
+  assert.match(merged, /name="a"[\s\S]*name="b"/u);
+});
+
+test("junit on stdout: the runner's stdout is ONE valid XML document; logs go to stderr", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-xml-"));
+  try {
+    const a = join(dir, "a.test.ts");
+    const b = join(dir, "b.test.ts");
+    writeFileSync(a, 'import { test } from "node:test";\ntest("a", () => { console.log("noise"); });\n');
+    writeFileSync(b, 'import { test } from "node:test";\ntest("b", () => { throw new Error("boom"); });\n');
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", join(import.meta.dirname, "run-unit-tests.ts"), "--test-reporter=junit", a, b], {
+      encoding: "utf8",
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))),
+    });
+    assert.equal(r.status, 1, r.stderr);
+    assertWellFormedXml(r.stdout);
+    assert.match(r.stdout, /name="a"/u);
+    assert.match(r.stdout, /name="b"/u);
+    assert.match(r.stderr, /ok\s+[\d.]+s\s+\S*a\.test\.ts/u);
+    assert.match(r.stderr, /1 file\(s\) failed/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("junit to a file: the runner's progress never goes to the reporter's stream", () => {
+  assert.equal(reporterOwnsStdout(["--test-reporter=junit", "--test-reporter-destination=out.xml"]), false);
 });
 
 test("perFileFlags: each file gets a distinct reporter destination; stdout/stderr untouched", () => {

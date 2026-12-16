@@ -11,14 +11,17 @@
  *   Args starting with `--` (e.g. `--test-name-pattern=X`) are forwarded to every `node --test`
  *   child; the rest are files (none → discover every test file).
  *   TEST_FILE_TIMEOUT_MS  per-file budget (default 300000 = 5 min; the slowest file is ~2.5 min)
- *   TEST_CONCURRENCY      parallel files (default: available CPUs); `--test-concurrency=N` bounds it too
+ *   TEST_CONCURRENCY      parallel files (default: available CPUs); `--test-concurrency=N` overrides it
+ *   When a reporter writes to stdout, runner logs go to stderr; junit-on-stdout is merged into ONE document
  *   `--test-reporter-destination=out.xml` writes one report per file (`out.<file-tag>.xml`)
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
-import { pathToFileURL } from "node:url";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Parse a positive-integer env knob; an unset value takes the default, an invalid one THROWS (fail closed). */
 export function positiveIntEnv(name: string, raw: string | undefined, fallback: number): number {
@@ -91,14 +94,93 @@ function flagValue(flags: readonly string[], name: string): string | undefined {
 }
 
 /**
- * The outer file-queue width: TEST_CONCURRENCY (or CPUs), further bounded by a caller-specified
- * `--test-concurrency=N` — which is ALSO forwarded to each child — so the flag limits the suite,
- * not just each single-file child (issue #1261).
+ * The outer file-queue width, by strict precedence CLI > env > config > default (issue #1261): an
+ * explicit `--test-concurrency=N` (also forwarded to each child) WINS outright, then TEST_CONCURRENCY,
+ * then a config value, then the default (CPUs). A higher layer is never overridden by a lower one.
  */
-export function resolveConcurrency(flags: readonly string[], envConcurrency: number): number {
-  const raw = flagValue(flags, "--test-concurrency");
-  if (raw === undefined) return envConcurrency;
-  return Math.min(envConcurrency, positiveIntEnv("--test-concurrency", raw, envConcurrency));
+export function resolveConcurrency(
+  flags: readonly string[],
+  env: string | undefined,
+  config: number | undefined,
+  fallback: number,
+): number {
+  const cli = flagValue(flags, "--test-concurrency");
+  if (cli !== undefined) return positiveIntEnv("--test-concurrency", cli, fallback);
+  if (env !== undefined && env.trim() !== "") return positiveIntEnv("TEST_CONCURRENCY", env, fallback);
+  if (config !== undefined) return positiveIntEnv("config concurrency", String(config), fallback);
+  return fallback;
+}
+
+/** Reporters built into `node --test`; anything else is a module specifier resolved from cwd. */
+const BUILTIN_REPORTERS = new Set(["spec", "tap", "dot", "junit", "lcov"]);
+
+/** Every value of a (possibly repeated) forwarded flag, in order. */
+function flagValues(flags: readonly string[], name: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < flags.length; i++) {
+    const a = flags[i];
+    if (a === name && flags[i + 1] !== undefined) out.push(flags[i + 1] ?? "");
+    else if (a?.startsWith(`${name}=`)) out.push(a.slice(name.length + 1));
+  }
+  return out;
+}
+
+/**
+ * Resolve every configured `--test-reporter` up front (relative to `cwd`, as the children do) and
+ * THROW a clear error naming a missing one — instead of every child failing with a cryptic
+ * module-not-found buried in its output. Returns the resolved path per custom reporter.
+ */
+export function resolveReporters(flags: readonly string[], cwd: string = process.cwd()): Map<string, string> {
+  const out = new Map<string, string>();
+  const req = createRequire(pathToFileURL(join(cwd, "noop.js")).href);
+  for (const r of flagValues(flags, "--test-reporter")) {
+    if (BUILTIN_REPORTERS.has(r)) continue;
+    const abs = r.startsWith("file:") ? fileURLToPath(r) : isAbsolute(r) || r.startsWith(".") ? resolve(cwd, r) : undefined;
+    if (abs !== undefined) {
+      if (!existsSync(abs)) throw new Error(`--test-reporter ${JSON.stringify(r)}: module not found at ${abs}`);
+      out.set(r, abs);
+      continue;
+    }
+    try {
+      out.set(r, req.resolve(r));
+    } catch {
+      throw new Error(`--test-reporter ${JSON.stringify(r)}: cannot resolve reporter module from ${cwd}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether some reporter writes to STDOUT — an explicit `stdout` destination, or a reporter left
+ * unpaired (node defaults it to stdout). When true, the runner's own logs/progress go to stderr so
+ * the stdout stream carries ONLY reporter output.
+ */
+export function reporterOwnsStdout(flags: readonly string[]): boolean {
+  const reporters = flagValues(flags, "--test-reporter");
+  const dests = flagValues(flags, "--test-reporter-destination");
+  if (dests.includes("stdout")) return true;
+  return reporters.length > dests.length;
+}
+
+/** Whether the junit reporter's output lands on stdout (so per-file documents must be merged into one). */
+export function junitOnStdout(flags: readonly string[]): boolean {
+  const reporters = flagValues(flags, "--test-reporter");
+  const dests = flagValues(flags, "--test-reporter-destination");
+  return reporters.some((r, i) => r === "junit" && (dests[i] ?? "stdout") === "stdout");
+}
+
+/**
+ * Merge per-file junit documents into ONE well-formed `<testsuites>` document (concatenating several
+ * `<?xml?>` documents on one stream is not valid XML). A document without a `<testsuites>` root
+ * (e.g. a killed child's truncated output) is dropped.
+ */
+export function mergeJunit(docs: readonly string[]): string {
+  const inner: string[] = [];
+  for (const d of docs) {
+    const m = /<testsuites>([\s\S]*)<\/testsuites>/u.exec(d);
+    if (m?.[1] !== undefined) inner.push(m[1].replace(/^\n+|\n+$/gu, ""));
+  }
+  return `<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n${inner.filter((x) => x.length > 0).join("\n")}\n</testsuites>\n`;
 }
 
 /**
@@ -259,11 +341,15 @@ export function runFile(
 async function main(): Promise<void> {
   const fileTimeoutMs = positiveIntEnv("TEST_FILE_TIMEOUT_MS", process.env.TEST_FILE_TIMEOUT_MS, 300000);
   const { flags, files: explicit } = splitArgs(process.argv.slice(2));
-  const concurrency = resolveConcurrency(
-    flags,
-    positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism()),
-  );
+  const concurrency = resolveConcurrency(flags, process.env.TEST_CONCURRENCY, undefined, availableParallelism());
+  resolveReporters(flags);
   const consoleDests = consoleDestinations(flags);
+  // Reporter output owns stdout → every runner log goes to stderr so stdout stays parseable.
+  const ownsStdout = reporterOwnsStdout(flags);
+  const mergeXml = junitOnStdout(flags);
+  const log = (s: string): void => {
+    (ownsStdout ? process.stderr : process.stdout).write(s);
+  };
   const files = explicit.length > 0 ? explicit : discover();
   const queue = [...files];
   const results: FileResult[] = [];
@@ -274,29 +360,33 @@ async function main(): Promise<void> {
         const r = await runFile(f, fileTimeoutMs, process.execPath, perFileFlags(flags, f));
         results.push(r);
         const tag = r.timedOut ? "TIMEOUT" : r.code === 0 ? "ok" : "FAIL";
-        process.stdout.write(`${tag.padEnd(7)} ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${f}\n`);
+        log(`${tag.padEnd(7)} ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${f}\n`);
       }
     }),
   );
   const failed = results.filter((r) => r.timedOut || r.code !== 0);
+  if (ownsStdout) {
+    // stdout carries ONLY reporter output — for every file, passing or failing.
+    if (mergeXml) process.stdout.write(mergeJunit(results.map((r) => r.stdout)));
+    else for (const r of results) process.stdout.write(r.stdout);
+  }
   // Explicitly requested console reports are forwarded for PASSING files too (failed ones print below).
   for (const r of results) {
     if (r.timedOut || r.code !== 0) continue;
-    if (consoleDests.has("stdout")) process.stdout.write(r.stdout);
     if (consoleDests.has("stderr")) process.stderr.write(r.stderr);
   }
   for (const r of failed) {
-    process.stdout.write(`\n===== ${r.timedOut ? `TIMED OUT after ${fileTimeoutMs}ms` : "FAILED"}: ${r.file}\n${r.output}\n`);
+    log(`\n===== ${r.timedOut ? `TIMED OUT after ${fileTimeoutMs}ms` : "FAILED"}: ${r.file}\n${ownsStdout ? r.stderr : r.output}\n`);
   }
   const slowest = [...results].sort((a, b) => b.ms - a.ms).slice(0, 10);
-  process.stdout.write(`\n${results.length} files in ${((Date.now() - started) / 1000).toFixed(0)}s (concurrency ${concurrency}); slowest:\n`);
-  for (const r of slowest) process.stdout.write(`  ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${r.file}\n`);
+  log(`\n${results.length} files in ${((Date.now() - started) / 1000).toFixed(0)}s (concurrency ${concurrency}); slowest:\n`);
+  for (const r of slowest) log(`  ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${r.file}\n`);
   if (files.length === 0 || results.length !== files.length) {
-    process.stdout.write(`\nran ${results.length} of ${files.length} file(s) — refusing to pass\n`);
+    log(`\nran ${results.length} of ${files.length} file(s) — refusing to pass\n`);
     process.exitCode = 1;
   }
   if (failed.length > 0) {
-    process.stdout.write(`\n${failed.length} file(s) failed or timed out: ${failed.map((r) => r.file).join(", ")}\n`);
+    log(`\n${failed.length} file(s) failed or timed out: ${failed.map((r) => r.file).join(", ")}\n`);
     process.exitCode = 1;
   }
 }
