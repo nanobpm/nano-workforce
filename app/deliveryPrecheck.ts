@@ -274,11 +274,17 @@ export async function gatherIssueDeliveryFacts(
 }
 
 /** Current sub-issue count of `repo#n` (`null` when unreadable) — revalidates a superseded exemption. */
-export async function fetchSubIssueCount(rest: Rest, repo: string, n: number): Promise<number | null> {
+/** The issue's CURRENT sub-issues as `owner/repo#n` keys, or `null` when unreadable (fail closed:
+ *  the caller changes nothing and retries). Used to revalidate a superseded exemption (issue #1254). */
+export async function fetchSubIssueKeys(rest: Rest, repo: string, n: number): Promise<string[] | null> {
   try {
-    const summary = rec(rec(await rest("GET", `repos/${repo}/issues/${n}`))?.sub_issues_summary);
-    const t = summary?.total;
-    return typeof t === "number" && Number.isFinite(t) ? t : null;
+    const arr = await rest("GET", `repos/${repo}/issues/${n}/sub_issues?per_page=100`);
+    if (!Array.isArray(arr)) return null;
+    return arr.flatMap((s) => {
+      const u = strOf(rec(s)?.html_url);
+      const iss = u.includes("/issues/") ? parseIssue(u) : null;
+      return iss && strOf(rec(s)?.state).toLowerCase() !== "closed" ? [iss.planKey] : [];
+    });
   } catch {
     return null;
   }

@@ -54,12 +54,12 @@ export function resolveSkippedFeature(input: {
 /** Poller decision for an already-terminal `skipped` run: the label to project, or `null` for no
  * change. An open issue gets flagged; a closed issue clears a stale flag; an unknown state (read
  * failure) changes nothing (retry next pass). Pure and idempotent. */
-export function flagUnownedOpenIssue(currentLabel: string | null, issueState: IssueState, subIssueCount?: number | null): string | null {
-  // Issue #1254: an epic-superseded run is owned by its sub-issues — its open issue is expected, but
-  // only while the CURRENT hierarchy still has children. Once every sub-issue is removed/reparented
-  // (`subIssueCount === 0`), the exemption lapses and the normal unowned-open flag applies. An unknown
-  // count (read failure / not supplied) changes nothing (retry next pass).
-  if (currentLabel === SUPERSEDED_LABEL && !(issueState === "open" && subIssueCount === 0)) return null;
+export function flagUnownedOpenIssue(currentLabel: string | null, issueState: IssueState, liveOwner?: boolean | null): string | null {
+  // Issue #1254: an epic-superseded run is exempt only while a LIVE delivery unit owns the work — a
+  // live epic plan for this issue, or a live feature run / plan on one of its open sub-issues. Attached
+  // children alone are not ownership: undispatched children with no live run must surface as unowned
+  // (`liveOwner === false`). An unknown answer (read failure / not supplied) changes nothing.
+  if (currentLabel === SUPERSEDED_LABEL && !(issueState === "open" && liveOwner === false)) return null;
   if (issueState === "open") return currentLabel === UNOWNED_OPEN_ISSUE_LABEL ? null : UNOWNED_OPEN_ISSUE_LABEL;
   if (issueState === "closed" && currentLabel === UNOWNED_OPEN_ISSUE_LABEL) return "issue closed";
   return null;
@@ -95,8 +95,9 @@ const lastChecked = new Map<string, number>();
 export async function pollUnownedSkippedFeatures(deps: {
   listSkipped: () => Promise<SkippedRunRow[]>;
   issueState: (repo: string, n: number) => Promise<IssueState>;
-  /** Current sub-issue count (`null` when unreadable) — read only to revalidate a superseded exemption. */
-  subIssueCount?: (repo: string, n: number) => Promise<number | null>;
+  /** Whether a live delivery unit owns the issue (`null` when unknown) — read only to revalidate a
+   * superseded exemption. */
+  liveOwner?: (repo: string, n: number) => Promise<boolean | null>;
   /** Guarded write: label `run` only if that same incarnation is still terminal `skipped` (a redispatch
    * during the GitHub read must not be stamped). Returns whether the write landed. */
   setLabel: (run: SkippedRunRow, label: string) => Promise<boolean>;
@@ -121,8 +122,8 @@ export async function pollUnownedSkippedFeatures(deps: {
     checked.set(run.feature_key, now);
     const state = await deps.issueState(run.repo, run.issue_number);
     const subs =
-      run.delivery_label === SUPERSEDED_LABEL && state === "open" && deps.subIssueCount
-        ? await deps.subIssueCount(run.repo, run.issue_number).catch(() => null)
+      run.delivery_label === SUPERSEDED_LABEL && state === "open" && deps.liveOwner
+        ? await deps.liveOwner(run.repo, run.issue_number).catch(() => null)
         : null;
     const label = flagUnownedOpenIssue(run.delivery_label, state, subs);
     if (label === null) continue;

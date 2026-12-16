@@ -6,6 +6,7 @@ import {
   classifyIssueDelivery,
   closesIssue,
   extractPrRefs,
+  fetchSubIssueKeys,
   precheckIssueDelivery,
   type Rest,
   SUPERSEDED_LABEL,
@@ -288,11 +289,26 @@ test("a retried settlement after a successful close recognises its own comment d
   assertEquals(posted.length, 2);
 });
 
-test("a superseded exemption lapses once the issue has no sub-issues left", () => {
-  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", 2), null);
+test("a superseded exemption holds only while a LIVE delivery owner exists (attached children are not enough)", () => {
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", true), null);
   assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", null), null);
-  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", 0), "issue still open — no live run owns it");
-  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "closed", 0), null);
+  // children attached but none dispatched → no live owner → flagged unowned
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", false), "issue still open — no live run owns it");
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "closed", false), null);
+});
+
+test("fetchSubIssueKeys lists open sub-issues and fails closed (null) on an unreadable response", async () => {
+  const { rest } = fakeRest({
+    "GET repos/o/r/issues/5/sub_issues": [
+      { html_url: "https://github.com/o/r/issues/6", state: "open" },
+      { html_url: "https://github.com/o/r/issues/7", state: "closed" },
+    ],
+  });
+  assertEquals(await fetchSubIssueKeys(rest, REPO, 5), ["o/r#6"]);
+  const bad: Rest = async () => {
+    throw new Error("boom");
+  };
+  assertEquals(await fetchSubIssueKeys(bad, REPO, 5), null);
 });
 
 test("merged-PR evidence must land in the ISSUE's repository: a PR merged into a fork's main is not delivery", async () => {

@@ -40,7 +40,7 @@ import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
-import { fetchSubIssueCount } from "./deliveryPrecheck.ts";
+import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
@@ -7042,7 +7042,20 @@ export async function pollOnce(
       const flagged = await pollUnownedSkippedFeatures({
         listSkipped: () => featureRuns(data).find({ status: "skipped" }),
         issueState: (repo, n) => fetchIssueState(repo, n, token),
-        subIssueCount: (repo, n) => fetchSubIssueCount(githubRest(token), repo, n),
+        liveOwner: async (repo, n) => {
+          // A live epic plan for the issue itself, or a live run/plan on any open sub-issue (#1254).
+          const live = async (key: string): Promise<boolean> => {
+            const plan = await plans(data).get(key);
+            if (plan && PLAN_ACTIVE_STATUSES.includes(plan.status)) return true;
+            const run = await featureRuns(data).get(key);
+            return !!run && FEATURE_ACTIVE_STATUSES.some((s) => s === run.status);
+          };
+          if (await live(`${repo}#${n}`)) return true;
+          const subs = await fetchSubIssueKeys(githubRest(token), repo, n);
+          if (subs === null) return null;
+          for (const key of subs) if (await live(key)) return true;
+          return false;
+        },
         setLabel: async (run, label) => {
           // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
           const cur = await featureRuns(data).get(run.feature_key);
