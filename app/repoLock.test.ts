@@ -84,3 +84,8 @@ test("a prerequisite does not bypass an unrelated queued exclusive ahead of it (
 test("a queued exempt exclusive keeps writer priority over later readers", () => {
   assert.deepEqual(planGrants([h("a", "shared", "1"), q("d", "exclusive", "2", ["x"]), q("s", "shared", "3"), q("x", "exclusive", "4")]), []);
 });
+test("a prerequisite inherits its dependent's queue position: no deadlock behind an exclusive queued after the dependent (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    assert.deepEqual(planGrants([q("x", "exclusive", "1"), q("y", "exclusive", "2"), q("d", mode, "3", ["x"])]), ["d"]);
+  }
+});
