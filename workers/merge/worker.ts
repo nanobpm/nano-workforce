@@ -137,6 +137,8 @@ export function makeHandler(deps: {
   readComments?: MergeCommentsReader;
   /** Human draft-hold reader (issue #1140); tests stub it. */
   readDraftHold?: (repo: string, number: number) => Promise<boolean | null>;
+  /** Live draft flag for the late hold re-check before each landing side effect (issue #1140); tests stub it. */
+  readIsDraft?: (repo: string, number: number) => Promise<boolean | null>;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -156,6 +158,9 @@ export function makeHandler(deps: {
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
   const readDraftHold = deps.readDraftHold ?? ((r: string, n: number) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""));
+  const readIsDraft =
+    deps.readIsDraft ??
+    (async (r: string, n: number) => (await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""))?.isDraft ?? null);
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
@@ -230,9 +235,27 @@ export function makeHandler(deps: {
   //   • a HUMAN draft hold — the PR is a draft that a person converted back to draft (or whose
   //     timeline is unreadable: fail CLOSED). A draft is never landed, and the worker never un-drafts.
   // Both escalate (blocked) so the human who placed the hold decides; nothing is queued or merged.
-  const holdRow = await app.data.table("pull_requests", "pr_key").get(prKey).catch(() => undefined);
-  const intentWithdrawn = holdRow != null && Reflect.get(holdRow, "merge_requested") === 0;
+  // A row read failure THROWS (fails the job, which the engine retries): an unreadable intent must never
+  // be indistinguishable from "no hold" and let the landing proceed (fail closed).
+  const readIntentWithdrawn = async (): Promise<boolean> => {
+    const row = await app.data.table("pull_requests", "pr_key").get(prKey);
+    return row != null && Reflect.get(row, "merge_requested") === 0;
+  };
+  const intentWithdrawn = await readIntentWithdrawn();
   const draftHeld = pre?.isDraft === true && (await readDraftHold(repo, prNumber).catch(() => null)) !== false;
+  // LATE re-check before EVERY landing side effect (enqueue post, each enqueue retry, the direct merge):
+  // the operator can withdraw intent or re-draft the PR after the snapshot above, and an enqueue retry
+  // can wait minutes. Returns the hold reason, or null when still clear. Any unreadable input is a hold
+  // (fail closed) — the landing is deferred, never forced.
+  const lateHold = async (): Promise<string | null> => {
+    const draft = await readIsDraft(repo, prNumber).catch(() => null);
+    if (draft === null) return "draft state could not be re-read before landing";
+    if (draft && (await readDraftHold(repo, prNumber).catch(() => null)) !== false) return "the PR was put on a draft hold before landing";
+    // Intent last: the local read is cheapest, so it sits closest to the side effect.
+    const withdrawn = await readIntentWithdrawn().catch(() => null);
+    if (withdrawn !== false) return withdrawn === null ? "merge intent could not be re-read before landing" : "merge intent was withdrawn (autoMerge=false) before landing";
+    return null;
+  };
   if (intentWithdrawn || draftHeld) {
     const detail = intentWithdrawn
       ? "merge intent was withdrawn for this run (autoMerge=false) — the merge stage is on hold"
@@ -664,7 +687,15 @@ export function makeHandler(deps: {
             () => readHeadSha(repo, prNumber),
             Math.min(confirmBoundMs, postPhaseDeadline - clock()),
           ).catch(() => null);
-          if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
+          const holdBeforePost = headBeforePost === null || headBeforePost.trim() !== verifiedHead ? null : await lateHold();
+          if (holdBeforePost !== null) {
+            await app.data
+              .table("merges", "id")
+              .update(Number(enqueueRowId), { outcome: "enqueue-abandoned", detail: `not posted: ${holdBeforePost}` })
+              .catch(() => undefined);
+            outcome = "blocked";
+            detail = `operator hold: ${holdBeforePost}`;
+          } else if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
             await app.data
               .table("merges", "id")
               .update(Number(enqueueRowId), {
@@ -697,6 +728,8 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
+                const hold = await lateHold();
+                if (hold !== null) return hold;
                 const h = await readHeadSha(repo, prNumber).catch(() => null);
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
                 return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
@@ -795,7 +828,8 @@ export function makeHandler(deps: {
       auditMethod = "ui";
     } else {
       const admin = method === "admin" || MERGE_ADMIN;
-      const res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      const holdBeforeMerge = await lateHold();
+      const res = holdBeforeMerge !== null ? { outcome: "blocked" as const, detail: `operator hold: ${holdBeforeMerge}` } : await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";

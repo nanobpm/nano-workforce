@@ -1317,30 +1317,64 @@ async function submitPrCritical(
       // worker both refuse a `merge_requested = 0` row. An EXPLICIT `autoMerge: true` resubmit restores
       // it (that is the operator's release of the hold — the merge stage was already approved for
       // merge once, so restoring it cannot force a merge the operator never asked for).
-      if (existing.converged_at != null) {
-        const wanted = !mergeIntent ? 0 : autoMerge === true ? 1 : null;
-        if (wanted !== null && existing.merge_requested !== wanted) {
-          await table.update(parsed.prKey, { merge_requested: wanted });
+      // Reconcile against the CURRENT owner, not the adoption-entry snapshot (PR #1314 review): the
+      // awaited work above can race a finalize handoff (`startMerge` re-points `process_key` before
+      // `converged_at` reads as stamped), so a stale snapshot could skip the merge-stage write or have
+      // the convergence-stage write match no row — returning success with the hold never applied.
+      // Re-read, apply under the owner's policy lock, then VERIFY; retry while ownership moves, and
+      // fail the submission (never answer "reconciled") if it cannot settle.
+      const wanted = !mergeIntent ? 0 : autoMerge === true ? 1 : null;
+      let settled = wanted === null;
+      for (let attempt = 0; attempt < 5 && !settled; attempt++) {
+        const cur = await table.get(parsed.prKey);
+        if (!cur) break;
+        const loopKey = cur.process_key;
+        if (cur.converged_at != null) {
+          // Merge stage (issue #1140): owned by the merge-loop instance, which reads no merge-intent
+          // variable — withdraw/restore the intent on the durable projection (the merge poller and the
+          // land-time `pr.merge` worker both refuse a `merge_requested = 0` row). An EXPLICIT
+          // `autoMerge: true` resubmit restores it (the operator's release of the hold).
+          if (cur.merge_requested !== wanted) {
+            await withMergePolicyLock(loopKey ?? parsed.prKey, async () => {
+              await data.open().exec(
+                `UPDATE "pull_requests" SET "merge_requested" = ? WHERE "pr_key" = ? AND "process_key" IS ? AND "converged_at" IS NOT NULL`,
+                [wanted, parsed.prKey, loopKey],
+              );
+            });
+          }
+        } else if (!mergeIntent && cur.merge_requested !== 0 && loopKey != null) {
+          const match = (await engine.searchProcessInstances({ processInstanceKeys: [loopKey] })).find(
+            (s) => String(s.processInstanceKey) === loopKey,
+          );
+          const state = match ? String(match.state ?? "").trim().toUpperCase() : null;
+          const isConvergenceLoop = match?.processDefinitionId == null || match.processDefinitionId === PROCESS_ID;
+          if (state !== null && !ENGINE_TERMINAL_STATES.has(state) && isConvergenceLoop) {
+            // Serialized with merge-approval completion on this loop (same lock the gated-adopt uses), so
+            // the variable write and the projection stamp land as one pair.
+            await withMergePolicyLock(loopKey, async () => {
+              await engine.setVariables({ scopeKey: loopKey, variables: { autoMerge: false, convergeOnly: true } });
+              await data.open().exec(
+                `UPDATE "pull_requests" SET "merge_requested" = 0 WHERE "pr_key" = ? AND "process_key" = ? AND "converged_at" IS NULL`,
+                [parsed.prKey, loopKey],
+              );
+            });
+          } else if (!isConvergenceLoop && state !== null && !ENGINE_TERMINAL_STATES.has(state)) {
+            // A live non-convergence owner with `converged_at` still unset: the finalize handoff is
+            // mid-flight. Re-read and retry rather than skipping the hold.
+            continue;
+          } else {
+            settled = true; // terminal owner: nothing live to narrow
+            break;
+          }
+        } else if (mergeIntent) {
+          settled = true; // widening a live convergence loop is deliberately not done (see above)
+          break;
         }
+        const after = await table.get(parsed.prKey);
+        settled = after != null && (after.merge_requested === wanted || (mergeIntent && after.converged_at == null));
       }
-      if (!mergeIntent && existing.converged_at == null && existing.merge_requested !== 0) {
-        const loopKey = existing.process_key;
-        const match = (await engine.searchProcessInstances({ processInstanceKeys: [loopKey] })).find(
-          (s) => String(s.processInstanceKey) === loopKey,
-        );
-        const state = match ? String(match.state ?? "").trim().toUpperCase() : null;
-        const isConvergenceLoop = match?.processDefinitionId == null || match.processDefinitionId === PROCESS_ID;
-        if (state !== null && !ENGINE_TERMINAL_STATES.has(state) && isConvergenceLoop) {
-          // Serialized with merge-approval completion on this loop (same lock the gated-adopt uses), so
-          // the variable write and the projection stamp land as one pair.
-          await withMergePolicyLock(loopKey, async () => {
-            await engine.setVariables({ scopeKey: loopKey, variables: { autoMerge: false, convergeOnly: true } });
-            await data.open().exec(
-              `UPDATE "pull_requests" SET "merge_requested" = 0 WHERE "pr_key" = ? AND "process_key" = ? AND "converged_at" IS NULL`,
-              [parsed.prKey, loopKey],
-            );
-          });
-        }
+      if (!settled && !mergeIntent) {
+        throw new Error(`[submit] ${parsed.prKey}: could not apply autoMerge=false to the adopted run (ownership kept changing); retry`);
       }
     }
     return { prKey: parsed.prKey, alreadyRunning: true };
@@ -1645,7 +1679,10 @@ async function submitPrCritical(
         auto_resolve_escalations: autoResolveEscalations ? 1 : 0,
         // Merge-policy projection (issue #947): run-scoped like every other field in this reset —
         // the fresh run's intent wins, and the approval state mirrors the fresh loop's `humanApproval` seed.
-        merge_requested: mergeIntent ? 1 : 0,
+        // An INTERNAL handoff (`handingBack`, e.g. `pr.reconverge`) carries the run's durable operator
+        // hold (issue #1140): a `merge_requested = 0` the operator stamped must not be reset to 1 by the
+        // handoff's stale `autoMerge=true` — only an explicit operator request restores it.
+        merge_requested: handingBack && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
         merge_human_approval: gated ? 1 : 0,
         // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
         // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
@@ -1846,8 +1883,10 @@ export async function startMerge(
       process_key: String(processInstanceKey),
       // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
       // merge (`pr.finalize`'s gate), so the merge-stage policy is known here — stamp it and the
-      // merge stage of `/status` never pays an engine read either.
-      merge_requested: 1,
+      // merge stage of `/status` never pays an engine read either. A DURABLE operator hold (issue #1140:
+      // `merge_requested = 0` carried across an internal reconverge handoff) survives this restart —
+      // only an explicit operator `autoMerge=true` resubmit releases it.
+      merge_requested: existing?.merge_requested === 0 ? 0 : 1,
       merge_human_approval: 0,
       updated_at: now(),
     });
@@ -3900,6 +3939,35 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // PR would otherwise wedge, since `queuedVerdict` calls a non-DIRTY closed PR merely "waiting"
       // (#368). The eviction check below still handles a live queue drop (conflict or CI-on-merge_group).
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st)) continue;
+      // MERGE-INTENT HOLD on an already-QUEUED run (issue #1140, PR #1314 review): withdrawing intent
+      // must also withdraw the outstanding landing-queue entry, or the queue merges it while `/status`
+      // says merge is disabled. Evict via the repo's landing protocol and keep reconciling this row
+      // (it stays `queued`, scanned every pass) until removal is confirmed; then re-arm, where the
+      // land-time worker refuses the held run and escalates.
+      if (pr.merge_requested === 0) {
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        const eviction = await evictFromLandingQueue({
+          loadProtocol: () => loadMergeProtocolChecked(repo, token),
+          dequeueNative: () => dequeuePr(repo, number, token),
+          nativeMembership: async () =>
+            (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
+          readComments: () => listIssueComments(repo, Number(number), token),
+          postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+          since: (await hasOutstandingQueueEntry(data, prKey))?.since,
+        });
+        if (eviction.kind !== "removed") {
+          console.log(`[poller] held queued PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
+          continue;
+        }
+        await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
+        await flipToMergingThenPublish(data, engine, prKey, "queued", { name: "merge-evicted", correlationKey: prKey, variables: {} });
+        console.log(`[poller] held queued PR dequeued (merge intent withdrawn) -> ${prKey}`);
+        continue;
+      }
       // A queued PR must not land ahead of a still-open dependency (#1137 review): an automatic
       // overlap edge can be (re)planned onto it AFTER it was enqueued. Re-check under the dependency
       // lock; if one is pending, pull it from the merge queue and re-arm (`merge-evicted` →

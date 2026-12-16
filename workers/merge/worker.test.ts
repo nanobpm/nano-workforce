@@ -1449,3 +1449,46 @@ test("pr.merge #1140: a non-held, merge-requested PR still lands", async () => {
     assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), true);
   });
 });
+
+// PR #1314 review: an unreadable intent row must fail the job (closed), never read as "no hold".
+test("pr.merge #1140: an unreadable merge-intent row fails the job instead of landing", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app } = fakeApp();
+    const orig = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = orig(name, key);
+      return name === "pull_requests" ? { ...t, get: async () => { throw new Error("db down"); } } : t;
+    };
+    let threw = false;
+    try {
+      await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+// PR #1314 review: an operator hold that lands AFTER the entry snapshot is honoured right before the merge.
+test("pr.merge #1140: a hold placed after the entry check is re-checked before the merge side effect", async () => {
+  for (const late of ["withdraw", "redraft"] as const) {
+    await withGithub(holdRoutes(false), async (calls) => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+      const handler = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        readDraftHold: async () => late === "redraft",
+        readIsDraft: async () => {
+          if (late === "withdraw") stores.pull_requests[0].merge_requested = 0;
+          return late === "redraft";
+        },
+      });
+      const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked", late);
+      assertEquals(String(out.question).includes("operator hold"), true, late);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false, late);
+    });
+  }
+});

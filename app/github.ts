@@ -3750,18 +3750,31 @@ export interface DraftTimelineEvent {
   type: string;
 }
 
+/** Provenance marker the implement reconcile stamps into the body of a recovered draft PR (issue #967 /
+ * #1138). The draft-hold classifier exempts a BORN draft only when its body carries this marker (or the
+ * pre-marker legacy recovered-body sentence): a human who OPENS a draft and enrols it is not exempt. */
+export const RECOVERED_DRAFT_MARKER = "<!-- nwf:recovered-draft -->";
+const LEGACY_RECOVERED_DRAFT_TEXT = "so the implement-cell reconcile opened this PR from the";
+
+/** Pure: does this PR body prove nwf opened the PR as a recovered draft? */
+export function isRecoveredDraftBody(body: string | null | undefined): boolean {
+  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || body.includes(LEGACY_RECOVERED_DRAFT_TEXT));
+}
+
 /** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)
  *
  * The app only ever opens a PR AS a draft (a recovered PR, issue #967) — it never CONVERTS an open
  * PR to draft. So a `ConvertToDraftEvent` that is the latest draft-state transition on the timeline
  * means a person deliberately pulled the PR back to draft: that is a merge hold the poller must never
- * override (no mark-ready promotion, no `gh pr ready` fresh-head-run self-heal, no merge). A draft
- * with NO convert event (born draft) is the app's own recovered draft and stays promotable after
- * validation. `null` (timeline unreadable) is returned as `null` — callers fail CLOSED on it. */
-export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null): boolean | null {
+ * override. A draft with NO transition (born draft) is exempt ONLY when its provenance is verified
+ * (`recovered` — the body carries the recovered-draft marker): a person can open a draft themselves and
+ * enrol it, and that draft is a hold too. `null` (timeline unreadable) is returned as `null` — callers
+ * fail CLOSED on it. A trailing `ReadyForReviewEvent` means the PR is no longer held. */
+export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null, recovered = false): boolean | null {
   if (events === null) return null;
   const last = events[events.length - 1];
-  return last?.type === "ConvertToDraftEvent";
+  if (last === undefined) return !recovered;
+  return last.type === "ConvertToDraftEvent";
 }
 
 /** Read the PR's draft-state transitions (oldest → newest) and classify a human draft hold
@@ -3770,12 +3783,17 @@ export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null):
 export async function fetchDraftHold(repo: string, number: number | string, token: string): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
   const query =
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
   const parse = (raw: unknown): boolean | null => {
     if (raw === null || typeof raw !== "object") return null;
-    const nodes = Reflect.get(Reflect.get(Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {}, "timelineItems") ?? {}, "nodes");
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
     if (!Array.isArray(nodes)) return null;
-    return classifyDraftHold(nodes.map((n: unknown) => ({ type: String((n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : "") ?? "") })));
+    const body = Reflect.get(pull, "body");
+    return classifyDraftHold(
+      nodes.map((n: unknown) => ({ type: String((n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : "") ?? "") })),
+      isRecoveredDraftBody(typeof body === "string" ? body : null),
+    );
   };
   try {
     if (await useGh()) {

@@ -22,7 +22,7 @@
 import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
 import type { BranchLookup, ComparisonLookup, PrCreator } from "./featureReconcile.ts";
-import type { HeadPr } from "./github.ts";
+import { type HeadPr, RECOVERED_DRAFT_MARKER } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
@@ -258,6 +258,8 @@ export function recoveredPrBody(issueKey: string, branch: string, subjectKey?: s
     `result, or a crash mid-implementation), so the implement-cell reconcile opened this PR from the`,
     `pushed branch (issue #1138) instead of re-running the implementation. Opened as a draft because`,
     `the agent never vouched for it as review-ready.`,
+    "",
+    RECOVERED_DRAFT_MARKER,
   ].join("\n");
 }
 

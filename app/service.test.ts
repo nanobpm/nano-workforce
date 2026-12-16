@@ -92,6 +92,17 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      // Merge-stage intent withdraw/restore (issue #1140): compare-and-set on the CURRENT owner.
+      if (/^UPDATE "pull_requests" SET "merge_requested" = \? WHERE "pr_key" = \? AND "process_key" IS \? AND "converged_at" IS NOT NULL$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.pull_requests?.rows ?? []) {
+          if (r.pr_key === params[1] && (r.process_key ?? null) === params[2] && r.converged_at != null) {
+            r.merge_requested = params[0];
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (/^UPDATE merges SET outcome = \? WHERE pr_key = \? AND outcome = 'merged'$/.test(sql)) {
         let changed = 0;
         for (const r of stores.merges?.rows ?? []) {
@@ -1715,6 +1726,28 @@ test("a review-only adopter withdraws merge intent from a loop in its merge stag
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "an implicit default never releases the hold");
     await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true);
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "explicit autoMerge=true releases the hold");
+  });
+});
+
+// PR #1314 review: adoption racing the finalize handoff (`startMerge` re-pointed `process_key` to the
+// merge loop but `converged_at` is not stamped yet) must retry and still apply the hold, never answer
+// "reconciled" with the hold silently skipped.
+test("a review-only adopter mid-finalize-handoff retries until the merge-stage hold lands (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let searches = 0;
+    loop.engine.searchProcessInstances = async () => {
+      searches++;
+      // The handoff completes while the adopter is reading: the owner is the merge loop.
+      await rows.update(pr.prKey, { converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: "PI-LOOP", state: "ACTIVE", processDefinitionId: "merge-loop" }];
+    };
+    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(searches >= 1, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied on the merge stage after the handoff");
   });
 });
 
