@@ -4138,10 +4138,16 @@ components:
             observed:
               nullable: true
               description: The probe's structured observation, when it reported one.
+            preTimeout:
+              type: boolean
+              description: Present (true) when the wait has timed out and this is the last probe from BEFORE the timeout — not current.
         pollEvery:
           type: string
           nullable: true
-          description: Wait nodes — the configured probe poll interval (ISO-8601).
+          description: Wait nodes — the probe poll interval (ISO-8601); the compiler's default cadence when none was configured.
+        pollEveryDefaulted:
+          type: boolean
+          description: Present (true) when pollEvery is the compiler's default cadence rather than a configured one.
         childRunKeys:
           type: array
           items:

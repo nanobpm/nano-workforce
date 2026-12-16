@@ -17,6 +17,7 @@ import {
   renderProgressMermaid,
   type VariableFact,
 } from "./deliveryGraphProgress.ts";
+import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 const PIK = "100";
 const NODES: ResolvedNodeRef[] = [
@@ -272,12 +273,12 @@ test("a __proto__ fact name or wait-node id is kept as an own property, not swal
   assert.equal(nodes[0]?.pollEvery, "PT1M");
 });
 
-test("an unconfigured wait node never reads an inherited cadence", () => {
+test("an unconfigured wait node never reads an inherited cadence (falls back to the default)", () => {
   const nodes = deriveNodeProgress({
     nodes: [{ id: "constructor", kind: "wait", element: "n0", emits: [], dependsOn: [] }],
     processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: {},
   });
-  assert.equal(nodes[0]?.pollEvery, null);
+  assert.equal(nodes[0]?.pollEvery, DEFAULT_PROBE_POLL_EVERY);
 });
 
 /** A fake engine that, like the real one behind the urban client, answers every search with ONE page. */
@@ -645,4 +646,62 @@ test("numeric engine keys (scopeKey / elementInstanceKey) are normalised so root
   const build = nodes.find((n) => n.id === "build");
   assert.deepEqual(build?.boundFacts, { pr: "a/b#7" });
   assert.deepEqual(build?.childRunKeys, ["a/b#7", "a/b#8"]);
+});
+
+test("issue #1080: a wait without a configured cadence reports the compiler's default polling cadence", () => {
+  const nodes = deriveNodeProgress({
+    nodes: [{ id: "w", kind: "wait", element: "n0", emits: [], dependsOn: [] }],
+    processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: {},
+  });
+  assert.equal(nodes[0]?.pollEvery, DEFAULT_PROBE_POLL_EVERY);
+  assert.equal(nodes[0]?.pollEveryDefaulted, true);
+  const configured = deriveNodeProgress({
+    nodes: [{ id: "w", kind: "wait", element: "n0", emits: [], dependsOn: [] }],
+    processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: { w: "PT5M" },
+  });
+  assert.equal(configured[0]?.pollEvery, "PT5M");
+  assert.equal(configured[0]?.pollEveryDefaulted, undefined);
+});
+
+test("issue #1080: after the wait times out, the last pre-timeout loop probe is marked preTimeout", () => {
+  const base = {
+    nodes: NODES,
+    processInstanceKey: PIK,
+    userTasks: [],
+    incidents: [],
+  };
+  const loopVars: VariableFact[] = [
+    { name: "ready", value: "false", scopeKey: "4" },
+    { name: "detail", value: '"still open"', scopeKey: "4" },
+  ];
+  const timedOut = deriveNodeProgress({
+    ...base,
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "TERMINATED" },
+      { elementId: "n2_lastAttempt", elementInstanceKey: "7", state: "ACTIVE" },
+    ],
+    variables: loopVars,
+  });
+  assert.deepEqual(timedOut.find((n) => n.id === "landed")?.lastProbe, { ready: false, detail: "still open", observed: null, preTimeout: true });
+  const finalDone = deriveNodeProgress({
+    ...base,
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "TERMINATED" },
+      { elementId: "n2_lastAttempt", elementInstanceKey: "7", state: "COMPLETED" },
+    ],
+    variables: [...loopVars, { name: "ready", value: "false", scopeKey: "3" }, { name: "detail", value: '"final"', scopeKey: "3" }],
+  });
+  assert.deepEqual(finalDone.find((n) => n.id === "landed")?.lastProbe, { ready: false, detail: "final", observed: null });
+  const escalated = deriveNodeProgress({
+    ...base,
+    userTasks: [{ userTaskKey: "9", elementId: "delivery-human-task__n2__esc__wait" }],
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "TERMINATED" },
+    ],
+    variables: loopVars,
+  });
+  assert.equal(escalated.find((n) => n.id === "landed")?.lastProbe?.preTimeout, true);
 });

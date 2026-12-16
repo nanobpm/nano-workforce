@@ -29,6 +29,7 @@ import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts"
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
+import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 /** A node's derived lifecycle state. */
 export type DeliveryNodeState = DeliveryGraphNodeProgress["state"];
@@ -188,7 +189,10 @@ export function deriveNodeProgress(input: {
       // result lands in the node's element scope — once that final attempt COMPLETED it is newer than
       // any (cancelled) loop iteration, so the node scope then wins.
       const finalDone = own.some((e) => e.elementId === `${node.element}_lastAttempt` && e.state === "COMPLETED");
-      const scopes: Map<string, string>[] = [];
+      // The wait TIMED OUT once its boundary fired (the `_lastAttempt` probe was entered) or its timeout
+      // escalation twin is parked (issue #1080).
+      const timedOut = own.some((e) => e.elementId === `${node.element}_lastAttempt`) || escalation?.reason === "timeout";
+      const scopes: { id: string; scope: Map<string, string> }[] = [];
       for (const id of finalDone ? [node.element, `${node.element}_probeLoop`] : [`${node.element}_probeLoop`, node.element]) {
         // A wait has ONE probeLoop instance (polls loop inside it, overwriting its seeded `ready`); if the
         // node was ever re-entered, the newest instance wins — chosen by element-instance key, which the
@@ -201,16 +205,21 @@ export function deriveNodeProgress(input: {
           if (scope?.has("ready") !== true || key === null) continue;
           if (newest === null || key > newest.key) newest = { key, scope };
         }
-        if (newest) scopes.push(newest.scope);
+        if (newest) scopes.push({ id, scope: newest.scope });
       }
-      const scope = scopes[0];
-      if (scope !== undefined) {
+      const picked = scopes[0];
+      if (picked !== undefined) {
+        const scope = picked.scope;
+        // Only the COMPLETED final attempt's node-scope result is post-timeout; anything else read after
+        // the timeout is the last pre-timeout poll and must not read as current.
+        const preTimeout = timedOut && !(finalDone && picked.id === node.element);
         const ready = parseJson(scope.get("ready") ?? "null");
         const detail = parseJson(scope.get("detail") ?? "null");
         lastProbe = {
           ready: typeof ready === "boolean" ? ready : null,
           detail: typeof detail === "string" ? detail : detail === null ? null : JSON.stringify(detail),
           observed: scope.has("observed") ? parseJson(scope.get("observed") ?? "null") || null : null,
+          ...(preTimeout ? { preTimeout: true } : {}),
         };
       }
     }
@@ -276,12 +285,20 @@ export function deriveNodeProgress(input: {
       activeElements: state === "active" || state === "escalated" || state === "failed" ? activeElements : [],
       boundFacts,
       lastProbe,
-      pollEvery: node.kind === "wait" ? (input.pollEveryByNode && Object.hasOwn(input.pollEveryByNode, node.id) ? input.pollEveryByNode[node.id] : null) : null,
+      ...pollCadence(node, input.pollEveryByNode),
       childRunKeys,
       escalation,
       incident,
     };
   });
+}
+
+/** A wait node's poll cadence: the configured one, else the compiler's default (flagged `pollEveryDefaulted`,
+ * issue #1080). Non-wait nodes have none. */
+function pollCadence(node: ResolvedNodeRef, byNode: Readonly<Record<string, string>> | undefined): Pick<DeliveryNodeProgress, "pollEvery" | "pollEveryDefaulted"> {
+  if (node.kind !== "wait") return { pollEvery: null };
+  const configured = byNode && Object.hasOwn(byNode, node.id) ? byNode[node.id] : undefined;
+  return configured ? { pollEvery: configured } : { pollEvery: DEFAULT_PROBE_POLL_EVERY, pollEveryDefaulted: true };
 }
 
 /** Render the graph's mermaid diagram annotated with per-node state classes. */

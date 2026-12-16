@@ -27,7 +27,7 @@ import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLa
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import { renderPushContract } from "./pushContract.ts";
-import { DEFAULT_EVERY_MS, msToIsoDuration, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
+import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
@@ -117,7 +117,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
 const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
-  probePollEvery: msToIsoDuration(DEFAULT_EVERY_MS),
+  probePollEvery: DEFAULT_PROBE_POLL_EVERY,
   escalationSlaTimeout: "P1D",
 };
 
