@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { pollReviews } from "./service.ts";
+import { isFreshReview, pollReviews } from "./service.ts";
 
 function memTable(rows: any[], key: string) {
   return {
@@ -310,4 +310,12 @@ test("pollReviews #920/#1176: an owned ASSESSMENT wait does NOT re-accept the un
   assertEquals(published.length, 0, "the pre-park verdict does not re-enter the assessment gate");
   assertEquals(row.status, "waiting_review");
   assertEquals(row.last_review_id, 0);
+});
+
+test("isFreshReview #920: notBefore compares instants, not strings (ms-precision park vs whole-second submitted_at)", () => {
+  // Same second, submitted BEFORE the park: lexically "…11Z" > "…11.500Z" — must still be NOT fresh.
+  assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:11Z" }, 1, "2026-11-04T21:38:11.500Z"), false);
+  assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:12Z" }, 1, "2026-11-04T21:38:11.500Z"), true);
+  assertEquals(isFreshReview({ id: 2, submitted_at: "not-a-date" }, 1, "2026-11-04T21:38:11.500Z"), false);
+  assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:11Z" }, 1, null), true);
 });

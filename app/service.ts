@@ -2465,8 +2465,9 @@ export async function projectDeliveryRows(
 // progress-check bind (#786/#799), so the poller's stale-review detection sees the exact head those
 // steps do. Fails OPEN to `null` (unreadable head → not stale, per `isReviewStale`).
 /** The ONE review-freshness predicate (issue #920): a review is fresh iff it is submitted and not yet
- * consumed (`id > last_review_id`). Deliberately NOT time-bounded by `waiting_since` — head-currency
- * is judged separately by `isReviewStale`. Exported for tests and for any reconcile reuse (#791). */
+ * consumed (`id > last_review_id`). Ordinary waits are NOT time-bounded by `waiting_since` — head-currency
+ * is judged separately by `isReviewStale`. The one exception is an owned ASSESSMENT wait, which passes
+ * `notBefore` (its park time) so only a verdict submitted at/after the park counts. Exported for tests and for any reconcile reuse (#791). */
 export function isFreshReview(
   rv: { id: number; submitted_at?: string | null },
   lastReviewId: number,
@@ -2476,7 +2477,13 @@ export function isFreshReview(
   // An owned ASSESSMENT wait (#1176) is parked WITHOUT advancing `last_review_id`, so the verdict the
   // gate already evaluated is still `id > last_review_id`; there the park time bounds freshness so
   // only a NEW verdict (submitted after the park) releases the wait. Ordinary waits pass `null`.
-  return notBefore === null || (rv.submitted_at ?? "") >= notBefore;
+  if (notBefore === null) return true;
+  // Compare instants, not strings: `waiting_since` carries milliseconds (`…:11.500Z`) while GitHub's
+  // `submitted_at` has none (`…:11Z`), and `"Z" > "."` lexically. Unparseable → fail closed (not fresh).
+  const submitted = Date.parse(rv.submitted_at);
+  const cutoff = Date.parse(notBefore);
+  if (Number.isNaN(submitted) || Number.isNaN(cutoff)) return false;
+  return submitted >= cutoff;
 }
 
 const readCurrentHead = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
