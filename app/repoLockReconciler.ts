@@ -99,17 +99,22 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
     }
   };
   const live: LockRow[] = [];
+  // Repos whose snapshot went stale this pass: a failed release CAS means the row moved (e.g. rebound
+  // to a fresh hold), so the observed rows no longer describe the repo. Planning grants from them could
+  // grant a waiter alongside the surviving holder; skip the repo and let the next pass re-read it.
+  const stale = new Set<string>();
   for (const row of await deps.locks()) {
     // The delete is guarded on the observed row, so a hold rebound since it was read survives.
     if ((await deps.liveness(row.runKey)) === "ended") {
       if (await deps.release(row)) result.released.push({ repo: row.repo, runKey: row.runKey });
+      else stale.add(row.repo);
     } else live.push(row);
   }
   const byRepo = new Map<string, LockRow[]>();
   for (const r of live) byRepo.set(r.repo, [...(byRepo.get(r.repo) ?? []), r]);
   for (const r of live) if (r.state === "held" && !r.notified) await deliver(r.repo, r.runKey);
   for (const [repo, rows] of byRepo) {
-    if (!rows.some((r) => r.state === "queued")) continue;
+    if (stale.has(repo) || !rows.some((r) => r.state === "queued")) continue;
     const legacy = legacyHolders(rows, await deps.inFlight(repo));
     result.legacy[repo] = legacy;
     for (const runKey of planGrants(rows, legacy)) {

@@ -157,6 +157,29 @@ test("a grant whose row moved meanwhile is not published", async () => {
   assert.deepEqual(published, []);
 });
 
+test("a failed release CAS (row rebound meanwhile) skips grant planning for that repo this pass", async () => {
+  const granted: string[] = [];
+  const r = await reconcileRepoLocks({
+    // The ended exclusive holder's row was rebound to a fresh exclusive hold before release ran.
+    locks: async () => [
+      { repo: "o/r", runKey: "x", mode: "exclusive", state: "held", requestedAt: "1", notified: true },
+      { repo: "o/r", runKey: "w", mode: "shared", state: "queued", requestedAt: "2" },
+    ],
+    liveness: async (k) => (k === "x" ? "ended" : "live"),
+    inFlight: async () => [],
+    release: async () => false,
+    grant: async (_repo, k) => {
+      granted.push(k);
+      return true;
+    },
+    waitOpen: async () => true,
+    publishGranted: async () => {},
+    markNotified: async () => {},
+  });
+  assert.deepEqual(r.released, []);
+  assert.deepEqual(granted, [], "a shared waiter must not be granted alongside the surviving exclusive hold");
+});
+
 test("a failed lock-granted publish is replayed on the next pass (no held row left unnotified)", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#2", "running");
