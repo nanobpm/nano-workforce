@@ -80,9 +80,9 @@ export function closesIssue(text: string, repo: string, n: number, prRepo: strin
   const sameRepo = prRepo.toLowerCase() === repo.toLowerCase();
   for (const m of text.matchAll(re)) {
     const token = (m[1] ?? "").replace(/[.,;:!?)\]}'"]+$/, "");
-    const bare = /^#(\d+)$/.exec(token);
-    if (bare) {
-      if (sameRepo && Number(bare[1]) === n) return true;
+    const digits = token.startsWith("#") ? token.slice(1) : "";
+    if (digits !== "" && [...digits].every((c) => c >= "0" && c <= "9")) {
+      if (sameRepo && Number(digits) === n) return true;
       continue;
     }
     const ref = parseIssue(token);

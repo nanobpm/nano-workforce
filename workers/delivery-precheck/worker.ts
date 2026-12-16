@@ -10,7 +10,7 @@
 // fails OPEN: an unreadable fact dispatches exactly as before.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { ALREADY_DELIVERED_LABEL, type DeliveryVerdict, precheckIssueDelivery, SUPERSEDED_LABEL, settleIssueWithEvidence } from "../../app/deliveryPrecheck.ts";
-import { featureRuns } from "../../app/feature.ts";
+import { settleSkippedFeatureRun } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
 import { sliceBranchCreate } from "../../app/repoEnvelope.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -18,12 +18,6 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.delivery-precheck"];
 interface Out extends Record<string, unknown> {
   deliveryVerdict: DeliveryVerdict;
-}
-
-/** Does the job of instance `jobProcessKey` own the run row whose `process_key` is `rowProcessKey`?
- *  Fails closed: an unknown job key, a null row key (launch window) or a different key → false. */
-export function ownsRunIncarnation(rowProcessKey: string | number | null | undefined, jobProcessKey: string): boolean {
-  return jobProcessKey !== "" && rowProcessKey != null && String(rowProcessKey) === jobProcessKey;
 }
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
@@ -48,17 +42,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Incarnation guard (#1254 review): `startFeature` reuses `feature_key`, so a cancelled job whose
   // GitHub reads were still pending must not mark a REPLACEMENT run skipped. Only the row whose
   // `process_key` is this job's instance is settled; a null key (a replacement still in its launch
-  // window) or a different key is left alone.
+  // window) or a different key matches zero rows. The key predicate is IN the UPDATE (atomic CAS), so a
+  // re-seed between the GitHub reads and this write can never be clobbered.
   const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
-  const cur = await featureRuns(app.data).get(featureKey);
-  if (cur && ownsRunIncarnation(cur.process_key, pik)) {
-    await featureRuns(app.data).update(featureKey, {
-      status: "skipped",
-      outcome: d.evidence,
-      delivery_label: d.verdict === "superseded" ? SUPERSEDED_LABEL : ALREADY_DELIVERED_LABEL,
-      updated_at: new Date().toISOString(),
-    });
-  }
+  await settleSkippedFeatureRun(app.data, featureKey, pik, d.evidence, d.verdict === "superseded" ? SUPERSEDED_LABEL : ALREADY_DELIVERED_LABEL);
   return { deliveryVerdict: d.verdict };
 };
 

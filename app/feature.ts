@@ -330,6 +330,27 @@ export async function foldCompletedFeatureRun(
   return res.changed > 0;
 }
 
+/** Atomic incarnation-guarded settle of a run to `skipped` by the delivery precheck (#1254 review):
+ * the `process_key` predicate lives IN the UPDATE, so a `startFeature` re-seed between any read and
+ * this write (which NULLs then replaces `process_key`) matches zero rows. An empty `processKey` fails
+ * closed without touching the store. Returns whether a row was settled. */
+export async function settleSkippedFeatureRun(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  outcome: string,
+  label: string,
+): Promise<boolean> {
+  if (processKey === "") return false;
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "status" = 'skipped', "outcome" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" = ?`,
+      [outcome, label, new Date().toISOString(), featureKey, processKey],
+    );
+  return res.changed > 0;
+}
+
 /** Guarded fold for a KEYLESS run (issue #1089): a crash after the engine accepted a start but before
  * its key was saved leaves `process_key` NULL, so {@link foldCompletedFeatureRun}'s key predicate cannot
  * guard it. The incarnation marker is instead the exact row we observed — `process_key IS NULL` plus the
