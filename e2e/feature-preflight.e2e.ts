@@ -158,7 +158,8 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
         "the green gate leads into the fan-out head",
       );
       assert.ok(
-        flows.includes("ensure-base-branch->record-feature-implementing") &&
+        flows.includes("ensure-base-branch->delivery-precheck") &&
+          flows.includes("gw-delivered->record-feature-implementing") &&
           flows.includes("record-feature-implementing->implement") &&
           flows.includes("slice-branch->implement-sla-arm"),
         `the run reaches the implement agent (via the implement cell) only after the gate (flows: ${flows.join(", ")})`,

@@ -76,6 +76,8 @@ export function closesIssue(text: string, repo: string, n: number, prRepo: strin
 
 /** Pure decision over the gathered facts. Order: closed → epic → merged-PR evidence → none. */
 export function classifyIssueDelivery(issueKey: string, facts: IssueDeliveryFacts): DeliveryDecision {
+  // Unknown current state → no verdict (fail open to dispatch): never skip an issue we could not read.
+  if (facts.state === null) return { verdict: "none", evidence: "" };
   const prs = facts.mergedPrs.map((p) => `- ${p.url} (${p.via === "head-branch" ? "merged from this run's branch" : "merged, closes this issue"})`);
   if (facts.state === "closed") {
     return {
@@ -123,19 +125,19 @@ const mergedAfter = (mergedAt: string, reopenedAt: number): boolean => {
   return Number.isFinite(t) && t > reopenedAt;
 };
 
-/** The issue's whole timeline (paged). Throws when the first page is unreadable. */
+const TIMELINE_MAX_PAGES = 10;
+
+/** The issue's WHOLE timeline (paged). Throws when ANY page is unreadable or the page cap is hit —
+ *  a truncated timeline could hide the latest reopen, so incomplete history is never returned. */
 async function readTimeline(rest: Rest, repo: string, n: number): Promise<unknown[]> {
   const all: unknown[] = [];
-  for (let page = 1; page <= 10; page++) {
+  for (let page = 1; page <= TIMELINE_MAX_PAGES; page++) {
     const arr = await rest("GET", `repos/${repo}/issues/${n}/timeline?per_page=100&page=${page}`);
-    if (!Array.isArray(arr)) {
-      if (page === 1) throw new Error(`timeline for ${repo}#${n} is unreadable`);
-      break;
-    }
+    if (!Array.isArray(arr)) throw new Error(`timeline page ${page} for ${repo}#${n} is unreadable`);
     all.push(...arr);
-    if (arr.length < 100) break;
+    if (arr.length < 100) return all;
   }
-  return all;
+  throw new Error(`timeline for ${repo}#${n} exceeds ${TIMELINE_MAX_PAGES * 100} events (incomplete)`);
 }
 
 /** Merged PRs that cross-reference the issue AND carry a closing keyword for it, merged after the
@@ -224,7 +226,30 @@ export function evidenceCommentBody(verdict: Exclude<DeliveryVerdict, "none">, e
     verdict === "superseded"
       ? "🤖 Not dispatching an implementation run: this issue is **superseded** by its sub-issues."
       : `🤖 Not dispatching an implementation run: this issue is **already delivered**.${closing ? " Closing it with the evidence below." : ""}`;
-  return `${head}\n\n${evidence}\n\n${DELIVERY_EVIDENCE_MARKER}\n<!-- nano-agent -->`;
+  return `${head}\n\n${evidence}\n\n${evidenceMarker(verdict, evidence)}\n${DELIVERY_EVIDENCE_MARKER}\n<!-- nano-agent -->`;
+}
+
+/** Evidence-specific marker (verdict + FNV-1a of the evidence), so a retried settlement recognises
+ *  its own earlier comment and does not post a duplicate. */
+export function evidenceMarker(verdict: Exclude<DeliveryVerdict, "none">, evidence: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < evidence.length; i++) h = Math.imul(h ^ evidence.charCodeAt(i), 0x01000193) >>> 0;
+  return `<!-- nano-workforce:delivery-evidence:${verdict}:${h.toString(16).padStart(8, "0")} -->`;
+}
+
+/** Has this exact evidence comment already been posted? Unreadable comments → `false` (post). */
+async function evidenceAlreadyPosted(rest: Rest, repo: string, n: number, marker: string): Promise<boolean> {
+  try {
+    for (let page = 1; page <= 10; page++) {
+      const arr = await rest("GET", `repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+      if (!Array.isArray(arr)) return false;
+      if (arr.some((c) => strOf(rec(c)?.body).includes(marker))) return true;
+      if (arr.length < 100) return false;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 /** Post the evidence comment and (when asked and the issue is open) close the issue as completed. */
@@ -238,8 +263,11 @@ export async function settleIssueWithEvidence(
 ): Promise<void> {
   // A `null` reply means no usable transport (token mode without a token): the write did NOT happen,
   // so fail loudly rather than let a caller treat an unposted comment / still-open issue as settled.
-  const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body: evidenceCommentBody(verdict, evidence, close) });
-  if (posted === null || posted === undefined) throw new Error(`evidence comment on ${repo}#${n} was not posted (no GitHub transport)`);
+  const marker = evidenceMarker(verdict, evidence);
+  if (!(await evidenceAlreadyPosted(rest, repo, n, marker))) {
+    const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body: evidenceCommentBody(verdict, evidence, close) });
+    if (posted === null || posted === undefined) throw new Error(`evidence comment on ${repo}#${n} was not posted (no GitHub transport)`);
+  }
   if (close) {
     const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
     if (closed === null || closed === undefined) throw new Error(`closing ${repo}#${n} did not happen (no GitHub transport)`);

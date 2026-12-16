@@ -33,6 +33,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   try {
     await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close);
   } catch (e) {
+    // An open issue we meant to CLOSE must not be left open with no owner (#1243): propagate so the
+    // durable task retries / incidents instead of reporting a settled delivery.
+    if (d.close) throw e;
     // Best-effort: the verdict stands (the facts were read); a failed comment/close never dispatches.
     app.log.warn("delivery-precheck: evidence comment/close failed", { featureKey, error: String(e) });
   }

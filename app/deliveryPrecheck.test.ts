@@ -94,11 +94,12 @@ test("unreadable GitHub fails OPEN (dispatch as before)", async () => {
 test("settleIssueWithEvidence comments with the evidence and closes only when asked", async () => {
   const f = fakeRest({ "POST repos/o/r/issues/5/comments": {}, "PATCH repos/o/r/issues/5": {} });
   await settleIssueWithEvidence(f.rest, REPO, 5, "already-delivered", "EVIDENCE", true);
-  assert(f.calls[0].includes("EVIDENCE") && f.calls[0].includes("nano-agent"));
-  assert(f.calls[1].startsWith("PATCH") && f.calls[1].includes("completed"));
+  const w = f.calls.filter((c) => !c.startsWith("GET"));
+  assert(w[0].startsWith("POST") && w[0].includes("EVIDENCE") && w[0].includes("nano-agent"));
+  assert(w[1].startsWith("PATCH") && w[1].includes("completed"));
   const g = fakeRest({ "POST repos/o/r/issues/5/comments": {} });
   await settleIssueWithEvidence(g.rest, REPO, 5, "superseded", "E", false);
-  assertEquals(g.calls.length, 1);
+  assertEquals(g.calls.filter((c) => !c.startsWith("GET")).length, 1);
 });
 
 test("verifyDeliveredClaim: merged + touches the issue verifies; otherwise null", async () => {
@@ -201,4 +202,37 @@ test("settleIssueWithEvidence throws when the comment or close has no transport 
     threw = true;
   }
   assert(threw, "close with no transport must throw");
+});
+
+test("unknown current issue state never skips, even with merged-PR evidence (fail open)", async () => {
+  const { rest } = fakeRest({ "GET repos/o/r/issues/5/timeline": [xref(3027, "Fixes #5", true)], "GET repos/o/r/pulls": [] });
+  assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5")).verdict, "none");
+});
+
+test("an incomplete timeline (unreadable later page, or page cap hit) is never trusted", async () => {
+  const full = Array.from({ length: 100 }, () => xref(3027, "Fixes #5", true));
+  const pages = (n: number | "fail"): Rest => async (_m, path) => {
+    if (path === "repos/o/r/issues/5") return openIssue;
+    if (path.startsWith("repos/o/r/issues/5/timeline")) {
+      const page = Number(new URL(`http://x/${path}`).searchParams.get("page"));
+      if (n === "fail") { if (page === 1) return full; throw new Error("500"); }
+      return full;
+    }
+    if (path.startsWith("repos/o/r/pulls/")) return { merged_at: "2026-12-01", title: "t", body: "Fixes #5", html_url: "u" };
+    return [];
+  };
+  for (const rest of [pages("fail"), pages(0)]) {
+    assertEquals((await precheckIssueDelivery(rest, REPO, 5, undefined)).verdict, "none");
+    assertEquals(await verifyDeliveredClaim(rest, REPO, 5, "#3027"), null);
+  }
+});
+
+test("settleIssueWithEvidence is idempotent: an already-posted evidence comment is not re-posted, the close still retries", async () => {
+  const first = fakeRest({ "GET repos/o/r/issues/5/comments": [], "POST repos/o/r/issues/5/comments": {}, "PATCH repos/o/r/issues/5": null });
+  await settleIssueWithEvidence(first.rest, REPO, 5, "already-delivered", "EV", true).catch(() => undefined);
+  const body = JSON.parse(first.calls.find((c) => c.startsWith("POST"))?.replace(/^POST \S+ /, "") ?? "{}").body;
+  const again = fakeRest({ "GET repos/o/r/issues/5/comments": [{ body }], "PATCH repos/o/r/issues/5": {} });
+  await settleIssueWithEvidence(again.rest, REPO, 5, "already-delivered", "EV", true);
+  assert(!again.calls.some((c) => c.startsWith("POST")), "no duplicate evidence comment");
+  assert(again.calls.some((c) => c.startsWith("PATCH")), "the unfinished close is retried");
 });
