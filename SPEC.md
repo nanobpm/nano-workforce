@@ -932,14 +932,17 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
     `reconcileOverlapLeaders` re-evaluates its automatic edges. A leader that is not yet in
     the merge stage (below `waiting_deps`) is flipped to follow the ready PR, unless the
     flip would close a cycle.
-  - *Head-of-line cap.* When the flip is refused, the edge is dropped and the pair is
-    recorded as `released` if the leader has had more than N rounds (default 4) or has been
-    `escalated` for more than M minutes (default 30).
+  - *Head-of-line cap.* When the flip is not taken (refused, or the leader is itself in the
+    merge stage), the edge is dropped and the pair is recorded as `released` if the leader
+    has had more than N rounds (default 4) — unless it is already `queued`/`merging` — or
+    has been `escalated` for more than M minutes (default 30).
   - N, M and the ignored globs are per-repo settings, set in the merge-protocol
     descriptor's `overlap` block: `{ "ignore": [...], "maxLeaderRounds": N,
     "maxLeaderEscalatedMinutes": M }`.
   - `/status` overlaps and the PR body show the other PR's status and round, and how long
-    the follower has waited.
+    the follower has waited (`pull_requests.waiting_deps_since`, stamped by a trigger on
+    entry to `waiting_deps`). The poller refreshes a body whenever these displayed values
+    change, not only when the order flips.
 - **Mergeability** — the poller classifies GitHub's `mergeStateStatus`, but a
   first-class `isDraft` guard runs *first* (`classifyMergeability`, `app/github.ts`):
   a draft PR is `draft` regardless of `mergeStateStatus`. Otherwise, by status:

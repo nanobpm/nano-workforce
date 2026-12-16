@@ -132,8 +132,11 @@ export function overlapEdgeAction(
   if ((MERGE_PROXIMITY[follower.status] ?? 0) < MERGE_STAGE) return "keep";
   const leaderInMergeStage = (MERGE_PROXIMITY[leader.status] ?? 0) >= MERGE_STAGE;
   if (!leaderInMergeStage && canFlip) return "flip";
+  // A merge-stage leader is never flipped (no ping-pong between two ready PRs), but the round cap
+  // still bounds it — unless it is already landing (`queued`/`merging`), which ends the wait anyway.
+  const landing = leader.status === "queued" || leader.status === "merging";
+  if (!landing && leader.round > policy.maxLeaderRounds) return "release";
   if (leaderInMergeStage) return "keep";
-  if (leader.round > policy.maxLeaderRounds) return "release";
   if (leader.status === "escalated" && leader.escalatedSince) {
     const since = Date.parse(leader.escalatedSince);
     if (Number.isFinite(since) && nowMs - since > policy.maxLeaderEscalatedMinutes * 60_000) return "release";
@@ -241,7 +244,7 @@ export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[
       "waits-on": `- Waits on ${url}${state}: it leads this overlap. This PR merges after it.${since} Shared files: ${shown}${more}`,
       leads: `- Leads ${url}${state}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
       informational: `- Overlaps ${url}${state}, but the two merge cleanly together, so neither waits. Shared files: ${shown}${more}`,
-      released: `- Released from ${url}${state}: it held this PR too long, so this PR no longer waits for it. Shared files: ${shown}${more}`,
+      released: `- Released from ${url}${state}: the head-of-line cap dropped the merge order between the two PRs, so neither waits for the other. Shared files: ${shown}${more}`,
     };
     lines.push(text[o.relation]);
   }
@@ -285,16 +288,18 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
     return out;
   }
   // The peers' live state (#1279: "why does this PR wait"). Best-effort: unreadable → no state.
-  const prState = new Map<string, { status: string; current_round: number; updated_at?: string }>();
+  const prState = new Map<string, { status: string; current_round: number; waiting_deps_since?: string }>();
   try {
     for (const p of await data
-      .table<{ pr_key: string; status?: unknown; current_round?: unknown; updated_at?: unknown }>("pull_requests", "pr_key")
+      .table<{ pr_key: string; status?: unknown; current_round?: unknown; waiting_deps_since?: unknown }>("pull_requests", "pr_key")
       .all()) {
       if (typeof p.status !== "string") continue;
       prState.set(p.pr_key, {
         status: p.status,
         current_round: typeof p.current_round === "number" ? p.current_round : Number(p.current_round ?? 0),
-        updated_at: typeof p.updated_at === "string" ? p.updated_at : undefined,
+        // Set by migration 171's trigger when the PR ENTERS `waiting_deps` — not `updated_at`, which
+        // unrelated writers (incident mirror, lease cleanup) bump without a status change.
+        waiting_deps_since: typeof p.waiting_deps_since === "string" ? p.waiting_deps_since : undefined,
       });
     }
   } catch {
@@ -317,7 +322,7 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
       relation,
       files: decodeFiles(r.files),
       otherState: other ? { status: other.status, round: other.current_round } : null,
-      waitingSince: relation === "waits-on" && self?.status === "waiting_deps" ? (self.updated_at ?? null) : null,
+      waitingSince: relation === "waits-on" && self?.status === "waiting_deps" ? (self.waiting_deps_since ?? null) : null,
     });
     out.set(r.pr_key, list);
   }

@@ -942,13 +942,45 @@ export async function reconcileOverlapLeaders(
       console.warn(`[overlap] ${prKey} -> ${leaderKey} reconcile: ${err}`);
     }
   }
-  if (done.length > 0) {
-    const keys = [prKey, ...done.map((x) => x.leader)];
-    await (io.refreshBodies ?? ((k: string[]) => refreshOverlapBodies(data, k, token)))(keys).catch((err) =>
-      console.warn(`[overlap] ${prKey} body refresh: ${err}`),
+  // Refresh the bodies whose overlap section changed: an edge flipped/released, OR a displayed value
+  // moved while the order stayed put (the follower entered `waiting_deps`, a leader's status/round
+  // changed) — a `keep` pass must not leave a stale "why it waits" in the body (#1279 review).
+  const keys = new Set([prKey, ...edges.map((d) => d.depends_on_key)]);
+  let projection: Map<string, PrOverlap[]> | null = null;
+  try {
+    projection = await readOverlapsByPr(data);
+  } catch {
+    projection = null;
+  }
+  const changed = [...keys].filter((k) => {
+    if (done.some((x) => x.leader === k) || (k === prKey && done.length > 0)) return true;
+    if (!projection) return false;
+    const sig = JSON.stringify(projection.get(k) ?? []);
+    if (overlapBodySigs.get(k) === sig) return false;
+    return true;
+  });
+  if (changed.length > 0) {
+    await (io.refreshBodies ?? ((k: string[]) => refreshOverlapBodies(data, k, token)))(changed).then(
+      () => {
+        if (projection) for (const k of changed) rememberOverlapBodySig(k, JSON.stringify(projection.get(k) ?? []));
+      },
+      (err) => console.warn(`[overlap] ${prKey} body refresh: ${err}`),
     );
   }
   return done;
+}
+
+/** The overlap projection last rendered into each PR body by {@link reconcileOverlapLeaders}, so a
+ * `keep` pass refreshes a body only when what it displays changed. Bounded (oldest evicted). */
+const overlapBodySigs = new Map<string, string>();
+const OVERLAP_BODY_SIGS_MAX = 2000;
+function rememberOverlapBodySig(key: string, sig: string): void {
+  overlapBodySigs.delete(key);
+  overlapBodySigs.set(key, sig);
+  if (overlapBodySigs.size > OVERLAP_BODY_SIGS_MAX) {
+    const oldest = overlapBodySigs.keys().next().value;
+    if (oldest !== undefined) overlapBodySigs.delete(oldest);
+  }
 }
 
 /** When `prKey`'s currently open escalation was raised (its oldest open PR user task), or null. */

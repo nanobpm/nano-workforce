@@ -34,6 +34,13 @@ test("readiness wins: the edge flips when the follower reaches the merge stage b
   assertEquals(overlapEdgeAction({ status: "waiting_review" }, { status: "converging", round: 1 }, policy, NOW), "keep");
   // A leader that is in the merge stage itself keeps the lead (no ping-pong between two ready PRs).
   for (const s of ["waiting_deps", "waiting_merge", "waiting_lane", "queued", "merging"])
+    assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 2 }, policy, NOW), "keep");
+});
+
+test("head-of-line cap also bounds a merge-stage leader (never flipped), unless it is already landing", () => {
+  for (const s of ["waiting_deps", "waiting_merge", "waiting_lane"])
+    assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 7 }, policy, NOW), "release");
+  for (const s of ["queued", "merging"])
     assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 9 }, policy, NOW), "keep");
 });
 
@@ -188,8 +195,9 @@ function realDb(prs: [string, string, number][]) {
     PRIMARY KEY (pr_key, depends_on_key))`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT)`);
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/171_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
-  for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
+  for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests (pr_key, status, current_round, updated_at) VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
   const q = {
     async exec(sql: string, params: unknown[] = []) {
       db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
@@ -308,8 +316,35 @@ test("replay of camunda/c8ctl 2026-12-16: the shared test scenario adds no edge,
   assert(after.includes(`${k(1341)}->${k(1345)}`), "#1341 now follows #1345");
   // #1345 now has no prerequisite: the chain behind it drains as each head lands.
   assertEquals(after.filter((e) => e.startsWith(`${k(1345)}->`)), []);
-  assert(after.includes(`${k(1352)}->${k(1345)}`));
+  // #1345 is in the merge stage but had 5 rounds (> 4): the cap releases #1352 from it too.
+  assert(!after.includes(`${k(1352)}->${k(1345)}`), "#1352 released from a 5-round merge-stage leader");
+  // Leaders within the cap keep their followers.
+  assert(after.includes(`${k(1364)}->${k(1352)}`));
   db.close();
+});
+
+test("waiting since is the waiting_deps ENTRY time, not updated_at bumped by status-less writers", async () => {
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 2],
+    ["o/r#2", "converging", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].waitingSince, null);
+  db.exec(`UPDATE pull_requests SET status = 'waiting_deps' WHERE pr_key = 'o/r#2'`);
+  const since = (await readOverlapsByPr(data)).get("o/r#2")?.[0].waitingSince;
+  assert(typeof since === "string" && since.length > 0, "stamped on entry");
+  // An incident-mirror style write bumps updated_at only; a re-park keeps the status: neither restarts the wait.
+  db.exec(`UPDATE pull_requests SET updated_at = '2099-01-01T00:00:00Z' WHERE pr_key = 'o/r#2'`);
+  db.exec(`UPDATE pull_requests SET status = 'waiting_deps' WHERE pr_key = 'o/r#2'`);
+  assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].waitingSince, since);
+  db.close();
+});
+
+test("a released record reads the same from both PRs (the release is recorded on both directions)", () => {
+  const a = renderOverlapSection("", [{ prKey: "o/r#2", other: "o/r#1", relation: "released", files: ["x"] }]);
+  const b = renderOverlapSection("", [{ prKey: "o/r#1", other: "o/r#2", relation: "released", files: ["x"] }]);
+  assert(a.includes("neither waits for the other") && b.includes("neither waits for the other"));
+  assert(!a.includes("held this PR"));
 });
 
 test("PR body and status say why a PR waits: leader, its status and round, waiting since", () => {
@@ -327,4 +362,25 @@ test("PR body and status say why a PR waits: leader, its status and round, waiti
   assert(body.includes("(waiting_review, round 3)"));
   assert(body.includes("Waiting since 2026-12-16T01:00:00Z"));
   assert(body.includes("merge cleanly together"));
+});
+
+test("a keep pass refreshes the PR bodies whose displayed wait changed, and only once per change", async () => {
+  const { data, db, edge } = realDb([
+    ["o/r#11", "waiting_merge", 2],
+    ["o/r#12", "converging", 1],
+  ]);
+  edge("o/r#12", "o/r#11");
+  const refreshed: string[][] = [];
+  const io2 = { ...io, refreshBodies: async (k: string[]) => void refreshed.push([...k].sort()) };
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
+  assertEquals(refreshed, [["o/r#11", "o/r#12"]], "first sight renders both");
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
+  assertEquals(refreshed.length, 1, "nothing displayed changed: no refresh");
+  db.exec(`UPDATE pull_requests SET status = 'waiting_deps' WHERE pr_key = 'o/r#12'`);
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
+  assertEquals(refreshed[1], ["o/r#11", "o/r#12"], "the follower's status and waiting-since moved: both bodies refresh");
+  db.exec(`UPDATE pull_requests SET current_round = 3 WHERE pr_key = 'o/r#11'`);
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
+  assertEquals(refreshed[2], ["o/r#12"], "the leader's round moved: the follower's body refreshes");
+  db.close();
 });
