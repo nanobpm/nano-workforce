@@ -85,6 +85,11 @@ export interface FeatureRun {
    * outcome is written to `status` itself; this carries the sub-state / note (e.g. "merged",
    * "waiting_review", or "operator: <note>"). */
   delivery_label: string | null;
+  /** The worker leasing the implement-cell `senior:feature` job (171, issue #1071) — projected by
+   * `pollFeatureJobActivationImpl`; NULL while queued or once the run stops implementing. */
+  active_worker?: string | null;
+  /** The lock deadline of that leased job (171, issue #1071). */
+  lease_until?: string | null;
   /** CONFIRMED "PR opened" link (issue #907, app/issuePrLink.ts): the `owner/repo#N` PR key whose
    * comment is known to be on the claimed issue (set only after a successful POST or marker match). */
   pr_linked_pr_key?: string | null;

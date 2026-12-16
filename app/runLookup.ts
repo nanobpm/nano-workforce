@@ -386,8 +386,10 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
       // its loop, the loop's worker/lease is the active one.
-      activeWorker: child?.activeWorker ?? null,
-      leaseUntil: child?.leaseUntil ?? null,
+      // Before the PR exists, the implement-cell agent's lease is the poller-projected one on the
+      // feature row (issue #1071).
+      activeWorker: child ? child.activeWorker : (feature.active_worker ?? null),
+      leaseUntil: child ? child.leaseUntil : (feature.lease_until ?? null),
       prUrl: child?.prUrl ?? (parsePr(feature.pr_key)?.url ?? null),
       openEscalation: openEsc ?? child?.openEscalation ?? null,
       // A delegating feature's blocking incident lives on its child PR's loop: propagate it (the

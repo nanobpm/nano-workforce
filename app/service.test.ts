@@ -11,7 +11,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -3901,4 +3901,43 @@ test("submitPr handoffFrom: a keyless handoff retry preserves the operator merge
     assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-9");
     assertEquals(stores.pull_requests.rows[0].merge_requested, 0, "the hold survives the keyless retry");
   });
+});
+
+// Issue #1071: before a feature opens its PR, the implement-cell agent's lease must be projected onto
+// the feature row (resolved through the feature's callActivity child instance).
+function featureActivationFetch(children: Record<string, string[]>, jobs: Record<string, unknown[]>) {
+  const jobFetch = jobActivationFetch(jobs);
+  return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = typeof url === "string" ? url : url.toString();
+    if (u.endsWith("/process-instances/search")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { filter?: { parentProcessInstanceKey?: string } };
+      const items = (children[body.filter?.parentProcessInstanceKey ?? ""] ?? []).map((k) => ({ processInstanceKey: k }));
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return jobFetch(url, init);
+  };
+}
+
+test("pollFeatureJobActivation surfaces the implement-cell agent lease on a running feature (issue #1071)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null as string | null, lease_until: null as string | null, updated_at: "t0" };
+  const stopped = { feature_key: "o/r#2", status: "opened", process_key: "F-2", active_worker: "stale", lease_until: "x", updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run, stopped], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = featureActivationFetch(
+    { "F-1": ["CELL-1"] },
+    { "CELL-1": [{ type: "senior:feature", worker: "agent-impl", deadline: "2024-01-01T02:00:00Z", state: "CREATED" }] },
+  ) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, "agent-impl");
+  assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+  assertEquals(stopped.active_worker, null);
+  assertEquals(stopped.lease_until, null);
 });

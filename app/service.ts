@@ -4494,6 +4494,7 @@ async function pollJobActivation(
   const base = engineRest.restAddress.replace(/\/+$/, "");
   const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
   await pollJobActivationImpl(data, base, headers);
+  await pollFeatureJobActivationImpl(data, base, headers);
 }
 
 /** Testable core of {@link pollJobActivation}: given the normalised `base` URL and prepared auth
@@ -4588,6 +4589,71 @@ export async function pollJobActivationImpl(
         lease_until: leaseUntil,
         updated_at: now(),
       });
+    }
+  }
+}
+
+/** The implement-cell agent job type a feature run's lease is read from (issue #1071). */
+const FEATURE_AGENT_JOB_TYPE = "senior:feature";
+
+/** Job-activation pass for FEATURE runs (issue #1071): before a feature opens its PR there is no
+ * tracked PR row, so the implementation agent's lease is invisible to the run lookup. For every
+ * `running` feature this resolves the open `senior:feature` job across the feature instance and its
+ * callActivity descendants (the `implement-cell` child) and projects the leasing `worker` + lock
+ * `deadline` onto `feature_runs.active_worker`/`lease_until` — writing only on change. A non-running
+ * run with a stale lease is cleared. Best-effort: a transport failure keeps the last-known values. */
+export async function pollFeatureJobActivationImpl(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+) {
+  for (const run of await featureRunsTracking(data).all()) {
+    const clear = async () => {
+      if (run.active_worker || run.lease_until) {
+        await featureRuns(data).update(run.feature_key, { active_worker: null, lease_until: null, updated_at: now() });
+      }
+    };
+    if (run.derived_status !== "running" || !run.process_key) {
+      await clear();
+      continue;
+    }
+    const walk = await searchDescendantInstanceKeys(base, headers, run.process_key);
+    const instances = [run.process_key, ...walk.keys];
+    const items: JobSearchItem[] = [];
+    let failed = false;
+    for (const key of instances) {
+      try {
+        const res = await fetch(`${base}/jobs/search`, {
+          method: "POST",
+          headers: await resolveEngineHeaders(headers),
+          body: JSON.stringify({
+            filter: { type: FEATURE_AGENT_JOB_TYPE, processInstanceKey: key, state: "CREATED" },
+            page: { limit: 20 },
+          }),
+        });
+        if (!res.ok) {
+          failed = true;
+          break;
+        }
+        // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+        const body = (await res.json()) as { items?: JobSearchItem[] };
+        items.push(...(body.items ?? []));
+      } catch (err) {
+        console.error(`[poller] feature job-activation ${run.feature_key}: ${err}`);
+        failed = true;
+        break;
+      }
+    }
+    // An incomplete view can't prove absence — keep last-known and retry next pass.
+    if (failed || (!walk.complete && items.length === 0)) continue;
+    const activated = items
+      .filter((j) => typeof j.worker === "string" && j.worker.length > 0 && j.type === FEATURE_AGENT_JOB_TYPE)
+      .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""))
+      .pop();
+    const worker = activated?.worker ?? null;
+    const leaseUntil = activated?.deadline ?? null;
+    if (worker !== (run.active_worker ?? null) || leaseUntil !== (run.lease_until ?? null)) {
+      await featureRuns(data).update(run.feature_key, { active_worker: worker, lease_until: leaseUntil, updated_at: now() });
     }
   }
 }
