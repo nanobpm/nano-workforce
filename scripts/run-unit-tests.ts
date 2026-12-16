@@ -20,7 +20,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Parse a positive-integer env knob; an unset value takes the default, an invalid one THROWS (fail closed). */
@@ -144,10 +144,36 @@ export function resolveReporters(flags: readonly string[], cwd: string = process
     try {
       out.set(r, req.resolve(r));
     } catch {
+      // `require.resolve` uses CJS conditions; node --test loads reporters via ESM `import`, so an
+      // import-only `exports` package is valid. Fall back to locating the package directory.
+      const pkgDir = findPackageDir(r, cwd);
+      if (pkgDir !== undefined) {
+        out.set(r, pkgDir);
+        continue;
+      }
       throw new Error(`--test-reporter ${JSON.stringify(r)}: cannot resolve reporter module from ${cwd}`);
     }
   }
   return out;
+}
+
+/** Bare specifier → package name (`@scope/pkg/sub` → `@scope/pkg`). */
+function packageName(spec: string): string {
+  const parts = spec.split("/");
+  return spec.startsWith("@") ? parts.slice(0, 2).join("/") : (parts[0] ?? spec);
+}
+
+/** Walk up from `cwd` for `node_modules/<pkg>/package.json` (ESM-agnostic existence check). */
+export function findPackageDir(spec: string, cwd: string): string | undefined {
+  const name = packageName(spec);
+  let dir = resolve(cwd);
+  for (;;) {
+    const cand = join(dir, "node_modules", name);
+    if (existsSync(join(cand, "package.json"))) return cand;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
 }
 
 /**

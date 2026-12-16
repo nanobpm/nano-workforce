@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -132,6 +132,21 @@ test("resolveReporters: builtins pass, a present custom module resolves, a missi
     assert.equal(resolveReporters(["--test-reporter=./rep.mjs"], dir).get("./rep.mjs"), join(dir, "rep.mjs"));
     assert.throws(() => resolveReporters(["--test-reporter=./missing.mjs"], dir), /--test-reporter "\.\/missing\.mjs": module not found/);
     assert.throws(() => resolveReporters(["--test-reporter", "no-such-reporter-pkg-xyz"], dir), /cannot resolve reporter module/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveReporters: an ESM-only (import-condition exports) reporter package resolves", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-esm-"));
+  try {
+    const pkg = join(dir, "node_modules", "esm-only-rep");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "esm-only-rep", type: "module", exports: { ".": { import: "./index.js" } } }));
+    writeFileSync(join(pkg, "index.js"), "export default async function* (s) { for await (const _ of s) yield ''; }\n");
+    const sub = join(dir, "a", "b");
+    mkdirSync(sub, { recursive: true });
+    assert.equal(resolveReporters(["--test-reporter=esm-only-rep"], sub).get("esm-only-rep"), pkg);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
