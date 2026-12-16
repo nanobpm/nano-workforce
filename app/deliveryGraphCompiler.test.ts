@@ -1415,28 +1415,43 @@ const MULTI_EMIT_WAIT_GRAPH = {
   ],
 };
 
-test("#863 review r4198123619: a MULTI-emit wait escalation grows NO resume-validation gate (would be an unresolvable loop: no retry, Continue always invalid) and continues straight to the node end", async () => {
+test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the gate (loops back into the probe loop) and never releases consumers to the node end without their facts", async () => {
   const r = await compileOk(MULTI_EMIT_WAIT_GRAPH);
   const wEl = elementForNode(r.bpmn, "w");
   const esc = `delivery-human-task__${wEl}__esc__wait`;
-  // The escalation task itself still exists (operator is stopped so a timed-out multi-emit gate is
-  // legible), but it is NOT value-resumable.
   assert(r.bpmn.includes(`<bpmn:userTask id="${esc}"`), "the multi-emit wait still parks on a human escalation task");
-  // NO resume-validation gateway: it would route every Continue to its invalid (default) branch and
-  // loop back onto the escalation task, which — with no Retry escape — can never advance.
+  // No resume-validation gate (#863 r4198123619: it would be an inescapable re-park loop).
   assert(!r.bpmn.includes(`<bpmn:exclusiveGateway id="${esc}Vg"`), "a multi-emit wait escalation grows NO resume-validation gateway");
-  assert(!r.bpmn.includes(`${esc}Vbad`), "a multi-emit wait escalation has NO invalid-resume re-park flow (no unresolvable loop)");
-  assert(!r.bpmn.includes(`${esc}Vok`), "a multi-emit wait escalation has NO valid-resume branch");
-  // Instead the escalation's return flow `_i5` flows straight to the node end — an acknowledged,
-  // value-less continue (the same path a no-emit wait escalation takes).
+  // RED before #878: `_i5` flowed straight to `${wEl}_end`, releasing `sink` with null facts.
   assert(
-    r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_end" />`),
-    "the multi-emit wait escalation continues straight to the node end",
+    !r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_end" />`),
+    "a multi-emit wait escalation must NOT continue to the node end (would release consumers without facts)",
   );
-  // And it binds NO fact value (the single value field can't supply two distinct facts).
+  assert(
+    r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_probeLoop" />`),
+    "a multi-emit wait escalation's Continue re-arms the probe loop",
+  );
+  const endStart = r.bpmn.indexOf(`<bpmn:endEvent id="${wEl}_end">`);
+  const endTag = r.bpmn.slice(endStart, r.bpmn.indexOf("</bpmn:endEvent>", endStart));
+  assert(!endTag.includes(`${wEl}_i5`), "the node end has no escalation-return incoming");
+  const loopStart = r.bpmn.indexOf(`<bpmn:subProcess id="${wEl}_probeLoop"`);
+  const loopHead = r.bpmn.slice(loopStart, r.bpmn.indexOf("<bpmn:startEvent", loopStart));
+  assert(loopHead.includes(`<bpmn:incoming>${wEl}_i5</bpmn:incoming>`), "the probe loop accepts the re-arm flow");
   const escBlock = escBlockForNodeSuffix(r.bpmn, "w", "esc__wait");
   assert(escBlock.includes('="none"') && escBlock.includes('target="emitMode"'), "a multi-emit wait escalation hides its value field (emitMode none)");
   assert(!/then value else null/.test(escBlock), "a multi-emit wait escalation writes NO value→emit mapping");
+  assert(escBlock.includes("RE-ARMS this gate") && escBlock.includes("does NOT advance"), "the prompt says Continue re-arms and does not advance");
+});
+
+test("#878 boundary: a SINGLE-emit wait escalation keeps its value-resumable validation gate (no re-arm)", async () => {
+  const g = structuredClone(MULTI_EMIT_WAIT_GRAPH);
+  g.nodes[1].emits = [{ name: "publishedVersion", type: "version" }];
+  g.edges = g.edges.filter((e) => e.from !== "w.artifactRef");
+  const r = await compileOk(g);
+  const wEl = elementForNode(r.bpmn, "w");
+  const esc = `delivery-human-task__${wEl}__esc__wait`;
+  assert(r.bpmn.includes(`<bpmn:exclusiveGateway id="${esc}Vg"`), "single-emit wait keeps its validation gate");
+  assert(!r.bpmn.includes(`targetRef="${wEl}_probeLoop" />`.replace("targetRef", `sourceRef="${esc}" targetRef`)), "single-emit wait does not re-arm");
 });
 
 test("#876 round-4 review: the resume-valid flag is distinct from any declared emit's fact-source var", async () => {
