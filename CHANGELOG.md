@@ -1,3 +1,9 @@
+## [0.255.0](https://github.com/nanobpm/nano-workforce/compare/v0.254.0...v0.255.0) (2026-12-16)
+
+### Features
+
+* **agentic:** serve loopback-only GET /agentic/mode for the gateway exemption ([#1274](https://github.com/nanobpm/nano-workforce/issues/1274)) ([ac0e4c0](https://github.com/nanobpm/nano-workforce/commit/ac0e4c0569d2edbefab0543991f3c1a35ed7d261)), closes [#1211](https://github.com/nanobpm/nano-workforce/issues/1211) [#1272](https://github.com/nanobpm/nano-workforce/issues/1272)
+
 ## [0.254.0](https://github.com/nanobpm/nano-workforce/compare/v0.253.3...v0.254.0) (2026-12-16)
 
 ### Features
