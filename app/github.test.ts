@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2035,4 +2035,20 @@ test("cancelPendingAutoMerge: clean disable then clean unarmed re-read resolves 
     () => cancelPendingAutoMerge("o/r", 1, "tok"),
   );
   assertEquals(r, true);
+});
+
+// PR #1314 review: the draft-hold timeline read runs inside pollMerges, so an unbounded read would
+// stall the self-scheduling poll loop. It must carry an abort signal, and a stalled/aborted read must
+// return null (callers fail CLOSED — the draft stays held) rather than hang.
+test("fetchDraftHold (token): the read carries an abort signal and an aborted read fails closed to null", async () => {
+  let sawSignal: AbortSignal | undefined;
+  const fetchImpl = (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    sawSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  const got = await withTokenFetch(fetchImpl as typeof fetch, () => fetchDraftHold("o/r", 1, "t", 20));
+  assertEquals(sawSignal instanceof AbortSignal, true);
+  assertEquals(got, null);
 });

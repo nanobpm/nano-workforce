@@ -3868,8 +3868,9 @@ export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelin
 
 /** Read the PR's draft-state transitions (oldest → newest) and classify a human draft hold
  * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
- * caller fails closed (treats the draft as held). Never throws. */
-export async function fetchDraftHold(repo: string, number: number | string, token: string): Promise<boolean | null> {
+ * caller fails closed (treats the draft as held). Never throws. Bounded by `timeoutMs` on both transports
+ * (gh killed / fetch aborted → `null`) so a stalled read can never wedge the poll loop (PR #1314 review). */
+export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
   const query =
     "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
@@ -3886,7 +3887,7 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   };
   try {
     if (await useGh()) {
-      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`]);
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs });
       return parse(JSON.parse(out));
     }
     if (!token) return null;
@@ -3894,6 +3895,7 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
       method: "POST",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;
     return parse(await res.json());
