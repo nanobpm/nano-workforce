@@ -102,12 +102,15 @@ export function resolveConcurrency(flags: readonly string[], envConcurrency: num
 
 /**
  * A filesystem-safe, INJECTIVE tag for a test file path: `_` is the escape char (`_` → `__`,
- * `/` → `_s`, any other unsafe char → `_x<hex codepoint>_`), so two distinct paths can never share a
- * tag (e.g. `a/b.test.ts` → `a_sb.test.ts` vs `a_b.test.ts` → `a__b.test.ts`).
+ * `/` → `_s`, `.` → `_d`, any other unsafe char → `_x<hex codepoint>_`), so two distinct paths can
+ * never share a tag (e.g. `a/b.test.ts` → `a_sb_dtest_dts` vs `a_b.test.ts` → `a__b_dtest_dts`). The tag
+ * contains NO dot, so the inserted `.<tag>` segment is unambiguous (no destination/file pair collides)
+ * and a generated report can never end in `.test.ts` and be rediscovered as a test.
  */
 export function fileTag(file: string): string {
-  return file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9.-]/gu, (c) => {
+  return file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9-]/gu, (c) => {
     if (c === "_") return "__";
+    if (c === ".") return "_d";
     if (c === "/") return "_s";
     return `_x${(c.codePointAt(0) ?? 0).toString(16)}_`;
   });
@@ -139,6 +142,18 @@ export function perFileFlags(flags: readonly string[], file: string): string[] {
   return out;
 }
 
+/** The console streams (`stdout`/`stderr`) a caller explicitly requested as reporter destinations. */
+export function consoleDestinations(flags: readonly string[]): Set<"stdout" | "stderr"> {
+  const out = new Set<"stdout" | "stderr">();
+  const name = "--test-reporter-destination";
+  for (let i = 0; i < flags.length; i++) {
+    const a = flags[i];
+    const v = a === name ? flags[i + 1] : a?.startsWith(`${name}=`) ? a.slice(name.length + 1) : undefined;
+    if (v === "stdout" || v === "stderr") out.add(v);
+  }
+  return out;
+}
+
 /** The default file set: every tracked or untracked-but-not-ignored `*.test.ts` present in the working tree. */
 function discover(): string[] {
   return filterDiscovered(
@@ -151,7 +166,10 @@ export interface FileResult {
   ms: number;
   code: number | null;
   timedOut: boolean;
+  /** Combined stdout+stderr, in arrival order (printed for a failed file). */
   output: string;
+  stdout: string;
+  stderr: string;
 }
 
 /** Process groups of in-flight workers, killed if the runner itself is interrupted. */
@@ -197,9 +215,11 @@ export function runFile(
       settled = true;
       clearTimeout(timer);
       if (child.pid !== undefined) activeChildren.delete(child.pid);
-      resolve({ file, ms: Date.now() - started, code: code ?? (timedOut ? null : 1), timedOut, output });
+      resolve({ file, ms: Date.now() - started, code: code ?? (timedOut ? null : 1), timedOut, output, stdout, stderr });
     };
     let output = "";
+    let stdout = "";
+    let stderr = "";
     if (child.pid !== undefined) activeChildren.add(child.pid);
     // A spawn failure (ENOENT/EAGAIN/EMFILE) is an async 'error' event: report it as a failed file.
     child.on("error", (err) => {
@@ -207,9 +227,11 @@ export function runFile(
       finish(null);
     });
     child.stdout.on("data", (d: Buffer) => {
+      stdout += d.toString();
       output += d.toString();
     });
     child.stderr.on("data", (d: Buffer) => {
+      stderr += d.toString();
       output += d.toString();
     });
     let timedOut = false;
@@ -232,6 +254,7 @@ async function main(): Promise<void> {
     flags,
     positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism()),
   );
+  const consoleDests = consoleDestinations(flags);
   const files = explicit.length > 0 ? explicit : discover();
   const queue = [...files];
   const results: FileResult[] = [];
@@ -247,6 +270,12 @@ async function main(): Promise<void> {
     }),
   );
   const failed = results.filter((r) => r.timedOut || r.code !== 0);
+  // Explicitly requested console reports are forwarded for PASSING files too (failed ones print below).
+  for (const r of results) {
+    if (r.timedOut || r.code !== 0) continue;
+    if (consoleDests.has("stdout")) process.stdout.write(r.stdout);
+    if (consoleDests.has("stderr")) process.stderr.write(r.stderr);
+  }
   for (const r of failed) {
     process.stdout.write(`\n===== ${r.timedOut ? `TIMED OUT after ${fileTimeoutMs}ms` : "FAILED"}: ${r.file}\n${r.output}\n`);
   }

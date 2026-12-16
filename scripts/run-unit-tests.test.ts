@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   activeChildren,
+  consoleDestinations,
   fileTag,
   filterDiscovered,
   killActiveChildren,
@@ -115,11 +116,11 @@ test("resolveConcurrency: --test-concurrency bounds the outer queue; never widen
 
 test("perFileFlags: each file gets a distinct reporter destination; stdout/stderr untouched", () => {
   assert.deepEqual(perFileFlags(["--test-reporter-destination=out/r.xml"], "app/a.test.ts"), [
-    "--test-reporter-destination=out/r.app_sa.test.ts.xml",
+    "--test-reporter-destination=out/r.app_sa_dtest_dts.xml",
   ]);
   assert.deepEqual(perFileFlags(["--test-reporter-destination", "report"], "b.test.ts"), [
     "--test-reporter-destination",
-    "report.b.test.ts",
+    "report.b_dtest_dts",
   ]);
   assert.deepEqual(perFileFlags(["--test-reporter-destination=stdout", "--x"], "b.test.ts"), [
     "--test-reporter-destination=stdout",
@@ -158,4 +159,19 @@ test("fileTag is injective: separator/underscore/odd-char paths never collide", 
   assert.equal(new Set(tags).size, tags.length);
   for (const t of tags) assert.match(t, /^[A-Za-z0-9._-]+$/);
   assert.equal(fileTag("./a/b.test.ts"), fileTag("a/b.test.ts"));
+});
+
+test("perFileFlags: dotted tags never collide and never yield a discoverable *.test.ts report", () => {
+  const p = (d: string, f: string) => perFileFlags([`--test-reporter-destination=${d}`], f)[0];
+  assert.notEqual(p("report.xml", "a.b.test.ts"), p("report.a.xml", "b.test.ts"));
+  for (const d of ["report", "out/report", "r.xml"]) assert.doesNotMatch(p(d, "x.test.ts") ?? "", /\.test\.ts$/);
+  assert.deepEqual(
+    perFileFlags(["--test-reporter-destination=a.xml", "--test-reporter-destination", "stdout"], "x.test.ts"),
+    ["--test-reporter-destination=a.x_dtest_dts.xml", "--test-reporter-destination", "stdout"],
+  );
+});
+
+test("consoleDestinations finds explicitly requested stdout/stderr reports (both forms)", () => {
+  assert.deepEqual([...consoleDestinations(["--test-reporter-destination=stdout", "--test-reporter-destination", "stderr"])].sort(), ["stderr", "stdout"]);
+  assert.equal(consoleDestinations(["--test-reporter-destination=r.xml"]).size, 0);
 });
