@@ -273,7 +273,6 @@ export async function gatherIssueDeliveryFacts(
   return { state, reopenedAt, subIssues, subIssueCount, mergedPrs };
 }
 
-/** Current sub-issue count of `repo#n` (`null` when unreadable) — revalidates a superseded exemption. */
 /** The issue's CURRENT sub-issues as `owner/repo#n` keys, or `null` when unreadable (fail closed:
  *  the caller changes nothing and retries). Used to revalidate a superseded exemption (issue #1254). */
 export async function fetchSubIssueKeys(rest: Rest, repo: string, n: number): Promise<string[] | null> {
