@@ -37,8 +37,31 @@ interface In {
 /** The run-state marker read by `pr.reconcile-implement` (issue #1198). */
 export const SLICE_BRANCH_ABSENT_VAR = "sliceBranchAbsentAtStart";
 
-/** Reads the remote branch head: `null` ONLY for a confirmed-absent ref; throws on any unknown. */
-export type HeadProbe = (repo: string, branch: string, token: string) => Promise<string | null>;
+/** Reads the remote branch head: `null` ONLY for a confirmed-absent ref; throws on any unknown. It
+ *  should honour `opts.timeoutMs` (kill its child / abort its request) — the caller also races it. */
+export type HeadProbe = (repo: string, branch: string, token: string, opts: { timeoutMs?: number }) => Promise<string | null>;
+
+/** Per-attempt deadline for the absence probe. This step runs BEFORE the SLA-protected implement
+ *  subprocess, so an unbounded read here could stall the slice indefinitely. */
+export const PROBE_TIMEOUT_MS = 60_000;
+/** Total attempts (first try + retries) before the probe gives up and records not-absent. */
+export const PROBE_ATTEMPTS = 2;
+
+class ProbeTimeoutError extends Error {}
+
+/** Race one probe attempt against a hard deadline, so even a probe that ignores `timeoutMs` cannot
+ *  hang the job. The timer is always cleared, so no handle outlives the attempt. */
+async function boundedAttempt(run: () => Promise<string | null>, timeoutMs: number): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ProbeTimeoutError(`branch absence probe timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([run(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Record whether `branch` was confirmed absent at slice start; any unknown → `false` (fail closed). A
  *  read failure is classified (#1252) for the log but never fails the job: a missing proof only makes a
@@ -49,16 +72,24 @@ export async function probeSliceBranchAbsent(
   probe: HeadProbe,
   token: string,
   log?: (msg: string, data: Record<string, unknown>) => void,
+  bounds: { timeoutMs?: number; attempts?: number } = {},
 ): Promise<boolean> {
   const parsed = parsePr(subjectKey);
   if (!parsed) return false;
-  try {
-    return (await probe(parsed.repo, branch, token)) === null;
-  } catch (err) {
-    const failure = classifyGithubError(err);
-    log?.("slice-branch: absence probe failed; recording not-absent", { branch, cause: failure.cause, transient: failure.transient });
-    return false;
+  const timeoutMs = bounds.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const attempts = Math.max(1, bounds.attempts ?? PROBE_ATTEMPTS);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return (await boundedAttempt(() => probe(parsed.repo, branch, token, { timeoutMs }), timeoutMs)) === null;
+    } catch (err) {
+      const timedOut = err instanceof ProbeTimeoutError;
+      const failure = classifyGithubError(err);
+      log?.("slice-branch: absence probe failed", { branch, attempt, timedOut, cause: failure.cause, transient: failure.transient });
+    }
   }
+  // Every attempt failed or timed out: an unknown is never proof of absence (fail closed).
+  log?.("slice-branch: absence probe exhausted; recording not-absent", { branch, attempts });
+  return false;
 }
 
 export function sliceTaskId(task: unknown): string | null {

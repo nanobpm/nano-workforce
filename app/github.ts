@@ -2292,8 +2292,13 @@ export async function fetchBranchHead(
 /** The branch head SHA, or `null` ONLY when a successful read found no such ref (404) — issue #1198's
  *  absence proof. Unlike `fetchBranchHead`, a missing transport THROWS rather than returning `null`, so
  *  an unknown can never be mistaken for a confirmed absence. */
-export async function fetchBranchHeadStrict(repo: string, branch: string, token: string): Promise<string | null> {
-  return branchHeadSha(repo, branch, token);
+export async function fetchBranchHeadStrict(
+  repo: string,
+  branch: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<string | null> {
+  return branchHeadSha(repo, branch, token, opts.timeoutMs);
 }
 
 /** The PR's current base branch ref — the branch this PR would land *into*. `null` when no
@@ -3077,7 +3082,7 @@ function isEpicBranch(branch: string): boolean {
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
  * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
  * `object.sha`) — only an explicit 404 proves absence. */
-async function branchHeadSha(repo: string, branch: string, token: string): Promise<string | null> {
+async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
   // raw name would, in the direct `fetch` URL, let a `#` start a fragment (and `?` a query) — the
@@ -3087,7 +3092,8 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
   const apiPath = `repos/${repo}/git/ref/heads/${encodedBranch}`;
   if (await useGh()) {
     try {
-      const out = await runGh(["api", apiPath]);
+      // A bounded caller's `timeoutMs` kills a hung gh child; a kill is a non-404 failure → throws.
+      const out = await runGh(["api", apiPath], timeoutMs === undefined ? {} : { timeoutMs });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { object?: { sha?: string } };
       return requireRefSha(j, apiPath);
@@ -3101,6 +3107,7 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
   if (!token) throw new Error(`no GitHub transport available to read ${apiPath}`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   });
   if (r.status === 404) return null;
   if (!r.ok) throw await githubHttpErrorFrom(r);
