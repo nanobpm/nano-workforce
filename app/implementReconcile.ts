@@ -389,6 +389,18 @@ async function reconcileImplementCore(
         issueNumber ?? undefined,
       );
       if (outcome.kind === "created") {
+        // #1198 review: the ownership check above is a SNAPSHOT of a mutable branch name — another run
+        // may have moved it before the create, so the PR could carry a head that is not this run's push.
+        // Re-read the head AFTER creation and fail closed (unverified) unless it is still this run's SHA.
+        if (issueNumber === null) {
+          let after: string | null;
+          try {
+            after = await deliver.branch(parsed.repo, branch, token);
+          } catch {
+            return escalate;
+          }
+          if (!after || !ownsByRunPush(after, input.pushedHead)) return escalate;
+        }
         return {
           reconciled: true,
           status: "opened",

@@ -835,3 +835,42 @@ test("reconcileImplement (#1198): plan-local id with a verified push but nothing
   assertEquals(res.retry, true);
   assertEquals(d.creates.length, 0);
 });
+
+test("reconcileImplement (#1198 review): plan-local branch that MOVES between the ownership check and PR creation escalates unverified", async () => {
+  const d = deliverIo(2, undefined, { head: "abc123" });
+  let reads = 0;
+  const io = {
+    ...d.io,
+    // First read (ownership check) sees this run's push; the post-create re-read sees another run's head.
+    branch: async (r: string, b: string, t: string) => (++reads === 1 ? d.io.branch(r, b, t) : "def456"),
+  };
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+});
+
+test("reconcileImplement (#1198 review): plan-local post-create head re-read failing escalates unverified", async () => {
+  const d = deliverIo(2, undefined, { head: "abc123" });
+  let reads = 0;
+  const io = {
+    ...d.io,
+    branch: async (r: string, b: string, t: string) => {
+      if (++reads === 1) return d.io.branch(r, b, t);
+      throw new Error("boom");
+    },
+  };
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(res.deliveryVerified, false);
+});
