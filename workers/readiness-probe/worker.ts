@@ -39,7 +39,7 @@ export { READINESS_READY_MESSAGE };
  * kind-agnostic emit primitive (#274 Gap B), but it flows from matcher output into both the
  * `readiness-ready` message variables and the worker output — so a matcher that binds `ready`/`detail`
  * could shadow the canonical payload and break the gate contract. */
-const RESERVED_BIND_KEYS: ReadonlySet<string> = new Set(["ready", "detail", "observed"]);
+const RESERVED_BIND_KEYS: ReadonlySet<string> = new Set(["ready", "detail", "observed", "waitSkipped"]);
 export function safeBind(bind?: Record<string, string>): Record<string, string> {
   if (!bind) return {};
   const out: Record<string, string> = {};
@@ -70,8 +70,19 @@ function errorDetail(err: unknown): string {
 function unresolvedTargetDetail(rawProbe: unknown): string | null {
   const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
   const target = isRecord(rawProbe) ? rawProbe.target : undefined;
+  assertWellFormedTarget(target);
   if (typeof target !== "string" || target.trim() === "") return "wait gate: unresolved target (not ready)";
   return null;
+}
+
+/** Issue #1028 (PR #1302 review): a late-bound probe target is a string handle or absent (null /
+ * undefined). Anything else (a number, object, array, boolean) is a malformed bind; it must not be
+ * read as "unresolved" (parked) or "skipped" (released). Throws a clear error, so the job raises an
+ * incident naming the bad target type. */
+export function assertWellFormedTarget(target: unknown): void {
+  if (target === null || target === undefined || typeof target === "string") return;
+  const kind = Array.isArray(target) ? "array" : typeof target;
+  throw new Error(`readiness-probe: malformed bound target (expected a string or null, got ${kind})`);
 }
 
 /** Issue #1028: the compiler marks a late-bound probe `skipped: true` when the target's producer is an
@@ -79,8 +90,10 @@ function unresolvedTargetDetail(rawProbe: unknown): string | null {
  * target is always probed. Returns the skip detail, or `null` to probe normally. */
 export function skippedTargetDetail(rawProbe: unknown): string | null {
   if (typeof rawProbe !== "object" || rawProbe === null) return null;
-  if (Reflect.get(rawProbe, "skipped") !== true) return null;
   const target = Reflect.get(rawProbe, "target");
+  // A malformed bound target (not a string, not absent) is never "no target": fail the bind loudly.
+  assertWellFormedTarget(target);
+  if (Reflect.get(rawProbe, "skipped") !== true) return null;
   if (typeof target === "string" && target.trim() !== "") return null;
   return `${WAIT_SKIPPED_DETAIL_PREFIX} — upstream producer skipped (no target to wait on)`;
 }
@@ -229,8 +242,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.info(`readiness gate satisfied: ${skipped}`);
     // Fail closed on a blank gateKey exactly like the normal path (an incident, never a silent wait).
     const gateKey = readGateKey(job.variables);
-    await app.engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: gateKey, variables: { ready: true, detail: skipped } });
-    return { ready: true, detail: skipped, observed: "" };
+    await app.engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: gateKey, variables: { ready: true, detail: skipped, waitSkipped: true } });
+    // `waitSkipped` is the TYPED skip signal; `detail` is a diagnostic only and is never read as a value.
+    return { ready: true, detail: skipped, observed: "", waitSkipped: true };
   }
   const unresolved = unresolvedTargetDetail(job.variables.probe);
   if (unresolved !== null) {

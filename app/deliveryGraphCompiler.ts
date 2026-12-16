@@ -58,7 +58,7 @@ import {
 import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
-import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString, WAIT_SKIPPED_DETAIL_PREFIX } from "./readiness.ts";
+import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
 // `redactFreeText` now lives in the low-level `redactText.ts` helper (both this compiler and
 // `deliveryHuman.ts` import it there) to break the former `compiler ⇄ deliveryHuman` import cycle
 // (PR #863 review). Re-exported here so existing `./deliveryGraphCompiler.ts` consumers keep resolving it.
@@ -2024,7 +2024,14 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   for (const fact of normaliseEmits(node)) {
     const discardHumanValue =
       node.kind === "human" && fact.type !== "artifact" && humanValueEmit === undefined;
-    outputs.push({ source: discardHumanValue ? "=null" : guarded(factSourceVar(node.kind, fact)), target: `${el}_${fact.name}` });
+    // PR #1302 review: a wait satisfied as SKIPPED carries only a diagnostic `detail`, never a value, so
+    // every emit of a skipped wait publishes null (a diagnostic string can never trigger downstream work).
+    const source = discardHumanValue
+      ? "=null"
+      : node.kind === "wait"
+        ? `=if (is defined(waitSkipped) and waitSkipped = true) then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+        : guarded(factSourceVar(node.kind, fact));
+    outputs.push({ source, target: `${el}_${fact.name}` });
   }
 
   // Stage 0 transcript correlation (#543): propagate the completing worker's `transcriptUrl` (built
@@ -2041,7 +2048,7 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     // too, so a node bound to the wait's emitted facts (e.g. `closingPr`) completes as a no-op instead
     // of incident-ing on a null PR or polling a null target until timeout.
     outputs.push({
-      source: `=if (is defined(detail) and detail != null and starts with(string(detail), ${feelStr(WAIT_SKIPPED_DETAIL_PREFIX)})) then true else null`,
+      source: "=if (is defined(waitSkipped) and waitSkipped = true) then true else null",
       target: nodeSkippedVar(el),
     });
   } else if (node.kind === "connector") {
@@ -2914,6 +2921,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     '            <zeebe:input source="=null" target="ready" />',
     '            <zeebe:input source="=null" target="detail" />',
     '            <zeebe:input source="=null" target="observed" />',
+    '            <zeebe:input source="=null" target="waitSkipped" />',
     '            <zeebe:output source="=ready" target="ready" />',
     '            <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />',
     '            <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />',
@@ -2928,6 +2936,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
       ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />']
       : []),
     '            <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />',
+    '            <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />',
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,

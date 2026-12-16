@@ -300,7 +300,7 @@ test("#572 epic prCount emit: a wait[epic] node's `prCount` fact publishes from 
   );
   // The wait node's emit output must SOURCE prCount from the `prCount` variable, not `detail`.
   assert(
-    r.bpmn.includes('source="=if (is defined(prCount)) then prCount else null" target="n0_prCount"'),
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(prCount)) then prCount else null" target="n0_prCount"'),
     "the prCount emit publishes from the prCount bind variable, not the probe detail",
   );
 });
@@ -387,7 +387,7 @@ test("#997 issue wait kind: the closing-PR bind never writes the shared `pr` nam
   assertEquals(lifts.length, 2, "only the two issue waits lift closingPr (the pr wait does not)");
   // Each branch declares closingPr node-local, so its emit reads its OWN probe's bind.
   for (const el of ["n2", "n3"]) {
-    assert(r.bpmn.includes(`source="=if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
+    assert(r.bpmn.includes(`source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
   }
 });
 
@@ -417,7 +417,7 @@ test("#997 issue wait kind: a wait[issue] node's emitted `pr` fact is consumable
   );
   // The wait node's emit output must SOURCE the pr fact from the `pr` bind variable, not `detail`.
   assert(
-    r.bpmn.includes('source="=if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
     "the pr emit publishes from the pr bind variable, not the probe detail",
   );
   // The downstream wait[pr] late-binds its target from the threaded fact.
@@ -4569,7 +4569,10 @@ test("#1028 a skipped wait publishes its skip marker so wait/connector consumers
   const merged = elementForNode(r.bpmn, "merged");
   const conv = elementForNode(r.bpmn, "conv");
   assert(r.bpmn.includes(`target="nodeSkipped_${closed}"`), "the wait publishes its skip marker");
-  assert(r.bpmn.includes('starts with(string(detail), "wait gate: skipped")'), "the marker keys off the skipped probe detail");
+  assert(r.bpmn.includes("=if (is defined(waitSkipped) and waitSkipped = true) then true else null"), "the marker keys off the TYPED waitSkipped flag");
+  assert(!r.bpmn.includes("starts with(string(detail)"), "a diagnostic detail string never drives the skip marker (PR #1302 review)");
+  // A skipped wait's emits publish null, so its diagnostic `detail` can never be read as a value downstream.
+  assert(r.bpmn.includes(`then null else if (is defined(closingPr)) then closingPr else null" target="${closed}_pr"`), "a skipped wait releases no emitted value");
   const sub = (el: string) => {
     const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
     return s.slice(0, s.indexOf("</zeebe:ioMapping>"));

@@ -29,7 +29,7 @@ import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts"
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
-import { DEFAULT_PROBE_POLL_EVERY, WAIT_SKIPPED_DETAIL_PREFIX } from "./readiness.ts";
+import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 /** A node's derived lifecycle state. */
 export type DeliveryNodeState = DeliveryGraphNodeProgress["state"];
@@ -183,6 +183,8 @@ export function deriveNodeProgress(input: {
     }
 
     let lastProbe: DeliveryNodeProbe | null = null;
+    // PR #1302 review: the TYPED skip signal the probe publishes; the `detail` string is diagnostic only.
+    let waitSkipped = false;
     if (node.kind === "wait") {
       // Read the probe result (`ready`/`detail`/`observed`) only from a scope this node OWNS: a
       // probeLoop scope, then the node's own element scope. A run-ROOT `ready` carries no producer
@@ -218,6 +220,7 @@ export function deriveNodeProgress(input: {
         const preTimeout = timedOut && !(finalDone && picked.id === node.element);
         const ready = parseJson(scope.get("ready") ?? "null");
         const detail = parseJson(scope.get("detail") ?? "null");
+        waitSkipped = parseJson(scope.get("waitSkipped") ?? "null") === true;
         lastProbe = {
           ready: typeof ready === "boolean" ? ready : null,
           detail: typeof detail === "string" ? detail : detail === null ? null : JSON.stringify(detail),
@@ -276,7 +279,7 @@ export function deriveNodeProgress(input: {
     // `skipped`, not `satisfied`.
     const completedAsSkipped = (): boolean => {
       if (node.kind === "agent") return parseJson(rootVars.get(agentStatusVar(node.element)) ?? "null") === AGENT_SKIPPED_STATUS;
-      if (node.kind === "wait") return typeof lastProbe?.detail === "string" && lastProbe.detail.startsWith(WAIT_SKIPPED_DETAIL_PREFIX);
+      if (node.kind === "wait") return waitSkipped;
       if (node.kind === "connector") {
         return own.some((e) => parseJson(varsByScope.get(e.elementInstanceKey)?.get("connectorOutcome") ?? "null") === "skipped");
       }
