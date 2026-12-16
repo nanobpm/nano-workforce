@@ -53,7 +53,7 @@ const HEAD_REF = "feat/x";
  * `branchHead` drives staleness: when it differs from the review's `commit_id` the review is stale.
  * Every non-GET request is recorded in `posts` so a test can assert the nudge's reviewer-request POST
  * actually fired (a regression that dropped the stale branch's nudge would leave `posts` empty). */
-function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: string[] }) {
+function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: string[]; submittedAt?: string; reviewId?: number }) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = typeof url === "string" ? url : url.toString();
     const method = (init?.method ?? "GET").toUpperCase();
@@ -70,7 +70,7 @@ function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: 
     }
     if (u.includes(`/pulls/${NUMBER}/reviews`)) {
       return json([
-        { id: 5, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: opts.reviewCommitId },
+        { id: opts.reviewId ?? 5, state: "COMMENTED", submitted_at: opts.submittedAt ?? "2026-09-16T00:45:33Z", commit_id: opts.reviewCommitId },
       ]);
     }
     if (u.includes(`/git/ref/heads/${HEAD_REF}`)) {
@@ -227,5 +227,55 @@ test("pollReviews #1176 review: a new verdict does not release an assessment wai
   });
   assertEquals(published.length, 0, "no readiness-ready is published to the exited wait");
   assertEquals(row.status, "converged", "the finalized row is not overwritten with converging");
+  assertEquals(row.last_review_id, 0);
+});
+
+// Issue #920: freshness must not be time-bounded by `waiting_since` (stamped AFTER the round).
+async function runPoll(row: any, fetchOpts: { reviewCommitId: string; branchHead: string; submittedAt?: string; reviewId?: number }) {
+  const stores: Record<string, { rows: unknown[]; key: string }> = { pull_requests: { rows: [row], key: "pr_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+  } as any;
+  const { engine, published } = makeEngine();
+  const posts: string[] = [];
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = reviewFetch({ ...fetchOpts, posts }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+  return { published, posts };
+}
+
+test("pollReviews #920: a current-head review submitted DURING the round (before waiting_since) resumes the loop", async () => {
+  const row = { ...prRow(), waiting_since: "2026-11-03T23:26:43Z" };
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-11-03T23:24:06Z" });
+  assertEquals(published.length, 1, "readiness-ready is published without waiting for the timeout");
+  assertEquals(published[0]?.name, READINESS_READY_MESSAGE);
+  assertEquals(row.last_review_id, 5);
+  assertEquals(row.status, "converging");
+});
+
+test("pollReviews #920: a current-head review predating startConvergenceLoop resumes the loop", async () => {
+  const row = { ...prRow(), waiting_since: "2026-11-04T21:38:11Z" };
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-11-04T20:59:06Z" });
+  assertEquals(published.length, 1, "a pre-existing head-current review satisfies the wait");
+  assertEquals(row.status, "converging");
+});
+
+test("pollReviews #920: an already-consumed review (id <= last_review_id) is NOT re-correlated", async () => {
+  const row = { ...prRow(), last_review_id: 5 };
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-09-15T00:00:00Z" });
+  assertEquals(published.length, 0);
+  assertEquals(row.status, "waiting_review");
+});
+
+test("pollReviews #920: a pre-waiting_since review of a SUPERSEDED head is still NOT correlated", async () => {
+  const row = prRow();
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_OLD", branchHead: "SHA_NEW", submittedAt: "2026-09-15T00:00:00Z" });
+  assertEquals(published.length, 0);
   assertEquals(row.last_review_id, 0);
 });
