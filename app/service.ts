@@ -2467,8 +2467,16 @@ export async function projectDeliveryRows(
 /** The ONE review-freshness predicate (issue #920): a review is fresh iff it is submitted and not yet
  * consumed (`id > last_review_id`). Deliberately NOT time-bounded by `waiting_since` — head-currency
  * is judged separately by `isReviewStale`. Exported for tests and for any reconcile reuse (#791). */
-export function isFreshReview(rv: { id: number; submitted_at?: string | null }, lastReviewId: number): boolean {
-  return rv.id > lastReviewId && !!rv.submitted_at;
+export function isFreshReview(
+  rv: { id: number; submitted_at?: string | null },
+  lastReviewId: number,
+  notBefore: string | null = null,
+): boolean {
+  if (!(rv.id > lastReviewId && !!rv.submitted_at)) return false;
+  // An owned ASSESSMENT wait (#1176) is parked WITHOUT advancing `last_review_id`, so the verdict the
+  // gate already evaluated is still `id > last_review_id`; there the park time bounds freshness so
+  // only a NEW verdict (submitted after the park) releases the wait. Ordinary waits pass `null`.
+  return notBefore === null || (rv.submitted_at ?? "") >= notBefore;
 }
 
 const readCurrentHead = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
@@ -2520,7 +2528,7 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         // the round, or one already on the head before the loop started, was permanently excluded and
         // the wait could only end via the timeout escalation. `last_review_id` already prevents
         // double-consumption and `isReviewStale` (#799) below rejects reviews of a superseded head.
-        .filter((rv) => isFreshReview(rv, lastId))
+        .filter((rv) => isFreshReview(rv, lastId, assessment !== null ? (pr.waiting_since ?? null) : null))
         .sort((a, b) => a.id - b.id)
         .pop();
       if (!fresh) {

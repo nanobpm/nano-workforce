@@ -279,3 +279,35 @@ test("pollReviews #920: a pre-waiting_since review of a SUPERSEDED head is still
   assertEquals(published.length, 0);
   assertEquals(row.last_review_id, 0);
 });
+
+test("pollReviews #920/#1176: an owned ASSESSMENT wait does NOT re-accept the unchanged verdict the gate already read", async () => {
+  const row = { ...prRow(), process_key: "RUN1", waiting_since: "2026-11-04T21:38:11Z" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { pull_requests: { rows: [row], key: "pr_key" } };
+  const db = {
+    all: () => [{ phase: "awaiting", head_sha: "SHA_NEW", job_key: "P1", result: "{}", process_key: "RUN1" }],
+    run: () => undefined,
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    source: () => ({ db }),
+  } as any;
+  const { engine, published } = makeEngine();
+  const posts: string[] = [];
+  const base = reviewFetch({ reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-11-04T20:59:06Z", posts });
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.includes(`/issues/${NUMBER}/comments`)) return Promise.resolve(new Response("[]", { status: 200 }));
+      return base(url, init);
+    }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+  assertEquals(published.length, 0, "the pre-park verdict does not re-enter the assessment gate");
+  assertEquals(row.status, "waiting_review");
+  assertEquals(row.last_review_id, 0);
+});
