@@ -1,3 +1,9 @@
+## [0.260.0](https://github.com/nanobpm/nano-workforce/compare/v0.259.0...v0.260.0) (2026-12-16)
+
+### Features
+
+* **lock:** acquire and release the repo lock in feature.bpmn ([#1330](https://github.com/nanobpm/nano-workforce/issues/1330)) ([6de2b1e](https://github.com/nanobpm/nano-workforce/commit/6de2b1e37b03b7d93855dd7e1b61189639a10cac)), closes [#1309](https://github.com/nanobpm/nano-workforce/issues/1309) [#1315](https://github.com/nanobpm/nano-workforce/issues/1315)
+
 ## [0.259.0](https://github.com/nanobpm/nano-workforce/compare/v0.258.0...v0.259.0) (2026-12-16)
 
 ### Features
