@@ -1,3 +1,9 @@
+## [0.256.2](https://github.com/nanobpm/nano-workforce/compare/v0.256.1...v0.256.2) (2026-12-16)
+
+### Bug Fixes
+
+* **feature:** escalate a stalled readiness preflight when onTimeout = escalate ([#1304](https://github.com/nanobpm/nano-workforce/issues/1304)) ([abb88a5](https://github.com/nanobpm/nano-workforce/commit/abb88a50bd69a06afd426efdd57fbcf71d2c87b1)), closes [#1147](https://github.com/nanobpm/nano-workforce/issues/1147) [#1244](https://github.com/nanobpm/nano-workforce/issues/1244)
+
 ## [0.256.1](https://github.com/nanobpm/nano-workforce/compare/v0.256.0...v0.256.1) (2026-12-16)
 
 ### Bug Fixes
