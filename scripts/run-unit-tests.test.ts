@@ -13,6 +13,8 @@ import {
   junitOnStdout,
   killActiveChildren,
   mergeJunit,
+  mergeTap,
+  tapOnStdout,
   perFileFlags,
   positiveIntEnv,
   reporterOwnsStdout,
@@ -299,4 +301,21 @@ test("fileTag: long paths get a bounded, distinct, dot-free tag", () => {
   }
   assert.equal(new Set(tags).size, 3);
   assert.equal(fileTag("a/b.test.ts"), "a_sb_dtest_dts");
+});
+
+test("mergeTap nests per-file TAP documents under ONE outer plan", () => {
+  const doc = (n: string) => `TAP version 13\n# Subtest: ${n}\nok 1 - ${n}\n1..1\n`;
+  const merged = mergeTap([
+    { file: "a.test.ts", ok: true, doc: doc("x") },
+    { file: "b#.test.ts", ok: false, doc: doc("y") },
+  ]);
+  const lines = merged.trimEnd().split("\n");
+  assert.equal(lines.filter((l) => l.startsWith("TAP version")).length, 1);
+  assert.equal(lines.filter((l) => /^1\.\.\d+$/u.test(l)).length, 1);
+  assert.equal(lines.at(-1), "1..2");
+  assert.ok(lines.includes("ok 1 - a.test.ts"));
+  assert.ok(lines.includes("not ok 2 - b_.test.ts"));
+  assert.ok(lines.includes("    ok 1 - x"));
+  assert.equal(tapOnStdout(["--test-reporter=tap"]), true);
+  assert.equal(tapOnStdout(["--test-reporter=tap", "--test-reporter-destination=r.tap"]), false);
 });

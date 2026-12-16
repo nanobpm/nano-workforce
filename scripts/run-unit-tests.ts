@@ -190,9 +190,38 @@ export function reporterOwnsStdout(flags: readonly string[]): boolean {
 
 /** Whether the junit reporter's output lands on stdout (so per-file documents must be merged into one). */
 export function junitOnStdout(flags: readonly string[]): boolean {
+  return reporterOnStdout(flags, "junit");
+}
+
+/** Whether the tap reporter's output lands on stdout (so per-file TAP documents must be merged into one). */
+export function tapOnStdout(flags: readonly string[]): boolean {
+  return reporterOnStdout(flags, "tap");
+}
+
+function reporterOnStdout(flags: readonly string[], name: string): boolean {
   const reporters = flagValues(flags, "--test-reporter");
   const dests = flagValues(flags, "--test-reporter-destination");
-  return reporters.some((r, i) => r === "junit" && (dests[i] ?? "stdout") === "stdout");
+  return reporters.some((r, i) => r === name && (dests[i] ?? "stdout") === "stdout");
+}
+
+/**
+ * Merge per-file TAP documents into ONE valid TAP stream: each child's document (with its own
+ * restarted numbering and `1..N` plan) becomes an indented subtest under one outer plan, so TAP
+ * consumers see a single report. The outer `ok`/`not ok` line reflects the file's pass/fail.
+ */
+export function mergeTap(results: readonly { file: string; ok: boolean; doc: string }[]): string {
+  const out = ["TAP version 13"];
+  results.forEach((r, i) => {
+    const name = r.file.replace(/[#\\\n\r]/gu, "_");
+    out.push(`# Subtest: ${name}`);
+    for (const line of r.doc.split(/\r?\n/u)) {
+      if (line.length === 0 || /^TAP version \d+$/u.test(line)) continue;
+      out.push(`    ${line}`);
+    }
+    out.push(`${r.ok ? "ok" : "not ok"} ${i + 1} - ${name}`);
+  });
+  out.push(`1..${results.length}`);
+  return `${out.join("\n")}\n`;
 }
 
 /**
@@ -373,6 +402,7 @@ async function main(): Promise<void> {
   // Reporter output owns stdout → every runner log goes to stderr so stdout stays parseable.
   const ownsStdout = reporterOwnsStdout(flags);
   const mergeXml = junitOnStdout(flags);
+  const mergeTapOut = !mergeXml && tapOnStdout(flags);
   const log = (s: string): void => {
     (ownsStdout ? process.stderr : process.stdout).write(s);
   };
@@ -394,6 +424,8 @@ async function main(): Promise<void> {
   if (ownsStdout) {
     // stdout carries ONLY reporter output — for every file, passing or failing.
     if (mergeXml) process.stdout.write(mergeJunit(results.map((r) => r.stdout)));
+    else if (mergeTapOut)
+      process.stdout.write(mergeTap(results.map((r) => ({ file: r.file, ok: !r.timedOut && r.code === 0, doc: r.stdout }))));
     else for (const r of results) process.stdout.write(r.stdout);
   }
   // Explicitly requested console reports are forwarded for PASSING files too (failed ones print below).
