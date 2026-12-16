@@ -17,14 +17,14 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 
-export { isLockFenced, rebindRepoLocks, releaseRepoLocksOf, withLockFence } from "./repoLockRows.ts";
+export { isLockFenced, isRepoLockFenced, rebindRepoLocks, releaseRepoLocksOf, withLockFence } from "./repoLockRows.ts";
 
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
-import { isLockFenced } from "./repoLockRows.ts";
+import { isLockFenced, isRepoLockFenced } from "./repoLockRows.ts";
 import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 /** The message a waiting run's `wait-lock` catch correlates on (run key). */
@@ -69,6 +69,9 @@ export interface ReconcileDeps {
   /** Is `runKey` mid-reopen (a {@link withLockFence} is open)? Fenced rows are neither released nor
    *  planned against this pass. Defaults to the in-process fence. */
   fenced?: (runKey: string) => boolean;
+  /** Is a reopen in flight in `repo`? No grants are planned there this pass (the reopening run may
+   *  hold no lock row yet read `ended`). Defaults to the in-process fence. */
+  fencedRepo?: (repo: string) => boolean;
   now?: () => string;
 }
 
@@ -111,6 +114,7 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   // grant a waiter alongside the surviving holder; skip the repo and let the next pass re-read it.
   const stale = new Set<string>();
   const isFenced = deps.fenced ?? isLockFenced;
+  const isRepoFenced = deps.fencedRepo ?? isRepoLockFenced;
   for (const row of await deps.locks()) {
     // A reopen is moving this run's identity: its read-model liveness is transiently terminal, so
     // neither release it nor plan grants in its repo from this snapshot (PR #1331 review).
@@ -129,7 +133,7 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   for (const r of live) byRepo.set(r.repo, [...(byRepo.get(r.repo) ?? []), r]);
   for (const r of live) if (r.state === "held" && !r.notified) await deliver(r.repo, r.runKey);
   for (const [repo, rows] of byRepo) {
-    if (stale.has(repo) || !rows.some((r) => r.state === "queued")) continue;
+    if (stale.has(repo) || isRepoFenced(repo) || !rows.some((r) => r.state === "queued")) continue;
     const legacy = legacyHolders(rows, await deps.inFlight(repo));
     result.legacy[repo] = legacy;
     const byKey = new Map(rows.map((r) => [r.runKey, r]));

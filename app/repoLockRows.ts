@@ -98,6 +98,23 @@ export async function releaseRepoLocksOf(data: DataLayer, keys: string | null | 
 // released or granted against by the reconciler, and entering the fence bumps the incarnation of every
 // row under the keys, so a release planned from an observation taken BEFORE the fence fails its CAS.
 const fenced = new Map<string, number>();
+// Repos with an open fence. A reopening run may hold NO lock row (an implicit legacy holder) yet read
+// as `ended`/`merged` mid-reopen, so the reconciler plans no grants in a fenced repo at all.
+const fencedRepos = new Map<string, number>();
+
+function inc(m: Map<string, number>, k: string): void {
+  m.set(k, (m.get(k) ?? 0) + 1);
+}
+function dec(m: Map<string, number>, k: string): void {
+  const n = (m.get(k) ?? 1) - 1;
+  if (n <= 0) m.delete(k);
+  else m.set(k, n);
+}
+
+/** Is a {@link withLockFence} open on `repo` right now? */
+export function isRepoLockFenced(repo: string): boolean {
+  return (fencedRepos.get(repo) ?? 0) > 0;
+}
 
 /** Is `runKey` inside a {@link withLockFence} right now? */
 export function isLockFenced(runKey: string): boolean {
@@ -105,9 +122,15 @@ export function isLockFenced(runKey: string): boolean {
 }
 
 /** Run `fn` with `keys` fenced from lock reconciliation (see {@link isLockFenced}). */
-export async function withLockFence<T>(data: DataLayer, keys: readonly (string | null | undefined)[], fn: () => Promise<T>): Promise<T> {
+export async function withLockFence<T>(
+  data: DataLayer,
+  repo: string | null,
+  keys: readonly (string | null | undefined)[],
+  fn: () => Promise<T>,
+): Promise<T> {
   const ids = [...new Set(keys.filter((k): k is string => !!k))];
-  for (const k of ids) fenced.set(k, (fenced.get(k) ?? 0) + 1);
+  for (const k of ids) inc(fenced, k);
+  if (repo) inc(fencedRepos, repo);
   try {
     if (ids.length > 0) {
       await data
@@ -116,10 +139,7 @@ export async function withLockFence<T>(data: DataLayer, keys: readonly (string |
     }
     return await fn();
   } finally {
-    for (const k of ids) {
-      const n = (fenced.get(k) ?? 1) - 1;
-      if (n <= 0) fenced.delete(k);
-      else fenced.set(k, n);
-    }
+    for (const k of ids) dec(fenced, k);
+    if (repo) dec(fencedRepos, repo);
   }
 }

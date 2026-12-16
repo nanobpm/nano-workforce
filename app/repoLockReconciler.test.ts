@@ -10,6 +10,7 @@ import { submitPr } from "./service.ts";
 import { coalesceLockRows } from "./repoLockRows.ts";
 import {
   isLockFenced,
+  isRepoLockFenced,
   LOCK_GRANTED_MESSAGE,
   legacyHolders,
   rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, withLockFence } from "./repoLockReconciler.ts";
@@ -584,7 +585,7 @@ test("lock fence: a PR-keyed hold observed `ended` before a reopen cannot be rel
   const deps = repoLockDeps(data, fakeEngine().engine);
   const [row] = await deps.locks();
   // The reopen gap (owner reset done, rebind not yet): no row revision change from the rebind itself.
-  await withLockFence(data, ["o/r#8", "proc-8"], async () => {
+  await withLockFence(data, "o/r", ["o/r#8", "proc-8"], async () => {
     assert.equal(await deps.release(row), false, "a pre-fence observation must fail its CAS");
   });
   assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["o/r#8:held"]);
@@ -599,9 +600,103 @@ test("lock fence: a still-`merged` tracking view inside the fence (audit not yet
   seedPr(db, "o/r#10", "converging", "p10");
   const deps = repoLockDeps(data, fakeEngine().engine);
   assert.equal(await deps.liveness("o/r#9"), "ended", "precondition: the merge-aware view reports the run landed");
-  const r = await withLockFence(data, ["o/r#9"], () => reconcileRepoLocks(deps));
+  const r = await withLockFence(data, "o/r", ["o/r#9"], () => reconcileRepoLocks(deps));
   assert.deepEqual(r.released, []);
   assert.deepEqual(r.granted, [], "no shared grant may overlap the fenced exclusive hold");
   assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["o/r#10:queued", "o/r#9:held"]);
   assert.equal(isLockFenced("o/r#9"), false, "the fence is released afterwards");
+});
+
+test("lock fence: a reopening run with NO lock row (implicit holder reading `merged`) blocks grants in its repo", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#11", "merged", "p11");
+  db.prepare(`INSERT INTO merges(pr_key, outcome, at) VALUES('o/r#11','merged','1')`).run();
+  seedLock(db, "o/r", "o/r#12", "exclusive", "queued", "2");
+  seedPr(db, "o/r#12", "converging", "p12");
+  const deps = repoLockDeps(data, fakeEngine().engine);
+  const r = await withLockFence(data, "o/r", ["o/r#11", "p11"], () => reconcileRepoLocks(deps));
+  assert.deepEqual(r.granted, [], "no exclusive grant may overlap the reopening (lock-less) run");
+  assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["o/r#12:queued"]);
+  assert.equal(isRepoLockFenced("o/r"), false, "the repo fence is released afterwards");
+});
+
+test("submitPr reopen fences the linked feature's key AND process key (both lock aliases)", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#78", "converged", "p1");
+  seedRun(db, "o/r#5", "merged", "o/r#78");
+  db.prepare(`UPDATE feature_runs SET process_key='fp5' WHERE feature_key='o/r#5'`).run();
+  seedLock(db, "o/r", "o/r#5", "exclusive", "held", "1");
+  seedLock(db, "o/r", "fp5", "shared", "held", "1");
+  const before = await repoLockDeps(data, fakeEngine().engine).locks();
+  const seen: Record<string, boolean> = {};
+  const probing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "table") {
+        return (name: string, pk: string) => {
+          const t = target.table(name, pk);
+          if (name !== "merges") return t;
+          return {
+            ...t,
+            find: async (q: Record<string, unknown>) => {
+              for (const k of ["o/r#5", "fp5", "o/r#78"]) seen[k] = isLockFenced(k);
+              seen.repo = isRepoLockFenced("o/r");
+              return t.find(q);
+            },
+          };
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  const engine = { createInstance: async () => ({ processInstanceKey: "p2" }), cancelInstance: async () => {} } as unknown as EngineClient;
+  await withHermeticGithub(async () => {
+    await submitPr(probing, engine, { repo: "o/r", number: 78, url: "https://github.com/o/r/pull/78", prKey: "o/r#78" });
+  });
+  assert.deepEqual(seen, { "o/r#5": true, fp5: true, "o/r#78": true, repo: true });
+  const deps = repoLockDeps(data, fakeEngine().engine);
+  for (const row of before) assert.equal(await deps.release(row), false, `a pre-reopen observation of ${row.runKey} fails its CAS`);
+});
+
+test("submitPr cancels the new instance when entering the lock fence fails", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#79", "converged", "p1");
+  const failing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "open") {
+        return () => {
+          const h = target.open();
+          return new Proxy(h, {
+            get(t, p, r) {
+              if (p === "tx") {
+                return (fn: (q: { exec: (sql: string, params: unknown[]) => unknown }) => unknown) =>
+                  t.tx((q) =>
+                    fn({
+                      ...q,
+                      exec: (sql: string, params: unknown[]) => {
+                        if (/^UPDATE "repo_locks" SET "rev"/.test(sql)) throw new Error("fence boom");
+                        return q.exec(sql, params);
+                      },
+                    }),
+                  );
+              }
+              return Reflect.get(t, p, r);
+            },
+          });
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  const cancelled: string[] = [];
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: "p2" }),
+    cancelInstance: async ({ processInstanceKey }: { processInstanceKey: string }) => {
+      cancelled.push(processInstanceKey);
+    },
+  } as unknown as EngineClient;
+  await withHermeticGithub(async () => {
+    await assert.rejects(submitPr(failing, engine, { repo: "o/r", number: 79, url: "https://github.com/o/r/pull/79", prKey: "o/r#79" }), /fence boom/);
+  });
+  assert.deepEqual(cancelled, ["p2"]);
+  assert.equal(isRepoLockFenced("o/r"), false);
 });
