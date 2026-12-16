@@ -81,5 +81,7 @@ test("slice-branch (#1198 review): a retry after a timed-out attempt can still p
 
 test("slice-branch (#1198 review): the default probe budget is bounded", () => {
   assert.ok(PROBE_TIMEOUT_MS > 0 && PROBE_TIMEOUT_MS <= 60_000);
+  // The total retry budget must fit well inside the default 60s job lock (no redelivery mid-probe).
+  assert.ok(PROBE_TIMEOUT_MS * PROBE_ATTEMPTS < 60_000);
   assert.ok(PROBE_ATTEMPTS >= 2);
 });

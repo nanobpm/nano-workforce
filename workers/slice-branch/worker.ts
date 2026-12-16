@@ -42,8 +42,10 @@ export const SLICE_BRANCH_ABSENT_VAR = "sliceBranchAbsentAtStart";
 export type HeadProbe = (repo: string, branch: string, token: string, opts: { timeoutMs?: number }) => Promise<string | null>;
 
 /** Per-attempt deadline for the absence probe. This step runs BEFORE the SLA-protected implement
- *  subprocess, so an unbounded read here could stall the slice indefinitely. */
-export const PROBE_TIMEOUT_MS = 60_000;
+ *  subprocess, so an unbounded read here could stall the slice indefinitely. The WHOLE retry
+ *  budget (`PROBE_TIMEOUT_MS * PROBE_ATTEMPTS`) must stay well inside the default 60s job lock,
+ *  or the job could be redelivered while the handler is still probing. */
+export const PROBE_TIMEOUT_MS = 20_000;
 /** Total attempts (first try + retries) before the probe gives up and records not-absent. */
 export const PROBE_ATTEMPTS = 2;
 
