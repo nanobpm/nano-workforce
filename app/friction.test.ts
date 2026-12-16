@@ -1341,13 +1341,30 @@ test("a sweep whose lease was taken over is fenced: its collect commits nothing 
     // P1's lease lapses and P2 takes it over while P1 is still running.
     const later = new Date(t0.getTime() + LEASE + 1000);
     assert((await acquireLease(data, live, "P2", later, LEASE)).acquired);
-    const stale = await collectFriction({ data, engine, sweepKey: "P1", now: later, config: CONFIG, baseUrl: "http://h", fence: "P1" });
+    const stale = await collectFriction({ data, engine, sweepKey: "P1", now: later, config: CONFIG, baseUrl: "http://h", fence: "P1", clock: () => later });
     assertEquals(stale.status, "superseded");
     assertEquals(readWatermark(data), null, "a fenced (stale) holder must not advance the watermark");
     assertEquals((await frictionSweeps(data).all()).length, 0);
     // The current holder commits normally.
-    const fresh = await collectFriction({ data, engine, sweepKey: "P2", now: later, config: CONFIG, baseUrl: "http://h", fence: "P2" });
+    const fresh = await collectFriction({ data, engine, sweepKey: "P2", now: later, config: CONFIG, baseUrl: "http://h", fence: "P2", clock: () => later });
     assertEquals(fresh.status, "collected");
     assertEquals(readWatermark(data), later.toISOString());
+  });
+});
+
+test("a sweep whose lease expired mid-collect (no successor) is fenced on the commit-time clock (#1075)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2025-12-31T23:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // Started inside the lease, but the commit lands after it expired; the holder is unchanged.
+    const commitAt = new Date(t0.getTime() + LEASE + 1000);
+    const res = await collectFriction({ data, engine, sweepKey: "P1", now: t0, config: CONFIG, baseUrl: "http://h", fence: "P1", clock: () => commitAt });
+    assertEquals(res.status, "superseded");
+    assertEquals(readWatermark(data), null, "an expired lease must not advance the watermark");
+    assertEquals((await frictionSweeps(data).all()).length, 0);
   });
 });

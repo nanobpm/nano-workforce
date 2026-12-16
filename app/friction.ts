@@ -755,6 +755,10 @@ export interface CollectDeps {
   log?: { warn(msg: string, meta?: Record<string, unknown>): void };
   /** Per-sweep history byte cap (default {@link HISTORY_SWEEP_BYTE_CAP}). */
   historyByteCap?: number;
+  /** Clock read at COMMIT time for the lease-expiry fence (default `() => new Date()`). `now` is the
+   *  sweep's start instant; a collect that outlives its lease must be judged against the commit-time
+   *  clock, not the captured start, or an expired-but-not-yet-taken-over lease still writes. */
+  clock?: () => Date;
   /** Fencing token (issue #1075): the lease holder this collect runs under — the sweep's
    *  process-instance key. When set, the commit transaction re-checks INSIDE the transaction that
    *  this holder still holds the unexpired singleton lease, and persists nothing (`superseded`)
@@ -1104,7 +1108,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const at = deps.now.toISOString();
   const status: CollectResult["status"] = signals.length > 0 ? "collected" : "noop";
   const superseded = await serialTx(data.open(), async (t) => {
-    if (deps.fence !== undefined && !(await leaseFenceHolds(t, deps.fence, at))) return true; // lease lost — persist nothing
+    if (deps.fence !== undefined && !(await leaseFenceHolds(t, deps.fence, (deps.clock ?? (() => new Date()))().toISOString()))) return true; // lease lost — persist nothing
     const cas =
       priorWatermark === null
         ? await t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])
