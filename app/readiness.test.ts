@@ -1649,3 +1649,12 @@ test("a non-dependency command probe never fails open", async () => {
   const r = await probeOnce(p, stubExec({ command: noGh }), {});
   assertEquals(r.ready, false);
 });
+
+test("commandErrorSummary redacts the whole stderr before taking its first line (PR #1284 review)", async () => {
+  const { commandErrorSummary } = await import("./readiness.ts");
+  const pw = ["pa", "ss"].join("");
+  const out = { code: 1, stdout: "", stderr: `gh: request failed https://user:${pw.slice(0, 2)}\n${pw.slice(2)}@host/path` };
+  const s = commandErrorSummary(out);
+  assert(!s.includes(`user:${pw.slice(0, 2)}`), s);
+  assertEquals(commandErrorSummary({ code: 3, stdout: "", stderr: "\n  \n" }), "exit 3");
+});

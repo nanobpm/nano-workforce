@@ -220,8 +220,11 @@ export class ProbeUnobservableError extends Error {
 /** The FIRST non-blank stderr line of a failed command, redacted and length-capped, so a probe
  * detail says WHY a read failed (`HTTP 404: Not Found …`) instead of an opaque "gh api failed". */
 export function commandErrorSummary(out: CommandResult): string {
-  const line = out.stderr.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "";
-  const text = line === "" ? `exit ${out.code}` : redactString(line);
+  // Redact the WHOLE stderr first: splitting first would cut a credential that spans a line break
+  // out of `redactString`'s newline-safe handling and leak its head (PR #1284 review).
+  const redacted = redactString(out.stderr);
+  const line = redacted.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "";
+  const text = line === "" ? `exit ${out.code}` : line;
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
