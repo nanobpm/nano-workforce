@@ -1003,6 +1003,7 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `NANO_PR_REVIEW_WAIT_TIMEOUT` | PT30M | ISO-8601 wait before a stalled review escalates (timer arm of the `wait-review` event-based gateway); malformed → default |
 | `NANO_PR_REVIEW_NUDGE_MINUTES` | 5 | cooldown between poller Copilot re-request nudges per PR (clamped 1–1440) |
 | `NANO_PR_AGENT_SLA_TIMEOUT` | PT2H | ISO-8601 liveness bound on an external **agent** service task (see §12.1); seeded as `agentSlaTimeout` at every process start that hosts one. Malformed → default |
+| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | PT3H | Per-job-type agent SLA for `senior:feature` (implement) jobs only (issue #1336); seeded as `implementAgentSlaTimeout` and mapped into the implement-cell's `agentSlaTimeout`. Explicit per-run value / size label still win; capped at PT8H. Malformed → default |
 
 ### 12.1 Agent-task liveness SLA (issue #849)
 
@@ -1039,7 +1040,7 @@ durable, in-process backstop — no external watchdog.
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
   `MAX_AGENT_SLA_OVERRIDE` (`PT8H`; above it is a `400`). Absent, an issue/PR size label
-  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the global default. One resolver
+  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the job type's per-type default (`senior:feature` → `PT3H`, `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336 — the implement-cell only; the source reads `type:senior:feature`); else the global default. One resolver
   (`resolveAgentSla`) owns the precedence explicit > label > default; the effective value and its
   source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
   `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
