@@ -89,3 +89,14 @@ test("a prerequisite inherits its dependent's queue position: no deadlock behind
     assert.deepEqual(planGrants([q("x", "exclusive", "1"), q("y", "exclusive", "2"), q("d", mode, "3", ["x"])]), ["d"]);
   }
 });
+test("inherited position keeps the run-key tie-break: no deadlock on a timestamp collision (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    assert.deepEqual(planGrants([q("x", "exclusive", "1"), q("y", "exclusive", "1"), q("d", mode, "2", ["x"])]), ["d"]);
+  }
+});
+test("a multi-level prerequisite chain grants its deepest prerequisite under every input permutation", () => {
+  const xs = [q("x", "exclusive", "1"), q("y", "exclusive", "2", ["x"]), q("z", "exclusive", "3", ["y"]), q("u", "exclusive", "2")];
+  const perms = (a: LockEntry[]): LockEntry[][] =>
+    a.length <= 1 ? [a] : a.flatMap((e, i) => perms([...a.slice(0, i), ...a.slice(i + 1)]).map((p) => [e, ...p]));
+  for (const p of perms(xs)) assert.deepEqual(planGrants(p), ["z"]);
+});

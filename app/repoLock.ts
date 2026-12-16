@@ -39,29 +39,27 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   for (const k of implicitHolders) if (!withRow.has(k)) holders.set(k, "shared");
   for (const e of entries) if (e.state === "held") holders.set(e.runKey, e.mode);
   const queuedRaw = entries.filter((e) => e.state === "queued");
-  // A prerequisite inherits its earliest queued dependent's queue position (transitively), so an
-  // unrelated exclusive queued between a dependent and its later prerequisite can't deadlock them.
-  const eff = new Map(queuedRaw.map((e) => [e.runKey, e.requestedAt]));
-  for (let changed = true, n = 0; changed && n <= queuedRaw.length; n++) {
-    changed = false;
-    for (const e of queuedRaw)
-      for (const d of e.dependents ?? []) {
-        const t = eff.get(d);
-        const own = eff.get(e.runKey);
-        if (t !== undefined && own !== undefined && t < own) {
-          eff.set(e.runKey, t);
-          changed = true;
-        }
-      }
-  }
-  const queued = [...queuedRaw].sort((a, b) => {
-    const ea = eff.get(a.runKey) ?? a.requestedAt;
-    const eb = eff.get(b.runKey) ?? b.requestedAt;
-    if (ea !== eb) return ea < eb ? -1 : 1;
-    if (a.dependents?.includes(b.runKey)) return -1;
-    if (b.dependents?.includes(a.runKey)) return 1;
-    return fifo(a, b);
-  });
+  // A prerequisite inherits its earliest dependent's FULL queue position (time AND run-key tie-break,
+  // transitively): walk entries in FIFO order and emit each entry's queued prerequisites (depth-first,
+  // themselves FIFO-ordered) immediately before it. This is a total, deterministic topological order,
+  // so an unrelated exclusive can never sit between a dependent and its prerequisite chain.
+  const byFifo = [...queuedRaw].sort(fifo);
+  const prereqsOf = new Map<string, LockEntry[]>();
+  for (const e of byFifo)
+    for (const d of e.dependents ?? []) {
+      const list = prereqsOf.get(d) ?? [];
+      list.push(e);
+      prereqsOf.set(d, list);
+    }
+  const queued: LockEntry[] = [];
+  const visited = new Set<string>();
+  const visit = (e: LockEntry): void => {
+    if (visited.has(e.runKey)) return; // also breaks dependency cycles
+    visited.add(e.runKey);
+    for (const p of prereqsOf.get(e.runKey) ?? []) visit(p);
+    queued.push(e);
+  };
+  for (const e of byFifo) visit(e);
   // Exclusive runs with a prerequisite still queued must wait for it (it is granted first).
   const pendingPrereqFor = new Set(queued.flatMap((e) => e.dependents ?? []));
   const ahead: LockEntry[] = []; // queued entries not granted this pass, in FIFO order
