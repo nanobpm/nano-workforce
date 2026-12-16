@@ -843,7 +843,7 @@ export function makeHandler(deps: {
       // Write-ahead reservation BEFORE the external call (PR #1314 review): `mergePr` can arm GitHub
       // auto-merge / enqueue natively, so a crash or failed audit insert after it must still leave an
       // OUTSTANDING ledger entry the held-PR withdrawal pass can see and cancel. Cleared below unless
-      // the attempt ended queued (the entry stays outstanding) or merged (a `merged` row clears it).
+      // the attempt ended queued (the entry stays outstanding).
       const reservationId =
         holdBeforeMerge !== null
           ? null
@@ -860,8 +860,10 @@ export function makeHandler(deps: {
       outcome = res?.outcome ?? "blocked";
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
-      if (reservationId !== null && outcome !== "queued" && outcome !== "merged") {
-        // A definitive non-landing answer (blocked/retry): nothing is armed, release the reservation.
+      if (reservationId !== null && outcome !== "queued") {
+        // Any non-queued answer releases the reservation explicitly. For `merged` we must NOT rely on
+        // recordMergedOnce's fresh row to clear it: that write is a no-op when a `merged` row already
+        // exists (poller/redelivery), which would leave this newer reservation outstanding forever.
         await app.data.table("merges", "id").update(Number(reservationId), { outcome: "enqueue-abandoned", detail: `native attempt ${outcome}: ${detail}` });
       }
     }

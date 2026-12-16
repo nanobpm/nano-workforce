@@ -1551,3 +1551,22 @@ test("pr.merge reserves an outstanding ledger entry BEFORE the native merge call
   // A definitive refusal releases the reservation, so nothing stays outstanding.
   assertEquals(outstandingQueueEntry(stores.merges), null);
 });
+
+test("pr.merge releases the native reservation on merged even when a merged row already exists (PR #1314 review)", async () => {
+  // recordMergedOnce is a no-op when a `merged` row already exists, so it cannot be relied on to
+  // clear the newer write-ahead reservation — the worker must release it explicitly.
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  await app.data.table("merges", "id").insert({ pr_key: "acme/widgets#13", outcome: "merged", method: "squash", detail: "earlier", at: "t0" });
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true, sha: "abc" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      await reviewedHandler({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
+    },
+  );
+  assertEquals(outstandingQueueEntry(stores.merges), null);
+});
