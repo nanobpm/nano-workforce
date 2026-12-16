@@ -496,6 +496,76 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
     );
   });
 
+  test("automatic retry: a `completed` result with no PR is re-dispatched once with retryNudge, and the retry's PR converges (issue #871)", async () => {
+    // Scripted multi-invocation agent: the 1st call claims completion without delivering a PR; the
+    // cell's reconcile confirms absence and routes `ic_retry`; the 2nd call (carrying the nudge) opens.
+    const jobs: Record<string, unknown>[] = [];
+    await withApp(
+      {
+        "senior:feature": (job) => {
+          jobs.push({ ...(job.variables as Record<string, unknown>) });
+          return jobs.length === 1
+            ? { status: "completed", summary: "first attempt: said done, no PR" }
+            : { status: "opened", pr: "owner/repo#871", summary: "retry opened the PR" };
+        },
+      },
+      { baseBranch: "epic/e2e", converge: true },
+      async ({ app, featureKey }) => {
+        const flows = takenFlows(app);
+        assert.equal(jobs.length, 2, "the agent was invoked exactly twice");
+        assert.ok(flows.includes("ic_reconcile_gw->record-implementing"), `retry route taken (flows: ${flows.join(", ")})`);
+        assert.ok(!flows.includes("ic_reconcile_gw->record-escalation"), "the successful retry did NOT escalate");
+        assert.ok(flows.includes("gw-converge->converge"), `the retry's PR converged (flows: ${flows.join(", ")})`);
+
+        assert.ok(jobs[0].retryNudge == null, "the first job carries no retryNudge");
+        const nudge = jobs[1].retryNudge;
+        assert.ok(typeof nudge === "string" && nudge.includes("completed"), "the second job carries retryNudge");
+        assert.ok(String(jobs[1].appendPrompt).includes(nudge), "the nudge is appended to the retry's prompt");
+        // The previous attempt's result context was reset before the re-dispatch.
+        for (const key of ["status", "summary", "pr", "question"]) {
+          assert.ok(jobs[1][key] == null, `the retry job's \`${key}\` was cleared (got ${String(jobs[1][key])})`);
+        }
+
+        const run = await featureRow(app, featureKey);
+        assert.equal(run.status, "converging", "the retried run settled at converging");
+        assert.equal(run.pr_key, "owner/repo#871", "the retry's PR key is recorded on the run");
+      },
+    );
+  });
+
+  test("automatic retry is bounded: two consecutive `completed` results without a PR escalate instead of a third attempt (issue #871)", async () => {
+    const jobs: Record<string, unknown>[] = [];
+    await withApp(
+      {
+        "senior:feature": (job) => {
+          jobs.push({ ...(job.variables as Record<string, unknown>) });
+          return { status: "completed", summary: `attempt ${jobs.length}: said done, no PR` };
+        },
+      },
+      { baseBranch: "epic/e2e", converge: true },
+      async ({ app, featureKey }) => {
+        // Extra settles: a buggy unbounded retry would surface as a third invocation here.
+        await settleFully(app);
+        const flows = takenFlows(app);
+        assert.equal(jobs.length, 2, "the agent was invoked exactly twice — no third attempt");
+        assert.ok(flows.includes("ic_reconcile_gw->record-implementing"), `retried once (flows: ${flows.join(", ")})`);
+        assert.ok(flows.includes("ic_reconcile_gw->record-escalation"), `then escalated (flows: ${flows.join(", ")})`);
+        assert.ok(!flows.includes("gw-converge->converge"), "never converged without a PR");
+
+        const nudge = jobs[1].retryNudge;
+        assert.ok(typeof nudge === "string" && nudge.length > 0, "the second job carries retryNudge");
+        for (const key of ["status", "summary", "pr", "question"]) {
+          assert.ok(jobs[1][key] == null, `the retry job's \`${key}\` was cleared (got ${String(jobs[1][key])})`);
+        }
+
+        const run = await featureRow(app, featureKey);
+        assert.equal(run.status, "escalated", "the run parked for a human after the exhausted retry");
+        const tasks = await app.engine.searchUserTasks({ rootProcessInstanceKey: run.process_key! });
+        assert.ok(tasks.some((t) => t.elementId === "escalation"), "a human-escalation task was parked");
+      },
+    );
+  });
+
   test("keyless opened + abandon: the abandoned run is recorded NON-success, never `opened` with no PR (issue #1011 review)", async () => {
     // Abandon (and the escalation-SLA auto-abandon, which leaves human-escalation the same way and
     // takes the same ic_gw_answer default flow) ends the cell straight from the escalation. The
