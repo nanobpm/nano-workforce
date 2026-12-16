@@ -1329,3 +1329,29 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   assert(!work.includes(CAPTURE_FRICTION_JOB_TYPE), "capture is not inside the SLA-guarded _work subProcess");
   assert(/target="friction"/.test(bpmn), "friction mapped out of the agent task node-locally");
 });
+
+test("redact: fallback masks an unknown-vendor high-entropy token (issue #1082)", () => {
+  const tok = "zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a";
+  const out = redact(`auth failed with key ${tok} for vendor`);
+  assert(!out.includes(tok), out);
+  assert(out.includes("[REDACTED:high-entropy]"), out);
+  const b64 = "Qm9vbXJlZDpzM2NyM3RWYWx1ZTEyMzQ1Ng+/Zx==";
+  assert(!redact(`x=${b64}`).includes(b64));
+});
+
+test("redact: fallback keeps SHAs, hex fingerprints, UUIDs, paths and prose (issue #1082)", () => {
+  const keep = [
+    "commit 3f786850e387550fdab836ed7e6dc881de23001b landed",
+    "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "cmd:9a0364b9e99bb480dd25e1f0284c8555",
+    "id 123e4567-e89b-12d3-a456-426614174000",
+    "see app/frictionSweepPoll.test.ts and resources/processes/plan-fanout.bpmn",
+    "ERR_MODULE_NOT_FOUND while loading nano-generated/operations.ts",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  ];
+  for (const s of keep) assertEquals(redact(s), s);
+  // Fingerprints stay stable through the fixed point.
+  const fp = normaliseMessage("auth failed with key zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a");
+  assertEquals(redact(fp), fp);
+  assert(!fp.includes("zq9xk2lp"), fp);
+});

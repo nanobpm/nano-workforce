@@ -157,7 +157,38 @@ const REDACTIONS: readonly [RegExp, string][] = [
 export function redact(text: string): string {
   let out = text;
   for (const [re, rep] of REDACTIONS) out = out.replace(re, rep);
-  return out;
+  return redactHighEntropy(out);
+}
+
+/** Minimum length and Shannon entropy (bits/char) for the fallback high-entropy rule (issue #1082). */
+const HIGH_ENTROPY_MIN_LEN = 24;
+const HIGH_ENTROPY_MIN_BITS = 4.0;
+
+function shannonBits(s: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bits = 0;
+  for (const n of counts.values()) {
+    const p = n / s.length;
+    bits -= p * Math.log2(p);
+  }
+  return bits;
+}
+
+/** Fallback for unknown vendor token formats: mask long base64/base64url-ish runs that mix upper,
+ *  lower and digits with high Shannon entropy. Hex (git SHAs, sha256, `cmd:<hash>` fingerprints) and
+ *  UUIDs are all one case so never qualify, keeping grouping identifiers intact; identifiers with
+ *  path separators or dots (file paths) aren't single runs. Lower-cased text (fingerprints after
+ *  normaliseMessage) has no upper case, so the redact() fixed point is stable. */
+export function redactHighEntropy(text: string): string {
+  return text.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])/g, (run) => {
+    const core = run.replace(/=+$/, "");
+    if (core.length < HIGH_ENTROPY_MIN_LEN) return run;
+    if (!/[A-Z]/.test(core) || !/[a-z]/.test(core) || !/[0-9]/.test(core)) return run;
+    // Path-like runs (a/b/c) are file paths, not tokens, unless the segments are themselves long.
+    if (core.includes("/") && core.split("/").every((seg) => seg.length < 16)) return run;
+    return shannonBits(core) >= HIGH_ENTROPY_MIN_BITS ? "[REDACTED:high-entropy]" : run;
+  });
 }
 
 /** Normalise a message into a grouping fingerprint: redacted, lower-cased, volatile tokens (numbers,
