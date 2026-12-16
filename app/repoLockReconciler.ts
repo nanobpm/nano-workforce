@@ -33,6 +33,8 @@ export interface LockRow extends LockEntry {
   repo: string;
   /** True once `lock-granted` was published for this held row. */
   notified?: boolean;
+  /** Row incarnation (migration 175): bumped by every rebind and grant; the release/grant CASes key on it. */
+  rev?: number;
 }
 
 /** A run's liveness in the read model: `unknown` (no tracked record) is never released. */
@@ -53,8 +55,9 @@ export interface ReconcileDeps {
   /** Release the OBSERVED row only: a no-op if the row changed since it was read (e.g. a reopen rebound
    *  a fresh hold onto the same key), so a stale terminal observation never deletes a live lock. */
   release(row: LockRow): Promise<boolean>;
-  /** Guarded queued→held; returns false when the row moved (no publish then). */
-  grant(repo: string, runKey: string, at: string): Promise<boolean>;
+  /** Guarded queued→held of the OBSERVED row (mode, request identity and incarnation); returns false
+   *  when the row moved — e.g. a rebind coalesced a queued exclusive alias into it — (no publish then). */
+  grant(row: LockRow, at: string): Promise<boolean>;
   /** Is a `wait-lock` subscription OPEN for `runKey` right now? `true` open, `false` not (yet), `null`
    *  unknown. `lock-granted` is published ONLY into an observed-open subscription: a grant that lands
    *  before the token reaches `wait-lock` stays un-notified and is replayed on a later pass. */
@@ -117,8 +120,12 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
     if (stale.has(repo) || !rows.some((r) => r.state === "queued")) continue;
     const legacy = legacyHolders(rows, await deps.inFlight(repo));
     result.legacy[repo] = legacy;
+    const byKey = new Map(rows.map((r) => [r.runKey, r]));
     for (const runKey of planGrants(rows, legacy)) {
-      if (!(await deps.grant(repo, runKey, now()))) continue;
+      const row = byKey.get(runKey);
+      // A failed CAS means the repo's rows moved since they were read: the rest of this plan was derived
+      // from a stale snapshot, so stop granting in this repo until the next pass re-reads it.
+      if (!row || !(await deps.grant(row, now()))) break;
       result.granted.push({ repo, runKey });
       await deliver(repo, runKey);
     }
@@ -158,7 +165,7 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
     // Without an engine REST surface (embedded/test hosts) there is no subscription probe; publish.
     waitOpen: async (runKey) => (rest ? messageSubscriptionOpen(rest.base, rest.headers, null, LOCK_GRANTED_MESSAGE, runKey) : true),
     locks: async () => {
-      const rows = await data.open().tx((q) => q.query(`SELECT "repo","run_key","mode","state","requested_at","notified_at" FROM "repo_locks"`, []));
+      const rows = await data.open().tx((q) => q.query(`SELECT "repo","run_key","mode","state","requested_at","notified_at","rev" FROM "repo_locks"`, []));
       return rows.map((r) => ({
         repo: String(r.repo),
         runKey: String(r.run_key),
@@ -166,6 +173,7 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
         state: asState(r.state),
         requestedAt: String(r.requested_at),
         notified: r.notified_at !== null && r.notified_at !== undefined,
+        rev: Number(r.rev ?? 0) || 0,
       }));
     },
     liveness: async (runKey) => {
@@ -213,21 +221,20 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
         .open()
         .tx((q) =>
           q.exec(
-            `DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" = ? AND "mode" = ? AND "state" = ? AND "requested_at" = ? AND ("notified_at" IS NOT NULL) = ?`,
-            [row.repo, row.runKey, row.mode, row.state, row.requestedAt, row.notified ? 1 : 0],
+            `DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" = ? AND "mode" = ? AND "state" = ? AND "requested_at" = ? AND ("notified_at" IS NOT NULL) = ? AND "rev" = ?`,
+            [row.repo, row.runKey, row.mode, row.state, row.requestedAt, row.notified ? 1 : 0, row.rev ?? 0],
           ),
         );
       return r.changed > 0;
     },
-    grant: async (repo, runKey, at) => {
+    grant: async (row, at) => {
       const r = await data
         .open()
         .tx((q) =>
-          q.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? AND "run_key" = ? AND "state" = 'queued'`, [
-            at,
-            repo,
-            runKey,
-          ]),
+          q.exec(
+            `UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? AND "run_key" = ? AND "state" = 'queued' AND "mode" = ? AND "requested_at" = ? AND "rev" = ?`,
+            [at, row.repo, row.runKey, row.mode, row.requestedAt, row.rev ?? 0],
+          ),
         );
       return r.changed > 0;
     },

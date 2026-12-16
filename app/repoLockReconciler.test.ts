@@ -168,7 +168,7 @@ test("a failed release CAS (row rebound meanwhile) skips grant planning for that
     liveness: async (k) => (k === "x" ? "ended" : "live"),
     inFlight: async () => [],
     release: async () => false,
-    grant: async (_repo, k) => {
+    grant: async ({ runKey: k }) => {
       granted.push(k);
       return true;
     },
@@ -467,4 +467,50 @@ test("release is guarded on the observed row: a hold rebound after the terminal 
   });
   assert.deepEqual(r.released, []);
   assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["o/r#77", "held"]]);
+});
+
+test("release CAS: an unchanged-field rebind (reopen) between observation and delete keeps the live hold", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#5", "merged");
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at,granted_at,notified_at) VALUES('o/r','o/r#5','exclusive','held','1','1','1')`).run();
+  const deps = repoLockDeps(data, fakeEngine().engine);
+  const [row] = await deps.locks();
+  // Reopen lands after the stale `ended` observation: a rebind that reproduces every field.
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at) VALUES('o/r','proc-5','exclusive','held','1')`).run();
+  await rebindRepoLocks(data, "proc-5", "o/r#5");
+  assert.equal(await deps.release(row), false, "a stale observation must not delete the rebound hold");
+  assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["o/r#5:held"]);
+});
+
+test("grant CAS: a queued row coalesced into exclusive after planning is not granted", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/r", "w", "shared", "queued", "2");
+  seedLock(db, "o/r", "alias", "exclusive", "queued", "1");
+  const deps = repoLockDeps(data, fakeEngine().engine);
+  const row = (await deps.locks()).find((r) => r.runKey === "w");
+  assert.ok(row);
+  await rebindRepoLocks(data, "alias", "w");
+  assert.equal(await deps.grant(row, NOW), false);
+  assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["w:queued"]);
+});
+
+test("a failed grant CAS stops grant planning for that repo this pass", async () => {
+  const tried: string[] = [];
+  await reconcileRepoLocks({
+    locks: async () => [
+      { repo: "o/r", runKey: "a", mode: "shared", state: "queued", requestedAt: "1" },
+      { repo: "o/r", runKey: "b", mode: "shared", state: "queued", requestedAt: "2" },
+    ],
+    liveness: async () => "live",
+    inFlight: async () => [],
+    release: async () => true,
+    grant: async ({ runKey }) => {
+      tried.push(runKey);
+      return false;
+    },
+    waitOpen: async () => true,
+    publishGranted: async () => {},
+    markNotified: async () => {},
+  });
+  assert.deepEqual(tried, ["a"]);
 });

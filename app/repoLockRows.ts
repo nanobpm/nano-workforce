@@ -15,7 +15,7 @@ export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readon
   const keys = [toKey, ...sources];
   await data.open().tx(async (q) => {
     const rows = await q.query(
-      `SELECT "repo","mode","state","requested_at","granted_at","notified_at" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
+      `SELECT "repo","mode","state","requested_at","granted_at","notified_at","rev" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
       keys,
     );
     const byRepo = new Map<string, LockRowShape[]>();
@@ -25,10 +25,12 @@ export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readon
     }
     for (const [repo, group] of byRepo) {
       const m = coalesceLockRows(group);
+      // A fresh incarnation: any reconciler observation taken before this rebind no longer matches.
+      const rev = Math.max(...group.map((g) => g.rev)) + 1;
       await q.exec(`DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" IN (${keys.map(() => "?").join(",")})`, [repo, ...keys]);
       await q.exec(
-        `INSERT INTO "repo_locks"("repo","run_key","mode","state","requested_at","granted_at","notified_at") VALUES(?,?,?,?,?,?,?)`,
-        [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, m.notified_at],
+        `INSERT INTO "repo_locks"("repo","run_key","mode","state","requested_at","granted_at","notified_at","rev") VALUES(?,?,?,?,?,?,?,?)`,
+        [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, m.notified_at, rev],
       );
     }
   });
@@ -41,6 +43,7 @@ interface LockRowShape {
   requested_at: string;
   granted_at: string | null;
   notified_at: string | null;
+  rev: number;
 }
 
 function str(v: unknown): string | null {
@@ -55,6 +58,7 @@ function toRow(r: Record<string, unknown>): LockRowShape {
     requested_at: String(r.requested_at),
     granted_at: str(r.granted_at),
     notified_at: str(r.notified_at),
+    rev: Number(r.rev ?? 0) || 0,
   };
 }
 
@@ -64,7 +68,7 @@ function minOf(vals: readonly (string | null)[]): string | null {
 }
 
 /** Merge colliding lock rows into the strongest single hold (exported for tests). */
-export function coalesceLockRows(rows: readonly LockRowShape[]): Omit<LockRowShape, "repo"> {
+export function coalesceLockRows(rows: readonly LockRowShape[]): Omit<LockRowShape, "repo" | "rev"> {
   const held = rows.filter((r) => r.state === "held");
   const isHeld = held.length > 0;
   return {
