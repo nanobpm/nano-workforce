@@ -2506,6 +2506,26 @@ export const MAX_PROBED_LEGACY_INSTANCES = 4;
 /** Rotating start offset into the legacy probe queue (see {@link readMergePolicyVars}). */
 let legacyProbeCursor = 0;
 
+/** The `maxRounds` a legacy (pre-`max_rounds`) loop instance was seeded with, or null when unreadable. */
+async function readLegacyMaxRounds(
+  engine: Pick<EngineClient, "searchVariables"> | undefined,
+  processKey: string | null | undefined,
+): Promise<number | null> {
+  if (!engine || typeof engine.searchVariables !== "function" || !processKey) return null;
+  try {
+    const rows = await engine.searchVariables({ processInstanceKey: processKey, scopeKey: processKey, name: "maxRounds" });
+    for (const row of rows) {
+      if (row.name !== "maxRounds" || String(row.processInstanceKey) !== processKey || String(row.scopeKey) !== processKey) continue;
+      const v: unknown = JSON.parse(row.value);
+      if (typeof v === "number" && Number.isInteger(v) && v > 0) return clampRounds(v, MAX_ROUNDS);
+    }
+  } catch {
+    // Unreadable engine state: fall back to the default budget (reported as `legacy-default`).
+  }
+  return null;
+}
+
+
 /** Batched merge-policy read (issue #936): ONE name-filtered engine-wide read per policy variable
  *  (3 concurrent calls, independent of row count), bucketed by owning instance.
  *
@@ -2528,25 +2548,6 @@ let legacyProbeCursor = 0;
  *
  *  Skips the engine entirely when no active row carries a process key. Returns `undefined` when no
  *  engine was handed in or a batched read fails — the caller degrades every row to the default. */
-/** The `maxRounds` a legacy (pre-`max_rounds`) loop instance was seeded with, or null when unreadable. */
-async function readLegacyMaxRounds(
-  engine: Pick<EngineClient, "searchVariables"> | undefined,
-  processKey: string | null | undefined,
-): Promise<number | null> {
-  if (!engine || typeof engine.searchVariables !== "function" || !processKey) return null;
-  try {
-    const rows = await engine.searchVariables({ processInstanceKey: processKey, scopeKey: processKey, name: "maxRounds" });
-    for (const row of rows) {
-      if (row.name !== "maxRounds" || String(row.processInstanceKey) !== processKey || String(row.scopeKey) !== processKey) continue;
-      const v: unknown = JSON.parse(row.value);
-      if (typeof v === "number" && Number.isInteger(v) && v > 0) return clampRounds(v, MAX_ROUNDS);
-    }
-  } catch {
-    // Unreadable engine state: fall back to the default budget (reported as `legacy-default`).
-  }
-  return null;
-}
-
 async function readMergePolicyVars(
   engine: Pick<EngineClient, "searchVariables"> | undefined,
   activeKeys: readonly string[],
