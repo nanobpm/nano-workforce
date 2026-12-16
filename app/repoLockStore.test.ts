@@ -235,3 +235,17 @@ test("PR #1330: releaseRepoLocksConfirmed confirms no live lock remains, and fai
   assertEquals((await releaseRepoLocksConfirmed(data, engine, "p1")).confirmed, true);
   assertEquals(await liveRepoLocksForProcess(data, "p1"), 0);
 });
+
+test("PR #1330 r5: a released row stays final for its bound incarnation — a delayed duplicate acquire cannot revive it", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p1" });
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p1" })).released, true);
+  raw.exec(`UPDATE feature_runs SET status = 'awaiting_operator' WHERE feature_key = 'o/r#1'`); // lock-release-blocked
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p1" })).granted, false);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string }).state, "released");
+  assertEquals(statusOf(raw, "o/r#1"), "awaiting_operator");
+  // A NEW incarnation (redispatch) may still requeue the released row.
+  raw.exec(`UPDATE feature_runs SET process_key = 'p2', status = 'running' WHERE feature_key = 'o/r#1'`);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
+});

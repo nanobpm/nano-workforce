@@ -191,7 +191,11 @@ export async function acquireRepoLock(
       `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'queued',?,NULL,?)
        ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'queued',
          "requested_at" = excluded."requested_at", "granted_at" = NULL, "process_key" = excluded."process_key"
-       WHERE "repo_locks"."state" IN ('${RELEASED}', '${ADMITTED}')
+       WHERE "repo_locks"."state" = '${ADMITTED}'
+          -- A released row is FINAL for its bound incarnation: a delayed duplicate acquire from the same
+          -- process must not revive it (e.g. while that run waits on an operator after lock-release-blocked).
+          -- Only an unbound (pre-173) row, an unfenced acquire, or a NEW incarnation (below) may requeue it.
+          OR ("repo_locks"."state" = '${RELEASED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL))
           OR (excluded."process_key" IS NOT NULL AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key")`,
       [input.repo, input.runKey, input.mode, ts, pk],
     );
