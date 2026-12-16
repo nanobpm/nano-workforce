@@ -3977,3 +3977,27 @@ test("pollFeatureJobActivation never publishes an old instance's lease onto a re
   assertEquals(run.active_worker, null, "the replaced run must not inherit the old agent");
   assertEquals(run.lease_until, null);
 });
+
+test("pollFeatureJobActivation keeps the last-known lease when an incomplete walk only finds a queued job (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl" as string | null, lease_until: "2024-01-01T02:00:00Z" as string | null, updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const jobs = jobActivationFetch({ "F-1": [{ type: "senior:feature", state: "CREATED" }] });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = typeof url === "string" ? url : url.toString();
+    // The descendant search fails → the walk is incomplete (the leased cell is unvisited).
+    if (u.endsWith("/process-instances/search")) return new Response("boom", { status: 500 });
+    return jobs(url, init);
+  }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, "agent-impl", "a queued job in a partial walk must not clear the lease");
+  assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+});

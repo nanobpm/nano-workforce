@@ -4645,11 +4645,14 @@ export async function pollFeatureJobActivationImpl(
       }
     }
     // An incomplete view can't prove absence — keep last-known and retry next pass.
-    if (failed || (!walk.complete && items.length === 0)) continue;
+    if (failed) continue;
     const activated = items
       .filter((j) => typeof j.worker === "string" && j.worker.length > 0 && j.type === FEATURE_AGENT_JOB_TYPE)
       .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""))
       .pop();
+    // A queued (unleased) job in a partial walk doesn't prove no lease exists in the unvisited
+    // hierarchy — only a positively-found lease may overwrite last-known on an incomplete walk.
+    if (!walk.complete && !activated) continue;
     const worker = activated?.worker ?? null;
     const leaseUntil = activated?.deadline ?? null;
     if (worker !== (run.active_worker ?? null) || leaseUntil !== (run.lease_until ?? null)) {
