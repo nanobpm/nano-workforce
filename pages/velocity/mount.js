@@ -146,11 +146,12 @@ export function mountVelocity(host, opts = {}) {
   }
   function draw() {
     if (rows === null) return;
-    const series = applyWindow(buildChartModel(rows), windowDays, today());
+    const dense = buildChartModel(rows);
+    const series = applyWindow(dense, windowDays, today());
     const total = series.reduce((s, p) => s + p.merged, 0);
     const controls = renderWindowSelect(windowDays);
     render(
-      series.length
+      dense.length && series.length
         ? `<div class="velocity">${controls}<p class="muted">${series.length} day(s) · ${total} merged</p>${renderChartSvg(series)}${renderDailyTable(series)}</div>`
         : `<div class="velocity">${controls}<p class="muted">No merges recorded yet.</p></div>`,
     );

@@ -87,7 +87,8 @@ test("mountVelocity never overlaps polls and stops rendering after cleanup", asy
   await new Promise((r) => setTimeout(r, 20));
   assertEquals(calls, 1, "no second poll while the first is still pending");
   releases.shift()!();
-  await new Promise((r) => setTimeout(r, 20));
+  // Wait for the condition, not a fixed wall-clock slice: a loaded host can delay the 1ms re-poll past 20ms.
+  for (let i = 0; i < 500 && calls < 2; i++) await new Promise((r) => setTimeout(r, 10));
   assert(calls >= 2, "the next poll is scheduled once the first settles");
   assertEquals(maxInFlight, 1);
   stop();
@@ -189,4 +190,15 @@ test("mountVelocity re-renders the chart when the window selector changes", asyn
   assert(host.innerHTML.includes('<option value="0" selected>'));
   stop();
   assertEquals(listener, undefined, "cleanup detaches the listener");
+});
+
+test("mountVelocity shows the empty state for no merges even with a zero-filling window", async () => {
+  const host = { innerHTML: "", addEventListener: () => {}, removeEventListener: () => {} };
+  const fakeFetch = async () => ({ ok: true, json: async () => ({ rows: [] }) });
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 60_000, dataUrl: "x", today: () => "2026-12-16" });
+  await new Promise((r) => setTimeout(r, 10));
+  const html = host.innerHTML;
+  stop();
+  assert(html.includes("No merges recorded yet."), html);
+  assert(!html.includes("day(s)"), html);
 });
