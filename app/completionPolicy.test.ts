@@ -79,6 +79,13 @@ describe("completion policy — authoring-time gate (#553)", () => {
     const guarded = { ...agent("a"), emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] };
     assert.deepEqual(ids({ name: "when", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", when: "a.drive", equals: true }] }), ["nodes[0].agent"]);
     assert.deepEqual(ids({ name: "dflt", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", default: true }] }), ["nodes[0].agent"]);
+    // Mixed unconditional + conditional producers: the conditional fact still counts toward the
+    // runtime auto-bind ambiguity, so neither producer is exempt (guarded or default sibling).
+    const gb = { ...agent("b"), emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] };
+    assert.deepEqual(ids({ name: "mixw", nodes: [agent("a"), gb, conn()], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land", when: "b.drive", equals: true }] }), ["nodes[0].agent", "nodes[1].agent"]);
+    assert.deepEqual(ids({ name: "mixd", nodes: [agent("a"), gb, conn()], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land", default: true }] }), ["nodes[0].agent", "nodes[1].agent"]);
+    // An explicit ref selecting the unconditional producer exempts it; the conditional one stays flagged.
+    assert.deepEqual(ids({ name: "mixr", nodes: [agent("a"), gb, conn({ pr: "a.pr" })], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land", when: "b.drive", equals: true }] }), ["nodes[1].agent"]);
     assert.deepEqual(ids({ name: "ref", nodes: [agent("a"), agent("b"), conn({ pr: "b.pr" })], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land" }] }), ["nodes[0].agent"]);
   });
 

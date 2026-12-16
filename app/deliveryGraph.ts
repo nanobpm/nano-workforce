@@ -3497,12 +3497,14 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
     if (!convergeConnectors.has(edge.to)) continue;
     // A CONDITIONAL edge (a `when` guard or the `default` branch) only enrolls the PR on the branch it
     // guards; a sibling branch can bypass enrollment and leave the PR unmanaged. Enrollment must be
-    // guaranteed, so only an unconditional edge exempts its producer (fail closed).
-    if (edge.when !== undefined || edge.default === true) continue;
+    // guaranteed, so only an unconditional edge exempts its producer (fail closed). It still COUNTS
+    // toward the binding (at runtime its fact reaches the connector when its branch fires, making an
+    // auto-bind ambiguous), so it is recorded but tagged and never itself exempts.
+    const conditional = edge.when !== undefined || edge.default === true;
     const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
     if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
     const list = bound.get(edge.to) ?? [];
-    list.push({ from: nodeId, name: fact, value: { producer: nodeId } });
+    list.push({ from: nodeId, name: fact, value: { producer: nodeId, conditional } });
     bound.set(edge.to, list);
   }
   const enrolledDownstream = new Set<string>();
@@ -3510,7 +3512,7 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
     const facts = bound.get(connectorId) ?? [];
     const selected = resolveConvergePr(payloadPr, facts);
     const hit = facts.find((b) => b.value === selected);
-    if (hit) enrolledDownstream.add(hit.from);
+    if (hit && isRecord(hit.value) && hit.value.conditional !== true) enrolledDownstream.add(hit.from);
   }
   const errors: DeliveryGraphError[] = [];
   nodes.forEach((node, i) => {
