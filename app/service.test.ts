@@ -11,7 +11,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, latestLeasedJob, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -4000,4 +4000,96 @@ test("pollFeatureJobActivation keeps the last-known lease when an incomplete wal
   }
   assertEquals(run.active_worker, "agent-impl", "a queued job in a partial walk must not clear the lease");
   assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+});
+
+// Issue #1071 review: lease precedence among several open jobs — latest deadline (as an instant) wins
+// in EVERY input ordering; unleased/foreign-type jobs never win.
+test("latestLeasedJob: latest deadline wins regardless of order, compared as instants", () => {
+  const a = { type: "senior:feature", worker: "a", deadline: "2024-01-01T02:00:00Z" };
+  const b = { type: "senior:feature", worker: "b", deadline: "2024-01-01T03:00:00.5Z" };
+  const c = { type: "senior:feature", worker: "c", deadline: "2024-01-01T04:30:00+02:00" }; // = 02:30Z
+  for (const order of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+    assertEquals(latestLeasedJob(order, ["senior:feature"])?.worker, "b", JSON.stringify(order.map((j) => j.worker)));
+  }
+});
+
+test("latestLeasedJob: a queued job or a foreign type never wins; an undated lease ranks below a dated one", () => {
+  const queued = { type: "senior:feature", worker: "", deadline: "2099-01-01T00:00:00Z" };
+  const foreign = { type: "pr.slice-branch", worker: "w", deadline: "2099-01-01T00:00:00Z" };
+  const undated = { type: "senior:feature", worker: "undated" };
+  const dated = { type: "senior:feature", worker: "dated", deadline: "2024-01-01T00:00:00Z" };
+  assertEquals(latestLeasedJob([queued, foreign, undated, dated], ["senior:feature"])?.worker, "dated");
+  assertEquals(latestLeasedJob([dated, undated, foreign, queued], ["senior:feature"])?.worker, "dated");
+  assertEquals(latestLeasedJob([undated, queued], ["senior:feature"])?.worker, "undated");
+  assertEquals(latestLeasedJob([queued, foreign], ["senior:feature"]), undefined);
+});
+
+function featureLeaseFixture(run: Record<string, unknown>) {
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  return {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+}
+
+test("pollFeatureJobActivation: the latest-deadline lease across root + child instances wins (issue #1071 review)", async () => {
+  for (const [rootDl, cellDl, want] of [["2024-01-01T05:00:00Z", "2024-01-01T02:00:00Z", "root-agent"], ["2024-01-01T01:00:00Z", "2024-01-01T02:00:00Z", "cell-agent"]] as const) {
+    const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null, lease_until: null, updated_at: "t0" };
+    const data = featureLeaseFixture(run);
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = featureActivationFetch(
+      { "F-1": ["CELL-1"] },
+      {
+        "F-1": [{ type: "senior:feature", worker: "root-agent", deadline: rootDl, state: "CREATED" }],
+        "CELL-1": [{ type: "senior:feature", worker: "cell-agent", deadline: cellDl, state: "CREATED" }],
+      },
+    ) as typeof fetch;
+    try {
+      await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+    assertEquals(run.active_worker, want);
+  }
+});
+
+test("pollFeatureJobActivation: a failing job search (non-ok or throw) keeps the last-known lease (issue #1071 review)", async () => {
+  for (const mode of ["status", "throw"] as const) {
+    const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl", lease_until: "2024-01-01T02:00:00Z", updated_at: "t0" };
+    const data = featureLeaseFixture(run);
+    const inner = featureActivationFetch({ "F-1": ["CELL-1"] }, { "F-1": [] });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.endsWith("/jobs/search") && JSON.parse(String(init?.body)).filter.processInstanceKey === "CELL-1") {
+        if (mode === "throw") throw new Error("ECONNRESET");
+        return new Response("boom", { status: 503 });
+      }
+      return inner(url, init);
+    }) as typeof fetch;
+    const prevErr = console.error;
+    console.error = () => {};
+    try {
+      await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+      console.error = prevErr;
+    }
+    assertEquals(run.active_worker, "agent-impl", mode);
+    assertEquals(run.lease_until, "2024-01-01T02:00:00Z", mode);
+  }
+});
+
+test("pollFeatureJobActivation: a complete walk with no leased job clears the lease (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl", lease_until: "2024-01-01T02:00:00Z", updated_at: "t0" };
+  const data = featureLeaseFixture(run);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = featureActivationFetch({ "F-1": ["CELL-1"] }, { "CELL-1": [{ type: "senior:feature", state: "CREATED" }] }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, null);
+  assertEquals(run.lease_until, null);
 });

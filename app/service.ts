@@ -4565,15 +4565,7 @@ export async function pollJobActivationImpl(
       // the latest deadline if several are open (there is normally at most one). Re-filter on the
       // job type defensively in case the wire `$in` filter is ignored, so a non-agent job (e.g. an
       // internal `pr.*` worker) can never masquerade as a leasing convergence agent.
-      const activated = (body.items ?? [])
-        .filter(
-          (j) =>
-            typeof j.worker === "string" &&
-            j.worker.length > 0 &&
-            agentJobTypes.includes(j.type ?? ""),
-        )
-        .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""))
-        .pop();
+      const activated = latestLeasedJob(body.items ?? [], agentJobTypes);
       if (activated) {
         worker = activated.worker ?? null;
         leaseUntil = activated.deadline ?? null;
@@ -4591,6 +4583,27 @@ export async function pollJobActivationImpl(
       });
     }
   }
+}
+
+/** Lease precedence — the ONE rule both job-activation passes share (issue #1071 review): among open
+ * jobs of an allowed type that carry a leasing `worker`, the one with the LATEST lock `deadline` wins,
+ * compared as instants (`Date.parse`), not strings, so differing ISO precisions/offsets order
+ * correctly. A leased job with an unparseable/absent deadline ranks below any dated one; ties keep the
+ * first-seen job, so the result is independent of nothing but the engine's order on exact ties.
+ * Unleased (queued) jobs and other types never win. */
+export function latestLeasedJob(items: readonly JobSearchItem[], types: readonly string[]): JobSearchItem | undefined {
+  let best: JobSearchItem | undefined;
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const j of items) {
+    if (typeof j.worker !== "string" || j.worker.length === 0 || !types.includes(j.type ?? "")) continue;
+    const parsed = j.deadline ? Date.parse(j.deadline) : Number.NaN;
+    const at = Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+    if (!best || at > bestAt) {
+      best = j;
+      bestAt = at;
+    }
+  }
+  return best;
 }
 
 /** The implement-cell agent job type a feature run's lease is read from (issue #1071). */
@@ -4646,10 +4659,7 @@ export async function pollFeatureJobActivationImpl(
     }
     // An incomplete view can't prove absence — keep last-known and retry next pass.
     if (failed) continue;
-    const activated = items
-      .filter((j) => typeof j.worker === "string" && j.worker.length > 0 && j.type === FEATURE_AGENT_JOB_TYPE)
-      .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""))
-      .pop();
+    const activated = latestLeasedJob(items, [FEATURE_AGENT_JOB_TYPE]);
     // A queued (unleased) job in a partial walk doesn't prove no lease exists in the unvisited
     // hierarchy — only a positively-found lease may overwrite last-known on an incomplete walk.
     if (!walk.complete && !activated) continue;
