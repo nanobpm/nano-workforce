@@ -4577,3 +4577,28 @@ test("#1028 a skipped wait publishes its skip marker so wait/connector consumers
   assert(sub(merged).includes(`nodeSkipped_${closed} = true`), "the downstream wait probe is marked skipped from the upstream wait");
   assert(/target="boundFacts"/.test(sub(conv)) && sub(conv).includes(`nodeSkipped_${closed} = true`), "the connector's bound fact is marked skipped");
 });
+
+// PR #1302 review (thread r4943728772): a skipped agent must still populate a required emit its outgoing
+// guards route on — an exhaustive `approved == true`/`== false` split with no default would otherwise
+// strand the run at the exclusive gateway on `approved: null`.
+test("#1028 a skipped agent is not exempted from a required emit that drives its outgoing guards", async () => {
+  const r = await compileOk({
+    name: "skip-guard",
+    nodes: [
+      { id: "decide", kind: "agent", agent: { jobType: "senior:feature", prompt: "Decide." }, emits: [{ name: "approved", type: "boolean" }, { name: "note", type: "string" }] },
+      { id: "yes", kind: "connector", connector: { target: "nano-workforce:converge", payload: { a: "decide.approved", n: "decide.note" } } },
+      { id: "no", kind: "connector", connector: { target: "nano-workforce:converge", payload: { a: "decide.approved" } } },
+    ],
+    edges: [
+      { from: "decide.approved", to: "yes", when: "decide.approved", equals: true },
+      { from: "decide.approved", to: "no", when: "decide.approved", equals: false },
+      { from: "decide.note", to: "yes", when: "decide.approved", equals: true },
+    ],
+  });
+  const m = r.bpmn.match(/<zeebe:output source='([^']*is defined\(approved\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate is rendered");
+  const cond = (m[1] ?? "").replaceAll("&quot;", '"');
+  assert(!cond.includes('status = "skipped") or (is defined(approved)'), "the routing fact is not skip-exempt");
+  assert(cond.includes("(is defined(approved) and approved != null)"), "the routing fact must be non-null");
+  assert(cond.includes('status = "skipped") or (is defined(note)'), "a non-routing required emit stays skip-exempt");
+});
