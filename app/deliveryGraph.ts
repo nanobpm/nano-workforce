@@ -3512,7 +3512,9 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
     const facts = bound.get(connectorId) ?? [];
     const selected = resolveConvergePr(payloadPr, facts);
     const hit = facts.find((b) => b.value === selected);
-    if (hit && isRecord(hit.value) && hit.value.conditional !== true) enrolledDownstream.add(hit.from);
+    // Only the agent's CANONICAL `pr` fact is the PR it opened; an alternate PR-valued fact (e.g.
+    // `impl.otherPr`) enrolls some other PR and leaves the agent's own unmanaged (fail closed).
+    if (hit && hit.name === "pr" && isRecord(hit.value) && hit.value.conditional !== true) enrolledDownstream.add(hit.from);
   }
   const errors: DeliveryGraphError[] = [];
   nodes.forEach((node, i) => {

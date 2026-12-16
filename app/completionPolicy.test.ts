@@ -87,6 +87,11 @@ describe("completion policy — authoring-time gate (#553)", () => {
     // An explicit ref selecting the unconditional producer exempts it; the conditional one stays flagged.
     assert.deepEqual(ids({ name: "mixr", nodes: [agent("a"), gb, conn({ pr: "a.pr" })], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land", when: "b.drive", equals: true }] }), ["nodes[1].agent"]);
     assert.deepEqual(ids({ name: "ref", nodes: [agent("a"), agent("b"), conn({ pr: "b.pr" })], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land" }] }), ["nodes[0].agent"]);
+    // An alternate PR-valued fact (not the canonical `pr`) enrolls some OTHER PR: not exempt,
+    // whether auto-bound as the sole fact or explicitly referenced.
+    const alt = { ...agent("a"), emits: [{ name: "pr", type: "pr" }, { name: "otherPr", type: "pr" }] };
+    assert.deepEqual(ids({ name: "alt", nodes: [alt, conn()], edges: [{ from: "a.otherPr", to: "land" }] }), ["nodes[0].agent"]);
+    assert.deepEqual(ids({ name: "altr", nodes: [alt, conn({ pr: "a.otherPr" })], edges: [{ from: "a.otherPr", to: "land" }] }), ["nodes[0].agent"]);
   });
 
   test("land combined with merge / converge is rejected; an unknown land value is rejected", () => {
