@@ -46,6 +46,9 @@ export interface CapacityJob {
   readonly worker: string | null;
   /** When the job was first seen (ISO), used for the oldest queued age. */
   readonly firstSeenAt: string | null;
+  /** True when the caller (the poller) already classified this job as an agent job — e.g. a compiled
+   * delivery-graph agent type without the `<rank>:<task>` spelling (such as `researcher`). */
+  readonly agent?: boolean;
 }
 
 /** One connected worker as the presence + claim registries report it. */
@@ -79,7 +82,7 @@ export interface CapacityState {
 
 /** Pure: derive the per-type and per-host capacity state. `baseTypes` are always included (so idle
  * capacity is tracked even when a type has no open jobs); job types that are not agent types are
- * dropped. */
+ * dropped unless the caller marked the job `agent: true`. */
 export function deriveCapacityState(
   jobs: readonly CapacityJob[],
   workers: readonly CapacityWorker[],
@@ -92,7 +95,7 @@ export function deriveCapacityState(
   const serves = opts.serves ?? (() => true);
   const live = workers.filter((w) => w.live);
   const types = new Set<string>((opts.baseTypes ?? []).filter(isAgentJobType));
-  for (const j of jobs) if (isAgentJobType(j.type)) types.add(j.type);
+  for (const j of jobs) if (j.agent === true || isAgentJobType(j.type)) types.add(j.type);
   const out: TypeState[] = [];
   for (const jobType of [...types].sort()) {
     const mine = jobs.filter((j) => j.type === jobType);

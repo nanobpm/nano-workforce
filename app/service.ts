@@ -4073,7 +4073,7 @@ export async function pollAgentActivationsImpl(
           await recordAgentJobAttempt(data, { processInstanceKey: pik, jobType: j.type ?? "", worker, jobKey, now: stamp });
         }
         const attempt = jobKey ? await agentJobAttempts(data).get(jobKey) : undefined;
-        seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null });
+        seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null, agent: true });
       } catch (err) {
         console.error(`[poller] agent-activation upsert ${pik}:${key}: ${err}`);
         observationFailed = true; // this job is missing from `seen`: the sweep is no longer a full picture

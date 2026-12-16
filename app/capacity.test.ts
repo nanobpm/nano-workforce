@@ -263,3 +263,19 @@ test("rollup defers (no throw, nothing written) while another async transaction 
   assertEquals(again.deferred, false);
   assert(count(db, "capacity_hourly") > 0, "the deferred hour rolls on the next pass");
 });
+
+test("deriveCapacityState keeps a colonless job the poller classified as agent (compiled type, #1263 review)", () => {
+  const s = deriveCapacityState(
+    [
+      { type: "researcher", worker: null, firstSeenAt: null, agent: true },
+      { type: "researcher", worker: "w1", firstSeenAt: null, agent: true },
+      { type: "pr.readiness-probe", worker: null, firstSeenAt: null },
+    ],
+    [],
+    { now: 0 },
+  );
+  assertEquals(
+    s.types.map((t) => [t.jobType, t.queued, t.running]),
+    [["researcher", 1, 1]],
+  );
+});
