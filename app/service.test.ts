@@ -96,6 +96,19 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      // Legacy merge-intent hydration (issue #1125): a NULL `merge_requested` row adopted by submitPr is
+      // hydrated from the engine's merge-policy vars, compare-and-set on the same owner.
+      if (/^UPDATE "pull_requests" SET "merge_requested" = \?, "merge_human_approval" = COALESCE\("merge_human_approval", \?\) WHERE "pr_key" = \? AND "process_key" = \? AND "merge_requested" IS NULL$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.pull_requests?.rows ?? []) {
+          if (r.pr_key === params[2] && r.process_key === params[3] && r.merge_requested == null) {
+            r.merge_requested = params[0];
+            r.merge_human_approval = r.merge_human_approval ?? params[1];
+            changed++;
+          }
+        }
+        return { changed };
+      }
       // Adoption merge-policy narrowing (issue #1007 review, F2): a review-only caller adopting a live
       // auto-merging loop stamps merge_requested = 0 (compare-and-set on the same owner, pre-finalize).
       if (/^UPDATE "pull_requests" SET "merge_requested" = 0 WHERE "pr_key" = \? AND "process_key" = \? AND "converged_at" IS NULL$/.test(sql)) {
@@ -1353,6 +1366,57 @@ test("submitPr adopting a live review-only loop does NOT widen it to auto-merge 
     assertEquals((stores.pull_requests.rows[0] as any).merge_requested, 0, "the durable projection stays review-only");
   });
 });
+
+// Issue #1125: a LEGACY live row (`merge_requested` NULL) resolves its merge intent through the same
+// engine reader `/status` uses, so the adoption report's before/after autoMerge agrees with `/status`
+// (not "unknown"), and the row is hydrated from the engine vars.
+for (const [label, engineVars, expected] of [
+  ["autoMerge var", { autoMerge: "false", humanApproval: "false" }, false],
+  ["convergeOnly alias", { convergeOnly: "true", humanApproval: "false" }, false],
+  ["autoMerge true", { autoMerge: "true", humanApproval: "false" }, true],
+] as const) {
+  test(`submitPr adopting a legacy live loop reports + hydrates the engine merge intent (${label}, #1125)`, async () => {
+    await withGithubOff(async () => {
+      const PR_KEY = "owner/repo#92";
+      const live = {
+        pr_key: PR_KEY, repo: "owner/repo", number: 92, status: "converging", process_key: "PI-legacy",
+        root_request_key: "owner/repo#1", merge_requested: null, converged_at: null,
+      };
+      const stores: Record<string, { rows: unknown[]; key: string }> = {
+        pull_requests: { rows: [live], key: "pr_key" },
+        escalations: { rows: [], key: "id" },
+        pr_dependencies: { rows: [], key: "pr_key" },
+      };
+      const data = {
+        table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+        open: () => memOpen(stores as any),
+      } as any;
+      const vars: Record<string, string> = engineVars;
+      const engine = {
+        createInstance: () => Promise.reject(new Error("a live PR is adopted, never re-created")),
+        searchProcessInstances: () =>
+          Promise.resolve([{ processInstanceKey: "PI-legacy", state: "ACTIVE", processDefinitionId: "convergence-loop" }]),
+        searchVariables: ({ name }: { name: string }) =>
+          Promise.resolve(
+            name in vars ? [{ name, processInstanceKey: "PI-legacy", scopeKey: "PI-legacy", value: vars[name] }] : [],
+          ),
+        setVariables: () => Promise.resolve({}),
+      } as any;
+
+      // A caller whose intent matches the engine's (so no narrowing/widening muddies the report).
+      const res: any = await submitPr(
+        data, engine,
+        { repo: "owner/repo", number: 92, url: "https://github.com/owner/repo/pull/92", prKey: PR_KEY },
+        [], 20, !expected, "owner/repo#1",
+      );
+
+      assertEquals(res.alreadyRunning, true);
+      assertEquals(res.adoption.before.autoMerge, expected, "before reports the engine intent, not unknown");
+      assertEquals(res.adoption.after.autoMerge, expected, "after reports the engine intent, not unknown");
+      assertEquals((stores.pull_requests.rows[0] as any).merge_requested, expected ? 1 : 0, "the legacy row is hydrated");
+    });
+  });
+}
 
 // Round-3 hardening (issue #1007 review): adoption must never CLEAR a dependency another channel
 // recorded — a `Depends-on:` PR-body line or a `pr.record-dependency` edge survives a caller whose
