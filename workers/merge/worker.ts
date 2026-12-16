@@ -58,7 +58,7 @@ import {
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
+import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
@@ -857,26 +857,36 @@ export function makeHandler(deps: {
       // Re-check the hold AFTER the awaited reservation write, immediately before the external call
       // (PR #1314 review): an operator withdrawal landing while the insert was pending must still win.
       // The reservation is ALWAYS released in `finally` (a refusal, a throw, any non-queued answer)
-      // unless the attempt ended queued or uncertain; a crashed holder is bounded by the lease
+      // unless the attempt ended queued, uncertain or threw mid-call; a crashed holder is bounded by the lease
       // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts).
       let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean } | undefined;
+      // Whether the external call was issued: a THROW from `mergePr` (a reset/timeout after GitHub
+      // accepted the request) is as uncertain as an `uncertain` answer, so it must keep the entry.
+      let attempted = false;
       try {
         const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
-        res =
-          holdAfterReserve !== null
-            ? { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false }
-            : await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+        if (holdAfterReserve !== null) {
+          res = { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false };
+        } else {
+          attempted = true;
+          res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+        }
       } finally {
-        const keep = res?.outcome === "queued" || res?.uncertain === true;
-        if (reservationId !== null && !keep) {
-          // Explicit release: for `merged` we must NOT rely on recordMergedOnce's fresh row to clear it
-          // (a no-op when a `merged` row already exists), which would leave this reservation outstanding.
+        if (reservationId !== null) {
+          const keep = !res ? attempted : res.outcome === "queued" || res.uncertain === true;
+          // A KEPT reservation is rewritten to the non-expiring marker so the lease only reclaims a
+          // crashed holder's untouched row — never a possibly-armed attempt (PR #1314 review).
+          // A released one is closed explicitly: for `merged` we must NOT rely on recordMergedOnce's
+          // fresh row to clear it (a no-op when a `merged` row already exists).
+          const why = res ? `${res.outcome}: ${res.detail}` : "attempt threw";
           await app.data
             .table("merges", "id")
-            .update(Number(reservationId), {
-              outcome: "enqueue-abandoned",
-              detail: `${NATIVE_RESERVATION_PREFIX} released: ${res ? `${res.outcome}: ${res.detail}` : "attempt threw"}`,
-            });
+            .update(
+              Number(reservationId),
+              keep
+                ? { detail: `${NATIVE_RESERVATION_KEPT_PREFIX} ${why}` }
+                : { outcome: "enqueue-abandoned", detail: `${NATIVE_RESERVATION_PREFIX} released: ${why}` },
+            );
         }
       }
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than

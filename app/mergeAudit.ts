@@ -84,6 +84,11 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
 /** Detail prefix of the merge worker's write-ahead reservation row for a NATIVE merge attempt. */
 export const NATIVE_RESERVATION_PREFIX = "native merge attempt";
 
+/** Detail prefix a KEPT native reservation is rewritten to (queued / uncertain / threw mid-call):
+ * deliberately NOT matching {@link NATIVE_RESERVATION_PREFIX}, so the lease never reclaims it — a
+ * possibly-armed auto-merge stays outstanding until confirmed withdrawal or landing. */
+export const NATIVE_RESERVATION_KEPT_PREFIX = "native merge kept";
+
 /** Lease on a native merge reservation (PR #1314 review). The worker releases it in a `finally`;
  * this bounds the crash case: a holder that died between the write-ahead insert and its release
  * must not keep the entry outstanding (blocking dependent runs) forever on a repo with no native

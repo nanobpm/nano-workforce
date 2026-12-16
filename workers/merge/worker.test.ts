@@ -1613,6 +1613,29 @@ test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5
   );
   // GitHub may have armed auto-merge before the 5xx: the withdrawal pass must still see the entry.
   assertEquals(outstandingQueueEntry(stores.merges) !== null, true);
+  // ...and the lease must NOT reclaim a kept (possibly-armed) reservation after its TTL.
+  const { NATIVE_RESERVATION_TTL_MS } = await import("../../app/mergeAudit.ts");
+  assertEquals(outstandingQueueEntry(stores.merges, Date.now() + 10 * NATIVE_RESERVATION_TTL_MS) !== null, true);
+});
+
+test("pr.merge keeps the native reservation outstanding when the merge call THROWS (PR #1314 review)", async () => {
+  const { outstandingQueueEntry, NATIVE_RESERVATION_TTL_MS } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) throw new Error("ECONNRESET after accept");
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      try {
+        await reviewedHandler({ variables: { prKey: "acme/widgets#15", repo: "acme/widgets", prNumber: 15 } } as any, app);
+      } catch {
+        // a propagated throw is fine; the reservation outcome is what matters
+      }
+    },
+  );
+  assertEquals(outstandingQueueEntry(stores.merges, Date.now() + 10 * NATIVE_RESERVATION_TTL_MS) !== null, true);
 });
 
 // PR #1314 review (human): a reservation must always be released — a hold that lands while the
