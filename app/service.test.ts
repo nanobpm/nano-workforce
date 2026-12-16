@@ -102,10 +102,11 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
-      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) = lower\(\?\)$/.test(sql)) {
+      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) IN \(\?(, \?)*\)$/.test(sql)) {
         const store = stores.unmanaged_prs;
         const before = store?.rows.length ?? 0;
-        if (store) store.rows = store.rows.filter((r) => String(r.pr_key).toLowerCase() !== String(params[0]).toLowerCase());
+        const drop = new Set(params.map((p: unknown) => String(p).toLowerCase()));
+        if (store) store.rows = store.rows.filter((r) => !drop.has(String(r.pr_key).toLowerCase()));
         return { changed: before - (store?.rows.length ?? 0) };
       }
       throw new Error(`unexpected exec sql: ${sql}`);
