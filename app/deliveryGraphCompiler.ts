@@ -174,11 +174,14 @@ export function skipExemptEmits(
   const exempt = new Set<string>();
   if (producer.kind !== "agent") return exempt;
   const blocked = new Set<string>();
+  // Memoised per call (PR #1302 review r4949120463): a shared downstream node is evaluated once, so a
+  // reconverging graph stays linear. The producer is pre-marked `false` so a path back to it fails closed.
+  const memo = new Map<string, boolean>([[producer.id, false]]);
   // The lowered converge/merge enrollment has no edge but is a skip-aware converge consumer of `pr`.
   if (producer.agent !== undefined && agentEnrollmentTarget(producer.agent) !== null) exempt.add("pr");
   for (const e of edges) {
     if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
-    if (skipAwareConsumer(e.to, nodes, edges, new Set([producer.id]))) exempt.add(e.fromFact);
+    if (skipAwareConsumer(e.to, nodes, edges, memo)) exempt.add(e.fromFact);
     else blocked.add(e.fromFact);
   }
   for (const f of blocked) exempt.delete(f);
@@ -186,23 +189,26 @@ export function skipExemptEmits(
 }
 
 /** Whether `id` completes as a skip no-op WITHOUT handing a null required fact to a skip-blind node.
- * A converge connector is a sink for the skip. A `wait` is skip-aware but, when skipped, publishes
- * null for each of its own emits — so it is aware only if EVERY fact-qualified consumer of the wait's
- * emits is (transitively) skip-aware too (PR #1302 review r4948720822). Fails closed on unknown kinds
- * and on a cycle. */
+ * A converge connector or a `wait` is skip-aware itself but, when skipped, publishes null for each of
+ * its own emits — so it is aware only if EVERY fact-qualified consumer of its emits is (transitively)
+ * skip-aware too (PR #1302 reviews r4948720822, r4949120311). Results are memoised in `memo`; a node
+ * still being evaluated is pre-marked `false`, so a cycle fails closed. Unknown kinds fail closed. */
 function skipAwareConsumer(
   id: string,
   nodes: readonly DeliveryNode[],
   edges: readonly { fromNode: string; fromFact?: string | undefined; to: string }[],
-  seen: Set<string>,
+  memo: Map<string, boolean>,
 ): boolean {
-  if (seen.has(id)) return false;
+  const cached = memo.get(id);
+  if (cached !== undefined) return cached;
+  memo.set(id, false);
   const consumer = nodes.find((n) => n.id === id);
-  if (consumer === undefined) return false;
-  if (consumer.kind === "connector") return isConvergeTarget(consumer.connector.target.trim());
-  if (consumer.kind !== "wait") return false;
-  const next = new Set(seen).add(id);
-  return edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareConsumer(e.to, nodes, edges, next));
+  let aware = false;
+  if (consumer?.kind === "connector") aware = isConvergeTarget(consumer.connector.target.trim());
+  else if (consumer?.kind === "wait") aware = true;
+  if (aware) aware = edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareConsumer(e.to, nodes, edges, memo));
+  memo.set(id, aware);
+  return aware;
 }
 
 export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boolean }): string | null {

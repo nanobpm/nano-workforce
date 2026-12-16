@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -4719,4 +4719,51 @@ test("#1028 a wait feeding a skip-unaware consumer does not grant the skip exemp
   assert(!slack.includes('status = "skipped") or (is defined(issue)'), "wait → slack keeps the non-null gate");
   const conv = gateFor((await compileOk(graph("converge-merge"))).bpmn);
   assert(conv.includes('status = "skipped") or (is defined(issue)'), "wait → converge takes the skip");
+});
+
+// PR #1302 review (threads r4949120311, r4949120463): a converge connector can declare emits, which a
+// skipped connector publishes as null — so it is skip-aware only when its own consumers are too; and the
+// transitive check is memoised so a reconverging graph compiles in linear, not exponential, time.
+test("#1028 an emitting converge connector feeding a skip-unaware consumer does not grant the skip exemption", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (sinkTarget: string) => ({
+    name: `cvg-chain-${sinkTarget}`,
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "c", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "sink", kind: "connector", connector: { target: sinkTarget, payload: { pr: "c.pr" } } },
+    ],
+    edges: [
+      { from: "a.pr", to: "c" },
+      { from: "c.pr", to: "sink" },
+    ],
+  });
+  const slack = gateFor((await compileOk(graph("slack"))).bpmn);
+  assert(!slack.includes('status = "skipped") or (is defined(pr)'), "converge → slack keeps the non-null gate");
+  const conv = gateFor((await compileOk(graph("converge"))).bpmn);
+  assert(conv.includes('status = "skipped") or (is defined(pr)'), "converge → converge takes the skip");
+});
+
+test("#1028 the skip-aware traversal is memoised across reconverging waits", () => {
+  // 40 diamond layers: 2^40 paths unmemoised (never finishes), ~80 node visits memoised.
+  const layers = 40;
+  const nodes: Parameters<typeof skipExemptEmits>[1][number][] = [];
+  const edges: { fromNode: string; fromFact: string; to: string }[] = [];
+  let prev = ["a"];
+  for (let i = 0; i < layers; i++) {
+    const layer = [`l${i}x`, `l${i}y`];
+    for (const id of layer) {
+      nodes.push({ id, kind: "wait", wait: { kind: "issue", target: `${prev[0]}.issue`, match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "issue", type: "url" }] });
+      for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: id });
+    }
+    prev = layer;
+  }
+  nodes.push({ id: "sink", kind: "connector", connector: { target: "converge", payload: {} } });
+  for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: "sink" });
+  const exempt = skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, edges);
+  assert(exempt.has("issue"), "an all-skip-aware reconverging chain is exempt");
 });
