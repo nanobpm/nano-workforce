@@ -4767,3 +4767,26 @@ test("#1028 the skip-aware traversal is memoised across reconverging waits", () 
   const exempt = skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, edges);
   assert(exempt.has("issue"), "an all-skip-aware reconverging chain is exempt");
 });
+
+// PR #1302 review r4949884875: a skipped wait/converge connector publishes null for its emits, so a
+// guarded split on them with no default would strand at the gateway — no skip exemption upstream.
+test("#1028 a wait or converge connector with guards but no default does not grant the skip exemption", () => {
+  for (const mid of [
+    { id: "m", kind: "wait", wait: { kind: "issue", target: "a.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "approved", type: "boolean" }] },
+    { id: "m", kind: "connector", connector: { target: "converge", payload: { pr: "a.issue" } }, emits: [{ name: "approved", type: "boolean" }] },
+  ] as Parameters<typeof skipExemptEmits>[1][number][]) {
+    const nodes: Parameters<typeof skipExemptEmits>[1][number][] = [
+      mid,
+      { id: "t", kind: "connector", connector: { target: "converge", payload: {} } },
+      { id: "f", kind: "connector", connector: { target: "converge", payload: {} } },
+    ];
+    const guarded = [
+      { fromNode: "a", fromFact: "issue", to: "m" },
+      { fromNode: "m", to: "t", when: "m.approved == true" },
+      { fromNode: "m", to: "f", when: "m.approved == false" },
+    ];
+    assert(!skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, guarded).has("issue"), `${mid.kind}: guarded split without default keeps the gate`);
+    const withDefault = [guarded[0], guarded[1], { fromNode: "m", to: "f", default: true }];
+    assert(skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, withDefault).has("issue"), `${mid.kind}: a default branch keeps the skip exemption`);
+  }
+});

@@ -169,7 +169,7 @@ export function requiredEmitsByNodeId(
 export function skipExemptEmits(
   producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
   nodes: readonly DeliveryNode[],
-  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string }[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
 ): Set<string> {
   const exempt = new Set<string>();
   if (producer.kind !== "agent") return exempt;
@@ -196,7 +196,7 @@ export function skipExemptEmits(
 function skipAwareConsumer(
   id: string,
   nodes: readonly DeliveryNode[],
-  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string }[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
   memo: Map<string, boolean>,
 ): boolean {
   const cached = memo.get(id);
@@ -206,9 +206,20 @@ function skipAwareConsumer(
   let aware = false;
   if (consumer?.kind === "connector") aware = isConvergeTarget(consumer.connector.target.trim());
   else if (consumer?.kind === "wait") aware = true;
+  // A skipped wait/connector publishes null for its emits, so a guarded split on them with no default
+  // would strand at the gateway (PR #1302 review r4949884875): such a node is not skip-aware.
+  if (aware) aware = !hasGuardsWithoutDefault(id, edges);
   if (aware) aware = edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareConsumer(e.to, nodes, edges, memo));
   memo.set(id, aware);
   return aware;
+}
+
+function hasGuardsWithoutDefault(
+  id: string,
+  edges: readonly { fromNode: string; when?: string | undefined; default?: boolean | undefined }[],
+): boolean {
+  const out = edges.filter((e) => e.fromNode === id);
+  return !out.some((e) => e.default === true) && out.some((e) => e.when !== undefined);
 }
 
 export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boolean }): string | null {
