@@ -191,3 +191,66 @@ test("revival: a native child of a tracked instance is owned; an unrelated hiera
   assert.deepEqual(await pollGithubTransientIncidents(full, later(5), () => 0.5, OWN), ["c1"]);
   assert.deepEqual(calls, ["retries cj=1", "resolve c1"]);
 });
+
+test("revival: a full global incident page still finds an owned NATIVE-CHILD incident behind it (#1260)", async () => {
+  // More than one page of unrelated incidents sits ahead of the owned child's incident.
+  const filler = Array.from({ length: 250 }, (_, n) => inc({ incidentKey: `f${n}`, jobKey: `fj${n}`, processInstanceKey: `fp${n}`, errorMessage: "boom: unrelated" }));
+  const child = inc({ incidentKey: "c1", jobKey: "cj", processInstanceKey: "child" });
+  const calls: string[] = [];
+  const engine = {
+    searchIncidents: async (f?: { processInstanceKey?: string }) => {
+      if (f?.processInstanceKey === "child") return [child];
+      if (f?.processInstanceKey) return [];
+      return filler.slice(0, 100); // one capped server page; the child's incident is not on it
+    },
+    searchProcessInstances: async (f?: { processInstanceKeys?: string[]; rootProcessInstanceKey?: string; parentProcessInstanceKey?: string }) => {
+      const childSnap = { processInstanceKey: "child", state: "ACTIVE" as const, parentProcessInstanceKey: "p1", rootProcessInstanceKey: "p1" };
+      if (f?.rootProcessInstanceKey === "p1" || f?.parentProcessInstanceKey === "p1") return [childSnap];
+      if (f?.processInstanceKeys?.includes("child")) return [childSnap];
+      return [];
+    },
+    updateJobRetries: async (i: { jobKey: string }) => {
+      calls.push(`retries ${i.jobKey}`);
+    },
+    resolveIncident: async (i: { incidentKey: string }) => {
+      calls.push(`resolve ${i.incidentKey}`);
+    },
+  };
+  await pollGithubTransientIncidents(engine, t0, () => 0.5, OWN);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5, OWN), ["c1"]);
+  assert.deepEqual(calls, ["retries cj", "resolve c1"]);
+});
+
+test("revival: descendant discovery walks past a full root-filter page of process instances (#1260)", async () => {
+  // p1 -> m1, m2; each has 60 active children: 122 descendants, more than one capped page.
+  const filler = Array.from({ length: 100 }, (_, n) => inc({ incidentKey: `f${n}`, jobKey: `fj${n}`, processInstanceKey: `fp${n}`, errorMessage: "boom: unrelated" }));
+  const snap = (k: string, parent: string) => ({ processInstanceKey: k, state: "ACTIVE" as const, parentProcessInstanceKey: parent, rootProcessInstanceKey: "p1" });
+  const mids = [snap("m1", "p1"), snap("m2", "p1")];
+  const leaves = (m: string) => Array.from({ length: 60 }, (_, n) => snap(`${m}-c${n}`, m));
+  const all = [...mids, ...leaves("m1"), ...leaves("m2")];
+  const target = "m2-c59"; // past the first 100 of the root-filter read
+  const child = inc({ incidentKey: "c1", jobKey: "cj", processInstanceKey: target });
+  const calls: string[] = [];
+  const engine = {
+    searchIncidents: async (f?: { processInstanceKey?: string }) => {
+      if (f?.processInstanceKey === target) return [child];
+      if (f?.processInstanceKey) return [];
+      return filler;
+    },
+    searchProcessInstances: async (f?: { processInstanceKeys?: string[]; rootProcessInstanceKey?: string; parentProcessInstanceKey?: string }) => {
+      if (f?.rootProcessInstanceKey === "p1") return all.slice(0, 100);
+      if (f?.parentProcessInstanceKey) return all.filter((s) => s.parentProcessInstanceKey === f.parentProcessInstanceKey).slice(0, 100);
+      if (f?.processInstanceKeys) return all.filter((s) => f.processInstanceKeys?.includes(s.processInstanceKey));
+      return [];
+    },
+    updateJobRetries: async (i: { jobKey: string }) => {
+      calls.push(`retries ${i.jobKey}`);
+    },
+    resolveIncident: async (i: { incidentKey: string }) => {
+      calls.push(`resolve ${i.incidentKey}`);
+    },
+  };
+  await pollGithubTransientIncidents(engine, t0, () => 0.5, OWN);
+  assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5, OWN), ["c1"]);
+  assert.deepEqual(calls, ["retries cj", "resolve c1"]);
+});
