@@ -1342,3 +1342,71 @@ test("#878 deploy+route: a multi-emit wait escalation Continue re-arms (fresh bo
     await engine.close();
   }
 });
+
+// Issue #1201: a compiled agent cell that hands its `pr` onward reconciles the PR from the
+// supervisor-pushed branch BEFORE the producer gate. The sandboxed agent cannot push, so it reports
+// `opened` with `pr: null`; the `pr.reconcile-delivery-pr` step adopts/opens the PR and the gate
+// re-evaluates over the reconciled result — the cell proceeds instead of escalating.
+const PR_HANDOFF_GRAPH: DeliveryGraph = {
+  name: "pr handoff",
+  nodes: [
+    { id: "open", kind: "agent", agent: { jobType: "senior:feature" }, emits: [{ name: "pr", type: "pr" }] },
+    { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open.pr" }, dedupeKey: "land-1" } },
+  ],
+  edges: [{ from: "open.pr", to: "land" }],
+};
+
+async function runPrHandoff(reconciledPr: string | null): Promise<{ state: string; openTasks: number; reconcileVars: Record<string, unknown>[]; connectorVars: Record<string, unknown>[] }> {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const reconcileVars: Record<string, unknown>[] = [];
+    const connectorVars: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async () => ({ status: "opened", pr: null, summary: "built it; could not push" }));
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      reconcileVars.push({ ...job.variables });
+      return reconciledPr === null
+        ? { pr: null, status: "opened", question: null }
+        : { pr: reconciledPr, status: "opened", question: null };
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorVars.push({ ...job.variables });
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    let state = "?";
+    let openTasks = 0;
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      await engine.drain();
+      const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+      state = pi?.state ?? "?";
+      if (state === "COMPLETED" || state === "TERMINATED") break;
+      openTasks = (await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length;
+      if (openTasks > 0) break;
+    }
+    return { state, openTasks, reconcileVars, connectorVars };
+  } finally {
+    await engine.close();
+  }
+}
+
+test("issue #1201: a pr-less agent completion reconciles its PR after the supervisor push and proceeds — no producer-contract escalation", async () => {
+  const r = await runPrHandoff("owner/repo#7");
+  assertEquals(r.openTasks, 0, "the cell must not escalate once the PR is reconciled");
+  assertEquals(r.state, "COMPLETED", "the run completes through the reconciled PR");
+  assertEquals(r.reconcileVars.length, 1, "the reconcile step runs exactly once");
+  const v = r.reconcileVars[0];
+  assertEquals(v.prReconcileRepo, "owner/repo", "the runner resolves the cell's effective repo");
+  assertEquals(v.prReconcileBase, "main", "the runner resolves the cell's effective base");
+  assert(typeof v.prReconcileBranch === "string" && v.prReconcileBranch.startsWith("feat/open-"), `the runner resolves the run-scoped feat/<node.id> branch, got ${String(v.prReconcileBranch)}`);
+  assertEquals(v.prReconcileNode, "open");
+  assert(r.connectorVars.length === 1, "the downstream consumer runs");
+  assert(JSON.stringify(r.connectorVars[0]).includes("owner/repo#7"), `the consumer binds the reconciled PR, got ${JSON.stringify(r.connectorVars[0])}`);
+});
+
+test("issue #1201: when nothing is reconcilable the producer gate still escalates the pr-less cell", async () => {
+  const r = await runPrHandoff(null);
+  assert(r.openTasks > 0, "an unreconciled pr-less completion parks on its producer-contract escalation");
+  assertEquals(r.connectorVars.length, 0, "the consumer never runs with a null PR");
+});

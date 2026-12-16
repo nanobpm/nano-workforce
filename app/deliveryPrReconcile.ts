@@ -1,0 +1,123 @@
+// Post-push PR create/adopt for a compiled delivery-graph agent cell (issue #1201).
+//
+// A compiled `agent` cell that must hand a PR onward (a `converge`/`merge` completion policy, or a
+// downstream consumer binding its `pr` emit) gates its completion on a non-null `pr`. But the sandboxed
+// agent cannot push its fresh branch (nanobpm/nano-coder#339) — the supervisor pushes AFTER the agent
+// completes — so the agent cannot open the PR itself and returns `pr: null`. Unlike the implement-cell
+// (`pr.reconcile-implement`), the compiled cell had no post-push reconciliation, so it escalated even
+// after a successful supervisor push.
+//
+// This module is that reconciliation, lowered by `deliveryGraphCompiler.ts` as `<el>_prr` between the
+// friction capture and the producer gate. It REUSES the implement-cell reconcile's canonical pieces —
+// the adoptable-PR verdict (`classifyAdoptablePrs`), the open-from-ahead-branch path
+// (`openPrFromAheadBranch`), the claimed-completion and false-auth-escalation predicates — over the
+// cell's run-scoped `feat/<node.id>` branch (which the runner resolves, the same branch the harness cut).
+// Never worse than before: every unknown (lookup failure, ambiguity, missing inputs) passes the agent's
+// result through unchanged, so the producer gate escalates exactly as it did pre-#1201.
+import { isAuthFaultText, isAuthOnlyQuestion } from "./authFaultEscalation.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
+import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
+import type { BranchLookup, ComparisonLookup, OpenPrLookup, PrCreator } from "./featureReconcile.ts";
+import { isClaimedCompletion } from "./implementEscalationReason.ts";
+import { classifyAdoptablePrs, openPrFromAheadBranch } from "./implementReconcile.ts";
+
+export interface DeliveryPrReconcileInput {
+  /** The cell's effective `owner/repo` (runner-resolved; blank on a repoless run). */
+  repo: unknown;
+  /** The cell's effective base branch (runner-resolved). */
+  base: unknown;
+  /** The cell's run-scoped isolation branch `feat/<node.id>[-<runhash>]` (runner-resolved). */
+  branch: unknown;
+  nodeId: unknown;
+  status: unknown;
+  question: unknown;
+  pr: unknown;
+}
+
+export interface DeliveryPrReconcileResult {
+  reconciled: boolean;
+  /** The agent's `pr`, or the adopted/opened `owner/repo#N`. */
+  pr: string | null;
+  /** The agent's `status`, or `opened` when reconciled. */
+  status: string | null;
+  /** The agent's `question`, cleared when reconciled (the delivery answered it). */
+  question: string | null;
+  evidence: string | null;
+  /** A thrown GitHub failure, for the worker to classify (transient → retry the job). */
+  lookupError?: unknown;
+}
+
+export interface DeliveryPrIo {
+  listPrs: OpenPrLookup;
+  branch: BranchLookup;
+  compare: ComparisonLookup;
+  createPr?: PrCreator;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
+
+/** Whether the agent's result is one a post-push reconcile may complete: no PR yet, and EITHER a
+ *  (claimed) completion / blank status, OR an escalation whose only ask is the GitHub auth fault the
+ *  sandbox raises when it cannot push (the pushed branch on GitHub is then the proof of delivery). A
+ *  genuine question or a reported non-completion (`blocked`, `failed`, …) is the agent's own decision. */
+export function shouldReconcileDeliveryPr(status: unknown, question: unknown, pr: unknown): boolean {
+  if (str(pr) !== undefined) return false;
+  if (isAuthFaultText(question) && isAuthOnlyQuestion(question)) return true;
+  if (hasAnswerableQuestion(typeof question === "string" ? question : null)) return false;
+  const s = str(status);
+  return s === undefined || AGENT_TERMINAL_SUCCESS_STATUSES.includes(s) || isClaimedCompletion(s);
+}
+
+export function deliveryPrTitle(nodeId: string): string {
+  return `feat: delivery-graph node ${nodeId}`;
+}
+
+export function deliveryPrBody(nodeId: string, branch: string): string {
+  return [
+    `The delivery-graph agent node \`${nodeId}\` completed without a pull request: the sandboxed agent`,
+    `cannot push its branch, so the supervisor pushed \`${branch}\` after the round and the cell's`,
+    "post-push reconcile opened this PR from it (nanobpm/nano-workforce#1201).",
+  ].join("\n");
+}
+
+export async function reconcileDeliveryPr(
+  input: DeliveryPrReconcileInput,
+  io: DeliveryPrIo,
+  token: string,
+): Promise<DeliveryPrReconcileResult> {
+  const pass: DeliveryPrReconcileResult = {
+    reconciled: false,
+    pr: str(input.pr) ?? null,
+    status: str(input.status) ?? null,
+    question: str(input.question) ?? null,
+    evidence: null,
+  };
+  if (!shouldReconcileDeliveryPr(input.status, input.question, input.pr)) return pass;
+  const repo = str(input.repo);
+  const base = str(input.base);
+  const branch = str(input.branch);
+  const nodeId = str(input.nodeId) ?? "node";
+  if (!repo || !base || !branch) return { ...pass, evidence: "no repository/base/branch resolved for the cell" };
+  const done = (n: number): DeliveryPrReconcileResult => ({ reconciled: true, pr: `${repo}#${n}`, status: "opened", question: null, evidence: null });
+  try {
+    const prs = await io.listPrs(repo, branch, token);
+    // A `null` listing is an unavailable transport, not a confirmed "no PR" — never open a duplicate.
+    if (prs === null) return { ...pass, evidence: "GitHub transport unavailable" };
+    const verdict = classifyAdoptablePrs(prs, base);
+    if (verdict.kind === "one") return done(verdict.pr.number);
+    if (verdict.kind === "ambiguous") {
+      return { ...pass, evidence: `ambiguous: ${verdict.prs.length} open PRs from ${branch} into ${base}` };
+    }
+    const head = await io.branch(repo, branch, token);
+    if (!head) return { ...pass, evidence: `no PR and no pushed branch ${branch}` };
+  } catch (err) {
+    return { ...pass, evidence: `GitHub lookup failed for ${branch}`, lookupError: err };
+  }
+  // The branch is run-scoped (`runScopedBranch`), so it is owned by this cell — no commit-ref proof needed.
+  // Ready (not draft) only when the agent vouched for its work with a terminal-success status.
+  const s = str(input.status);
+  const draft = !(s !== undefined && AGENT_TERMINAL_SUCCESS_STATUSES.includes(s));
+  const outcome = await openPrFromAheadBranch(repo, branch, base, io, token, deliveryPrTitle(nodeId), deliveryPrBody(nodeId, branch), undefined, draft);
+  if (outcome.kind === "created") return done(outcome.number);
+  return { ...pass, evidence: outcome.kind === "notAhead" ? `${branch} is not ahead of ${base}` : `could not open a PR from ${branch}` };
+}

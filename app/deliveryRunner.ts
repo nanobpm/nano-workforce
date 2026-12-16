@@ -21,7 +21,7 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { deliveryNodeFacts, redactConnectorValue } from "./deliveryGraph.ts";
-import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
@@ -202,7 +202,7 @@ export async function prepareDeliveryGraph(
   // relaunch of a finished run. Generated branches AND agent enrollment dedupe keys derive from it, so a
   // finished run's relaunch never collides with the earlier execution's branch or delivered ledger row.
   const executionScope = options.branchScope?.trim() || freshBranchScope(runKey);
-  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope);
+  const bpmn = injectPrReconcileSpecs(injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope), graph, options, executionScope);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
   // isoDuration canonicalizes case and falls back to the default on a malformed/blank value.
@@ -417,6 +417,32 @@ function xmlAttr(value: string): string {
  *   • On a non-`repoless` run, ANY agent cell that resolves to no repository throws
  *     `RepoEnvelopeUnresolvedError` (never a silent launch-dir share).
  * On a `repoless` run every marker is stripped (no envelope — the conscious checkout-less opt-out). */
+/** The deterministic, run-scoped isolation branch of an agent cell (issues #776/#1175) — the ONE
+ * derivation the harness envelope's `branch.create` AND the post-push PR reconcile (#1201) share. */
+export function agentCellBranch(nodeId: string | null, runKey: string): string | null {
+  const derivedBranch = nodeId ? `feat/${nodeId}` : null;
+  // Validate the node-derived ref, then scope it to this run (issue #1175).
+  const scoped = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? runScopedBranch(derivedBranch, runKey) : null;
+  return scoped !== null && isPlausibleBranchName(scoped) ? scoped : null;
+}
+
+/** Issue #1201: resolve each `__prReconcile.<field>:<nodeId>` literal the compiler emits on a cell's
+ * post-push PR reconcile step into the cell's EFFECTIVE repo / base / run-scoped branch — the same
+ * values the cell's harness envelope carries. A repoless run (or an unresolvable value) resolves to
+ * the empty string, on which the reconcile passes the agent's result through unchanged. */
+function injectPrReconcileSpecs(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions, runKey: string): string {
+  const repoless = options.repoless === true;
+  const resolved = new Map(resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, r]));
+  const re = new RegExp(`${PR_RECONCILE_PLACEHOLDER.replace(/[.]/g, "\\.")}\\.(${PR_RECONCILE_FIELDS.join("|")}):([A-Za-z_][A-Za-z0-9_.-]*)`, "g");
+  return bpmn.replace(re, (_m, field: string, nodeId: string) => {
+    const r = resolved.get(nodeId);
+    if (repoless || r === undefined) return "";
+    const value = field === "repo" ? r.repository : field === "base" ? r.baseBranch : agentCellBranch(nodeId, runKey);
+    // Values are `owner/repo` / branch names; refuse anything that could break the FEEL string or XML.
+    return value !== null && /^[A-Za-z0-9_./-]+$/.test(value) ? value : "";
+  });
+}
+
 function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions, runKey: string): string {
   const repoless = options.repoless === true;
   const runRepo = trimOrNull(options.repository);
@@ -461,11 +487,7 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     // launch/checkout failure. Validate the DERIVED branch with the same `isPlausibleBranchName` gate the
     // dispatch doors use and degrade to null (the pre-#776 agent-cuts-its-own-branch behaviour) rather
     // than emit an unusable branch.create.
-    const nodeId = trimOrNull(declared.nodeId);
-    const derivedBranch = nodeId ? `feat/${nodeId}` : null;
-    // Validate the node-derived ref, then scope it to this run (issue #1175).
-    const scoped = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? runScopedBranch(derivedBranch, runKey) : null;
-    const branchCreate = scoped !== null && isPlausibleBranchName(scoped) ? scoped : null;
+    const branchCreate = agentCellBranch(trimOrNull(declared.nodeId), runKey);
     // The unresolved invariant above guarantees a resolvable repo here on a non-repoless run.
     const envelope = agentNodeRepoEnvelope(effRepo ?? "", effBase, branchCreate);
     const flat = flattenAgentTaskEnvelope(envelope);

@@ -2266,8 +2266,11 @@ test("#731 producer status gate: an agent node inserts a post-completion contrac
     "the agent task feeds a producer-contract exclusive gate",
   );
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="${el}_work" targetRef="${el}_cf" />`), "the task's work subProcess (#1016) flows into friction capture (#1104) outside the SLA scope");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_gate" />`), "capture flows into the gate, not straight to end");
-  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wc<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares capture's _wc as its incoming, not the retargeted _i1");
+  // Issue #1201: `open` hands its `pr` onward, so capture flows through the post-push PR reconcile
+  // (`_prr`) before the gate, never straight to end.
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_prr" />`), "capture flows into the PR reconcile, not straight to end");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wr" sourceRef="${el}_prr" targetRef="${el}_gate" />`), "the PR reconcile flows into the gate");
+  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wr<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares the reconcile's _wr as its incoming, not the retargeted _i1");
   assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_cf" name="Capture friction notes">`) && new RegExp(`id="${el}_cf"[\\s\\S]*?<bpmn:incoming>${el}_i1</bpmn:incoming>`).test(r.bpmn), "capture declares _i1 as its incoming");
   assert(r.bpmn.includes(`<bpmn:userTask id="delivery-human-task__${el}__contract"`), "a producer-contract escalation task exists, distinct from the __esc timeout twin");
   assert(
@@ -4882,4 +4885,14 @@ test("#1028 a skipped connector publishes null for its emits (no diagnostic leak
       `the skipped connector's ${f} emit publishes null`,
     );
   }
+});
+
+test("issue #1201: only an agent cell that hands a PR onward lowers the post-push PR reconcile", async () => {
+  const withPr = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(withPr.bpmn, "open");
+  assert(withPr.bpmn.includes(`<bpmn:serviceTask id="${el}_prr"`) && withPr.bpmn.includes('type="pr.reconcile-delivery-pr"'), "the pr-producing cell lowers the reconcile");
+  assert(withPr.bpmn.includes(`__prReconcile.branch:open`), "the reconcile carries the runner-resolved branch placeholder");
+  assert(new RegExp(`target="${el}_contractMet" />[\\s\\S]*id="${el}_prr"|id="${el}_prr"[\\s\\S]*?target="${el}_contractMet"`).test(withPr.bpmn), "the reconcile re-evaluates the contract-met flag");
+  const plain = await compileOk({ name: "plain", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature" } }], edges: [] });
+  assert(!plain.bpmn.includes("pr.reconcile-delivery-pr"), "a cell with no PR hand-off lowers no reconcile");
 });

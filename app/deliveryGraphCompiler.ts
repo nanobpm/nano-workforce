@@ -2442,6 +2442,49 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
  * task type implement-cell.bpmn's `capture-friction` step runs; compiled agent cells get one too (#1104). */
 export const CAPTURE_FRICTION_JOB_TYPE = "pr.capture-friction";
 
+/** Issue #1201: the post-push PR create/adopt step lowered ahead of the producer gate of every agent
+ * cell that must hand a PR onward (see {@link prReconcileLines}). */
+export const PR_RECONCILE_JOB_TYPE = "pr.reconcile-delivery-pr";
+/** The digest-stable placeholder the runner rewrites into the cell's EFFECTIVE repo/base/run-scoped
+ * branch (`__prReconcile.<field>:<nodeId>`), mirroring the `__repoSpec` header marker. */
+export const PR_RECONCILE_PLACEHOLDER = "__prReconcile";
+export const PR_RECONCILE_FIELDS = ["repo", "base", "branch"] as const;
+
+/** Whether an agent cell needs the post-push PR reconcile (issue #1201): it carries a converge/merge
+ * enrollment (which binds the node-local `pr`) or a downstream consumer requires its `pr` emit. */
+export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnrollment: boolean): boolean {
+  return hasEnrollment || requiredEmits.some((f) => f.name === "pr");
+}
+
+/** The `<el>_prr` service task (issue #1201): after the friction capture and BEFORE the producer gate,
+ * a sandboxed agent that could not push (so returned `pr: null`) gets its supervisor-pushed branch's PR
+ * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
+ * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
+ * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, contractMetVar: string, proceed: string): string[] {
+  const inputs = PR_RECONCILE_FIELDS.map((f) => {
+    const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
+    return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
+  });
+  return [
+    `      <bpmn:serviceTask id="${el}_prr" name="Create/adopt PR after supervisor push">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${PR_RECONCILE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...inputs,
+    `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
+    '            <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />',
+    '            <zeebe:output source="=if (is defined(status)) then status else null" target="status" />',
+    '            <zeebe:output source="=if (is defined(question)) then question else null" target="question" />',
+    `            <zeebe:output ${attr("source", proceed)} target="${contractMetVar}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${incoming}</bpmn:incoming>`,
+    `        <bpmn:outgoing>${outgoing}</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+  ];
+}
+
 function serviceBodyLines(
   el: string,
   nodeId: string,
@@ -2730,10 +2773,19 @@ function serviceBodyLines(
     // branch targets the ENROLLMENT (not the bare end), so a resumed producer's PR is enrolled too.
     { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
   );
+  // Issue #1201: a PR-handing cell reconciles its PR from the supervisor-pushed branch before the gate.
+  const prReconcile = needsPrReconcile(contractEmits, hasEnrollment);
+  const gateIn = prReconcile ? `${el}_wr` : `${el}_wc`;
   return [
     ...head,
+    ...(prReconcile
+      ? [
+          ...prReconcileLines(el, nodeId, `${el}_wc`, `${el}_wr`, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits)),
+          flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
+        ]
+      : []),
     `      <bpmn:exclusiveGateway id="${el}_gate" name="producer contract met?" default="${el}_g1">`,
-    `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+    `        <bpmn:incoming>${gateIn}</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_g0</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_g1</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
@@ -2749,7 +2801,7 @@ function serviceBodyLines(
       .join("")}</bpmn:endEvent>`,
     flow(`${el}_i0`, `${el}_start`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
-    flow(`${el}_wc`, `${el}_cf`, `${el}_gate`),
+    flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prr` : `${el}_gate`),
     `      <bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${enrollTarget}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${proceedCondition}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_g1" name="contract broken" sourceRef="${el}_gate" targetRef="${contractEsc}" />`,
     flow(`${el}_g2`, contractEsc, `${contractEsc}Rg`),

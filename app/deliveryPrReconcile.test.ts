@@ -1,0 +1,67 @@
+// Unit coverage for the compiled delivery-graph cell's post-push PR create/adopt (issue #1201).
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { type DeliveryPrIo, reconcileDeliveryPr, shouldReconcileDeliveryPr } from "./deliveryPrReconcile.ts";
+import type { HeadPr } from "./github.ts";
+
+const BASE = { repo: "owner/repo", base: "main", branch: "feat/open-abc", nodeId: "open", status: "opened", question: null, pr: null };
+
+function io(opts: { prs?: HeadPr[] | null; head?: string | null; aheadBy?: number; listThrows?: boolean; created?: number }): DeliveryPrIo & { creates: { draft: boolean; head: string; base: string }[] } {
+  const creates: { draft: boolean; head: string; base: string }[] = [];
+  return {
+    creates,
+    listPrs: async () => {
+      if (opts.listThrows) throw new Error("API rate limit exceeded");
+      return opts.prs === undefined ? [] : opts.prs;
+    },
+    branch: async () => (opts.head === undefined ? "sha1" : opts.head),
+    compare: async () => ({ status: "ahead", aheadBy: opts.aheadBy ?? 2, behindBy: 0, commitMessages: ["feat: x"] }),
+    createPr: async (_repo, head, base, _t, _b, draft) => {
+      creates.push({ draft, head, base });
+      return { number: opts.created ?? 9, url: "u" };
+    },
+  };
+}
+
+test("adopts the single open PR on the cell branch into its base", async () => {
+  const r = await reconcileDeliveryPr(BASE, io({ prs: [{ number: 5, url: "u", state: "open", baseRef: "main" }] }), "t");
+  assertEquals(r.reconciled, true);
+  assertEquals(r.pr, "owner/repo#5");
+  assertEquals(r.status, "opened");
+});
+
+test("opens a READY PR from the supervisor-pushed branch when the agent reported a terminal success", async () => {
+  const x = io({});
+  const r = await reconcileDeliveryPr(BASE, x, "t");
+  assertEquals(r.pr, "owner/repo#9");
+  assertEquals(x.creates, [{ draft: false, head: "feat/open-abc", base: "main" }]);
+});
+
+test("a false auth escalation (the sandbox could not push) reconciles into a DRAFT PR and clears the question", async () => {
+  const x = io({});
+  const r = await reconcileDeliveryPr({ ...BASE, status: "escalated", question: "git push failed: could not read Username for 'https://github.com'" }, x, "t");
+  assertEquals(r.reconciled, true);
+  assertEquals(r.question, null);
+  assertEquals(x.creates[0]?.draft, true);
+});
+
+test("passes through: existing pr, genuine question, non-completion, unpushed branch, not ahead, ambiguous, missing inputs", async () => {
+  assertEquals(shouldReconcileDeliveryPr("opened", null, "owner/repo#1"), false);
+  assertEquals(shouldReconcileDeliveryPr("escalated", "Should getUser() throw or return null?", null), false);
+  assertEquals(shouldReconcileDeliveryPr("blocked", null, null), false);
+  assertEquals((await reconcileDeliveryPr(BASE, io({ head: null }), "t")).reconciled, false);
+  assertEquals((await reconcileDeliveryPr(BASE, io({ aheadBy: 0 }), "t")).reconciled, false);
+  const two = [{ number: 1, url: "u", state: "open", baseRef: "main" }, { number: 2, url: "u", state: "open", baseRef: "main" }];
+  const amb = await reconcileDeliveryPr(BASE, io({ prs: two }), "t");
+  assertEquals(amb.reconciled, false);
+  assert(amb.evidence?.startsWith("ambiguous"), "ambiguity is reported");
+  const none = await reconcileDeliveryPr({ ...BASE, repo: "" }, io({}), "t");
+  assertEquals(none.reconciled, false);
+  assertEquals(none.pr, null);
+});
+
+test("a thrown GitHub read is surfaced for classification and never reconciles", async () => {
+  const r = await reconcileDeliveryPr(BASE, io({ listThrows: true }), "t");
+  assertEquals(r.reconciled, false);
+  assert(r.lookupError instanceof Error, "the failure is handed to the worker to classify");
+});

@@ -1,0 +1,44 @@
+// pr.reconcile-delivery-pr — post-push PR create/adopt for a compiled delivery-graph agent cell
+// (issue #1201), lowered by `deliveryGraphCompiler.ts` between the friction capture and the producer
+// gate of every cell that must hand a PR onward. The decision lives in `app/deliveryPrReconcile.ts`;
+// this is the thin engine seam. `prReconcileRepo`/`Base`/`Branch` are literal inputs the runner
+// resolves per cell (the same effective repo/base and run-scoped branch the harness envelope carries).
+import type { AppJobHandler } from "@nanobpm/urban";
+import { type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
+import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
+import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
+
+// Only names that are already node-LOCAL agent result vars (AGENT_RESULT_LOCAL_VARS) are returned, so
+// nothing leaks to the shared root scope; `reconciled`/`evidence` are logged instead.
+type Out = Pick<DeliveryPrReconcileResult, "pr" | "status" | "question">;
+
+const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) => {
+  const v = job.variables;
+  const { lookupError, ...res } = await reconcileDeliveryPr(
+    {
+      repo: v.prReconcileRepo,
+      base: v.prReconcileBase,
+      branch: v.prReconcileBranch,
+      nodeId: v.prReconcileNode,
+      status: v.status,
+      question: v.question,
+      pr: v.pr,
+    },
+    {
+      listPrs: listPrsForHead,
+      branch: fetchBranchHead,
+      compare: compareCommits,
+      createPr: (repo, head, base, title, body, draft, token) => createPullRequest(repo, head, base, title, body, token, { draft }),
+    },
+    process.env.GITHUB_TOKEN ?? "",
+  );
+  if (lookupError !== undefined) {
+    const failure = classifyGithubError(lookupError);
+    // A transient read failure (rate limit, network) is retried by the engine rather than escalated.
+    if (failure.transient) throw new Error(`reconcile-delivery-pr: transient GitHub failure — ${describeGithubFailure(failure)}`);
+  }
+  app.log.info("reconcile-delivery-pr", { node: v.prReconcileNode ?? null, reconciled: res.reconciled, pr: res.pr, evidence: res.evidence });
+  return { pr: res.pr, status: res.status, question: res.question };
+};
+
+export default handler;
