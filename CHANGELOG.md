@@ -1,3 +1,9 @@
+## [0.256.0](https://github.com/nanobpm/nano-workforce/compare/v0.255.5...v0.256.0) (2026-12-16)
+
+### Features
+
+* **intake:** skip implement on already-delivered, closed or epic issues; close with evidence ([#1258](https://github.com/nanobpm/nano-workforce/issues/1258)) ([c24facc](https://github.com/nanobpm/nano-workforce/commit/c24facc3b7217149c6dac5e714b61a3362294499)), closes [#1254](https://github.com/nanobpm/nano-workforce/issues/1254) [#N](https://github.com/nanobpm/nano-workforce/issues/N) [#1252](https://github.com/nanobpm/nano-workforce/issues/1252)
+
 ## [0.255.5](https://github.com/nanobpm/nano-workforce/compare/v0.255.4...v0.255.5) (2026-12-16)
 
 ### Bug Fixes
