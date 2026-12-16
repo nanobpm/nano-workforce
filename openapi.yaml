@@ -3800,9 +3800,13 @@ components:
         together. Omit entirely for a fully node-provisioned graph.
       type: object
       additionalProperties: false
-      dependentRequired:
-        repository: [baseBranch]
-        baseBranch: [repository]
+      # Both-or-neither, in OpenAPI 3.0-compatible form (3.0.3 has no `dependentRequired`).
+      anyOf:
+        - required: [repository, baseBranch]
+        - not:
+            anyOf:
+              - required: [repository]
+              - required: [baseBranch]
       properties:
         idempotencyKey:
           type: string
