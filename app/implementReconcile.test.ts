@@ -905,3 +905,24 @@ test("reconcileImplement (#1198 review): plan-local open PR on feat/t1 whose hea
   assertEquals(res.reconciled, true);
   assertEquals(res.pr, "owner/repo#901");
 });
+
+// #1198 review: the head check must read the branch the adopted PR was FOUND on, not the deterministic one.
+for (const [name, heads, want] of [
+  ["reported branch carries this run's push while feat/t1 is stale", { "feat/custom": "abc123", "feat/t1": "old999" }, true],
+  ["feat/t1 matches but the reported branch's PR carries another head", { "feat/custom": "def456", "feat/t1": "abc123" }, false],
+] as const) {
+  test(`reconcileImplement (#1198 review): adopting a PR on the reported branch verifies THAT branch — ${name}`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const headsByBranch: Record<string, string> = heads;
+    const io = { ...d.io, branch: async (_r: string, b: string) => headsByBranch[b] ?? null };
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branch: "feat/custom" },
+      async (_r: string, b: string) => (b === "feat/custom" ? [{ number: 902, url: "u", state: "open", baseRef: "main" }] : []),
+      "t",
+      io,
+    );
+    assertEquals(res.reconciled, want);
+    if (want) assertEquals(res.pr, "owner/repo#902");
+    assertEquals(d.creates.length, 0);
+  });
+}
