@@ -149,13 +149,19 @@ export async function probeSingleShot(deps: {
   };
 }
 
+/** The ONE gateKey reader: returns the raw key, throwing (→ incident) on a blank one. */
+export function readGateKey(vars: { gateKey?: unknown }): string {
+  const gateKey = String(vars.gateKey ?? "");
+  if (gateKey.trim() === "") throw new Error("readiness-probe: 'gateKey' is required (blank correlation key)");
+  return gateKey;
+}
+
 /** Normalize the required process variables the gate seeds, failing fast when either is unusable. */
 export function readGateVars(vars: { gateKey?: unknown; probeTimeout?: unknown }): {
   gateKey: string;
   probeTimeout: string;
 } {
-  const gateKey = String(vars.gateKey ?? "");
-  if (gateKey.trim() === "") throw new Error("readiness-probe: 'gateKey' is required (blank correlation key)");
+  const gateKey = readGateKey(vars);
   const { probeTimeout } = vars;
   if (typeof probeTimeout !== "string" || probeTimeout.trim() === "")
     throw new Error("readiness-probe: 'probeTimeout' is required (per-instance timer bound)");
@@ -221,10 +227,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const skipped = skippedTargetDetail(job.variables.probe);
   if (skipped !== null) {
     app.log.info(`readiness gate satisfied: ${skipped}`);
-    const gateKey = String(job.variables.gateKey ?? "");
-    if (gateKey.trim() !== "") {
-      await app.engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: gateKey, variables: { ready: true, detail: skipped } });
-    }
+    // Fail closed on a blank gateKey exactly like the normal path (an incident, never a silent wait).
+    const gateKey = readGateKey(job.variables);
+    await app.engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: gateKey, variables: { ready: true, detail: skipped } });
     return { ready: true, detail: skipped, observed: "" };
   }
   const unresolved = unresolvedTargetDetail(job.variables.probe);

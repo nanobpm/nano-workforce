@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withLineage } from "./worker.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -437,3 +437,31 @@ for (const c of [
     assertEquals(r.ready, c.ready, r.detail);
   });
 }
+
+test("skippedTargetDetail: skipped producer with null/blank target yields the skip detail", () => {
+  for (const target of [null, undefined, "", "   "]) {
+    const d = skippedTargetDetail({ kind: "pr", skipped: true, target });
+    assert(d !== null && d.includes("upstream producer skipped"));
+  }
+});
+
+test("skippedTargetDetail: a real target is always probed, even when marked skipped", () => {
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: true, target: "https://github.com/o/r/pull/1" }), null);
+});
+
+test("skippedTargetDetail: skipped absent/false/non-true or non-object probe → probe normally", () => {
+  assertEquals(skippedTargetDetail({ kind: "pr", target: null }), null);
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: false, target: null }), null);
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: "true", target: null }), null);
+  assertEquals(skippedTargetDetail(null), null);
+  assertEquals(skippedTargetDetail("x"), null);
+});
+
+test("readGateKey: blank gateKey throws (skipped path fails closed like the normal path)", () => {
+  for (const gateKey of [undefined, null, "", "  "]) {
+    let threw = false;
+    try { readGateKey({ gateKey }); } catch { threw = true; }
+    assert(threw);
+  }
+  assertEquals(readGateKey({ gateKey: " g " }), " g ");
+});
