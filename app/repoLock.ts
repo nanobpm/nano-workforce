@@ -62,8 +62,24 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   };
   // A HELD dependent is the earliest anchor of all: its queued prerequisites go before every queued
   // entry, or an unrelated exclusive queued behind the held run would deadlock against them.
+  // Held anchors are themselves visited in prerequisite order: a held prerequisite Y of a held X is
+  // anchored BEFORE X, so Y's queued prerequisites drain ahead of X's (Y can't finish without them).
   const heldByFifo = entries.filter((e) => e.state === "held").sort(fifo);
-  for (const h of heldByFifo) for (const p of prereqsOf.get(h.runKey) ?? []) visit(p);
+  const heldPrereqsOf = new Map<string, LockEntry[]>();
+  for (const h of heldByFifo)
+    for (const d of h.dependents ?? []) {
+      const list = heldPrereqsOf.get(d) ?? [];
+      list.push(h);
+      heldPrereqsOf.set(d, list);
+    }
+  const heldVisited = new Set<string>();
+  const visitHeld = (h: LockEntry): void => {
+    if (heldVisited.has(h.runKey)) return; // also breaks cycles among held runs
+    heldVisited.add(h.runKey);
+    for (const p of heldPrereqsOf.get(h.runKey) ?? []) visitHeld(p);
+    for (const p of prereqsOf.get(h.runKey) ?? []) visit(p);
+  };
+  for (const h of heldByFifo) visitHeld(h);
   for (const e of byFifo) visit(e);
   // Exclusive runs with a prerequisite still queued must wait for it (it is granted first).
   const pendingPrereqFor = new Set(queued.flatMap((e) => e.dependents ?? []));

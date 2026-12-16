@@ -9,7 +9,10 @@ const q = (runKey: string, mode: LockEntry["mode"], t: string, dependents: reado
   requestedAt: t,
   dependents,
 });
-const h = (runKey: string, mode: LockEntry["mode"], t: string): LockEntry => ({ ...q(runKey, mode, t), state: "held" });
+const h = (runKey: string, mode: LockEntry["mode"], t: string, dependents?: string[]): LockEntry => ({
+  ...q(runKey, mode, t, dependents),
+  state: "held",
+});
 
 test("shared requests are concurrent", () => {
   assert.deepEqual(planGrants([h("a", "shared", "1"), q("b", "shared", "2"), q("c", "shared", "3")]), ["b", "c"]);
@@ -110,5 +113,12 @@ test("exemptions propagate through a held ancestor's chain without bypassing unr
     const chain = [h("x", "exclusive", "1"), q("y", "exclusive", "2", ["x"]), q("z", mode, "3", ["y"])];
     assert.deepEqual(planGrants(chain), ["z"]);
     assert.deepEqual(planGrants([h("w", "exclusive", "0"), ...chain]), []);
+  }
+});
+test("a held prerequisite's queued prerequisite drains before its held dependent's other prerequisite (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    const xs = [h("x", "exclusive", "1"), h("y", "exclusive", "2", ["x"]), q("d", "exclusive", "3", ["x"]), q("z", mode, "4", ["y"])];
+    assert.deepEqual(planGrants(xs), ["z"]);
+    assert.deepEqual(planGrants([...xs].reverse()), ["z"]);
   }
 });
