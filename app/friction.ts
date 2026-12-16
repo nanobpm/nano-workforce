@@ -175,6 +175,18 @@ function shannonBits(s: string): number {
   return bits;
 }
 
+/** True when `core` is made mostly of dictionary-like word segments (camelCase identifiers,
+ *  SCREAMING_SNAKE env keys, branch names): split on `_-/+`, digit runs and case boundaries, then
+ *  measure the share of characters in segments of >=4 letters. Random tokens flip case/digits every
+ *  couple of characters, so their segments stay short. */
+function isWordLike(core: string): boolean {
+  const segs = core.match(/[A-Z]{2,}(?![a-z])|[A-Z]?[a-z]+|[A-Z]|[0-9]+/g) ?? [];
+  let wordChars = 0;
+  for (const seg of segs) if (seg.length >= 4 && /^[A-Za-z]+$/.test(seg)) wordChars += seg.length;
+  const alnum = core.replace(/[^A-Za-z0-9]/g, "").length;
+  return alnum > 0 && wordChars / alnum >= 0.6;
+}
+
 /** Fallback for unknown vendor token formats: mask long base64/base64url-ish runs that mix upper,
  *  lower and digits with high Shannon entropy. Hex (git SHAs, sha256, `cmd:<hash>` fingerprints) and
  *  UUIDs are all one case so never qualify, keeping grouping identifiers intact; identifiers with
@@ -187,6 +199,7 @@ export function redactHighEntropy(text: string): string {
     if (!/[A-Z]/.test(core) || !/[a-z]/.test(core) || !/[0-9]/.test(core)) return run;
     // Path-like runs (a/b/c) are file paths, not tokens, unless the segments are themselves long.
     if (core.includes("/") && core.split("/").every((seg) => seg.length < 16)) return run;
+    if (isWordLike(core)) return run;
     return shannonBits(core) >= HIGH_ENTROPY_MIN_BITS ? "[REDACTED:high-entropy]" : run;
   });
 }

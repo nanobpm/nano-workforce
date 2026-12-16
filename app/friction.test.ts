@@ -1355,3 +1355,15 @@ test("redact: fallback keeps SHAs, hex fingerprints, UUIDs, paths and prose (iss
   assertEquals(redact(fp), fp);
   assert(!fp.includes("zq9xk2lp"), fp);
 });
+
+test("redact: fallback keeps camelCase identifiers, SNAKE env keys and branch names (issue #1082)", () => {
+  const keep = [
+    "handleReadinessProbeTimeout2x",
+    "NANO_WORKFORCE_BASE_URL_V2abc",
+    "test_redactHighEntropyMasksVendor42Tokens",
+    "feat/issue-1082-highEntropyRedaction",
+    "nanobpm/nano-workforce/pull/1273-fixCaptureHead2",
+    "feat/issue-1082-someLongDescriptionOfTheChange",
+  ];
+  for (const s of keep) assertEquals(redact(`saw ${s} here`), `saw ${s} here`);
+});
