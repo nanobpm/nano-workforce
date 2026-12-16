@@ -1441,6 +1441,12 @@ test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the g
   assert(escBlock.includes('="none"') && escBlock.includes('target="emitMode"'), "a multi-emit wait escalation hides its value field (emitMode none)");
   assert(!/then value else null/.test(escBlock), "a multi-emit wait escalation writes NO value→emit mapping");
   assert(escBlock.includes("RE-ARMS this gate") && escBlock.includes("does NOT advance"), "the prompt says Continue re-arms and does not advance");
+  // #878 review r4941368194: BOTH ready exits require every emitted fact's source to be bound.
+  for (const [id, src] of [[`${wEl}_li2`, `${wEl}_gw`], [`${wEl}_i7`, `${wEl}_lastGw`]]) {
+    const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${id}" name="ready" sourceRef="${src}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
+    assert(m, `ready exit ${id} present`);
+    assert(/=ready = true( and \w+ != null)+$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
+  }
 });
 
 test("#878 boundary: a SINGLE-emit wait escalation keeps its value-resumable validation gate (no re-arm)", async () => {

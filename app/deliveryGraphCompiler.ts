@@ -2783,6 +2783,16 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   // the probe loop (fresh `probeTimeout` bound), and the node stays parked until a probe goes ready and
   // binds every fact. The loop always has an exit (the world becoming ready), so it never wedges.
   const waitRearm = !continueOnTimeout && emits.length > 1;
+  // Issue #878 review (r4941368194): `ready = true` alone does not prove every fact was BOUND — a probe
+  // can report ready without e.g. a `mergedSha`. For a re-arming multi-emit wait both ready exits
+  // (`_li2` in-loop, `_i7` at the boundary) therefore also require every emitted fact's source var to be
+  // non-null: an in-loop ready-without-facts keeps polling, a boundary one escalates (and re-arms), so a
+  // consumer is never released with a null fact.
+  const readyCond = escapeXml(
+    waitRearm
+      ? `=ready = true${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => ` and ${v} != null`).join("")}`
+      : "=ready = true",
+  );
   // Defect A: read-only probe diagnostics seeded onto the escalation task so the operator/agent can
   // tell a genuine "not published yet" from a transient false-negative — the probe's last detail, the
   // resolved target/match, and a compact summary of the candidate releases the probe observed.
@@ -2850,7 +2860,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     `        <bpmn:endEvent id="${el}_loopEnd"><bpmn:incoming>${el}_li2</bpmn:incoming></bpmn:endEvent>`,
     flow(`${el}_li0`, `${el}_loopStart`, `${el}_task`),
     flow(`${el}_li1`, `${el}_task`, `${el}_gw`),
-    `      <bpmn:sequenceFlow id="${el}_li2" name="ready" sourceRef="${el}_gw" targetRef="${el}_loopEnd"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_li2" name="ready" sourceRef="${el}_gw" targetRef="${el}_loopEnd"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${readyCond}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `        <bpmn:sequenceFlow id="${el}_li3" name="not ready" sourceRef="${el}_gw" targetRef="${el}_waitPoll" />`,
     flow(`${el}_li4`, `${el}_waitPoll`, `${el}_task`),
     "      </bpmn:subProcess>",
@@ -2901,7 +2911,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     flow(`${el}_i1`, `${el}_probeLoop`, `${el}_end`),
     flow(`${el}_i2`, `${el}_be`, `${el}_lastAttempt`),
     flow(`${el}_i6`, `${el}_lastAttempt`, `${el}_lastGw`),
-    `      <bpmn:sequenceFlow id="${el}_i7" name="ready" sourceRef="${el}_lastGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_i7" name="ready" sourceRef="${el}_lastGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${readyCond}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_i4" name="not ready" sourceRef="${el}_lastGw" targetRef="${continueOnTimeout ? `${el}_end` : esc}" />`,
     ...(continueOnTimeout ? [] : [flow(`${el}_i5`, esc, waitResumed ? `${esc}Vg` : waitRearm ? `${el}_probeLoop` : `${el}_end`)]),
   ];
