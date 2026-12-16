@@ -1614,3 +1614,36 @@ test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5
   // GitHub may have armed auto-merge before the 5xx: the withdrawal pass must still see the entry.
   assertEquals(outstandingQueueEntry(stores.merges) !== null, true);
 });
+
+// PR #1314 review (human): a reservation must always be released — a hold that lands while the
+// write-ahead reservation insert is pending refuses the merge AND releases the reservation.
+test("pr.merge #1140: a refusal after the write-ahead reservation releases the reservation", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const table = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "merges") return t;
+      return {
+        ...t,
+        insert: async (r: Record<string, unknown>) => {
+          const id = await t.insert(r);
+          if (r.outcome === "enqueue-posted") stores.pull_requests[0].merge_requested = 0; // withdrawal lands mid-insert
+          return id;
+        },
+      };
+    };
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: async () => false,
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-abandoned" && String(r.detail).startsWith("native merge attempt released")), true);
+  });
+});

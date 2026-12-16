@@ -58,7 +58,7 @@ import {
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
+import { NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
@@ -851,29 +851,39 @@ export function makeHandler(deps: {
               pr_key: prKey,
               outcome: "enqueue-posted",
               method: "queue",
-              detail: `native merge attempt ${reviewHeadToken(verifiedHead ?? "")}`,
+              detail: `${NATIVE_RESERVATION_PREFIX} ${reviewHeadToken(verifiedHead ?? "")}`,
               at: now,
             });
       // Re-check the hold AFTER the awaited reservation write, immediately before the external call
       // (PR #1314 review): an operator withdrawal landing while the insert was pending must still win.
-      const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
-      const res =
-        holdAfterReserve !== null
-          ? { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false }
-          : await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      // The reservation is ALWAYS released in `finally` (a refusal, a throw, any non-queued answer)
+      // unless the attempt ended queued or uncertain; a crashed holder is bounded by the lease
+      // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts).
+      let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean } | undefined;
+      try {
+        const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
+        res =
+          holdAfterReserve !== null
+            ? { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false }
+            : await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      } finally {
+        const keep = res?.outcome === "queued" || res?.uncertain === true;
+        if (reservationId !== null && !keep) {
+          // Explicit release: for `merged` we must NOT rely on recordMergedOnce's fresh row to clear it
+          // (a no-op when a `merged` row already exists), which would leave this reservation outstanding.
+          await app.data
+            .table("merges", "id")
+            .update(Number(reservationId), {
+              outcome: "enqueue-abandoned",
+              detail: `${NATIVE_RESERVATION_PREFIX} released: ${res ? `${res.outcome}: ${res.detail}` : "attempt threw"}`,
+            });
+        }
+      }
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
-      // An UNCERTAIN block (unrecognised gh error / 5xx) may have armed auto-merge anyway, so its
-      // reservation stays outstanding for the withdrawal pass until queue absence is confirmed.
-      if (reservationId !== null && outcome !== "queued" && res?.uncertain !== true) {
-        // Any non-queued answer releases the reservation explicitly. For `merged` we must NOT rely on
-        // recordMergedOnce's fresh row to clear it: that write is a no-op when a `merged` row already
-        // exists (poller/redelivery), which would leave this newer reservation outstanding forever.
-        await app.data.table("merges", "id").update(Number(reservationId), { outcome: "enqueue-abandoned", detail: `native attempt ${outcome}: ${detail}` });
-      }
     }
 
     const auditRow = { pr_key: prKey, method: auditMethod, detail, at: now };

@@ -81,6 +81,22 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
   await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
 }
 
+/** Detail prefix of the merge worker's write-ahead reservation row for a NATIVE merge attempt. */
+export const NATIVE_RESERVATION_PREFIX = "native merge attempt";
+
+/** Lease on a native merge reservation (PR #1314 review). The worker releases it in a `finally`;
+ * this bounds the crash case: a holder that died between the write-ahead insert and its release
+ * must not keep the entry outstanding (blocking dependent runs) forever on a repo with no native
+ * merge queue to confirm absence. An expired reservation is reclaimed — treated as absent. */
+export const NATIVE_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+/** Pure: whether `r` is a native merge reservation whose lease has expired (or whose time is unreadable). */
+export function nativeReservationExpired(r: { outcome?: unknown; at?: unknown; detail?: unknown }, nowMs: number): boolean {
+  if (r.outcome !== "enqueue-posted" || typeof r.detail !== "string" || !r.detail.startsWith(NATIVE_RESERVATION_PREFIX)) return false;
+  const t = typeof r.at === "string" ? Date.parse(r.at) : Number.NaN;
+  return !Number.isFinite(t) || nowMs - t >= NATIVE_RESERVATION_TTL_MS;
+}
+
 /** Pure: the external landing-queue entry an audit trail leaves OUTSTANDING, or null. The newest
  * `queued` row — or `enqueue-posted` write-ahead row (a Mergify command whose confirmation timed out
  * can still enqueue the PR; PR #1137 review) — not followed by a confirmed `dequeued` or a `merged`
@@ -89,10 +105,12 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
  * landing. `since` is that attempt's time: a queue departure reported BEFORE it says nothing about
  * the entry it may have created, so the liveness check anchors on it. */
 export function outstandingQueueEntry(
-  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[],
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
 ): { since?: string } | null {
   let lastId = Number.NEGATIVE_INFINITY;
   let lastCleared = Number.NEGATIVE_INFINITY;
+  rows = rows.filter((r) => !nativeReservationExpired(r, nowMs));
   for (const r of rows) {
     const id = Number(r.id);
     if (!Number.isFinite(id)) continue;
@@ -120,8 +138,11 @@ export function outstandingQueueEntry(
 }
 
 /** Pure: whether {@link outstandingQueueEntry} finds an outstanding entry. */
-export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[]): boolean {
-  return outstandingQueueEntry(rows) !== null;
+export function queueEntryOutstanding(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+): boolean {
+  return outstandingQueueEntry(rows, nowMs) !== null;
 }
 
 /** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. */

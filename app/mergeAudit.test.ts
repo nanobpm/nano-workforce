@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
+import { NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -110,4 +110,18 @@ test("queueEntryOutstanding PR #1137 review: a queued row stays outstanding unti
     ]),
     { since: "2026-12-02T00:00:05Z" },
   );
+});
+
+// PR #1314 review (human): a native merge reservation is a lease — released by a withdrawal, and
+// reclaimed once expired so a crashed holder cannot block dependent runs forever.
+test("native merge reservation: withdrawal releases it, an expired one is reclaimed", () => {
+  const at = "2026-12-17T10:00:00.000Z";
+  const t0 = Date.parse(at);
+  const reservation = { id: 1, outcome: "enqueue-posted", at, detail: "native merge attempt reviewed-head:abc" };
+  assertEquals(queueEntryOutstanding([reservation], t0 + 60_000), true);
+  assertEquals(queueEntryOutstanding([reservation, { id: 2, outcome: "dequeued", at }], t0 + 60_000), false);
+  assertEquals(queueEntryOutstanding([reservation], t0 + NATIVE_RESERVATION_TTL_MS), false);
+  // A Mergify comment enqueue is a real queue entry, not a lease: it never expires.
+  const posted = { id: 3, outcome: "enqueue-posted", at, detail: "posted comment 42" };
+  assertEquals(queueEntryOutstanding([posted], t0 + 10 * NATIVE_RESERVATION_TTL_MS), true);
 });
