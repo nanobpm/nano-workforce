@@ -194,7 +194,7 @@ function realDb(prs: [string, string, number][]) {
   db.exec(`CREATE TABLE pr_dependencies (pr_key TEXT NOT NULL, depends_on_key TEXT NOT NULL, created_at TEXT NOT NULL,
     PRIMARY KEY (pr_key, depends_on_key))`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
-  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT)`);
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT, process_key TEXT)`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/171_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests (pr_key, status, current_round, updated_at) VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
@@ -227,7 +227,7 @@ function realDb(prs: [string, string, number][]) {
   return { data, db, edge, edges };
 }
 
-const io = { policy: async () => DEFAULT_OVERLAP_POLICY, refreshBodies: async () => {}, nowMs: () => NOW };
+const io = { policy: async () => DEFAULT_OVERLAP_POLICY, refreshBodies: async () => undefined, nowMs: () => NOW };
 
 test("reconcile flips the edge when the follower is ready first, and the recorded direction follows", async () => {
   const { data, db, edge, edges } = realDb([
@@ -371,7 +371,7 @@ test("a keep pass refreshes the PR bodies whose displayed wait changed, and only
   ]);
   edge("o/r#12", "o/r#11");
   const refreshed: string[][] = [];
-  const io2 = { ...io, refreshBodies: async (k: string[]) => void refreshed.push([...k].sort()) };
+  const io2 = { ...io, refreshBodies: async (k: string[]) => { refreshed.push([...k].sort()); return k; } };
   assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
   assertEquals(refreshed, [["o/r#11", "o/r#12"]], "first sight renders both");
   assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
@@ -382,5 +382,89 @@ test("a keep pass refreshes the PR bodies whose displayed wait changed, and only
   db.exec(`UPDATE pull_requests SET current_round = 3 WHERE pr_key = 'o/r#11'`);
   assertEquals(await reconcileOverlapLeaders(data, "o/r#12", "", io2), []);
   assertEquals(refreshed[2], ["o/r#12"], "the leader's round moved: the follower's body refreshes");
+  db.close();
+});
+
+test("#1279 review: an escalated leader is never flipped — the escalation cap releases it instead", () => {
+  const f = { status: "waiting_deps" };
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: null }, DEFAULT_OVERLAP_POLICY, NOW, true), "keep");
+});
+
+test("#1279 review: a status change during the policy await is revalidated in the tx (no stale flip)", async () => {
+  const { data, db, edge, edges } = realDb([
+    ["o/r#1", "waiting_review", 2],
+    ["o/r#2", "waiting_deps", 5],
+  ]);
+  edge("o/r#2", "o/r#1");
+  const racing = {
+    ...io,
+    policy: async () => {
+      db.exec(`UPDATE pull_requests SET status = 'waiting_merge' WHERE pr_key = 'o/r#1'`);
+      return DEFAULT_OVERLAP_POLICY;
+    },
+  };
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", racing), []);
+  assertEquals(edges(), ["o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("#1279 review: a stalled policy read is bounded and falls back to the default policy", async () => {
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 2],
+    ["o/r#2", "waiting_deps", 5],
+  ]);
+  edge("o/r#2", "o/r#1");
+  const t = Date.now();
+  const stalled = { ...io, policy: () => new Promise<never>(() => {}) };
+  const realSetTimeout = globalThis.setTimeout;
+  // Fast-forward the deadline timer so the test does not wait OVERLAP_IO_TIMEOUT_MS.
+  globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 0)) as unknown as typeof setTimeout;
+  try {
+    assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", stalled), [{ leader: "o/r#1", action: "flip" }]);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+  assert(Date.now() - t < 5_000);
+  db.close();
+});
+
+test("#1279 review: a failed body refresh is not cached — the next keep pass retries it", async () => {
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_merge", 1],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  const calls: string[][] = [];
+  const failing = { ...io, refreshBodies: async (k: string[]) => (calls.push([...k].sort()), []) };
+  await reconcileOverlapLeaders(data, "o/r#2", "", failing);
+  await reconcileOverlapLeaders(data, "o/r#2", "", failing);
+  assertEquals(calls.length, 2);
+  assertEquals(calls[1], calls[0]);
+  db.close();
+});
+
+test("#1279 review: a current dependency edge outranks a historical released record", async () => {
+  const { data, db } = realDb([
+    ["o/r#1", "waiting_review", 1],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  db.exec(`INSERT INTO pr_overlaps VALUES ('o/r#2','o/r#1','released','["src/x.ts"]','t'), ('o/r#1','o/r#2','released','["src/x.ts"]','t')`);
+  db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#2','o/r#1','t',NULL)`);
+  const view = await readOverlapsByPr(data);
+  assertEquals(view.get("o/r#2")?.[0].relation, "waits-on");
+  assertEquals(view.get("o/r#1")?.[0].relation, "leads");
+  db.close();
+});
+
+test("#1279 review: the projection reads the derived status (an out-of-band cancel is not active)", async () => {
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 1],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  db.exec(`DROP VIEW pull_requests__tracking`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN pr_key = 'o/r#1' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  const view = await readOverlapsByPr(data);
+  assertEquals(view.get("o/r#2")?.[0].otherState?.status, "abandoned");
   db.close();
 });

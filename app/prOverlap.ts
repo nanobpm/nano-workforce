@@ -19,6 +19,7 @@
 //     never wedge the follower.
 import type { DataLayer } from "@nanobpm/urban";
 import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
+import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { deriveExclusions } from "./mergeExclusion.ts";
@@ -131,7 +132,10 @@ export function overlapEdgeAction(
   if (!leader) return "keep"; // an untracked leader is handled by the moot-edge rule
   if ((MERGE_PROXIMITY[follower.status] ?? 0) < MERGE_STAGE) return "keep";
   const leaderInMergeStage = (MERGE_PROXIMITY[leader.status] ?? 0) >= MERGE_STAGE;
-  if (!leaderInMergeStage && canFlip) return "flip";
+  // An `escalated` leader is never flipped (#1279 review): it may still hold a live external queue
+  // entry, so a reversed edge could strand the follower behind it or let it land first. The
+  // escalation cap below releases it instead (no new edge onto the leader).
+  if (!leaderInMergeStage && canFlip && leader.status !== "escalated") return "flip";
   // A merge-stage leader is never flipped (no ping-pong between two ready PRs), but the round cap
   // still bounds it — unless it is already landing (`queued`/`merging`), which ends the wait anyway.
   const landing = leader.status === "queued" || leader.status === "merging";
@@ -290,12 +294,19 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
   // The peers' live state (#1279: "why does this PR wait"). Best-effort: unreadable → no state.
   const prState = new Map<string, { status: string; current_round: number; waiting_deps_since?: string }>();
   try {
-    for (const p of await data
-      .table<{ pr_key: string; status?: unknown; current_round?: unknown; waiting_deps_since?: unknown }>("pull_requests", "pr_key")
-      .all()) {
-      if (typeof p.status !== "string") continue;
+    // The DERIVED tracking view (ADR 0065): an out-of-band cancellation folds into `derived_status`,
+    // so a cancelled peer never reads as active nor a cancelled follower as still waiting (#1279 review).
+    for (const p of await derivedTrackingTable<{
+      pr_key: string;
+      status?: unknown;
+      derived_status?: unknown;
+      current_round?: unknown;
+      waiting_deps_since?: unknown;
+    }>(data, "pull_requests", "pr_key").all()) {
+      const status = typeof p.derived_status === "string" ? p.derived_status : p.status;
+      if (typeof status !== "string") continue;
       prState.set(p.pr_key, {
-        status: p.status,
+        status,
         current_round: typeof p.current_round === "number" ? p.current_round : Number(p.current_round ?? 0),
         // Set by migration 171's trigger when the PR ENTERS `waiting_deps` — not `updated_at`, which
         // unrelated writers (incident mirror, lease cleanup) bump without a status change.
@@ -306,8 +317,14 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
     // no state
   }
   for (const r of rows) {
-    const relation = r.relation;
-    if (!isOverlapRelation(relation)) continue;
+    if (!isOverlapRelation(r.relation)) continue;
+    let relation: OverlapRelation = r.relation;
+    // A CURRENT dependency edge outranks a historical non-ordering record (#1279 review): an explicit
+    // edge added after a cap release / while a merge-tree check was pending still orders the pair.
+    if (!ORDERING.has(relation)) {
+      if (edges.has(`${r.pr_key}->${r.other_key}`)) relation = "waits-on";
+      else if (edges.has(`${r.other_key}->${r.pr_key}`)) relation = "leads";
+    }
     // An ordering row is live only while its edge exists; an informational/released row is a record.
     if (ORDERING.has(relation)) {
       const edge = relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
@@ -669,8 +686,9 @@ export async function refreshOverlapBodies(
   token: string,
   io: Pick<OverlapIo, "fetchBody" | "updateBody"> = defaultOverlapIo(async () => false),
   deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
-): Promise<void> {
+): Promise<string[]> {
   const touched = new Set(keys);
+  const refreshed: string[] = [];
   for (const key of touched) {
     const p = parsePr(key);
     if (!p) continue;
@@ -691,11 +709,13 @@ export async function refreshOverlapBodies(
         if (body === null) return;
         const next = renderOverlapSection(body, all.get(key) ?? []);
         if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
+        refreshed.push(key);
       } catch (err) {
         console.warn(`[overlap] ${key} body: ${err}`);
       }
     });
   }
+  return refreshed;
 }
 
 /** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the

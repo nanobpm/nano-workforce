@@ -124,6 +124,7 @@ import {
   defaultOverlapIo,
   detectPrOverlaps,
   isOverlapEdgeMoot,
+  OVERLAP_IO_TIMEOUT_MS,
   type OverlapRelation,
   overlapEdgeAction,
   overlapEdgesClosingCycle,
@@ -133,6 +134,7 @@ import {
   recordOverlaps,
   refreshOverlapBodies,
   reverseRetiredOverlapEdges,
+  withOverlapDeadline,
   wouldCloseCycle,
 } from "./prOverlap.ts";
 import { derivePromotionState, isEpicIntegrationBranch, isPromotable, promotionPrBody, promotionPrTitle } from "./promotion.ts";
@@ -855,7 +857,8 @@ export interface OverlapReconcileIo {
   /** When the leader's open escalation was raised (oldest open PR user task), or null. */
   escalatedSince?: (prKey: string) => Promise<string | null>;
   nowMs?: () => number;
-  refreshBodies?: (keys: string[]) => Promise<void>;
+  /** Refresh the given PR bodies; resolves to the keys actually refreshed (a failed one is retried). */
+  refreshBodies?: (keys: string[]) => Promise<string[] | undefined>;
 }
 
 /** Re-evaluate `prKey`'s AUTOMATIC overlap edges while it waits in the merge stage (issue #1279):
@@ -880,8 +883,13 @@ export async function reconcileOverlapLeaders(
   if (!self) return done;
   const parsed = parsePr(prKey);
   const policy = parsed
-    ? await (io.policy ?? (async (repo: string) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY))(
-        parsed.repo,
+    ? // Bounded (#1279 review): a stalled descriptor read must not wedge the serial merge poller.
+      await withOverlapDeadline(
+        (io.policy ?? (async (repo: string) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY))(
+          parsed.repo,
+        ),
+        OVERLAP_IO_TIMEOUT_MS,
+        `${prKey} overlap policy`,
       ).catch(() => DEFAULT_OVERLAP_POLICY)
     : DEFAULT_OVERLAP_POLICY;
   const nowMs = (io.nowMs ?? Date.now)();
@@ -902,6 +910,25 @@ export async function reconcileOverlapLeaders(
             const all = await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`);
             const live = all.find((e) => e.pr_key === prKey && e.depends_on_key === leaderKey && e.source === "overlap");
             if (!live) return "keep";
+            // Revalidate the snapshots inside the transaction (#1279 review): if either PR moved
+            // (entered the merge stage, was cancelled/replaced) during the policy/lane awaits or the
+            // lock wait, leave the edge for the next pass rather than act on obsolete state.
+            const fresh = await q.query<{ pr_key: string; status: string; current_round: number; process_key: unknown }>(
+              `SELECT "pr_key", "status", "current_round", "process_key" FROM "pull_requests" WHERE "pr_key" IN (?, ?)`,
+              [prKey, leaderKey],
+            );
+            const fSelf = fresh.find((r) => r.pr_key === prKey);
+            const fLeader = fresh.find((r) => r.pr_key === leaderKey);
+            if (
+              !fSelf ||
+              !fLeader ||
+              fSelf.status !== self.status ||
+              fLeader.status !== leader.status ||
+              Number(fLeader.current_round) !== Number(leader.current_round) ||
+              String(fSelf.process_key ?? "") !== String(self.process_key ?? "") ||
+              String(fLeader.process_key ?? "") !== String(leader.process_key ?? "")
+            )
+              return "keep";
             const rest = [...all.filter((e) => e !== live), ...lane];
             const canFlip = !wouldCloseCycle(rest, leaderKey, prKey);
             const act = overlapEdgeAction({ status: self.status }, leaderState, policy, nowMs, canFlip);
@@ -961,8 +988,11 @@ export async function reconcileOverlapLeaders(
   });
   if (changed.length > 0) {
     await (io.refreshBodies ?? ((k: string[]) => refreshOverlapBodies(data, k, token)))(changed).then(
-      () => {
-        if (projection) for (const k of changed) rememberOverlapBodySig(k, JSON.stringify(projection.get(k) ?? []));
+      (ok) => {
+        // Cache only the bodies actually refreshed (#1279 review): a failed fetch/update is retried
+        // on the next pass instead of being remembered as rendered.
+        const refreshed = Array.isArray(ok) ? new Set(ok) : new Set(changed);
+        if (projection) for (const k of changed) if (refreshed.has(k)) rememberOverlapBodySig(k, JSON.stringify(projection.get(k) ?? []));
       },
       (err) => console.warn(`[overlap] ${prKey} body refresh: ${err}`),
     );
@@ -983,11 +1013,12 @@ function rememberOverlapBodySig(key: string, sig: string): void {
   }
 }
 
-/** When `prKey`'s currently open escalation was raised (its oldest open PR user task), or null. */
+/** When `prKey`'s currently open escalation was raised — the durable escalation's `asked_at`, stamped
+ * by the producer (not the inbox projection's observation time, #1279 review) — or null. */
 async function oldestOpenEscalation(data: DataLayer, prKey: string): Promise<string | null> {
   try {
-    const tasks = await userTasks(data).find({ subject_type: "pr", subject_key: prKey });
-    const ts = tasks.map((t) => String(t.created_at ?? "")).filter((x) => x !== "").sort();
+    const open = await escs(data).find({ pr_key: prKey, status: "open" });
+    const ts = open.map((e) => String(e.asked_at ?? "")).filter((x) => x !== "").sort();
     return ts[0] ?? null;
   } catch {
     return null;
