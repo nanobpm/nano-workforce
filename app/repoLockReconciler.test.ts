@@ -243,6 +243,36 @@ test("rebinding onto a key that already has a row on the repo keeps one row (no 
   assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
 });
 
+test("rebinding an exclusive hold onto a shared row keeps the exclusive hold (never weakens it)", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  seedLock(db, "o/r", "o/r#77", "shared", "queued", "0");
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  const rows = db.prepare(`SELECT run_key, mode, state, requested_at FROM repo_locks`).all().map((r) => ({ ...r }));
+  assert.deepEqual(rows, [{ run_key: "o/r#77", mode: "exclusive", state: "held", requested_at: "0" }]);
+});
+
+test("rebinding a queued shared row onto a held exclusive row keeps the held exclusive hold", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/r", "p1", "shared", "queued", "1");
+  seedLock(db, "o/r", "o/r#77", "exclusive", "held", "2");
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  const rows = db.prepare(`SELECT run_key, mode, state FROM repo_locks`).all().map((r) => ({ ...r }));
+  assert.deepEqual(rows, [{ run_key: "o/r#77", mode: "exclusive", state: "held" }]);
+});
+
+test("rebinding across repos coalesces per repo only", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/a", "p1", "exclusive", "held", "1");
+  seedLock(db, "o/b", "o/r#77", "shared", "held", "1");
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  const rows = db.prepare(`SELECT repo, run_key, mode FROM repo_locks ORDER BY repo`).all().map((r) => ({ ...r }));
+  assert.deepEqual(rows, [
+    { repo: "o/a", run_key: "o/r#77", mode: "exclusive" },
+    { repo: "o/b", run_key: "o/r#77", mode: "shared" },
+  ]);
+});
+
 test("an early grant (token not yet at wait-lock) is not published, then delivered once the subscription opens", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#2", "running");
@@ -321,6 +351,17 @@ test("startFeature restart of a converging feature rebinds its lock onto the in-
   assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["o/r#88", "held"]]);
   const { engine } = fakeEngine();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+});
+
+test("startFeature restart of a converging feature rebinds a FEATURE-key exclusive lock onto the PR key", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "converging");
+  seedPr(db, "o/r#88", "waiting_merge", "p9");
+  db.prepare(`UPDATE feature_runs SET process_key='9201', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
+  seedLock(db, "o/r", "o/r#4", "exclusive", "held", "1");
+  await withHermeticGithub(() => startFeature(data, restartEngine("9202"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  const rows = db.prepare(`SELECT run_key, mode, state FROM repo_locks`).all().map((r) => ({ ...r }));
+  assert.deepEqual(rows, [{ run_key: "o/r#88", mode: "exclusive", state: "held" }]);
 });
 
 test("restart before the poll: a resubmitted PR's old process-key lock stays resolvable and is released when it ends", async () => {

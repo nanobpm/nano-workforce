@@ -426,7 +426,7 @@ test("#1088: the merge->convergence handoff restarts the loop with the run's PER
       [{ pr_key: "o/r#1", derived_status: "waiting_merge" }],
     );
     // The handoff replaces the (empty) dependency set in one transaction: a no-op double suffices.
-    const noop = { exec: async () => ({ changed: 0 }) };
+    const noop = { exec: async () => ({ changed: 0 }), query: async () => [] };
     (data as unknown as { open: () => unknown }).open = () => ({ ...noop, tx: async (fn: (q: typeof noop) => Promise<unknown>) => fn(noop) });
     let seeded: Record<string, unknown> | undefined;
     const engine = {

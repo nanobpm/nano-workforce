@@ -553,8 +553,11 @@ export async function startFeature(
     // NULLs; once it moves on the reconciler could never resolve it again. A restart is also allowed from
     // `converging`, whose handed-off PR may still be in flight (e.g. waiting_merge): rebind the lock onto
     // the PR key so it keeps its exclusive hold until the PR itself ends. With no PR, release it.
-    if (trackedExisting.pr_key && trackedExisting.process_key) {
-      await rebindRepoLocks(data, trackedExisting.process_key, trackedExisting.pr_key);
+    // Rebind BOTH identities the prior incarnation may hold a lock under — its process key and the
+    // feature key — so a feature-key exclusive lock is not left on the replacement incarnation (which
+    // could release it before the handed-off PR ends).
+    if (trackedExisting.pr_key) {
+      await rebindRepoLocks(data, [trackedExisting.process_key ?? "", parsed.planKey], trackedExisting.pr_key);
     } else {
       await releaseRepoLocksOf(data, trackedExisting.process_key);
     }

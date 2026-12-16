@@ -105,6 +105,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
             if (/"repo_locks"/.test(sql)) return { changed: 0 };
             throw new Error(`memData.open().tx: unsupported statement: ${sql}`);
           },
+          query: async (sql: string) => {
+            if (/"repo_locks"/.test(sql)) return [];
+            throw new Error(`memData.open().tx: unsupported query: ${sql}`);
+          },
         }),
     }),
   } as any as DataLayer;

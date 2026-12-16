@@ -65,6 +65,10 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
       tx(fn: (q: any) => unknown) {
         return fn(this);
       },
+      query: async (sql: string) => {
+        if (/"repo_locks"/.test(sql)) return [];
+        throw new Error(`memData.query: unhandled sql: ${sql}`);
+      },
       exec: (sql: string, params: any[]) => {
         if (/"repo_locks"/.test(sql)) return { changed: 0 };
         if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {

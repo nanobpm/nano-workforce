@@ -3,15 +3,78 @@
 
 import type { DataLayer } from "@nanobpm/urban";
 
-/** Rebind every lock row keyed by a process key that is about to be replaced (the merge handoff
- *  re-points `pull_requests.process_key`) onto the run's stable identity, so the reconciler can still
- *  resolve its liveness afterwards. A row already present under `toKey` on the same repo wins. */
-export async function rebindRepoLocks(data: DataLayer, fromKey: string, toKey: string): Promise<void> {
-  if (!fromKey || fromKey === toKey) return;
+/** Rebind every lock row keyed by any of `fromKeys` (a process key that is about to be replaced by the
+ *  merge handoff, or a feature key a restart re-seeds) onto the run's stable identity `toKey`, so the
+ *  reconciler can still resolve its liveness afterwards. Colliding rows on the same repo are COALESCED,
+ *  never dropped: the surviving row keeps the strongest hold of all of them — `exclusive` if any was
+ *  exclusive, `held` if any was held (with the earliest request/grant and a held row's delivery mark) —
+ *  so a rebind can never weaken an in-flight exclusive hold into a shared or queued one. */
+export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readonly string[], toKey: string): Promise<void> {
+  const sources = [...new Set(typeof fromKeys === "string" ? [fromKeys] : fromKeys)].filter((k) => k && k !== toKey);
+  if (!toKey || sources.length === 0) return;
+  const keys = [toKey, ...sources];
   await data.open().tx(async (q) => {
-    await q.exec(`UPDATE OR IGNORE "repo_locks" SET "run_key" = ? WHERE "run_key" = ?`, [toKey, fromKey]);
-    await q.exec(`DELETE FROM "repo_locks" WHERE "run_key" = ?`, [fromKey]);
+    const rows = await q.query(
+      `SELECT "repo","mode","state","requested_at","granted_at","notified_at" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
+      keys,
+    );
+    const byRepo = new Map<string, LockRowShape[]>();
+    for (const r of rows) {
+      const row = toRow(r);
+      byRepo.set(row.repo, [...(byRepo.get(row.repo) ?? []), row]);
+    }
+    for (const [repo, group] of byRepo) {
+      const m = coalesceLockRows(group);
+      await q.exec(`DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" IN (${keys.map(() => "?").join(",")})`, [repo, ...keys]);
+      await q.exec(
+        `INSERT INTO "repo_locks"("repo","run_key","mode","state","requested_at","granted_at","notified_at") VALUES(?,?,?,?,?,?,?)`,
+        [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, m.notified_at],
+      );
+    }
   });
+}
+
+interface LockRowShape {
+  repo: string;
+  mode: string;
+  state: string;
+  requested_at: string;
+  granted_at: string | null;
+  notified_at: string | null;
+}
+
+function str(v: unknown): string | null {
+  return v == null ? null : String(v);
+}
+
+function toRow(r: Record<string, unknown>): LockRowShape {
+  return {
+    repo: String(r.repo),
+    mode: String(r.mode),
+    state: String(r.state),
+    requested_at: String(r.requested_at),
+    granted_at: str(r.granted_at),
+    notified_at: str(r.notified_at),
+  };
+}
+
+function minOf(vals: readonly (string | null)[]): string | null {
+  const present = vals.filter((v): v is string => v != null);
+  return present.length === 0 ? null : present.reduce((a, b) => (b < a ? b : a));
+}
+
+/** Merge colliding lock rows into the strongest single hold (exported for tests). */
+export function coalesceLockRows(rows: readonly LockRowShape[]): Omit<LockRowShape, "repo"> {
+  const held = rows.filter((r) => r.state === "held");
+  const isHeld = held.length > 0;
+  return {
+    mode: rows.some((r) => r.mode === "exclusive") ? "exclusive" : "shared",
+    state: isHeld ? "held" : "queued",
+    requested_at: minOf(rows.map((r) => r.requested_at)) ?? "",
+    granted_at: isHeld ? minOf(held.map((r) => r.granted_at)) : null,
+    // A merged hold is "delivered" if any held row was; a queued merge carries no delivery mark.
+    notified_at: isHeld ? minOf(held.map((r) => r.notified_at)) : null,
+  };
 }
 
 /** Release every lock row keyed by a process key that a restart is about to replace. The restarted run
