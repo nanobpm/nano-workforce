@@ -28,7 +28,20 @@ export function missingExamples(spec: unknown): string[] {
         const schema = isRecord(p.schema) ? p.schema : {};
         const leaf = schema.type === "array" && isRecord(schema.items) ? schema.items : schema;
         if (leaf.type !== "string" || "enum" in leaf) continue;
+        const isArray = schema.type === "array";
+        // An example must match its schema's shape: an array param needs an array example (or a
+        // scalar `items.example`); a scalar param must not carry an array example.
+        const shapeOk = (ex: unknown): boolean => (isArray ? Array.isArray(ex) : !Array.isArray(ex));
+        if ("example" in p && !shapeOk(p.example)) {
+          out.push(`${method.toUpperCase()} ${path} ${name} (example shape mismatch)`);
+          continue;
+        }
+        if ("example" in schema && !shapeOk(schema.example)) {
+          out.push(`${method.toUpperCase()} ${path} ${name} (example shape mismatch)`);
+          continue;
+        }
         if ("example" in p || "examples" in p || "example" in schema) continue;
+        if (isArray && "example" in leaf && !Array.isArray(leaf.example)) continue;
         out.push(`${method.toUpperCase()} ${path} ${name}`);
       }
     }
@@ -47,12 +60,20 @@ test("missingExamples flags a bare string param and accepts example/enum", () =>
             { name: "c", in: "query", schema: { type: "array", items: { type: "string", enum: ["x"] } } },
             { name: "token", in: "query", schema: { type: "string" } },
             { name: "n", in: "query", schema: { type: "integer" } },
+            { name: "d", in: "query", example: "o/r", schema: { type: "array", items: { type: "string" } } },
+            { name: "e", in: "query", example: ["o/r"], schema: { type: "array", items: { type: "string" } } },
+            { name: "f", in: "query", schema: { type: "array", items: { type: "string", example: "o/r" } } },
+            { name: "g", in: "query", example: ["o/r"], schema: { type: "string" } },
           ],
         },
       },
     },
   };
-  assertEquals(missingExamples(spec), ["GET /x a"]);
+  assertEquals(missingExamples(spec), [
+    "GET /x a",
+    "GET /x d (example shape mismatch)",
+    "GET /x g (example shape mismatch)",
+  ]);
 });
 
 test("every free-form string parameter in openapi.yaml has an example or enum (#1053)", () => {

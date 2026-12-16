@@ -5461,7 +5461,7 @@ paths:
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
-          example: "owner/repo"
+          example: ["owner/repo"]
           required: false
           schema:
             type: array
@@ -5470,7 +5470,7 @@ paths:
           description: "Only rows in this owner/repo (repeatable)."
         - name: key
           in: query
-          example: "owner/repo#123"
+          example: ["owner/repo#123"]
           required: false
           schema:
             type: array
@@ -5860,7 +5860,7 @@ paths:
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
-          example: "owner/repo"
+          example: ["owner/repo"]
           required: false
           schema:
             type: array
@@ -5869,7 +5869,7 @@ paths:
           description: "Only escalations whose subject is in this owner/repo (repeatable)."
         - name: key
           in: query
-          example: "owner/repo#123"
+          example: ["owner/repo#123"]
           required: false
           schema:
             type: array
