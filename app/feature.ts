@@ -25,7 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
-import { admitRepoLock } from "./repoLockStore.ts";
+import { admitRepoLock, wakeLockWaiter } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -727,6 +727,9 @@ export async function startFeature(
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    // The instance may already have hit `lock-acquire` before its key was bound and been refused by
+    // the incarnation fence; wake it so it re-acquires now rather than after its re-check timer.
+    await wakeLockWaiter(engine, parsed.planKey);
     return { featureKey: parsed.planKey, outcome: "started", processKey, alreadyRunning: false, baseBranch: base, effective: deriveEffectiveSettings(seeded) };
   }
   // The engine accepted the start but returned NO instance key — nothing was actually dispatched.

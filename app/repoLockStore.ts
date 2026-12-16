@@ -99,6 +99,23 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
   return out;
 }
 
+/** Wake a feature run parked on `gw-wait-lock` so it re-enters `lock-acquire` now instead of on its
+ *  re-check timer. Purely a wake-up: `wait-lock` routes back to `lock-acquire`, which re-runs the grant
+ *  rule and the incarnation fence, so it never grants anything itself (no variables are sent).
+ *
+ *  `startFeature` calls it once it has bound the instance's `process_key` (issue #1315): the instance can
+ *  reach `lock-acquire` while `createInstance` is still running, before the key is bound, and the exact
+ *  incarnation fence then refuses it. Waking it re-runs the acquire with the key bound. A lost publish
+ *  only falls back to the re-check timer. */
+export async function wakeLockWaiter(engine: EngineClient | null, runKey: string): Promise<void> {
+  if (!engine) return;
+  try {
+    await engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} });
+  } catch (err) {
+    console.warn(`[repo-lock] wake ${runKey} failed: ${err}`);
+  }
+}
+
 /** Re-run the grant rule for `repo`, persist the grants, un-park the granted feature runs, and publish
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
 async function regrant(data: DataLayer, engine: EngineClient | null, repo: string, ts: string, self?: string): Promise<string[]> {
