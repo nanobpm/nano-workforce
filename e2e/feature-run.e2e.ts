@@ -146,7 +146,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-converge->End"),
+          flows.includes("gw-converge->lock-release") && flows.includes("lock-release->End"),
           `converge=false took the raise-only branch (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("gw-converge->converge"), "the converge hand-off branch was NOT taken");
@@ -294,7 +294,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         await app.settle();
         const flows2 = takenFlows(app);
         assert.ok(flows2.includes("feature-blocked->record-blocked-ack"), "ack routes through record-blocked-ack");
-        assert.ok(flows2.includes("record-blocked-ack->End"), "the acknowledged run ends");
+        assert.ok(flows2.includes("record-blocked-ack->lock-release") && flows2.includes("lock-release->End"), "the acknowledged run ends");
         // The acknowledged run settles at terminal blocked with the operator note recorded.
         await assertThatDb(app)
           .table("feature_runs")

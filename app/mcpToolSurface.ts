@@ -194,8 +194,11 @@ export const MCP_TOOL_COUNT_BUDGET = 66;
  * RAISE PROVENANCE — 100_000 → 101_000 (issue 1223): the read-only `listUnmanagedPrs` door and its
  * `adoptPr` remedy (see MCP_TOOL_COUNT_BUDGET). Measured 100,785 bytes serialized. Deliberate,
  * documented growth of a new operator surface — not schema fat.
+ *
+ * RAISE PROVENANCE — 101_000 → 101_500 (issue 1315): the repo-lock `exclusive` flag on both
+ * `startFeature` variants (descriptions already trimmed to one line). Measured 101,248 bytes.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 101_000;
+export const MCP_SURFACE_BYTES_BUDGET = 101_500;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
