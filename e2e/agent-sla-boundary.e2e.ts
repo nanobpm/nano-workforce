@@ -270,7 +270,7 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
         const view = await app.db
           .table<{ feature_key: string; agent_sla: string | null }>("feature_read_model", "feature_key")
           .findOne({ feature_key: "owner/repo#8" });
-        assert.equal(view?.agent_sla, "PT4H (explicit)", "the feature page shows the effective SLA + source");
+        assert.equal(view?.agent_sla, "PT4H (explicit); implement: PT4H (explicit)", "the feature page shows the effective SLA + source");
       },
       async (app) => {
         parkAgent(app, "senior:feature");
