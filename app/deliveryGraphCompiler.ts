@@ -158,6 +158,35 @@ export function requiredEmitsByNodeId(
   return out;
 }
 
+/**
+ * Issue #1028 (PR #1302 review): the required emits of `producer` that a `skipped` agent may leave null.
+ * A fact is exempt only when EVERY consumer that binds it can complete as a skip no-op: a
+ * `connector` with a converge target (`skippedConvergeSources`) or a `wait` (late-bound probe target,
+ * `skippedTargetDetail`); a policy-flagged agent's lowered enrollment is itself a skip-aware converge
+ * connector. Any other consumer (a non-converge connector, a human, an agent) ignores the skip marker,
+ * so it keeps the non-null producer gate. Fails closed: an unknown consumer kind is never skip-aware.
+ */
+export function skipExemptEmits(
+  producer: { id: string; kind: string },
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string }[],
+): Set<string> {
+  const exempt = new Set<string>();
+  if (producer.kind !== "agent") return exempt;
+  const blocked = new Set<string>();
+  for (const e of edges) {
+    if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
+    const consumer = nodes.find((n) => n.id === e.to);
+    const aware =
+      consumer !== undefined &&
+      (consumer.kind === "wait" || (consumer.kind === "connector" && isConvergeTarget(consumer.connector.target.trim())));
+    if (aware) exempt.add(e.fromFact);
+    else blocked.add(e.fromFact);
+  }
+  for (const f of blocked) exempt.delete(f);
+  return exempt;
+}
+
 export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boolean }): string | null {
   if (agent.merge === true) return CONVERGE_MERGE_TARGET;
   if (agent.converge === true) return CONVERGE_TARGET;
@@ -548,6 +577,9 @@ interface NodeWiring {
    * populating a required emit in this set — a null routing fact would match no exclusive-split arm
    * (e.g. an exhaustive `== true`/`== false` split with no default) and strand the run (PR #1302). */
   guardFacts: ReadonlySet<string>;
+  /** Required emits a `skipped` agent may leave null: only those whose EVERY consumer is skip-aware
+   * (see {@link skipExemptEmits}). Any other consumer still needs the non-null producer gate. */
+  skipExemptFacts: ReadonlySet<string>;
 }
 
 /** Fetch a key that MUST be present (every node id was registered in the map above). Returns the
@@ -729,6 +761,7 @@ export async function compileDeliveryGraphSemantic(
           .map((e) => resolveDeliveryFrom(e.when ?? "", nodeFacts).fact)
           .filter((f): f is string => f !== undefined),
       ),
+      skipExemptFacts: skipExemptEmits(node, nodes, resolvedEdges),
     };
     wirings.push(wiring);
     wiringById.set(node.id, wiring);
@@ -2089,7 +2122,7 @@ function innerBodyLines(w: NodeWiring, requiredEmits: ReadonlySet<string>, displ
       // A routing-only guard fact (a `when` on an outgoing edge, never bound as data) stays optional for a
       // normal completion (#731), but on a split with NO default arm a SKIPPED agent that leaves it null
       // matches no arm and strands the run — so it is gated for the skip case (PR #1302 adversarial review).
-      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name) || w.guardFacts.has(f.name)), emits: nodeEmits, guardFacts: w.guardFacts, dataRequired: requiredEmits };
+      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name) || w.guardFacts.has(f.name)), emits: nodeEmits, guardFacts: w.guardFacts, dataRequired: requiredEmits, skipExempt: w.skipExemptFacts };
       // The executable `<zeebe:taskDefinition type=…>` MUST carry the raw `jobType` verbatim for worker
       // routing (validateDeliveryGraph rejects a URL-shaped/credential-bearing jobType, so it can never
       // be a leak here), but the `descriptor` is embedded by `serviceBodyLines` into the operator-visible
@@ -2212,6 +2245,7 @@ function agentContractProceedCondition(
   requiredEmits: readonly DeliveryFact[],
   guardFacts: ReadonlySet<string> = new Set(),
   requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
+  skipExempt: ReadonlySet<string> = new Set(),
 ): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
@@ -2222,7 +2256,12 @@ function agentContractProceedCondition(
   // fact matches no exclusive-split arm and would strand the run at the gateway (PR #1302 review).
   const emitClauses = requiredEmits.map((f) => {
     const present = `(is defined(${f.name}) and ${f.name} != null)`;
-    if (!guardFacts.has(f.name)) return `(${skipped} or ${present})`;
+    if (!guardFacts.has(f.name)) {
+      // A required data emit is skip-exempt only when every consumer handles a skip (PR #1302 review):
+      // a non-converge connector would otherwise dispatch with the null input.
+      if (requiredNames.has(f.name) && !skipExempt.has(f.name)) return present;
+      return `(${skipped} or ${present})`;
+    }
     return requiredNames.has(f.name) ? present : `(not${skipped} or ${present})`;
   });
   return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
@@ -2300,7 +2339,7 @@ function serviceBodyLines(
   taskDefAttr: string,
   taskProps: readonly string[],
   descriptor: string,
-  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[]; guardFacts?: ReadonlySet<string>; dataRequired?: ReadonlySet<string> },
+  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[]; guardFacts?: ReadonlySet<string>; dataRequired?: ReadonlySet<string>; skipExempt?: ReadonlySet<string> },
   taskHeaders: readonly string[] = [],
   taskName: string = nodeId,
   // The node's kind (`agent`/`connector`) and its OWN declared emits. A connector passes
@@ -2392,7 +2431,7 @@ function serviceBodyLines(
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
-      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired))} target="${contractMetVar}" />`]
+      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt))} target="${contractMetVar}" />`]
       : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",

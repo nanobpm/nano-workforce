@@ -4603,7 +4603,8 @@ test("#1028 a skipped agent is not exempted from a required emit that drives its
   const cond = (m[1] ?? "").replaceAll("&quot;", '"');
   assert(!cond.includes('status = "skipped") or (is defined(approved)'), "the routing fact is not skip-exempt");
   assert(cond.includes("(is defined(approved) and approved != null)"), "the routing fact must be non-null");
-  assert(cond.includes('status = "skipped") or (is defined(note)'), "a non-routing required emit stays skip-exempt");
+  // `nano-workforce:converge` is not a converge target, so its consumer ignores a skip (thread r4947287755).
+  assert(cond.includes("(is defined(note) and note != null)") && !cond.includes('status = "skipped") or (is defined(note)'), "a fact bound only into a skip-unaware connector is not skip-exempt");
 });
 
 // PR #1302 adversarial review: a ROUTING-ONLY guard fact (node-level edges, never a required emit)
@@ -4650,4 +4651,29 @@ test("#1028 waitSkipped is seeded null on every wait's enclosing scope (no stale
     const io = s.slice(0, s.indexOf("</zeebe:ioMapping>"));
     assert(io.includes('<zeebe:input source="=null" target="waitSkipped" />'), `${id} seeds waitSkipped on its own enclosing scope`);
   }
+});
+
+// PR #1302 review (thread r4947287755): a required emit is skip-exempt only when EVERY consumer handles a
+// skip. A non-converge connector ignores the skip marker and would dispatch with the null input, so a
+// skipped agent must still populate a fact it consumes; a converge connector or a wait may take the skip.
+test("#1028 a required emit consumed by a skip-unaware connector is not skip-exempt", async () => {
+  const gateFor = (bpmn: string, fact: string): string => {
+    const m = bpmn.match(new RegExp(`<zeebe:output source='([^']*is defined\\(${fact}\\)[^']*)' target="[^"]*contractMet[^"]*"`));
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (consumers: Record<string, unknown>[]) => ({
+    name: "skip-consumers",
+    nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "pr", type: "pr" }] }, ...consumers],
+    edges: consumers.map((c) => ({ from: "a.pr", to: String(c.id) })),
+  });
+  const slack = { id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } };
+  const conv = { id: "conv", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } };
+  const wait = { id: "w", kind: "wait", wait: { kind: "pr", target: "a.pr", match: { prState: "merged" } } };
+  const slackOnly = gateFor((await compileOk(graph([slack]))).bpmn, "pr");
+  assert(!slackOnly.includes('status = "skipped") or (is defined(pr)'), "a slack consumer keeps the non-null gate");
+  const mixed = gateFor((await compileOk(graph([conv, slack]))).bpmn, "pr");
+  assert(!mixed.includes('status = "skipped") or (is defined(pr)'), "one skip-unaware consumer keeps the gate");
+  const aware = gateFor((await compileOk(graph([conv, wait]))).bpmn, "pr");
+  assert(aware.includes('status = "skipped") or (is defined(pr)'), "converge + wait consumers take the skip");
 });
