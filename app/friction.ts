@@ -199,8 +199,12 @@ function isWordLike(core: string): boolean {
 
 /** A path segment is path-like when it has no mixed upper/lower/digit token shape or reads as words. */
 function isPathSeg(seg: string): boolean {
-  const mixed = /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /[0-9]/.test(seg);
-  return seg.length > 0 && !/[+=]/.test(seg) && (!mixed || isWordLike(seg));
+  if (seg.length === 0 || /[+=]/.test(seg)) return false;
+  // Short segments, pure digits and single-case segments are path-like; any longer segment mixing
+  // upper and lower case must read as words, so a token cannot split its character classes across
+  // slash segments to dodge redaction.
+  if (seg.length < 4 || /^[0-9]+$/.test(seg) || !/[A-Z]/.test(seg) || !/[a-z]/.test(seg)) return true;
+  return isWordLike(seg);
 }
 
 /** Fallback for unknown vendor token formats: mask long base64/base64url-ish runs that mix upper,
