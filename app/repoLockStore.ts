@@ -268,3 +268,38 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
   }
   return released;
 }
+
+/**
+ * The locks still live (not released) for the run behind `processKey`: rows bound to the incarnation,
+ * plus unbound (legacy/admitted) rows of its owning feature/PR run. The cancel door reads this AFTER
+ * releasing so it reports success only once the release is confirmed (PR #1330 review).
+ */
+export async function liveRepoLocksForProcess(data: DataLayer, processKey: string): Promise<number> {
+  const db = data.open();
+  const rows = await db.query<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM "repo_locks" WHERE "state" != '${RELEASED}' AND ("process_key" = ? OR ("process_key" IS NULL AND "run_key" IN (
+       SELECT "feature_key" FROM "feature_runs" WHERE "process_key" = ? UNION SELECT "pr_key" FROM "pull_requests" WHERE "process_key" = ?)))`,
+    [processKey, processKey, processKey],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+/** Release the run's locks, retrying transient failures, and confirm none remain. True once confirmed. */
+export async function releaseRepoLocksConfirmed(
+  data: DataLayer,
+  engine: EngineClient | null,
+  processKey: string,
+  attempts = 3,
+): Promise<{ confirmed: boolean; error?: string }> {
+  let error: string | undefined;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await releaseRepoLocksForProcess(data, engine, processKey);
+      if ((await liveRepoLocksForProcess(data, processKey)) === 0) return { confirmed: true };
+      error = "repo locks still held after release";
+    } catch (err) {
+      error = String(err);
+    }
+  }
+  return { confirmed: false, ...(error !== undefined ? { error } : {}) };
+}

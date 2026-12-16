@@ -211,6 +211,8 @@ function makeRecordApp(
   const data = {
     hasDefaultSource: () => true,
     source: bb.source,
+    // repo_locks is empty in these fakes: the lock release finds nothing and confirms zero live locks.
+    open: () => ({ query: async (sql: string) => (/COUNT/.test(sql) ? [{ n: 0 }] : []), exec: async () => ({ changed: 0 }) }),
     table: withTrackingViews((name: string, key = "id") =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
@@ -251,6 +253,8 @@ function makeSettlingRecordApp(
   const data = {
     hasDefaultSource: () => true,
     source: bb.source,
+    // repo_locks is empty in these fakes: the lock release finds nothing and confirms zero live locks.
+    open: () => ({ query: async (sql: string) => (/COUNT/.test(sql) ? [{ n: 0 }] : []), exec: async () => ({ changed: 0 }) }),
     table: withTrackingViews((name: string, key = "id") =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
@@ -667,4 +671,27 @@ test("PR #996 — when this request cannot take ownership of the provisional row
   };
   await call(app, { processInstanceKey: "960", actor: "request-b" });
   assertEquals(stores.run_cancellations.rows[0].committed, 0, "the stale caller's row is never committed");
+});
+
+test("PR #1330 — a cancel whose repo lock cannot be released is a 502, never a success", async () => {
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "o/r#30", process_key: "1330", status: "running" }], key: "feature_key" },
+    // biome-ignore lint/suspicious/noExplicitAny: test-only rows over a dynamic shape.
+    run_cancellations: { rows: [] as any[], key: "process_key" },
+  };
+  const { app } = makeSettlingRecordApp(stores, { readBackState: "TERMINATED" });
+  // biome-ignore lint/suspicious/noExplicitAny: test-only wrapping of the fake data layer.
+  const data = app.data as any;
+  // One lock row stays live no matter what the release does.
+  data.open = () => ({ query: async (sql: string) => (/COUNT/.test(sql) ? [{ n: 1 }] : []), exec: async () => ({ changed: 0 }) });
+  const res = await call(app, { processInstanceKey: "1330" });
+  assertEquals(res.status, 502);
+  assertEquals(res.body.ok, false);
+  assert(/repo lock/.test(res.body.error), "names the unreleased lock");
+  // And a release that throws is likewise never reported as success.
+  resetCancelKeyLocks();
+  stores.feature_runs.rows[0].derived_status = undefined;
+  data.open = () => ({ query: async () => { throw new Error("db busy"); }, exec: async () => ({ changed: 0 }) });
+  const res2 = await call(app, { processInstanceKey: "1330" });
+  assertEquals(res2.status, 502);
 });

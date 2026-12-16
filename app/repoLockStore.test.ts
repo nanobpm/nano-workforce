@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, releaseRepoLock, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -219,4 +219,19 @@ test("review r3: the NOCASE repo lookup is index-backed (no full scan of lock hi
   const { raw } = world();
   const plan = raw.prepare(`EXPLAIN QUERY PLAN SELECT * FROM repo_locks WHERE repo = ? COLLATE NOCASE`).all("o/r") as { detail: string }[];
   assertEquals(plan.some((p) => /USING INDEX ix_repo_locks_repo_nocase_state/.test(p.detail)), true);
+});
+
+test("PR #1330: releaseRepoLocksConfirmed confirms no live lock remains, and fails closed when the release cannot land", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p1" });
+  assertEquals(await liveRepoLocksForProcess(data, "p1"), 1);
+  // A release whose writes never land (here: the DB refuses every write) must NOT be confirmed.
+  // biome-ignore lint/suspicious/noExplicitAny: test-only wrapping of the data layer.
+  const broken: any = { ...data, open: () => ({ ...data.open(), exec: async () => { throw new Error("db busy"); } }) };
+  const failed = await releaseRepoLocksConfirmed(broken, engine, "p1");
+  assertEquals(failed.confirmed, false);
+  assertEquals(await liveRepoLocksForProcess(data, "p1"), 1, "the lock is still held");
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "p1")).confirmed, true);
+  assertEquals(await liveRepoLocksForProcess(data, "p1"), 0);
 });
