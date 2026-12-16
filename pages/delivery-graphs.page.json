@@ -130,21 +130,21 @@
     },
     {
       "type": "appView",
-      "id": "delivery-graphs-compose",
-      "props": {
-        "title": "Compose \u2192 preview \u2192 stage",
-        "embed": "./delivery-graphs/embed.html",
-        "standalone": "./delivery-graphs/standalone.html",
-        "fill": true
-      }
-    },
-    {
-      "type": "appView",
       "id": "delivery-graphs-staged",
       "props": {
         "title": "Staged proposals",
         "embed": "./delivery-graphs/staged-embed.html",
         "standalone": "./delivery-graphs/staged-standalone.html",
+        "fill": true
+      }
+    },
+    {
+      "type": "appView",
+      "id": "delivery-graphs-compose",
+      "props": {
+        "title": "Compose \u2192 preview \u2192 stage",
+        "embed": "./delivery-graphs/embed.html",
+        "standalone": "./delivery-graphs/standalone.html",
         "fill": true
       }
     },
