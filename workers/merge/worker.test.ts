@@ -414,8 +414,7 @@ test("pr.merge routes a refused merge through the blocked branch (escalation pay
         true,
       );
       assertEquals(calls.some((c) => /\/comments$/.test(c.url)), false);
-      assertEquals(stores.merges.length, 1);
-      assertEquals(stores.merges[0].outcome, "blocked");
+      assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-abandoned", "blocked"]);
     },
   );
 });
@@ -452,8 +451,7 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
         calls.some((c) => /\/pulls\/\d+\/merge$/.test(c.url) && c.method === "PUT"),
         true,
       );
-      assertEquals(stores.merges.length, 1);
-      assertEquals(stores.merges[0].outcome, "retry");
+      assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-abandoned", "retry"]);
     },
   );
 });
@@ -1065,7 +1063,7 @@ test("pr.merge #1134: merge race — an edge written while the land is in flight
       assertEquals(out.mergeStatus, "merged");
       await writer;
       // The edge lands only AFTER the merge decision was recorded — never between check and land.
-      assertEquals(events, ["merge-put", "edge-written after 1 merge row(s)"]);
+      assertEquals(events, ["merge-put", "edge-written after 2 merge row(s)"]); // reservation + merged row
     },
   );
 });
@@ -1528,4 +1526,28 @@ test("pr.merge #1140: a push during the late draft re-read before posting retrie
     const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
     assertEquals(posts.length, 0, "no queue command for the unreviewed head");
   });
+});
+
+test("pr.merge reserves an outstanding ledger entry BEFORE the native merge call (PR #1314 review)", async () => {
+  // A crash / failed audit insert after `mergePr` armed auto-merge must still leave an outstanding
+  // entry the held-PR withdrawal pass can cancel: the reservation exists while the PUT is in flight.
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  let outstandingDuringPut: unknown = "unset";
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) {
+        outstandingDuringPut = outstandingQueueEntry(stores.merges);
+        return new Response("Pull Request is not mergeable", { status: 405, statusText: "Method Not Allowed" });
+      }
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      return null;
+    },
+    async () => {
+      await reviewedHandler({ variables: { prKey: "acme/widgets#12", repo: "acme/widgets", prNumber: 12 } } as any, app);
+    },
+  );
+  assertEquals(outstandingDuringPut !== null && outstandingDuringPut !== "unset", true);
+  // A definitive refusal releases the reservation, so nothing stays outstanding.
+  assertEquals(outstandingQueueEntry(stores.merges), null);
 });
