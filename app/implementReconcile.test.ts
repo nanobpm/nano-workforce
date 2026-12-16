@@ -776,3 +776,62 @@ test("reconcileImplement (#1143): an epic child's recovered PR is attributed to 
   assertEquals(d.creates[0].title, "feat: owner/repo#55 issue-55 (recovered delivery)");
   assertEquals(bodies[0].split("\n").slice(0, 2), ["Refs owner/repo#55", "Part of owner/repo#7"]);
 });
+
+// Issue #1198: a plan-local id (t1) slice is auto-opened ONLY with verified per-run ownership — the
+// remote branch head is exactly the SHA the supervisor reported pushing for THIS run.
+test("reconcileImplement (#1198): plan-local id whose remote head IS this run's supervisor-pushed head → opens a draft PR", async () => {
+  const bodies: string[] = [];
+  const d = deliverIo(2, undefined, { head: "abc123", messages: ["feat: t1 work"] });
+  const io = {
+    ...d.io,
+    createPr: async (r: string, h: string, b: string, title: string, body: string, draft: boolean) => {
+      bodies.push(body);
+      return d.io.createPr(r, h, b, title, body, draft);
+    },
+  };
+  const res = await reconcileImplement(
+    { status: "opened", pr: null, subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "epic/x", pushedHead: "ABC123" },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, true);
+  assertEquals(res.status, "opened");
+  assertEquals(res.pr, "owner/repo#900");
+  assertEquals(d.creates, [{ head: "feat/t1", base: "epic/x", title: "feat: owner/repo#7 t1 (recovered delivery)", draft: true }]);
+  assertEquals(bodies[0].split("\n")[0], "Refs owner/repo#7");
+  assertEquals(bodies[0].includes("Part of"), false);
+});
+
+for (const [name, pushedHead, branch] of [
+  ["no supervisor-reported head", undefined, undefined],
+  ["a blank reported head", "  ", undefined],
+  ["a remote head that differs from this run's push (another plan's leftover)", "def456", undefined],
+  ["a matching head on a NON-deterministic reported branch", "abc123", "feat/custom"],
+] as const) {
+  test(`reconcileImplement (#1198): plan-local id with ${name} escalates unverified — no PR opened`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead, branch },
+      async () => [],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.retry, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+test("reconcileImplement (#1198): plan-local id with a verified push but nothing over base → confirmed absent, retry", async () => {
+  const d = deliverIo(0, undefined, { head: "abc123" });
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    async () => [],
+    "t",
+    d.io,
+  );
+  assertEquals(res.retry, true);
+  assertEquals(d.creates.length, 0);
+});

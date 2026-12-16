@@ -64,6 +64,7 @@ export function resolveReportedBranch(vars: Record<string, unknown>): string | u
 const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
+  const push = supervisorPush(job.variables);
   const res = await reconcileImplement(
     {
       status: job.variables.status,
@@ -76,7 +77,9 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
       retried: job.variables.implementRetried,
       branch: resolveReportedBranch(job.variables),
       // Issue #1193: a false "restore GitHub auth" escalation (supervisor pushed) reconciles, not pages.
-      supervisorPushed: supervisorPush(job.variables).pushed,
+      supervisorPushed: push.pushed,
+      // Issue #1198: the supervisor's pushed head proves per-run ownership of a plan-local slice branch.
+      pushedHead: push.head,
     },
     listPrsForHead,
     process.env.GITHUB_TOKEN ?? "",

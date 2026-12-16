@@ -61,6 +61,11 @@ export interface ReconcileImplementInput {
   /** Whether the supervisor's post-round push SUCCEEDED (issue #1193). With an auth-fault `question` it
    *  marks a FALSE "restore GitHub auth" escalation: reconcile the pushed branch instead of paging. */
   supervisorPushed?: boolean;
+  /** The head SHA the supervisor reported pushing for THIS run's implement round (issue #1198) — the
+   *  per-run branch-ownership proof. A plan-local task id (`t1`) does not make `feat/<id>` globally
+   *  unique, so its pushed branch is auto-opened ONLY when the remote branch head is exactly this SHA:
+   *  the branch then carries this run's own push, never another plan's leftover. */
+  pushedHead?: unknown;
 }
 
 /** The reconcile decision. `reconciled` is the `ic_reconcile_gw` gate: true → adopt-and-converge (with
@@ -363,11 +368,16 @@ async function reconcileImplementCore(
       // a plan-local id (`t1`) may name another plan's leftover branch. Auto-open ONLY the
       // deterministic branch of a globally-unique id, and only when its commits reference `#<N>`
       // (checked in openPrFromAheadBranch). Any other pushed branch escalates unverified.
+      if (branch !== implementCellBranch(taskId)) return escalate;
       const issueNumber = globallyUniqueIssueNumber(taskId);
-      if (issueNumber === null || branch !== implementCellBranch(taskId)) return escalate;
+      // Issue #1198: a plan-local id is owned by THIS run only when the remote head is exactly the SHA
+      // the supervisor reported pushing for this run (verified per-run ownership); anything else —
+      // no reported head, or a head that moved/belongs to another plan — escalates unverified.
+      if (issueNumber === null && !ownsByRunPush(head, input.pushedHead)) return escalate;
       // Attribute the CHILD's own issue (issue #1143) — `issue-<N>` names an issue in the run's repo,
-      // which for an epic slice is NOT the epic subject `parsed.prKey`.
-      const issueKey = `${parsed.repo}#${issueNumber}`;
+      // which for an epic slice is NOT the epic subject `parsed.prKey`. A plan-local slice has no issue
+      // of its own, so it is attributed to the run's subject.
+      const issueKey = issueNumber === null ? parsed.prKey : `${parsed.repo}#${issueNumber}`;
       const outcome = await openPrFromAheadBranch(
         parsed.repo,
         branch,
@@ -376,7 +386,7 @@ async function reconcileImplementCore(
         token,
         recoveredPrTitle(issueKey, taskId),
         recoveredPrBody(issueKey, branch, parsed.prKey),
-        issueNumber,
+        issueNumber ?? undefined,
       );
       if (outcome.kind === "created") {
         return {
@@ -484,6 +494,13 @@ export function globallyUniqueIssueNumber(taskId: string): number | null {
   if (!m) return null;
   const n = Number(m[1]);
   return Number.isSafeInteger(n) ? n : null;
+}
+
+/** Per-run ownership proof (issue #1198): the remote branch head equals the head SHA the supervisor
+ *  reported pushing for this run. Compared case-insensitively; a blank/absent reported head never owns. */
+export function ownsByRunPush(remoteHead: string, pushedHead: unknown): boolean {
+  const want = str(pushedHead)?.toLowerCase();
+  return want !== undefined && remoteHead.trim().toLowerCase() === want;
 }
 
 /** Whether any commit message references issue `#<n>` OF `repo` (word-bounded, so `#11` never matches
