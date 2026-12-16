@@ -15,6 +15,10 @@ recipe. Without MCP, use the curl door in the §10 crosswalk. If the deployment 
 read endpoints (`/version`, `/status`, `/escalations`, `/agent`, `/agent/guide`, …) are
 guarded too, not only the POSTs.
 
+**CLI.** The same operations are generated as `c8ctl nwf …` commands from this instance's
+OpenAPI spec. The bootstrap skill at `__BASE__/agent/skill` sets that up, and the driver skill
+at `__BASE__/agent/skill?variant=driver` is the playbook for it.
+
 ---
 
 ## 0. Orient yourself first

@@ -34,11 +34,58 @@ test("returns 200 with the SKILL.md markdown and metadata", async () => {
   assert(typeof r.body.skill === "string" && r.body.skill.length > 200);
 });
 
-test("the skill is the portable bootstrap: frontmatter + fetch-the-live-guide", async () => {
+test("the default skill is the c8ctl bootstrap (issue #1310)", async () => {
   const md = ((await handler(input(), app)) as any).body.skill as string;
-  assert(md.includes("name: nano-workforce"), "carries the skill frontmatter");
-  assert(md.includes("/agent"), "bootstraps by fetching the live operator guide");
-  assert(md.includes("Confirm which instance") || md.includes("confirm"), "tells the agent to confirm the target instance");
+  assert(md.includes("name: nano-workforce\n"), "carries the bootstrap frontmatter");
+  assert(md.includes("npm i -g @camunda8/cli"), "installs c8ctl");
+  assert(md.includes("c8ctl extension add nwf") && md.includes("--operator"), "adds the extension with operator ops");
+  assert(md.includes("c8ctl nwf version"), "smoke-tests the extension");
+  assert(md.includes("c8ctl extension update nwf"), "refreshes a stale spec");
+  assert(md.includes("variant=driver"), "fetches the driver skill");
+  assert(md.includes("https://github.com/camunda/c8ctl/issues/1422"), "TODO links the upstream per-profile fix");
+  assert(!/__[A-Z_]+__/.test(md), "no unsubstituted placeholder");
+});
+
+test("bootstrap renders a standalone deploy's spec/base paths", async () => {
+  const md = ((await handler(input({ host: "wf.example.com:3000" }), app)) as any).body.skill as string;
+  assert(md.includes("--spec /app/api-docs/openapi.json \\\n  --base-url /app/api "), "relative paths");
+  assert(md.includes("--spec http://wf.example.com:3000/app/api-docs/openapi.json"), "absolute spec URL");
+  assert(md.includes("--base-url http://wf.example.com:3000/app/api "), "absolute API base");
+});
+
+test("bootstrap renders the console app-view prefix's spec/base paths", async () => {
+  const r = input(
+    { host: "agents.example.ts.net", "x-forwarded-proto": "https" },
+    "/console/app-view/Workforce/app/api/agent/skill",
+  );
+  const md = ((await handler(r, app)) as any).body.skill as string;
+  assert(
+    md.includes("--spec /console/app-view/Workforce/app/api-docs/openapi.json \\\n  --base-url /console/app-view/Workforce/app/api "),
+    "relative paths carry the app-view prefix",
+  );
+  assert(md.includes("https://agents.example.ts.net/console/app-view/Workforce/app/api-docs/openapi.json"));
+  assert(md.includes("https://agents.example.ts.net/console/app-view/Workforce/app/mcp"), "MCP alternative URL");
+});
+
+test("variant=driver serves the generic driver skill", async () => {
+  const r = input({ host: "wf.example.com" });
+  r.query = { variant: "driver" } as any;
+  const md = ((await handler(r, app)) as any).body.skill as string;
+  assert(md.includes("name: nano-workforce-driver"), "driver frontmatter");
+  assert(md.includes("http://wf.example.com/app/api"), "renders this instance's base");
+  assert(!/__[A-Z_]+__/.test(md), "no unsubstituted placeholder");
+  // No machine-specific details from the operator's private skill (issue #1310).
+  for (const leak of ["agents-vm", "58081", "omarchy", "merlin", "tail685e11", "d8ctl"]) {
+    assert(!md.toLowerCase().includes(leak), `driver skill leaks machine-specific detail: ${leak}`);
+  }
+});
+
+test("an unknown variant is a 400", async () => {
+  const r = input();
+  r.query = { variant: "nope" } as any;
+  const res = (await handler(r, app)) as any;
+  assertEquals(res.status, 400);
+  assertEquals(res.body.issues[0].path, "variant");
 });
 
 test("baseUrl is keyed to the request's control-API base; no placeholder leaks", async () => {
