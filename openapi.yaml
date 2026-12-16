@@ -2682,7 +2682,7 @@ components:
               type: string
             source:
               type: string
-              description: explicit | label:<name> | default
+              description: explicit | label:<name> | type:<jobType> (e.g. type:senior:feature, the normal feature/plan default) | default
     SubmitResult:
       type: object
       required:
