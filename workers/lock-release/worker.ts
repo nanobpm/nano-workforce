@@ -11,7 +11,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
   if (!featureKey || !repo) {
     throw new Error("lock.release: featureKey and repo are required — the feature.bpmn lock-release dataEnvelope has regressed");
   }
-  const { released, granted } = await releaseRepoLock(app.data, app.engine, { repo, runKey: featureKey });
+  const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+  const { released, granted } = await releaseRepoLock(app.data, app.engine, { repo, runKey: featureKey, processKey });
   app.log.info("lock.release", { featureKey, repo, released, granted });
   return {};
 };

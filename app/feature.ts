@@ -25,6 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
+import { admitRepoLock } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -613,6 +614,9 @@ export async function startFeature(
       updated_at: ts,
     });
   }
+  // Mark the run lock-aware before its instance starts (issue #1315 review): its pre-acquire readiness
+  // wait must never count as an implicit legacy holder of the repo lock.
+  await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.planKey, now: ts });
   const taskId = featureTaskId(parsed.number);
   // Pre-PR feature branch (issue #684): the deterministic `feat/<task.id>` the harness creates off the
   // base for the implementation agent (the agent-guide's `feat/*` convention), matching `task.id`.

@@ -81,7 +81,8 @@ function makeApp() {
     };
   };
   const app = {
-    data: { table: withTrackingViews(table) },
+    // `open()` is the raw-SQL seam (repo-lock admission); a no-op here.
+    data: { table: withTrackingViews(table), open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }) },
     engine: {
       createInstance: (req: { processDefinitionId?: string; variables?: Record<string, unknown> }) => {
         started.push(req);

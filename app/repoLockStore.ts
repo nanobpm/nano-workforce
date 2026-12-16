@@ -21,6 +21,15 @@ export const WAITING_LOCK_STATUS = "waiting_lock";
  *  is never mistaken for an implicit legacy holder. A later acquire by the same run key re-queues it. */
 const RELEASED = "released";
 
+/** A lock-aware run admitted by `startFeature` that has not reached `lock-acquire` yet (e.g. parked in
+ *  its readiness preflight). The row is never granted or counted as a live request, but it marks the
+ *  run as lock-aware, so its pre-acquire wait is never mistaken for an implicit legacy holder — which
+ *  could deadlock it against an exclusive run it is itself waiting on (issue #1315 review). */
+const ADMITTED = "admitted";
+
+/** States that are a live request/hold the grant rule sees. */
+const isLive = (state: string): boolean => state === "held" || state === "queued";
+
 interface RepoLockRow {
   repo: string;
   run_key: string;
@@ -28,6 +37,7 @@ interface RepoLockRow {
   state: string;
   requested_at: string;
   granted_at: string | null;
+  process_key: string | null;
 }
 
 /** Normalise a caller-supplied mode: only the literal `exclusive` is exclusive; anything else is shared. */
@@ -67,7 +77,11 @@ interface TrackedPr {
  * is never counted a second time.
  */
 export async function implicitHolders(data: DataLayer, repo: string, rows?: readonly RepoLockRow[]): Promise<string[]> {
-  const locked = new Set((rows ?? (await rowsFor(data, repo))).map((r) => r.run_key));
+  const all = rows ?? (await rowsFor(data, repo));
+  // Any row (live, released tombstone, or admitted) marks its run lock-aware — never a legacy holder.
+  const locked = new Set(all.map((r) => r.run_key));
+  // But only a LIVE lock covers its linked PR: once released, the PR run is unprotected and counts.
+  const liveLocked = new Set(all.filter((r) => isLive(r.state)).map((r) => r.run_key));
   const db = data.open();
   const fv = trackingTargetFor("feature_runs");
   const pv = trackingTargetFor("pull_requests");
@@ -78,7 +92,7 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
   const prs = await db.query<TrackedPr>(`SELECT "pr_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
   const featureActive = new Set(activeStatusesFor("feature_runs"));
   const prActive = new Set(activeStatusesFor("pull_requests"));
-  const ownedPrs = new Set(features.filter((f) => locked.has(f.feature_key) && f.pr_key).map((f) => String(f.pr_key)));
+  const ownedPrs = new Set(features.filter((f) => liveLocked.has(f.feature_key) && f.pr_key).map((f) => String(f.pr_key)));
   const out: string[] = [];
   for (const f of features) if (featureActive.has(f.derived_status) && !locked.has(f.feature_key)) out.push(f.feature_key);
   for (const p of prs) if (prActive.has(p.derived_status) && !locked.has(p.pr_key) && !ownedPrs.has(p.pr_key)) out.push(p.pr_key);
@@ -89,7 +103,7 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
 async function regrant(data: DataLayer, engine: EngineClient | null, repo: string, ts: string, self?: string): Promise<string[]> {
   const rows = await rowsFor(data, repo);
-  const live = rows.filter((r) => r.state !== RELEASED);
+  const live = rows.filter((r) => isLive(r.state));
   const grants = planGrants(live.map(toEntry), await implicitHolders(data, repo, rows));
   const db = data.open();
   for (const runKey of grants) {
@@ -109,6 +123,39 @@ async function regrant(data: DataLayer, engine: EngineClient | null, repo: strin
     }
   }
   return grants;
+}
+
+/** Whether `processKey` is still the live incarnation of feature run `runKey`. A run with no
+ *  feature row (or whose key is not yet published) is not fenced; a terminal run or one re-seeded to
+ *  a different instance is not live. */
+async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
+  const fv = trackingTargetFor("feature_runs");
+  const rows = await data
+    .open()
+    .query<{ process_key: string | null; derived_status: string }>(
+      `SELECT "process_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "feature_key" = ?`,
+      [runKey],
+    );
+  const row = rows[0];
+  if (!row) return true;
+  if (!new Set(activeStatusesFor("feature_runs")).has(row.derived_status)) return false;
+  return row.process_key == null || row.process_key === processKey;
+}
+
+/** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
+ *  {@link ADMITTED}). Idempotent and non-destructive: an existing row (a prior incarnation's hold or
+ *  tombstone) is left alone — the new incarnation's fenced acquire takes it over. */
+export async function admitRepoLock(data: DataLayer, input: { repo: string; runKey: string; now?: string }): Promise<void> {
+  const ts = input.now ?? new Date().toISOString();
+  const repo = normaliseRepo(input.repo);
+  await withKeyLock(lockKey(repo), async () => {
+    await data
+      .open()
+      .exec(
+        `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${ADMITTED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
+        [repo, input.runKey, ts],
+      );
+  });
 }
 
 export interface AcquireResult {
@@ -131,12 +178,29 @@ export async function acquireRepoLock(
   input = { ...input, repo: normaliseRepo(input.repo) };
   return withKeyLock(lockKey(input.repo), async () => {
     const db = data.open();
+    const pk = input.processKey ?? null;
+    // Cancellation/supersession fence, UNDER the repo mutex: a cancel records the terminal state
+    // before it releases (operations/cancelInstance.ts), so an acquire that was waiting on the mutex
+    // sees the terminated (or replaced) incarnation here and creates/requeues nothing for it.
+    if (pk && !(await isLiveIncarnation(data, input.runKey, pk))) {
+      return { granted: false, mode: input.mode };
+    }
     await db.exec(
-      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at") VALUES (?,?,?,'queued',?,NULL)
+      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'queued',?,NULL,?)
        ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'queued',
-         "requested_at" = excluded."requested_at", "granted_at" = NULL WHERE "repo_locks"."state" = '${RELEASED}'`,
-      [input.repo, input.runKey, input.mode, ts],
+         "requested_at" = excluded."requested_at", "granted_at" = NULL, "process_key" = excluded."process_key"
+       WHERE "repo_locks"."state" IN ('${RELEASED}', '${ADMITTED}')
+          OR (excluded."process_key" IS NOT NULL AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key")`,
+      [input.repo, input.runKey, input.mode, ts, pk],
     );
+    // A pre-173 row (no owner yet) is adopted by its first fenced acquire.
+    if (pk) {
+      await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "process_key" IS NULL`, [
+        pk,
+        input.repo,
+        input.runKey,
+      ]);
+    }
     await regrant(data, engine, input.repo, ts, input.runKey);
     const mine = (await rowsFor(data, input.repo)).find((r) => r.run_key === input.runKey);
     const granted = mine?.state === "held";
@@ -155,14 +219,18 @@ export async function acquireRepoLock(
 export async function releaseRepoLock(
   data: DataLayer,
   engine: EngineClient | null,
-  input: { repo: string; runKey: string; now?: string },
+  input: { repo: string; runKey: string; processKey?: string | null; now?: string },
 ): Promise<{ released: boolean; granted: string[] }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
   return withKeyLock(lockKey(input.repo), async () => {
+    // Incarnation fence: a release that names its process only clears a row it owns (or an unbound
+    // one), so a superseded instance's late release never frees its replacement's lock.
+    const pk = input.processKey ?? null;
+    const guard = pk ? ` AND ("process_key" IS NULL OR "process_key" = ?)` : "";
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'`,
-      [input.repo, input.runKey],
+      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
+      [input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
     const granted = await regrant(data, engine, input.repo, ts);
     return { released: res.changed > 0, granted };
@@ -183,7 +251,7 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
   for (const runKey of owners) {
     const held = await db.query<{ repo: string }>(`SELECT "repo" FROM "repo_locks" WHERE "run_key" = ? AND "state" != '${RELEASED}'`, [runKey]);
     for (const { repo } of held) {
-      if ((await releaseRepoLock(data, engine, { repo, runKey })).released) released++;
+      if ((await releaseRepoLock(data, engine, { repo, runKey, processKey })).released) released++;
     }
   }
   return released;
