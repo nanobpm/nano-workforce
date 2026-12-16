@@ -1,3 +1,9 @@
+## [0.255.4](https://github.com/nanobpm/nano-workforce/compare/v0.255.3...v0.255.4) (2026-12-16)
+
+### Bug Fixes
+
+* **converge:** honour a current-head accept while an agent-only thread is open ([#1287](https://github.com/nanobpm/nano-workforce/issues/1287)) ([5ba85d5](https://github.com/nanobpm/nano-workforce/commit/5ba85d5551860a7aa52e39712ebe79c5938a9433)), closes [#1179](https://github.com/nanobpm/nano-workforce/issues/1179)
+
 ## [0.255.3](https://github.com/nanobpm/nano-workforce/compare/v0.255.2...v0.255.3) (2026-12-16)
 
 ### Bug Fixes
