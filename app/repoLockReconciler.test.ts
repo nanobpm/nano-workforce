@@ -148,7 +148,67 @@ test("a grant whose row moved meanwhile is not published", async () => {
     publishGranted: async (k) => {
       published.push(k);
     },
+    markNotified: async () => {},
   });
   assert.deepEqual(r.granted, []);
   assert.deepEqual(published, []);
+});
+
+test("a failed lock-granted publish is replayed on the next pass (no held row left unnotified)", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  let fail = true;
+  const published: string[] = [];
+  const engine = {
+    publishMessage: async (m: { correlationKey: string }) => {
+      if (fail) throw new Error("engine down");
+      published.push(m.correlationKey);
+    },
+  } as unknown as EngineClient;
+  const r1 = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r1.granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+  assert.equal(r1.undelivered.length, 1);
+  fail = false;
+  const r2 = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r2.undelivered, []);
+  assert.deepEqual(published, ["o/r#2"]);
+  await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(published, ["o/r#2"], "delivered once marked; not re-published");
+});
+
+test("a crash between the held CAS and the publish is recovered: held + unnotified is re-published", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#2", "running");
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at,granted_at) VALUES('o/r','o/r#2','exclusive','held','2','3')`).run();
+  const { engine, published } = fakeEngine();
+  await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(published, [{ name: LOCK_GRANTED_MESSAGE, correlationKey: "o/r#2" }]);
+});
+
+test("a lock keyed by a converging feature's PROCESS key is held while its PR loop runs", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#3", "converging", "o/r#77");
+  db.prepare(`UPDATE feature_runs SET process_key='9001' WHERE feature_key='o/r#3'`).run();
+  seedPr(db, "o/r#77", "converging");
+  seedLock(db, "o/r", "9001", "exclusive", "held", "1");
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  db.prepare(`UPDATE pull_requests SET status='merged' WHERE pr_key='o/r#77'`).run();
+  setRun(db, "o/r#3", "merged");
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "9001" }]);
+});
+
+test("a converging feature whose PR is not tracked yet keeps its lock and counts as a legacy holder", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#3", "converging", "o/r#77"); // handoff: PR row not written yet
+  seedRun(db, "o/r#4", "converging"); // handoff: no pr_key yet
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#3", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine } = fakeEngine();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.released, []);
+  assert.deepEqual(r.granted, []);
+  assert.deepEqual(r.legacy, { "o/r": ["o/r#4"] });
 });

@@ -10,6 +10,9 @@
 //      shipped never pass `lock-acquire`). So an exclusive request is granted on the pass after the last
 //      legacy run ends (its read-model status transition), not only on a `lock-release`.
 //   3. Each grant is a guarded queued→held CAS, then publishes `lock-granted` correlated to the run key.
+//   4. DELIVERY is durable: a held row is marked `notified_at` only after its publish succeeded, and
+//      every live held row still un-notified (a failed publish, or a crash between CAS and publish) is
+//      re-published on the next pass (migration 172).
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
@@ -22,6 +25,8 @@ export const LOCK_GRANTED_MESSAGE = "lock-granted";
 
 export interface LockRow extends LockEntry {
   repo: string;
+  /** True once `lock-granted` was published for this held row. */
+  notified?: boolean;
 }
 
 /** A run's liveness in the read model: `unknown` (no tracked record) is never released. */
@@ -43,12 +48,16 @@ export interface ReconcileDeps {
   /** Guarded queued→held; returns false when the row moved (no publish then). */
   grant(repo: string, runKey: string, at: string): Promise<boolean>;
   publishGranted(runKey: string, repo: string): Promise<void>;
+  /** Record that `lock-granted` was delivered for a held row. */
+  markNotified(repo: string, runKey: string, at: string): Promise<void>;
   now?: () => string;
 }
 
 export interface ReconcileResult {
   released: { repo: string; runKey: string }[];
   granted: { repo: string; runKey: string }[];
+  /** Held rows whose `lock-granted` publish failed this pass (replayed next pass). */
+  undelivered: { repo: string; runKey: string; error: string }[];
   /** Implicit legacy holders counted per repo that has a queued request. */
   legacy: Record<string, string[]>;
 }
@@ -61,7 +70,17 @@ export function legacyHolders(rows: readonly LockRow[], inFlight: readonly Legac
 
 export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<ReconcileResult> {
   const now = deps.now ?? (() => new Date().toISOString());
-  const result: ReconcileResult = { released: [], granted: [], legacy: {} };
+  const result: ReconcileResult = { released: [], granted: [], undelivered: [], legacy: {} };
+  const deliver = async (repo: string, runKey: string): Promise<boolean> => {
+    try {
+      await deps.publishGranted(runKey, repo);
+      await deps.markNotified(repo, runKey, now());
+      return true;
+    } catch (err) {
+      result.undelivered.push({ repo, runKey, error: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+  };
   const live: LockRow[] = [];
   for (const row of await deps.locks()) {
     if ((await deps.liveness(row.runKey)) === "ended") {
@@ -71,14 +90,15 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   }
   const byRepo = new Map<string, LockRow[]>();
   for (const r of live) byRepo.set(r.repo, [...(byRepo.get(r.repo) ?? []), r]);
+  for (const r of live) if (r.state === "held" && !r.notified) await deliver(r.repo, r.runKey);
   for (const [repo, rows] of byRepo) {
     if (!rows.some((r) => r.state === "queued")) continue;
     const legacy = legacyHolders(rows, await deps.inFlight(repo));
     result.legacy[repo] = legacy;
     for (const runKey of planGrants(rows, legacy)) {
       if (!(await deps.grant(repo, runKey, now()))) continue;
-      await deps.publishGranted(runKey, repo);
       result.granted.push({ repo, runKey });
+      await deliver(repo, runKey);
     }
   }
   return result;
@@ -91,26 +111,41 @@ function asState(v: unknown): LockState {
   return v === "held" ? "held" : "queued";
 }
 
+/** The ONE feature-run liveness predicate (shared by stale-lock release and legacy-holder counting).
+ *  Live while the instance is active, or while its handed-off PR is; a `converging` run whose PR is
+ *  not (yet) tracked is an unresolved handoff → `unknown` (never released without terminal evidence). */
+export function featureRunLiveness(
+  run: Pick<TrackedFeatureRun, "derived_status" | "pr_key">,
+  pr: Pick<TrackedPullRequest, "derived_status"> | undefined,
+): RunLiveness {
+  if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
+  if (pr) return PR_ACTIVE_STATUSES.includes(pr.derived_status) ? "live" : "ended";
+  return run.derived_status === "converging" ? "unknown" : "ended";
+}
+
 /** The production wiring over the app DB and the engine. */
 export function repoLockDeps(data: DataLayer, engine: EngineClient): ReconcileDeps {
   return {
     locks: async () => {
-      const rows = await data.open().tx((q) => q.query(`SELECT "repo","run_key","mode","state","requested_at" FROM "repo_locks"`, []));
+      const rows = await data.open().tx((q) => q.query(`SELECT "repo","run_key","mode","state","requested_at","notified_at" FROM "repo_locks"`, []));
       return rows.map((r) => ({
         repo: String(r.repo),
         runKey: String(r.run_key),
         mode: asMode(r.mode),
         state: asState(r.state),
         requestedAt: String(r.requested_at),
+        notified: r.notified_at !== null && r.notified_at !== undefined,
       }));
     },
     liveness: async (runKey) => {
-      const run = await featureRunsTracking(data).get(runKey);
+      // A lock row may carry the feature key OR the feature's process key: resolve both to the feature
+      // row so the PR-aware, handoff-aware predicate applies (a converging feature's own instance is
+      // inactive while its PR loop is still running).
+      const features = featureRunsTracking(data);
+      const run = (await features.get(runKey)) ?? (await features.findOne({ process_key: runKey }));
       if (run) {
-        if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
-        // The hold covers the merge loop: a feature whose instance finished is live while its PR is.
         const own = run.pr_key ? await prsTracking(data).get(run.pr_key) : undefined;
-        return own && PR_ACTIVE_STATUSES.includes(own.derived_status) ? "live" : "ended";
+        return featureRunLiveness(run, own);
       }
       const pr = await prsTracking(data).get(runKey);
       if (pr) return PR_ACTIVE_STATUSES.includes(pr.derived_status) ? "live" : "ended";
@@ -126,10 +161,13 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient): ReconcileDe
       const runs = await featureRunsTracking(data).find({ repo });
       for (const run of runs) if (run.pr_key) ownerOf.set(run.pr_key, run);
       const livePrs = new Map<string, TrackedPullRequest>();
-      for (const pr of await prsTracking(data).find({ repo })) if (PR_ACTIVE_STATUSES.includes(pr.derived_status)) livePrs.set(pr.pr_key, pr);
+      const prByKey = new Map<string, TrackedPullRequest>();
+      for (const pr of await prsTracking(data).find({ repo })) prByKey.set(pr.pr_key, pr);
+      for (const pr of prByKey.values()) if (PR_ACTIVE_STATUSES.includes(pr.derived_status)) livePrs.set(pr.pr_key, pr);
       for (const run of runs) {
         const pr = run.pr_key ? livePrs.get(run.pr_key) : undefined;
-        if (!FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status) && !pr) continue;
+        // Same predicate as `liveness`; an unresolved handoff (unknown) still counts as in flight.
+        if (featureRunLiveness(run, prByKey.get(run.pr_key ?? "")) === "ended") continue;
         const ids = [run.feature_key, run.pr_key, run.process_key, pr?.process_key].filter((x): x is string => !!x);
         out.push({ key: run.feature_key, ids });
       }
@@ -154,6 +192,11 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient): ReconcileDe
         );
       return r.changed > 0;
     },
+    markNotified: async (repo, runKey, at) => {
+      await data
+        .open()
+        .tx((q) => q.exec(`UPDATE "repo_locks" SET "notified_at" = ? WHERE "repo" = ? AND "run_key" = ? AND "state" = 'held'`, [at, repo, runKey]));
+    },
     publishGranted: async (runKey, repo) => {
       await engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: { granted: true, lockRepo: repo } });
     },
@@ -166,6 +209,7 @@ export async function pollRepoLocks(data: DataLayer, engine: EngineClient): Prom
     const r = await reconcileRepoLocks(repoLockDeps(data, engine));
     for (const x of r.released) console.log(`[poller] repo-lock ${x.repo} ${x.runKey}: run ended -> stale lock released (#1319)`);
     for (const x of r.granted) console.log(`[poller] repo-lock ${x.repo} ${x.runKey}: granted (#1319)`);
+    for (const x of r.undelivered) console.error(`[poller] repo-lock ${x.repo} ${x.runKey}: lock-granted publish failed, replaying next pass: ${x.error}`);
   } catch (err) {
     console.error(`[poller] repo-lock reconcile: ${err instanceof Error ? err.message : String(err)}`);
   }
