@@ -531,6 +531,23 @@ export async function startFeature(
       baseBranch: trackedExisting.base_branch,
     };
   }
+  // An unresolved convergence handoff (e.g. `converging` before the worker enrolled its PR) is still in
+  // flight: the old worker may yet enroll and merge that PR. Restarting now would drop its exclusive
+  // lock with no terminal evidence, so defer — the SAME liveness predicate the lock reconciler uses.
+  if (trackedExisting && trackedExisting.process_key != null) {
+    const ownPr = trackedExisting.pr_key ? await data.table("pull_requests", "pr_key").get(trackedExisting.pr_key) : undefined;
+    // Lazy import: repoLockReconciler imports this module, so a static import would be an init-order cycle.
+    const { featureRunLiveness } = await import("./repoLockReconciler.ts");
+    if (!ownPr && featureRunLiveness(trackedExisting, undefined) === "unknown") {
+      return {
+        featureKey: parsed.planKey,
+        outcome: "already-active",
+        processKey: trackedExisting.process_key,
+        alreadyRunning: true,
+        baseBranch: trackedExisting.base_branch,
+      };
+    }
+  }
   const base = normalizeBaseBranch(baseBranch);
   // Per-run agent SLA (issue #1160): explicit > issue size label > global default, resolved through the
   // ONE resolver. Validated BEFORE any write so an invalid/over-cap request never leaves a half-started

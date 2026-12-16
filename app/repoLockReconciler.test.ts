@@ -392,9 +392,12 @@ test("restart before the poll: a resubmitted PR's old process-key lock stays res
   const { data, db } = fresh();
   seedPr(db, "o/r#77", "converged", "p1");
   seedLock(db, "o/r", "p1", "exclusive", "held", "1");
-  await rebindRepoLocks(data, "p1", "o/r#77"); // submitPr's reopen step
-  db.prepare(`UPDATE pull_requests SET status='converging', process_key='p2' WHERE pr_key='o/r#77'`).run();
   const { engine } = fakeEngine();
+  // submitPr's reopen order: the PR row reset FIRST, then the rebind. A poll between the two sees the
+  // lock under the old process key, which no row resolves any more → unknown → kept.
+  db.prepare(`UPDATE pull_requests SET status='converging', process_key='p2' WHERE pr_key='o/r#77'`).run();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  await rebindRepoLocks(data, "p1", "o/r#77");
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
   db.prepare(`UPDATE pull_requests SET status='abandoned' WHERE pr_key='o/r#77'`).run();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#77" }]);
@@ -513,4 +516,31 @@ test("a failed grant CAS stops grant planning for that repo this pass", async ()
     markNotified: async () => {},
   });
   assert.deepEqual(tried, ["a"]);
+});
+
+test("the reverse order (rebind while the PR row is still terminal) would expose the hold to release", async () => {
+  // Documents why submitPr resets the PR row BEFORE rebinding: a PR-keyed lock on a terminal PR row is
+  // released by the next poll.
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "converged", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#77" }]);
+});
+
+test("startFeature restart of a converging feature whose PR is not enrolled yet is deferred and keeps its lock", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "converging", "o/r#91"); // converge worker wrote converging; PR row not enrolled yet
+  db.prepare(`UPDATE feature_runs SET process_key='9501' WHERE feature_key='o/r#4'`).run();
+  seedLock(db, "o/r", "9501", "exclusive", "held", "1");
+  let created = 0;
+  const engine = { createInstance: async () => ({ processInstanceKey: String(9502 + created++) }) } as unknown as EngineClient;
+  let outcome = "";
+  await withHermeticGithub(async () => {
+    outcome = (await startFeature(data, engine, RESTART_ISSUE, "main", false, false)).outcome;
+  });
+  assert.equal(outcome, "already-active");
+  assert.equal(created, 0);
+  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["9501", "held"]]);
 });

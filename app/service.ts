@@ -1577,9 +1577,6 @@ async function submitPrCritical(
     : null;
   try {
     if (existing) {
-      // Issue #1319: keep the replaced run's lock row resolvable — rebind it from the old process key
-      // to the stable PR key (as the merge handoff does) before the reopen re-points `process_key`.
-      if (existing.process_key) await rebindRepoLocks(data, String(existing.process_key), parsed.prKey);
       // ATOMIC REOPEN (Copilot review of #819): reset the row to the fresh run's shape AND publish the
       // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
       // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
@@ -1653,6 +1650,12 @@ async function submitPrCritical(
         updated_at: ts,
       });
       reopened = true;
+      // Issue #1319: keep the replaced run's lock row resolvable — rebind it from the old process key
+      // to the stable PR key. Ordered AFTER the reopen write: a poll between the two then sees the lock
+      // still under the OLD process key, which no row resolves any more (`unknown` → never released),
+      // whereas rebinding first exposed a PR-keyed lock while the PR row was still terminal (released).
+      // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
+      if (prior?.process_key) await rebindRepoLocks(data, String(prior.process_key), parsed.prKey);
       // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
       // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
       // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
