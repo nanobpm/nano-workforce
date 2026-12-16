@@ -2,7 +2,7 @@
 // echo always equals what the engine instance carries.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { customInstructionsWarnings, deriveEffectiveSettings } from "./effectiveSettings.ts";
+import { customInstructionsWarnings, deriveEffectiveSettings, reconcileAdoption } from "./effectiveSettings.ts";
 
 test("deriveEffectiveSettings: reads every setting from the seeded variables", () => {
   const eff = deriveEffectiveSettings({
@@ -70,4 +70,15 @@ test("deriveEffectiveSettings: blockedOn redacts credential-bearing probe target
   assertEquals(shown[0], "<redacted>");
   assertEquals(shown[2], "<redacted>");
   assertEquals(shown[3], "owner/up#1");
+});
+
+test("reconcileAdoption: refused autoMerge reason names the requested direction (PR #1311)", () => {
+  const snap = { autoResolveEscalations: false, maxRounds: 10, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const merging = { ...snap, autoMerge: true };
+  const reviewOnly = { ...snap, autoMerge: false };
+  const narrow = reconcileAdoption({ autoMerge: false }, { before: merging, after: merging, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(narrow.ignored.length, 1);
+  assertEquals(/no longer be narrowed/.test(narrow.ignored[0]?.reason ?? ""), true);
+  const widen = reconcileAdoption({ autoMerge: true }, { before: reviewOnly, after: reviewOnly, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(/enable auto-merge/.test(widen.ignored[0]?.reason ?? ""), true);
 });

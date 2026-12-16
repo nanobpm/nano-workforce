@@ -161,7 +161,9 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
       req.autoMerge,
       before.autoMerge,
       after.autoMerge,
-      "merge intent is fixed once set: a live loop can only be narrowed to review-only — cancel and resubmit to enable auto-merge",
+      req.autoMerge
+        ? "merge intent is fixed once set: a live loop can only be narrowed to review-only — cancel and resubmit to enable auto-merge"
+        : "the loop has already converged into its merge stage, so it can no longer be narrowed to review-only — cancel it to stop the merge",
     );
   }
   if (req.autoResolveEscalations !== undefined) {

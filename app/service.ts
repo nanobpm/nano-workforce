@@ -1367,7 +1367,17 @@ async function submitPrCritical(
     // it). Idempotent; a retry against our own opted-in loop is a no-op write.
     // Issue #1125: snapshot the live run's settings BEFORE reconciliation so the door can report an
     // accurate applied/unchanged/ignored split (never a fixed string).
-    const adoptBefore = adoptionSnapshotOf(existing);
+    // A legacy row (`merge_requested` NULL) resolves its merge intent through the SAME engine reader
+    // `/status` uses (and hydrates it), so the adoption report agrees with `/status` and finalize.
+    let legacyIntent: boolean | null = null;
+    if (existing.merge_requested == null && existing.process_key) {
+      const vars = (await readMergePolicyVars(engine, [existing.process_key]))?.get(existing.process_key);
+      legacyIntent = vars?.autoMerge ?? (vars?.convergeOnly === undefined ? null : !vars.convergeOnly);
+      await hydrateLegacyMergePolicy(data, existing, vars);
+    }
+    const withLegacy = (snap: AdoptionSnapshot): AdoptionSnapshot =>
+      snap.autoMerge == null && legacyIntent != null ? { ...snap, autoMerge: legacyIntent } : snap;
+    const adoptBefore = withLegacy(adoptionSnapshotOf(existing));
     const depsBefore = new Set(
       (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
     );
@@ -1497,7 +1507,7 @@ async function submitPrCritical(
       .filter((k): k is string => typeof k === "string");
     const adoption: AdoptionReport = {
       before: adoptBefore,
-      after: adoptionSnapshotOf(after ?? existing),
+      after: withLegacy(adoptionSnapshotOf(after ?? existing)),
       dependsOnBefore: [...depsBefore].sort(),
       dependsOnAfter: [...new Set(depsAfter)].sort(),
     };
