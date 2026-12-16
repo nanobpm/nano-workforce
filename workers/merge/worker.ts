@@ -854,13 +854,21 @@ export function makeHandler(deps: {
               detail: `native merge attempt ${reviewHeadToken(verifiedHead ?? "")}`,
               at: now,
             });
-      const res = holdBeforeMerge !== null ? { outcome: "blocked" as const, detail: `operator hold: ${holdBeforeMerge}` } : await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      // Re-check the hold AFTER the awaited reservation write, immediately before the external call
+      // (PR #1314 review): an operator withdrawal landing while the insert was pending must still win.
+      const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
+      const res =
+        holdAfterReserve !== null
+          ? { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false }
+          : await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
-      if (reservationId !== null && outcome !== "queued") {
+      // An UNCERTAIN block (unrecognised gh error / 5xx) may have armed auto-merge anyway, so its
+      // reservation stays outstanding for the withdrawal pass until queue absence is confirmed.
+      if (reservationId !== null && outcome !== "queued" && res?.uncertain !== true) {
         // Any non-queued answer releases the reservation explicitly. For `merged` we must NOT rely on
         // recordMergedOnce's fresh row to clear it: that write is a no-op when a `merged` row already
         // exists (poller/redelivery), which would leave this newer reservation outstanding forever.

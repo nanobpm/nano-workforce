@@ -1570,3 +1570,47 @@ test("pr.merge releases the native reservation on merged even when a merged row 
   );
   assertEquals(outstandingQueueEntry(stores.merges), null);
 });
+
+test("pr.merge re-checks merge intent AFTER the reservation write, before the native call (PR #1314 review)", async () => {
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const table = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "merges") return t;
+      return {
+        ...t,
+        insert: async (row: any) => {
+          // The operator withdraws intent while the write-ahead reservation insert is pending.
+          if (row.outcome === "enqueue-posted") stores.pull_requests[0].merge_requested = 0;
+          return t.insert(row);
+        },
+      };
+    };
+    const out = (await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("autoMerge=false"), true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false, "no native merge after a late withdrawal");
+    assertEquals(outstandingQueueEntry(stores.merges), null, "the unused reservation is released");
+  });
+});
+
+test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5xx) (PR #1314 review)", async () => {
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("upstream timeout", { status: 502, statusText: "Bad Gateway" });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      const out = (await reviewedHandler({ variables: { prKey: "acme/widgets#14", repo: "acme/widgets", prNumber: 14 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+    },
+  );
+  // GitHub may have armed auto-merge before the 5xx: the withdrawal pass must still see the entry.
+  assertEquals(outstandingQueueEntry(stores.merges) !== null, true);
+});

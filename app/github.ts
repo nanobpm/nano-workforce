@@ -2760,6 +2760,10 @@ export interface MergeOptions {
 export interface MergeResult {
   outcome: "merged" | "queued" | "blocked" | "retry";
   detail: string;
+  /** `true` when a `blocked` answer is NOT a confirmed GitHub refusal (an unrecognised gh error or a
+   * 5xx): GitHub may still have armed auto-merge / enqueued the PR, so a caller holding a write-ahead
+   * reservation must keep it outstanding until queue absence is confirmed (PR #1314 review). */
+  uncertain?: boolean;
 }
 
 /** GitHub-flagged *retryable* merge races: the base (or head) branch advanced between the
@@ -2875,7 +2879,8 @@ export async function mergePr(
       // A base/head-moved race is transient (GitHub says to retry) — re-enter the merge loop
       // rather than escalate. Checked before the catch-all block so it is never swallowed as blocked.
       if (isTransientMergeRace(msg)) return { outcome: "retry", detail: msg };
-      return { outcome: "blocked", detail: msg };
+      // Unrecognised gh failure: could be a transport error AFTER GitHub accepted the request.
+      return { outcome: "blocked", detail: msg, uncertain: true };
     }
   }
   if (!token) return null;
@@ -2907,7 +2912,8 @@ export async function mergePr(
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
-  return { outcome: "blocked", detail };
+  // A 5xx is not a confirmed refusal: the request may have been applied before the error.
+  return r.status >= 500 ? { outcome: "blocked", detail, uncertain: true } : { outcome: "blocked", detail };
 }
 
 // ── Merge-protocol execution helpers (issue #43) ────────────────────────────
