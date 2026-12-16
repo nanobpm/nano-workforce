@@ -92,7 +92,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { hasOutstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -3988,7 +3988,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (pr.merge_requested === 0) {
         // Withdraw from the external queue FIRST (PR #1314 review): only the workflow advancement
         // below depends on an open `merge-evicted` subscription — an unavailable engine or a token
-        // outside the wait must never leave the held PR in the queue to land.
+        // outside the wait must never leave the held PR in the queue to land. Skip it once removal is
+        // already recorded (no outstanding entry), so a closed subscription gate below doesn't re-evict
+        // and re-audit every pass.
+        // A `queued` row with NO clearing ledger row (legacy / unaudited) still fails closed: evict.
+        const heldOutstanding = await hasOutstandingQueueEntry(data, prKey);
+        const removalRecorded =
+          heldOutstanding === null &&
+          (await data.table("merges", "id").find({ pr_key: prKey })).some((r) => r.outcome === DEQUEUED_OUTCOME);
+        if (!removalRecorded) {
         const eviction = await evictFromLandingQueue({
           loadProtocol: () => loadMergeProtocolChecked(repo, token),
           dequeueNative: () => dequeuePr(repo, number, token),
@@ -3997,13 +4005,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
           readComments: () => listIssueComments(repo, Number(number), token),
           postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
-          since: (await hasOutstandingQueueEntry(data, prKey))?.since,
+          since: heldOutstanding?.since,
         });
         if (eviction.kind !== "removed") {
           console.log(`[poller] held queued PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
           continue;
         }
         await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
+        }
         if (rest) {
           const owner = pr.process_key != null ? String(pr.process_key) : "";
           if (owner === "") continue;
