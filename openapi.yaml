@@ -5074,6 +5074,10 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        exclusive:
+          type: boolean
+          default: false
+          description: "Repo-lock mode (issue #1315). `true` takes an EXCLUSIVE lock on the repo: the run waits (status `waiting_lock`) until every other run in the repo — including runs started before the lock shipped — has finished, and no other run starts while it holds the repo. Default `false`: a SHARED lock, which runs alongside other shared runs and waits only behind an exclusive one. CLI: `nwf start feature --exclusive=true`."
     FeatureStartByUrl:
       type: object
       additionalProperties: false
@@ -5106,6 +5110,10 @@ components:
         allowSharedBase:
           type: boolean
           description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+        exclusive:
+          type: boolean
+          default: false
+          description: Take an exclusive repo lock instead of the default shared one. See `FeatureStartByIssue.exclusive`.
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."

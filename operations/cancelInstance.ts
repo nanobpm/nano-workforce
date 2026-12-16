@@ -40,6 +40,7 @@
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { releaseRepoLocksForProcess } from "../app/repoLockStore.ts";
 import { commitRunCancellation, recordRunCancellation, removeRunCancellation } from "../app/runTerminal.ts";
 import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/service.ts";
 import { envVar } from "../app/version.ts";
@@ -282,6 +283,13 @@ export async function cancelTrackedRun(
         await closeCancelledRunEscalations(app.data, processInstanceKey);
       } catch (err) {
         app.log.warn("cancelInstance: could not close the run's open escalations", { processInstanceKey, error: String(err) });
+      }
+      // A cancelled run never reaches its process's `lock-release`: free its repo lock here (issue #1315)
+      // and grant the next waiter, so a cancel can never leak the lock. Best-effort, like the above.
+      try {
+        await releaseRepoLocksForProcess(app.data, app.engine, processInstanceKey);
+      } catch (err) {
+        app.log.warn("cancelInstance: could not release the run's repo lock", { processInstanceKey, error: String(err) });
       }
     }
 

@@ -1,0 +1,129 @@
+// The durable repo lock (issue #1315, on #1290): acquire/release against the REAL migrated schema,
+// implicit shared "legacy" holders, the waiting_lock park, grant publication and the cancel release.
+import type { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { freshData } from "../test/reconcileDb.ts";
+import { acquireRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, releaseRepoLock, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+
+const REPO = "o/r";
+
+function world() {
+  const { data, raw } = freshData();
+  // The urban runtime provisions the ADR-0065 tracking VIEWs; model their pass-through branch.
+  raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  const published: { name: string; correlationKey?: string }[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
+  const engine: any = { publishMessage: async (m: { name: string; correlationKey?: string }) => void published.push(m) };
+  return { data, raw, engine, published };
+}
+
+function feature(raw: DatabaseSync, key: string, status: string, processKey: string, prKey: string | null = null) {
+  raw.prepare(
+    `INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at)
+     VALUES (?, ?, 1, 'u', 'main', ?, ?, ?, 't', 't')`,
+  ).run(key, REPO, status, processKey, prKey);
+}
+function pr(raw: DatabaseSync, key: string, status: string) {
+  raw.prepare(`INSERT INTO pull_requests (pr_key, repo, number, url, status, created_at, updated_at) VALUES (?, ?, 1, 'u', ?, 't', 't')`).run(key, REPO, status);
+}
+const statusOf = (raw: DatabaseSync, key: string) =>
+  (raw.prepare(`SELECT status FROM feature_runs WHERE feature_key = ?`).get(key) as { status: string }).status;
+
+test("lockModeOf: only the literal `exclusive` is exclusive", () => {
+  assertEquals(lockModeOf("exclusive"), "exclusive");
+  assertEquals(lockModeOf("shared"), "shared");
+  assertEquals(lockModeOf(undefined), "shared");
+  assertEquals(lockModeOf(true), "shared");
+});
+
+test("shared runs are granted side by side; acquire is idempotent", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  feature(raw, "o/r#2", "running", "p2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "shared" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared" })).granted, true);
+  assertEquals((raw.prepare(`SELECT COUNT(*) AS n FROM repo_locks`).get() as { n: number }).n, 2);
+});
+
+test("an exclusive run waits as waiting_lock behind a holder, and the release grants it + publishes lock-granted", async () => {
+  const { data, raw, engine, published } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  feature(raw, "o/r#2", "running", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared" });
+  const r = await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  assertEquals(r, { granted: false, mode: "exclusive" });
+  assertEquals(statusOf(raw, "o/r#2"), "waiting_lock");
+  // A shared request behind the queued exclusive waits too (FIFO — no writer starvation).
+  feature(raw, "o/r#3", "running", "p3");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#3", mode: "shared" })).granted, false);
+
+  const rel = await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1" });
+  assertEquals(rel, { released: true, granted: ["o/r#2"] });
+  assertEquals(statusOf(raw, "o/r#2"), "running");
+  assertEquals(statusOf(raw, "o/r#3"), "waiting_lock");
+  assertEquals(published, [{ name: LOCK_GRANTED_MESSAGE, correlationKey: "o/r#2", variables: { lockGranted: true } }]);
+  // The re-check of the granted waiter reads held.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, true);
+
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#2" });
+  assertEquals(statusOf(raw, "o/r#3"), "running");
+  // A released run still finishing its process is NOT a legacy holder.
+  assertEquals((await implicitHolders(data, REPO)).length, 0);
+  // Releasing again is a no-op; a re-run of the same key re-queues its released row.
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#2" })).released, false);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#3" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive" })).granted, true);
+});
+
+test("the waiting_lock park is fenced on the run's own incarnation", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  feature(raw, "o/r#2", "running", "p-new");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive" });
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "shared", processKey: "p-stale" });
+  assertEquals(statusOf(raw, "o/r#2"), "running");
+});
+
+test("legacy: in-flight runs without a lock row are implicit shared holders that block an exclusive request", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#legacy", "running", "pl"); // started before the lock shipped — no lock row
+  pr(raw, "o/r#40", "converging"); // a legacy PR run
+  pr(raw, "o/r#41", "merged"); // finished — not a holder
+  feature(raw, "o/r#2", "running", "p2");
+  assertEquals((await implicitHolders(data, REPO)).sort(), ["o/r#2", "o/r#40", "o/r#legacy"]);
+  // A shared request runs alongside legacy holders.
+  feature(raw, "o/r#3", "running", "p3");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#3", mode: "shared" })).granted, true);
+  // An exclusive one waits until they finish.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, false);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#3" });
+  assertEquals(statusOf(raw, "o/r#2"), "waiting_lock");
+  raw.exec(`UPDATE feature_runs SET status = 'opened' WHERE feature_key = 'o/r#legacy'`);
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#40'`);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, true);
+});
+
+test("legacy: a locked feature run's own PR is not counted a second time", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "converging", "p1", "o/r#50");
+  pr(raw, "o/r#50", "converging");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared" });
+  assertEquals(await implicitHolders(data, REPO), []);
+});
+
+test("cancel: releaseRepoLocksForProcess frees the cancelled run's lock and grants the next waiter", async () => {
+  const { data, raw, engine, published } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive" });
+  feature(raw, "o/r#2", "running", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "shared" });
+  assertEquals(statusOf(raw, "o/r#2"), "waiting_lock");
+  raw.exec(`UPDATE feature_runs SET status = 'abandoned' WHERE feature_key = 'o/r#1'`);
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "p1"), 1);
+  assertEquals(statusOf(raw, "o/r#2"), "running");
+  assertEquals(published.map((m) => m.correlationKey), ["o/r#2"]);
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "p-unknown"), 0);
+});

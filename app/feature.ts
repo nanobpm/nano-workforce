@@ -135,6 +135,7 @@ export const FEATURE_RUN_STATUSES = [
   "failed", // an unexpected failure
   "abandoned", // reconciled: the handed-off PR was abandoned (pollFeatureDelivery), or the process
   // instance itself was cancelled (set by instanceTracking.onTerminated)
+  "waiting_lock", // NON-terminal: parked on the per-repo lock before implementing (lock.acquire, issue #1315)
 ] as const;
 export type FeatureRunStatus = typeof FEATURE_RUN_STATUSES[number];
 
@@ -467,6 +468,7 @@ export async function startFeature(
   humanApproval = false,
   autoResolveEscalations = false,
   agentSlaOverride: string | null = null,
+  exclusive = false,
 ): Promise<StartFeatureResult> {
   // Intake-time readiness gate (issue #295): the probes the run must satisfy before it implements,
   // and the bound its preflight escalation timers fire off. Both are load-bearing together —
@@ -648,6 +650,9 @@ export async function startFeature(
     // steward's eligibility derivation reads the ROW (the durable source), so an agent-completion
     // clobber of the variable can never silently opt a run in or out (#887/#888).
     autoResolveEscalations,
+    // Repo-lock mode (issue #1315): feature.bpmn `lock-acquire` requests a shared lock by default, an
+    // exclusive one when the run was started with `exclusive: true` (`nwf start feature --exclusive=true`).
+    lockMode: exclusive ? "exclusive" : "shared",
     // A single-issue feature run OWNS its issue (the whole issue is the slice), so the agent may
     // claim it with a "starting work" comment on a first run (resources/prompts/feature.md). Epic slices
     // (plan-fanout) deliberately DO NOT set this — their `issue` is the shared parent epic, which
