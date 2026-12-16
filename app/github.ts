@@ -3329,6 +3329,8 @@ export interface HeadPr {
   url: string;
   state: string;
   baseRef: string | null;
+  /** True when the PR was MERGED (not merely closed) — gh `state: MERGED` / REST `merged_at` set. */
+  merged?: boolean;
 }
 
 /** List the PRs (any state) whose HEAD branch is `headBranch` on `repo`. Used to reconcile the
@@ -3362,6 +3364,7 @@ export async function listPrsForHead(
       url: p.url ?? "",
       state: (p.state ?? "").toLowerCase(),
       baseRef: p.baseRefName ?? null,
+      merged: (p.state ?? "").toUpperCase() === "MERGED",
     }));
   }
   if (!token) return null;
@@ -3372,12 +3375,13 @@ export async function listPrsForHead(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { number?: number; html_url?: string; state?: string; base?: { ref?: string | null } }[];
+  const arr = (await r.json()) as { number?: number; html_url?: string; state?: string; merged_at?: string | null; base?: { ref?: string | null } }[];
   return arr.map((p) => ({
     number: Number(p.number),
     url: p.html_url ?? "",
     state: (p.state ?? "").toLowerCase(),
     baseRef: p.base?.ref ?? null,
+    merged: typeof p.merged_at === "string" && p.merged_at !== "",
   }));
 }
 

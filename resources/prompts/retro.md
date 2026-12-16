@@ -54,6 +54,9 @@ You have `gh` / git authenticated for the target repository.
    - **A CI step** — if the lesson is "this class of mistake should never merge", add a guard/gate
      so CI catches it mechanically. Prefer this for anything a machine can check.
    Pick the *most enforceable* home a lesson supports: CI gate > script > doc.
+   **Work in your current working directory**: the harness has already cloned `variables.repo` and
+   checked out your promotion branch (`retro/<epic>`). Commit your promotions there (do not create a
+   scratch clone — only the provisioned checkout is pushed by the supervisor), and report that branch.
 5. **Open ONE pull request** against `variables.repo` with `gh pr create --head <your branch>` (always pass `--head`), collecting your
    promotions. Keep it small and reviewable — this is a **human-reviewed** PR; you propose, a human
    decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `docs(retro): <short summary>` (lowercase first letter — the Conventional PR title check rejects a `retro:` type).

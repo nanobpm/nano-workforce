@@ -59,6 +59,13 @@ function prKey(repo: string, number: number): string {
   return `${repo}#${number}`;
 }
 
+/** The deterministic promotion branch the harness cuts for a retro run (seeded via the canonical
+ *  repository envelope so the supervisor pushes it after the round). One per epic plan key. */
+export function retroBranchCreate(planKey: string): string {
+  const slug = planKey.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "epic";
+  return `retro/${slug}`;
+}
+
 export function retroPrTitle(summary: string | null): string {
   const s = (summary ?? "").split("\n")[0].trim();
   const short = s.length > 72 ? `${s.slice(0, 69)}...` : s;
@@ -82,8 +89,14 @@ export async function reconcileRetroPromotion(
   if (!repo || !branch) return { pr: null, retroBranch: branch, retroPromotion: "pending" };
 
   const prs = await io.listPrsForHead(repo, branch, token);
-  const open = (prs ?? []).find((p) => p.state.toUpperCase() === "OPEN");
-  if (open) return { pr: prKey(repo, open.number), retroBranch: branch, retroPromotion: "adopted" };
+  // Adopt an OPEN promotion PR, else a MERGED one: on a redelivery after the PR merged (and its head
+  // was auto-deleted) the branch lookup below would return null and lose the real PR. A merely
+  // CLOSED (unmerged) PR is not adopted — it was rejected, so a fresh PR may be opened.
+  const list = prs ?? [];
+  const adopt =
+    list.find((p) => p.state.toUpperCase() === "OPEN") ??
+    list.find((p) => p.merged === true || p.state.toUpperCase() === "MERGED");
+  if (adopt) return { pr: prKey(repo, adopt.number), retroBranch: branch, retroPromotion: "adopted" };
 
   if (!(await io.branchHead(repo, branch, token))) return { pr: null, retroBranch: branch, retroPromotion: "pending" };
   const base = await io.defaultBranch(repo, token);

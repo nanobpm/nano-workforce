@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { reconcileRetroPromotion, reportedRetroBranch, retroPrTitle, type RetroPromotionIo } from "./retroPromotion.ts";
+import { reconcileRetroPromotion, reportedRetroBranch, retroBranchCreate, retroPrTitle, type RetroPromotionIo } from "./retroPromotion.ts";
 
 function io(over: Partial<RetroPromotionIo> = {}) {
   const created: unknown[] = [];
@@ -88,4 +88,27 @@ test("retroPromotion: helpers", () => {
   assertEquals(retroPrTitle("Promoted 3 lessons"), "docs(retro): promoted 3 lessons");
   assertEquals(retroPrTitle(null), "docs(retro): promote epic learnings");
   assertEquals(retroPrTitle("x".repeat(100)).length, "docs(retro): ".length + 72);
+});
+
+test("retroPromotion: a redelivery adopts a MERGED PR whose head branch was deleted", async () => {
+  const { io: d, created } = io({
+    listPrsForHead: async () => [{ number: 9, url: "u", state: "closed", baseRef: "main", merged: true }],
+    branchHead: async () => null,
+  });
+  const r = await reconcileRetroPromotion(filed, d, "");
+  assertEquals(r, { pr: "o/r#9", retroBranch: "retro/x", retroPromotion: "adopted" });
+  assertEquals(created.length, 0);
+});
+
+test("retroPromotion: a closed-unmerged PR is not adopted", async () => {
+  const { io: d, created } = io({
+    listPrsForHead: async () => [{ number: 9, url: "u", state: "closed", baseRef: "main", merged: false }],
+  });
+  const r = await reconcileRetroPromotion(filed, d, "");
+  assertEquals(r.retroPromotion, "opened");
+  assertEquals(created.length, 1);
+});
+
+test("retroBranchCreate: a deterministic, ref-safe branch per plan key", () => {
+  assertEquals(retroBranchCreate("acme/widgets#10"), "retro/acme-widgets-10");
 });
