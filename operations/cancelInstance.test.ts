@@ -695,3 +695,31 @@ test("PR #1330 — a cancel whose repo lock cannot be released is a 502, never a
   const res2 = await call(app, { processInstanceKey: "1330" });
   assertEquals(res2.status, 502);
 });
+
+test("PR #1330 — a cancel RETRIED after a 502 lock failure re-attempts the release on the already-terminated run", async () => {
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "o/r#31", process_key: "1331", status: "running" }], key: "feature_key" },
+    // biome-ignore lint/suspicious/noExplicitAny: test-only rows over a dynamic shape.
+    run_cancellations: { rows: [] as any[], key: "process_key" },
+  };
+  const { app } = makeSettlingRecordApp(stores, { readBackState: "TERMINATED" });
+  // biome-ignore lint/suspicious/noExplicitAny: test-only wrapping of the fake data layer.
+  const data = app.data as any;
+  let releaseWorks = false;
+  let held = true;
+  data.open = () => ({
+    query: async (sql: string) => (/COUNT/.test(sql) ? [{ n: held ? 1 : 0 }] : []),
+    exec: async () => {
+      if (releaseWorks) held = false;
+      return { changed: releaseWorks ? 1 : 0 };
+    },
+  });
+  const first = await call(app, { processInstanceKey: "1331" });
+  assertEquals(first.status, 502, "the unreleased lock fails the first cancel");
+  // The engine has already terminated the run; the retry must still release the lock, not no-op to 200.
+  resetCancelKeyLocks();
+  releaseWorks = true;
+  const retried = await call(app, { processInstanceKey: "1331" });
+  assertEquals(held, false, "the retry re-ran the confirmed release over the terminated run");
+  assertEquals(retried.status, 200);
+});
