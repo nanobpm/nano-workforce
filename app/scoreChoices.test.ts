@@ -96,3 +96,28 @@ test("a raw backend with no allow set throws (no candidate labels)", () => {
   const backend: DecisionBackend = { scoreLogits: () => [] };
   assertThrows(() => scoreChoices("t", backend), Error, "no candidate labels");
 });
+
+// Issue #1231: signed hashing must be stable across runs/key order AND the sign must be independent
+// of the bucket. FNV-1a's low bit is a pure parity of the input bytes (the prime is odd), so taking
+// the sign from `h & 1` made it a function of `idx & 1` for every power-of-two `dim` — every feature
+// colliding in a bucket shared one sign, defeating the bias-cancelling point of signed hashing.
+test("featurize: hashed signatures are stable across runs", () => {
+  const golden = Array.from(featurize("unresolvedthreads1 ; unresolvedackthreads0", 32, 2));
+  for (let i = 0; i < 3; i++) {
+    assertEquals(Array.from(featurize("unresolvedthreads1 ; unresolvedackthreads0", 32, 2)), golden);
+  }
+});
+
+test("featurize: hash sign is independent of the bucket parity (power-of-two dim)", () => {
+  const dim = 64;
+  let sameParity = 0;
+  let total = 0;
+  for (let i = 0; i < 400; i++) {
+    const v = featurize(`tok${i}`, dim, 1);
+    const idx = v.findIndex((x) => x !== 0);
+    total += 1;
+    if ((idx & 1) === (v[idx] > 0 ? 1 : 0)) sameParity += 1;
+  }
+  const frac = sameParity / total;
+  assert(frac > 0.35 && frac < 0.65, `sign correlated with bucket parity: ${frac}`);
+});
