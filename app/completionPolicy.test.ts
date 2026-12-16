@@ -75,6 +75,10 @@ describe("completion policy — authoring-time gate (#553)", () => {
     // Two producers, no explicit binding: ambiguous, nobody is enrolled.
     assert.deepEqual(ids({ name: "two", nodes: [agent("a"), agent("b"), conn()], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land" }] }), ["nodes[0].agent", "nodes[1].agent"]);
     // Two producers, explicit reference selects b: only a is flagged.
+    // A conditional (guarded or default) edge does not guarantee enrollment: the producer is NOT exempt.
+    const guarded = { ...agent("a"), emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] };
+    assert.deepEqual(ids({ name: "when", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", when: "a.drive", equals: true }] }), ["nodes[0].agent"]);
+    assert.deepEqual(ids({ name: "dflt", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", default: true }] }), ["nodes[0].agent"]);
     assert.deepEqual(ids({ name: "ref", nodes: [agent("a"), agent("b"), conn({ pr: "b.pr" })], edges: [{ from: "a.pr", to: "land" }, { from: "b.pr", to: "land" }] }), ["nodes[0].agent"]);
   });
 

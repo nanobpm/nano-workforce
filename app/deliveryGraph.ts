@@ -3495,6 +3495,10 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
   for (const edge of Array.isArray(graph.edges) ? graph.edges : []) {
     if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (!convergeConnectors.has(edge.to)) continue;
+    // A CONDITIONAL edge (a `when` guard or the `default` branch) only enrolls the PR on the branch it
+    // guards; a sibling branch can bypass enrollment and leave the PR unmanaged. Enrollment must be
+    // guaranteed, so only an unconditional edge exempts its producer (fail closed).
+    if (edge.when !== undefined || edge.default === true) continue;
     const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
     if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
     const list = bound.get(edge.to) ?? [];
