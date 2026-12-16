@@ -72,7 +72,11 @@ export function localToday(now = new Date()) {
 export function applyWindow(series, days, today) {
   if (!(days > 0) || !DAY_RE.test(String(today))) return series;
   const byDay = new Map(series.map((p) => [p.day, p.merged]));
-  const end = dayMs(today);
+  // The view buckets days in the SERVER's timezone, the browser's `today` in its own; when the server
+  // is ahead, the latest bucketed day is "tomorrow" locally. End the window at whichever is later so a
+  // timezone skew can never drop the most recent merges (review r4941810507).
+  const last = series.length ? series[series.length - 1].day : today;
+  const end = Math.max(dayMs(today), DAY_RE.test(String(last)) ? dayMs(last) : 0);
   const out = [];
   for (let t = end - (days - 1) * DAY_MS; t <= end; t += DAY_MS) {
     const day = new Date(t).toISOString().slice(0, 10);

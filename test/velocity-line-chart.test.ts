@@ -202,3 +202,14 @@ test("mountVelocity shows the empty state for no merges even with a zero-filling
   assert(html.includes("No merges recorded yet."), html);
   assert(!html.includes("day(s)"), html);
 });
+
+test("applyWindow never drops a merge bucketed on a server day ahead of the browser's today (tz skew)", () => {
+  const series = [
+    { day: "2026-12-15", merged: 1 },
+    { day: "2026-12-16", merged: 3 },
+  ];
+  const w = applyWindow(series, 14, "2026-12-15");
+  assertEquals(w.length, 14);
+  assertEquals(w[w.length - 1], { day: "2026-12-16", merged: 3 });
+  assertEquals(w.reduce((a, p) => a + p.merged, 0), 4);
+});
