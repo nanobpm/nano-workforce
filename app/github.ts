@@ -2853,11 +2853,6 @@ async function verifiedMergeOutcome(
   return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
 }
 
-/** Attempt to land the PR. Returns `merged` (landed now), `queued` (added to the repo's merge
- * queue — the poller then watches for it to land), `retry` (a transient base/head-moved race —
- * GitHub says to re-attempt on the settled base, no human needed), or `blocked` (GitHub refused —
- * a human must resolve it, then reply to retry). `null` when no transport is usable. Never throws
- * for a refused merge; only a genuine transport failure propagates. */
 /** Classify a non-queue, non-race `gh pr merge` failure. gh's own preflight refuses a PR it reads as
  * "not mergeable" BEFORE issuing any merge mutation, so that refusal is a definitive block (no
  * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
@@ -2867,6 +2862,11 @@ export function classifyGhMergeFailure(msg: string): MergeResult {
   return { outcome: "blocked", detail: msg, uncertain: true };
 }
 
+/** Attempt to land the PR. Returns `merged` (landed now), `queued` (added to the repo's merge
+ * queue — the poller then watches for it to land), `retry` (a transient base/head-moved race —
+ * GitHub says to re-attempt on the settled base, no human needed), or `blocked` (GitHub refused —
+ * a human must resolve it, then reply to retry). `null` when no transport is usable. Never throws
+ * for a refused merge; only a genuine transport failure propagates. */
 export async function mergePr(
   repo: string,
   number: number | string,
