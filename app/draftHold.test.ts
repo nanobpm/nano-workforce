@@ -40,3 +40,12 @@ test("isRecoveredDraftBody recognises feature-reconcile drafts, new and legacy (
   assertEquals(isRecoveredDraftBody(body.replace(RECOVERED_DRAFT_MARKER, "")), true, "the legacy body is recognised");
   assertEquals(isRecoveredDraftBody("Opened as draft, please review."), false, "a human draft is not");
 });
+
+test("parseDraftTimelineNodes: null or unrecognised nodes are unreadable, never 'no hold' (PR #1314 review)", async () => {
+  const { parseDraftTimelineNodes } = await import("./github.ts");
+  assertEquals(parseDraftTimelineNodes([null]), null);
+  assertEquals(parseDraftTimelineNodes([{ __typename: "Other" }]), null);
+  assertEquals(parseDraftTimelineNodes([{ __typename: "ConvertToDraftEvent" }, {}]), null);
+  assertEquals(classifyDraftHold(parseDraftTimelineNodes([null])), null);
+  assertEquals(parseDraftTimelineNodes([{ __typename: "ReadyForReviewEvent" }]), [{ type: "ReadyForReviewEvent" }]);
+});

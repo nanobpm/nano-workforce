@@ -3843,6 +3843,19 @@ export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null, 
   return last.type === "ConvertToDraftEvent";
 }
 
+/** Pure: map timeline nodes to draft transitions, or `null` (unreadable → callers fail CLOSED) when any
+ * node is null or not a recognised draft transition (PR #1314 review: a null node must never read as
+ * "no hold"). */
+export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelineEvent[] | null {
+  const out: DraftTimelineEvent[] = [];
+  for (const n of nodes) {
+    const t = n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : undefined;
+    if (t !== "ConvertToDraftEvent" && t !== "ReadyForReviewEvent") return null;
+    out.push({ type: t });
+  }
+  return out;
+}
+
 /** Read the PR's draft-state transitions (oldest → newest) and classify a human draft hold
  * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
  * caller fails closed (treats the draft as held). Never throws. */
@@ -3852,14 +3865,14 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
     "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
   const parse = (raw: unknown): boolean | null => {
     if (raw === null || typeof raw !== "object") return null;
+    // A partial GraphQL response (errors present) is unreadable — fail closed (PR #1314 review).
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
     const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
     const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
     if (!Array.isArray(nodes)) return null;
     const body = Reflect.get(pull, "body");
-    return classifyDraftHold(
-      nodes.map((n: unknown) => ({ type: String((n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : "") ?? "") })),
-      isRecoveredDraftBody(typeof body === "string" ? body : null),
-    );
+    return classifyDraftHold(parseDraftTimelineNodes(nodes), isRecoveredDraftBody(typeof body === "string" ? body : null));
   };
   try {
     if (await useGh()) {

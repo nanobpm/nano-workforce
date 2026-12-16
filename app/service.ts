@@ -1690,8 +1690,9 @@ async function submitPrCritical(
         // handoff's stale `autoMerge=true` — only an explicit operator request restores it.
         // Keyed on `handoffFrom` (an internal caller), NOT `handingBack` (PR #1314 review): a keyless
         // handoff retry (first attempt wrote `process_key = null`) is no longer owner-matched, yet it is
-        // still the internal handoff carrying the stale `autoMerge=true`.
-        merge_requested: handoffFrom != null && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
+        // still the internal handoff carrying the stale `autoMerge=true`. `isContinuation` also covers
+        // the keyless POLLER recovery (`PERSISTED_MAX_ROUNDS`, null `handoffFrom`) — PR #1314 review.
+        merge_requested: isContinuation && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
         merge_human_approval: gated ? 1 : 0,
         // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
         // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
@@ -3985,11 +3986,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // (it stays `queued`, scanned every pass) until removal is confirmed; then re-arm, where the
       // land-time worker refuses the held run and escalates.
       if (pr.merge_requested === 0) {
-        if (rest) {
-          const owner = pr.process_key != null ? String(pr.process_key) : "";
-          if (owner === "") continue;
-          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
-        }
+        // Withdraw from the external queue FIRST (PR #1314 review): only the workflow advancement
+        // below depends on an open `merge-evicted` subscription — an unavailable engine or a token
+        // outside the wait must never leave the held PR in the queue to land.
         const eviction = await evictFromLandingQueue({
           loadProtocol: () => loadMergeProtocolChecked(repo, token),
           dequeueNative: () => dequeuePr(repo, number, token),
@@ -4005,6 +4004,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           continue;
         }
         await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
         await flipToMergingThenPublish(data, engine, prKey, "queued", { name: "merge-evicted", correlationKey: prKey, variables: {} });
         console.log(`[poller] held queued PR dequeued (merge intent withdrawn) -> ${prKey}`);
         continue;
