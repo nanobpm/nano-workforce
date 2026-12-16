@@ -370,7 +370,7 @@ function hourFloor(ms: number): number {
 /** Fold every complete hour not yet rolled up into `capacity_hourly`, then apply retention.
  * Idempotent: rows are upserted by `<job_type>|<hour>` and only hours after the newest rolled hour
  * are computed, so a re-run writes nothing new; a gap (app down) is caught up from raw data. */
-export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; rows: number; pruned: number } {
+export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; rows: number; pruned: number; deferred: boolean } {
   const currentHour = hourFloor(nowMs);
   const newest = db.all<{ hour: string | null }>("SELECT MAX(hour) AS hour FROM capacity_hourly")[0]?.hour ?? null;
   const earliest = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM capacity_samples")[0]?.ts ?? null;
@@ -387,7 +387,13 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
     const hourIso = new Date(h).toISOString();
     // One transaction per hour: `MAX(hour)` is the watermark, so an hour must land whole or not at all
     // (a crash mid-hour would otherwise mark it rolled with some types missing, never revisited).
-    db.run("BEGIN");
+    // The app's async `data.tx` units (e.g. answer-escalation) hold an open transaction on this SAME
+    // connection across awaits. A raw BEGIN then fails ("cannot start a transaction within a
+    // transaction"); joining it instead would let ITS rollback discard this hour. Serialise by
+    // deferring: nothing is written, the caller keeps its hour marker, and the next pass retries once
+    // the foreign transaction has finished (this function is synchronous, so once BEGIN succeeds no
+    // async unit can interleave before COMMIT).
+    if (!tryBegin(db)) return { hours: 0, rows: 0, pruned: 0, deferred: true };
     try {
     for (const jobType of types) {
       const m = computeWindow(db, jobType, h, h + HOUR_MS);
@@ -431,7 +437,26 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
       throw err;
     }
   }
-  return { hours, rows, pruned: pruneCapacity(db, nowMs) };
+  if (!tryBegin(db)) return { hours, rows, pruned: 0, deferred: true };
+  try {
+    const pruned = pruneCapacity(db, nowMs);
+    db.run("COMMIT");
+    return { hours, rows, pruned, deferred: false };
+  } catch (err) {
+    db.run("ROLLBACK");
+    throw err;
+  }
+}
+
+/** BEGIN unless another unit already holds a transaction on this connection (then `false`). */
+function tryBegin(db: SqliteDb): boolean {
+  try {
+    db.run("BEGIN");
+    return true;
+  } catch (err) {
+    if (err instanceof Error && /within a transaction/i.test(err.message)) return false;
+    throw err;
+  }
 }
 
 /** Retention: raw rows older than 48h go, except each key's last pre-cutoff row (the state carried

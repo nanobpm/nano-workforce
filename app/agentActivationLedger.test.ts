@@ -179,3 +179,33 @@ test("pruning keeps a still-open job's rows even when unchanged for 30 days", as
   assertEquals(pruneAgentActivationLedger(sqlite as never, now, ["L1"]), 0);
   assert((await getAgentJobActivation(data, "LIVE", "senior:feature")) !== undefined);
 });
+
+test("a compiled agent node whose job type has no colon still records its activation (issue #1262)", () => {
+  const dg = `${DELIVERY_GRAPH_PROCESS_ID}-abc`;
+  assertEquals(agentActivationLedgerKey({ type: "researcher", elementId: "n2_task", processDefinitionId: dg }), "researcher@n2_task");
+  assertEquals(agentActivationLedgerKey({ type: "pr.delivery-connector", elementId: "c1_task", processDefinitionId: dg }), null);
+});
+
+test("migration 172 backfills agent_job_attempts from the activation ledger on upgrade (issue #1262)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "171_capacity_samples.sql"]);
+  const ins = db.prepare(
+    "INSERT INTO agent_job_activations (id, process_instance_key, job_type, first_seen_at, activated_at, worker, job_key, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  ins.run("PI-Q:senior:feature", "PI-Q", "senior:feature", "t-queued", null, null, "JQ", "t-queued");
+  ins.run("PI-R:senior:feature@n1_task", "PI-R", "senior:feature@n1_task", "t-seen", "t-act", "agent-a", "JR", "t-act");
+  ins.run("PI-N:senior:feature", "PI-N", "senior:feature", "t0", null, null, null, "t0");
+  db.prepare("INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, updated_at) VALUES ('JX','PI-X','senior:feature','keep','keep')").run();
+  const sql = readFileSync(new URL("../db/migrations/172_backfill_agent_job_attempts.sql", import.meta.url), "utf8");
+  db.exec(sql);
+  db.exec(sql); // idempotent
+  const q = await agentJobAttempts(data).get("JQ");
+  assertEquals([q?.first_seen_at, q?.activated_at, q?.worker], ["t-queued", null, null]);
+  const r = await agentJobAttempts(data).get("JR");
+  assertEquals([r?.job_type, r?.first_seen_at, r?.activated_at, r?.worker], ["senior:feature", "t-seen", "t-act", "agent-a"]);
+  assertEquals((await agentJobAttempts(data).get("JX"))?.first_seen_at, "keep");
+  assertEquals(db.prepare("SELECT COUNT(*) AS n FROM agent_job_attempts").get()?.n, 3);
+  // A live job then observed by the poller keeps its backfilled age.
+  await recordAgentJobObservation(data, { processInstanceKey: "PI-Q", jobType: "senior:feature", worker: "agent-b", jobKey: "JQ", now: "t-later" });
+  assertEquals((await agentJobAttempts(data).get("JQ"))?.first_seen_at, "t-queued");
+});

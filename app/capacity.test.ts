@@ -239,3 +239,27 @@ test("capacitySummary: an hourly range starts on an hour boundary so whole-hour 
   assertEquals(s.from, iso(T0 - 2 * H));
   assertEquals(s.series[0]?.idleSlots, 1);
 });
+
+test("rollup defers (no throw, nothing written) while another async transaction holds the shared connection", async () => {
+  const db = memDb();
+  seedHour(db);
+  // An async unit (e.g. answer-escalation's `data.tx`) opens a transaction and yields mid-way.
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const foreign = (async () => {
+    db.exec("BEGIN");
+    await gate;
+    db.run("INSERT INTO capacity_host_samples (host, sampled_at, slots, idle_slots) VALUES ('h', ?, 1, 1)", [iso(T0)]);
+    db.exec("COMMIT");
+  })();
+  const r = rollupCapacity(db, T0 + H + 60_000);
+  assertEquals([r.deferred, r.rows], [true, 0]);
+  release();
+  await foreign; // the foreign transaction completes intact
+  assertEquals(count(db, "capacity_hourly"), 0);
+  const again = rollupCapacity(db, T0 + H + 60_000);
+  assertEquals(again.deferred, false);
+  assert(count(db, "capacity_hourly") > 0, "the deferred hour rolls on the next pass");
+});

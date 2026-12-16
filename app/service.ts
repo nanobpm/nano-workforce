@@ -46,7 +46,7 @@ import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
-import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
@@ -4116,10 +4116,11 @@ export function sampleCapacity(
     const state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
     recordCapacitySamples(db, state, new Date(nowMs).toISOString());
     const hour = Math.floor(nowMs / 3_600_000);
-    if (hour !== lastCapacityRollupHour) {
-      lastCapacityRollupHour = hour;
-      rollupCapacity(db, nowMs);
+    // Advance the hour marker only after the rollup actually ran: a deferral (another transaction
+    // open on the shared connection) or a throw retries on the next pass, not next hour.
+    if (hour !== lastCapacityRollupHour && !rollupCapacity(db, nowMs).deferred) {
       pruneAgentActivationLedger(db, nowMs, liveJobKeys);
+      lastCapacityRollupHour = hour;
     }
   } catch (err) {
     console.error(`[poller] capacity sample: ${err instanceof Error ? err.message : String(err)}`);
@@ -4138,7 +4139,9 @@ export function agentActivationLedgerKey(j: JobSearchItem): string | null {
   const def = j.processDefinitionId ?? "";
   if (def.startsWith(`${DELIVERY_GRAPH_PROCESS_ID}-`) && el.endsWith("_task")) {
     // Issue #1262: only AGENT leaves — a `wait` node's `pr.readiness-probe` never "activates".
-    return isAgentJobType(jobType) ? deliveryNodeActivationJobType(jobType, el) : null;
+    // Classified by the compiler's node-kind delegate table, not job-type spelling: an agent node's
+    // type need not be `<rank>:<task>`.
+    return isDeliveryHostDelegateJobType(jobType) ? null : deliveryNodeActivationJobType(jobType, el);
   }
   return AGENT_SLA_JOB_TYPES.includes(jobType) ? jobType : null;
 }
