@@ -135,3 +135,10 @@ test("a prerequisite chain alternating held/queued runs drains its deepest queue
     assert.deepEqual(planGrants([...xs].reverse()), ["w"]);
   }
 });
+test("a held prerequisite's branch drains before a queued-only sibling on a timestamp tie (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    const xs = [h("x", "exclusive", "1"), h("y", "exclusive", "2", ["x"]), q("a", "exclusive", "2", ["x"]), q("z", mode, "3", ["y"])];
+    assert.deepEqual(planGrants(xs), ["z"]);
+    assert.deepEqual(planGrants([...xs].reverse()), ["z"]);
+  }
+});

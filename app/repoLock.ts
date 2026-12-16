@@ -55,6 +55,27 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
       list.push(e);
       prereqsOf.set(d, list);
     }
+  // Branches that reach a HELD run drain before queued-only siblings (at any depth, whatever the
+  // timestamps): a held run can't finish until its own prerequisites run, so a queued-only sibling
+  // granted ahead of them would wait on that held run while blocking its chain — a deadlock.
+  const heldBelow = new Map<string, boolean>();
+  const reachesHeld = (e: LockEntry, path: Set<string>): boolean => {
+    const memo = heldBelow.get(e.runKey);
+    if (memo !== undefined) return memo;
+    if (path.has(e.runKey)) return false; // cycle
+    path.add(e.runKey);
+    let r = e.state === "held";
+    for (const p of prereqsOf.get(e.runKey) ?? []) if (reachesHeld(p, path)) r = true;
+    path.delete(e.runKey);
+    heldBelow.set(e.runKey, r);
+    return r;
+  };
+  for (const e of allByFifo) reachesHeld(e, new Set());
+  for (const [k, list] of prereqsOf)
+    prereqsOf.set(
+      k,
+      [...list].sort((a, b) => Number(heldBelow.get(b.runKey)) - Number(heldBelow.get(a.runKey)) || fifo(a, b)),
+    );
   const queued: LockEntry[] = [];
   const visited = new Set<string>();
   const visit = (e: LockEntry): void => {
