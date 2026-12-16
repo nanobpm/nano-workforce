@@ -82,7 +82,8 @@ export function coalesceLockRows(rows: readonly LockRowShape[]): Omit<LockRowSha
 /** Release every lock row keyed by a process key that a restart is about to replace. The restarted run
  *  is terminal (that is what allows the restart), so its old-instance lock can never be released by
  *  liveness once the tracked key moves on — it would resolve `unknown` and block the repo forever. */
-export async function releaseRepoLocksOf(data: DataLayer, processKey: string | null | undefined): Promise<void> {
-  if (!processKey) return;
-  await data.open().tx((q) => q.exec(`DELETE FROM "repo_locks" WHERE "run_key" = ?`, [processKey]));
+export async function releaseRepoLocksOf(data: DataLayer, keys: string | null | undefined | readonly (string | null | undefined)[]): Promise<void> {
+  const ids = [...new Set((Array.isArray(keys) ? keys : [keys]).filter((k): k is string => !!k))];
+  if (ids.length === 0) return;
+  await data.open().tx((q) => q.exec(`DELETE FROM "repo_locks" WHERE "run_key" IN (${ids.map(() => "?").join(",")})`, ids));
 }

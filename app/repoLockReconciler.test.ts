@@ -145,7 +145,7 @@ test("a grant whose row moved meanwhile is not published", async () => {
     locks: async () => [{ repo: "o/r", runKey: "x", mode: "exclusive", state: "queued", requestedAt: "1" }],
     liveness: async () => "live",
     inFlight: async () => [],
-    release: async () => {},
+    release: async () => true,
     grant: async () => false,
     waitOpen: async () => true,
     publishGranted: async (k) => {
@@ -393,4 +393,55 @@ test("coalescing queued-only rows keeps the strongest requested mode", () => {
   ]);
   assert.equal(merged.mode, "exclusive");
   assert.equal(merged.state, "queued");
+});
+
+test("startFeature restart of a raise-only opened feature (PR never enrolled) releases its locks", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "opened", "o/r#90");
+  db.prepare(`UPDATE feature_runs SET process_key='9301', converge=0 WHERE feature_key='o/r#4'`).run();
+  seedLock(db, "o/r", "9301", "exclusive", "held", "1");
+  await withHermeticGithub(() => startFeature(data, restartEngine("9302"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  assert.deepEqual(locks(db), []);
+});
+
+test("startFeature restart with no PR releases a FEATURE-key lock too", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "failed");
+  db.prepare(`UPDATE feature_runs SET process_key='9401' WHERE feature_key='o/r#4'`).run();
+  seedLock(db, "o/r", "o/r#4", "exclusive", "held", "1");
+  await withHermeticGithub(() => startFeature(data, restartEngine("9402"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  assert.deepEqual(locks(db), []);
+});
+
+test("an orphaned feature run's lock is released and it is not a legacy holder", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#5", "orphaned");
+  seedRun(db, "o/r#6", "orphaned");
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#5", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine } = fakeEngine();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.released, [{ repo: "o/r", runKey: "o/r#5" }]);
+  assert.deepEqual(r.legacy, { "o/r": [] });
+  assert.deepEqual(r.granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+});
+
+test("release is guarded on the observed row: a hold rebound after the terminal observation survives", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "abandoned", "p1");
+  seedLock(db, "o/r", "o/r#77", "shared", "queued", "5");
+  const { engine } = fakeEngine();
+  const base = repoLockDeps(data, engine);
+  const r = await reconcileRepoLocks({
+    ...base,
+    liveness: async (k) => {
+      const v = await base.liveness(k);
+      // A reopen lands between observation and delete, re-taking the key with a fresh exclusive hold.
+      db.prepare(`UPDATE repo_locks SET mode='exclusive', state='held', requested_at='9' WHERE run_key='o/r#77'`).run();
+      return v;
+    },
+  });
+  assert.deepEqual(r.released, []);
+  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["o/r#77", "held"]]);
 });

@@ -22,6 +22,7 @@ export { rebindRepoLocks, releaseRepoLocksOf } from "./repoLockRows.ts";
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
+import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
 import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
@@ -49,7 +50,9 @@ export interface ReconcileDeps {
   liveness(runKey: string): Promise<RunLiveness>;
   /** Runs tracked as in flight in `repo` (feature + PR runs), lock row or not. */
   inFlight(repo: string): Promise<LegacyHolder[]>;
-  release(repo: string, runKey: string): Promise<void>;
+  /** Release the OBSERVED row only: a no-op if the row changed since it was read (e.g. a reopen rebound
+   *  a fresh hold onto the same key), so a stale terminal observation never deletes a live lock. */
+  release(row: LockRow): Promise<boolean>;
   /** Guarded queued→held; returns false when the row moved (no publish then). */
   grant(repo: string, runKey: string, at: string): Promise<boolean>;
   /** Is a `wait-lock` subscription OPEN for `runKey` right now? `true` open, `false` not (yet), `null`
@@ -97,9 +100,9 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   };
   const live: LockRow[] = [];
   for (const row of await deps.locks()) {
+    // The delete is guarded on the observed row, so a hold rebound since it was read survives.
     if ((await deps.liveness(row.runKey)) === "ended") {
-      await deps.release(row.repo, row.runKey);
-      result.released.push({ repo: row.repo, runKey: row.runKey });
+      if (await deps.release(row)) result.released.push({ repo: row.repo, runKey: row.runKey });
     } else live.push(row);
   }
   const byRepo = new Map<string, LockRow[]>();
@@ -136,6 +139,8 @@ export function featureRunLiveness(
 ): RunLiveness {
   if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
   if (pr) return PR_ACTIVE_STATUSES.includes(pr.derived_status) ? "live" : "ended";
+  // `orphaned` (engine reset / vanished instance, app/reconcile.ts) is an explicit terminal too.
+  if (run.derived_status === ORPHANED_STATUS) return "ended";
   return isFeatureDismissableTerminal(run) ? "ended" : "unknown";
 }
 
@@ -198,8 +203,16 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
       }
       return out;
     },
-    release: async (repo, runKey) => {
-      await data.open().tx((q) => q.exec(`DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" = ?`, [repo, runKey]));
+    release: async (row) => {
+      const r = await data
+        .open()
+        .tx((q) =>
+          q.exec(
+            `DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" = ? AND "mode" = ? AND "state" = ? AND "requested_at" = ? AND ("notified_at" IS NOT NULL) = ?`,
+            [row.repo, row.runKey, row.mode, row.state, row.requestedAt, row.notified ? 1 : 0],
+          ),
+        );
+      return r.changed > 0;
     },
     grant: async (repo, runKey, at) => {
       const r = await data

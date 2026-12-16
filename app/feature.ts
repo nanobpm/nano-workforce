@@ -556,10 +556,14 @@ export async function startFeature(
     // Rebind BOTH identities the prior incarnation may hold a lock under — its process key and the
     // feature key — so a feature-key exclusive lock is not left on the replacement incarnation (which
     // could release it before the handed-off PR ends).
-    if (trackedExisting.pr_key) {
-      await rebindRepoLocks(data, [trackedExisting.process_key ?? "", parsed.planKey], trackedExisting.pr_key);
+    // Rebind only when the PR is durably tracked (an enrolled `pull_requests` row the reconciler can
+    // resolve). A raise-only run's `pr_key` has no such row and is cleared below, so a lock moved onto it
+    // would resolve `unknown` forever: release instead. Either way, cover BOTH prior identities.
+    const priorIds = [trackedExisting.process_key ?? "", parsed.planKey];
+    if (trackedExisting.pr_key && (await data.table("pull_requests", "pr_key").get(trackedExisting.pr_key))) {
+      await rebindRepoLocks(data, priorIds, trackedExisting.pr_key);
     } else {
-      await releaseRepoLocksOf(data, trackedExisting.process_key);
+      await releaseRepoLocksOf(data, priorIds);
     }
     await table.update(parsed.planKey, {
       status: "running",
