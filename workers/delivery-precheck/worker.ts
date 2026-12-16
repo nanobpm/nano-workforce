@@ -10,7 +10,7 @@
 // fails OPEN: an unreadable fact dispatches exactly as before.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { ALREADY_DELIVERED_LABEL, type DeliveryVerdict, precheckIssueDelivery, SUPERSEDED_LABEL, settleIssueWithEvidence } from "../../app/deliveryPrecheck.ts";
-import { settleSkippedFeatureRun } from "../../app/feature.ts";
+import { settlePrecheckedFeatureRun } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
 import { sliceBranchCreate } from "../../app/repoEnvelope.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -45,7 +45,12 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // window) or a different key matches zero rows. The key predicate is IN the UPDATE (atomic CAS), so a
   // re-seed between the GitHub reads and this write can never be clobbered.
   const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
-  await settleSkippedFeatureRun(app.data, featureKey, pik, d.evidence, d.verdict === "superseded" ? SUPERSEDED_LABEL : ALREADY_DELIVERED_LABEL);
+  const settled = await settlePrecheckedFeatureRun(app.data, featureKey, pik, d.evidence, d.verdict === "superseded" ? SUPERSEDED_LABEL : ALREADY_DELIVERED_LABEL);
+  // Launch-window race (PR #1258 review): the precheck can finish before `startFeature` publishes the
+  // key. Routing to End then would let completion reconciliation record a bare `skipped`, losing the
+  // evidence/label. Throw so the durable task retries once the key lands (the evidence comment is
+  // marker-idempotent); a genuinely different incarnation (`stale`) still routes to End untouched.
+  if (settled === "pending-key") throw new Error(`delivery-precheck: ${featureKey} process_key not yet published; retrying settlement`);
   return { deliveryVerdict: d.verdict };
 };
 

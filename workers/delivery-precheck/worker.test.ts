@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { settleSkippedFeatureRun } from "../../app/feature.ts";
+import { settlePrecheckedFeatureRun, settleSkippedFeatureRun } from "../../app/feature.ts";
 
 // A minimal store whose exec honours the CAS predicate, so a re-seed between read and write is modelled.
 function store(rows: Array<Record<string, unknown>>) {
@@ -18,6 +18,7 @@ function store(rows: Array<Record<string, unknown>>) {
         }
         return Promise.resolve({ changed });
       },
+      query: (_sql: string, params: unknown[]) => Promise.resolve(rows.filter((r) => r.feature_key === params[0])),
     }),
   } as unknown as Parameters<typeof settleSkippedFeatureRun>[0];
 }
@@ -40,4 +41,19 @@ test("delivery-precheck: an unknown job instance key fails closed without writin
   const rows: Array<Record<string, unknown>> = [{ feature_key: "o/r#1", process_key: "", status: "running" }];
   assert.equal(await settleSkippedFeatureRun(store(rows), "o/r#1", "", "ev", "x"), false);
   assert.equal(rows[0].status, "running");
+});
+
+test("delivery-precheck: completion before key publication is deferred (retry), never dropped (PR #1258 review)", async () => {
+  const rows: Array<Record<string, unknown>> = [{ feature_key: "o/r#1", process_key: null, status: "running" }];
+  assert.equal(await settlePrecheckedFeatureRun(store(rows), "o/r#1", "42", "ev", "superseded"), "pending-key");
+  assert.equal(rows[0]?.status, "running");
+  rows[0] = { ...rows[0], process_key: "42" };
+  assert.equal(await settlePrecheckedFeatureRun(store(rows), "o/r#1", "42", "ev", "superseded"), "settled");
+  assert.equal(rows[0]?.delivery_label, "superseded");
+});
+
+test("delivery-precheck: a replacement incarnation or missing row is stale, not retried", async () => {
+  assert.equal(await settlePrecheckedFeatureRun(store([{ feature_key: "o/r#1", process_key: "43" }]), "o/r#1", "42", "ev", "x"), "stale");
+  assert.equal(await settlePrecheckedFeatureRun(store([]), "o/r#1", "42", "ev", "x"), "stale");
+  assert.equal(await settlePrecheckedFeatureRun(store([{ feature_key: "o/r#1", process_key: null }]), "o/r#1", "", "ev", "x"), "stale");
 });

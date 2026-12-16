@@ -351,6 +351,27 @@ export async function settleSkippedFeatureRun(
   return res.changed > 0;
 }
 
+/** Outcome of {@link settlePrecheckedFeatureRun}: `settled` (this incarnation's row was written),
+ *  `pending-key` (the row exists but `startFeature` has not yet published its `process_key`, so the
+ *  decision must NOT be dropped — the caller retries), or `stale` (another incarnation / no row). */
+export type PrecheckSettlement = "settled" | "pending-key" | "stale";
+
+/** Settle a precheck decision against THIS job's incarnation, distinguishing the launch-window race
+ *  (key not yet published — retry, PR #1258 review) from a replacement incarnation (never clobbered). */
+export async function settlePrecheckedFeatureRun(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  outcome: string,
+  label: string,
+): Promise<PrecheckSettlement> {
+  if (await settleSkippedFeatureRun(data, featureKey, processKey, outcome, label)) return "settled";
+  if (processKey === "") return "stale";
+  const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [featureKey]);
+  const key = rows[0]?.process_key;
+  return rows.length > 0 && (key === null || key === undefined || key === "") ? "pending-key" : "stale";
+}
+
 /** Guarded fold for a KEYLESS run (issue #1089): a crash after the engine accepted a start but before
  * its key was saved leaves `process_key` NULL, so {@link foldCompletedFeatureRun}'s key predicate cannot
  * guard it. The incarnation marker is instead the exact row we observed — `process_key IS NULL` plus the

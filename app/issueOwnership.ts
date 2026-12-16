@@ -75,7 +75,9 @@ export function flagUnownedOpenIssue(currentLabel: string | null, issueState: Is
   // Both directions are revalidated: a flagged superseded run returns to the exemption once a live
   // owner appears, so the warning never outlives the condition (PR #1258 review).
   if (isSupersededLabel(currentLabel)) {
-    if (issueState === "closed") return currentLabel === SUPERSEDED_UNOWNED_LABEL ? "issue closed" : null;
+    // Clearing the warning on close RESTORES the superseded exemption (not `issue closed`), so the
+    // provenance survives a later reopen and ownership is still revalidated (PR #1258 review).
+    if (issueState === "closed") return currentLabel === SUPERSEDED_UNOWNED_LABEL ? SUPERSEDED_LABEL : null;
     if (issueState !== "open" || liveOwner === null || liveOwner === undefined) return null;
     const want = liveOwner ? SUPERSEDED_LABEL : SUPERSEDED_UNOWNED_LABEL;
     return currentLabel === want ? null : want;

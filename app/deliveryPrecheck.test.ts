@@ -309,7 +309,11 @@ test("a superseded exemption holds only while a LIVE delivery owner exists (atta
   assertEquals(flagUnownedOpenIssue(flagged, "open", true), SUPERSEDED_LABEL);
   assertEquals(flagUnownedOpenIssue(flagged, "open", false), null, "idempotent");
   assertEquals(flagUnownedOpenIssue(flagged, "open", null), null, "unknown changes nothing");
-  assertEquals(flagUnownedOpenIssue(flagged, "closed", null), "issue closed");
+  // close clears the warning back to the exemption, keeping provenance for a reopen (PR #1258 review)
+  const cleared = flagUnownedOpenIssue(flagged, "closed", null);
+  assertEquals(cleared, SUPERSEDED_LABEL);
+  assertEquals(flagUnownedOpenIssue(cleared, "open", true), null, "reopen with live owner stays exempt");
+  assertEquals(flagUnownedOpenIssue(cleared, "open", false), flagged, "reopen unowned re-flags");
 });
 
 test("fetchSubIssueKeys lists open sub-issues and fails closed (null) on an unreadable response", async () => {
