@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineClient } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
+import { startFeature } from "./feature.ts";
 import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
@@ -282,28 +283,44 @@ test("an opened converge-requested run before enrollment keeps its lock and its 
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#3" }]);
 });
 
-test("restart before the poll: a terminal feature's process-key lock is released before the key is replaced", async () => {
+const RESTART_ISSUE = { repo: "o/r", number: 4, url: "https://github.com/o/r/issues/4", planKey: "o/r#4" };
+function restartEngine(newKey: string) {
+  return { createInstance: async () => ({ processInstanceKey: newKey }) } as unknown as EngineClient;
+}
+async function withHermeticGithub(fn: () => Promise<void>) {
+  const t = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const g = process.env["GITHUB_TOKEN"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  delete process.env["GITHUB_TOKEN"];
+  try {
+    await fn();
+  } finally {
+    if (t === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = t;
+    if (g === undefined) delete process.env["GITHUB_TOKEN"];
+    else process.env["GITHUB_TOKEN"] = g;
+  }
+}
+
+test("startFeature restart of a terminal feature with no PR releases its process-key lock", async () => {
   const { data, db } = fresh();
-  seedRun(db, "o/r#3", "failed");
-  db.prepare(`UPDATE feature_runs SET process_key='9001' WHERE feature_key='o/r#3'`).run();
+  seedRun(db, "o/r#4", "failed");
+  db.prepare(`UPDATE feature_runs SET process_key='9001' WHERE feature_key='o/r#4'`).run();
   seedLock(db, "o/r", "9001", "exclusive", "held", "1");
-  await releaseRepoLocksOf(data, "9001"); // startFeature's re-seed step
-  db.prepare(`UPDATE feature_runs SET status='running', process_key='9002' WHERE feature_key='o/r#3'`).run();
+  await withHermeticGithub(() => startFeature(data, restartEngine("9002"), RESTART_ISSUE, "main", false, false).then(() => {}));
   assert.deepEqual(locks(db), []);
-  await releaseRepoLocksOf(data, null);
 });
 
-test("restart of a converging feature: its in-flight PR keeps the exclusive lock (rebound to the PR key)", async () => {
+test("startFeature restart of a converging feature rebinds its lock onto the in-flight PR key", async () => {
   const { data, db } = fresh();
-  const { engine } = fakeEngine();
   seedRun(db, "o/r#4", "converging");
   seedPr(db, "o/r#88", "waiting_merge", "p9");
   db.prepare(`UPDATE feature_runs SET process_key='9101', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
   seedLock(db, "o/r", "9101", "exclusive", "held", "1");
-  await rebindRepoLocks(data, "9101", "o/r#88"); // startFeature's re-seed step when a PR was handed off
-  db.prepare(`UPDATE feature_runs SET status='running', process_key='9102', pr_key=NULL WHERE feature_key='o/r#4'`).run();
+  await withHermeticGithub(() => startFeature(data, restartEngine("9102"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["o/r#88", "held"]]);
+  const { engine } = fakeEngine();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
-  assert.deepEqual(locks(db).map((l) => l.run_key), ["o/r#88"]);
 });
 
 test("restart before the poll: a resubmitted PR's old process-key lock stays resolvable and is released when it ends", async () => {
