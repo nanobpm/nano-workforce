@@ -64,7 +64,9 @@ export interface ReconcileImplementInput {
   /** The head SHA the supervisor reported pushing for THIS run's implement round (issue #1198) — the
    *  per-run branch-ownership proof. A plan-local task id (`t1`) does not make `feat/<id>` globally
    *  unique, so its pushed branch is auto-opened ONLY when the remote branch head is exactly this SHA:
-   *  the branch then carries this run's own push, never another plan's leftover. */
+   *  the branch then carries this run's own push, never another plan's leftover. The caller must pass
+   *  only a RUN-AUTHORED head (`runAuthoredHead`: the SHA is among this run's own commits) — a re-push
+   *  of an unchanged leftover head reports `pushed: true` too, and is not ownership evidence. */
   pushedHead?: unknown;
 }
 

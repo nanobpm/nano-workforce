@@ -22,7 +22,7 @@
 // mid-implementation, or ended without a result), it opens a DRAFT PR from the branch and adopts it —
 // never re-running the implementation (auto-retry) or escalating already-delivered work.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { supervisorPush } from "../../app/authFaultEscalation.ts";
+import { runAuthoredHead, supervisorPush } from "../../app/authFaultEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
 import { type ReconcileImplementResult, reconcileImplement } from "../../app/implementReconcile.ts";
@@ -79,7 +79,8 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
       // Issue #1193: a false "restore GitHub auth" escalation (supervisor pushed) reconciles, not pages.
       supervisorPushed: push.pushed,
       // Issue #1198: the supervisor's pushed head proves per-run ownership of a plan-local slice branch.
-      pushedHead: push.head,
+      // Only a head THIS run authored counts — a re-push of an unchanged leftover head is not ownership.
+      pushedHead: runAuthoredHead(job.variables),
     },
     listPrsForHead,
     process.env.GITHUB_TOKEN ?? "",
