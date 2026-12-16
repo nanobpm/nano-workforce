@@ -4627,3 +4627,27 @@ test("#1028 a skipped agent must populate a routing-only guard fact on node-leve
   assert(cond.includes("(is defined(approved) and approved != null)"), "the routing-only fact must be non-null");
   assert(cond.includes('not(is defined(status) and status = "skipped") or (is defined(approved) and approved != null)'), "a skipped agent must populate the routing-only fact; a normal completion may omit it (#731)");
 });
+
+// PR #1302 review (thread r4946856575): `waitSkipped` must stay node-local to EACH wait — seeded on the
+// enclosing wait scope, not only inside its probeLoop — so a skipped wait can never leak a stale `true`
+// via the run root into a later wait that times out and resumes without re-probing.
+test("#1028 waitSkipped is seeded null on every wait's enclosing scope (no stale skip across waits)", async () => {
+  const r = await compileOk({
+    name: "skip-then-timeout",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "issue", type: "string" }] },
+      { id: "closed", kind: "wait", wait: { kind: "issue", target: "impl.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "closed.pr", match: { prState: "merged" } }, emits: [{ name: "mergedSha", type: "string" }] },
+    ],
+    edges: [
+      { from: "impl.issue", to: "closed" },
+      { from: "closed.pr", to: "merged" },
+    ],
+  });
+  for (const id of ["closed", "merged"]) {
+    const el = elementForNode(r.bpmn, id);
+    const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
+    const io = s.slice(0, s.indexOf("</zeebe:ioMapping>"));
+    assert(io.includes('<zeebe:input source="=null" target="waitSkipped" />'), `${id} seeds waitSkipped on its own enclosing scope`);
+  }
+});

@@ -1890,6 +1890,11 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       }
       inputs.push({ source: cfg("probeTimeout"), target: "probeTimeout" });
       inputs.push({ source: cfg("probePollEvery"), target: "probePollEvery" });
+      // PR #1302 review (thread r4946856575): seed `waitSkipped` on the ENCLOSING wait scope too, so the
+      // probeLoop's lift lands HERE (node-local) instead of escaping to the shared run root, where a
+      // later wait whose loop times out (final probe / human resume never writes it) would inherit a
+      // stale `true` and suppress its valid emits.
+      inputs.push({ source: "=null", target: "waitSkipped" });
       break;
     }
     case "human":
