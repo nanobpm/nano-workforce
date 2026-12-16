@@ -7,6 +7,7 @@ import {
   activeChildren,
   consoleDestinations,
   fileTag,
+  MAX_TAG_LENGTH,
   filterDiscovered,
   killActiveChildren,
   perFileFlags,
@@ -174,4 +175,26 @@ test("perFileFlags: dotted tags never collide and never yield a discoverable *.t
 test("consoleDestinations finds explicitly requested stdout/stderr reports (both forms)", () => {
   assert.deepEqual([...consoleDestinations(["--test-reporter-destination=stdout", "--test-reporter-destination", "stderr"])].sort(), ["stderr", "stdout"]);
   assert.equal(consoleDestinations(["--test-reporter-destination=r.xml"]).size, 0);
+});
+
+test("perFileFlags: Windows separators bound the basename (a dotted dir is not an extension)", () => {
+  assert.deepEqual(perFileFlags(["--test-reporter-destination=C:\\ci.reports\\report"], "a.test.ts"), [
+    `--test-reporter-destination=C:\\ci.reports\\report.${fileTag("a.test.ts")}`,
+  ]);
+  assert.deepEqual(perFileFlags(["--test-reporter-destination=C:\\ci.reports\\r.xml"], "a.test.ts"), [
+    `--test-reporter-destination=C:\\ci.reports\\r.${fileTag("a.test.ts")}.xml`,
+  ]);
+});
+
+test("fileTag: long paths get a bounded, distinct, dot-free tag", () => {
+  const deep = `${"very-long-directory-name/".repeat(20)}x.test.ts`;
+  const deep2 = `${"very-long-directory-name/".repeat(20)}y.test.ts`;
+  const other = `${"very-long-directory-nam3/".repeat(20)}x.test.ts`;
+  const tags = [deep, deep2, other].map(fileTag);
+  for (const t of tags) {
+    assert.ok(t.length <= MAX_TAG_LENGTH, t);
+    assert.ok(!t.includes("."));
+  }
+  assert.equal(new Set(tags).size, 3);
+  assert.equal(fileTag("a/b.test.ts"), "a_sb_dtest_dts");
 });

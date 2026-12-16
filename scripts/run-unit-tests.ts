@@ -15,6 +15,7 @@
  *   `--test-reporter-destination=out.xml` writes one report per file (`out.<file-tag>.xml`)
  */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -107,13 +108,21 @@ export function resolveConcurrency(flags: readonly string[], envConcurrency: num
  * contains NO dot, so the inserted `.<tag>` segment is unambiguous (no destination/file pair collides)
  * and a generated report can never end in `.test.ts` and be rediscovered as a test.
  */
+export const MAX_TAG_LENGTH = 80;
+
 export function fileTag(file: string): string {
-  return file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9-]/gu, (c) => {
+  const full = file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9-]/gu, (c) => {
     if (c === "_") return "__";
     if (c === ".") return "_d";
     if (c === "/") return "_s";
     return `_x${(c.codePointAt(0) ?? 0).toString(16)}_`;
   });
+  if (full.length <= MAX_TAG_LENGTH) return full;
+  // Bounded (ENAMETOOLONG-safe): keep a readable tail + a sha256 of the FULL tag. `_h` never occurs
+  // in an escaped tag (`_` is only ever followed by `_`, `d`, `s`, `x`), so bounded tags can't alias
+  // short ones, and the hash keeps distinct long paths distinct.
+  const hash = createHash("sha256").update(full).digest("hex").slice(0, 32);
+  return `${full.slice(full.length - (MAX_TAG_LENGTH - 34)).replace(/^_+/u, "")}_h${hash}`;
 }
 
 /**
@@ -123,7 +132,7 @@ export function fileTag(file: string): string {
 export function perFileFlags(flags: readonly string[], file: string): string[] {
   const rewrite = (dest: string): string => {
     if (dest === "stdout" || dest === "stderr") return dest;
-    const slash = dest.lastIndexOf("/");
+    const slash = Math.max(dest.lastIndexOf("/"), dest.lastIndexOf("\\"));
     const dot = dest.lastIndexOf(".");
     const tag = fileTag(file);
     return dot > slash + 1 ? `${dest.slice(0, dot)}.${tag}${dest.slice(dot)}` : `${dest}.${tag}`;
