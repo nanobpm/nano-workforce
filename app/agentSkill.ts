@@ -14,7 +14,7 @@
 //
 // Reading is best-effort: a missing file yields a short built-in fallback rather than throwing.
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -28,13 +28,16 @@ export const SKILL_FILES: Record<SkillVariant, string> = {
   driver: join(REPO_ROOT, "skills", "nano-workforce-driver", "SKILL.md"),
 };
 
-function readSkill(path: string): string {
+/** Read a skill file; on failure return a fallback whose frontmatter `name` is the skill's own
+ *  directory name, so loaders that require name == directory still accept it. Exported for tests. */
+export function readSkill(path: string): string {
+  const name = basename(dirname(path));
   try {
     return readFileSync(path, "utf8");
   } catch {
     return [
       "---",
-      "name: nano-workforce",
+      `name: ${name}`,
       "description: Drive and debug a running Nano Workforce instance.",
       "---",
       "",

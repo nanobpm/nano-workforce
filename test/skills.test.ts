@@ -98,3 +98,11 @@ test("the writing-quality and triaging-issues seed skills ship (issue #659)", ()
     assert(/ -R /.test(cmd), `missing -R <owner/repo>: ${cmd}`);
   }
 });
+
+test("missing-skill fallback names itself after its directory (loader name == directory)", async () => {
+  const { readSkill } = await import("../app/agentSkill.ts");
+  for (const dir of ["nano-workforce", "nano-workforce-driver"]) {
+    const md = readSkill(join("/nonexistent-skill-root", dir, "SKILL.md"));
+    assertEquals(frontmatter(md).name, dir);
+  }
+});
