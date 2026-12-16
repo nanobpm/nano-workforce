@@ -433,7 +433,7 @@ test("an agent swept while IDLE and completed in a later window is counted once"
 
 test("a swept active run that gains new history is re-read, its new signal collected (#1098 review)", async () => {
   await withData(async (data) => {
-    const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x", [], 1)];
+    const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const run = { agentInstanceKey: "R1", status: "IDLE", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "implement-task" } as Record<string, unknown>;
     const engine = {
       searchAgentInstances: async () => [run],
@@ -1328,4 +1328,26 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const work = bpmn.slice(bpmn.indexOf('_work" name='), bpmn.indexOf("</bpmn:subProcess>", bpmn.indexOf('_work" name=')));
   assert(!work.includes(CAPTURE_FRICTION_JOB_TYPE), "capture is not inside the SLA-guarded _work subProcess");
   assert(/target="friction"/.test(bpmn), "friction mapped out of the agent task node-locally");
+});
+
+test("a sweep whose lease was taken over is fenced: its collect commits nothing (#1075)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2026-01-01T06:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1", "P2"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // P1's lease lapses and P2 takes it over while P1 is still running.
+    const later = new Date(t0.getTime() + LEASE + 1000);
+    assert((await acquireLease(data, live, "P2", later, LEASE)).acquired);
+    const stale = await collectFriction({ data, engine, sweepKey: "P1", now: later, config: CONFIG, baseUrl: "http://h", fence: "P1" });
+    assertEquals(stale.status, "superseded");
+    assertEquals(readWatermark(data), null, "a fenced (stale) holder must not advance the watermark");
+    assertEquals((await frictionSweeps(data).all()).length, 0);
+    // The current holder commits normally.
+    const fresh = await collectFriction({ data, engine, sweepKey: "P2", now: later, config: CONFIG, baseUrl: "http://h", fence: "P2" });
+    assertEquals(fresh.status, "collected");
+    assertEquals(readWatermark(data), later.toISOString());
+  });
 });

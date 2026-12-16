@@ -755,6 +755,12 @@ export interface CollectDeps {
   log?: { warn(msg: string, meta?: Record<string, unknown>): void };
   /** Per-sweep history byte cap (default {@link HISTORY_SWEEP_BYTE_CAP}). */
   historyByteCap?: number;
+  /** Fencing token (issue #1075): the lease holder this collect runs under — the sweep's
+   *  process-instance key. When set, the commit transaction re-checks INSIDE the transaction that
+   *  this holder still holds the unexpired singleton lease, and persists nothing (`superseded`)
+   *  otherwise, so a sweep whose lease expired and was taken over can never write shared state
+   *  (watermark, swept-run ledger, signals) after its successor acquired it. */
+  fence?: string;
 }
 
 export interface CollectResult {
@@ -1098,6 +1104,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const at = deps.now.toISOString();
   const status: CollectResult["status"] = signals.length > 0 ? "collected" : "noop";
   const superseded = await serialTx(data.open(), async (t) => {
+    if (deps.fence !== undefined && !(await leaseFenceHolds(t, deps.fence, at))) return true; // lease lost — persist nothing
     const cas =
       priorWatermark === null
         ? await t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])
@@ -1257,6 +1264,15 @@ export function signalRunUrls(data: DataLayer, sweepKey: string, signalFingerpri
       [sweepKey, ...fps, MAX_EVIDENCE_LINKS],
     )
     .map((r) => String(r.u));
+}
+
+/** The fencing check (issue #1075), evaluated against the SAME connection/transaction as the write it
+ *  guards: does `holder` still hold the unexpired singleton lease at `nowIso`? Checked inside the
+ *  write transaction (not before it), so no successor can acquire the lease between check and write. */
+async function leaseFenceHolds(t: { query<T extends object>(sql: string, params?: unknown[]): Promise<T[]> }, holder: string, nowIso: string): Promise<boolean> {
+  if (holder === "") return false;
+  const rows = await t.query<{ ok: number }>("SELECT 1 AS ok FROM friction_sweep_lock WHERE id = ? AND holder = ? AND expires_at > ?", [LEASE_ID, holder, nowIso]);
+  return rows.length > 0;
 }
 
 /** Whether `holder` holds the sweep lease right now (unexpired). */
