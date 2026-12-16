@@ -195,7 +195,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
         variables: featureVars({
           featureKey: "owner/repo#9",
           issue: "owner/repo#9",
-          readinessProbes: [{ kind: "command", target: "upstream-landed", onTimeout: "escalate" }],
+          readinessProbes: [{ kind: "command", target: "upstream-landed" }],
           probeTimeout: "PT1M",
           probePollEvery: "PT15S",
           escalationSlaTimeout: "PT2M",
@@ -226,6 +226,107 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
         flows.includes("readiness-preflight->ensure-base-branch") && flows.includes("slice-branch->implement-sla-arm"),
         `the run dispatches after the dependency lands (flows: ${flows.join(", ")})`,
       );
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ESCALATE (issue #1244): onTimeout = escalate opens ONE human escalation on a stalled probe, never dispatches, and acknowledging keeps it parked", async () => {
+    // #1244: the preflight's last attempt re-parked unconditionally, so a probe's
+    // `onTimeout: "escalate"` was only logged every probeTimeout — forever. A stalled probe now
+    // raises `readiness-escalation-pf`; acknowledging it re-parks (it never dispatches an unmet
+    // gate — the #1147 invariant), and the run dispatches only once the probe goes green.
+    let upstreamLanded = false;
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: upstreamLanded ? 0 : 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ESCALATE e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#10",
+          issue: "owner/repo#10",
+          readinessProbes: [{ kind: "command", target: "upstream-landed", onTimeout: "escalate" }],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#10",
+        }),
+      });
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      let flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
+      assert.ok(
+        !flows.includes("readiness-preflight->ensure-base-branch"),
+        `an escalated, unmet probe must never dispatch (flows: ${flows.join(", ")})`,
+      );
+      const tasks = await app.engine.searchUserTasks({ processInstanceKey });
+      const open = tasks.filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 1, `exactly one escalation is open while it awaits a human (tasks: ${tasks.map((t) => t.elementId).join(", ")})`);
+
+      // Acknowledge → re-park; still unmet, so still no dispatch.
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
+      await app.settle();
+      await app.advanceTime(16_000);
+      await app.settle();
+      flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
+      assert.ok(!flows.includes("readiness-preflight->ensure-base-branch"), "acknowledging never dispatches an unmet gate");
+
+      // The dependency lands → green → dispatch.
+      upstreamLanded = true;
+      await app.advanceTime(16_000);
+      await app.advanceTime(16_000);
+      await app.settle();
+      flows = takenFlows(app);
+      assert.ok(flows.includes("readiness-preflight->ensure-base-branch"), `dispatches once green (flows: ${flows.join(", ")})`);
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ABANDON (issue #1244): abandoning a stalled-probe escalation ends the run WITHOUT dispatching", async () => {
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ABANDON e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#11",
+          issue: "owner/repo#11",
+          readinessProbes: [{ kind: "command", target: "never-lands", onTimeout: "escalate" }],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#11",
+        }),
+      });
+      // The registered run's row, as `startFeature` writes it (a `running` incarnation, no PR).
+      const now = new Date().toISOString();
+      const runs = app.db.table<{ feature_key: string; status: string; delivery_label: string | null }>("feature_runs", "feature_key");
+      await runs.insert({ feature_key: "owner/repo#11", repo: "owner/repo", issue_number: 11, issue_url: "https://github.com/owner/repo/issues/11", base_branch: "main", status: "running", process_key: String(processInstanceKey), created_at: now, updated_at: now } as never);
+      await app.settle();
+      for (let i = 0; i < 6; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const open = (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 1, "the stalled probe escalates");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "abandon" });
+      await app.settle();
+      const flows = takenFlows(app);
+      assert.ok(flows.includes("record-feature-abandoned->EndReadinessAbandoned"), `abandon ends the run (flows: ${flows.join(", ")})`);
+      assert.ok(!flows.includes("readiness-preflight->ensure-base-branch"), "abandon never dispatches");
+      assert.ok(flows.includes("be_readiness_abandoned->record-feature-abandoned"), "abandon is recorded before the run ends");
+      const row = await runs.findOne({ feature_key: "owner/repo#11" });
+      assert.equal(row?.status, "abandoned", "the human's abandon is persisted, never folded to skipped");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
