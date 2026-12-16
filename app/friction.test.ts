@@ -1368,3 +1368,32 @@ test("a sweep whose lease expired mid-collect (no successor) is fenced on the co
     assertEquals((await frictionSweeps(data).all()).length, 0);
   });
 });
+
+test("a takeover racing the fenced commit cannot interleave writes after the fence check (#1075 review)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2025-12-31T23:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1", "P2"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    const now = new Date(t0.getTime() + 1000);
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // The clock is read AT the fence check: schedule a takeover to run at the very next yield point.
+    // Lease expiry is forced so the takeover would succeed whenever it runs.
+    let takeover: Promise<unknown> | null = null;
+    let committedBeforeTakeover: boolean | null = null;
+    const clock = () => {
+      takeover = Promise.resolve().then(async () => {
+        committedBeforeTakeover = readWatermark(data) !== null;
+        data.source().db.run("UPDATE friction_sweep_lock SET expires_at = ? WHERE id = 'sweep'", [t0.toISOString()]);
+        return acquireLease(data, live, "P2", now, LEASE);
+      });
+      return now;
+    };
+    const res = await collectFriction({ data, engine, sweepKey: "P1", now, config: CONFIG, baseUrl: "http://h", fence: "P1", clock });
+    await takeover;
+    assertEquals(res.status, "collected");
+    assertEquals(committedBeforeTakeover, true, "the fenced commit must finish before any other task can run");
+    assertEquals(leaseHolder(data), "P2");
+  });
+});
