@@ -60,4 +60,9 @@ test("the writing-quality and triaging-issues seed skills ship (issue #659)", ()
   assert(tr.includes("Never create or invent a\nlabel"), "never invent labels");
   assert(tr.includes("gh label list"), "reads the repo's existing label vocabulary");
   assert(tr.includes("--state closed"), "dedupes against closed issues too");
+  // Every repo-scoped gh command must name its repo, or it acts on the cwd checkout.
+  for (const cmd of tr.match(/gh (?:issue|label) [a-z]+[^`\n]*/g) ?? []) {
+    if (/^gh label create/.test(cmd)) continue; // only mentioned as forbidden
+    assert(/ -R /.test(cmd), `missing -R <owner/repo>: ${cmd}`);
+  }
 });

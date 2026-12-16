@@ -31,7 +31,7 @@ Search with two or three phrasings: the error text, the component name, and the
 user's words. If you find a match:
 
 - **Same problem, open:** comment on the new issue with the full URL of the original
-  and close it as a duplicate (`gh issue close <n> --reason "not planned"` after
+  and close it as a duplicate (`gh issue close <n> -R <owner/repo> --reason "not planned"` after
   linking), or ask the reporter to confirm if you are not sure.
 - **Same problem, closed as fixed:** it may be a regression. Link the original, say
   which version fixed it, and ask for the version where it reappeared.
