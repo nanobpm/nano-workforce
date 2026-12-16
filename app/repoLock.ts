@@ -6,7 +6,8 @@
 //     none of its declared prerequisites is still queued;
 //   • a prerequisite (an entry whose `dependents` name exclusive runs) ignores ONLY those dependents —
 //     held or queued — so a delivery graph can't deadlock on itself, while every other holder and
-//     every other queued exclusive still blocks it exactly as for a plain request.
+//     every other queued exclusive still blocks it exactly as for a plain request. The exemption is
+//     transitive along the dependent chain (a prerequisite of a prerequisite ignores both).
 // Implicit (legacy) holders — in-flight runs started before the lock shipped, with no lock row —
 // count as shared holders. A run with a lock row is never counted twice.
 
@@ -69,8 +70,22 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   const ahead: LockEntry[] = []; // queued entries not granted this pass, in FIFO order
   const grants: string[] = [];
 
+  // Exemptions are TRANSITIVE along the dependent chain: a prerequisite of Y, where Y is itself a
+  // prerequisite of X, ignores X too (X waits on Y waits on it). Unrelated runs still block it.
+  const dependentsOf = new Map(entries.map((e) => [e.runKey, e.dependents ?? []] as const));
+  const exemptFor = (e: LockEntry): Set<string> => {
+    const out = new Set<string>();
+    const stack = [...(e.dependents ?? [])];
+    while (stack.length > 0) {
+      const k = stack.pop();
+      if (k === undefined || out.has(k) || k === e.runKey) continue;
+      out.add(k);
+      stack.push(...(dependentsOf.get(k) ?? []));
+    }
+    return out;
+  };
   for (const e of queued) {
-    const deps = new Set(e.dependents ?? []);
+    const deps = exemptFor(e);
     const otherHolders = [...holders].filter(([k]) => !deps.has(k));
     const otherAhead = ahead.filter((a) => !deps.has(a.runKey));
     const ok =

@@ -105,3 +105,10 @@ test("a held dependent anchors its queued prerequisite ahead of an unrelated que
     assert.deepEqual(planGrants([h("x", "exclusive", "1"), q("y", "exclusive", "2"), q("d", mode, "3", ["x"])]), ["d"]);
   }
 });
+test("exemptions propagate through a held ancestor's chain without bypassing unrelated holders (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    const chain = [h("x", "exclusive", "1"), q("y", "exclusive", "2", ["x"]), q("z", mode, "3", ["y"])];
+    assert.deepEqual(planGrants(chain), ["z"]);
+    assert.deepEqual(planGrants([h("w", "exclusive", "0"), ...chain]), []);
+  }
+});
