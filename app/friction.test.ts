@@ -1385,3 +1385,13 @@ test("redact: padded slash credentials masked; mixed-case UUIDs kept (PR #1273 r
   const uuid = "aB12cD34-eF56-4789-aBcD-eF0123456789";
   assertEquals(redact(`id ${uuid} here`), `id ${uuid} here`);
 });
+
+test("redact: short mixed-class slash segments and padded word-shaped values masked (PR #1273 review round 4)", () => {
+  for (const tok of ["aB3/cD4/eF5/gH6/iJ7/kL8/mN9", "Ab3/Cd4/Ef5/Gh6/Ij7/Kl8/Mn9", "ABCEFGH/abcdefgh123456789w=="]) {
+    const out = redact(`vendor response: ${tok} end`);
+    assert(out.includes("[REDACTED:high-entropy]"), out);
+  }
+  // Real paths with short capitalised/lowercase segments stay intact.
+  const path = "src/App/lib/v2/Components/userProfile2024x.ts";
+  assertEquals(redact(`at ${path}`), `at ${path}`);
+});

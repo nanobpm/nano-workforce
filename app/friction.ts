@@ -200,10 +200,12 @@ function isWordLike(core: string): boolean {
 /** A path segment is path-like when it has no mixed upper/lower/digit token shape or reads as words. */
 function isPathSeg(seg: string): boolean {
   if (seg.length === 0 || /[+=]/.test(seg)) return false;
-  // Short segments, pure digits and single-case segments are path-like; any longer segment mixing
-  // upper and lower case must read as words, so a token cannot split its character classes across
-  // slash segments to dodge redaction.
-  if (seg.length < 4 || /^[0-9]+$/.test(seg) || !/[A-Z]/.test(seg) || !/[a-z]/.test(seg)) return true;
+  // Pure digits and single-case segments are path-like. A short segment is path-like only when it
+  // does not mix character classes (a capitalised word, or one case plus digits); any segment mixing
+  // upper and lower case otherwise must read as words, so a token cannot split its character classes
+  // across slash segments (however short) to dodge redaction.
+  if (seg.length < 4) return /^(?:[A-Z]?[a-z]*|[a-z0-9]*|[A-Z0-9]*)$/.test(seg);
+  if (/^[0-9]+$/.test(seg) || !/[A-Z]/.test(seg) || !/[a-z]/.test(seg)) return true;
   return isWordLike(seg);
 }
 
@@ -226,7 +228,8 @@ export function redactHighEntropy(text: string): string {
     const after = whole.slice(offset + run.length);
     const before = whole.slice(0, offset);
     if (run === core && /^\.[a-z][a-z0-9]{0,5}(?![A-Za-z0-9])/.test(after) && (core.includes("/") || /\/$/.test(before))) return run;
-    if (isWordLike(core)) return run;
+    // Padding marks an encoded value, never an identifier: only unpadded runs may read as words.
+    if (run === core && isWordLike(core)) return run;
     return shannonBits(core) >= HIGH_ENTROPY_MIN_BITS ? "[REDACTED:high-entropy]" : run;
   });
 }
