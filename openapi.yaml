@@ -3360,6 +3360,17 @@ components:
                     TWO-LEVEL (ADR 0003 base-branch admission): a UNIT node lands onto its epic/graph
                     base branch, never `main` directly; the graph's final merge-to-`main` is a
                     separate top-level step.
+                land:
+                  type: string
+                  enum: [none]
+                  description: >-
+                    OPTIONAL explicit OPT-OUT completion policy (issue #553). `none` declares that the
+                    node's opened PR is intentionally left for a human — no convergence enrollment.
+                    Mutually exclusive with `converge`/`merge`. Every PR-producing agent node must
+                    declare a completion policy at authoring time: `converge: true` (review only),
+                    `converge: true` + `merge: true` (converge then merge), `land: none`, or a
+                    downstream `connector` with a converge target (`converge`/`converge-merge`/
+                    `merge-main`) consuming its `pr`; otherwise compile/stage/preview rejects the graph.
                 timeout:
                   type: string
                   pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
@@ -7491,6 +7502,11 @@ paths:
                               merge:
                                 type: boolean
                                 description: "OPTIONAL first-class MERGE (land) policy (ADR 0006 §3 / S5) — a DECLARED, compiler-validated flag. When set it declares that the cell lands its PR. REQUIRES `converge: true` — you cannot land a PR you have not driven to green (the validator rejects `merge` without `converge`). The compiler lowers the pair to a `converge-merge` enrollment after the node's producer-contract gate (issue #962), driving convergence AND the merge loop. TWO-LEVEL (ADR 0003 base-branch admission): a UNIT node lands onto its epic/graph base branch, never `main` directly; the graph's final merge-to-`main` is a separate top-level step."
+                              land:
+                                type: string
+                                enum:
+                                  - none
+                                description: "OPTIONAL explicit OPT-OUT completion policy (issue #553). `none` declares that the node's opened PR is intentionally left for a human — no convergence enrollment. Mutually exclusive with `converge`/`merge`. Every PR-producing agent node must declare a completion policy at authoring time: `converge: true` (review only), `converge: true` + `merge: true` (converge then merge), `land: none`, or a downstream `connector` with a converge target (`converge`/`converge-merge`/ `merge-main`) consuming its `pr`; otherwise compile/stage/preview rejects the graph."
                               timeout:
                                 type: string
                                 pattern: ^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$
@@ -8386,10 +8402,10 @@ paths:
                     - kind: agent
                       configKey: agent
                       requiredFields: [jobType]
-                      optionalFields: [repository, baseBranch, prompt, converge, merge, timeout]
+                      optionalFields: [repository, baseBranch, prompt, converge, merge, land, timeout]
                       sideEffecting: true
                       mayEmit: true
-                      summary: "A worker runs an agent job type in an isolated checkout; declare `repository` (`owner/repo`) on every agent node — the harness clones it at `baseBranch` (else the run-level dispatch base, else the repo default). Optional per-node ISO-8601 `timeout`, plus `converge?`/`merge?` cell-policy flags. An agent that opens a PR emits it as a `pr` fact."
+                      summary: "A worker runs an agent job type in an isolated checkout; declare `repository` (`owner/repo`) on every agent node — the harness clones it at `baseBranch` (else the run-level dispatch base, else the repo default). Optional per-node ISO-8601 `timeout`, plus a REQUIRED completion policy (`converge?`/`merge?` cell-policy flags, or `land: none`). An agent that opens a PR emits it as a `pr` fact."
                     - kind: wait
                       configKey: wait
                       requiredFields: [kind, target]

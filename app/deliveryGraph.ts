@@ -23,7 +23,7 @@ import { TRANSCRIPT_URL_BASE_VAR } from "./agentic/transcript-url.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isEnvKey } from "./contracts.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
-import { isRawConvergeMergeJobType, NODE_COMPLETION_POLICIES } from "./nodePolicy.ts";
+import { isNodeLandValue, isRawConvergeMergeJobType, missingCompletionPolicyMessage, NODE_COMPLETION_POLICIES, NODE_LAND_VALUES } from "./nodePolicy.ts";
 import { parseIssue } from "./plan.ts";
 import { BACKOFFS, hasEmbeddedCredential, hasEmbeddedUrl, hasSchemeRelativeAuthority, isBackoff, isUrlShaped, redactEmbeddedCredentialUrl, redactEmbeddedSchemeRelativeUrl, redactEmbeddedUrl, redactString } from "./readiness.ts";
 import { isResolvableRepo } from "./repoEnvelope.ts";
@@ -102,6 +102,9 @@ export type DeliveryGraphErrorCode =
   | "merge-requires-converge"
   | "merge-edge-unguarded"
   | "converge-merge-type"
+  | "land-policy-type"
+  | "land-policy-conflict"
+  | "missing-completion-policy"
   | "invalid-node-repository"
   | "invalid-node-base-branch"
   | "invalid-job-type"
@@ -2261,6 +2264,28 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
             code: "merge-requires-converge",
           });
         }
+        // Issue #553: `agent.land: "none"` is the explicit opt-out completion policy (the PR is
+        // intentionally left for a human). A present value must be in the closed set, and it is
+        // mutually exclusive with `converge`/`merge` — "leave it for a human" and "drive it" contradict.
+        if (kind === "agent" && config.land !== undefined) {
+          if (!isNodeLandValue(config.land)) {
+            errors.push({
+              path: `${path}.${configKey}.land`,
+              message:
+                `\`agent.land\`, when present, must be one of ${NODE_LAND_VALUES.map((v) => JSON.stringify(v)).join(", ")} — ` +
+                `got ${JSON.stringify(config.land)} (issue #553)`,
+              code: "land-policy-type",
+            });
+          } else if (config.converge === true || config.merge === true) {
+            errors.push({
+              path: `${path}.${configKey}.land`,
+              message:
+                "`agent.land: \"none\"` (leave the PR for a human) is mutually exclusive with `agent.converge`/" +
+                "`agent.merge` (drive the PR) — declare exactly one completion policy (issue #553)",
+              code: "land-policy-conflict",
+            });
+          }
+        }
         // #739: an `agent` node may declare its OWN `repository` (`owner/repo`) + `baseBranch`, so a
         // cross-repo graph provisions each cell's isolation envelope from that node's own repo (no
         // uniform run-level repo, no `repoless`). Both are OPTIONAL (absent → the run-level fallback),
@@ -3433,4 +3458,44 @@ export function canonicalJson(value: unknown): string {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
     .join(",")}}`;
+}
+
+/** Issue #553: the AUTHORING-time completion-policy gate. Every `agent` node opens a PR (each cell is
+ * provisioned with a PR-capable isolation envelope and its deterministic `feat/<node.id>` branch), so
+ * each must say what happens to that PR: `agent.converge` (review only), `agent.merge` (converge then
+ * merge), an explicit `agent.land: "none"` opt-out, or a downstream `connector` whose target is a
+ * converge-enrollment target (`converge`/`converge-merge`/`merge-main`) fed by an edge from the node
+ * (the canonical `agent → connector[converge-merge] → wait[pr, merged]` shape). A node with none of
+ * these opens a PR nobody drives to merge (the #546 failure), so it is rejected LOUDLY rather than
+ * silently defaulted.
+ *
+ * Deliberately NOT part of {@link validateDeliveryGraph}: it runs only at the authoring doors
+ * (compile/stage/preview/library), so a graph that was already staged, compiled or is running before
+ * this rule landed still dispatches and runs unchanged. Call it on a graph that already PASSED
+ * `validateDeliveryGraph` (it relies on a well-formed node/edge set). */
+export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
+  if (!isRecord(graph) || !Array.isArray(graph.nodes)) return [];
+  const nodes: unknown[] = graph.nodes;
+  const nodeFacts = deliveryNodeFacts(graph);
+  const convergeConnectors = new Set<string>();
+  for (const node of nodes) {
+    if (!isRecord(node) || node.kind !== "connector" || typeof node.id !== "string" || !isRecord(node.connector)) continue;
+    const target = node.connector.target;
+    if (typeof target === "string" && isConvergeTarget(target.trim())) convergeConnectors.add(node.id);
+  }
+  const enrolledDownstream = new Set<string>();
+  for (const edge of Array.isArray(graph.edges) ? graph.edges : []) {
+    if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    if (!convergeConnectors.has(edge.to)) continue;
+    enrolledDownstream.add(resolveDeliveryFrom(edge.from, nodeFacts).nodeId);
+  }
+  const errors: DeliveryGraphError[] = [];
+  nodes.forEach((node, i) => {
+    if (!isRecord(node) || node.kind !== "agent" || typeof node.id !== "string") return;
+    const agent = isRecord(node.agent) ? node.agent : {};
+    if (agent.converge === true || agent.merge === true || isNodeLandValue(agent.land)) return;
+    if (enrolledDownstream.has(node.id)) return;
+    errors.push({ path: `nodes[${i}].agent`, message: missingCompletionPolicyMessage(node.id), code: "missing-completion-policy" });
+  });
+  return errors;
 }

@@ -1235,6 +1235,19 @@ decision. The target behaviour is an **autonomy ladder**:
 A human escalation is then reserved for its one true case: **two slices that each pass
 but encode incompatible decisions about a shared contract** — a genuine design call.
 
+## 13.2a Delivery-graph agent completion policy is required (issue #553)
+
+Every delivery-graph `agent` node opens a PR, so it MUST declare what happens to it. The
+authoring doors (`compileDeliveryGraph`, `sequenceIssues`, the UI preview/stage, library
+save/import) run `completionPolicyErrors` (`app/deliveryGraph.ts`) and reject a node with
+none of: `agent.converge: true` (review only), `agent.converge + agent.merge` (converge then
+merge), `agent.land: "none"` (PR intentionally left for a human — no enrollment), or a
+downstream converge-target `connector` (`converge`/`converge-merge`/`merge-main`) consuming
+it. `land` is mutually exclusive with `converge`/`merge` (`land-policy-conflict`). The
+gate is deliberately NOT part of `validateDeliveryGraph`, so the dispatch, progress and
+runner compiles of an already-staged or running graph are unaffected. There is no silent
+default: a graph without a policy fails loudly at authoring time.
+
 ## 13.3 Delivery-graph node escalation — Continue / Retry / reset (PR #863)
 
 The delivery-graph compiler (`app/deliveryGraphCompiler.ts`, ADR 0005) compiles each
