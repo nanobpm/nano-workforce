@@ -228,7 +228,7 @@ function renderList(proposals, pending) {
   if (!Array.isArray(proposals) || proposals.length === 0) {
     return `<section class="card">
       <h2>Staged proposals <span class="count">0</span></h2>
-      <p class="muted">No staged proposals awaiting dispatch. Compile a graph (as an agent) or preview + stage one in the compose view above, then Preview &amp; Dispatch it here.</p>
+      <p class="muted">No staged proposals awaiting dispatch. Compile a graph (as an agent) or preview + stage one in the Compose panel, then Preview &amp; Dispatch it here.</p>
     </section>`;
   }
   const header = `<section class="card card-ok">
