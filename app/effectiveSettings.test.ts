@@ -97,3 +97,20 @@ test("reconcileAdoption: a repeated maxRounds equal to the live budget is unchan
   assertEquals(/\(5, explicitly set\)/.test(ex.ignored[0]?.reason ?? ""), true);
   assertEquals(reconcileAdoption({ maxRounds: 5 }, { before: explicit, after: explicit, dependsOnBefore: [], dependsOnAfter: [] }).unchanged, ["maxRounds"]);
 });
+
+test("reconcileAdoption: an unreadable live budget is never unchanged — the requested maxRounds fails clearly (PR #1311)", () => {
+  const unknown = {
+    autoMerge: true,
+    autoResolveEscalations: false,
+    hasCustomInstructions: false,
+    customInstructionsLength: 0,
+    maxRounds: null,
+    maxRoundsSource: "unknown" as const,
+    maxRoundsError: "engine down",
+  };
+  const r = reconcileAdoption({ maxRounds: 20 }, { before: unknown, after: unknown, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(r.unchanged, []);
+  assertEquals(r.applied, []);
+  assertEquals(r.ignored.map((i) => i.field), ["maxRounds"]);
+  assertEquals(/could not be read: engine down/.test(r.ignored[0]?.reason ?? ""), true);
+});

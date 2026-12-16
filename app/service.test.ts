@@ -4281,5 +4281,16 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(legacyEngine.body.reconciled.unchanged, ["maxRounds"]);
     const legacyEngineDiffers = await call({ pr: PR_KEY, maxRounds: 3 });
     assertEquals(legacyEngineDiffers.body.reconciled.ignored[0].reason.includes("(8, seeded on the legacy run)"), true);
+
+    // A FAILED engine read is an error, never the legacy default: the budget is reported unknown with
+    // the error, and an equal-to-default request is NOT classified unchanged (it fails clearly).
+    engine.searchVariables = () => Promise.reject(new Error("engine down"));
+    const failed = await call({ pr: PR_KEY, maxRounds: MAX_ROUNDS });
+    assertEquals(failed.body.effective.maxRounds, null);
+    assertEquals(failed.body.effective.maxRoundsSource, "unknown");
+    assertEquals(/engine down/.test(failed.body.effective.maxRoundsError), true);
+    assertEquals(failed.body.reconciled.unchanged, []);
+    assertEquals(failed.body.reconciled.ignored.map((i: any) => i.field), ["maxRounds"]);
+    assertEquals(/could not be read.*engine down/.test(failed.body.reconciled.ignored[0].reason), true);
   });
 });

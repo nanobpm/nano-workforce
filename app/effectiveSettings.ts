@@ -26,7 +26,9 @@ export interface EffectiveSettings {
   maxRounds: number | null;
   /** Adoption only (issue #1125): where `maxRounds` came from — explicit row value, a legacy run's
    *  seeded engine variable, or the default budget for a legacy run with neither. */
-  maxRoundsSource?: "explicit" | "legacy-engine" | "legacy-default";
+  maxRoundsSource?: "explicit" | "legacy-engine" | "legacy-default" | "unknown";
+  /** Adoption only: why the budget is unknown (the failed engine read), when `maxRoundsSource` is `"unknown"`. */
+  maxRoundsError?: string;
   /** The readiness-gate targets the run parks on before implementing; `null` when ungated. Each target is
    * REDACTED for display by the canonical {@link redactProbeTargetForDisplay} policy (a `command` probe
    * shows `<redacted>`, an `http` URL has its credentials stripped) — the raw target lives only in the
@@ -178,7 +180,14 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
       "the escalation-steward opt-in is monotonic: a live loop cannot be opted out — cancel and resubmit",
     );
   }
-  if (req.maxRounds !== undefined) {
+  if (req.maxRounds !== undefined && after.maxRoundsSource === "unknown") {
+    // A failed read is never the default: the requested budget cannot be compared, so it is not
+    // classified unchanged — it fails clearly with the error.
+    out.ignored.push({
+      field: "maxRounds",
+      reason: `the live run's round budget could not be read: ${after.maxRoundsError ?? "unknown error"} — retry the request`,
+    });
+  } else if (req.maxRounds !== undefined) {
     const origin =
       after.maxRoundsSource === "explicit"
         ? "explicitly set"
@@ -227,6 +236,7 @@ export function adoptedEffectiveSettings(
     convergeOnly: s.autoMerge == null ? null : !s.autoMerge,
     maxRounds: s.maxRounds,
     maxRoundsSource: s.maxRoundsSource,
+    ...(s.maxRoundsError !== undefined ? { maxRoundsError: s.maxRoundsError } : {}),
     blockedOn: null,
     autoResolveEscalations: s.autoResolveEscalations,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },

@@ -1177,10 +1177,14 @@ export interface AdoptionSnapshot {
   /** `null` for a legacy row whose merge intent predates the projection. */
   autoMerge: boolean | null;
   autoResolveEscalations: boolean;
-  maxRounds: number;
+  /** `null` only when {@link maxRoundsSource} is `"unknown"` (the engine read failed). */
+  maxRounds: number | null;
   /** Where {@link maxRounds} came from: the row's explicit `max_rounds`, or — for a legacy row that
-   *  predates the column — the live instance's seeded `maxRounds` variable, else the default budget. */
+   *  predates the column — the live instance's seeded `maxRounds` variable, else the default budget.
+   *  `"unknown"` when that engine read FAILED: an error is never reported as the legacy default. */
   maxRoundsSource: MaxRoundsSource;
+  /** The engine-read error, present only when {@link maxRoundsSource} is `"unknown"`. */
+  maxRoundsError?: string;
   hasCustomInstructions: boolean;
   /** Trimmed length of the live run's custom instructions (0 when none / unknown). */
   customInstructionsLength: number;
@@ -1194,7 +1198,7 @@ export interface AdoptionReport {
   dependsOnAfter: string[];
 }
 
-export type MaxRoundsSource = "explicit" | "legacy-engine" | "legacy-default";
+export type MaxRoundsSource = "explicit" | "legacy-engine" | "legacy-default" | "unknown";
 
 export function adoptionSnapshotOf(row: {
   merge_requested?: number | null;
@@ -1388,7 +1392,10 @@ async function submitPrCritical(
     const withLegacy = (snap: AdoptionSnapshot): AdoptionSnapshot => {
       let out = snap.autoMerge == null && legacyIntent != null ? { ...snap, autoMerge: legacyIntent } : snap;
       if (out.maxRoundsSource === "legacy-default" && legacyMaxRounds != null) {
-        out = { ...out, maxRounds: legacyMaxRounds, maxRoundsSource: "legacy-engine" };
+        out =
+          "error" in legacyMaxRounds
+            ? { ...out, maxRounds: null, maxRoundsSource: "unknown", maxRoundsError: legacyMaxRounds.error }
+            : { ...out, maxRounds: legacyMaxRounds.value, maxRoundsSource: "legacy-engine" };
       }
       return out;
     };
@@ -2506,21 +2513,24 @@ export const MAX_PROBED_LEGACY_INSTANCES = 4;
 /** Rotating start offset into the legacy probe queue (see {@link readMergePolicyVars}). */
 let legacyProbeCursor = 0;
 
-/** The `maxRounds` a legacy (pre-`max_rounds`) loop instance was seeded with, or null when unreadable. */
+/** The `maxRounds` a legacy (pre-`max_rounds`) loop instance was seeded with; `null` when the instance
+ *  has no such variable (the default budget applies); `{ error }` when the read FAILED — a failed read
+ *  is an error to propagate, never silently the legacy default. */
 async function readLegacyMaxRounds(
   engine: Pick<EngineClient, "searchVariables"> | undefined,
   processKey: string | null | undefined,
-): Promise<number | null> {
+): Promise<{ value: number } | { error: string } | null> {
   if (!engine || typeof engine.searchVariables !== "function" || !processKey) return null;
   try {
     const rows = await engine.searchVariables({ processInstanceKey: processKey, scopeKey: processKey, name: "maxRounds" });
     for (const row of rows) {
       if (row.name !== "maxRounds" || String(row.processInstanceKey) !== processKey || String(row.scopeKey) !== processKey) continue;
       const v: unknown = JSON.parse(row.value);
-      if (typeof v === "number" && Number.isInteger(v) && v > 0) return clampRounds(v, MAX_ROUNDS);
+      if (typeof v === "number" && Number.isInteger(v) && v > 0) return { value: clampRounds(v, MAX_ROUNDS) };
+      return { error: `the live instance's maxRounds variable is not a positive integer: ${row.value}` };
     }
-  } catch {
-    // Unreadable engine state: fall back to the default budget (reported as `legacy-default`).
+  } catch (err) {
+    return { error: `engine read of the live instance's maxRounds failed: ${err instanceof Error ? err.message : String(err)}` };
   }
   return null;
 }

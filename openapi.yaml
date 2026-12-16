@@ -2651,8 +2651,11 @@ components:
           nullable: true
         maxRoundsSource:
           type: string
-          enum: [explicit, legacy-engine, legacy-default]
-          description: "Adoption only (issue 1125): where maxRounds came from — the run's explicit value, a legacy run's seeded engine variable, or the default budget for a legacy run with neither."
+          enum: [explicit, legacy-engine, legacy-default, unknown]
+          description: "Adoption only (issue 1125): where maxRounds came from — the run's explicit value, a legacy run's seeded engine variable, or the default budget for a legacy run with neither. unknown when the engine read failed (maxRounds is then null and maxRoundsError carries the error)."
+        maxRoundsError:
+          type: string
+          description: "Adoption only: the failed engine read, present when maxRoundsSource is unknown."
         blockedOn:
           type: array
           nullable: true
