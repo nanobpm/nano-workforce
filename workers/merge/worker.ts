@@ -130,6 +130,9 @@ const BLOCK_NO_HEAD_CURRENT_REVIEW =
 
 /** Build the handler with injectable GitHub readers. The default export binds the real readers;
  * tests inject stubs for the backstop matrix. */
+/** Real-time budget for each operator-hold GitHub read (draft state / draft-hold timeline). */
+export const HOLD_READ_BUDGET_MS = 30_000;
+
 export function makeHandler(deps: {
   readReview: MergeReviewReader;
   readHeadSha: HeadReader;
@@ -139,6 +142,8 @@ export function makeHandler(deps: {
   readDraftHold?: (repo: string, number: number) => Promise<boolean | null>;
   /** Live draft flag for the late hold re-check before each landing side effect (issue #1140); tests stub it. */
   readIsDraft?: (repo: string, number: number) => Promise<boolean | null>;
+  /** Budget for each operator-hold GitHub read (default {@link HOLD_READ_BUDGET_MS}); a timeout holds. */
+  holdReadBudgetMs?: number;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -161,6 +166,7 @@ export function makeHandler(deps: {
   const readIsDraft =
     deps.readIsDraft ??
     (async (r: string, n: number) => (await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""))?.isDraft ?? null);
+  const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
@@ -242,7 +248,7 @@ export function makeHandler(deps: {
     return row != null && Reflect.get(row, "merge_requested") === 0;
   };
   const intentWithdrawn = await readIntentWithdrawn();
-  const draftHeld = pre?.isDraft === true && (await readDraftHold(repo, prNumber).catch(() => null)) !== false;
+  const draftHeld = pre?.isDraft === true && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false;
   // LATE re-check before EVERY landing side effect (enqueue post, each enqueue retry, the direct merge):
   // the operator can withdraw intent or re-draft the PR after the snapshot above, and an enqueue retry
   // can wait minutes. Returns the hold reason, or null when still clear. Any unreadable input is a hold
@@ -250,10 +256,12 @@ export function makeHandler(deps: {
   // Split so callers can ORDER them around the final head read (PR #1314 review): the REMOTE draft
   // reads run BEFORE the last head re-read (a push during them is then caught by that head check), and
   // the cheap LOCAL intent read runs immediately before the side effect.
+  // Each remote read is BOUNDED (PR #1314 review): the worker holds the dependency lock, so a stalled
+  // GitHub read must not wedge it (and the withdrawal pass waiting on that lock). Timeout = unknown = hold.
   const remoteHold = async (): Promise<string | null> => {
-    const draft = await readIsDraft(repo, prNumber).catch(() => null);
+    const draft = await boundedRead(() => readIsDraft(repo, prNumber), holdBudgetMs);
     if (draft === null) return "draft state could not be re-read before landing";
-    if (draft && (await readDraftHold(repo, prNumber).catch(() => null)) !== false) return "the PR was put on a draft hold before landing";
+    if (draft && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
     return null;
   };
   const intentHold = async (): Promise<string | null> => {

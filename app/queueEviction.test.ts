@@ -128,12 +128,14 @@ test("mergify: a `left` report older than the outstanding enqueue is not a remov
 // absent membership is not a removal until the pending auto-merge is confirmed cancelled.
 test("native queue: a pending auto-merge that cannot be cancelled is never a removal", async () => {
   for (const cancelled of [false, null]) {
-    const log: string[] = [];
-    const r = await evictFromLandingQueue(
-      deps({ cancelAutoMerge: async () => cancelled, dequeueNative: async () => false, nativeMembership: async () => false }, log),
-    );
-    assertEquals(r.kind, "pending");
-    assertEquals(log, [], "no dequeue is attempted while auto-merge stays armed");
+    for (const dq of [true, false]) {
+      const log: string[] = [];
+      const r = await evictFromLandingQueue(
+        deps({ cancelAutoMerge: async () => cancelled, nativeMembership: async () => false, dequeueNative: async () => { log.push("dequeueNative"); return dq; } }, log),
+      );
+      assertEquals(r.kind, "pending");
+      assertEquals(log, ["dequeueNative"], "the dequeue is still attempted independently of the auto-merge disarm");
+    }
   }
   const ok = await evictFromLandingQueue(deps({ dequeueNative: async () => false, nativeMembership: async () => false }));
   assertEquals(ok.kind, "removed", "auto-merge confirmed disarmed + absent from the queue = removed");

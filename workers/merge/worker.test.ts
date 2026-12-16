@@ -1491,6 +1491,25 @@ test("pr.merge #1140: a hold placed after the entry check is re-checked before t
   }
 });
 
+// PR #1314 review: a STALLED late draft read (the worker holds the dependency lock) is bounded —
+// a timeout is unknown, so the hold is retained and nothing lands; the job never hangs.
+test("pr.merge #1140: a stalled late draft read times out as a hold and never merges", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: () => new Promise<boolean | null>(() => {}),
+      holdReadBudgetMs: 10,
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
 // PR #1314 review: the late remote draft re-read must run BEFORE the final head read — a push landing
 // DURING that re-read (after the write-ahead row) must be caught, never get a queue command.
 test("pr.merge #1140: a push during the late draft re-read before posting retries and never posts", async () => {
