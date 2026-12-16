@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   activeChildren,
+  fileTag,
   filterDiscovered,
   killActiveChildren,
   perFileFlags,
@@ -114,7 +115,7 @@ test("resolveConcurrency: --test-concurrency bounds the outer queue; never widen
 
 test("perFileFlags: each file gets a distinct reporter destination; stdout/stderr untouched", () => {
   assert.deepEqual(perFileFlags(["--test-reporter-destination=out/r.xml"], "app/a.test.ts"), [
-    "--test-reporter-destination=out/r.app_a.test.ts.xml",
+    "--test-reporter-destination=out/r.app_sa.test.ts.xml",
   ]);
   assert.deepEqual(perFileFlags(["--test-reporter-destination", "report"], "b.test.ts"), [
     "--test-reporter-destination",
@@ -149,4 +150,12 @@ test("per-file reporter destinations keep every child's report (none overwritten
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("fileTag is injective: separator/underscore/odd-char paths never collide", () => {
+  const paths = ["app/a_b.test.ts", "app_a/b.test.ts", "a/b.test.ts", "a_b.test.ts", "a__b.test.ts", "a_s/b.test.ts", "a/sb.test.ts", "a b.test.ts", "a_x20_b.test.ts", "./a/b.test.ts"];
+  const tags = paths.slice(0, -1).map(fileTag);
+  assert.equal(new Set(tags).size, tags.length);
+  for (const t of tags) assert.match(t, /^[A-Za-z0-9._-]+$/);
+  assert.equal(fileTag("./a/b.test.ts"), fileTag("a/b.test.ts"));
 });

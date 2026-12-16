@@ -100,9 +100,17 @@ export function resolveConcurrency(flags: readonly string[], envConcurrency: num
   return Math.min(envConcurrency, positiveIntEnv("--test-concurrency", raw, envConcurrency));
 }
 
-/** A filesystem-safe, collision-free tag for a test file path. */
-function fileTag(file: string): string {
-  return file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9._-]/g, "_");
+/**
+ * A filesystem-safe, INJECTIVE tag for a test file path: `_` is the escape char (`_` → `__`,
+ * `/` → `_s`, any other unsafe char → `_x<hex codepoint>_`), so two distinct paths can never share a
+ * tag (e.g. `a/b.test.ts` → `a_sb.test.ts` vs `a_b.test.ts` → `a__b.test.ts`).
+ */
+export function fileTag(file: string): string {
+  return file.replace(/^\.\/+/, "").replace(/[^A-Za-z0-9.-]/gu, (c) => {
+    if (c === "_") return "__";
+    if (c === "/") return "_s";
+    return `_x${(c.codePointAt(0) ?? 0).toString(16)}_`;
+  });
 }
 
 /**
