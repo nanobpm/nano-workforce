@@ -422,3 +422,32 @@ test("isOverlapEdgeMoot PR #1137 review: a cancelled/escalated leader still in i
   // Withdrawal confirmed (ledger cleared) → the stopped leader is moot as before.
   assertEquals(await check({ status: "abandoned" }, false), true);
 });
+
+test("refreshOverlapBodies: a stale refresh cannot overwrite a later corrected body (#1232)", async () => {
+  const { data, edges } = memData();
+  // Enrollment projected B waits-on A.
+  await recordOverlaps(data.open(), [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  let body = "hello";
+  let releaseFirst!: () => void;
+  const firstFetch = new Promise<void>((r) => (releaseFirst = r));
+  let fetches = 0;
+  const io: Pick<OverlapIo, "fetchBody" | "updateBody"> = {
+    fetchBody: async () => {
+      fetches++;
+      if (fetches === 1) await firstFetch; // the enrollment refresh stalls on GitHub
+      return body;
+    },
+    updateBody: async (_r, _n, next) => {
+      body = next;
+    },
+  };
+  const stale = refreshOverlapBodies(data, [B.prKey], "", io);
+  await new Promise((r) => setTimeout(r, 5));
+  // An explicit declaration retires the automatic B → A ordering, then refreshes.
+  edges.splice(0);
+  const corrected = refreshOverlapBodies(data, [B.prKey], "", io);
+  await new Promise((r) => setTimeout(r, 5));
+  releaseFirst();
+  await Promise.all([stale, corrected]);
+  assertEquals(body, "hello");
+});
