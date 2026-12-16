@@ -349,7 +349,7 @@ async function reconcileImplementCore(
     } catch {
       return escalate;
     }
-    if (!head || !ownsPlanLocalBranch(head, input)) return escalate;
+    if (!head || !ownsPlanLocalBranch(head, input, adoptBranch, taskId)) return escalate;
   }
   if (adopt) {
     return {
@@ -395,7 +395,7 @@ async function reconcileImplementCore(
       // Issue #1198: a plan-local id is owned by THIS run only when the remote head is exactly the SHA
       // the supervisor reported pushing for this run (verified per-run ownership); anything else —
       // no reported head, or a head that moved/belongs to another plan — escalates unverified.
-      if (issueNumber === null && !ownsPlanLocalBranch(head, input)) return escalate;
+      if (issueNumber === null && !ownsPlanLocalBranch(head, input, branch, taskId)) return escalate;
       // Attribute the CHILD's own issue (issue #1143) — `issue-<N>` names an issue in the run's repo,
       // which for an epic slice is NOT the epic subject `parsed.prKey`. A plan-local slice has no issue
       // of its own, so it is attributed to the run's subject.
@@ -421,7 +421,7 @@ async function reconcileImplementCore(
           } catch {
             return escalate;
           }
-          if (!after || !ownsPlanLocalBranch(after, input)) return escalate;
+          if (!after || !ownsPlanLocalBranch(after, input, branch, taskId)) return escalate;
         }
         return {
           reconciled: true,
@@ -538,9 +538,17 @@ export function ownsByRunPush(remoteHead: string, pushedHead: unknown): boolean 
 }
 
 /** Plan-local branch ownership (issue #1198): this run CREATED the branch (it was confirmed absent at
- *  slice start) AND the remote head is this run's own pushed head. Fails closed on either missing. */
-export function ownsPlanLocalBranch(remoteHead: string, input: Pick<ReconcileImplementInput, "pushedHead" | "branchAbsentAtStart">): boolean {
-  return input.branchAbsentAtStart === true && ownsByRunPush(remoteHead, input.pushedHead);
+ *  slice start) AND the remote head is this run's own pushed head. The slice-start absence marker is
+ *  probed ONLY for the deterministic `sliceBranchCreate(taskId)` branch, so it proves nothing about any
+ *  other branch name — a different (e.g. reported custom) branch never owns (#1198 review). Fails closed. */
+export function ownsPlanLocalBranch(
+  remoteHead: string,
+  input: Pick<ReconcileImplementInput, "pushedHead" | "branchAbsentAtStart">,
+  branch: string,
+  taskId: string,
+): boolean {
+  const probed = sliceBranchCreate(taskId);
+  return probed !== null && branch === probed && input.branchAbsentAtStart === true && ownsByRunPush(remoteHead, input.pushedHead);
 }
 
 /** Whether any commit message references issue `#<n>` OF `repo` (word-bounded, so `#11` never matches

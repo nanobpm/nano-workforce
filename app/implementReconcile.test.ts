@@ -927,9 +927,11 @@ test("reconcileImplement (#1198 review): plan-local open PR on feat/t1 whose hea
   assertEquals(res.pr, "owner/repo#901");
 });
 
-// #1198 review: the head check must read the branch the adopted PR was FOUND on, not the deterministic one.
+// #1198 review: the head check must read the branch the adopted PR was FOUND on, not the deterministic one —
+// and a reported branch OTHER than the probed `feat/<task.id>` is never owned: the slice-start absence
+// marker proves nothing about it, so even this run's push on top of it must not adopt its PR.
 for (const [name, heads, want] of [
-  ["reported branch carries this run's push while feat/t1 is stale", { "feat/custom": "abc123", "feat/t1": "old999" }, true],
+  ["reported branch carries this run's push but was never absence-probed", { "feat/custom": "abc123", "feat/t1": "old999" }, false],
   ["feat/t1 matches but the reported branch's PR carries another head", { "feat/custom": "def456", "feat/t1": "abc123" }, false],
 ] as const) {
   test(`reconcileImplement (#1198 review): adopting a PR on the reported branch verifies THAT branch — ${name}`, async () => {
