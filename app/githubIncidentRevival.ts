@@ -78,17 +78,56 @@ export function decideRevival(inc: IncidentSummary, now: Date = new Date(), rand
 /** The engine's `searchIncidents` returns ONE server page of at most this many rows (no cursor). */
 export const INCIDENT_PAGE_SIZE = 100;
 
-/** Collect ACTIVE incidents. The unfiltered read is a single capped page, so when it comes back full
- * (unrelated / permanent / exhausted incidents could fill it and starve the rest), also query each
- * tracked process instance directly — a per-instance read cannot be crowded out by other instances. */
-async function activeIncidents(engine: Pick<EngineClient, "searchIncidents">, tracked: ReadonlySet<string>): Promise<IncidentSummary[]> {
+/** Collect ACTIVE incidents. The unfiltered read is a single capped page with no cursor, so when it
+ * comes back full (unrelated / permanent / exhausted incidents could fill it and starve the rest),
+ * filter by the OWNED process-instance keys instead: each tracked instance AND every native
+ * call-activity descendant of it (by root and immediate parent — issue #1260; a child's incident is
+ * keyed by the child's own instance key, so querying only the tracked roots would miss it). A
+ * per-instance read cannot be crowded out by other instances. */
+async function activeIncidents(engine: Pick<EngineClient, "searchIncidents" | "searchProcessInstances">, tracked: ReadonlySet<string>): Promise<IncidentSummary[]> {
   const page = await engine.searchIncidents({ state: "ACTIVE" });
   if (page.length < INCIDENT_PAGE_SIZE) return page;
   const byKey = new Map(page.map((i) => [i.incidentKey, i]));
-  for (const pik of tracked) {
+  const ownedKeys = await ownedDescendants(engine, tracked);
+  for (const pik of ownedKeys) {
     for (const i of await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: pik })) byKey.set(i.incidentKey, i);
   }
   return [...byKey.values()];
+}
+
+/** The engine's `searchProcessInstances` filter reads are one capped server page too (the adapter
+ * exposes no cursor for a parent/root filter). */
+export const PROCESS_INSTANCE_PAGE_SIZE = 100;
+
+/** Every ACTIVE native descendant of the tracked instances, plus the tracked instances themselves.
+ * A single `rootProcessInstanceKey` read is capped at one page, so a tree with more than a page of
+ * descendants would hide the rest. Walk the tree breadth-first by IMMEDIATE parent instead: each
+ * instance's direct children are their own read, so a large tree cannot crowd one subtree out of
+ * another. The only remaining cap is one instance with a full page of direct children; that is
+ * logged rather than silently truncated (exhaustive paging needs a cursor in the adapter). */
+async function ownedDescendants(engine: Pick<EngineClient, "searchProcessInstances">, tracked: ReadonlySet<string>): Promise<Set<string>> {
+  const owned = new Set<string>(tracked);
+  const queue = [...tracked];
+  const visit = async (filter: { rootProcessInstanceKey: string } | { parentProcessInstanceKey: string }, label: string): Promise<void> => {
+    const rows = await engine.searchProcessInstances({ ...filter, state: "ACTIVE" });
+    if (rows.length >= PROCESS_INSTANCE_PAGE_SIZE) console.warn(`[poller] incident revival: ${label} returned a full page (${rows.length}); descendants past it are not walked`);
+    for (const pi of rows) {
+      if (owned.has(pi.processInstanceKey)) continue;
+      owned.add(pi.processInstanceKey);
+      queue.push(pi.processInstanceKey);
+    }
+  };
+  // The root read is a cheap shortcut for small trees; the parent walk below makes it exhaustive per level.
+  for (const pik of tracked) await visit({ rootProcessInstanceKey: pik }, `root ${pik}`);
+  for (const pik of [...owned]) if (!queue.includes(pik)) queue.push(pik);
+  const walked = new Set<string>();
+  while (queue.length > 0) {
+    const pik = queue.shift();
+    if (pik === undefined || walked.has(pik)) continue;
+    walked.add(pik);
+    await visit({ parentProcessInstanceKey: pik }, `children of ${pik}`);
+  }
+  return owned;
 }
 
 /** Keep only incidents in a process instance Workforce verifiably OWNS: the instance itself, or its

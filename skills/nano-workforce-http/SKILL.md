@@ -28,6 +28,14 @@ this order:
 Probe each candidate with `GET $BASE/version`. If exactly one answers, say which one you
 are about to drive. If several answer, ask the user which to use.
 
+**The localhost fallback needs explicit confirmation.** Candidate 4 is a guess: whatever
+happens to listen on port 3000 may be a dev or test instance, not the one the user means.
+If the instance was found **only** through `http://localhost:3000/app/api`, you may read
+from it (version, guide, status, escalations), but before any side-effecting call (submit,
+answer an escalation, change settings, cancel) show the user its `/version` output and get
+an explicit "yes, drive this one". Don't treat silence or an earlier general go-ahead as
+confirmation.
+
 ## 2. Authenticate
 
 Use one `curl` wrapper for every request. Call it `C`. It is a shell function, not a string,
@@ -101,6 +109,22 @@ stay consistent.
   app's row, so a variable PUT changes nothing; use the app route from the live guide.
   Check the result with the variable search above; a `204` alone does not prove the setting
   took effect.
+- **Escalation auto-resolve opt-in, by run type.** The steward only serves escalations of
+  work whose subject row carries `auto_resolve_escalations = 1`. Opt in at submit time with
+  `autoResolveEscalations: true`. Only two paths are widen-only (off → on, never narrowed):
+  re-submitting an **active** PR loop, and an epic's batch-admission staging. Every other
+  submit behaves differently: a fresh PR run, and a re-admitted (completed or cancelled)
+  feature or epic, **replaces** the flag with the new submit's value, so omitting the option
+  disables the steward. Re-submitting an **active** feature or single epic returns
+  `alreadyRunning` and leaves the flag unchanged, so a retry cannot opt an active epic in.
+
+  | Run type | How it opts in | What inherits it |
+  | --- | --- | --- |
+  | PR (convergence loop) | `autoResolveEscalations` on the PR submit; a fresh run replaces the flag, re-submitting an active loop with `true` widens it | the merge → convergence handoff keeps the PR row's flag |
+  | Feature | `autoResolveEscalations` on the feature submit; an active re-submit changes nothing, re-admission replaces the flag with the new value | the feature's converged PR (enrolled with the run's flag) |
+  | Epic (plan fan-out) | `autoResolveEscalations` on the epic submit; an active single-epic re-submit changes nothing, re-admission replaces the flag, only batch-admission staging widens it | every slice PR and escalations inside its child cells |
+  | Delivery graph | the dispatch option in the cockpit (the operator's decision) | its escalation and generic human tasks, plus PRs its convergence connectors submit (they pass the delivery run's flag to the PR submit); `delivery-human-publish` / `delivery-human-ack` are never auto-answered |
+
 - **Submitting is idempotent only while the run is active** on the PR, feature or plan key:
   re-POSTing then refreshes the existing job, and `alreadyRunning: true` is not an error. A
   completed or cancelled feature/plan is deliberately re-admitted, so re-POSTing it dispatches

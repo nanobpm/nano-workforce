@@ -2353,3 +2353,36 @@ test("converge-gate: clearTransientUnlessSet keeps a transient result and clears
   assertEquals(cleared.convergeTransient, false);
   assertEquals(cleared.transientRetryRound, 0);
 });
+
+test("converge-gate #1179: a current-head accept is honoured while an agent-only thread is open, and the thread still gets its bounded resolution", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  const handler = await makeUnderTest({
+    readThreads: async () => [{ ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->"] }],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: `nano-assessment: accept ${ASSESS_HEAD}`, login: "alice", association: "MEMBER", createdAt: "" }],
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  // (a) the accept is honoured — no assessment escalation; (b) the open agent thread still blocks on
+  // the recoverable ack-only route (bounded round-agent resolution), never a human escalation.
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+  assertEquals((out.convergeBlockReason ?? "").includes("needs a closer look"), false);
+});
+
+test("converge-gate #1179: WITHOUT an accept, closer-look + an open agent-only thread keeps the ack-only resolution round first (no assessment escalation)", async () => {
+  const agentRoot = { isResolved: false, path: "a.ts", rootLogin: "jwulf", rootAssociation: "MEMBER" };
+  const handler = await makeUnderTest({
+    readThreads: async () => [{ ...agentRoot, bodies: ["Fixed in abc123.\n<!-- nano-agent -->"] }],
+    readReviewBody: async () => CLOSER_LOOK,
+    reviewCommitId: ASSESS_HEAD,
+    headSha: ASSESS_HEAD,
+    readComments: async () => [],
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertEquals((out as any).assessmentPending ?? false, false);
+  assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
+  assertEquals((out.convergeBlockReason ?? "").includes("a human assessment"), false);
+});
