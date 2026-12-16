@@ -17,14 +17,14 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 
-export { isLockFenced, isRepoLockFenced, rebindRepoLocks, releaseRepoLocksOf, withLockFence } from "./repoLockRows.ts";
+export { isLockFenced, isRepoLockFenced, rebindRepoLocks, releaseRepoLocksOf, repoLockKey, withLockFence, withRepoAdmission } from "./repoLockRows.ts";
 
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
-import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince } from "./repoLockRows.ts";
+import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince, repoLockKey, withRepoAdmission } from "./repoLockRows.ts";
 import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 /** The message a waiting run's `wait-lock` catch correlates on (run key). */
@@ -51,7 +51,8 @@ export interface LegacyHolder {
 export interface ReconcileDeps {
   locks(): Promise<LockRow[]>;
   liveness(runKey: string): Promise<RunLiveness>;
-  /** Runs tracked as in flight in `repo` (feature + PR runs), lock row or not. */
+  /** Runs tracked as in flight in `repo` (feature + PR runs), lock row or not. `repo` is the
+   *  case-folded {@link repoLockKey}: match it case-insensitively. */
   inFlight(repo: string): Promise<LegacyHolder[]>;
   /** Release the OBSERVED row only: a no-op if the row changed since it was read (e.g. a reopen rebound
    *  a fresh hold onto the same key), so a stale terminal observation never deletes a live lock. */
@@ -76,6 +77,8 @@ export interface ReconcileDeps {
    *  snapshot sequence (even a fence that already closed) is not granted in. Default: in-process. */
   fenceSeq?: () => number;
   repoFencedSince?: (repo: string, since: number) => boolean;
+  /** Run one repo's decision under its admission mutex (default: the in-process {@link withRepoAdmission}). */
+  admission?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>;
   now?: () => string;
 }
 
@@ -112,52 +115,59 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
       return false;
     }
   };
-  const live: LockRow[] = [];
-  // Repos whose snapshot went stale this pass: a failed release CAS means the row moved (e.g. rebound
-  // to a fresh hold), so the observed rows no longer describe the repo. Planning grants from them could
-  // grant a waiter alongside the surviving holder; skip the repo and let the next pass re-read it.
-  const stale = new Set<string>();
   const isFenced = deps.fenced ?? isLockFenced;
   const isRepoFenced = deps.fencedRepo ?? isRepoLockFenced;
   const fencedSince = deps.repoFencedSince ?? repoFencedSince;
+  const admit = deps.admission ?? withRepoAdmission;
   // Captured BEFORE the snapshot: a reopen fenced after this point (including one that starts and
   // finishes during an await below) invalidates the pass's view of its repo.
   const seq = (deps.fenceSeq ?? lockFenceSeq)();
   const repoMoved = (repo: string) => isRepoFenced(repo) || fencedSince(repo, seq);
-  for (const row of await deps.locks()) {
-    // A reopen is moving this run's identity: its read-model liveness is transiently terminal, so
-    // neither release it nor plan grants in its repo from this snapshot (PR #1331 review).
-    if (isFenced(row.runKey)) {
-      stale.add(row.repo);
-      live.push(row);
-      continue;
-    }
-    // The delete is guarded on the observed row, so a hold rebound since it was read survives.
-    if ((await deps.liveness(row.runKey)) === "ended") {
-      if (await deps.release(row)) result.released.push({ repo: row.repo, runKey: row.runKey });
-      else stale.add(row.repo);
-    } else live.push(row);
-  }
-  const byRepo = new Map<string, LockRow[]>();
-  for (const r of live) byRepo.set(r.repo, [...(byRepo.get(r.repo) ?? []), r]);
-  for (const r of live) if (r.state === "held" && !r.notified) await deliver(r.repo, r.runKey);
-  for (const [repo, rows] of byRepo) {
-    if (stale.has(repo) || repoMoved(repo) || !rows.some((r) => r.state === "queued")) continue;
-    const legacy = legacyHolders(rows, await deps.inFlight(repo));
-    // Re-validate after the await: a reopen fenced meanwhile makes `legacy` (and `rows`) stale.
-    if (repoMoved(repo)) continue;
-    result.legacy[repo] = legacy;
-    const byKey = new Map(rows.map((r) => [r.runKey, r]));
-    for (const runKey of planGrants(rows, legacy)) {
-      const row = byKey.get(runKey);
-      // Checked synchronously right before each grant commit (a fence may open during a prior await).
-      if (repoMoved(repo)) break;
-      // A failed CAS means the repo's rows moved since they were read: the rest of this plan was derived
-      // from a stale snapshot, so stop granting in this repo until the next pass re-reads it.
-      if (!row || !(await deps.grant(row, now()))) break;
-      result.granted.push({ repo, runKey });
-      await deliver(repo, runKey);
-    }
+  // ONE case-insensitive repo identity (PR #1331 review): `Owner/Repo` and `owner/repo` are one repo
+  // for grouping, fences, admission and legacy lookups; stored row keys stay verbatim for the CASes.
+  const repos = [...new Set((await deps.locks()).map((r) => repoLockKey(r.repo)))];
+  for (const repoKey of repos) {
+    // The whole per-repo decision — re-read, release, plan, grant — runs under the repo's ADMISSION
+    // mutex, so no submitPr / startFeature / reopen can admit a run between the in-flight read and a
+    // grant commit, nor sit in a half-committed reopen window while this pass observes it.
+    await admit(repoKey, async () => {
+      const live: LockRow[] = [];
+      // Stale: a failed release CAS means a row moved (e.g. rebound to a fresh hold), so the observed
+      // rows no longer describe the repo; skip planning and let the next pass re-read it.
+      let stale = false;
+      const rows = (await deps.locks()).filter((r) => repoLockKey(r.repo) === repoKey);
+      for (const row of rows) {
+        // A reopen is moving this run's identity: its read-model liveness is transiently terminal, so
+        // neither release it nor plan grants in its repo from this snapshot (PR #1331 review).
+        if (isFenced(row.runKey)) {
+          stale = true;
+          live.push(row);
+          continue;
+        }
+        // The delete is guarded on the observed row, so a hold rebound since it was read survives.
+        if ((await deps.liveness(row.runKey)) === "ended") {
+          if (await deps.release(row)) result.released.push({ repo: row.repo, runKey: row.runKey });
+          else stale = true;
+        } else live.push(row);
+      }
+      for (const r of live) if (r.state === "held" && !r.notified) await deliver(r.repo, r.runKey);
+      if (stale || repoMoved(repoKey) || !live.some((r) => r.state === "queued")) return;
+      const legacy = legacyHolders(live, await deps.inFlight(repoKey));
+      // Re-validate after the await: a fence opened meanwhile makes `legacy` (and `rows`) stale.
+      if (repoMoved(repoKey)) return;
+      result.legacy[repoKey] = legacy;
+      const byKey = new Map(live.map((r) => [r.runKey, r]));
+      for (const runKey of planGrants(live, legacy)) {
+        const row = byKey.get(runKey);
+        // Checked synchronously right before each grant commit (a fence may open during a prior await).
+        if (repoMoved(repoKey)) break;
+        // A failed CAS means the repo's rows moved since they were read: the rest of this plan was
+        // derived from a stale snapshot, so stop granting in this repo until the next pass re-reads it.
+        if (!row || !(await deps.grant(row, now()))) break;
+        result.granted.push({ repo: row.repo, runKey });
+        await deliver(row.repo, runKey);
+      }
+    });
   }
   return result;
 }
@@ -226,11 +236,11 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
       // A feature run and its own PR are ONE run: counted once, under the feature, with both
       // identities (and the PR loop's process key), live while either is in flight.
       const ownerOf = new Map<string, TrackedFeatureRun>();
-      const runs = await featureRunsTracking(data).find({ repo });
+      const runs = (await featureRunsTracking(data).find()).filter((r) => repoLockKey(String(r.repo ?? "")) === repoLockKey(repo));
       for (const run of runs) if (run.pr_key) ownerOf.set(run.pr_key, run);
       const livePrs = new Map<string, TrackedPullRequest>();
       const prByKey = new Map<string, TrackedPullRequest>();
-      for (const pr of await prsTracking(data).find({ repo })) prByKey.set(pr.pr_key, pr);
+      for (const pr of await prsTracking(data).find()) if (repoLockKey(String(pr.repo ?? "")) === repoLockKey(repo)) prByKey.set(pr.pr_key, pr);
       for (const pr of prByKey.values()) if (PR_ACTIVE_STATUSES.includes(pr.derived_status)) livePrs.set(pr.pr_key, pr);
       for (const run of runs) {
         const pr = run.pr_key ? livePrs.get(run.pr_key) : undefined;

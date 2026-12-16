@@ -25,7 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
-import { rebindRepoLocks, releaseRepoLocksOf } from "./repoLockRows.ts";
+import { rebindRepoLocks, releaseRepoLocksOf, withRepoAdmission } from "./repoLockRows.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -456,7 +456,13 @@ export function featureTaskId(issueNumber: number): string {
  * short-circuits; a settled prior run is restarted in place. `baseBranch` is admitted at
  * the operation edge (`admitPlan`, ADR 0003) exactly as the epic path — this seam only
  * normalizes it again defensively before seeding the brief. */
-export async function startFeature(
+export function startFeature(...args: Parameters<typeof startFeatureAdmitted>): Promise<StartFeatureResult> {
+  // Per-repo admission mutex (PR #1331): the liveness check, restart/re-seed and instance creation are
+  // one admission the lock reconciler can never interleave a grant into.
+  return withRepoAdmission(args[2].repo, () => startFeatureAdmitted(...args));
+}
+
+async function startFeatureAdmitted(
   data: DataLayer,
   engine: EngineClient,
   parsed: ParsedIssue,

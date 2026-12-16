@@ -1,6 +1,7 @@
 // nano-workforce — leaf helpers over `repo_locks` rows (issue #1319). Kept dependency-free (no app
 // imports) so intake paths (`startFeature`, `submitPr`) can call them without an import cycle.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { DataLayer } from "@nanobpm/urban";
 
 /** Rebind every lock row keyed by any of `fromKeys` (a process key that is about to be replaced by the
@@ -114,7 +115,7 @@ export function lockFenceSeq(): number {
 
 /** Has `repo` been fenced since sequence `since` (open now, or entered — and maybe left — after it)? */
 export function repoFencedSince(repo: string, since: number): boolean {
-  return isRepoLockFenced(repo) || (repoFenceEntered.get(repo) ?? 0) > since;
+  return isRepoLockFenced(repo) || (repoFenceEntered.get(repoLockKey(repo)) ?? 0) > since;
 }
 
 function inc(m: Map<string, number>, k: string): void {
@@ -128,7 +129,7 @@ function dec(m: Map<string, number>, k: string): void {
 
 /** Is a {@link withLockFence} open on `repo` right now? */
 export function isRepoLockFenced(repo: string): boolean {
-  return (fencedRepos.get(repo) ?? 0) > 0;
+  return (fencedRepos.get(repoLockKey(repo)) ?? 0) > 0;
 }
 
 /** Is `runKey` inside a {@link withLockFence} right now? */
@@ -145,9 +146,10 @@ export async function withLockFence<T>(
 ): Promise<T> {
   const ids = [...new Set(keys.filter((k): k is string => !!k))];
   for (const k of ids) inc(fenced, k);
-  if (repo) {
-    inc(fencedRepos, repo);
-    repoFenceEntered.set(repo, ++fenceSeq);
+  const repoKey = repo ? repoLockKey(repo) : null;
+  if (repoKey) {
+    inc(fencedRepos, repoKey);
+    repoFenceEntered.set(repoKey, ++fenceSeq);
   }
   try {
     if (ids.length > 0) {
@@ -158,6 +160,40 @@ export async function withLockFence<T>(
     return await fn();
   } finally {
     for (const k of ids) dec(fenced, k);
-    if (repo) dec(fencedRepos, repo);
+    if (repoKey) dec(fencedRepos, repoKey);
   }
+}
+
+// Per-repo ADMISSION mutex (PR #1331 review, operator decision): every path that admits a run into a
+// repo (submitPr, startFeature, a reopen) and every reconciler grant decision for that repo run under
+// ONE in-process mutex keyed on the case-insensitive repo identity. So no run can be admitted between
+// the reconciler reading a repo's in-flight set and committing a grant from it, and a reopen's whole
+// window (instance creation → owner reset → rebind → fence) is atomic to the reconciler.
+const admissionChains = new Map<string, Promise<void>>();
+const admissionHeld = new AsyncLocalStorage<ReadonlySet<string>>();
+
+/** The ONE repository identity for lock grouping, fences and admission: `owner/name`, case-folded. */
+export function repoLockKey(repo: string): string {
+  return repo.trim().toLowerCase();
+}
+
+/** Run `fn` holding the admission mutex of `repo` (re-entrant within the same async context). */
+export function withRepoAdmission<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const key = repoLockKey(repo);
+  const held = admissionHeld.getStore();
+  if (held?.has(key)) return fn();
+  const next = new Set(held ?? []);
+  next.add(key);
+  const body = () => admissionHeld.run(next, fn);
+  const prev = admissionChains.get(key) ?? Promise.resolve();
+  const run = prev.then(body, body);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  admissionChains.set(key, tail);
+  tail.then(() => {
+    if (admissionChains.get(key) === tail) admissionChains.delete(key);
+  });
+  return run;
 }

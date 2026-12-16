@@ -153,7 +153,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { pollRepoLocks, rebindRepoLocks, withLockFence } from "./repoLockReconciler.ts";
+import { pollRepoLocks, rebindRepoLocks, withLockFence, withRepoAdmission } from "./repoLockReconciler.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1140,13 +1140,15 @@ export async function submitPr(
   customInstructions: string | null = null,
   agentSla: ResolvedAgentSla | null = null,
 ) {
-  return withPrSubmitLock(parsed.prKey, async () => {
+  // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
+  // reconciler can never grant between this admission being decided and being recorded.
+  return withPrSubmitLock(parsed.prKey, () => withRepoAdmission(parsed.repo, async () => {
     try {
       return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla);
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
-  });
+  }));
 }
 
 async function submitPrCritical(

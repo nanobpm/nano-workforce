@@ -776,3 +776,108 @@ test("startMerge cancels the new merge instance when the lock rebind handoff fai
   assert.deepEqual(cancelled, ["m2"]);
   assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#81'`).get()?.process_key, "p1");
 });
+
+// Per-repo ADMISSION mutex (PR #1331 review): every admission path holds the repo's admission mutex
+// across its check-and-insert, and the reconciler decides each repo under the same mutex — so a pass
+// can never grant an exclusive between a lockless run being admitted and being recorded.
+function gatedEngine(key: string) {
+  let open: () => void = () => {};
+  let entered: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    open = r;
+  });
+  const reached = new Promise<void>((r) => {
+    entered = r;
+  });
+  const engine = {
+    createInstance: async () => {
+      entered();
+      await gate;
+      return { processInstanceKey: key };
+    },
+    cancelInstance: async () => {},
+    publishMessage: async () => {},
+  } as unknown as EngineClient;
+  return { engine, open, reached };
+}
+async function assertNoGrantAcrossAdmission(
+  db: DatabaseSync,
+  data: ReturnType<typeof fresh>["data"],
+  admit: (engine: EngineClient) => Promise<unknown>,
+  key: string,
+) {
+  const g = gatedEngine(key);
+  let admitted: Promise<unknown> = Promise.resolve();
+  await withHermeticGithub(async () => {
+    admitted = admit(g.engine);
+    await g.reached; // the admission is mid-flight: decided, instance creating, not yet recorded
+    let done = false;
+    const pass = reconcileRepoLocks(repoLockDeps(data, fakeEngine().engine)).then((r) => {
+      done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(done, false, "the reconciler waits on the repo's admission mutex");
+    g.open();
+    await admitted;
+    const r = await pass;
+    assert.deepEqual(r.granted, [], "the freshly admitted lockless run blocks the exclusive grant");
+  });
+  assert.deepEqual(locks(db).map((x) => ({ ...x })), [{ run_key: "o/r#900", state: "queued" }]);
+}
+
+test("admission mutex: a first submitPr admission interleaved with a pass blocks the exclusive grant", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#900", "running");
+  seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
+  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "o/r", number: 91, url: "https://github.com/o/r/pull/91", prKey: "o/r#91" }), "s91");
+});
+
+test("admission mutex: a first startFeature admission interleaved with a pass blocks the exclusive grant", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#900", "running");
+  seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
+  const issue = { repo: "o/r", number: 92, url: "https://github.com/o/r/issues/92", planKey: "o/r#92" };
+  await assertNoGrantAcrossAdmission(db, data, (engine) => startFeature(data, engine, issue, "main", false, false), "f92");
+});
+
+test("admission mutex: a submitPr reopen's pre-fence window (instance created, row still terminal) blocks the grant", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#93", "converged", "p1");
+  seedRun(db, "o/r#900", "running");
+  seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
+  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "o/r", number: 93, url: "https://github.com/o/r/pull/93", prKey: "o/r#93" }), "p2");
+});
+
+test("admission mutex: a case-variant repo spelling shares ONE mutex and blocks the grant", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#900", "running");
+  seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
+  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "O/R", number: 94, url: "https://github.com/O/R/pull/94", prKey: "O/R#94" }), "s94");
+});
+
+test("case-insensitive repo identity: a held exclusive under one spelling blocks a waiter under another", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "O/R#1", "running");
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "O/R", "O/R#1", "exclusive", "held", "1");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const r = await reconcileRepoLocks(repoLockDeps(data, fakeEngine().engine));
+  assert.deepEqual(r.granted, []);
+});
+
+test("case-insensitive repo identity: a lockless run stored under another spelling is a legacy holder", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "O/R#1", "running");
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const r = await reconcileRepoLocks(repoLockDeps(data, fakeEngine().engine));
+  assert.deepEqual(r.granted, []);
+  assert.deepEqual(r.legacy, { "o/r": ["O/R#1"] });
+});
+
+test("withRepoAdmission is re-entrant within one async context (a nested admission never self-deadlocks)", async () => {
+  const { withRepoAdmission } = await import("./repoLockRows.ts");
+  const out = await withRepoAdmission("o/r", () => withRepoAdmission("O/R", async () => "nested"));
+  assert.equal(out, "nested");
+});
