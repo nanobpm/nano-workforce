@@ -23,6 +23,7 @@ import {
   READINESS_READY_MESSAGE,
   type ReadinessProbe,
   redactTarget,
+  WAIT_SKIPPED_DETAIL_PREFIX,
 } from "../../app/readiness.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -71,6 +72,17 @@ function unresolvedTargetDetail(rawProbe: unknown): string | null {
   const target = isRecord(rawProbe) ? rawProbe.target : undefined;
   if (typeof target !== "string" || target.trim() === "") return "wait gate: unresolved target (not ready)";
   return null;
+}
+
+/** Issue #1028: the compiler marks a late-bound probe `skipped: true` when the target's producer is an
+ * agent that reported `status: "skipped"`. Only a skipped producer with NO bound target counts — a real
+ * target is always probed. Returns the skip detail, or `null` to probe normally. */
+export function skippedTargetDetail(rawProbe: unknown): string | null {
+  if (typeof rawProbe !== "object" || rawProbe === null) return null;
+  if (Reflect.get(rawProbe, "skipped") !== true) return null;
+  const target = Reflect.get(rawProbe, "target");
+  if (typeof target === "string" && target.trim() !== "") return null;
+  return `${WAIT_SKIPPED_DETAIL_PREFIX} — upstream producer skipped (no target to wait on)`;
 }
 
 /** Single activation of the readiness probe. The engine owns retry cadence and the timeout boundary;
@@ -203,6 +215,18 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // let the gate's bounded timeout escalate) rather than throw in parseProbe or pass a null target
   // through as if ready. (The compiler writes the null provenance; a dotted LITERAL target — e.g. a
   // `check.sh` command — is never unresolved and reaches `parseProbe` verbatim, PR #876 review.)
+  // Issue #1028: the target's producer SKIPPED (an agent that found nothing to do and opened no PR), so
+  // there is nothing to wait for — satisfy the gate as skipped instead of polling a null target until
+  // its timeout escalates a question nobody can usefully answer.
+  const skipped = skippedTargetDetail(job.variables.probe);
+  if (skipped !== null) {
+    app.log.info(`readiness gate satisfied: ${skipped}`);
+    const gateKey = String(job.variables.gateKey ?? "");
+    if (gateKey.trim() !== "") {
+      await app.engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: gateKey, variables: { ready: true, detail: skipped } });
+    }
+    return { ready: true, detail: skipped, observed: "" };
+  }
   const unresolved = unresolvedTargetDetail(job.variables.probe);
   if (unresolved !== null) {
     // Boundary-only WARN policy (mirrors probeSingleShot, PR #876 review): an unresolved late-bound

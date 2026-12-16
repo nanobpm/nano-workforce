@@ -23,13 +23,13 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
-import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
+import { DEFAULT_PROBE_POLL_EVERY, WAIT_SKIPPED_DETAIL_PREFIX } from "./readiness.ts";
 
 /** A node's derived lifecycle state. */
 export type DeliveryNodeState = DeliveryGraphNodeProgress["state"];
@@ -271,11 +271,22 @@ export function deriveNodeProgress(input: {
       }
     }
 
+    // Issue #1028: a node that COMPLETED as a no-op because its producer skipped (an agent reporting
+    // `status: "skipped"`, a converge connector with no PR to enroll, a wait with no target) shows as
+    // `skipped`, not `satisfied`.
+    const completedAsSkipped = (): boolean => {
+      if (node.kind === "agent") return parseJson(rootVars.get(agentStatusVar(node.element)) ?? "null") === AGENT_SKIPPED_STATUS;
+      if (node.kind === "wait") return typeof lastProbe?.detail === "string" && lastProbe.detail.startsWith(WAIT_SKIPPED_DETAIL_PREFIX);
+      if (node.kind === "connector") {
+        return own.some((e) => parseJson(varsByScope.get(e.elementInstanceKey)?.get("connectorOutcome") ?? "null") === "skipped");
+      }
+      return false;
+    };
     let state: DeliveryNodeState;
     if (incident) state = "failed";
     else if (escalation && escalation.reason !== "human") state = "escalated";
     else if (body.some((e) => e.state === "ACTIVE")) state = "active";
-    else if (body.some((e) => e.state === "COMPLETED")) state = "satisfied";
+    else if (body.some((e) => e.state === "COMPLETED")) state = completedAsSkipped() ? "skipped" : "satisfied";
     else if (body.some((e) => e.state === "TERMINATED")) state = "skipped";
     else state = input.instanceEnded ? "skipped" : "pending";
 

@@ -1065,6 +1065,39 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     assert.ok(esc.length >= 1, `the unresolved-target gate escalates (bounded), got ${JSON.stringify((await app.engine.searchUserTasks({ state: "CREATED" })).map((t) => t.elementId))}`);
   });
 
+  test("#1028 a SKIPPED agent (no PR) lets its converge-merge connector and pr wait complete as skipped — no incident, no escalation, the run ends", async () => {
+    const app = track(await boot(freshDir()));
+
+    // The merlin run 19a7a498a3a5 shape: the agent's idempotency preflight found the work already done,
+    // so it reports `status: "skipped"` and opens no PR. The REAL connector and readiness-probe workers
+    // (manifest-registered) must treat the skipped producer's null `pr` as "nothing to do" — not fail
+    // closed into a JOB_NO_RETRIES incident, nor poll a null target until the gate times out.
+    await app.engine.registerWorker("senior:demo", async () => ({ status: "skipped", summary: "already fixed on main", pr: null }));
+
+    const graph: DeliveryGraph = {
+      name: "e2e skipped agent",
+      nodes: [
+        { id: "open-1", kind: "agent", agent: { jobType: "senior:demo" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open-1.pr" } } },
+        { id: "merged", kind: "wait", wait: { kind: "pr", target: "open-1.pr", match: { prState: "merged" }, poll: { everyMs: 5, backoff: "fixed" } } },
+      ],
+      edges: [
+        { from: "open-1.pr", to: "land" },
+        { from: "open-1.pr", to: "merged" },
+        { from: "land", to: "merged" },
+      ],
+    };
+
+    const run = await runDeliveryGraph(app.engine, graph, { probeTimeout: "PT2S", probePollEvery: "PT1S", escalationSlaTimeout: "PT1H", repoless: true });
+    assert.ok(run.ok, `graph should deploy + run, got ${JSON.stringify(run)}`);
+    await app.settle();
+
+    const tasks = await app.engine.searchUserTasks({ state: "CREATED" });
+    assert.deepEqual(tasks.map((t) => t.elementId), [], "no escalation for a skipped producer's downstream nodes");
+    assert.ok(takenFlows(app).some((f) => f.endsWith("->End")), "the run ends normally");
+    assert.equal((await deliveryConnectorDispatches(app.db).all()).length, 0, "the skipped connector enrolled nothing");
+  });
+
   test("#1016 the REAL SLA check measures elapsed work on the injected clock: within budget it does NOT escalate", async () => {
     const app = track(await boot(freshDir()));
     const graph: DeliveryGraph = {

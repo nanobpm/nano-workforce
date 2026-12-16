@@ -490,6 +490,27 @@ interface BoundInput {
   fromNode: string;
   fact: string;
   producerElement: string;
+  /** Issue #1028: the producer is an `agent` node, so its published `<producerElement>_status` can mark
+   * the fact as coming from a SKIPPED producer (see {@link producerSkippedFeel}). */
+  producerIsAgent: boolean;
+}
+
+/** Issue #1028: the root variable an `agent` node publishes its self-reported `status` into, so a
+ * downstream consumer can tell "the producer SKIPPED (found nothing to do, opened no PR)" apart from
+ * "the producer's fact is merely unbound". `status` is a reserved agent emit name
+ * (`reservedDeliveryFactNames`), so `<element>_status` never collides with a published emit. */
+export function agentStatusVar(element: string): string {
+  return `${element}_status`;
+}
+
+/** The agent status that marks a node as skipped: nothing to do, so its downstream facts stay null and
+ * the nodes bound to them complete as no-ops instead of incident-ing / polling a null target (#1028). */
+export const AGENT_SKIPPED_STATUS = "skipped";
+
+/** FEEL that is `true` iff the bound fact's producer is an agent that reported `status: "skipped"`. */
+function producerSkippedFeel(b: BoundInput): string {
+  const v = agentStatusVar(b.producerElement);
+  return `(is defined(${v}) and ${v} = ${feelStr(AGENT_SKIPPED_STATUS)})`;
 }
 
 /** A compiled node's structural fixtures: its own BPMN `element` id, and — when it has >1 downstream
@@ -780,7 +801,8 @@ export async function compileDeliveryGraphSemantic(
     const consumerEl = mustGet(elementById, edge.to);
     const producerEl = mustGet(elementById, edge.fromNode);
     const list = boundInputsByElement.get(consumerEl) ?? [];
-    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl });
+    const producerIsAgent = nodes.some((n) => n.id === edge.fromNode && n.kind === "agent");
+    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl, producerIsAgent });
     boundInputsByElement.set(consumerEl, list);
   }
   for (const list of boundInputsByElement.values()) {
@@ -1824,8 +1846,11 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       if (boundTarget) {
         const varName = `${boundTarget.producerElement}_${boundTarget.fact}`;
         const probeRef = cfg("probe").slice(1);
+        const bound = `context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`;
         inputs.push({
-          source: `=context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`,
+          source: boundTarget.producerIsAgent
+            ? `=(if ${producerSkippedFeel(boundTarget)} then context put(${bound}, "skipped", true) else ${bound})`
+            : `=${bound}`,
           target: "probe",
         });
       } else {
@@ -1941,7 +1966,10 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   if (boundInputs.length > 0) {
     const entries = boundInputs.map((b) => {
       const varName = `${b.producerElement}_${b.fact}`;
-      return `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
+      const fact = `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
+      // Issue #1028: an agent producer that SKIPPED marks its fact `skipped: true` (the key is present
+      // only then, so a non-skipped fact keeps the plain `{from,name,value}` shape).
+      return b.producerIsAgent ? `(if ${producerSkippedFeel(b)} then context put(${fact}, "skipped", true) else ${fact})` : fact;
     });
     inputs.push({ source: `=[${entries.join(", ")}]`, target: "boundFacts" });
   }
@@ -1973,6 +2001,9 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   // completed without it (an older fleet worker) threads null instead of raising a FEEL error.
   if (node.kind === "agent") {
     outputs.push({ source: guarded(TRANSCRIPT_URL_VAR), target: TRANSCRIPT_URL_VAR });
+    // Issue #1028: publish the agent's self-reported status so a consumer bound to its facts can tell a
+    // SKIPPED producer (nothing to do, no PR) from an unbound fact and complete as a no-op.
+    outputs.push({ source: guarded("status"), target: agentStatusVar(el) });
   }
 
   const lines: string[] = ["        <zeebe:ioMapping>"];
@@ -2120,7 +2151,10 @@ export const AGENT_PR_NORMALISE_FEEL =
 function agentContractProceedCondition(requiredEmits: readonly DeliveryFact[]): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
-  const emitClauses = requiredEmits.map((f) => `(is defined(${f.name}) and ${f.name} != null)`);
+  // Issue #1028: a `skipped` producer found nothing to do, so it legitimately leaves its required emits
+  // null — the consumers bound to them see the skip marker and complete as no-ops.
+  const skipped = `(is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+  const emitClauses = requiredEmits.map((f) => `(${skipped} or (is defined(${f.name}) and ${f.name} != null))`);
   return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
 }
 
