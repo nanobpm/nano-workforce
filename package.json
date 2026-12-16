@@ -61,7 +61,7 @@
     "check:cockpit-browser": "node --experimental-strip-types scripts/build-cockpit-browser.ts --check",
     "dev": "urban dev",
     "pretest": "urban gen",
-    "test": "node --experimental-strip-types --test",
+    "test": "node --experimental-strip-types scripts/run-unit-tests.ts",
     "pree2e": "urban gen",
     "e2e": "node --experimental-strip-types --test \"e2e/**/*.e2e.ts\"",
     "lint": "biome check app operations workers pages components scripts e2e main.ts",

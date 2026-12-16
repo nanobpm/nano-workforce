@@ -1,0 +1,216 @@
+/**
+ * Unit-suite runner with a PER-FILE wall-clock timeout (issue #1255).
+ *
+ * `node --test` alone has only a per-TEST timeout: a file that never exits (an open handle, a
+ * real poll/socket wait at module scope) stalls the whole suite with no name attached. This
+ * runner spawns one `node --test` child per file (the same process isolation `node --test` uses),
+ * kills any file that exceeds the budget, and reports it BY NAME — so one hanging file fails fast
+ * instead of eating a sandbox's 30-minute budget. It also prints the slowest files.
+ *
+ * Usage: node --experimental-strip-types scripts/run-unit-tests.ts [--node-test-flag ...] [file ...]
+ *   Args starting with `--` (e.g. `--test-name-pattern=X`) are forwarded to every `node --test`
+ *   child; the rest are files (none → discover every test file).
+ *   TEST_FILE_TIMEOUT_MS  per-file budget (default 300000 = 5 min; the slowest file is ~2.5 min)
+ *   TEST_CONCURRENCY      parallel files (default: available CPUs)
+ */
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { pathToFileURL } from "node:url";
+
+/** Parse a positive-integer env knob; an unset value takes the default, an invalid one THROWS (fail closed). */
+export function positiveIntEnv(name: string, raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  return n;
+}
+
+/**
+ * Filter a `git ls-files` listing to runnable test paths. `--cached` still lists a file deleted from
+ * the working tree until the deletion is staged, so a path must also EXIST on disk.
+ */
+export function filterDiscovered(listing: string, exists: (f: string) => boolean = existsSync): string[] {
+  return listing.split("\n").filter((f) => f.length > 0 && !f.startsWith("node_modules/") && exists(f));
+}
+
+/** `node --test` flags whose value may be the NEXT argv entry (`--test-name-pattern X`). */
+const VALUE_FLAGS = new Set([
+  "--test-name-pattern",
+  "--test-skip-pattern",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-concurrency",
+  "--test-timeout",
+  "--import",
+  "--require",
+  "--conditions",
+]);
+
+/**
+ * Flags whose meaning is SUITE-level and silently breaks when forwarded to each single-file child.
+ * Rejected loudly rather than forwarded.
+ */
+const SUITE_LEVEL_FLAGS = new Map<string, string>([
+  ["--test-shard", "shard 2/2 of one file runs nothing yet passes; shard the file list instead"],
+  ["--test-concurrency", "it would limit only each single-file child, not the suite; use TEST_CONCURRENCY"],
+  ["--test-reporter-destination", "every child would overwrite the same report; reports are not aggregated"],
+]);
+
+/** Split runner argv into flags forwarded to each `node --test` child and the explicit file list. */
+export function splitArgs(argv: readonly string[]): { flags: string[]; files: string[] } {
+  const flags: string[] = [];
+  const files: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === undefined) continue;
+    if (a.startsWith("--")) {
+      const name = a.split("=", 1)[0] ?? a;
+      const why = SUITE_LEVEL_FLAGS.get(name);
+      if (why !== undefined) throw new Error(`${name} is not supported by the per-file runner: ${why}`);
+      flags.push(a);
+      const next = argv[i + 1];
+      if (!a.includes("=") && VALUE_FLAGS.has(a) && next !== undefined) {
+        flags.push(next);
+        i++;
+      }
+    } else files.push(a);
+  }
+  return { flags, files };
+}
+
+/** The default file set: every tracked or untracked-but-not-ignored `*.test.ts` present in the working tree. */
+function discover(): string[] {
+  return filterDiscovered(
+    execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "*.test.ts"], { encoding: "utf8" }),
+  );
+}
+
+export interface FileResult {
+  file: string;
+  ms: number;
+  code: number | null;
+  timedOut: boolean;
+  output: string;
+}
+
+/** Process groups of in-flight workers, killed if the runner itself is interrupted. */
+export const activeChildren = new Set<number>();
+
+function killGroup(pid: number): void {
+  try {
+    if (process.platform !== "win32") process.kill(-pid, "SIGKILL");
+    else process.kill(pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
+/** Kill every in-flight worker group (detached workers would otherwise outlive an interrupted runner). */
+export function killActiveChildren(): void {
+  for (const pid of activeChildren) killGroup(pid);
+  activeChildren.clear();
+}
+
+/**
+ * Run one file under a wall-clock budget. `node --test` runs the file in a GRANDCHILD that inherits
+ * our pipes, so the child is spawned as its own process-group leader and the WHOLE group is killed on
+ * timeout; we also resolve on 'exit' after a timeout so a surviving pipe holder can never hang us.
+ */
+export function runFile(
+  file: string,
+  fileTimeoutMs: number,
+  execPath: string = process.execPath,
+  flags: readonly string[] = [],
+): Promise<FileResult> {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const child = spawn(execPath, ["--experimental-strip-types", "--test", ...flags, file], {
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      // Drop a parent test runner's NODE_TEST_* context so the child is a standalone `node --test` run.
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))),
+    });
+    let settled = false;
+    const finish = (code: number | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.pid !== undefined) activeChildren.delete(child.pid);
+      resolve({ file, ms: Date.now() - started, code: code ?? (timedOut ? null : 1), timedOut, output });
+    };
+    let output = "";
+    if (child.pid !== undefined) activeChildren.add(child.pid);
+    // A spawn failure (ENOENT/EAGAIN/EMFILE) is an async 'error' event: report it as a failed file.
+    child.on("error", (err) => {
+      output += `spawn error: ${err.message}\n`;
+      finish(null);
+    });
+    child.stdout.on("data", (d: Buffer) => {
+      output += d.toString();
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      output += d.toString();
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid !== undefined) killGroup(child.pid);
+      else child.kill("SIGKILL");
+    }, fileTimeoutMs);
+    child.on("exit", (code) => {
+      if (timedOut) finish(code);
+    });
+    child.on("close", (code) => finish(code));
+  });
+}
+
+async function main(): Promise<void> {
+  const fileTimeoutMs = positiveIntEnv("TEST_FILE_TIMEOUT_MS", process.env.TEST_FILE_TIMEOUT_MS, 300000);
+  const concurrency = positiveIntEnv("TEST_CONCURRENCY", process.env.TEST_CONCURRENCY, availableParallelism());
+  const { flags, files: explicit } = splitArgs(process.argv.slice(2));
+  const files = explicit.length > 0 ? explicit : discover();
+  const queue = [...files];
+  const results: FileResult[] = [];
+  const started = Date.now();
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+      for (let f = queue.shift(); f !== undefined; f = queue.shift()) {
+        const r = await runFile(f, fileTimeoutMs, process.execPath, flags);
+        results.push(r);
+        const tag = r.timedOut ? "TIMEOUT" : r.code === 0 ? "ok" : "FAIL";
+        process.stdout.write(`${tag.padEnd(7)} ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${f}\n`);
+      }
+    }),
+  );
+  const failed = results.filter((r) => r.timedOut || r.code !== 0);
+  for (const r of failed) {
+    process.stdout.write(`\n===== ${r.timedOut ? `TIMED OUT after ${fileTimeoutMs}ms` : "FAILED"}: ${r.file}\n${r.output}\n`);
+  }
+  const slowest = [...results].sort((a, b) => b.ms - a.ms).slice(0, 10);
+  process.stdout.write(`\n${results.length} files in ${((Date.now() - started) / 1000).toFixed(0)}s (concurrency ${concurrency}); slowest:\n`);
+  for (const r of slowest) process.stdout.write(`  ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${r.file}\n`);
+  if (files.length === 0 || results.length !== files.length) {
+    process.stdout.write(`\nran ${results.length} of ${files.length} file(s) — refusing to pass\n`);
+    process.exitCode = 1;
+  }
+  if (failed.length > 0) {
+    process.stdout.write(`\n${failed.length} file(s) failed or timed out: ${failed.map((r) => r.file).join(", ")}\n`);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+    process.on(sig, () => {
+      killActiveChildren();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  }
+  try {
+    await main();
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+  }
+}
