@@ -126,8 +126,10 @@ async function regrant(data: DataLayer, engine: EngineClient | null, repo: strin
 }
 
 /** Whether `processKey` is still the live incarnation of feature run `runKey`. A run with no
- *  feature row (or whose key is not yet published) is not fenced; a terminal run or one re-seeded to
- *  a different instance is not live. */
+ *  feature row is not fenced; a terminal run, one re-seeded to a different instance, or one whose
+ *  key is not published yet (cleared mid-redispatch) is not live — an exact match is required, so a
+ *  cancelled instance's delayed acquire can never bind the lock while the key is momentarily NULL.
+ *  The new incarnation retries through its re-check timer once its key is published. */
 async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
   const fv = trackingTargetFor("feature_runs");
   const rows = await data
@@ -139,7 +141,7 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
   const row = rows[0];
   if (!row) return true;
   if (!new Set(activeStatusesFor("feature_runs")).has(row.derived_status)) return false;
-  return row.process_key == null || row.process_key === processKey;
+  return row.process_key === processKey;
 }
 
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
@@ -248,8 +250,18 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
     ...(await db.query<{ k: string }>(`SELECT "pr_key" AS k FROM "pull_requests" WHERE "process_key" = ?`, [processKey])),
   ].map((r) => r.k);
   let released = 0;
+  // A bound lock is found directly by its owning incarnation, so a redispatch that cleared/replaced
+  // the run's `process_key` before this cancel ran can never strand the cancelled process's lock.
+  const bound = await db.query<{ repo: string; run_key: string }>(
+    `SELECT "repo", "run_key" FROM "repo_locks" WHERE "process_key" = ? AND "state" != '${RELEASED}'`,
+    [processKey],
+  );
+  for (const { repo, run_key } of bound) {
+    if ((await releaseRepoLock(data, engine, { repo, runKey: run_key, processKey })).released) released++;
+  }
+  // The aggregate owner lookup now only covers unbound (legacy/admitted) rows.
   for (const runKey of owners) {
-    const held = await db.query<{ repo: string }>(`SELECT "repo" FROM "repo_locks" WHERE "run_key" = ? AND "state" != '${RELEASED}'`, [runKey]);
+    const held = await db.query<{ repo: string }>(`SELECT "repo" FROM "repo_locks" WHERE "run_key" = ? AND "state" != '${RELEASED}' AND "process_key" IS NULL`, [runKey]);
     for (const { repo } of held) {
       if ((await releaseRepoLock(data, engine, { repo, runKey, processKey })).released) released++;
     }

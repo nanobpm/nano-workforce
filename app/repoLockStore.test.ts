@@ -195,3 +195,28 @@ test("review #4: the lock is fenced to its process incarnation on acquire and re
   assertEquals({ ...row }, { state: "held", process_key: "p-new" });
   assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-new" })).released, true);
 });
+
+test("review r3: a delayed acquire while redispatch has cleared process_key does not bind the lock", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-old");
+  raw.exec(`UPDATE feature_runs SET process_key = NULL WHERE feature_key = 'o/r#1'`); // mid-redispatch
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-old" })).granted, false);
+  assertEquals((raw.prepare(`SELECT COUNT(*) AS n FROM repo_locks`).get() as { n: number }).n, 0);
+});
+
+test("review r3: cancel releases a bound lock even after redispatch replaced the run's process_key", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-old");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-old" });
+  for (const pk of ["NULL", "'p-new'"]) {
+    raw.exec(`UPDATE feature_runs SET process_key = ${pk} WHERE feature_key = 'o/r#1'`);
+  }
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "p-old"), 1);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string }).state, "released");
+});
+
+test("review r3: the NOCASE repo lookup is index-backed (no full scan of lock history)", () => {
+  const { raw } = world();
+  const plan = raw.prepare(`EXPLAIN QUERY PLAN SELECT * FROM repo_locks WHERE repo = ? COLLATE NOCASE`).all("o/r") as { detail: string }[];
+  assertEquals(plan.some((p) => /USING INDEX ix_repo_locks_repo_nocase_state/.test(p.detail)), true);
+});
