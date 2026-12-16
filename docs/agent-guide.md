@@ -573,7 +573,9 @@ engine's read model doesn't expose them.
 > token past the gate, so the downstream side-effecting node runs against the unmet dependency.
 > If the dependency isn't ready, don't complete it: raise `poll.timeoutMs` and re-dispatch, or
 > abandon. (`onTimeout: "continue"` proceeds the same way with no human stop.) **Exception:** a
-> `wait` that declares `emits` validates the resume value and re-parks on a missing or invalid one.
+> `wait` that declares **one** emit validates the resume value and re-parks on a missing or invalid
+> one; a `wait` declaring **two or more** emits never proceeds on Continue — Continue re-arms the
+> gate (re-probes under a fresh timeout) until a ready probe binds every fact (issue #878).
 
 ### 9.3 Worked example — the cross-repo human-in-the-loop release
 
