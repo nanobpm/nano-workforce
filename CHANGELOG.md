@@ -1,3 +1,9 @@
+## [0.258.0](https://github.com/nanobpm/nano-workforce/compare/v0.257.0...v0.258.0) (2026-12-16)
+
+### Features
+
+* **lock:** repo lock for exclusive work (Part of [#1290](https://github.com/nanobpm/nano-workforce/issues/1290)) ([#1309](https://github.com/nanobpm/nano-workforce/issues/1309)) ([62fc156](https://github.com/nanobpm/nano-workforce/commit/62fc156a9d75f3339c836da196a3981ca3e73a11))
+
 ## [0.257.0](https://github.com/nanobpm/nano-workforce/compare/v0.256.2...v0.257.0) (2026-12-16)
 
 ### Features
