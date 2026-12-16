@@ -181,13 +181,17 @@ function resolveProbeExec(): ProbeExec {
 /** Give the executor an in-process lineage read over the app's own data (issue #1141), so an `epic`
  * probe never self-calls the app over HTTP (where a gateway in front of NANO_WORKFORCE_BASE_URL
  * answered 401). An executor that already supplies one (a test seam) keeps it. */
-export function withLineage(exec: ProbeExec, data: Parameters<typeof getLineage>[0]): ProbeExec {
+export function withLineage(
+  exec: ProbeExec,
+  data: Parameters<typeof getLineage>[0],
+  read: typeof getLineage = getLineage,
+): ProbeExec {
   if (exec.readLineage) return exec;
   return {
     httpGet: (url, headers) => exec.httpGet(url, headers),
     run: (command, env) => exec.run(command, env),
     readLineage: async (root) => {
-      const thread = await getLineage(data, root);
+      const thread = await read(data, root);
       return listEnvelope(thread ? [thread] : []);
     },
   };

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { ProbeUnobservableError, parseProbe } from "../../app/readiness.ts";
+import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
 import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind, withLineage } from "./worker.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
@@ -402,3 +402,38 @@ test("#1141 withLineage: wires an in-process lineage read over app data", async 
   assertEquals(withLineage(own, {} as never), own, "an executor with its own lineage read keeps it");
   assert(typeof withLineage(base, {} as never).readLineage === "function");
 });
+
+// Drive the REAL adapter callback through probeOnce: the epic gate must open on a matching merged
+// lineage thread and stay closed otherwise. The sentinel proves the callback actually ran (a test
+// that never invokes it would otherwise pass vacuously).
+for (const c of [
+  { name: "matching merged lineage OPENS the epic gate", stage: "merged", root: "o/r#3", ready: true },
+  { name: "an unmerged lineage keeps the epic gate CLOSED", stage: "converging", root: "o/r#3", ready: false },
+  { name: "a lineage for another root keeps the epic gate CLOSED", stage: "merged", root: "o/r#99", ready: false },
+]) {
+  test(`#1141 withLineage adapter callback: ${c.name}`, async () => {
+    const data = { sentinel: "app.data" };
+    const seen: Array<{ data: unknown; root: string }> = [];
+    let httpCalls = 0;
+    const base: ProbeExec = {
+      async httpGet() {
+        httpCalls++;
+        return { status: 401, body: "" };
+      },
+      async run() {
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    };
+    const read = (async (d: unknown, root: string) => {
+      seen.push({ data: d, root });
+      return root === c.root ? { rootRequestKey: root, kind: "epic", stage: c.stage, active: false, prCount: 2 } : null;
+    }) as unknown as Parameters<typeof withLineage>[2];
+    const exec = withLineage(base, data as never, read);
+    const r = await probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {});
+    assertEquals(seen.length, 1, "sentinel: the adapter callback must be invoked exactly once");
+    assertEquals(seen[0].data, data, "the callback reads the app's own data layer");
+    assertEquals(seen[0].root, "o/r#3");
+    assertEquals(httpCalls, 0, "no HTTP self-call");
+    assertEquals(r.ready, c.ready, r.detail);
+  });
+}
