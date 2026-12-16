@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { parseProbe } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind } from "./worker.ts";
+import { ProbeUnobservableError, parseProbe } from "../../app/readiness.ts";
+import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind, withLineage } from "./worker.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -357,4 +357,48 @@ test("#1055 probeResultVars: a poll with no observation CLEARS `observed` (empty
   assertEquals("observed" in second, true, "observed must be emitted even when absent");
   assertEquals(second.observed, "");
   assertEquals(second.detail, "d2");
+});
+
+test("#1141 probeSingleShot: a probe that cannot observe its target fails the job (incident), never not-ready", async () => {
+  const probe = parseProbe({ kind: "capability", target: "github-releases:o/r", match: { package: "pkg", capabilityRef: "o/r#65" } });
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 500, body: "" };
+    },
+    async run() {
+      return { code: 1, stdout: "", stderr: "gh: Bad credentials (HTTP 401)" };
+    },
+  };
+  const warns: string[] = [];
+  let published = false;
+  await assertRejects(
+    () =>
+      probeSingleShot({
+        probe,
+        exec,
+        env: {},
+        publish: async () => {
+          published = true;
+        },
+        warn: (m) => warns.push(m),
+      }),
+    ProbeUnobservableError,
+    "HTTP 401",
+  );
+  assert(!published);
+  assertEquals(warns.length, 1);
+});
+
+test("#1141 withLineage: wires an in-process lineage read over app data", async () => {
+  const base: ProbeExec = {
+    async httpGet() {
+      return { status: 401, body: "" };
+    },
+    async run() {
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  const own: ProbeExec = { ...base, readLineage: async () => ({ items: [] }) };
+  assertEquals(withLineage(own, {} as never), own, "an executor with its own lineage read keeps it");
+  assert(typeof withLineage(base, {} as never).readLineage === "function");
 });

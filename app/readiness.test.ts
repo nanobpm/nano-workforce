@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { parsePr } from "./prParse.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows } from "#test-assert";
 import {
+  ProbeUnobservableError,
   type CommandResult,
   cmpVersion,
   DEFAULT_ATTEMPT_TIMEOUT_MS,
@@ -1274,17 +1275,74 @@ test("#992 probeOnce epic: a malformed 2xx lineage envelope FAILS CLOSED — no 
   }
 });
 
-test("#992 probeOnce epic: a non-2xx lineage read (401 unauthenticated / 5xx) FAILS CLOSED — no GitHub fallback", async () => {
-  // 401 is the protected-deployment case: NANO_PR_WEBHOOK_SECRET set on the app but the probe read
-  // unauthenticated. The blind read must not let a closed epic parent with unmerged slices open.
-  for (const status of [401, 503]) {
+test("#992 probeOnce epic: a transient non-2xx lineage read (5xx) FAILS CLOSED — no GitHub fallback", async () => {
+  const calls: string[] = [];
+  const exec = epic992Exec({ status: 503, body: "" }, { code: 0, stdout: JSON.stringify({ state: "CLOSED", stateReason: "COMPLETED" }) }, calls);
+  const r = await probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {});
+  assert(!r.ready, "HTTP 503 lineage read must fail closed");
+  assertStringIncludes(r.detail, "HTTP 503");
+  assertEquals(calls.length, 0, "no GitHub issue read on a failed lineage read");
+});
+
+test("#1141 probeOnce epic: a permanent lineage read failure (401/404) is RAISED, never not-ready", async () => {
+  for (const status of [401, 404]) {
     const calls: string[] = [];
     const exec = epic992Exec({ status, body: "" }, { code: 0, stdout: JSON.stringify({ state: "CLOSED", stateReason: "COMPLETED" }) }, calls);
-    const r = await probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {});
-    assert(!r.ready, `HTTP ${status} lineage read must fail closed`);
-    assertStringIncludes(r.detail, `HTTP ${status}`);
-    assertEquals(calls.length, 0, "no GitHub issue read on a failed lineage read");
+    await assertRejects(() => probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {}), ProbeUnobservableError, `HTTP ${status}`);
+    assertEquals(calls.length, 0, "a blind read never opens via the GitHub fallback");
   }
+});
+
+test("#1141 probeOnce epic: an in-process readLineage is used instead of the HTTP self-call", async () => {
+  let httpCalls = 0;
+  let root = "";
+  const exec: ProbeExec = {
+    async httpGet() {
+      httpCalls++;
+      return { status: 401, body: "" };
+    },
+    async run() {
+      return { code: 1, stdout: "", stderr: "" };
+    },
+    async readLineage(r) {
+      root = r;
+      return { items: [{ rootRequestKey: "o/r#3", stage: "merged", active: false, prCount: 2, kind: "epic" }], page: { totalItems: 1 } };
+    },
+  };
+  const r = await probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {});
+  assert(r.ready, r.detail);
+  assertEquals(root, "o/r#3");
+  assertEquals(httpCalls, 0, "no HTTP self-call when the in-process read is wired");
+});
+
+const capProbe = () =>
+  parseProbe({ kind: "capability", target: "github-releases:o/r", match: { package: "pkg", capabilityRef: "o/r#65" } });
+const ghFails = (code: number, stderr: string): ProbeExec => ({
+  async httpGet() {
+    return { status: 500, body: "" };
+  },
+  async run() {
+    return { code, stdout: "", stderr };
+  },
+});
+
+test("#1141 probeOnce capability: a permanent gh failure is RAISED with the gh error", async () => {
+  for (const [code, stderr] of [
+    [1, "gh: Bad credentials (HTTP 401)"],
+    [1, "gh: Not Found (HTTP 404)"],
+    [1, "unknown flag: --slurp"],
+    [4, "To get started with GitHub CLI, please run:  gh auth login"],
+    [127, "sh: gh: command not found"],
+  ] as const) {
+    await assertRejects(() => probeOnce(capProbe(), ghFails(code, stderr), {}), ProbeUnobservableError, "capability: cannot observe target");
+  }
+});
+
+test("#1141 probeOnce capability: a transient gh failure stays not-ready and says why", async () => {
+  const r = await probeOnce(capProbe(), ghFails(1, "gh: API rate limit exceeded (HTTP 403)\nmore"), {});
+  assert(!r.ready);
+  assertStringIncludes(r.detail, "HTTP 403");
+  assertStringIncludes(r.detail, "(not ready)");
 });
 
 test("#992 probeOnce epic: the lineage read authenticates with the configured NANO_PR_WEBHOOK_SECRET", async () => {
