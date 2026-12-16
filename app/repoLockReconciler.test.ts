@@ -282,6 +282,21 @@ test("rebinding an exclusive hold onto a shared row keeps the exclusive hold (ne
   assert.deepEqual(rows, [{ run_key: "o/r#77", mode: "exclusive", state: "held", requested_at: "0" }]);
 });
 
+test("rebinding case-variant repo spellings (mixed modes) coalesces into ONE exclusive row", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "O/R", "p1", "exclusive", "held", "1");
+  seedLock(db, "o/r", "o/r#77", "shared", "held", "2");
+  seedLock(db, "o/r", "o/r#9", "shared", "queued", "3");
+  await rebindRepoLocks(data, "p1", "o/r#77");
+  const rows = db.prepare(`SELECT repo, run_key, mode, state FROM repo_locks ORDER BY run_key`).all().map((r) => ({ ...r }));
+  assert.deepEqual(rows, [
+    { repo: "o/r", run_key: "o/r#77", mode: "exclusive", state: "held" },
+    { repo: "o/r", run_key: "o/r#9", mode: "shared", state: "queued" },
+  ]);
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).granted, []);
+});
+
 test("rebinding a queued shared row onto a held exclusive row keeps the held exclusive hold", async () => {
   const { data, db } = fresh();
   seedLock(db, "o/r", "p1", "shared", "queued", "1");

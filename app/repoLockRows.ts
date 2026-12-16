@@ -16,19 +16,30 @@ export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readon
   const keys = [toKey, ...sources];
   await data.open().tx(async (q) => {
     const rows = await q.query(
-      `SELECT "repo","mode","state","requested_at","granted_at","notified_at","rev" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
+      `SELECT "repo","run_key","mode","state","requested_at","granted_at","notified_at","rev" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
       keys,
     );
-    const byRepo = new Map<string, LockRowShape[]>();
+    // Group by the case-folded repo identity, not the stored spelling: `O/R` and `o/r` are one
+    // repository, so two spellings must coalesce into ONE row (else the reconciler sees two holds for
+    // one runKey and a shared entry can shadow an exclusive one).
+    const byRepo = new Map<string, { spelling: string; rows: LockRowShape[]; spellings: Set<string> }>();
     for (const r of rows) {
       const row = toRow(r);
-      byRepo.set(row.repo, [...(byRepo.get(row.repo) ?? []), row]);
+      const k = repoLockKey(row.repo);
+      const g = byRepo.get(k) ?? { spelling: row.repo, rows: [], spellings: new Set<string>() };
+      // Prefer the target run's existing spelling so a rebind never renames the surviving row.
+      if (String(r.run_key) === toKey) g.spelling = row.repo;
+      g.rows.push(row);
+      g.spellings.add(row.repo);
+      byRepo.set(k, g);
     }
-    for (const [repo, group] of byRepo) {
+    for (const { spelling: repo, rows: group, spellings } of byRepo.values()) {
       const m = coalesceLockRows(group);
       // A fresh incarnation: any reconciler observation taken before this rebind no longer matches.
       const rev = Math.max(...group.map((g) => g.rev)) + 1;
-      await q.exec(`DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" IN (${keys.map(() => "?").join(",")})`, [repo, ...keys]);
+      for (const sp of spellings) {
+        await q.exec(`DELETE FROM "repo_locks" WHERE "repo" = ? AND "run_key" IN (${keys.map(() => "?").join(",")})`, [sp, ...keys]);
+      }
       await q.exec(
         `INSERT INTO "repo_locks"("repo","run_key","mode","state","requested_at","granted_at","notified_at","rev") VALUES(?,?,?,?,?,?,?,?)`,
         [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, m.notified_at, rev],
