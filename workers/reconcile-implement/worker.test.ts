@@ -161,3 +161,54 @@ test("pushed branch with no PR (crash mid-implementation): opens a draft PR on t
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
   }
 });
+
+// Issue #1198 review: the handler must feed reconcileImplement the RUN-AUTHORED head
+// (`runAuthoredHead`), not the raw supervisor push head. A re-push of an unchanged leftover `feat/t1`
+// head (pushed:true, headSha == remote head, but no commits authored this run) is not ownership.
+for (const [name, commits, adopts] of [
+  ["re-pushed leftover head (commits: []) is NOT adopted", [], false],
+  ["run-authored head (commits: [headSha]) IS adopted", ["abc123"], true],
+] as const) {
+  test(`plan-local id + supervisor push: ${name}`, async () => {
+    const prevToken = process.env.GITHUB_TOKEN;
+    const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+    const prevFetch = globalThis.fetch;
+    process.env.GITHUB_TOKEN = "t";
+    process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+    const posts: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST") {
+        posts.push(url);
+        return new Response(JSON.stringify({ number: 1300, html_url: "https://github.com/owner/repo/pull/1300" }), { status: 201 });
+      }
+      if (url.includes("/git/ref/")) return new Response(JSON.stringify({ object: { sha: "abc123" } }), { status: 200 });
+      if (url.includes("/compare/")) return new Response(JSON.stringify({ status: "ahead", ahead_by: 1, behind_by: 0, commits: [{ commit: { message: "feat: t1" } }] }), { status: 200 });
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const out = await handler(
+        {
+          jobKey: "j1198",
+          variables: {
+            subjectKey: "owner/repo#7",
+            task: { id: "t1" },
+            status: "completed",
+            baseBranch: "main",
+            "io.nanobpm.agentResult": { pushed: true, headSha: "abc123", commits: [...commits] },
+          },
+        } as never,
+        fakeApp,
+      );
+      assertEquals(out.reconciled, adopts);
+      assertEquals(posts.length, adopts ? 1 : 0);
+      if (adopts) assertEquals(out.pr, "owner/repo#1300");
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+      if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+      else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+    }
+  });
+}
