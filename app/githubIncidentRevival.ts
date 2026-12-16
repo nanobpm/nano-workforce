@@ -78,14 +78,23 @@ export function decideRevival(inc: IncidentSummary, now: Date = new Date(), rand
 /** The engine's `searchIncidents` returns ONE server page of at most this many rows (no cursor). */
 export const INCIDENT_PAGE_SIZE = 100;
 
-/** Collect ACTIVE incidents. The unfiltered read is a single capped page, so when it comes back full
- * (unrelated / permanent / exhausted incidents could fill it and starve the rest), also query each
- * tracked process instance directly — a per-instance read cannot be crowded out by other instances. */
-async function activeIncidents(engine: Pick<EngineClient, "searchIncidents">, tracked: ReadonlySet<string>): Promise<IncidentSummary[]> {
+/** Collect ACTIVE incidents. The unfiltered read is a single capped page with no cursor, so when it
+ * comes back full (unrelated / permanent / exhausted incidents could fill it and starve the rest),
+ * filter by the OWNED process-instance keys instead: each tracked instance AND every native
+ * call-activity descendant of it (by root and immediate parent — issue #1260; a child's incident is
+ * keyed by the child's own instance key, so querying only the tracked roots would miss it). A
+ * per-instance read cannot be crowded out by other instances. */
+async function activeIncidents(engine: Pick<EngineClient, "searchIncidents" | "searchProcessInstances">, tracked: ReadonlySet<string>): Promise<IncidentSummary[]> {
   const page = await engine.searchIncidents({ state: "ACTIVE" });
   if (page.length < INCIDENT_PAGE_SIZE) return page;
   const byKey = new Map(page.map((i) => [i.incidentKey, i]));
+  const ownedKeys = new Set<string>(tracked);
   for (const pik of tracked) {
+    for (const filter of [{ rootProcessInstanceKey: pik }, { parentProcessInstanceKey: pik }]) {
+      for (const pi of await engine.searchProcessInstances({ ...filter, state: "ACTIVE" })) ownedKeys.add(pi.processInstanceKey);
+    }
+  }
+  for (const pik of ownedKeys) {
     for (const i of await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: pik })) byKey.set(i.incidentKey, i);
   }
   return [...byKey.values()];
