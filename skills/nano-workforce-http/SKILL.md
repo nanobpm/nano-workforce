@@ -28,6 +28,14 @@ this order:
 Probe each candidate with `GET $BASE/version`. If exactly one answers, say which one you
 are about to drive. If several answer, ask the user which to use.
 
+**The localhost fallback needs explicit confirmation.** Candidate 4 is a guess: whatever
+happens to listen on port 3000 may be a dev or test instance, not the one the user means.
+If the instance was found **only** through `http://localhost:3000/app/api`, you may read
+from it (version, guide, status, escalations), but before any side-effecting call (submit,
+answer an escalation, change settings, cancel) show the user its `/version` output and get
+an explicit "yes, drive this one". Don't treat silence or an earlier general go-ahead as
+confirmation.
+
 ## 2. Authenticate
 
 Use one `curl` wrapper for every request. Call it `C`. It is a shell function, not a string,
@@ -101,6 +109,18 @@ stay consistent.
   app's row, so a variable PUT changes nothing; use the app route from the live guide.
   Check the result with the variable search above; a `204` alone does not prove the setting
   took effect.
+- **Escalation auto-resolve opt-in, by run type.** The steward only serves escalations of
+  work whose subject row carries `auto_resolve_escalations = 1`. Opt in at submit time with
+  `autoResolveEscalations: true`; the flag can only be widened (off → on), never narrowed,
+  by a later submit.
+
+  | Run type | How it opts in | What inherits it |
+  | --- | --- | --- |
+  | PR (convergence loop) | `autoResolveEscalations` on the PR submit; re-submitting an active loop with `true` widens it | the merge → convergence handoff keeps the PR row's flag |
+  | Feature | `autoResolveEscalations` on the feature submit | the feature's converged PR (enrolled with the run's flag) |
+  | Epic (plan fan-out) | `autoResolveEscalations` on the epic submit; re-admission with `true` widens it | every slice PR and escalations inside its child cells |
+  | Delivery graph | the dispatch option in the cockpit (the operator's decision) | its escalation and generic human tasks only; `delivery-human-publish` / `delivery-human-ack` are never auto-answered |
+
 - **Submitting is idempotent only while the run is active** on the PR, feature or plan key:
   re-POSTing then refreshes the existing job, and `alreadyRunning: true` is not an error. A
   completed or cancelled feature/plan is deliberately re-admitted, so re-POSTing it dispatches
