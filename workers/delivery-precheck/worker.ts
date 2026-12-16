@@ -27,11 +27,11 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
   const taskId = job.variables.task?.id;
   const branch = sliceBranchCreate(taskId) ?? undefined;
-  const d = await precheckIssueDelivery(rest, repo, issueNumber, branch);
+  const d = await precheckIssueDelivery(rest, repo, issueNumber, branch, job.variables.baseBranch || undefined);
   app.log.info("delivery-precheck", { featureKey, verdict: d.verdict, close: d.close });
   if (d.verdict === "none") return { deliveryVerdict: "none" };
   try {
-    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close);
+    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close, d.reopenedAt);
   } catch (e) {
     // An open issue we meant to CLOSE must not be left open with no owner (#1243): propagate so the
     // durable task retries / incidents instead of reporting a settled delivery.

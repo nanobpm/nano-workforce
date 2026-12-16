@@ -236,3 +236,46 @@ test("settleIssueWithEvidence is idempotent: an already-posted evidence comment 
   assert(!again.calls.some((c) => c.startsWith("POST")), "no duplicate evidence comment");
   assert(again.calls.some((c) => c.startsWith("PATCH")), "the unfinished close is retried");
 });
+
+test("delivery evidence must have merged into the run's base: a PR merged into another branch is not delivery", async () => {
+  const pr = (n: number, ref: string) => ({ number: n, html_url: `https://github.com/o/r/pull/${n}`, title: "t", body: "Closes #5", merged_at: "2026-12-01", base: { ref } });
+  const { rest } = fakeRest({
+    "GET repos/o/r/issues/5": openIssue,
+    "GET repos/o/r/issues/5/timeline": [xref(7, "Closes #5", true)],
+    "GET repos/o/r/pulls/7": pr(7, "epic/old"),
+    "GET repos/o/r/pulls": [pr(8, "epic/old")],
+  });
+  // cross-reference AND head-branch evidence both target epic/old → dispatch on main
+  assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5", "main")).verdict, "none");
+  assertEquals((await precheckIssueDelivery(rest, REPO, 5, "feat/issue-5", "epic/old")).verdict, "already-delivered");
+  // agent-claim verification applies the same base rule
+  const v = fakeRest({ "GET repos/o/r/issues/5/timeline": [], "GET repos/o/r/pulls/7": pr(7, "epic/old") });
+  assertEquals(await verifyDeliveredClaim(v.rest, REPO, 5, "done in #7", "main"), null);
+  assert((await verifyDeliveredClaim(v.rest, REPO, 5, "done in #7", "epic/old")) !== null);
+});
+
+test("a retried settlement after a successful close recognises its own comment despite changed evidence", async () => {
+  const posted: string[] = [];
+  const rest: Rest = async (method, path, body) => {
+    if (method === "GET" && path.startsWith("repos/o/r/issues/5/comments")) return posted.map((b) => ({ body: b }));
+    if (method === "POST") {
+      const b = body && typeof body === "object" && "body" in body ? String(body.body) : "";
+      posted.push(b);
+      return {};
+    }
+    return {};
+  };
+  await settleIssueWithEvidence(rest, REPO, 5, "already-delivered", "o/r#5 is delivered by merged pull request(s):", true, 0);
+  await settleIssueWithEvidence(rest, REPO, 5, "already-delivered", "o/r#5 is already closed.", false, 0);
+  assertEquals(posted.length, 1);
+  // a new delivery cycle (after a later reopen) posts afresh
+  await settleIssueWithEvidence(rest, REPO, 5, "already-delivered", "o/r#5 is already closed.", false, 1765000000000);
+  assertEquals(posted.length, 2);
+});
+
+test("a superseded exemption lapses once the issue has no sub-issues left", () => {
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", 2), null);
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", null), null);
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "open", 0), "issue still open — no live run owns it");
+  assertEquals(flagUnownedOpenIssue(SUPERSEDED_LABEL, "closed", 0), null);
+});

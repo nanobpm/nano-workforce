@@ -47,6 +47,9 @@ export interface MergedPrRef {
 
 export interface IssueDeliveryFacts {
   state: "open" | "closed" | null;
+  /** Timestamp (ms) of the issue's latest reopen (`0` when never reopened / unknown). Keys the
+   *  evidence-comment marker so retries of one settlement are recognised whatever the evidence text. */
+  reopenedAt?: number;
   /** `owner/repo#n` of each sub-issue (empty when none / unreadable). */
   subIssues: string[];
   subIssueCount: number;
@@ -140,10 +143,21 @@ async function readTimeline(rest: Rest, repo: string, n: number): Promise<unknow
   throw new Error(`timeline for ${repo}#${n} exceeds ${TIMELINE_MAX_PAGES * 100} events (incomplete)`);
 }
 
+/** Did the PR merge into the run's delivery base? No base given → any base (legacy callers). */
+const intoBase = (pr: Record<string, unknown> | null, base: string | undefined): boolean =>
+  !base || strOf(rec(pr?.base)?.ref) === base;
+
 /** Merged PRs that cross-reference the issue AND carry a closing keyword for it, merged after the
  *  issue's latest reopen. A `Part of #N` / `Refs #N` merged PR is deliberately NOT evidence — a split
  *  slice never closes. */
-function mergedClosingCrossRefs(timeline: unknown[], repo: string, n: number, reopenedAt: number): MergedPrRef[] {
+async function mergedClosingCrossRefs(
+  rest: Rest,
+  timeline: unknown[],
+  repo: string,
+  n: number,
+  reopenedAt: number,
+  base: string | undefined,
+): Promise<MergedPrRef[]> {
   const out: MergedPrRef[] = [];
   for (const ev of timeline) {
     const e = rec(ev);
@@ -157,7 +171,19 @@ function mergedClosingCrossRefs(timeline: unknown[], repo: string, n: number, re
     const text = `${strOf(src.title)}\n${strOf(src.body)}`;
     if (!closesIssue(text, repo, n, ref.repo)) continue;
     const prKey = `${ref.repo}#${ref.number}`;
-    if (!out.some((p) => p.prKey === prKey)) out.push({ prKey, url, via: "closing-reference" });
+    if (out.some((p) => p.prKey === prKey)) continue;
+    // The timeline's issue projection carries no base: a PR merged into some OTHER branch (e.g. a stale
+    // epic branch) never delivered to this run's base, so read the PR and require base === run base.
+    if (base) {
+      let full: Record<string, unknown> | null = null;
+      try {
+        full = rec(await rest("GET", `repos/${ref.repo}/pulls/${ref.number}`));
+      } catch {
+        continue;
+      }
+      if (!intoBase(full, base)) continue;
+    }
+    out.push({ prKey, url, via: "closing-reference" });
   }
   return out;
 }
@@ -165,13 +191,20 @@ function mergedClosingCrossRefs(timeline: unknown[], repo: string, n: number, re
 /** A merged PR whose head was the run's deterministic branch (survives the branch's deletion). Held to
  *  the SAME rule as a cross-reference: it must carry a closing keyword for the issue (a `Part of #N`
  *  partial from the branch is not delivery) and be merged after the latest reopen. */
-async function mergedHeadPr(rest: Rest, repo: string, n: number, branch: string, reopenedAt: number): Promise<MergedPrRef | null> {
+async function mergedHeadPr(
+  rest: Rest,
+  repo: string,
+  n: number,
+  branch: string,
+  reopenedAt: number,
+  base: string | undefined,
+): Promise<MergedPrRef | null> {
   const owner = repo.split("/")[0];
   const arr = await rest("GET", `repos/${repo}/pulls?state=closed&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=30`);
   if (!Array.isArray(arr)) return null;
   for (const p of arr) {
     const pr = rec(p);
-    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt)) continue;
+    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt) || !intoBase(pr, base)) continue;
     if (!closesIssue(`${strOf(pr.title)}\n${strOf(pr.body)}`, repo, n, repo)) continue;
     return { prKey: `${repo}#${numOf(pr.number)}`, url: strOf(pr.html_url), via: "head-branch" };
   }
@@ -184,6 +217,7 @@ export async function gatherIssueDeliveryFacts(
   repo: string,
   n: number,
   branch: string | undefined,
+  base?: string,
 ): Promise<IssueDeliveryFacts> {
   const safe = async <T>(f: () => Promise<T>, dflt: T): Promise<T> => {
     try {
@@ -212,29 +246,40 @@ export async function gatherIssueDeliveryFacts(
   // (fail open to dispatch) — neither cross-references nor the head-branch PR.
   const timeline = await safe(() => readTimeline(rest, repo, n), null);
   const reopenedAt = timeline ? latestReopenedAt(timeline) : 0;
-  const mergedPrs = timeline ? mergedClosingCrossRefs(timeline, repo, n, reopenedAt) : [];
+  const mergedPrs = timeline ? await safe(() => mergedClosingCrossRefs(rest, timeline, repo, n, reopenedAt, base), []) : [];
   if (branch && timeline) {
-    const head = await safe(() => mergedHeadPr(rest, repo, n, branch, reopenedAt), null);
+    const head = await safe(() => mergedHeadPr(rest, repo, n, branch, reopenedAt, base), null);
     if (head && !mergedPrs.some((p) => p.prKey === head.prKey)) mergedPrs.push(head);
   }
-  return { state, subIssues, subIssueCount, mergedPrs };
+  return { state, reopenedAt, subIssues, subIssueCount, mergedPrs };
+}
+
+/** Current sub-issue count of `repo#n` (`null` when unreadable) — revalidates a superseded exemption. */
+export async function fetchSubIssueCount(rest: Rest, repo: string, n: number): Promise<number | null> {
+  try {
+    const summary = rec(rec(await rest("GET", `repos/${repo}/issues/${n}`))?.sub_issues_summary);
+    const t = summary?.total;
+    return typeof t === "number" && Number.isFinite(t) ? t : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The ONE evidence comment body the host posts when it settles a run without dispatching. */
-export function evidenceCommentBody(verdict: Exclude<DeliveryVerdict, "none">, evidence: string, closing: boolean): string {
+export function evidenceCommentBody(verdict: Exclude<DeliveryVerdict, "none">, evidence: string, closing: boolean, reopenedAt = 0): string {
   const head =
     verdict === "superseded"
       ? "🤖 Not dispatching an implementation run: this issue is **superseded** by its sub-issues."
       : `🤖 Not dispatching an implementation run: this issue is **already delivered**.${closing ? " Closing it with the evidence below." : ""}`;
-  return `${head}\n\n${evidence}\n\n${evidenceMarker(verdict, evidence)}\n${DELIVERY_EVIDENCE_MARKER}\n<!-- nano-agent -->`;
+  return `${head}\n\n${evidence}\n\n${evidenceMarker(verdict, reopenedAt)}\n${DELIVERY_EVIDENCE_MARKER}\n<!-- nano-agent -->`;
 }
 
-/** Evidence-specific marker (verdict + FNV-1a of the evidence), so a retried settlement recognises
- *  its own earlier comment and does not post a duplicate. */
-export function evidenceMarker(verdict: Exclude<DeliveryVerdict, "none">, evidence: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < evidence.length; i++) h = Math.imul(h ^ evidence.charCodeAt(i), 0x01000193) >>> 0;
-  return `<!-- nano-workforce:delivery-evidence:${verdict}:${h.toString(16).padStart(8, "0")} -->`;
+/** Settlement-identity marker: verdict + the issue's latest-reopen epoch. It deliberately does NOT
+ *  hash the evidence TEXT — a retry after a successful close re-reads the issue as "already closed",
+ *  changing the evidence, and must still recognise its own earlier comment. A later reopen moves the
+ *  epoch, so a genuinely new delivery cycle posts a fresh comment. */
+export function evidenceMarker(verdict: Exclude<DeliveryVerdict, "none">, reopenedAt = 0): string {
+  return `<!-- nano-workforce:delivery-evidence:${verdict}:${Math.max(0, Math.trunc(reopenedAt))} -->`;
 }
 
 /** Has this exact evidence comment already been posted? Unreadable comments → `false` (post). */
@@ -260,12 +305,13 @@ export async function settleIssueWithEvidence(
   verdict: Exclude<DeliveryVerdict, "none">,
   evidence: string,
   close: boolean,
+  reopenedAt = 0,
 ): Promise<void> {
   // A `null` reply means no usable transport (token mode without a token): the write did NOT happen,
   // so fail loudly rather than let a caller treat an unposted comment / still-open issue as settled.
-  const marker = evidenceMarker(verdict, evidence);
+  const marker = evidenceMarker(verdict, reopenedAt);
   if (!(await evidenceAlreadyPosted(rest, repo, n, marker))) {
-    const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body: evidenceCommentBody(verdict, evidence, close) });
+    const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body: evidenceCommentBody(verdict, evidence, close, reopenedAt) });
     if (posted === null || posted === undefined) throw new Error(`evidence comment on ${repo}#${n} was not posted (no GitHub transport)`);
   }
   if (close) {
@@ -280,11 +326,12 @@ export async function precheckIssueDelivery(
   repo: string,
   n: number,
   branch: string | undefined,
-): Promise<DeliveryDecision & { close: boolean }> {
-  const facts = await gatherIssueDeliveryFacts(rest, repo, n, branch);
+  base?: string,
+): Promise<DeliveryDecision & { close: boolean; reopenedAt: number }> {
+  const facts = await gatherIssueDeliveryFacts(rest, repo, n, branch, base);
   const d = classifyIssueDelivery(`${repo}#${n}`, facts);
   // Close only an OPEN issue with merged-PR evidence; an epic stays open as its sub-issues' tracker.
-  return { ...d, close: d.verdict === "already-delivered" && facts.state === "open" };
+  return { ...d, close: d.verdict === "already-delivered" && facts.state === "open", reopenedAt: facts.reopenedAt ?? 0 };
 }
 
 /** Extract PR references from an agent summary: PR URLs, `owner/repo#n`, or bare `#n` (same repo). */
@@ -312,7 +359,7 @@ export function extractPrRefs(text: string, repo: string): Array<{ repo: string;
  *  PR it links is MERGED after the issue's latest reopen AND carries a closing keyword for the issue
  *  (a `Part of #N` slice does not verify). `null` when unverifiable — including an unreadable timeline
  *  (fail closed: this path closes the issue, so unknown reopen history must escalate instead). */
-export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, summary: string): Promise<string | null> {
+export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, summary: string, base?: string): Promise<string | null> {
   const verified: string[] = [];
   let reopenedAt: number;
   try {
@@ -328,7 +375,7 @@ export async function verifyDeliveredClaim(rest: Rest, repo: string, n: number, 
     } catch {
       continue;
     }
-    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt)) continue;
+    if (!pr || !mergedAfter(strOf(pr.merged_at), reopenedAt) || !intoBase(pr, base)) continue;
     if (!closesIssue(`${strOf(pr.title)}\n${strOf(pr.body)}`, repo, n, ref.repo)) continue;
     verified.push(`- ${strOf(pr.html_url) || `${ref.repo}#${ref.number}`} (merged)`);
   }

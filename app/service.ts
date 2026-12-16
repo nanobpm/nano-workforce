@@ -40,6 +40,7 @@ import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
+import { fetchSubIssueCount } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
@@ -70,6 +71,7 @@ import {
   fetchPrMeta,
   fetchPrReviews,
   fetchPrState,
+  githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
   isCopilotReviewInFlight,
@@ -7040,6 +7042,7 @@ export async function pollOnce(
       const flagged = await pollUnownedSkippedFeatures({
         listSkipped: () => featureRuns(data).find({ status: "skipped" }),
         issueState: (repo, n) => fetchIssueState(repo, n, token),
+        subIssueCount: (repo, n) => fetchSubIssueCount(githubRest(token), repo, n),
         setLabel: async (run, label) => {
           // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
           const cur = await featureRuns(data).get(run.feature_key);

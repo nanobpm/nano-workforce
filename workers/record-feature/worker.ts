@@ -131,7 +131,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       // with that evidence instead of escalating. Only an unverifiable claim still escalates.
       if (res.status === "blocked" && issueState === "open" && summary) {
         const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
-        const evidence = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary).catch(() => null);
+        const evidence = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
         if (evidence) {
           try {
             await settleIssueWithEvidence(rest, row.repo, row.issue_number, "already-delivered", evidence, true);

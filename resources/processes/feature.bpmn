@@ -60,6 +60,7 @@
           <nano:extend name="repo" type="string" optional="true" />
           <nano:extend name="issueNumber" type="integer" optional="true" />
           <nano:extend name="claimIssue" type="boolean" optional="true" />
+          <nano:extend name="baseBranch" type="string" optional="true" />
           <nano:reference name="task" ref="RecordFeatureTaskRef" optional="true" />
         </nano:shape>
         <nano:shape id="RecordFeatureImplementingIn" name="Record feature implementing — input">
