@@ -1172,10 +1172,16 @@ test("capture-head runs BEFORE review-round on EVERY round entry (round-entry he
   // capture-head's single outgoing is the ONLY way into review-round.
   const cap = flowElement("f_capture");
   assert(cap, "f_capture flow missing");
-  assertStringIncludes(cap, 'sourceRef="capture-head"');
+  // #1252: capture-head's single outgoing enters the `gw-capture` transient-retry gate, whose default
+  // (resolved) arm is f_capture; its other arms only wait-and-re-enter capture-head or escalate.
+  const toGate = flowElement("f_toCaptureGate");
+  assert(toGate, "f_toCaptureGate flow missing");
+  assertStringIncludes(toGate, 'sourceRef="capture-head"');
+  assertStringIncludes(toGate, 'targetRef="gw-capture"');
+  assertStringIncludes(capture[0], "<bpmn:outgoing>f_toCaptureGate</bpmn:outgoing>");
+  assertStringIncludes(cap, 'sourceRef="gw-capture"');
   // #1023: the round-entry PR-liveness gate sits between capture-head and review-round.
   assertStringIncludes(cap, 'targetRef="liveness-round"');
-  assertStringIncludes(capture[0], "<bpmn:outgoing>f_capture</bpmn:outgoing>");
   const live = flowElement("f_roundLive");
   assert(live, "f_roundLive flow missing");
   assertStringIncludes(live, 'sourceRef="gw-round-live"');

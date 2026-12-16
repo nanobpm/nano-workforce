@@ -1,3 +1,37 @@
+## [0.255.2](https://github.com/nanobpm/nano-workforce/compare/v0.255.1...v0.255.2) (2026-12-16)
+
+### Bug Fixes
+
+* **overlap:** serialize per-PR body refresh so a stale refresh cannot overwrite corrected bodies ([#1281](https://github.com/nanobpm/nano-workforce/issues/1281)) ([7bba2af](https://github.com/nanobpm/nano-workforce/commit/7bba2afe715e53f66b0a155ecc29a38ea9cf9aec)), closes [#1232](https://github.com/nanobpm/nano-workforce/issues/1232)
+
+## [0.255.1](https://github.com/nanobpm/nano-workforce/compare/v0.255.0...v0.255.1) (2026-12-16)
+
+### Bug Fixes
+
+* **converge-shadow:** decorrelate hash sign from bucket and harden confusion matrix ([#1275](https://github.com/nanobpm/nano-workforce/issues/1275)) ([f423adc](https://github.com/nanobpm/nano-workforce/commit/f423adc6534f93191436414539a1003ec6611bcc)), closes [#1231](https://github.com/nanobpm/nano-workforce/issues/1231)
+
+## [0.255.0](https://github.com/nanobpm/nano-workforce/compare/v0.254.0...v0.255.0) (2026-12-16)
+
+### Features
+
+* **agentic:** serve loopback-only GET /agentic/mode for the gateway exemption ([#1274](https://github.com/nanobpm/nano-workforce/issues/1274)) ([ac0e4c0](https://github.com/nanobpm/nano-workforce/commit/ac0e4c0569d2edbefab0543991f3c1a35ed7d261)), closes [#1211](https://github.com/nanobpm/nano-workforce/issues/1211) [#1272](https://github.com/nanobpm/nano-workforce/issues/1272)
+
+## [0.254.0](https://github.com/nanobpm/nano-workforce/compare/v0.253.3...v0.254.0) (2026-12-16)
+
+### Features
+
+* **skills:** add writing-quality and triaging-issues seed skills ([#1266](https://github.com/nanobpm/nano-workforce/issues/1266)) ([b469d6b](https://github.com/nanobpm/nano-workforce/commit/b469d6bee79e6f7a1c229195dec27c3095b40590)), closes [#659](https://github.com/nanobpm/nano-workforce/issues/659)
+
+### Bug Fixes
+
+* **tests:** per-file timeout unit runner, slowest-file report, targeted-test guide ([#1256](https://github.com/nanobpm/nano-workforce/issues/1256)) ([44f71a3](https://github.com/nanobpm/nano-workforce/commit/44f71a37135964a8585fb60f4476f89a8b7d07d4)), closes [#1255](https://github.com/nanobpm/nano-workforce/issues/1255)
+
+## [0.253.3](https://github.com/nanobpm/nano-workforce/compare/v0.253.2...v0.253.3) (2026-12-16)
+
+### Bug Fixes
+
+* **convergence:** survive GitHub quota windows in capture-head and revive transient incidents ([#1253](https://github.com/nanobpm/nano-workforce/issues/1253)) ([87c4730](https://github.com/nanobpm/nano-workforce/commit/87c47300b855ae53aace65794681659d0ec28993)), closes [#1252](https://github.com/nanobpm/nano-workforce/issues/1252)
+
 ## [0.253.2](https://github.com/nanobpm/nano-workforce/compare/v0.253.1...v0.253.2) (2026-12-15)
 
 ### Bug Fixes

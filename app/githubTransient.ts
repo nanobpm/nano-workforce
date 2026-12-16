@@ -89,7 +89,7 @@ export function githubHttpError(
 }
 
 const SECONDARY_RE = /secondary rate limit|abuse detection/i;
-const PRIMARY_RE = /api rate limit exceeded|rate limit exceeded|RATE_LIMITED|x-ratelimit-remaining:\s*0|\bHTTP 429\b|\bgithub 429\b|Too Many Requests/i;
+const PRIMARY_RE = /rate limit (?:already )?exceeded|RATE_LIMITED|x-ratelimit-remaining:\s*0|\bHTTP 429\b|\bgithub 429\b|Too Many Requests/i;
 const TIMEOUT_RE = /\btimed? ?out\b|ETIMEDOUT|ESOCKETTIMEDOUT|deadline exceeded|context deadline/i;
 const NETWORK_RE =
   /^terminated\b|\bterminated \(cause|UND_ERR_SOCKET|other side closed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|fetch failed|network is unreachable|connection reset|TLS handshake|unexpected EOF|could not resolve host|error connecting to|dial tcp|no such host|connection refused|broken pipe|network is down|no route to host/i;
@@ -170,7 +170,9 @@ export function classifyGithubError(err: unknown): GithubFailure {
     // most recently OBSERVED exhausted pool (a `gh` CLI error carries no headers, but the poller's
     // `gh api rate_limit` sample does) — so the gate's backoff outlasts the window instead of
     // exhausting its retries minutes before the token recovers.
-    retryAt ??= textReset() ?? observedExhaustedReset();
+    // A CONFIRMED primary limit whose cached sample still shows quota left (sampling may be paused)
+    // still belongs to that sample's window: its future reset bounds the outage, so fall back to it.
+    retryAt ??= textReset() ?? observedExhaustedReset() ?? observedWindowReset();
     return t("rate-limit");
   }
   // A native abort/timeout (e.g. an AbortSignal.timeout firing while a body is still streaming, after
@@ -328,10 +330,21 @@ export function endGithubQuotaPass(): void {
 }
 
 /** The latest future reset among consumed pools observed exhausted (null when none is). */
-function observedExhaustedReset(now: Date = new Date()): Date | null {
+export function observedExhaustedReset(now: Date = new Date()): Date | null {
   let best: Date | null = null;
   for (const q of pools.values()) {
     if (!q.consumed || q.remaining !== 0 || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
+    if (best === null || q.resetAt.getTime() > best.getTime()) best = q.resetAt;
+  }
+  return best;
+}
+
+/** The latest future reset among consumed pools regardless of remaining quota — the window a
+ * confirmed primary-limit error (with no reset of its own) must belong to. Null when none is known. */
+function observedWindowReset(now: Date = new Date()): Date | null {
+  let best: Date | null = null;
+  for (const q of pools.values()) {
+    if (!q.consumed || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
     if (best === null || q.resetAt.getTime() > best.getTime()) best = q.resetAt;
   }
   return best;

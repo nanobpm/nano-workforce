@@ -422,6 +422,27 @@ contract-registry check, and the Node test suite. Run `npm run layout <file.bpmn
 any BPMN flow change and commit the regenerated diagram — the `layout:check`
 gate fails the build otherwise.
 
+### Test runtime: run targeted files while iterating; the full suite is ~8 min on 4 cores
+
+`npm test` runs `scripts/run-unit-tests.ts`: one `node --test` child per `*.test.ts`
+file, `TEST_CONCURRENCY` (default: CPU count) at a time, each under a **per-file
+timeout** (`TEST_FILE_TIMEOUT_MS`, default 5 min). A file that hangs (an open handle, a
+real wait) is killed and reported **by name**, so it fails fast instead of stalling the
+suite. The run ends with the 10 slowest files.
+
+- **Expected wall time:** about **7.5 min on a 4-core budget** (410 files; issue #1255).
+  The slowest single file (`app/deliveryGraphCompiler.test.ts`) takes about 2.5 min.
+- **While iterating, run only the files your change touches** (after `npm run gen`):
+  `node --experimental-strip-types --test <dir>/<module>.test.ts`, or several at once
+  with `node --experimental-strip-types scripts/run-unit-tests.ts a.test.ts b.test.ts`.
+  - `app/<x>.ts` → `app/<x>.test.ts`, plus any test that imports it
+    (`grep -rl "<x>.ts" --include=*.test.ts .`).
+  - `workers/<w>/worker.ts` → `workers/<w>/worker.test.ts`.
+  - `operations/<op>.ts` → `operations/<op>.test.ts`.
+  - `resources/processes/*.bpmn` → the tests that boot that process (grep its file name).
+  - `db/migrations/` → `app/migration-upgrade-smoke.test.ts` and the read-model tests.
+- Run the full `npm test` once before you open the PR.
+
 ### Fresh clone: `npm ci` first
 
 A fresh clone/agent workspace has no `node_modules`, so run **`npm ci`** before

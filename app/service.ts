@@ -84,6 +84,7 @@ import {
   runGh,
   useGh,
 } from "./github.ts";
+import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
@@ -2100,6 +2101,22 @@ export async function projectPrRows(
  * successor took over. Cleared by an operator Dismiss (`acknowledged_at`). That is exactly the
  * silently-dropped nanobpm/nano-bpm#1452 shape; it must be visible, not filtered out. */
 export const ORPHANED_PR_STATUS = "orphaned";
+
+/** Issue #1252: the root process instances this app owns and that are still live — active PR loops
+ *  plus every not-yet-settled delivery unit (feature, epic/plan, plan-task, delivery-graph, bugfix,
+ *  chore). Children (call activities, implement cells) are covered by the revival pass's parent/root
+ *  check. The ownership boundary for incident revival; exported for tests. */
+export function workforceOwnedProcessKeys(data: DataLayer): string[] {
+  const db = data.source().db;
+  const prs = db.all<{ k: string }>(
+    `SELECT DISTINCT process_key AS k FROM pull_requests WHERE process_key IS NOT NULL AND status IN (${PR_ACTIVE_STATUSES.map(() => "?").join(",")})`,
+    [...PR_ACTIVE_STATUSES],
+  );
+  const units = db.all<{ k: string }>(
+    "SELECT DISTINCT process_key AS k FROM delivery_units WHERE process_key IS NOT NULL AND (dispatch_status IS NULL OR dispatch_status != 'settled')",
+  );
+  return [...new Set([...prs, ...units].map((r) => r.k))];
+}
 
 /** Whether a tracked PR row is orphaned (see {@link ORPHANED_PR_STATUS}). Exported for tests. */
 export function isOrphanedPr(p: {
@@ -7093,6 +7110,15 @@ export async function pollOnce(
     await pollEscalationSteward(engine);
   } catch (err) {
     console.error(`[poller] escalation-steward tick: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #1252 backstop: revive incidents parked by a transient GitHub failure (rate-limit window,
+  // 5xx) once the quota has reset — engine-only, best-effort, bounded per job.
+  try {
+    for (const key of await pollGithubTransientIncidents(engine, new Date(), Math.random, () =>
+      workforceOwnedProcessKeys(data),
+    )) console.log(`[poller] incident ${key}: transient GitHub failure — retry restored and resolved (#1252)`);
+  } catch (err) {
+    console.error(`[poller] github-transient incidents: ${err instanceof Error ? err.message : String(err)}`);
   }
   // The friction sweep is likewise optional and best-effort (issue #1100).
   try {
