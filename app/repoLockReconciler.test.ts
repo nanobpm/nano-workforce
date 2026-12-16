@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineClient } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
-import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
+import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
 
@@ -145,6 +145,7 @@ test("a grant whose row moved meanwhile is not published", async () => {
     inFlight: async () => [],
     release: async () => {},
     grant: async () => false,
+    waitOpen: async () => true,
     publishGranted: async (k) => {
       published.push(k);
     },
@@ -239,4 +240,67 @@ test("rebinding onto a key that already has a row on the repo keeps one row (no 
   seedLock(db, "o/r", "o/r#77", "shared", "held", "1");
   await rebindRepoLocks(data, "p1", "o/r#77");
   assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
+});
+
+test("an early grant (token not yet at wait-lock) is not published, then delivered once the subscription opens", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine, published } = fakeEngine();
+  let open: boolean | null = false;
+  const deps = () => ({ ...repoLockDeps(data, engine), waitOpen: async () => open });
+  const r1 = await reconcileRepoLocks(deps());
+  assert.deepEqual(r1.granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+  assert.equal(r1.undelivered.length, 1);
+  assert.deepEqual(published, []);
+  open = null; // unknown transport: still never published, still pending
+  await reconcileRepoLocks(deps());
+  assert.deepEqual(published, []);
+  open = true;
+  await reconcileRepoLocks(deps());
+  assert.deepEqual(published, [{ name: LOCK_GRANTED_MESSAGE, correlationKey: "o/r#2" }]);
+  await reconcileRepoLocks(deps());
+  assert.equal(published.length, 1, "notified once delivered");
+});
+
+test("an opened converge-requested run before enrollment keeps its lock and its legacy-holder protection", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#3", "opened", "o/r#77"); // record-feature wrote opened; PR loop not enrolled yet
+  seedRun(db, "o/r#4", "opened", "o/r#78");
+  db.prepare(`UPDATE feature_runs SET converge=1 WHERE feature_key IN ('o/r#3','o/r#4')`).run();
+  seedLock(db, "o/r", "o/r#3", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  seedRun(db, "o/r#2", "running");
+  const { engine } = fakeEngine();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.released, []);
+  assert.deepEqual(r.granted, []);
+  assert.deepEqual(r.legacy, { "o/r": ["o/r#4"] });
+  // A raise-only opened run (converge=0) is finished: its lock is released.
+  setRun(db, "o/r#3", "opened");
+  db.prepare(`UPDATE feature_runs SET converge=0 WHERE feature_key='o/r#3'`).run();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#3" }]);
+});
+
+test("restart before the poll: a terminal feature's process-key lock is released before the key is replaced", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#3", "failed");
+  db.prepare(`UPDATE feature_runs SET process_key='9001' WHERE feature_key='o/r#3'`).run();
+  seedLock(db, "o/r", "9001", "exclusive", "held", "1");
+  await releaseRepoLocksOf(data, "9001"); // startFeature's re-seed step
+  db.prepare(`UPDATE feature_runs SET status='running', process_key='9002' WHERE feature_key='o/r#3'`).run();
+  assert.deepEqual(locks(db), []);
+  await releaseRepoLocksOf(data, null);
+});
+
+test("restart before the poll: a resubmitted PR's old process-key lock stays resolvable and is released when it ends", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "converged", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  await rebindRepoLocks(data, "p1", "o/r#77"); // submitPr's reopen step
+  db.prepare(`UPDATE pull_requests SET status='converging', process_key='p2' WHERE pr_key='o/r#77'`).run();
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  db.prepare(`UPDATE pull_requests SET status='abandoned' WHERE pr_key='o/r#77'`).run();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#77" }]);
 });

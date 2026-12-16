@@ -1577,6 +1577,9 @@ async function submitPrCritical(
     : null;
   try {
     if (existing) {
+      // Issue #1319: keep the replaced run's lock row resolvable — rebind it from the old process key
+      // to the stable PR key (as the merge handoff does) before the reopen re-points `process_key`.
+      if (existing.process_key) await rebindRepoLocks(data, String(existing.process_key), parsed.prKey);
       // ATOMIC REOPEN (Copilot review of #819): reset the row to the fresh run's shape AND publish the
       // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
       // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
@@ -4597,10 +4600,11 @@ const READINESS_GATE_PROCESS_ID = "readiness-gate";
  * search server-side by `correlationKey` too — filtering only on process + message could return a page
  * of sibling tasks' subscriptions that overflows the page limit and omits THIS task's, a false negative
  * that wedges the gate forever. The client-side re-filter below is retained defensively. */
-async function messageSubscriptionOpen(
+export async function messageSubscriptionOpen(
   base: string,
   headers: EngineHeaderSource,
-  processKey: string,
+  /** Scope to one instance; `null` searches every instance (the correlation key alone identifies it). */
+  processKey: string | null,
   messageName: string,
   correlationKey: string,
 ): Promise<boolean | null> {
@@ -4609,7 +4613,7 @@ async function messageSubscriptionOpen(
       method: "POST",
       headers: await resolveEngineHeaders(headers),
       body: JSON.stringify({
-        filter: { processInstanceKey: processKey, messageName, correlationKey, messageSubscriptionState: "CREATED" },
+        filter: { ...(processKey != null ? { processInstanceKey: processKey } : {}), messageName, correlationKey, messageSubscriptionState: "CREATED" },
         page: { limit: 50 },
       }),
     });
@@ -7059,7 +7063,7 @@ export async function pollOnce(
   }
   await pollFeatureDelivery(data, engine, { github });
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
-  await pollRepoLocks(data, engine);
+  await pollRepoLocks(data, engine, engineRest);
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
     try {

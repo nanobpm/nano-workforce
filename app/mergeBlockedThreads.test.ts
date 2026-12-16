@@ -101,6 +101,8 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
               (stores.pr_dependencies ??= [] as any[]).push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
               return { changed: 1 };
             }
+            // The repo-lock rebind (issue #1319) — validated in app/repoLockReconciler.test.ts.
+            if (/"repo_locks"/.test(sql)) return { changed: 0 };
             throw new Error(`memData.open().tx: unsupported statement: ${sql}`);
           },
         }),

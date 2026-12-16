@@ -25,6 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
+import { releaseRepoLocksOf } from "./repoLockRows.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -548,6 +549,9 @@ export async function startFeature(
     parsed.planKey,
   );
   if (trackedExisting) {
+    // Issue #1319: the prior (terminal) incarnation's lock row is keyed by the process key this re-seed
+    // NULLs; once it moves on the reconciler could never resolve it again. Release it first.
+    await releaseRepoLocksOf(data, trackedExisting.process_key);
     await table.update(parsed.planKey, {
       status: "running",
       base_branch: base,

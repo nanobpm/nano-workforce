@@ -15,10 +15,15 @@
 //      re-published on the next pass (migration 172).
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
+
+export { rebindRepoLocks, releaseRepoLocksOf } from "./repoLockRows.ts";
+
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
+import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
-import { FEATURE_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
+import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 /** The message a waiting run's `wait-lock` catch correlates on (run key). */
 export const LOCK_GRANTED_MESSAGE = "lock-granted";
@@ -47,6 +52,10 @@ export interface ReconcileDeps {
   release(repo: string, runKey: string): Promise<void>;
   /** Guarded queued→held; returns false when the row moved (no publish then). */
   grant(repo: string, runKey: string, at: string): Promise<boolean>;
+  /** Is a `wait-lock` subscription OPEN for `runKey` right now? `true` open, `false` not (yet), `null`
+   *  unknown. `lock-granted` is published ONLY into an observed-open subscription: a grant that lands
+   *  before the token reaches `wait-lock` stays un-notified and is replayed on a later pass. */
+  waitOpen(runKey: string): Promise<boolean | null>;
   publishGranted(runKey: string, repo: string): Promise<void>;
   /** Record that `lock-granted` was delivered for a held row. */
   markNotified(repo: string, runKey: string, at: string): Promise<void>;
@@ -73,6 +82,11 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   const result: ReconcileResult = { released: [], granted: [], undelivered: [], legacy: {} };
   const deliver = async (repo: string, runKey: string): Promise<boolean> => {
     try {
+      const open = await deps.waitOpen(runKey);
+      if (open !== true) {
+        result.undelivered.push({ repo, runKey, error: open === false ? "no open wait-lock subscription yet" : "subscription state unknown" });
+        return false;
+      }
       await deps.publishGranted(runKey, repo);
       await deps.markNotified(repo, runKey, now());
       return true;
@@ -112,20 +126,27 @@ function asState(v: unknown): LockState {
 }
 
 /** The ONE feature-run liveness predicate (shared by stale-lock release and legacy-holder counting).
- *  Live while the instance is active, or while its handed-off PR is; a `converging` run whose PR is
- *  not (yet) tracked is an unresolved handoff → `unknown` (never released without terminal evidence). */
+ *  Live while the instance is active, or while its handed-off PR is. With no tracked PR, a run is
+ *  `ended` only when it is dismissable-terminal by the canonical {@link isFeatureDismissableTerminal}
+ *  predicate; anything else — `converging`, or an `opened` converge-requested run mid-handoff before
+ *  enrollment — is an unresolved handoff → `unknown` (never released without terminal evidence). */
 export function featureRunLiveness(
-  run: Pick<TrackedFeatureRun, "derived_status" | "pr_key">,
+  run: Pick<TrackedFeatureRun, "derived_status" | "pr_key" | "converge">,
   pr: Pick<TrackedPullRequest, "derived_status"> | undefined,
 ): RunLiveness {
   if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
   if (pr) return PR_ACTIVE_STATUSES.includes(pr.derived_status) ? "live" : "ended";
-  return run.derived_status === "converging" ? "unknown" : "ended";
+  return isFeatureDismissableTerminal(run) ? "ended" : "unknown";
 }
 
 /** The production wiring over the app DB and the engine. */
-export function repoLockDeps(data: DataLayer, engine: EngineClient): ReconcileDeps {
+export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?: EngineRest): ReconcileDeps {
+  const rest = engineRest
+    ? { base: engineRest.restAddress.replace(/\/+$/, ""), headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth) }
+    : undefined;
   return {
+    // Without an engine REST surface (embedded/test hosts) there is no subscription probe; publish.
+    waitOpen: async (runKey) => (rest ? messageSubscriptionOpen(rest.base, rest.headers, null, LOCK_GRANTED_MESSAGE, runKey) : true),
     locks: async () => {
       const rows = await data.open().tx((q) => q.query(`SELECT "repo","run_key","mode","state","requested_at","notified_at" FROM "repo_locks"`, []));
       return rows.map((r) => ({
@@ -203,21 +224,10 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient): ReconcileDe
   };
 }
 
-/** Rebind every lock row keyed by a process key that is about to be replaced (the merge handoff
- *  re-points `pull_requests.process_key`) onto the run's stable identity, so the reconciler can still
- *  resolve its liveness afterwards. A row already present under `toKey` on the same repo wins. */
-export async function rebindRepoLocks(data: DataLayer, fromKey: string, toKey: string): Promise<void> {
-  if (!fromKey || fromKey === toKey) return;
-  await data.open().tx(async (q) => {
-    await q.exec(`UPDATE OR IGNORE "repo_locks" SET "run_key" = ? WHERE "run_key" = ?`, [toKey, fromKey]);
-    await q.exec(`DELETE FROM "repo_locks" WHERE "run_key" = ?`, [fromKey]);
-  });
-}
-
 /** The poller pass: best-effort, logs and never throws. */
-export async function pollRepoLocks(data: DataLayer, engine: EngineClient): Promise<void> {
+export async function pollRepoLocks(data: DataLayer, engine: EngineClient, engineRest?: EngineRest): Promise<void> {
   try {
-    const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+    const r = await reconcileRepoLocks(repoLockDeps(data, engine, engineRest));
     for (const x of r.released) console.log(`[poller] repo-lock ${x.repo} ${x.runKey}: run ended -> stale lock released (#1319)`);
     for (const x of r.granted) console.log(`[poller] repo-lock ${x.repo} ${x.runKey}: granted (#1319)`);
     for (const x of r.undelivered) console.error(`[poller] repo-lock ${x.repo} ${x.runKey}: lock-granted publish failed, replaying next pass: ${x.error}`);

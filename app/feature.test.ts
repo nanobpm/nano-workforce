@@ -60,7 +60,13 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
     // window regression below can drive the real CAS predicate (same feature_key + process_key +
     // status = the observed transient, now a bound param) against the mid-reseed row.
     open: () => ({
+      // The restart's repo-lock release (issue #1319) is validated against real SQLite in
+      // app/repoLockReconciler.test.ts; a no-op here.
+      tx(fn: (q: any) => unknown) {
+        return fn(this);
+      },
       exec: (sql: string, params: any[]) => {
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {
           throw new Error(`memData.exec: unhandled sql: ${sql}`);
         }
