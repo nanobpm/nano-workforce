@@ -4602,3 +4602,25 @@ test("#1028 a skipped agent is not exempted from a required emit that drives its
   assert(cond.includes("(is defined(approved) and approved != null)"), "the routing fact must be non-null");
   assert(cond.includes('status = "skipped") or (is defined(note)'), "a non-routing required emit stays skip-exempt");
 });
+
+// PR #1302 adversarial review: a ROUTING-ONLY guard fact (node-level edges, never a required emit)
+// must also be gated non-null, or a skipped agent strands the exhaustive split the same way.
+test("#1028 a skipped agent must populate a routing-only guard fact on node-level edges", async () => {
+  const r = await compileOk({
+    name: "skip-guard-routing-only",
+    nodes: [
+      { id: "decide", kind: "agent", agent: { jobType: "senior:feature", prompt: "Decide." }, emits: [{ name: "approved", type: "boolean" }] },
+      { id: "yes", kind: "agent", agent: { jobType: "senior:feature", prompt: "Yes." } },
+      { id: "no", kind: "agent", agent: { jobType: "senior:feature", prompt: "No." } },
+    ],
+    edges: [
+      { from: "decide", to: "yes", when: "decide.approved", equals: true },
+      { from: "decide", to: "no", when: "decide.approved", equals: false },
+    ],
+  });
+  const m = r.bpmn.match(/<zeebe:output source='([^']*is defined\(approved\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate covers the routing-only guard fact");
+  const cond = (m[1] ?? "").replaceAll("&quot;", '"');
+  assert(cond.includes("(is defined(approved) and approved != null)"), "the routing-only fact must be non-null");
+  assert(cond.includes('not(is defined(status) and status = "skipped") or (is defined(approved) and approved != null)'), "a skipped agent must populate the routing-only fact; a normal completion may omit it (#731)");
+});

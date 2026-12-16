@@ -722,7 +722,9 @@ export async function compileDeliveryGraphSemantic(
       entry: joinGateway ?? element,
       exit: forkGateway ?? element,
       guardFacts: new Set(
-        resolvedEdges
+        resolvedEdges.some((e) => e.fromNode === node.id && e.default === true)
+          ? []
+          : resolvedEdges
           .filter((e) => e.fromNode === node.id && e.when !== undefined && e.default !== true)
           .map((e) => resolveDeliveryFrom(e.when ?? "", nodeFacts).fact)
           .filter((f): f is string => f !== undefined),
@@ -2072,7 +2074,10 @@ function innerBodyLines(w: NodeWiring, requiredEmits: ReadonlySet<string>, displ
       // as a required data dependency. A broken producer (returns `in_progress`, or omits a required
       // emit) escalates AT this node instead of threading an incomplete result onward.
       const nodeEmits = normaliseEmits(node);
-      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name)), emits: nodeEmits, guardFacts: w.guardFacts };
+      // A routing-only guard fact (a `when` on an outgoing edge, never bound as data) stays optional for a
+      // normal completion (#731), but on a split with NO default arm a SKIPPED agent that leaves it null
+      // matches no arm and strands the run — so it is gated for the skip case (PR #1302 adversarial review).
+      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name) || w.guardFacts.has(f.name)), emits: nodeEmits, guardFacts: w.guardFacts, dataRequired: requiredEmits };
       // The executable `<zeebe:taskDefinition type=…>` MUST carry the raw `jobType` verbatim for worker
       // routing (validateDeliveryGraph rejects a URL-shaped/credential-bearing jobType, so it can never
       // be a leak here), but the `descriptor` is embedded by `serviceBodyLines` into the operator-visible
@@ -2191,7 +2196,11 @@ export function agentResultOutputLines(emitSources: readonly string[], skip: str
 export const AGENT_PR_NORMALISE_FEEL =
   'if not(is defined(pr)) or pr = null then null else if not(pr instance of string) then pr else if matches(trim(pr), "^([Hh][Tt][Tt][Pp][Ss]?://)?([Ww][Ww][Ww]\\\\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\\\\.[Cc][Oo][Mm]/([^/]+)/([^/]+)/[Pp][Uu][Ll][Ll]/0*([0-9]+)([/?#].*)?$") then replace(trim(pr), "^([Hh][Tt][Tt][Pp][Ss]?://)?([Ww][Ww][Ww]\\\\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\\\\.[Cc][Oo][Mm]/([^/]+)/([^/]+)/[Pp][Uu][Ll][Ll]/0*([0-9]+)([/?#].*)?$", "$3/$4#$5") else pr';
 
-function agentContractProceedCondition(requiredEmits: readonly DeliveryFact[], guardFacts: ReadonlySet<string> = new Set()): string {
+function agentContractProceedCondition(
+  requiredEmits: readonly DeliveryFact[],
+  guardFacts: ReadonlySet<string> = new Set(),
+  requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
+): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
   // Issue #1028: a `skipped` producer found nothing to do, so it legitimately leaves its required emits
@@ -2201,7 +2210,8 @@ function agentContractProceedCondition(requiredEmits: readonly DeliveryFact[], g
   // fact matches no exclusive-split arm and would strand the run at the gateway (PR #1302 review).
   const emitClauses = requiredEmits.map((f) => {
     const present = `(is defined(${f.name}) and ${f.name} != null)`;
-    return guardFacts.has(f.name) ? present : `(${skipped} or ${present})`;
+    if (!guardFacts.has(f.name)) return `(${skipped} or ${present})`;
+    return requiredNames.has(f.name) ? present : `(not${skipped} or ${present})`;
   });
   return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
 }
@@ -2278,7 +2288,7 @@ function serviceBodyLines(
   taskDefAttr: string,
   taskProps: readonly string[],
   descriptor: string,
-  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[]; guardFacts?: ReadonlySet<string> },
+  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[]; guardFacts?: ReadonlySet<string>; dataRequired?: ReadonlySet<string> },
   taskHeaders: readonly string[] = [],
   taskName: string = nodeId,
   // The node's kind (`agent`/`connector`) and its OWN declared emits. A connector passes
@@ -2370,7 +2380,7 @@ function serviceBodyLines(
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
-      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts))} target="${contractMetVar}" />`]
+      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired))} target="${contractMetVar}" />`]
       : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
