@@ -1367,3 +1367,14 @@ test("redact: fallback keeps camelCase identifiers, SNAKE env keys and branch na
   ];
   for (const s of keep) assertEquals(redact(`saw ${s} here`), `saw ${s} here`);
 });
+
+test("redact: slash-bearing, letter-run and file-component credentials (PR #1273 review)", () => {
+  // Base64 with short slash segments is still a credential, not a path.
+  for (const tok of ["aB3dE9fG7hI/kL2mN4pQ8rS/tU6vW1xY0zQ+Wp", "Kp7Qx2Zr/Wm9Tn4Bv/Lc8Hd3Fj/Rs6Yg1Nk5", "XkqwzrtpLmnbvcQ7Zx9Kd2Wq8Rs"]) {
+    const out = redact(`key ${tok} rejected`);
+    assert(!out.includes(tok), out);
+  }
+  // A long opaque filename keeps its path context and extension.
+  const p = "fixtures/zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a.json";
+  assertEquals(redact(`missing ${p}`), `missing ${p}`);
+});

@@ -175,30 +175,52 @@ function shannonBits(s: string): number {
   return bits;
 }
 
+/** True when a letter segment reads like a word: >=4 letters, contains a vowel and no run of 4+
+ *  consonants. Random base64 letter runs ("Xkqwzrtp") fail the vowel/consonant shape. */
+function isWordSeg(seg: string): boolean {
+  return seg.length >= 4 && /^[A-Za-z]+$/.test(seg) && /[aeiouy]/i.test(seg) && !/[^aeiouy]{4,}/i.test(seg);
+}
+
 /** True when `core` is made mostly of dictionary-like word segments (camelCase identifiers,
  *  SCREAMING_SNAKE env keys, branch names): split on `_-/+`, digit runs and case boundaries, then
- *  measure the share of characters in segments of >=4 letters. Random tokens flip case/digits every
- *  couple of characters, so their segments stay short. */
+ *  require >=60% of characters in word-shaped segments (isWordSeg) and no long word-less letter
+ *  segment. Random tokens flip case/digits every couple of characters and their letter runs are
+ *  not word-shaped, so letter-run coverage alone cannot exempt them. */
 function isWordLike(core: string): boolean {
   const segs = core.match(/[A-Z]{2,}(?![a-z])|[A-Z]?[a-z]+|[A-Z]|[0-9]+/g) ?? [];
   let wordChars = 0;
-  for (const seg of segs) if (seg.length >= 4 && /^[A-Za-z]+$/.test(seg)) wordChars += seg.length;
+  for (const seg of segs) {
+    if (isWordSeg(seg)) wordChars += seg.length;
+    else if (seg.length >= 4 && /^[A-Za-z]+$/.test(seg)) return false;
+  }
   const alnum = core.replace(/[^A-Za-z0-9]/g, "").length;
   return alnum > 0 && wordChars / alnum >= 0.6;
 }
 
+/** A path segment is path-like when it has no mixed upper/lower/digit token shape or reads as words. */
+function isPathSeg(seg: string): boolean {
+  const mixed = /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /[0-9]/.test(seg);
+  return seg.length > 0 && !/[+=]/.test(seg) && (!mixed || isWordLike(seg));
+}
+
 /** Fallback for unknown vendor token formats: mask long base64/base64url-ish runs that mix upper,
  *  lower and digits with high Shannon entropy. Hex (git SHAs, sha256, `cmd:<hash>` fingerprints) and
- *  UUIDs are all one case so never qualify, keeping grouping identifiers intact; identifiers with
- *  path separators or dots (file paths) aren't single runs. Lower-cased text (fingerprints after
- *  normaliseMessage) has no upper case, so the redact() fixed point is stable. */
+ *  UUIDs are all one case so never qualify, keeping grouping identifiers intact. Path context is
+ *  recognised structurally, not by segment length: a slash run is a path only when every segment is
+ *  path-like, and a run followed by a file extension (`.json`) that sits in a directory keeps its
+ *  filename. Lower-cased text (fingerprints after normaliseMessage) has no upper case, so the
+ *  redact() fixed point is stable. */
 export function redactHighEntropy(text: string): string {
-  return text.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])/g, (run) => {
+  return text.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])/g, (run, offset: number, whole: string) => {
     const core = run.replace(/=+$/, "");
     if (core.length < HIGH_ENTROPY_MIN_LEN) return run;
     if (!/[A-Z]/.test(core) || !/[a-z]/.test(core) || !/[0-9]/.test(core)) return run;
-    // Path-like runs (a/b/c) are file paths, not tokens, unless the segments are themselves long.
-    if (core.includes("/") && core.split("/").every((seg) => seg.length < 16)) return run;
+    if (core.includes("/") && core.split("/").every(isPathSeg)) return run;
+    // A filename component: inside a directory (slash in the run or just before it) and followed by
+    // a lowercase extension.
+    const after = whole.slice(offset + run.length);
+    const before = whole.slice(0, offset);
+    if (run === core && /^\.[a-z][a-z0-9]{0,5}(?![A-Za-z0-9])/.test(after) && (core.includes("/") || /\/$/.test(before))) return run;
     if (isWordLike(core)) return run;
     return shannonBits(core) >= HIGH_ENTROPY_MIN_BITS ? "[REDACTED:high-entropy]" : run;
   });
