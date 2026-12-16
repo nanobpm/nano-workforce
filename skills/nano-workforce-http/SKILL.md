@@ -111,13 +111,15 @@ stay consistent.
   took effect.
 - **Escalation auto-resolve opt-in, by run type.** The steward only serves escalations of
   work whose subject row carries `auto_resolve_escalations = 1`. Opt in at submit time with
-  `autoResolveEscalations: true`; the flag can only be widened (off → on), never narrowed,
-  by a later submit.
+  `autoResolveEscalations: true`. For PR and epic runs a later submit can only widen the
+  flag (off → on), never narrow it. A feature differs: re-submitting an active feature
+  returns `alreadyRunning` and leaves the flag unchanged, while re-admitting a completed or
+  cancelled feature replaces the flag with the new submit's value (it can narrow).
 
   | Run type | How it opts in | What inherits it |
   | --- | --- | --- |
   | PR (convergence loop) | `autoResolveEscalations` on the PR submit; re-submitting an active loop with `true` widens it | the merge → convergence handoff keeps the PR row's flag |
-  | Feature | `autoResolveEscalations` on the feature submit | the feature's converged PR (enrolled with the run's flag) |
+  | Feature | `autoResolveEscalations` on the feature submit; an active re-submit changes nothing, re-admission replaces the flag with the new value | the feature's converged PR (enrolled with the run's flag) |
   | Epic (plan fan-out) | `autoResolveEscalations` on the epic submit; re-admission with `true` widens it | every slice PR and escalations inside its child cells |
   | Delivery graph | the dispatch option in the cockpit (the operator's decision) | its escalation and generic human tasks only; `delivery-human-publish` / `delivery-human-ack` are never auto-answered |
 
