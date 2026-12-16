@@ -50,3 +50,14 @@ test("the HTTP operator skill bootstraps onto the live guide and keeps the guide
   assert(md.includes("/v2/element-instances/<featureProcessKey>/variables"), "changes settings in place");
   assert(!/mcp/i.test(frontmatter(md).description.replace(/no MCP|MCP gateway/gi, "")), "HTTP only");
 });
+
+test("the writing-quality and triaging-issues seed skills ship (issue #659)", () => {
+  assert(dirs.includes("writing-quality") && dirs.includes("triaging-issues"));
+  const wq = readFileSync(join(SKILLS, "writing-quality", "SKILL.md"), "utf8");
+  assert(wq.includes("## AI tells to avoid") && wq.includes("## Plain-English alternatives"));
+  assert(/PR description/.test(frontmatter(wq).description), "routes on PR descriptions");
+  const tr = readFileSync(join(SKILLS, "triaging-issues", "SKILL.md"), "utf8");
+  assert(tr.includes("Never create or invent a\nlabel"), "never invent labels");
+  assert(tr.includes("gh label list"), "reads the repo's existing label vocabulary");
+  assert(tr.includes("--state closed"), "dedupes against closed issues too");
+});

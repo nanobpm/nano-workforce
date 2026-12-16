@@ -82,3 +82,22 @@ mkdir -p ~/.agents/skills && cp -R skills/nano-workforce-http ~/.agents/skills/
 ```
 
 For Copilot CLI or Claude, use `~/.copilot/skills` or `~/.claude/skills` instead.
+
+## `writing-quality`
+
+Plain-English rules for the text humans read: PR descriptions, commit bodies, escalation
+questions, review replies and issue comments. It lists AI tells to avoid, plain
+alternatives, and a short recipe per surface. Agents load it on demand when its
+`description` matches the task; to make a run use it, name it in the run's prompt or
+`appendPrompt` (for example "Load the writing-quality skill before writing the PR
+description").
+
+## `triaging-issues`
+
+Grounds a work item before the pipeline runs: dedupe against open **and** closed issues
+and PRs, label only with the repository's existing labels (never invent one), decide
+whether to ask or proceed, and ask for reproduction detail well. It pairs with the
+classifier gate. Load it the same way, by naming it in the prompt or `appendPrompt`.
+
+Install either skill like the others, for example
+`cp -R skills/writing-quality skills/triaging-issues ~/.agents/skills/`.
