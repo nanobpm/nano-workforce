@@ -15,9 +15,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /** Run git (argv vector, no shell). Resolves exit code + stdout; never throws on a non-zero exit. */
-function git(args: string[], cwd: string | undefined, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+function git(
+  args: string[],
+  cwd: string | undefined,
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile("git", args, { cwd, env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === "number" ? err.code : -1) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
     });
@@ -30,6 +35,19 @@ export function mergeTreeVerdict(code: number): boolean | null {
   if (code === 0) return true;
   if (code === 1) return false;
   return null;
+}
+
+/** The env carrying the token as git config (GIT_CONFIG_COUNT/KEY/VALUE), never as argv — argv is
+ * world-readable via `ps`/`/proc/<pid>/cmdline`, the environment is not. */
+export function authEnv(token: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  if (!token) return env;
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`,
+  };
 }
 
 const safeRepo = (repo: string) => /^[\w.-]+\/[\w.-]+$/.test(repo);
@@ -50,10 +68,8 @@ export async function prHeadsMergeCleanly(
     if (!(await isBare(dir, timeoutMs))) {
       if ((await git(["init", "--bare", "--quiet", dir], undefined, timeoutMs)).code !== 0) return null;
     }
-    const auth = token ? ["-c", `http.extraHeader=Authorization: Bearer ${token}`] : [];
     const fetched = await git(
       [
-        ...auth,
         "fetch",
         "--quiet",
         "--no-tags",
@@ -64,6 +80,7 @@ export async function prHeadsMergeCleanly(
       ],
       dir,
       timeoutMs,
+      authEnv(token),
     );
     if (fetched.code !== 0) return null;
     return await mergeTreeClean(dir, `refs/nwf/pr/${a}`, `refs/nwf/pr/${b}`, timeoutMs);

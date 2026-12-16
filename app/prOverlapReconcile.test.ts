@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
+import { mergeTreeClean, mergeTreeVerdict, authEnv } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -113,6 +113,35 @@ test("detectPrOverlaps: clean merge-tree → informational only; conflict or unk
     assertEquals(added.length > 0, edge, `verdict ${verdict}`);
     assertEquals(info.length > 0, !edge, `verdict ${verdict}`);
   }
+});
+
+test("detectPrOverlaps: merge-tree checks share ONE budget across peers (never-settling check)", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const peers = [2, 3, 4, 5].map((n) => ({ ...A, prKey: `o/r#${n}`, number: n }));
+  const self = { ...B, prKey: "o/r#9", number: 9 };
+  const added: string[] = [];
+  let calls = 0;
+  const io: OverlapIo = {
+    ...detectIo(null, added, []),
+    mergesCleanly: () => {
+      calls++;
+      return new Promise<never>(() => {});
+    },
+    mergeTreeBudgetMs: 150,
+  };
+  const t0 = Date.now();
+  await detectPrOverlaps(data, self, peers, new Set(), "", io);
+  const elapsed = Date.now() - t0;
+  assert(elapsed < 600, `total merge-tree time ${elapsed}ms exceeds one budget`);
+  assertEquals(calls, 1, "later peers skip once the shared budget is spent");
+  assertEquals(added.length, 4, "every peer falls back to the file rule");
+});
+
+test("authEnv: the token rides the environment, never argv", () => {
+  const env = authEnv("s3cret");
+  assertEquals(env.GIT_CONFIG_KEY_0, "http.extraHeader");
+  assertEquals(env.GIT_CONFIG_VALUE_0, "Authorization: Bearer s3cret");
+  assertEquals(authEnv("").GIT_CONFIG_COUNT, undefined);
 });
 
 test("the 2026-11-30 case (overlapping source files with conflicting designs) still serialises", async () => {

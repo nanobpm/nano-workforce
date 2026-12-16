@@ -514,6 +514,9 @@ export interface OverlapIo {
   /** Whether two PR heads merge cleanly together (#1279): true clean, false conflict, null unknown
    * (fall back to the file rule). Absent → the file rule only. */
   mergesCleanly?: (repo: string, a: number, b: number, token: string) => Promise<boolean | null>;
+  /** Total wall-clock budget for ALL merge-tree checks of one detection. Default
+   * max(deadlineMs, {@link MERGE_TREE_TIMEOUT_MS}). */
+  mergeTreeBudgetMs?: number;
   /** Persist informational (clean-merge) overlap rows. Default: {@link recordOverlaps} on `data`. */
   recordInformational?: (rows: readonly PrOverlap[]) => Promise<void>;
   /** The repo's overlap policy (ignored globs). Absent → the defaults. */
@@ -594,16 +597,25 @@ export async function detectPrOverlaps(
   // file rule (an edge). A pair already joined by an edge is left to that edge.
   const cleanPairs = new Set<string>();
   const mineSig = significantFiles(selfFiles, policy.ignore);
+  // ONE budget for the whole loop (not per peer): this runs under the repo-wide overlap lock, so N
+  // slow peers must not hold it for N × the timeout. Out of budget → remaining pairs keep the file rule.
+  const mergeTreeBudget = io.mergeTreeBudgetMs ?? Math.max(deadlineMs, MERGE_TREE_TIMEOUT_MS);
+  const mergeTreeDeadlineAt = Date.now() + mergeTreeBudget;
   for (const o of peers) {
     const theirs = filesByPr.get(o.prKey);
     if (!theirs || !io.mergesCleanly) continue;
     if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
     const shared = significantFiles(theirs, policy.ignore).filter((f) => mineSig.includes(f));
     if (shared.length === 0) continue;
+    const remaining = mergeTreeDeadlineAt - Date.now();
+    if (remaining <= 0) {
+      console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);
+      continue;
+    }
     try {
       const clean = await withOverlapDeadline(
         io.mergesCleanly(self.repo, self.number, o.number, token),
-        Math.max(deadlineMs, MERGE_TREE_TIMEOUT_MS),
+        remaining,
         `${self.prKey}+${o.prKey} merge-tree`,
       );
       if (clean === true) cleanPairs.add(overlapPairKey(self.prKey, o.prKey));
