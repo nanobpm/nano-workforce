@@ -2553,6 +2553,10 @@ function agentQueueWaitLines(el: string, nodeId: string, descriptor: string, tas
   const starvedVar = nodeControlVar(el, "queueStarved", reservedTargets);
   const reasonVar = nodeControlVar(el, "queueReason", reservedTargets);
   const alert = queueEscalationTaskElement(el);
+  // An output-less userTask propagates EVERY completion variable (the generic form's `note`/`value`)
+  // into the enclosing scope, where an acknowledgement could satisfy a missing required agent emit of
+  // the same name (PR #1283 review). One explicit, node-unique output keeps the form answers task-local.
+  const ackedVar = nodeControlVar(el, "queueAcked", reservedTargets);
   const context = `=${feelStr(`Node ${nodeId} (${descriptor}) is still waiting for a worker: `)} + (if (is defined(${reasonVar}) and ${reasonVar} != null) then string(${reasonVar}) else "")`;
   return [
     `        <bpmn:intermediateCatchEvent id="${el}_qt" name="Queue-wait threshold">`,
@@ -2577,7 +2581,7 @@ function agentQueueWaitLines(el: string, nodeId: string, descriptor: string, tas
     `          <bpmn:outgoing>${el}_q2</bpmn:outgoing>`,
     `          <bpmn:outgoing>${el}_q3</bpmn:outgoing>`,
     "        </bpmn:exclusiveGateway>",
-    ...escalationTaskLines(alert, nodeId, [`${el}_q3`], `${el}_q4`, context, { displayName: `${taskName} — no worker capacity` }),
+    ...escalationTaskLines(alert, nodeId, [`${el}_q3`], `${el}_q4`, context, { displayName: `${taskName} — no worker capacity`, extraOutputs: [{ source: "=true", target: ackedVar }] }),
     `        <bpmn:endEvent id="${el}_qend"><bpmn:incoming>${el}_q2</bpmn:incoming><bpmn:incoming>${el}_q4</bpmn:incoming></bpmn:endEvent>`,
     `  ${flow(`${el}_wq`, `${el}_wfork`, `${el}_qt`)}`,
     `  ${flow(`${el}_q0`, `${el}_qt`, `${el}_qChk`)}`,
@@ -3284,6 +3288,9 @@ function escalationTaskLines(
      * reserves the REST so the generated resume-valid flag is grown collision-free against ALL of them,
      * never only the single resumed required emit (PR #876 review). */
     reservedTargets?: readonly string[];
+    /** Extra explicit outputs. Any output keeps the form's completion variables task-local, so an
+     * acknowledge-only alert passes one to stop its answers leaking into the node scope. */
+    extraOutputs?: readonly { source: string; target: string }[];
   },
 ): string[] {
   const resume = opts?.resume;
@@ -3340,7 +3347,7 @@ function escalationTaskLines(
   // node owing more than one required emit CANNOT be resumed from it. Copying the one `value` into every
   // emit-source var would release duplicate/garbage facts downstream; instead we FAIL CLOSED — bind
   // nothing and hard-set the validity flag to `false`, so the validation gate always re-parks.
-  const outputs: string[] = [];
+  const outputs: string[] = (opts?.extraOutputs ?? []).map((o) => `            <zeebe:output ${attr("source", o.source)} target="${o.target}" />`);
   // The resume-valid flag shares this escalation's flat engine scope with EVERY declared emit's source
   // var — not only the single resumed required emit — so it is grown collision-free against ALL of them
   // (shared with the reset via {@link escalationResumeFlagVar}). See that helper for the collision class.

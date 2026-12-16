@@ -122,3 +122,18 @@ test("watchedJobAttempt distinguishes found (with lease), confirmed absent, and 
 test("the live delivery prompt is fetched for a queue-alert twin", () => {
   assertEquals(needsLiveDeliveryPrompt({}, "delivery-human-task__n0__esc__queue"), true);
 });
+
+test("the queue alert keeps its form answers task-local: an explicit output mapping stops an ack `note`/`value` leaking into agent results", async () => {
+  const compiled = await compileDeliveryGraph({
+    name: "g",
+    nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "p" }, emits: [{ name: "note", type: "string" }] }],
+    edges: [],
+  });
+  if (!compiled.ok) throw new Error(JSON.stringify(compiled));
+  const xml = compiled.semanticBpmn;
+  const start = xml.indexOf('__esc__queue" name=');
+  const task = xml.slice(start, xml.indexOf("</bpmn:userTask>", start));
+  // Zeebe keeps completion variables task-local only when the task declares at least one output.
+  assertEquals(/<zeebe:output /.test(task), true, task);
+  for (const leaked of ["note", "value"]) assertEquals(new RegExp(`target="${leaked}"`).test(task), false, leaked);
+});
