@@ -100,3 +100,8 @@ test("a multi-level prerequisite chain grants its deepest prerequisite under eve
     a.length <= 1 ? [a] : a.flatMap((e, i) => perms([...a.slice(0, i), ...a.slice(i + 1)]).map((p) => [e, ...p]));
   for (const p of perms(xs)) assert.deepEqual(planGrants(p), ["z"]);
 });
+test("a held dependent anchors its queued prerequisite ahead of an unrelated queued exclusive (either mode)", () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    assert.deepEqual(planGrants([h("x", "exclusive", "1"), q("y", "exclusive", "2"), q("d", mode, "3", ["x"])]), ["d"]);
+  }
+});

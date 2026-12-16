@@ -59,6 +59,10 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
     for (const p of prereqsOf.get(e.runKey) ?? []) visit(p);
     queued.push(e);
   };
+  // A HELD dependent is the earliest anchor of all: its queued prerequisites go before every queued
+  // entry, or an unrelated exclusive queued behind the held run would deadlock against them.
+  const heldByFifo = entries.filter((e) => e.state === "held").sort(fifo);
+  for (const h of heldByFifo) for (const p of prereqsOf.get(h.runKey) ?? []) visit(p);
   for (const e of byFifo) visit(e);
   // Exclusive runs with a prerequisite still queued must wait for it (it is granted first).
   const pendingPrereqFor = new Set(queued.flatMap((e) => e.dependents ?? []));
