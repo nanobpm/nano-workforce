@@ -59,6 +59,13 @@ function prKey(repo: string, number: number): string {
   return `${repo}#${number}`;
 }
 
+/** The promotion-authorising outcome vars, cleared to null by every task that hands off to the
+ *  `synthesize` agent (pr.conformance-record, pr.conformance-ack). The conformance agent's own
+ *  `status: "filed"` (and any `pr`/`branch`) lives in the same process scope, so without this a
+ *  synthesis round that completes with commits but no result vars would inherit it and open a
+ *  ready promotion PR for partial work. Only synthesis's OWN `filed` may authorise promotion. */
+export const CLEARED_RETRO_OUTCOME = { status: null, pr: null, branch: null, "io.nanobpm.agentResult": null } as const;
+
 /** The deterministic promotion branch the harness cuts for a retro run (seeded via the canonical
  *  repository envelope so the supervisor pushes it after the round). One per epic plan key. */
 export function retroBranchCreate(planKey: string): string {
