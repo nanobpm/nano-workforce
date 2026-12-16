@@ -1363,6 +1363,45 @@ components:
           description: The root process instance of the call hierarchy the job runs in (#948) — equal to
             processInstanceKey for a top-level instance. Lets the cockpit's process focus follow a job running
             in a callActivity child. Resolved from the engine after the link; advisory.
+    CapacityPoint:
+      type: object
+      description: One hour of the capacity series.
+      required: [t, queued, maxQueued, oldestQueuedAgeS, idleSlots, busySlots, utilisationPct, idleWhileQueuedMinutes, waitP50S, waitP90S]
+      properties:
+        t: { type: string, description: Hour start (ISO-8601). }
+        queued: { type: number, description: Time-weighted average queued jobs. }
+        maxQueued: { type: integer }
+        oldestQueuedAgeS: { type: integer }
+        idleSlots: { type: number, description: Time-weighted average idle slots. }
+        busySlots: { type: number }
+        utilisationPct: { type: [number, "null"] }
+        idleWhileQueuedMinutes: { type: number }
+        waitP50S: { type: [integer, "null"] }
+        waitP90S: { type: [integer, "null"] }
+    CapacityTiles:
+      type: object
+      required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, waitP90S, deepestQueue]
+      properties:
+        pctTimeIdle: { type: [number, "null"] }
+        pctTimeQueued: { type: [number, "null"] }
+        pctTimeIdleWhileQueued: { type: [number, "null"] }
+        waitP90S: { type: [integer, "null"] }
+        deepestQueue: { type: integer }
+    CapacitySummary:
+      type: object
+      description: Worker capacity and queue depth for a range (issue 1262).
+      required: [since, from, to, jobType, host, source, jobTypes, hosts, tiles, series]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        jobType: { type: [string, "null"] }
+        host: { type: [string, "null"] }
+        source: { type: string, enum: [raw, hourly] }
+        jobTypes: { type: array, items: { type: string } }
+        hosts: { type: array, items: { type: string } }
+        tiles: { $ref: "#/components/schemas/CapacityTiles" }
+        series: { type: array, items: { $ref: "#/components/schemas/CapacityPoint" } }
     AgenticSupplyReport:
       type: object
       description: The SUPPLY-ONLY visibility report — the live worker list grouped by leaf. No demand-side
@@ -6165,6 +6204,54 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AgenticSupplyReport"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /capacity:
+    get:
+      operationId: getCapacitySummary
+      x-cli:
+        command: [capacity]
+      summary: Worker capacity and queue depth over a range (issue 1262) — summary tiles (percent of time with idle capacity, with queued work, and both; p90 queue wait; deepest queue) plus an hourly series. 24h reads raw samples; 7d/30d/90d read the hourly rollup.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: jobType
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Only this agent job type (e.g. senior:feature)."
+        - name: host
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Slot figures for this worker host only."
+      responses:
+        "200":
+          description: The capacity summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CapacitySummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
