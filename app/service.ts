@@ -1369,7 +1369,13 @@ async function submitPrCritical(
             // mid-flight. Re-read and retry rather than skipping the hold.
             continue;
           } else {
-            settled = true; // terminal owner: nothing live to narrow
+            // Terminal (or unfound) owner. The finalize handoff can complete between the row read and
+            // the engine lookup (PR #1314 review): the captured convergence instance reads COMPLETED
+            // while the row already belongs to a live merge loop with `merge_requested = 1`. Re-read
+            // and retry while ownership moved; only an unchanged owner is genuinely settled.
+            const now = await table.get(parsed.prKey);
+            if (now != null && (now.process_key !== loopKey || now.converged_at != null)) continue;
+            settled = true; // terminal owner, ownership unchanged: nothing live to narrow
             break;
           }
         } else if (mergeIntent) {
@@ -3943,8 +3949,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   // outstanding `enqueue-posted` entry — Mergify can still land it. Withdraw that queue entry for
   // every held row regardless of workflow status; only the ENGINE wake-up (the `queued` loop below)
   // is gated on an open subscription, never the withdrawal itself.
+  const heldWithdrawalPending = new Set<string>(); // attempted above, not yet removed: no 2nd try this pass
   for (const pr of await prs(data).find({ merge_requested: 0 })) {
-    if (pr.status === "queued" || pr.status === "merged") continue;
+    // `queued` rows are INCLUDED (PR #1314 review): the queued pass below gates its withdrawal on a
+    // successful `fetchPrState`, so a failing/null state read there must not leave an outstanding
+    // landing request un-cancelled. This pass needs no PR-state read; the queued pass then only
+    // advances the workflow once removal is recorded.
+    if (pr.status === "merged") continue;
     const { repo, number, pr_key: prKey } = pr;
     try {
       const outstanding = await hasOutstandingQueueEntry(data, prKey);
@@ -3961,6 +3972,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       });
       if (eviction.kind !== "removed") {
         console.log(`[poller] held ${pr.status} PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
+        heldWithdrawalPending.add(prKey);
         continue;
       }
       await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
@@ -3971,6 +3983,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   }
   for (const pr of await prs(data).find({ status: "queued" })) {
     const { repo, number, pr_key: prKey } = pr;
+    if (heldWithdrawalPending.has(prKey)) continue; // withdrawal already attempted this pass; retry next
     try {
       const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
@@ -4075,7 +4088,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
         // of withdrawal, so the ledger entry stays outstanding and overlap barriers keep holding until
         // a liveness check reports it gone.
-        if (st.mergeQueueEntry === false) await recordDequeued(data, prKey, `evicted: ${reason}`, now());
+        // Queue membership `false` is NOT a withdrawal while GitHub AUTO-MERGE is still armed to enrol
+        // the PR later (PR #1314 review): clearing the ledger then would hide the armed request from a
+        // later `autoMerge=false` hold, which would skip cancellation and let the PR land. Record the
+        // dequeue only once auto-merge is confirmed disarmed; otherwise the entry stays outstanding.
+        if (st.mergeQueueEntry === false && (await cancelPendingAutoMerge(repo, number, token)) === true) {
+          await recordDequeued(data, prKey, `evicted: ${reason}`, now());
+        }
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,

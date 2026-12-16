@@ -1714,6 +1714,7 @@ interface MergeQueueMembershipResponse {
       pullRequest?: { mergeQueueEntry?: { id?: string } | null } | null;
     } | null;
   } | null;
+  errors?: unknown[] | null;
 }
 
 /** Remove a PR from its base branch's native GitHub merge queue (GraphQL `dequeuePullRequest`), e.g.
@@ -1890,6 +1891,9 @@ export async function fetchMergeQueueMembership(
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       payload = (await r.json()) as MergeQueueMembershipResponse;
     }
+    // ANY GraphQL error (even a partial one alongside readable data) makes absence unverifiable: a
+    // field-level failure nulls `mergeQueueEntry` exactly like a genuine removal (PR #1314 review).
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) return null;
     const repository = payload.data?.repository;
     if (!repository) return null; // unreadable / GraphQL error → indeterminate
     // No native merge queue on this base branch → an eviction is unobservable here (Mergify/plain).
@@ -1898,6 +1902,8 @@ export async function fetchMergeQueueMembership(
     // NOT an eviction — treat it as indeterminate so a transport hiccup can't thrash `arm-merge`.
     const pr = repository.pullRequest;
     if (pr == null) return null;
+    // An OMITTED `mergeQueueEntry` field is not a verified absence — only an explicit `null` is.
+    if (!Object.hasOwn(pr, "mergeQueueEntry")) return null;
     // Native queue exists and the PR is readable: enrolled iff it still carries a live queue entry.
     return pr.mergeQueueEntry != null;
   } catch {

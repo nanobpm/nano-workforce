@@ -1754,6 +1754,25 @@ test("a review-only adopter mid-finalize-handoff retries until the merge-stage h
   });
 });
 
+// PR #1314 review: the handoff can complete BETWEEN the row read and the engine lookup, so the captured
+// convergence instance reads COMPLETED while the row already belongs to a live merge loop. A terminal
+// owner must only settle when ownership is unchanged; otherwise re-read and apply the merge-stage hold.
+test("a terminal convergence owner after a completed handoff re-reads and applies the merge-stage hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    const oldKey = (await rows.get(pr.prKey)).process_key;
+    loop.engine.searchProcessInstances = async () => {
+      await rows.update(pr.prKey, { process_key: "PI-MERGE", converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: oldKey, state: "COMPLETED", processDefinitionId: "convergence-loop" }];
+    };
+    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied to the new merge-loop owner");
+  });
+});
+
 // Steward opt-in is monotonic too (issue #889 review): an opted-in caller adopting a live loop widens
 // the durable subject row to opted-in (the steward reads `auto_resolve_escalations` off the row, not a
 // process variable), and a non-opted-in retry must never downgrade an already-opted-in row. This is
