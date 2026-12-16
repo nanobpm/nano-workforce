@@ -37,26 +37,35 @@ test("every shipped skill has frontmatter whose name matches its directory", () 
 const SPEC = collectOperations(parseSpec(readFileSync(join(dirname(SKILLS), "openapi.yaml"), "utf8")));
 const COMMANDS = new Set(SPEC.filter((op) => op.cli && op.cli.exclude !== true).map((op) => op.cli?.command.join(" ")));
 
+// Command paths are read only from code (inline `…` spans and fenced blocks), where the path ends
+// at the first non-word token (a flag, `<arg>`, `|`, `…`, or the end of the span). Each path must
+// then equal a generated command EXACTLY, so a typo beneath a real parent (`guide skilll`) fails.
+function codeText(md: string): string[] {
+  const fenced = [...md.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const rest = md.replace(/```[^\n]*\n[\s\S]*?```/g, "");
+  const inline = [...rest.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
+  return [...fenced.flatMap((b) => b.split("\n")), ...inline];
+}
+
 function nwfCommands(md: string): string[] {
-  return [...md.matchAll(/c8ctl nwf ((?:[a-z][a-z0-9-]*)(?: [a-z][a-z0-9-]*)*)/g)].map((m) => m[1]);
+  return codeText(md).flatMap((t) => [...t.matchAll(/c8ctl nwf ((?:[a-z][a-z0-9-]*)(?: [a-z][a-z0-9-]*)*)(?=$|[\s|;,)])/g)].map((m) => m[1]));
 }
 
 test("every c8ctl nwf command in the shipped skills maps to a spec operation", () => {
   for (const dir of ["nano-workforce", "nano-workforce-driver"]) {
     const found = nwfCommands(readFileSync(join(SKILLS, dir, "SKILL.md"), "utf8"));
     assert(found.length > 0, `${dir} names c8ctl nwf commands`);
-    for (const words of found) {
-      // The longest leading word run that is a known command (trailing prose words are not args).
-      const parts = words.split(" ");
-      const hit = parts.some((_, i) => COMMANDS.has(parts.slice(0, parts.length - i).join(" ")));
-      assert(hit, `${dir}: \`c8ctl nwf ${words}\` is not a generated command`);
-    }
+    for (const words of found) assert(COMMANDS.has(words), `${dir}: \`c8ctl nwf ${words}\` is not a generated command`);
   }
 });
 
-test("the drift guard rejects an unknown command", () => {
-  const parts = nwfCommands("run `c8ctl nwf frobnicate all`")[0].split(" ");
-  assert(!parts.some((_, i) => COMMANDS.has(parts.slice(0, parts.length - i).join(" "))));
+test("the drift guard rejects an unknown command, including a typo beneath a real parent", () => {
+  for (const bad of ["run `c8ctl nwf frobnicate all`", "`c8ctl nwf guide skilll --variant driver`", "```bash\nc8ctl nwf graph shw x\n```"]) {
+    const found = nwfCommands(bad);
+    assertEquals(found.length, 1, bad);
+    assert(!COMMANDS.has(found[0]), `accepted ${bad}`);
+  }
+  assertEquals(nwfCommands("`c8ctl nwf guide skill --variant driver --profile p`"), ["guide skill"]);
 });
 
 test("the driver skill keeps the structure that works", () => {

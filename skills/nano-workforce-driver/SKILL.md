@@ -48,8 +48,15 @@ engine profile (see `c8ctl help`), or open the instance's Tasks page.
 | Implement one issue (feature) | `c8ctl nwf start feature` | `owner/repo#N` (issue) |
 | Converge an existing PR | `c8ctl nwf start pr` | `owner/repo#N` (PR) |
 | Epic: plan, fan out, converge | `c8ctl nwf start epic` | `owner/repo#N` (issue) |
-| Several issues in order | `c8ctl nwf sequence` / `c8ctl nwf start epic-set` | issue keys |
-| Staged delivery graph | `c8ctl nwf graph compile`, then `c8ctl nwf graph preview` | graph digest |
+| Several issues, one after another | `c8ctl nwf sequence` (stages a graph; you dispatch it) | issue keys |
+| Several epics at once | `c8ctl nwf start epic-set` (starts every root now) | issue keys |
+| Staged delivery graph | `c8ctl nwf graph compile`, then `c8ctl nwf graph show` | graph digest |
+
+These two are not interchangeable. `c8ctl nwf sequence` stages a sequential delivery graph:
+nothing runs until the operator dispatches it, and each issue waits for the previous one to
+merge. `c8ctl nwf start epic-set` starts every root epic immediately; an epic without `deps`
+runs in parallel with the others. Use `epic-set` only for epics that may run together, and
+give `deps` for any that must wait.
 
 Useful flags (check `--help` for the exact names on each command):
 
@@ -61,8 +68,9 @@ Useful flags (check `--help` for the exact names on each command):
 
 Submissions are idempotent on the `owner/repo#N` key while the run is active: submitting
 the same key again does not start a second run. A delivery graph is staged, never started:
-dispatching it (`c8ctl nwf graph dispatch`) is the operator's call, after they have seen the
-preview. List staged graphs with `c8ctl nwf graph staged`.
+dispatching it (`c8ctl nwf graph dispatch`) is the operator's call, after they have inspected the
+staged graph with `c8ctl nwf graph show`. (`c8ctl nwf graph preview` renders a serialized
+graph you pass in, not a staged digest.) List staged graphs with `c8ctl nwf graph staged`.
 
 ## 4. Answer escalations
 
@@ -92,8 +100,12 @@ restarting the work. To retry it:
 
 - **Change settings in place.** To change a running run (for example `autoMerge` on a
   feature before its PR handoff), set the run's engine variables on the engine profile
-  rather than cancel and resubmit. Read them first. The live guide's lifecycle section lists
-  which variables are safe to change and when.
+  rather than cancel and resubmit. Read them first, and check the result afterwards: a
+  successful write alone does not prove the setting took effect. Not every setting is an
+  engine variable. An active PR convergence loop no longer reads `autoMerge`; set
+  `convergeOnly` on the loop instance instead. `autoResolveEscalations` is durable app
+  state: the escalation steward reads `auto_resolve_escalations` from the run's app row, so
+  changing an engine variable does nothing. Use the app route the live guide documents.
 - **Read one run:** `c8ctl nwf show` (by key) gives its status and process instance keys.
   `c8ctl nwf wait` blocks until a run reaches a state.
 - **History and lineage:** `c8ctl nwf prs history` and `c8ctl nwf lineage`.

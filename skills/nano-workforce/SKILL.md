@@ -30,6 +30,18 @@ needs (Basic or OIDC). Ask the user for the credentials if no profile fits. Let 
 secrets into `c8ctl add profile` themselves; don't echo them back. See
 `c8ctl add profile --help`.
 
+**Shared-secret instances.** If the instance sets `NANO_PR_WEBHOOK_SECRET`, every nwf call
+(reads too, including `version` and `guide skill`) must also send it as an `x-hook-secret`
+header; Basic or OIDC auth alone gets a `401`. Only use the c8ctl path if your c8ctl can send
+that header for the extension (check `c8ctl extension add --help`). Otherwise connect over
+MCP instead, at `__MCP_URL__`, with the header in the server entry:
+
+```json
+{ "type": "http", "url": "__MCP_URL__", "headers": { "x-hook-secret": "$NANO_PR_WEBHOOK_SECRET" } }
+```
+
+Ask the user for the secret; never print it.
+
 **Don't assume nwf shares the engine profile's host.** Check where nwf is served:
 
 - **Under the engine's console** (the API base contains `/console/app-view/<App>/app/api`):
