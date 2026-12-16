@@ -105,8 +105,13 @@ export interface StagedDispatchResult {
  * The ONE operator dispatch flow for a staged proposal, keyed by `body.digest` (issue #1061 — shared
  * by `dispatchDeliveryGraph` and the one-call `compileAndDispatchDeliveryGraph`, so the two doors can
  * never drift). Validates the dispatch fields, loads the live staged proposal, and launches it.
+ *
+ * `expectedGraphJson` (optional) pins the LOSSLESS graph identity the caller just staged: the digest is
+ * computed over the REDACTED semantic BPMN, so a concurrent re-stage of a credential-/payload-different
+ * graph can overwrite the same digest row between the caller's stage and this load. When supplied, a
+ * loaded proposal whose raw graph JSON differs is refused (409) BEFORE anything launches (#1061 review).
  */
-export async function dispatchStagedProposal(app: DispatchApp, body: unknown): Promise<StagedDispatchResult> {
+export async function dispatchStagedProposal(app: DispatchApp, body: unknown, expectedGraphJson?: string): Promise<StagedDispatchResult> {
   const digest = body && typeof body === "object" && "digest" in body && typeof body.digest === "string" ? body.digest.trim() : "";
   if (digest === "") {
     app.log.warn("dispatch-delivery-graph rejected: missing digest");
@@ -198,6 +203,16 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown): P
     };
   }
   const repoless = repolessRaw === true;
+  // `repository` and `baseBranch` are a PAIR (the `DeliveryGraphDispatchWithRepository` variant requires
+  // both): one without the other would launch agent work without the operator's intended base branch (or
+  // repo). Reject an incomplete pair here so every door sharing this flow enforces it, edge or not.
+  if ((repository === undefined) !== (baseBranch === undefined)) {
+    app.log.warn("dispatch-delivery-graph rejected: incomplete repository/baseBranch pair");
+    return {
+      status: 400,
+      body: { ok: false, error: "`repository` and `baseBranch` must be supplied together — pass both, or neither" },
+    };
+  }
   if (repoless && (repository !== undefined || baseBranch !== undefined)) {
     app.log.warn("dispatch-delivery-graph rejected: repoless with repository/baseBranch");
     return {
@@ -214,6 +229,17 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown): P
     return {
       status: 400,
       body: { ok: false, error: `no staged proposal for digest ${digest} — it may have been dispatched, superseded, or aged out; recompile to re-stage it` },
+    };
+  }
+
+  if (expectedGraphJson !== undefined && proposal.graph !== expectedGraphJson) {
+    app.log.warn("dispatch-delivery-graph refused: staged graph replaced before dispatch", { digest });
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: `staged proposal ${digest} was replaced by a different graph (same digest) before dispatch; NOT launched — retry the call`,
+      },
     };
   }
 

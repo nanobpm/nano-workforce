@@ -3796,9 +3796,13 @@ components:
       description: >-
         The dispatch half of a compile-and-dispatch request (issue #1061) — `dispatchDeliveryGraph`'s
         fields without `digest`. `repoless: true` is mutually exclusive with `repository`/`baseBranch`
-        (enforced by the shared dispatch flow, a 400). Omit entirely for a fully node-provisioned graph.
+        (enforced by the shared dispatch flow, a 400), and `repository` + `baseBranch` must be supplied
+        together. Omit entirely for a fully node-provisioned graph.
       type: object
       additionalProperties: false
+      dependentRequired:
+        repository: [baseBranch]
+        baseBranch: [repository]
       properties:
         idempotencyKey:
           type: string

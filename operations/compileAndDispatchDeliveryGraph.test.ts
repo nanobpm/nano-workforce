@@ -10,7 +10,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import type { AppApi } from "@nanobpm/urban";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
+import { noopLog } from "../test/log.ts";
+import { dispatchStagedProposal } from "./dispatchDeliveryGraph.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 
@@ -86,5 +90,33 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
     assert.equal(res.body.dispatch?.ok, false);
     assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
     assert.equal((await deliveryGraphProposals(app.db).get(res.body.compile.digest ?? ""))?.status, "staged");
+  });
+
+  for (const partial of [{ repository: "o/r" }, { baseBranch: "main" }]) {
+    test(`an incomplete repository/baseBranch pair (${Object.keys(partial)[0]} only) is a 400 and launches nothing`, async () => {
+      const app = await boot();
+      assert.ok(app.api);
+      const res = await app.api.call<Result>("compileAndDispatchDeliveryGraph", { body: { graph: HUMAN_ONLY, dispatch: partial } });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.dispatched, false);
+      assert.match(res.body.dispatch?.error ?? "", /together/);
+      assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
+    });
+  }
+
+  test("a same-digest re-stage of a DIFFERENT graph between stage and dispatch is refused (409) before launch", async () => {
+    const app = await boot();
+    // Interleaving, deterministically: the caller staged graph A; a concurrent stage then replaced the
+    // digest row with B (here: same logical graph, different raw JSON). Dispatch pinned to A must refuse.
+    const a = JSON.stringify(HUMAN_ONLY);
+    const reordered = { nodes: HUMAN_ONLY.nodes, name: HUMAN_ONLY.name };
+    const staged = await compileAndStageDeliveryGraph(app.db, reordered, JSON.stringify(reordered), "http://localhost");
+    assert.ok(staged.ok);
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const res = await dispatchStagedProposal(edge, { digest: staged.digest, repoless: true }, a);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.ok, false);
+    assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
+    assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
   });
 });

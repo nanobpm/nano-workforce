@@ -13,12 +13,13 @@ import { dispatchStagedProposal } from "./dispatchDeliveryGraph.ts";
 
 export default defineOperation("compileAndDispatchDeliveryGraph", async ({ body, req }, app) => {
   const graph = body?.graph;
-  const staged = await compileAndStageDeliveryGraph(app.data, graph, JSON.stringify(graph), resolvePublicOrigin(req));
+  const graphJson = JSON.stringify(graph);
+  const staged = await compileAndStageDeliveryGraph(app.data, graph, graphJson, resolvePublicOrigin(req));
   if (!staged.ok) {
     app.log.warn("compile-and-dispatch-delivery-graph rejected: compile not ready", { errors: staged.body.errors.length });
     return { status: 400, body: { dispatched: false, compile: staged.body } };
   }
-  const dispatch = await dispatchStagedProposal(app, { ...(body?.dispatch ?? {}), digest: staged.digest });
+  const dispatch = await dispatchStagedProposal(app, { ...(body?.dispatch ?? {}), digest: staged.digest }, graphJson);
   app.log.info("compile-and-dispatch-delivery-graph", { digest: staged.digest, status: dispatch.status });
   return { status: dispatch.status, body: { dispatched: dispatch.status === 202, compile: staged.body, dispatch: dispatch.body } };
 });
