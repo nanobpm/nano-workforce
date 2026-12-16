@@ -445,12 +445,12 @@ export const HUMAN_CONFIG_VARS = [
   "emitLabel",
 ] as const;
 
-/** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
- * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
- * kinds. */
 /** The `<el>_prr` reconcile task's node-local inputs (issue #1201; seeded by `prReconcileLines`). */
 export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode"] as const;
 
+/** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
+ * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
+ * kinds. */
 export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent"] as const;
 
 /** The RESERVED variable names an emitted-fact name must not collide with, **kind-aware** (issue #863
