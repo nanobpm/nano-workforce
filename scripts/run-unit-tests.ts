@@ -42,7 +42,6 @@ const VALUE_FLAGS = new Set([
   "--test-reporter-destination",
   "--test-concurrency",
   "--test-timeout",
-  "--test-shard",
   "--import",
   "--require",
   "--conditions",
@@ -56,6 +55,10 @@ export function splitArgs(argv: readonly string[]): { flags: string[]; files: st
     const a = argv[i];
     if (a === undefined) continue;
     if (a.startsWith("--")) {
+      // Sharding is meaningless per single-file child (shard 2/2 of one file runs nothing yet passes).
+      if (a === "--test-shard" || a.startsWith("--test-shard=")) {
+        throw new Error("--test-shard is not supported by the per-file runner; shard the file list instead");
+      }
       flags.push(a);
       const next = argv[i + 1];
       if (!a.includes("=") && VALUE_FLAGS.has(a) && next !== undefined) {

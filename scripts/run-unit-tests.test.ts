@@ -82,3 +82,8 @@ test("runFile forwards a name pattern to the node --test child", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("splitArgs: --test-shard is rejected (per-file children would silently run nothing)", () => {
+  assert.throws(() => splitArgs(["--test-shard=2/2"]), /--test-shard/);
+  assert.throws(() => splitArgs(["--test-shard", "2/2"]), /--test-shard/);
+});
