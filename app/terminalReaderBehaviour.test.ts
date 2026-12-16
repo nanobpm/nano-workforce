@@ -93,6 +93,8 @@ function memData(stores: Stores) {
               stores.pr_dependencies?.rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
               return { changed: 1 };
             }
+            // submitPr fences lock reconciliation across a reopen (PR #1331); these fakes hold no lock rows.
+            if (/^UPDATE "repo_locks" SET "rev"/.test(sql)) return { changed: 0 };
             throw new Error(`unexpected tx exec sql: ${sql}`);
           },
         }),

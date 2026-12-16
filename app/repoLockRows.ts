@@ -91,3 +91,35 @@ export async function releaseRepoLocksOf(data: DataLayer, keys: string | null | 
   if (ids.length === 0) return;
   await data.open().tx((q) => q.exec(`DELETE FROM "repo_locks" WHERE "run_key" IN (${ids.map(() => "?").join(",")})`, ids));
 }
+
+// In-process reconciliation fence (PR #1331 review). A reopen moves a run's identity through several
+// writes (owner reset → lock rebind → false-landing retraction); between them the read model can still
+// report the run `ended` (terminal row, or a `merged` audit not yet retracted). A fenced key is never
+// released or granted against by the reconciler, and entering the fence bumps the incarnation of every
+// row under the keys, so a release planned from an observation taken BEFORE the fence fails its CAS.
+const fenced = new Map<string, number>();
+
+/** Is `runKey` inside a {@link withLockFence} right now? */
+export function isLockFenced(runKey: string): boolean {
+  return (fenced.get(runKey) ?? 0) > 0;
+}
+
+/** Run `fn` with `keys` fenced from lock reconciliation (see {@link isLockFenced}). */
+export async function withLockFence<T>(data: DataLayer, keys: readonly (string | null | undefined)[], fn: () => Promise<T>): Promise<T> {
+  const ids = [...new Set(keys.filter((k): k is string => !!k))];
+  for (const k of ids) fenced.set(k, (fenced.get(k) ?? 0) + 1);
+  try {
+    if (ids.length > 0) {
+      await data
+        .open()
+        .tx((q) => q.exec(`UPDATE "repo_locks" SET "rev" = COALESCE("rev", 0) + 1 WHERE "run_key" IN (${ids.map(() => "?").join(",")})`, ids));
+    }
+    return await fn();
+  } finally {
+    for (const k of ids) {
+      const n = (fenced.get(k) ?? 1) - 1;
+      if (n <= 0) fenced.delete(k);
+      else fenced.set(k, n);
+    }
+  }
+}

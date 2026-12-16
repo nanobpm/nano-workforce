@@ -153,7 +153,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { pollRepoLocks, rebindRepoLocks } from "./repoLockReconciler.ts";
+import { pollRepoLocks, rebindRepoLocks, withLockFence } from "./repoLockReconciler.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1576,163 +1576,167 @@ async function submitPrCritical(
         custom_instructions_text: existing.custom_instructions_text ?? null,
       }
     : null;
-  try {
-    if (existing) {
-      // ATOMIC REOPEN (Copilot review of #819): reset the row to the fresh run's shape AND publish the
-      // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
-      // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
-      // accepted as the current owner of a row that already belongs to the fresh run.
-      await table.update(parsed.prKey, {
-        status: "converging",
-        current_round: 1,
-        url: parsed.url,
-        // Coalesce to the key so `pull_requests.title` stays non-blank for the title-led grids
-        // (issue #248): a fresh fetch wins, else the prior title, else the `owner/repo#N` key.
-        // A blank/whitespace title counts as missing (matches the 036 backfill), so an empty
-        // external title never lands as an unlabeled row.
-        title: coalesceTitle(title, existing.title, parsed.prKey),
-        waiting_since: null,
-        last_review_id: null,
-        last_nudge_at: null,
-        // Clear the no-progress head baseline: it is scoped to the PRIOR convergence run, and a fresh
-        // run at round 1 must compare its first addressed round against a clean slate. Leaving a stale
-        // `last_round_head` lets a resubmission whose branch changed read `currentHead !== previousHead`
-        // on its first husked round, mis-route it as progress, and bypass the bounded husk retry (#786).
-        last_round_head: null,
-        // Clear the attempt watermark too: it is scoped to the prior convergence run's `review-round`
-        // instances (Copilot #789). A fresh run mints new, higher-keyed instances so a carried-over
-        // watermark would still be below them, but clearing keeps the per-run husk-correlation state
-        // unambiguous and self-contained.
-        last_progress_agent_watermark: null,
-        // Clear the at-least-once REPLAY stamp too (Copilot PR #789). The idempotency guard replays a
-        // recorded outcome whenever a redelivered job key matches this row; if the stamp survived a
-        // re-open, an OLD `pr.progress-check` delivery redelivered after the NEW convergence instance
-        // starts would still match its job key here and replay a stale escalation/progress effect into
-        // the fresh run. Clearing it makes the new run treat any such straggler as an unknown key (a
-        // normal, freshly-computed decision) rather than replaying the prior run's outcome.
-        last_progress_job_key: null,
-        last_progress_result: null,
-        // Clear the run-scoped churn-reset watermark (issue #870): it names a round number in the
-        // PRIOR convergence run's numbering. A fresh run restarts at round 1, so a carried-over
-        // watermark could drop the new run's early rounds from the churn window (or, after the new
-        // run passes that number, silently expire). Reset it so the new run's churn clock starts clean.
-        churn_escalated_round: null,
-        // Run-scoped termination provenance (issue #943): a prior run's cancel reason must not mask a
-        // later orphaning of THIS run in `/status`.
-        termination_reason: null,
-        termination_process_key: null,
-        // The operator Dismiss is run-scoped too (PR #944 review): a dismissal of the PRIOR run must not
-        // count as acknowledging a later unexplained termination of THIS run.
-        acknowledged_at: null,
-        outcome: null,
-        converged_at: null,
-        merged_at: null,
-        abandon_token: abandonToken,
-        root_request_key: effectiveRoot,
-        // Record the opt-in on the row (the durable source the steward's eligibility reads) so a
-        // fresh run's flag is authoritative even across a reopen (issue #889).
-        auto_resolve_escalations: autoResolveEscalations ? 1 : 0,
-        // Merge-policy projection (issue #947): run-scoped like every other field in this reset —
-        // the fresh run's intent wins, and the approval state mirrors the fresh loop's `humanApproval` seed.
-        merge_requested: mergeIntent ? 1 : 0,
-        merge_human_approval: gated ? 1 : 0,
-        // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
-        // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
-        // keep the stamp the run was submitted with (else `/run` reports approval as disabled).
-        human_approval_submitted: handingBack ? (existing?.human_approval_submitted ?? null) : humanApproval ? 1 : 0,
-        // The run's round budget (issue #1088): run-scoped, the fresh run's (clamped) budget wins.
-        max_rounds: clampRounds(maxRounds, MAX_ROUNDS),
-        // Operator-steering projection (issue #956): run-scoped too — the fresh run's steering wins.
-        custom_instructions: instructions != null ? 1 : 0,
-        custom_instructions_text: instructions,
-        // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
-        // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
-        process_key: processKey,
-        updated_at: ts,
-      });
-      reopened = true;
-      // Issue #1319: keep the replaced run's lock row resolvable — rebind it from the old process key
-      // to the stable PR key. Ordered AFTER the reopen write: a poll between the two then sees the lock
-      // still under the OLD process key, which no row resolves any more (`unknown` → never released),
-      // whereas rebinding first exposed a PR-keyed lock while the PR row was still terminal (released).
-      // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
-      if (prior?.process_key) {
-        await rebindRepoLocks(data, String(prior.process_key), parsed.prKey);
-        rebound = true;
+  // Fence lock reconciliation across the whole reopen (owner reset → rebind → false-landing repair, or
+  // the rollback): the read model reports the run terminal until all of it lands (PR #1331 review).
+  await withLockFence(data, existing ? [parsed.prKey, prior?.process_key == null ? null : String(prior.process_key)] : [], async () => {
+    try {
+      if (existing) {
+        // ATOMIC REOPEN (Copilot review of #819): reset the row to the fresh run's shape AND publish the
+        // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
+        // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
+        // accepted as the current owner of a row that already belongs to the fresh run.
+        await table.update(parsed.prKey, {
+          status: "converging",
+          current_round: 1,
+          url: parsed.url,
+          // Coalesce to the key so `pull_requests.title` stays non-blank for the title-led grids
+          // (issue #248): a fresh fetch wins, else the prior title, else the `owner/repo#N` key.
+          // A blank/whitespace title counts as missing (matches the 036 backfill), so an empty
+          // external title never lands as an unlabeled row.
+          title: coalesceTitle(title, existing.title, parsed.prKey),
+          waiting_since: null,
+          last_review_id: null,
+          last_nudge_at: null,
+          // Clear the no-progress head baseline: it is scoped to the PRIOR convergence run, and a fresh
+          // run at round 1 must compare its first addressed round against a clean slate. Leaving a stale
+          // `last_round_head` lets a resubmission whose branch changed read `currentHead !== previousHead`
+          // on its first husked round, mis-route it as progress, and bypass the bounded husk retry (#786).
+          last_round_head: null,
+          // Clear the attempt watermark too: it is scoped to the prior convergence run's `review-round`
+          // instances (Copilot #789). A fresh run mints new, higher-keyed instances so a carried-over
+          // watermark would still be below them, but clearing keeps the per-run husk-correlation state
+          // unambiguous and self-contained.
+          last_progress_agent_watermark: null,
+          // Clear the at-least-once REPLAY stamp too (Copilot PR #789). The idempotency guard replays a
+          // recorded outcome whenever a redelivered job key matches this row; if the stamp survived a
+          // re-open, an OLD `pr.progress-check` delivery redelivered after the NEW convergence instance
+          // starts would still match its job key here and replay a stale escalation/progress effect into
+          // the fresh run. Clearing it makes the new run treat any such straggler as an unknown key (a
+          // normal, freshly-computed decision) rather than replaying the prior run's outcome.
+          last_progress_job_key: null,
+          last_progress_result: null,
+          // Clear the run-scoped churn-reset watermark (issue #870): it names a round number in the
+          // PRIOR convergence run's numbering. A fresh run restarts at round 1, so a carried-over
+          // watermark could drop the new run's early rounds from the churn window (or, after the new
+          // run passes that number, silently expire). Reset it so the new run's churn clock starts clean.
+          churn_escalated_round: null,
+          // Run-scoped termination provenance (issue #943): a prior run's cancel reason must not mask a
+          // later orphaning of THIS run in `/status`.
+          termination_reason: null,
+          termination_process_key: null,
+          // The operator Dismiss is run-scoped too (PR #944 review): a dismissal of the PRIOR run must not
+          // count as acknowledging a later unexplained termination of THIS run.
+          acknowledged_at: null,
+          outcome: null,
+          converged_at: null,
+          merged_at: null,
+          abandon_token: abandonToken,
+          root_request_key: effectiveRoot,
+          // Record the opt-in on the row (the durable source the steward's eligibility reads) so a
+          // fresh run's flag is authoritative even across a reopen (issue #889).
+          auto_resolve_escalations: autoResolveEscalations ? 1 : 0,
+          // Merge-policy projection (issue #947): run-scoped like every other field in this reset —
+          // the fresh run's intent wins, and the approval state mirrors the fresh loop's `humanApproval` seed.
+          merge_requested: mergeIntent ? 1 : 0,
+          merge_human_approval: gated ? 1 : 0,
+          // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
+          // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
+          // keep the stamp the run was submitted with (else `/run` reports approval as disabled).
+          human_approval_submitted: handingBack ? (existing?.human_approval_submitted ?? null) : humanApproval ? 1 : 0,
+          // The run's round budget (issue #1088): run-scoped, the fresh run's (clamped) budget wins.
+          max_rounds: clampRounds(maxRounds, MAX_ROUNDS),
+          // Operator-steering projection (issue #956): run-scoped too — the fresh run's steering wins.
+          custom_instructions: instructions != null ? 1 : 0,
+          custom_instructions_text: instructions,
+          // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
+          // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
+          process_key: processKey,
+          updated_at: ts,
+        });
+        reopened = true;
+        // Issue #1319: keep the replaced run's lock row resolvable — rebind it from the old process key
+        // to the stable PR key. Ordered AFTER the reopen write: a poll between the two then sees the lock
+        // still under the OLD process key, which no row resolves any more (`unknown` → never released),
+        // whereas rebinding first exposed a PR-keyed lock while the PR row was still terminal (released).
+        // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
+        if (prior?.process_key) {
+          await rebindRepoLocks(data, String(prior.process_key), parsed.prKey);
+          rebound = true;
+        }
+        // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
+        // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
+        // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
+        // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
+        // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
+        // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
+        // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
+        // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
+        // Any prior landing signal counts — a `merges` audit row, the prior row's `merged` status /
+        // `merged_at`, or a linked feature run still `merged` — so a feature-only false landing is repaired too.
+        // An unknown GitHub read leaves the signals in place for the poller's self-heal (it selects them).
+        const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
+        const landedFeature = await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey, status: "merged" });
+        const priorLanded = existing.status === "merged" || existing.merged_at != null;
+        const revision =
+          landedAudit.length > 0 || landedFeature.length > 0 || priorLanded ? await landedRevision(data, parsed.prKey) : undefined;
+        if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
+          await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
+        }
+      } else if (processKey != null) {
+        // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
+        // #704/#497); publish its `process_key` now that the instance exists.
+        await table.update(parsed.prKey, { process_key: processKey });
       }
-      // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
-      // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
-      // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
-      // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
-      // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
-      // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
-      // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
-      // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
-      // Any prior landing signal counts — a `merges` audit row, the prior row's `merged` status /
-      // `merged_at`, or a linked feature run still `merged` — so a feature-only false landing is repaired too.
-      // An unknown GitHub read leaves the signals in place for the poller's self-heal (it selects them).
-      const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
-      const landedFeature = await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey, status: "merged" });
-      const priorLanded = existing.status === "merged" || existing.merged_at != null;
-      const revision =
-        landedAudit.length > 0 || landedFeature.length > 0 || priorLanded ? await landedRevision(data, parsed.prKey) : undefined;
-      if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
-        await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
+      // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
+      // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
+      retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
+      // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
+      // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
+      // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
+      // rejected by the worker's staleness gate (its `processInstanceKey` no longer matches the advanced
+      // `process_key`), so it cannot reinsert a stale adjudication after the reset; and the worker reads
+      // `process_key` as late as possible so it observes this advance. The insert-if-absent record then
+      // re-learns the operator's new answer for the new run. The wipe is a SINGLE atomic `DELETE`
+      // (`resetAdjudications`), never a row-by-row loop, so a crash mid-reset cannot leave a partially
+      // cleared memory (Copilot review of #806).
+      if (existing) {
+        await resetAdjudications(data, parsed.prKey);
       }
-    } else if (processKey != null) {
-      // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
-      // #704/#497); publish its `process_key` now that the instance exists.
-      await table.update(parsed.prKey, { process_key: processKey });
-    }
-    // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
-    // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
-    retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
-    // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
-    // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
-    // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
-    // rejected by the worker's staleness gate (its `processInstanceKey` no longer matches the advanced
-    // `process_key`), so it cannot reinsert a stale adjudication after the reset; and the worker reads
-    // `process_key` as late as possible so it observes this advance. The insert-if-absent record then
-    // re-learns the operator's new answer for the new run. The wipe is a SINGLE atomic `DELETE`
-    // (`resetAdjudications`), never a row-by-row loop, so a crash mid-reset cannot leave a partially
-    // cleared memory (Copilot review of #806).
-    if (existing) {
-      await resetAdjudications(data, parsed.prKey);
-    }
-  } catch (err) {
-    // Restore the prior row (#941 review): the atomic reopen already advanced `process_key` to the
-    // instance we are about to cancel. Leaving that cancelled key on the row would make a dead run its
-    // "owner" — once tracking derives `abandoned`, a retried merge-loop hand-off would be fenced as
-    // stale (settled row) and the merge loop would end with no live convergence owner. Restoring the
-    // pre-reopen shape (owner key + status) keeps the retry the owning hand-off, and a public retry
-    // still sees the old terminal row as resubmittable.
-    if (reopened && prior) {
-      try {
-        await table.update(parsed.prKey, { ...prior, updated_at: now() });
-      } catch (restoreErr) {
-        console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
-      }
-      // The restored row carries the OLD process key again, so the lock must follow it back —
-      // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
-      if (rebound && prior?.process_key) {
+    } catch (err) {
+      // Restore the prior row (#941 review): the atomic reopen already advanced `process_key` to the
+      // instance we are about to cancel. Leaving that cancelled key on the row would make a dead run its
+      // "owner" — once tracking derives `abandoned`, a retried merge-loop hand-off would be fenced as
+      // stale (settled row) and the merge loop would end with no live convergence owner. Restoring the
+      // pre-reopen shape (owner key + status) keeps the retry the owning hand-off, and a public retry
+      // still sees the old terminal row as resubmittable.
+      if (reopened && prior) {
         try {
-          await rebindRepoLocks(data, parsed.prKey, String(prior.process_key));
-        } catch (rebindErr) {
-          console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
+          await table.update(parsed.prKey, { ...prior, updated_at: now() });
+        } catch (restoreErr) {
+          console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
+        }
+        // The restored row carries the OLD process key again, so the lock must follow it back —
+        // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
+        if (rebound && prior?.process_key) {
+          try {
+            await rebindRepoLocks(data, parsed.prKey, String(prior.process_key));
+          } catch (rebindErr) {
+            console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
+          }
         }
       }
-    }
-    if (processInstanceKey != null) {
-      try {
-        await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
-      } catch (cancelErr) {
-        // Best-effort: a failed rollback-cancel leaves the instance for the abandon/reconcile poller
-        // to reap, but must not mask the original error that the caller needs to see and retry on.
-        console.warn(`[submit] ${parsed.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+      if (processInstanceKey != null) {
+        try {
+          await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
+        } catch (cancelErr) {
+          // Best-effort: a failed rollback-cancel leaves the instance for the abandon/reconcile poller
+          // to reap, but must not mask the original error that the caller needs to see and retry on.
+          console.warn(`[submit] ${parsed.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+        }
       }
+      throw err;
     }
-    throw err;
-  }
+  });
   return { prKey: parsed.prKey, processKey, effective: deriveEffectiveSettings(seeded) };
 }
 

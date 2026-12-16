@@ -8,7 +8,11 @@ import { memDataFor } from "../test/worldDb.ts";
 import { startFeature } from "./feature.ts";
 import { submitPr } from "./service.ts";
 import { coalesceLockRows } from "./repoLockRows.ts";
-import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps } from "./repoLockReconciler.ts";
+import {
+  isLockFenced,
+  LOCK_GRANTED_MESSAGE,
+  legacyHolders,
+  rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, withLockFence } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
 
@@ -571,4 +575,33 @@ test("submitPr failing after the reopen rebinds the lock back to the old owner (
     await assert.rejects(submitPr(failing, engine, { repo: "o/r", number: 77, url: "https://github.com/o/r/pull/77", prKey: "o/r#77" }));
   });
   assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["p1", "held"]]);
+});
+
+test("lock fence: a PR-keyed hold observed `ended` before a reopen cannot be released inside the reopen gap", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#8", "merged");
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at,granted_at,notified_at) VALUES('o/r','o/r#8','exclusive','held','1','1','1')`).run();
+  const deps = repoLockDeps(data, fakeEngine().engine);
+  const [row] = await deps.locks();
+  // The reopen gap (owner reset done, rebind not yet): no row revision change from the rebind itself.
+  await withLockFence(data, ["o/r#8", "proc-8"], async () => {
+    assert.equal(await deps.release(row), false, "a pre-fence observation must fail its CAS");
+  });
+  assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["o/r#8:held"]);
+});
+
+test("lock fence: a still-`merged` tracking view inside the fence (audit not yet retracted) never releases", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#9", "merged", "p9");
+  db.prepare(`INSERT INTO merges(pr_key, outcome, at) VALUES('o/r#9','merged','1')`).run();
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at,granted_at,notified_at) VALUES('o/r','o/r#9','exclusive','held','1','1','1')`).run();
+  seedLock(db, "o/r", "o/r#10", "shared", "queued", "2");
+  seedPr(db, "o/r#10", "converging", "p10");
+  const deps = repoLockDeps(data, fakeEngine().engine);
+  assert.equal(await deps.liveness("o/r#9"), "ended", "precondition: the merge-aware view reports the run landed");
+  const r = await withLockFence(data, ["o/r#9"], () => reconcileRepoLocks(deps));
+  assert.deepEqual(r.released, []);
+  assert.deepEqual(r.granted, [], "no shared grant may overlap the fenced exclusive hold");
+  assert.deepEqual(locks(db).map((x) => `${x.run_key}:${x.state}`), ["o/r#10:queued", "o/r#9:held"]);
+  assert.equal(isLockFenced("o/r#9"), false, "the fence is released afterwards");
 });

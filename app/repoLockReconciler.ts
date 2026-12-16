@@ -17,13 +17,14 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 
-export { rebindRepoLocks, releaseRepoLocksOf } from "./repoLockRows.ts";
+export { isLockFenced, rebindRepoLocks, releaseRepoLocksOf, withLockFence } from "./repoLockRows.ts";
 
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
+import { isLockFenced } from "./repoLockRows.ts";
 import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 /** The message a waiting run's `wait-lock` catch correlates on (run key). */
@@ -65,6 +66,9 @@ export interface ReconcileDeps {
   publishGranted(runKey: string, repo: string): Promise<void>;
   /** Record that `lock-granted` was delivered for a held row. */
   markNotified(repo: string, runKey: string, at: string): Promise<void>;
+  /** Is `runKey` mid-reopen (a {@link withLockFence} is open)? Fenced rows are neither released nor
+   *  planned against this pass. Defaults to the in-process fence. */
+  fenced?: (runKey: string) => boolean;
   now?: () => string;
 }
 
@@ -106,7 +110,15 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   // to a fresh hold), so the observed rows no longer describe the repo. Planning grants from them could
   // grant a waiter alongside the surviving holder; skip the repo and let the next pass re-read it.
   const stale = new Set<string>();
+  const isFenced = deps.fenced ?? isLockFenced;
   for (const row of await deps.locks()) {
+    // A reopen is moving this run's identity: its read-model liveness is transiently terminal, so
+    // neither release it nor plan grants in its repo from this snapshot (PR #1331 review).
+    if (isFenced(row.runKey)) {
+      stale.add(row.repo);
+      live.push(row);
+      continue;
+    }
     // The delete is guarded on the observed row, so a hold rebound since it was read survives.
     if ((await deps.liveness(row.runKey)) === "ended") {
       if (await deps.release(row)) result.released.push({ repo: row.repo, runKey: row.runKey });
