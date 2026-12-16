@@ -1378,3 +1378,10 @@ test("redact: slash-bearing, letter-run and file-component credentials (PR #1273
   const p = "fixtures/zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a.json";
   assertEquals(redact(`missing ${p}`), `missing ${p}`);
 });
+
+test("redact: padded slash credentials masked; mixed-case UUIDs kept (PR #1273 review round 3)", () => {
+  const tok = "ZXCVBNMQ/abcdefghjklm01234567g==";
+  assert(!redact(`key ${tok} rejected`).includes("abcdefghjklm01234567g"), redact(`key ${tok} rejected`));
+  const uuid = "aB12cD34-eF56-4789-aBcD-eF0123456789";
+  assertEquals(redact(`id ${uuid} here`), `id ${uuid} here`);
+});
