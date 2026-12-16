@@ -68,6 +68,9 @@
           <nano:extend name="featureKey" type="string" optional="true" />
           <nano:extend name="subjectKey" type="string" optional="true" />
         </nano:shape>
+        <nano:shape id="RecordFeatureAbandonedIn" name="Record feature readiness abandoned — input">
+          <nano:extend name="featureKey" type="string" />
+        </nano:shape>
         <nano:shape id="ConvergeFeatureIn" name="Converge feature PR — input">
           <nano:extend name="featureKey" type="string" />
           <nano:extend name="prKey" type="string" optional="true" />
@@ -264,8 +267,18 @@
       <bpmn:outgoing>f_readiness_abandoned</bpmn:outgoing>
       <bpmn:errorEventDefinition id="eed_readiness_abandoned" errorRef="Error_readinessAbandoned" />
     </bpmn:boundaryEvent>
-    <bpmn:endEvent id="EndReadinessAbandoned" name="Abandoned (upstream never ready)">
+    <bpmn:serviceTask id="record-feature-abandoned" name="Record abandoned">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.record-feature-abandoned" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RecordFeatureAbandonedIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
       <bpmn:incoming>f_readiness_abandoned</bpmn:incoming>
+      <bpmn:outgoing>f_readiness_abandoned_recorded</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="EndReadinessAbandoned" name="Abandoned (upstream never ready)">
+      <bpmn:incoming>f_readiness_abandoned_recorded</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:serviceTask id="ensure-base-branch" name="Ensure base branch">
       <bpmn:extensionElements>
@@ -402,7 +415,8 @@
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=readinessProbes != null and count(readinessProbes) &gt; 0</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_readiness_skip" name="no gate" sourceRef="gw-readiness" targetRef="ensure-base-branch" />
-    <bpmn:sequenceFlow id="f_readiness_abandoned" name="abandoned" sourceRef="be_readiness_abandoned" targetRef="EndReadinessAbandoned" />
+    <bpmn:sequenceFlow id="f_readiness_abandoned" name="abandoned" sourceRef="be_readiness_abandoned" targetRef="record-feature-abandoned" />
+    <bpmn:sequenceFlow id="f_readiness_abandoned_recorded" sourceRef="record-feature-abandoned" targetRef="EndReadinessAbandoned" />
     <bpmn:sequenceFlow id="f_readiness_done" sourceRef="readiness-preflight" targetRef="ensure-base-branch" />
     <bpmn:sequenceFlow id="f_toPrecheck" sourceRef="ensure-base-branch" targetRef="delivery-precheck" />
     <bpmn:sequenceFlow id="f_toDeliveredGw" sourceRef="delivery-precheck" targetRef="gw-delivered" />
@@ -457,10 +471,13 @@
       <bpmndi:BPMNShape id="BPMNShape_readiness-preflight" bpmnElement="readiness-preflight">
         <dc:Bounds x="416" y="480" width="100" height="80" />
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record-feature-abandoned" bpmnElement="record-feature-abandoned">
+        <dc:Bounds x="616" y="640" width="100" height="80" />
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_EndReadinessAbandoned" bpmnElement="EndReadinessAbandoned">
-        <dc:Bounds x="648" y="662" width="36" height="36" />
+        <dc:Bounds x="848" y="662" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="624" y="703" width="85" height="42" />
+          <dc:Bounds x="824" y="703" width="85" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_ensure-base-branch" bpmnElement="ensure-base-branch">
@@ -601,6 +618,10 @@
           <dc:Bounds x="1971" y="446" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_abandoned_recorded" bpmnElement="f_readiness_abandoned_recorded">
+        <di:waypoint x="716" y="680" />
+        <di:waypoint x="848" y="680" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_done" bpmnElement="f_readiness_done">
         <di:waypoint x="516" y="520" />
         <di:waypoint x="666" y="520" />
@@ -632,7 +653,7 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_abandoned" bpmnElement="f_readiness_abandoned">
         <di:waypoint x="466" y="578" />
         <di:waypoint x="466" y="680" />
-        <di:waypoint x="648" y="680" />
+        <di:waypoint x="616" y="680" />
         <bpmndi:BPMNLabel>
           <dc:Bounds x="471" y="622" width="67" height="14" />
         </bpmndi:BPMNLabel>

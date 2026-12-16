@@ -310,6 +310,10 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
           gateKey: "feature-readiness:owner/repo#11",
         }),
       });
+      // The registered run's row, as `startFeature` writes it (a `running` incarnation, no PR).
+      const now = new Date().toISOString();
+      const runs = app.db.table<{ feature_key: string; status: string; delivery_label: string | null }>("feature_runs", "feature_key");
+      await runs.insert({ feature_key: "owner/repo#11", repo: "owner/repo", issue_number: 11, issue_url: "https://github.com/owner/repo/issues/11", base_branch: "main", status: "running", process_key: String(processInstanceKey), created_at: now, updated_at: now } as never);
       await app.settle();
       for (let i = 0; i < 6; i++) await app.advanceTime(16_000);
       await app.settle();
@@ -318,8 +322,11 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "abandon" });
       await app.settle();
       const flows = takenFlows(app);
-      assert.ok(flows.includes("be_readiness_abandoned->EndReadinessAbandoned"), `abandon ends the run (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("record-feature-abandoned->EndReadinessAbandoned"), `abandon ends the run (flows: ${flows.join(", ")})`);
       assert.ok(!flows.includes("readiness-preflight->ensure-base-branch"), "abandon never dispatches");
+      assert.ok(flows.includes("be_readiness_abandoned->record-feature-abandoned"), "abandon is recorded before the run ends");
+      const row = await runs.findOne({ feature_key: "owner/repo#11" });
+      assert.equal(row?.status, "abandoned", "the human's abandon is persisted, never folded to skipped");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
