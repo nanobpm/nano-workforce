@@ -1,3 +1,10 @@
+## [0.256.1](https://github.com/nanobpm/nano-workforce/compare/v0.256.0...v0.256.1) (2026-12-16)
+
+### Bug Fixes
+
+* **delivery-graph:** multi-emit wait escalation Continue must not release consumers without their facts ([#1277](https://github.com/nanobpm/nano-workforce/issues/1277)) ([a6012f6](https://github.com/nanobpm/nano-workforce/commit/a6012f66e3f6b87418f33738fb39964fe5b4ba6d)), closes [#878](https://github.com/nanobpm/nano-workforce/issues/878)
+* **tests:** keep per-file test reports and bound the outer queue by --test-concurrency ([#1306](https://github.com/nanobpm/nano-workforce/issues/1306)) ([e3efa3a](https://github.com/nanobpm/nano-workforce/commit/e3efa3a6b82165164fd9f8eab7e785b2a0166e8b)), closes [#1261](https://github.com/nanobpm/nano-workforce/issues/1261)
+
 ## [0.256.0](https://github.com/nanobpm/nano-workforce/compare/v0.255.5...v0.256.0) (2026-12-16)
 
 ### Features
