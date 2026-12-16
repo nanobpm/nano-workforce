@@ -1,3 +1,13 @@
+## [0.254.0](https://github.com/nanobpm/nano-workforce/compare/v0.253.3...v0.254.0) (2026-12-16)
+
+### Features
+
+* **skills:** add writing-quality and triaging-issues seed skills ([#1266](https://github.com/nanobpm/nano-workforce/issues/1266)) ([b469d6b](https://github.com/nanobpm/nano-workforce/commit/b469d6bee79e6f7a1c229195dec27c3095b40590)), closes [#659](https://github.com/nanobpm/nano-workforce/issues/659)
+
+### Bug Fixes
+
+* **tests:** per-file timeout unit runner, slowest-file report, targeted-test guide ([#1256](https://github.com/nanobpm/nano-workforce/issues/1256)) ([44f71a3](https://github.com/nanobpm/nano-workforce/commit/44f71a37135964a8585fb60f4476f89a8b7d07d4)), closes [#1255](https://github.com/nanobpm/nano-workforce/issues/1255)
+
 ## [0.253.3](https://github.com/nanobpm/nano-workforce/compare/v0.253.2...v0.253.3) (2026-12-16)
 
 ### Bug Fixes
