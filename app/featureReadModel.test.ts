@@ -25,13 +25,14 @@ import { fileURLToPath } from "node:url";
 import { assertReadModelParity, type ParityDb, type ParitySample } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { FEATURE_RUN_STATUSES } from "./feature.ts";
+import { runCancellationByKey } from "./runTerminal.ts";
 import { FEATURE_READ_MODEL_BASE_ALIAS, FEATURE_READ_MODEL_DERIVED, featureReadModel } from "./featureReadModel.ts";
 import { deriveListBucket, deriveStage } from "./stage.ts";
 
 const MIG = (name: string) => readFileSync(fileURLToPath(new URL(`../db/migrations/${name}`, import.meta.url)), "utf8");
 const PAGE = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`../pages/${name}`, import.meta.url)), "utf8"));
 
-const MIGRATION_LATEST = "181_feature_engine_completed_marker.sql";
+const MIGRATION_LATEST = "182_run_read_models_cancelled_status.sql";
 
 // The base `feature_runs` shape the VIEW reads, plus the `user_tasks` inbox (034) the `attention`
 // derivation `EXISTS`-reads, plus a stand-in for the managed `feature_runs__tracking` derived VIEW
@@ -67,8 +68,10 @@ function viewDb(): DatabaseSync {
   // app/deliveryUnit.test.ts; `engine_completed_at` is declared on the stand-in table above.
   db.exec(MIG("161_run_agent_sla.sql"));
   db.exec(MIG("178_run_agent_sla_implement.sql").split("DROP VIEW")[0]);
-  const latest = MIG(MIGRATION_LATEST);
-  db.exec(latest.slice(latest.indexOf("DROP VIEW IF EXISTS feature_read_model;")));
+  db.exec(MIG("143_run_cancellations.sql"));
+  db.exec(MIG("145_run_cancellations_committed.sql"));
+  db.exec(runCancellationByKey.viewDdl());
+  db.exec(MIG(MIGRATION_LATEST));
   return db;
 }
 
@@ -162,10 +165,17 @@ test("DRIFT GUARD: migration 080 embeds each derived column VERBATIM from featur
   // pass-through so the static pages↔schema contract guard still sees them.
   assert(/DROP VIEW IF EXISTS feature_read_model;/.test(sql), "080 must DROP the superseded VIEW first");
   assert(/CREATE VIEW feature_read_model AS/.test(sql), "080 must (re)create feature_read_model");
-  for (const base of ["feature_key", "status", "pr_key", "converge", "auto_merge", "acknowledged_at", "title", "repo"]) {
+  assert(sql.includes("LEFT JOIN delivery_graph_cancellations cx ON fr.process_key = cx.process_key"), "the VIEW must join the shared cancellation rollup on process_key");
+  for (const base of ["feature_key", "pr_key", "converge", "auto_merge", "acknowledged_at", "title", "repo"]) {
     assert(sql.includes(`fr.${base} AS ${base}`), `080 must pass base column "${base}" through the VIEW`);
   }
 });
+
+const CANCELLATION_SAMPLES: Array<Array<Record<string, unknown>>> = [
+  [],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "no longer needed", committed: 1 }],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "provisional", committed: 0 }],
+];
 
 test("FRAMEWORK PARITY GUARD: featureReadModel's SQL and TS lowerings agree over the full status × open-task matrix (assertReadModelParity)", () => {
   const samples: ParitySample[] = [];
@@ -178,13 +188,14 @@ test("FRAMEWORK PARITY GUARD: featureReadModel's SQL and TS lowerings agree over
             for (const openTask of el !== null ? [false, true] : [false]) {
               const userTasks =
                 openTask && el !== null ? [{ subject_type: "feature", subject_key: "self", element_id: el }] : [];
-              samples.push({
+              for (const cx of CANCELLATION_SAMPLES) samples.push({
                 // The status-classifying derivations read the tracking VIEW's terminal-folded
                 // `derived_status`; for a live (non-terminated) run it equals the base transient, so
                 // parity samples set it from `status`. (The parity guard's fixture table is named for the
                 // model's baseTable, `feature_runs__tracking`.)
-                baseRow: { feature_key: "self", status, derived_status: status, pr_key, converge, auto_merge, acknowledged_at },
+                baseRow: { feature_key: "self", process_key: "pk-self", status, derived_status: status, pr_key, converge, auto_merge, acknowledged_at },
                 projections: { user_tasks: userTasks },
+                lookups: { cx },
               });
             }
           }
@@ -463,4 +474,24 @@ test("the Feature page binds the derived feature_read_model VIEW (not the raw fe
   const runs = (page.nodes ?? []).find((n: { id: string }) => n.id === "feature-runs");
   assert(runs, "feature page must keep the Feature runs grid");
   assertEquals(runs.props.data.table, "feature_read_model");
+});
+
+// ── issue #995: operator-cancel fold ───────────────────────────────────────────────────────────────
+
+test("issue #995 — feature: an operator-cancelled run (terminated + COMMITTED run_cancellations row) reads `cancelled` with who/when/why; an uncommitted row or a plain out-of-band terminate stays `abandoned`", () => {
+  const db = viewDb();
+  const seed = (key: string, pk: string) =>
+    db.prepare("INSERT INTO feature_runs (feature_key, process_key, status, derived_status_override) VALUES (?, ?, ?, 'abandoned')").run(key, pk, "running");
+  seed("k-cancel", "pk-cancel");
+  seed("k-prov", "pk-prov");
+  seed("k-oob", "pk-oob");
+  const cx = db.prepare("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES (?, 'feature_runs', 'jwulf', ?, '2026-12-01T00:00:00Z', ?)");
+  cx.run("pk-cancel", "superseded", 1);
+  cx.run("pk-prov", "provisional", 0);
+  const row = (key: string) =>
+    db.prepare("SELECT status, cancelled_by, cancelled_at, cancel_reason FROM feature_read_model WHERE feature_key = ?").get(key) as Record<string, unknown>;
+  assertEquals({ ...row("k-cancel") }, { status: "cancelled", cancelled_by: "jwulf", cancelled_at: "2026-12-01T00:00:00Z", cancel_reason: "superseded" });
+  assertEquals({ ...row("k-prov") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  assertEquals({ ...row("k-oob") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  db.close();
 });

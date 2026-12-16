@@ -32,6 +32,7 @@
 
 import { and, caseWhen, col, defineReadModel, type Expr, eq, exists, lit, neq, not, or, pcol, type ReadModel, when } from "@nanobpm/urban";
 import { deriveAckOpenFromTerminal, deriveListBucketFromTerminal, terminalStatusIn } from "./listBucket.ts";
+import { cancellationProvenance, cancelledStatusExpr, runCancellationLookup } from "./runTerminal.ts";
 
 /** The 6 TRULY-terminal statuses that map to the `Done` stage — the single source of truth for the
  * terminal tier of the pipeline `stage`/`stage_state` derivations (and the `stepAxis` render tier).
@@ -217,7 +218,11 @@ const ackOpen: Expr = deriveAckOpenFromTerminal(featureDismissableTerminal);
 
 /** The keys of {@link featureReadModel}'s DERIVED columns, in the order migration 099 emits them.
  * Base columns are identity pass-throughs (not derivations) and are listed in the migration directly. */
-export const FEATURE_READ_MODEL_DERIVED = ["stage", "stage_state", "stage_skipped", "attention", "list_bucket", "ack_open"] as const;
+export const FEATURE_READ_MODEL_DERIVED = ["stage", "stage_state", "stage_skipped", "attention", "list_bucket", "ack_open", "status", "cancelled_by", "cancelled_at", "cancel_reason"] as const;
+
+/** The operator-cancel lookup alias (issue #995) — `LEFT JOIN delivery_graph_cancellations cx ON
+ * fr.process_key = cx.process_key`, the ONE shared cancellation rollup (app/runTerminal.ts). */
+export const FEATURE_CANCELLATION_LOOKUP = "cx";
 export type FeatureReadModelDerivedColumn = (typeof FEATURE_READ_MODEL_DERIVED)[number];
 
 /**
@@ -232,6 +237,7 @@ export const featureReadModel: ReadModel = defineReadModel({
   name: "feature_read_model",
   baseTable: FEATURE_READ_MODEL_BASE_TABLE,
   selectBaseColumns: false,
+  lookups: [runCancellationLookup(FEATURE_CANCELLATION_LOOKUP)],
   derive: {
     stage,
     stage_state: stageState,
@@ -239,6 +245,10 @@ export const featureReadModel: ReadModel = defineReadModel({
     attention,
     list_bucket: listBucket,
     ack_open: ackOpen,
+    // The rendered run status (issue #995): the terminal-folded `derived_status`, with an operator
+    // cancel promoted to `cancelled` — the ONE rule (app/runTerminal.ts) every run read model shares.
+    status: cancelledStatusExpr(col(EFFECTIVE_STATUS_COLUMN), FEATURE_CANCELLATION_LOOKUP),
+    ...cancellationProvenance(FEATURE_CANCELLATION_LOOKUP),
   },
 });
 
