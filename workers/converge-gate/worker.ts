@@ -365,16 +365,16 @@ export function makeHandler(deps: {
       // An agent-attributed thread (#1156) is no reviewer finding: exclude it from summary
       // reconciliation so it can't pin a stale summary open — it still counts in the final gate
       // below and gets its bounded ack-only resolution attempt.
-      let openFindings = reconcileReviewOpenFindings(
-        review.body,
-        threadsRead.filter((t) => !isAgentAttributedThread(t)),
-      );
+      const reviewerThreads = threadsRead.filter((t) => !isAgentAttributedThread(t));
+      let openFindings = reconcileReviewOpenFindings(review.body, reviewerThreads);
       // HUMAN ASSESSMENT (issue #1037): a 🔵 "Needs a closer look" verdict with no open thread (its own
       // overview open-issue count included, issue #1205) is a request for a HUMAN — never a fix round (an agent push cannot clear it:
       // every new head gets a fresh review free to say the same thing). A trusted
       // `nano-assessment: accept <sha>` PR comment for THIS head clears it; otherwise block with an
       // assessment question (escalates to a human, never the ack-only auto-retry path).
-      if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
+      // Issue #1179: an open agent-only thread must not void a current-head accept either — it is
+      // excluded here and still blocks (ack-only, bounded resolution) in the final gate below.
+      if (headSha && isAssessmentOnly(openFindings, reviewerThreads)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
         const acceptance: AssessmentAcceptance =
           comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
