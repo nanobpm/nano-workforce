@@ -790,7 +790,7 @@ test("reconcileImplement (#1198): plan-local id whose remote head IS this run's 
     },
   };
   const res = await reconcileImplement(
-    { status: "opened", pr: null, subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "epic/x", pushedHead: "ABC123" },
+    { status: "opened", pr: null, subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "epic/x", pushedHead: "ABC123", branchAbsentAtStart: true },
     async () => [],
     "t",
     io,
@@ -812,7 +812,7 @@ for (const [name, pushedHead, branch] of [
   test(`reconcileImplement (#1198): plan-local id with ${name} escalates unverified — no PR opened`, async () => {
     const d = deliverIo(2, undefined, { head: "abc123" });
     const res = await reconcileImplement(
-      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead, branch },
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead, branch, branchAbsentAtStart: true },
       async () => [],
       "t",
       d.io,
@@ -827,7 +827,7 @@ for (const [name, pushedHead, branch] of [
 test("reconcileImplement (#1198): plan-local id with a verified push but nothing over base → confirmed absent, retry", async () => {
   const d = deliverIo(0, undefined, { head: "abc123" });
   const res = await reconcileImplement(
-    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
     async () => [],
     "t",
     d.io,
@@ -845,7 +845,7 @@ test("reconcileImplement (#1198 review): plan-local branch that MOVES between th
     branch: async (r: string, b: string, t: string) => (++reads === 1 ? d.io.branch(r, b, t) : "def456"),
   };
   const res = await reconcileImplement(
-    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
     async () => [],
     "t",
     io,
@@ -866,7 +866,7 @@ test("reconcileImplement (#1198 review): plan-local post-create head re-read fai
     },
   };
   const res = await reconcileImplement(
-    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
     async () => [],
     "t",
     io,
@@ -883,7 +883,7 @@ for (const [name, head] of [
     const d = deliverIo(2, undefined, { head: "abc123" });
     const io = { ...d.io, branch: async () => head };
     const res = await reconcileImplement(
-      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
       async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
       "t",
       io,
@@ -904,7 +904,7 @@ for (const [name, pushedHead] of [
   test(`reconcileImplement (#1198 review): plan-local open PR on feat/t1 with ${name} is NOT adopted`, async () => {
     const d = deliverIo(2, undefined, { head: "abc123" });
     const res = await reconcileImplement(
-      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead },
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead, branchAbsentAtStart: true },
       async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
       "t",
       d.io,
@@ -918,7 +918,7 @@ for (const [name, pushedHead] of [
 test("reconcileImplement (#1198 review): plan-local open PR on feat/t1 whose head IS this run's push is adopted", async () => {
   const d = deliverIo(2, undefined, { head: "abc123" });
   const res = await reconcileImplement(
-    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123" },
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
     async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
     "t",
     d.io,
@@ -937,7 +937,7 @@ for (const [name, heads, want] of [
     const headsByBranch: Record<string, string> = heads;
     const io = { ...d.io, branch: async (_r: string, b: string) => headsByBranch[b] ?? null };
     const res = await reconcileImplement(
-      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branch: "feat/custom" },
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branch: "feat/custom", branchAbsentAtStart: true },
       async (_r: string, b: string) => (b === "feat/custom" ? [{ number: 902, url: "u", state: "open", baseRef: "main" }] : []),
       "t",
       io,
@@ -945,5 +945,39 @@ for (const [name, heads, want] of [
     assertEquals(res.reconciled, want);
     if (want) assertEquals(res.pr, "owner/repo#902");
     assertEquals(d.creates.length, 0);
+  });
+}
+
+// #1198 decision (fail closed): plan-local ownership ALSO requires proof this run CREATED the branch —
+// it was confirmed absent at slice start. A leftover branch with prior commits, on top of which this run
+// pushed its own head, is foreign: never opened, never adopted.
+for (const [name, branchAbsentAtStart] of [
+  ["a leftover branch that EXISTED at slice start", false],
+  ["no recorded slice-start absence", undefined],
+  ["a non-boolean absence marker", "true"],
+] as const) {
+  test(`reconcileImplement (#1198): ${name} (prior commits + this run's push on top) is NOT opened`, async () => {
+    const d = deliverIo(5, undefined, { head: "abc123", messages: ["feat: other plan t1", "feat: this run"] });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart },
+      async () => [],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.retry, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+  test(`reconcileImplement (#1198): open PR on ${name} is NOT adopted even at this run's head`, async () => {
+    const d = deliverIo(5, undefined, { head: "abc123" });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart },
+      async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.deliveryVerified, false);
   });
 }

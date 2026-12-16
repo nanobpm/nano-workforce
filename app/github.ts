@@ -2289,6 +2289,13 @@ export async function fetchBranchHead(
   return branchHeadSha(repo, branch, token);
 }
 
+/** The branch head SHA, or `null` ONLY when a successful read found no such ref (404) — issue #1198's
+ *  absence proof. Unlike `fetchBranchHead`, a missing transport THROWS rather than returning `null`, so
+ *  an unknown can never be mistaken for a confirmed absence. */
+export async function fetchBranchHeadStrict(repo: string, branch: string, token: string): Promise<string | null> {
+  return branchHeadSha(repo, branch, token);
+}
+
 /** The PR's current base branch ref — the branch this PR would land *into*. `null` when no
  * transport is usable (idle). Used by the dead-end-base guard (#60) so we never land a PR into a
  * base that has itself already merged to the default branch. */

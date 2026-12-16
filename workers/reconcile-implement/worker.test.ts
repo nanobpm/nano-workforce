@@ -165,9 +165,12 @@ test("pushed branch with no PR (crash mid-implementation): opens a draft PR on t
 // Issue #1198 review: the handler must feed reconcileImplement the RUN-AUTHORED head
 // (`runAuthoredHead`), not the raw supervisor push head. A re-push of an unchanged leftover `feat/t1`
 // head (pushed:true, headSha == remote head, but no commits authored this run) is not ownership.
-for (const [name, commits, adopts] of [
-  ["re-pushed leftover head (commits: []) is NOT adopted", [], false],
-  ["run-authored head (commits: [headSha]) IS adopted", ["abc123"], true],
+// #1198 decision: ownership also needs the slice-start absence marker (`sliceBranchAbsentAtStart`).
+for (const [name, commits, absent, adopts] of [
+  ["re-pushed leftover head (commits: []) is NOT adopted", [], true, false],
+  ["run-authored head (commits: [headSha]) IS adopted", ["abc123"], true, true],
+  ["run-authored head on a branch that EXISTED at slice start is NOT adopted", ["abc123"], false, false],
+  ["run-authored head with no slice-start absence marker is NOT adopted", ["abc123"], undefined, false],
 ] as const) {
   test(`plan-local id + supervisor push: ${name}`, async () => {
     const prevToken = process.env.GITHUB_TOKEN;
@@ -195,6 +198,7 @@ for (const [name, commits, adopts] of [
             task: { id: "t1" },
             status: "completed",
             baseBranch: "main",
+            sliceBranchAbsentAtStart: absent,
             "io.nanobpm.agentResult": { pushed: true, headSha: "abc123", commits: [...commits] },
           },
         } as never,

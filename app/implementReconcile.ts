@@ -68,6 +68,11 @@ export interface ReconcileImplementInput {
    *  only a RUN-AUTHORED head (`runAuthoredHead`: the SHA is among this run's own commits) — a re-push
    *  of an unchanged leftover head reports `pushed: true` too, and is not ownership evidence. */
   pushedHead?: unknown;
+  /** Whether the slice's remote branch was CONFIRMED ABSENT when this slice started (issue #1198,
+   *  recorded in run state by `pr.slice-branch` as `sliceBranchAbsentAtStart`). The second half of the
+   *  plan-local ownership proof: a run-authored head on top of a LEFTOVER branch (another plan's prior
+   *  commits) is not this run's branch. Only a literal `true` counts — absent/unknown fails closed. */
+  branchAbsentAtStart?: unknown;
 }
 
 /** The reconcile decision. `reconciled` is the `ic_reconcile_gw` gate: true → adopt-and-converge (with
@@ -344,7 +349,7 @@ async function reconcileImplementCore(
     } catch {
       return escalate;
     }
-    if (!head || !ownsByRunPush(head, input.pushedHead)) return escalate;
+    if (!head || !ownsPlanLocalBranch(head, input)) return escalate;
   }
   if (adopt) {
     return {
@@ -390,7 +395,7 @@ async function reconcileImplementCore(
       // Issue #1198: a plan-local id is owned by THIS run only when the remote head is exactly the SHA
       // the supervisor reported pushing for this run (verified per-run ownership); anything else —
       // no reported head, or a head that moved/belongs to another plan — escalates unverified.
-      if (issueNumber === null && !ownsByRunPush(head, input.pushedHead)) return escalate;
+      if (issueNumber === null && !ownsPlanLocalBranch(head, input)) return escalate;
       // Attribute the CHILD's own issue (issue #1143) — `issue-<N>` names an issue in the run's repo,
       // which for an epic slice is NOT the epic subject `parsed.prKey`. A plan-local slice has no issue
       // of its own, so it is attributed to the run's subject.
@@ -416,7 +421,7 @@ async function reconcileImplementCore(
           } catch {
             return escalate;
           }
-          if (!after || !ownsByRunPush(after, input.pushedHead)) return escalate;
+          if (!after || !ownsPlanLocalBranch(after, input)) return escalate;
         }
         return {
           reconciled: true,
@@ -530,6 +535,12 @@ export function globallyUniqueIssueNumber(taskId: string): number | null {
 export function ownsByRunPush(remoteHead: string, pushedHead: unknown): boolean {
   const want = str(pushedHead)?.toLowerCase();
   return want !== undefined && remoteHead.trim().toLowerCase() === want;
+}
+
+/** Plan-local branch ownership (issue #1198): this run CREATED the branch (it was confirmed absent at
+ *  slice start) AND the remote head is this run's own pushed head. Fails closed on either missing. */
+export function ownsPlanLocalBranch(remoteHead: string, input: Pick<ReconcileImplementInput, "pushedHead" | "branchAbsentAtStart">): boolean {
+  return input.branchAbsentAtStart === true && ownsByRunPush(remoteHead, input.pushedHead);
 }
 
 /** Whether any commit message references issue `#<n>` OF `repo` (word-bounded, so `#11` never matches

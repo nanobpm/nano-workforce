@@ -38,6 +38,8 @@ interface In extends Record<string, unknown> {
   implementRetried?: unknown;
   /** The branch the agent's result reported it pushed (issue #1011) — looked up before `feat/<task.id>`. */
   reportedBranch?: unknown;
+  /** Recorded by `pr.slice-branch` at slice start (issue #1198): the slice branch was confirmed absent. */
+  sliceBranchAbsentAtStart?: unknown;
 }
 
 /** The cell's deterministic branch is `feat/<task.id>`; `task` is the implement-cell's slice object.
@@ -81,6 +83,8 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
       // Issue #1198: the supervisor's pushed head proves per-run ownership of a plan-local slice branch.
       // Only a head THIS run authored counts — a re-push of an unchanged leftover head is not ownership.
       pushedHead: runAuthoredHead(job.variables),
+      // ...and only when THIS run created the branch (confirmed absent at slice start) — fail closed.
+      branchAbsentAtStart: job.variables.sliceBranchAbsentAtStart,
     },
     listPrsForHead,
     process.env.GITHUB_TOKEN ?? "",

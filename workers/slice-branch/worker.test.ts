@@ -4,7 +4,9 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
-import handler from "./worker.ts";
+import { makeHandler, SLICE_BRANCH_ABSENT_VAR } from "./worker.ts";
+
+const handler = makeHandler(async () => null);
 
 async function run(task: unknown): Promise<Record<string, unknown>> {
   return (await handler({ variables: { task } } as any, {} as any)) ?? {};
@@ -29,3 +31,26 @@ test("slice-branch: a missing/blank/implausible/non-string id emits nothing (#94
     assertEquals(AGENT_TASK_BRANCH_CREATE_VAR in out, false, `no branch.create for ${JSON.stringify(task)}`);
   }
 });
+
+// Issue #1198: the slice-start absence marker — the "this run created the branch" ownership proof.
+async function runWith(probe: (r: string, b: string, t: string) => Promise<string | null>, subjectKey: unknown) {
+  return (await makeHandler(probe)({ variables: { task: { id: "t1" }, subjectKey } } as any, {} as any)) ?? {};
+}
+
+test("slice-branch (#1198): records the branch confirmed absent at slice start", async () => {
+  const seen: string[] = [];
+  const out = await runWith(async (r, b) => (seen.push(`${r} ${b}`), null), "owner/repo#7");
+  assertEquals(out[SLICE_BRANCH_ABSENT_VAR], true);
+  assertEquals(seen, ["owner/repo feat/t1"]);
+});
+
+for (const [name, probe, subjectKey] of [
+  ["a leftover branch that already exists", async () => "abc123", "owner/repo#7"],
+  ["a lookup failure", async () => { throw new Error("boom"); }, "owner/repo#7"],
+  ["an unparseable subjectKey", async () => null, undefined],
+] as const) {
+  test(`slice-branch (#1198): ${name} records NOT absent (fail closed)`, async () => {
+    const out = await runWith(probe, subjectKey);
+    assertEquals(out[SLICE_BRANCH_ABSENT_VAR], false);
+  });
+}
