@@ -3605,11 +3605,18 @@ export interface GhIssue {
  *  is usable (token mode without a token); throws on a transport/HTTP failure. The path is built by
  *  the caller from a validated `owner/repo` (see {@link isRepoSlug}) and integers only, and `gh` is
  *  invoked with an argument vector (no shell), so datastore values cannot inject a command. */
-async function githubJson(method: "GET" | "POST", path: string, token: string, body?: unknown): Promise<unknown | null> {
+async function githubJson(
+  method: "GET" | "POST" | "PATCH",
+  path: string,
+  token: string,
+  body?: unknown,
+  timeoutMs?: number,
+): Promise<unknown | null> {
   if (await useGh()) {
     const args = ["api", "--method", method, path];
     if (body !== undefined) args.push("--input", "-");
-    const out = body === undefined ? await runGh(args) : await runGhWithStdin(args, JSON.stringify(body));
+    const opts = timeoutMs === undefined ? {} : { timeoutMs };
+    const out = body === undefined ? await runGh(args, opts) : await runGhWithStdin(args, JSON.stringify(body), opts);
     return out.trim() ? JSON.parse(out) : null;
   }
   if (!token) return null;
@@ -3617,16 +3624,31 @@ async function githubJson(method: "GET" | "POST", path: string, token: string, b
     method,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+    // ONE signal covers the request AND the body read below (an aborted signal rejects `r.json()`).
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   return await r.json();
 }
 
+/** Per-call deadline of the {@link githubRest} seam: the poller awaits it, so a stalled call must not
+ *  wedge the self-scheduling loop. Bounds the `gh` child and the fetch (incl. the body read). */
+export const GITHUB_REST_TIMEOUT_MS = 30_000;
+
+/** A REST seam bound to `token` (issue #1254, app/deliveryPrecheck.ts `Rest`), every call bounded by
+ *  `timeoutMs`. */
+export function githubRest(
+  token: string,
+  timeoutMs: number = GITHUB_REST_TIMEOUT_MS,
+): (method: "GET" | "POST" | "PATCH", path: string, body?: unknown) => Promise<unknown> {
+  return (method, path, body) => githubJson(method, path, token, body, timeoutMs);
+}
+
 /** `runGh` with a stdin payload (for `gh api --input -`). Same no-shell argument vector. */
-async function runGhWithStdin(args: string[], stdin: string): Promise<string> {
+async function runGhWithStdin(args: string[], stdin: string, opts: { timeoutMs?: number } = {}): Promise<string> {
   const { execFile } = await import("node:child_process");
   return await new Promise<string>((resolve, reject) => {
-    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0 }, (err, stdout, stderr) => {
       if (err) reject(new Error(String(stderr || "").trim() || err.message));
       else resolve(String(stdout));
     });

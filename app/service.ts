@@ -40,6 +40,7 @@ import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
+import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
@@ -70,6 +71,7 @@ import {
   fetchPrMeta,
   fetchPrReviews,
   fetchPrState,
+  githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
   isCopilotReviewInFlight,
@@ -87,7 +89,7 @@ import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } 
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
-import { pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
+import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { hasOutstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
@@ -7057,6 +7059,34 @@ export async function pollOnce(
       const flagged = await pollUnownedSkippedFeatures({
         listSkipped: () => featureRuns(data).find({ status: "skipped" }),
         issueState: (repo, n) => fetchIssueState(repo, n, token),
+        liveOwner: async (repo, n) => {
+          // A live epic plan for the issue itself, or a live run/plan on any open sub-issue (#1254),
+          // read through the TRACKING views (a cancelled instance is `abandoned`) — and a converging
+          // run is live only while its PR is (isLiveDeliveryOwner).
+          const readers: DeliveryOwnerReaders = {
+            plan: async (k) => {
+              const p = await plansTracking(data).get(k);
+              return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
+            },
+            run: (k) => featureRunsTracking(data).get(k),
+            pr: (k) => prsTracking(data).get(k),
+            planActive: PLAN_ACTIVE_STATUSES,
+            runActive: FEATURE_ACTIVE_STATUSES,
+            prActive: PR_ACTIVE_STATUSES,
+          };
+          let unknown = false;
+          const live = async (key: string): Promise<boolean> => {
+            const v = await isLiveDeliveryOwner(key, readers);
+            if (v === null) unknown = true;
+            return v === true;
+          };
+          if (await live(`${repo}#${n}`)) return true;
+          const subs = await fetchSubIssueKeys(githubRest(token), repo, n);
+          if (subs === null) return null;
+          for (const key of subs) if (await live(key)) return true;
+          if (unknown) return null;
+          return false;
+        },
         setLabel: async (run, label) => {
           // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
           const cur = await featureRuns(data).get(run.feature_key);
