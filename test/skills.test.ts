@@ -47,6 +47,8 @@ test("the HTTP operator skill bootstraps onto the live guide and keeps the guide
     assert(md.includes(kind), `escalation opt-in table covers ${kind}`);
   }
   assert(!md.includes("never narrowed,\n  by a later submit"), "no blanket widen-only claim");
+  assert(md.includes("only batch-admission staging widens it"), "epic widen-only scoped to batch admission");
+  assert(md.includes("PRs its convergence connectors submit"), "delivery connector PR inheritance documented");
   assert(md.includes("re-admission replaces the flag with the new value"), "feature re-admission narrows the flag");
   assert(md.includes("x-hook-secret"), "covers the shared-secret guard");
   assert(md.includes("$BASE/actions/cancel"), "cancels through the documented /app/api door");

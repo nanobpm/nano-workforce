@@ -111,17 +111,19 @@ stay consistent.
   took effect.
 - **Escalation auto-resolve opt-in, by run type.** The steward only serves escalations of
   work whose subject row carries `auto_resolve_escalations = 1`. Opt in at submit time with
-  `autoResolveEscalations: true`. For PR and epic runs a later submit can only widen the
-  flag (off → on), never narrow it. A feature differs: re-submitting an active feature
-  returns `alreadyRunning` and leaves the flag unchanged, while re-admitting a completed or
-  cancelled feature replaces the flag with the new submit's value (it can narrow).
+  `autoResolveEscalations: true`. Only two paths are widen-only (off → on, never narrowed):
+  re-submitting an **active** PR loop, and an epic's batch-admission staging. Every other
+  submit behaves differently: a fresh PR run, and a re-admitted (completed or cancelled)
+  feature or epic, **replaces** the flag with the new submit's value, so omitting the option
+  disables the steward. Re-submitting an **active** feature or single epic returns
+  `alreadyRunning` and leaves the flag unchanged, so a retry cannot opt an active epic in.
 
   | Run type | How it opts in | What inherits it |
   | --- | --- | --- |
-  | PR (convergence loop) | `autoResolveEscalations` on the PR submit; re-submitting an active loop with `true` widens it | the merge → convergence handoff keeps the PR row's flag |
+  | PR (convergence loop) | `autoResolveEscalations` on the PR submit; a fresh run replaces the flag, re-submitting an active loop with `true` widens it | the merge → convergence handoff keeps the PR row's flag |
   | Feature | `autoResolveEscalations` on the feature submit; an active re-submit changes nothing, re-admission replaces the flag with the new value | the feature's converged PR (enrolled with the run's flag) |
-  | Epic (plan fan-out) | `autoResolveEscalations` on the epic submit; re-admission with `true` widens it | every slice PR and escalations inside its child cells |
-  | Delivery graph | the dispatch option in the cockpit (the operator's decision) | its escalation and generic human tasks only; `delivery-human-publish` / `delivery-human-ack` are never auto-answered |
+  | Epic (plan fan-out) | `autoResolveEscalations` on the epic submit; an active single-epic re-submit changes nothing, re-admission replaces the flag, only batch-admission staging widens it | every slice PR and escalations inside its child cells |
+  | Delivery graph | the dispatch option in the cockpit (the operator's decision) | its escalation and generic human tasks, plus PRs its convergence connectors submit (they pass the delivery run's flag to the PR submit); `delivery-human-publish` / `delivery-human-ack` are never auto-answered |
 
 - **Submitting is idempotent only while the run is active** on the PR, feature or plan key:
   re-POSTing then refreshes the existing job, and `alreadyRunning: true` is not an error. A
