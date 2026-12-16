@@ -1,3 +1,9 @@
+## [0.255.5](https://github.com/nanobpm/nano-workforce/compare/v0.255.4...v0.255.5) (2026-12-16)
+
+### Bug Fixes
+
+* **board:** anchor demand×supply report URL to the module so it resolves in the console ([#1305](https://github.com/nanobpm/nano-workforce/issues/1305)) ([285910c](https://github.com/nanobpm/nano-workforce/commit/285910c53bc942edd4355be220f07914a3da1262)), closes [#1271](https://github.com/nanobpm/nano-workforce/issues/1271)
+
 ## [0.255.4](https://github.com/nanobpm/nano-workforce/compare/v0.255.3...v0.255.4) (2026-12-16)
 
 ### Bug Fixes
