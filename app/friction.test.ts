@@ -1387,7 +1387,7 @@ test("redact: padded slash credentials masked; mixed-case UUIDs kept (PR #1273 r
 });
 
 test("redact: short mixed-class slash segments and padded word-shaped values masked (PR #1273 review round 4)", () => {
-  for (const tok of ["aB3/cD4/eF5/gH6/iJ7/kL8/mN9", "Ab3/Cd4/Ef5/Gh6/Ij7/Kl8/Mn9", "ABCEFGH/abcdefgh123456789w=="]) {
+  for (const tok of ["aB3/cD4/eF5/gH6/iJ7/kL8/mN9", "Ab3/Cd4/Ef5/Gh6/Ij7/Kl8/Mn9", "ABCEFGH/abcdefgh123456789w==", "ab3/CD4/ef5/GH6/ij7/KL8/mn9/OP0", "x9q2/ZK2R/p7w4/RT5M/m3v8/QX8B"]) {
     const out = redact(`vendor response: ${tok} end`);
     assert(out.includes("[REDACTED:high-entropy]"), out);
   }

@@ -213,7 +213,7 @@ function isPathSeg(seg: string): boolean {
  *  lower and digits with high Shannon entropy. Hex (git SHAs, sha256, `cmd:<hash>` fingerprints) and
  *  UUIDs (any casing) are exempt, keeping grouping identifiers intact. Path context is
  *  recognised structurally, not by segment length: a slash run is a path only when every segment is
- *  path-like, and a run followed by a file extension (`.json`) that sits in a directory keeps its
+ *  path-like and at least one segment reads as a word, and a run followed by a file extension (`.json`) that sits in a directory keeps its
  *  filename. Lower-cased text (fingerprints after normaliseMessage) has no upper case, so the
  *  redact() fixed point is stable. */
 export function redactHighEntropy(text: string): string {
@@ -222,7 +222,7 @@ export function redactHighEntropy(text: string): string {
     if (core.length < HIGH_ENTROPY_MIN_LEN) return run;
     if (!/[A-Z]/.test(core) || !/[a-z]/.test(core) || !/[0-9]/.test(core)) return run;
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(run)) return run;
-    if (run === core && core.includes("/") && core.split("/").every(isPathSeg)) return run;
+    if (run === core && core.includes("/") && core.split("/").every(isPathSeg) && core.split("/").some(isWordSeg)) return run;
     // A filename component: inside a directory (slash in the run or just before it) and followed by
     // a lowercase extension.
     const after = whole.slice(offset + run.length);
