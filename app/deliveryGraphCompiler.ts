@@ -186,6 +186,13 @@ const DELEGATE_TASK_TYPE: Record<Exclude<DeliveryNode["kind"], "agent" | "human"
   connector: DELIVERY_CONNECTOR_TASK_TYPE,
 };
 
+/** True when a compiled `<el>_task` job type is a HOST delegate (a `wait`/`connector` node) rather
+ * than an `agent` node — derived from {@link DELEGATE_TASK_TYPE}, so any agent job type (with or
+ * without a colon) is classified as an agent (issue #1262). */
+export function isDeliveryHostDelegateJobType(jobType: string): boolean {
+  return Object.values(DELEGATE_TASK_TYPE).includes(jobType);
+}
+
 /** The BPMN `bpmn:process` id of the compiled one-shot definition (S1). Stable across compiles of the
  * same graph — the pure S1 preview always emits this base id. The S4 runner (`deliveryRunner.ts`)
  * derives a CONTENT-ADDRESSED deploy id from it (`delivery-graph-<sha>`), so re-deploying the same

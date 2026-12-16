@@ -1,3 +1,15 @@
+## [0.259.0](https://github.com/nanobpm/nano-workforce/compare/v0.258.0...v0.259.0) (2026-12-16)
+
+### Features
+
+* **capacity:** sample worker idle capacity and queue depth, roll up hourly, chart it on the Velocity tab ([#1263](https://github.com/nanobpm/nano-workforce/issues/1263)) ([8d25dc5](https://github.com/nanobpm/nano-workforce/commit/8d25dc5b323e303e9ab09f314d5df5b31ef2849a)), closes [#1262](https://github.com/nanobpm/nano-workforce/issues/1262)
+
+## [0.258.0](https://github.com/nanobpm/nano-workforce/compare/v0.257.0...v0.258.0) (2026-12-16)
+
+### Features
+
+* **lock:** repo lock for exclusive work (Part of [#1290](https://github.com/nanobpm/nano-workforce/issues/1290)) ([#1309](https://github.com/nanobpm/nano-workforce/issues/1309)) ([62fc156](https://github.com/nanobpm/nano-workforce/commit/62fc156a9d75f3339c836da196a3981ca3e73a11))
+
 ## [0.257.0](https://github.com/nanobpm/nano-workforce/compare/v0.256.2...v0.257.0) (2026-12-16)
 
 ### Features
