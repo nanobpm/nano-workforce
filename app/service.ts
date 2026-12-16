@@ -1557,6 +1557,7 @@ async function submitPrCritical(
   // the atomic reopen write lands, so no straggler ever sees a fresh-run row still owned by the old
   // instance.
   let reopened = false;
+  let rebound = false;
   // Snapshot BEFORE the reopen write — the row object may be a live reference the update mutates.
   const prior = existing
     ? {
@@ -1655,7 +1656,10 @@ async function submitPrCritical(
       // still under the OLD process key, which no row resolves any more (`unknown` → never released),
       // whereas rebinding first exposed a PR-keyed lock while the PR row was still terminal (released).
       // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
-      if (prior?.process_key) await rebindRepoLocks(data, String(prior.process_key), parsed.prKey);
+      if (prior?.process_key) {
+        await rebindRepoLocks(data, String(prior.process_key), parsed.prKey);
+        rebound = true;
+      }
       // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
       // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
       // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
@@ -1707,6 +1711,15 @@ async function submitPrCritical(
         await table.update(parsed.prKey, { ...prior, updated_at: now() });
       } catch (restoreErr) {
         console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
+      }
+      // The restored row carries the OLD process key again, so the lock must follow it back —
+      // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
+      if (rebound && prior?.process_key) {
+        try {
+          await rebindRepoLocks(data, parsed.prKey, String(prior.process_key));
+        } catch (rebindErr) {
+          console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
+        }
       }
     }
     if (processInstanceKey != null) {

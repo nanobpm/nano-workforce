@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { EngineClient } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
 import { startFeature } from "./feature.ts";
+import { submitPr } from "./service.ts";
 import { coalesceLockRows } from "./repoLockRows.ts";
 import { LOCK_GRANTED_MESSAGE, legacyHolders, rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps } from "./repoLockReconciler.ts";
 
@@ -543,4 +544,31 @@ test("startFeature restart of a converging feature whose PR is not enrolled yet 
   assert.equal(outcome, "already-active");
   assert.equal(created, 0);
   assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["9501", "held"]]);
+});
+
+test("submitPr failing after the reopen rebinds the lock back to the old owner (not released)", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "converged", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  // Fail the first step after the rebind (the landed-audit read) to drive the rollback path.
+  const failing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "table") {
+        return (name: string, pk: string) => {
+          const t = target.table(name, pk);
+          if (name !== "merges") return t;
+          return { ...t, find: async () => { throw new Error("boom"); } };
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: "p2" }),
+    cancelInstance: async () => {},
+  } as unknown as EngineClient;
+  await withHermeticGithub(async () => {
+    await assert.rejects(submitPr(failing, engine, { repo: "o/r", number: 77, url: "https://github.com/o/r/pull/77", prKey: "o/r#77" }));
+  });
+  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["p1", "held"]]);
 });
