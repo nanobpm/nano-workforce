@@ -84,7 +84,7 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla);
+    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
     // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
     if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);

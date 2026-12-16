@@ -1761,6 +1761,67 @@ export async function dequeuePr(
   }
 }
 
+/** Cancel a PR's pending GitHub AUTO-MERGE request (GraphQL `disablePullRequestAutoMerge`), PR #1314
+ * review: `gh pr merge` can report `queued` by ENABLING auto-merge while required checks are pending,
+ * before any native queue entry exists — so a dequeue that finds no queue entry is NOT a withdrawal
+ * while auto-merge is still armed to land the PR later. Resolves `true` when no auto-merge request is
+ * pending (none armed, or the disable was accepted and confirmed), `false` when the disable was
+ * refused or the request is still present, `null` with no usable transport. */
+export async function cancelPendingAutoMerge(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const [owner, name] = repo.split("/");
+  const lookup =
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id autoMergeRequest{enabledAt}}}}";
+  const mutation = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}";
+  const mode = githubTransport();
+  const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGhHere && !token) return null;
+  const call = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
+    if (useGhHere) {
+      const args = ["api", "graphql", "-f", `query=${query}`];
+      for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
+      return JSON.parse(await runGh(args, { timeoutMs }));
+    }
+    const r = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: vars }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.json();
+  };
+  /** `undefined` = unreadable; otherwise the PR id and whether an auto-merge request is armed. */
+  const read = async (): Promise<{ id: string; armed: boolean } | undefined> => {
+    let looked: unknown;
+    try {
+      looked = await call(lookup, { o: owner, r: name, n: Number(number) });
+    } catch {
+      return undefined;
+    }
+    const pr =
+      isRecord(looked) && isRecord(looked.data) && isRecord(looked.data.repository) && isRecord(looked.data.repository.pullRequest)
+        ? looked.data.repository.pullRequest
+        : undefined;
+    if (!pr || typeof pr.id !== "string" || !("autoMergeRequest" in pr)) return undefined;
+    return { id: pr.id, armed: pr.autoMergeRequest != null };
+  };
+  const before = await read();
+  if (before === undefined) return false; // fail closed: never call an unreadable state "cancelled"
+  if (!before.armed) return true;
+  try {
+    await call(mutation, { id: before.id });
+  } catch {
+    return false;
+  }
+  const after = await read();
+  return after !== undefined && !after.armed;
+}
+
 /** Read GROUND-TRUTH native-merge-queue membership for a PR the merge loop enqueued (parked at
  * `wait-landed`), so an eviction is OBSERVED rather than inferred from `mergeStateStatus` (which
  * cannot see a CI-on-`merge_group` eviction — the head reverts to BLOCKED/UNSTABLE/CLEAN, never
@@ -3754,11 +3815,16 @@ export interface DraftTimelineEvent {
  * #1138). The draft-hold classifier exempts a BORN draft only when its body carries this marker (or the
  * pre-marker legacy recovered-body sentence): a human who OPENS a draft and enrols it is not exempt. */
 export const RECOVERED_DRAFT_MARKER = "<!-- nwf:recovered-draft -->";
-const LEGACY_RECOVERED_DRAFT_TEXT = "so the implement-cell reconcile opened this PR from the";
+/** Legacy (pre-marker) bodies of BOTH nwf recovery builders (PR #1314 review): the implement-cell
+ *  reconcile AND the feature-run blocked reconcile (`reconcilePrBody`, issue #967). */
+const LEGACY_RECOVERED_DRAFT_TEXTS = [
+  "so the implement-cell reconcile opened this PR from the",
+  "reconciled with the remote and opened this PR from the pushed branch itself (issue #967)",
+];
 
 /** Pure: does this PR body prove nwf opened the PR as a recovered draft? */
 export function isRecoveredDraftBody(body: string | null | undefined): boolean {
-  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || body.includes(LEGACY_RECOVERED_DRAFT_TEXT));
+  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)));
 }
 
 /** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)

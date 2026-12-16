@@ -196,6 +196,7 @@ export async function admitConvergenceTool(
     null,
     customInstructions,
     agentSla,
+    true, // operator door: an explicit autoMerge=true releases a merge hold
   );
 }
 

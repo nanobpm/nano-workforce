@@ -1724,8 +1724,11 @@ test("a review-only adopter withdraws merge intent from a loop in its merge stag
     // A plain resubmit (no explicit autoMerge) does NOT release the hold; an explicit autoMerge=true does.
     await submitPr(merging.data, merging.engine, pr);
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "an implicit default never releases the hold");
+    // An INHERITED autoMerge=true from an automated caller (e.g. a resumed delivery connector) must not.
     await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true);
-    assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "explicit autoMerge=true releases the hold");
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "inherited autoMerge=true never releases the hold");
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true, null, null, null, null, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "an operator's explicit autoMerge=true releases the hold");
   });
 });
 
@@ -3788,5 +3791,29 @@ test("concurrent case-variant adopts start exactly one loop (#1223 review)", asy
     assertEquals(f.calls(), 1, "one loop across case variants");
     assertEquals(f.stores.pull_requests.rows.length, 1);
     assertEquals(results.filter((r) => r.alreadyRunning === true).length, 1);
+  });
+});
+
+// PR #1314 review: a KEYLESS internal handoff retry (the first attempt wrote `process_key = null`) is
+// no longer owner-matched, but it is still the internal handoff carrying the stale `autoMerge=true` —
+// it must preserve the operator's durable merge hold, never reset `merge_requested` to 1.
+test("submitPr handoffFrom: a keyless handoff retry preserves the operator merge hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#80";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "waiting_review", current_round: 4, process_key: null, merge_requested: 0, merge_human_approval: 0 }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    const engine = { createInstance: async () => ({ processInstanceKey: "PI-CONV-9" }), cancelInstance: async () => {} } as any;
+    const parsed = { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY };
+    await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
+    assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-9");
+    assertEquals(stores.pull_requests.rows[0].merge_requested, 0, "the hold survives the keyless retry");
   });
 });

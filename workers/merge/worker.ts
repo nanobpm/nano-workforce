@@ -247,15 +247,21 @@ export function makeHandler(deps: {
   // the operator can withdraw intent or re-draft the PR after the snapshot above, and an enqueue retry
   // can wait minutes. Returns the hold reason, or null when still clear. Any unreadable input is a hold
   // (fail closed) — the landing is deferred, never forced.
-  const lateHold = async (): Promise<string | null> => {
+  // Split so callers can ORDER them around the final head read (PR #1314 review): the REMOTE draft
+  // reads run BEFORE the last head re-read (a push during them is then caught by that head check), and
+  // the cheap LOCAL intent read runs immediately before the side effect.
+  const remoteHold = async (): Promise<string | null> => {
     const draft = await readIsDraft(repo, prNumber).catch(() => null);
     if (draft === null) return "draft state could not be re-read before landing";
     if (draft && (await readDraftHold(repo, prNumber).catch(() => null)) !== false) return "the PR was put on a draft hold before landing";
-    // Intent last: the local read is cheapest, so it sits closest to the side effect.
+    return null;
+  };
+  const intentHold = async (): Promise<string | null> => {
     const withdrawn = await readIntentWithdrawn().catch(() => null);
     if (withdrawn !== false) return withdrawn === null ? "merge intent could not be re-read before landing" : "merge intent was withdrawn (autoMerge=false) before landing";
     return null;
   };
+  const lateHold = async (): Promise<string | null> => (await remoteHold()) ?? (await intentHold());
   if (intentWithdrawn || draftHeld) {
     const detail = intentWithdrawn
       ? "merge intent was withdrawn for this run (autoMerge=false) — the merge stage is on hold"
@@ -680,6 +686,9 @@ export function makeHandler(deps: {
           // fails or the worker dies, a retry still finds this row and reconciles Mergify's reply
           // (text-anchored from `postedAt`) instead of posting a duplicate queue command.
           const enqueueRowId = await app.data.table("merges", "id").insert(enqueueRow(""));
+          // Remote hold reads FIRST (PR #1314 review), so the head re-read below is the last remote read
+          // before the post: a push landing during the draft reads is still caught by the head check.
+          const remoteHoldBeforePost = await remoteHold();
           // The reservation write can be slow: re-read the head AFTER it and immediately before the
           // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
           // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
@@ -687,7 +696,8 @@ export function makeHandler(deps: {
             () => readHeadSha(repo, prNumber),
             Math.min(confirmBoundMs, postPhaseDeadline - clock()),
           ).catch(() => null);
-          const holdBeforePost = headBeforePost === null || headBeforePost.trim() !== verifiedHead ? null : await lateHold();
+          const holdBeforePost =
+            remoteHoldBeforePost ?? (headBeforePost === null || headBeforePost.trim() !== verifiedHead ? null : await intentHold());
           if (holdBeforePost !== null) {
             await app.data
               .table("merges", "id")
@@ -728,11 +738,12 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
-                const hold = await lateHold();
+                const hold = await remoteHold();
                 if (hold !== null) return hold;
                 const h = await readHeadSha(repo, prNumber).catch(() => null);
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
-                return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+                if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+                return await intentHold();
               },
               ...deps.enqueueRetry,
             });

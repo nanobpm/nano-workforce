@@ -368,7 +368,7 @@ test("queued PR with a still-open dependency is dequeued and re-armed via merge-
         ? { data: { dequeuePullRequest: { clientMutationId: null } } }
         : q.includes("mergeQueueEntry")
           ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
-          : { data: { repository: { pullRequest: { id: "PR_100" } } } };
+          : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: null } } } };
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
     }
     return gh(url, init);
@@ -403,7 +403,7 @@ test("queued PR: a refused dequeue does not publish merge-evicted while the PR i
         ? { errors: [{ message: "refused" }] }
         : q.includes("mergeQueueEntry")
           ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
-          : { data: { repository: { pullRequest: { id: "PR_100" } } } };
+          : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: null } } } };
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
     }
     return gh(url, init);
@@ -449,7 +449,7 @@ test("queued PR with a late dependency waits for an observed-open merge-evicted 
         ? { data: { dequeuePullRequest: { clientMutationId: null } } }
         : q.includes("mergeQueueEntry")
           ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
-          : { data: { repository: { pullRequest: { id: "PR_100" } } } };
+          : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: null } } } };
       return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
     }
     return gh(url, init);
@@ -488,4 +488,44 @@ test("queued PR whose dependencies merged is left queued (no dequeue)", async ()
   await withGithub(new Map<number, Live>([[100, "open"], [200, "merged"]]), () => pollMerges(data, engine, "tok"));
   assertEquals(messages.length, 0);
   assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+// PR #1314 review: a HELD run whose enqueue ack timed out sits `escalated` with an outstanding ledger
+// entry — the queue entry must still be withdrawn (and pending auto-merge disarmed), with no engine
+// wake-up, even though the row is not `queued`.
+test("held escalated PR with an outstanding queue entry is withdrawn without waking the engine", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "escalated"), merge_requested: 0 }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "enqueue-posted", at: "2026-12-01T00:00:00Z" }];
+  const graphql: string[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"]]));
+  let armed = true;
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      graphql.push(q);
+      if (q.includes("disablePullRequestAutoMerge")) armed = false;
+      const body = q.includes("dequeuePullRequest") || q.includes("disablePullRequestAutoMerge")
+        ? { data: { ok: { clientMutationId: null } } }
+        : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: armed ? { enabledAt: "t" } : null } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assert(graphql.some((q) => q.includes("disablePullRequestAutoMerge")), "pending auto-merge disarmed");
+  assert(graphql.some((q) => q.includes("dequeuePullRequest")), "queue entry withdrawn");
+  assertEquals(messages.length, 0, "no engine wake-up for a non-queued row");
+  assert((stores["merges"] ?? []).some((r: any) => String(r.outcome).includes("dequeued") || r.outcome === "dequeued"), "withdrawal recorded");
 });

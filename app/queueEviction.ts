@@ -26,6 +26,9 @@ export interface QueueEvictionDeps {
   loadProtocol: () => Promise<MergeProtocol | null>;
   /** Native `dequeuePullRequest`: true accepted, false refused, null no transport. */
   dequeueNative: () => Promise<boolean | null>;
+  /** Cancel a pending GitHub auto-merge request: true none pending (cancel confirmed), false refused /
+   * still armed, null no transport (PR #1314 review — a queue-less `queued` can be armed auto-merge). */
+  cancelAutoMerge: () => Promise<boolean | null>;
   /** Native queue membership: true enrolled, false authoritatively absent, null indeterminate. */
   nativeMembership: () => Promise<boolean | null>;
   /** PR comments (null = unreadable). */
@@ -83,6 +86,12 @@ export async function evictFromLandingQueue(deps: QueueEvictionDeps): Promise<Qu
     const posted = await deps.postComment(MERGIFY_DEQUEUE_COMMAND);
     return { kind: "pending", detail: posted ? `posted "${MERGIFY_DEQUEUE_COMMAND}"` : "dequeue comment refused" };
   }
+  // Disarm GitHub auto-merge FIRST (PR #1314 review): `queued` may mean "auto-merge enabled, checks
+  // pending" with no queue entry yet, so a refused dequeue + absent membership would otherwise count
+  // as removal while auto-merge can still land the PR.
+  const disarmed = await deps.cancelAutoMerge();
+  if (disarmed === null) return { kind: "pending", detail: "no GitHub transport" };
+  if (disarmed === false) return { kind: "pending", detail: "pending auto-merge could not be cancelled" };
   const dequeued = await deps.dequeueNative();
   if (dequeued === true) return { kind: "removed", detail: "native merge queue accepted the dequeue" };
   if (dequeued === null) return { kind: "pending", detail: "no GitHub transport" };

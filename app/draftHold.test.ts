@@ -30,3 +30,13 @@ test("recovered-draft provenance: only the app's recovered body is exempt (#1140
   assertEquals(isRecoveredDraftBody("WIP: my own draft"), false);
   assertEquals(isRecoveredDraftBody(null), false);
 });
+
+// PR #1314 review: BOTH nwf recovery builders mark their drafts as the app's own — the feature-run
+// blocked reconcile (`reconcilePrBody`) too, including legacy pre-marker bodies on existing PRs.
+test("isRecoveredDraftBody recognises feature-reconcile drafts, new and legacy (#1140)", async () => {
+  const { reconcilePrBody } = await import("./featureReconcile.ts");
+  const body = reconcilePrBody("o/r#5", "feat/x");
+  assertEquals(isRecoveredDraftBody(body), true, "a fresh feature-reconcile body carries the marker");
+  assertEquals(isRecoveredDraftBody(body.replace(RECOVERED_DRAFT_MARKER, "")), true, "the legacy body is recognised");
+  assertEquals(isRecoveredDraftBody("Opened as draft, please review."), false, "a human draft is not");
+});

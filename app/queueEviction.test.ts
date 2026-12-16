@@ -15,6 +15,7 @@ function deps(over: Partial<QueueEvictionDeps>, log: string[] = []): QueueEvicti
       log.push("dequeueNative");
       return true;
     },
+    cancelAutoMerge: async () => true,
     nativeMembership: async () => null,
     readComments: async () => [],
     postComment: async (body) => {
@@ -121,4 +122,19 @@ test("mergify: a `left` report older than the outstanding enqueue is not a remov
   );
   assertEquals(r.kind, "pending");
   assertEquals(log, [`post:${MERGIFY_DEQUEUE_COMMAND}`]);
+});
+
+// PR #1314 review: `queued` can be an ARMED auto-merge with no queue entry yet — a refused dequeue +
+// absent membership is not a removal until the pending auto-merge is confirmed cancelled.
+test("native queue: a pending auto-merge that cannot be cancelled is never a removal", async () => {
+  for (const cancelled of [false, null]) {
+    const log: string[] = [];
+    const r = await evictFromLandingQueue(
+      deps({ cancelAutoMerge: async () => cancelled, dequeueNative: async () => false, nativeMembership: async () => false }, log),
+    );
+    assertEquals(r.kind, "pending");
+    assertEquals(log, [], "no dequeue is attempted while auto-merge stays armed");
+  }
+  const ok = await evictFromLandingQueue(deps({ dequeueNative: async () => false, nativeMembership: async () => false }));
+  assertEquals(ok.kind, "removed", "auto-merge confirmed disarmed + absent from the queue = removed");
 });

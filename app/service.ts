@@ -55,6 +55,7 @@ import {
   frictionIntervalMs,
   frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
 import {
+  cancelPendingAutoMerge,
   classifyMergeability,
   classifyPrLiveness,
   coalesceTitle,
@@ -1137,10 +1138,14 @@ export async function submitPr(
   headShaOverride: string | null = null,
   customInstructions: string | null = null,
   agentSla: ResolvedAgentSla | null = null,
+  /** `true` ONLY from an operator door (PR #1314 review): an explicit `autoMerge: true` resubmit then
+   *  releases a durable merge hold. Automated callers (delivery connector, slice converge, adopt…)
+   *  pass their INHERITED intent, which must never restore `merge_requested = 1`. */
+  releaseHold = false,
 ) {
   return withPrSubmitLock(parsed.prKey, async () => {
     try {
-      return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla);
+      return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
@@ -1162,6 +1167,7 @@ async function submitPrCritical(
   headShaOverride: string | null = null,
   customInstructions: string | null = null,
   agentSlaArg: ResolvedAgentSla | null = null,
+  releaseHold = false,
 ) {
   // Merge intent (issue #916): `autoMerge` is the CANONICAL positive form end to end — the same name
   // the feature/convergence-loop/plan-fanout doors accept. The legacy inverted `convergeOnly`
@@ -1323,7 +1329,7 @@ async function submitPrCritical(
       // the convergence-stage write match no row — returning success with the hold never applied.
       // Re-read, apply under the owner's policy lock, then VERIFY; retry while ownership moves, and
       // fail the submission (never answer "reconciled") if it cannot settle.
-      const wanted = !mergeIntent ? 0 : autoMerge === true ? 1 : null;
+      const wanted = !mergeIntent ? 0 : autoMerge === true && releaseHold ? 1 : null;
       let settled = wanted === null;
       for (let attempt = 0; attempt < 5 && !settled; attempt++) {
         const cur = await table.get(parsed.prKey);
@@ -1682,7 +1688,10 @@ async function submitPrCritical(
         // An INTERNAL handoff (`handingBack`, e.g. `pr.reconverge`) carries the run's durable operator
         // hold (issue #1140): a `merge_requested = 0` the operator stamped must not be reset to 1 by the
         // handoff's stale `autoMerge=true` — only an explicit operator request restores it.
-        merge_requested: handingBack && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
+        // Keyed on `handoffFrom` (an internal caller), NOT `handingBack` (PR #1314 review): a keyless
+        // handoff retry (first attempt wrote `process_key = null`) is no longer owner-matched, yet it is
+        // still the internal handoff carrying the stale `autoMerge=true`.
+        merge_requested: handoffFrom != null && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
         merge_human_approval: gated ? 1 : 0,
         // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
         // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
@@ -3928,6 +3937,37 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   // `mergeQueueEntry` stays `true`, so `queuedVerdict` keeps waiting. Eviction re-arms the merge
   // poller (`merge-evicted` → `arm-merge`), re-running the mergeable gate so the existing
   // auto-rebase / fix-ci / re-enqueue machinery resolves whatever dropped it.
+  // HELD rows OUTSIDE `queued` (PR #1314 review): an enqueue whose acknowledgement timed out can leave
+  // the run `escalated` (or any non-queued status) while the `merges` ledger still holds its
+  // outstanding `enqueue-posted` entry — Mergify can still land it. Withdraw that queue entry for
+  // every held row regardless of workflow status; only the ENGINE wake-up (the `queued` loop below)
+  // is gated on an open subscription, never the withdrawal itself.
+  for (const pr of await prs(data).find({ merge_requested: 0 })) {
+    if (pr.status === "queued" || pr.status === "merged") continue;
+    const { repo, number, pr_key: prKey } = pr;
+    try {
+      const outstanding = await hasOutstandingQueueEntry(data, prKey);
+      if (outstanding === null) continue;
+      const eviction = await evictFromLandingQueue({
+        loadProtocol: () => loadMergeProtocolChecked(repo, token),
+        dequeueNative: () => dequeuePr(repo, number, token),
+        cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
+        nativeMembership: async () =>
+          (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
+        readComments: () => listIssueComments(repo, Number(number), token),
+        postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+        since: outstanding.since,
+      });
+      if (eviction.kind !== "removed") {
+        console.log(`[poller] held ${pr.status} PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
+        continue;
+      }
+      await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
+      console.log(`[poller] held ${pr.status} PR's outstanding queue entry withdrawn -> ${prKey}`);
+    } catch (err) {
+      console.warn(`[poller] held-PR queue withdrawal ${prKey}: ${err}`);
+    }
+  }
   for (const pr of await prs(data).find({ status: "queued" })) {
     const { repo, number, pr_key: prKey } = pr;
     try {
@@ -3953,6 +3993,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const eviction = await evictFromLandingQueue({
           loadProtocol: () => loadMergeProtocolChecked(repo, token),
           dequeueNative: () => dequeuePr(repo, number, token),
+          cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
           nativeMembership: async () =>
             (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
           readComments: () => listIssueComments(repo, Number(number), token),
@@ -3988,6 +4029,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const eviction = await evictFromLandingQueue({
           loadProtocol: () => loadMergeProtocolChecked(repo, token),
           dequeueNative: () => dequeuePr(repo, number, token),
+          cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
           nativeMembership: async () =>
             (await fetchPrState(repo, number, token, { withMergeQueue: true }))?.mergeQueueEntry ?? null,
           readComments: () => listIssueComments(repo, Number(number), token),

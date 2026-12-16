@@ -1492,3 +1492,40 @@ test("pr.merge #1140: a hold placed after the entry check is re-checked before t
     });
   }
 });
+
+// PR #1314 review: the late remote draft re-read must run BEFORE the final head read — a push landing
+// DURING that re-read (after the write-ahead row) must be caught, never get a queue command.
+test("pr.merge #1140: a push during the late draft re-read before posting retries and never posts", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    let head = "abcdef1234567";
+    let reserved = false;
+    const table = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "merges") return t;
+      return {
+        ...t,
+        insert: async (row: any) => {
+          if (row.outcome === "enqueue-posted") reserved = true;
+          return t.insert(row);
+        },
+      };
+    };
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => head,
+      readIsDraft: async () => {
+        if (reserved) head = "fffffff0000000"; // push lands mid late-draft-read
+        return false;
+      },
+      readComments: async () => [mergifyReply("Queue requested")],
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    });
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 0, "no queue command for the unreviewed head");
+  });
+});
