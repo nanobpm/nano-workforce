@@ -7226,8 +7226,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubmitResult"
-        "202":
-          description: The loop was started (or refreshed).
+        "201":
+          description: A new convergence loop was created and started.
           content:
             application/json:
               schema:

@@ -4113,6 +4113,7 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
       pull_requests: { rows: [live], key: "pr_key" },
       escalations: { rows: [], key: "id" },
       pr_dependencies: { rows: [], key: "pr_key" },
+      run_agent_sla: { rows: [{ subject_key: PR_KEY, timeout: "PT3H", source: "label:size/L" }], key: "subject_key" },
     };
     const data = {
       table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
@@ -4146,6 +4147,7 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(res.body.effective.maxRounds, 5);
     assertEquals(res.body.effective.autoResolveEscalations, true);
     assertEquals(res.body.effective.customInstructions.present, false);
+    assertEquals(res.body.effective.agentSla, { timeout: "PT3H", source: "label:size/L" }, "the live run's persisted SLA is reported");
     assertEquals(res.body.warnings, [], "no free-text warning");
     assertEquals(res.body.reconciled.ignored.map((i: any) => i.field).sort(), ["autoMerge", "customInstructions", "maxRounds"]);
     assertEquals(res.body.reconciled.applied, [
@@ -4170,6 +4172,16 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(policy.body.reconciled.ignored.map((i: any) => i.field), ["agentSlaTimeout"]);
     const again = await call({ pr: PR_KEY, autoAcceptAfterRounds: 3 });
     assertEquals(again.body.reconciled.unchanged, ["autoAcceptAfterRounds"]);
+
+    // `convergeOnly` alone (either value) is the merge-intent alias and is reconciled too.
+    const aliasFalse = await call({ pr: PR_KEY, convergeOnly: false });
+    // (the loop was narrowed to review-only above, so a widening alias is reported as ignored)
+    assertEquals(aliasFalse.body.reconciled.ignored.map((i: any) => i.field), ["autoMerge"], "convergeOnly:false ⇒ autoMerge:true is reconciled, not dropped");
+    const aliasTrue = await call({ pr: PR_KEY, convergeOnly: true });
+    assertEquals(aliasTrue.body.reconciled.unchanged, ["autoMerge"]);
+    // Both supplied: autoMerge wins and the adopted response carries the precedence warning.
+    const both = await call({ pr: PR_KEY, autoMerge: false, convergeOnly: false });
+    assertEquals(both.body.warnings, ["convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)"]);
 
     // A legacy row (merge_requested NULL): unknown intent gets its own reason, not "fixed once set".
     (stores.pull_requests.rows[0] as any).merge_requested = null;

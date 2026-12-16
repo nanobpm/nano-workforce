@@ -200,7 +200,10 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
 }
 
 /** The live run's effective settings after an adoption, in the canonical {@link EffectiveSettings} shape. */
-export function adoptedEffectiveSettings(s: AdoptionSnapshot): EffectiveSettings {
+export function adoptedEffectiveSettings(
+  s: AdoptionSnapshot,
+  agentSla: { timeout: string; source: string } | null = null,
+): EffectiveSettings {
   return {
     converge: null,
     autoMerge: s.autoMerge,
@@ -210,7 +213,7 @@ export function adoptedEffectiveSettings(s: AdoptionSnapshot): EffectiveSettings
     autoResolveEscalations: s.autoResolveEscalations,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
     baseBranch: null,
-    agentSla: null,
+    agentSla: agentSla ? { timeout: agentSla.timeout, source: agentSla.source } : null,
   };
 }
 
