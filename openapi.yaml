@@ -5461,6 +5461,7 @@ paths:
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
+          example: "owner/repo"
           required: false
           schema:
             type: array
@@ -5469,6 +5470,7 @@ paths:
           description: "Only rows in this owner/repo (repeatable)."
         - name: key
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: array
@@ -5492,6 +5494,7 @@ paths:
           description: "true → only rows parked on an open escalation; false → only rows without one."
         - name: updatedSince
           in: query
+          example: "2026-01-31T12:00:00Z"
           required: false
           schema:
             type: string
@@ -5714,12 +5717,14 @@ paths:
           description: Filter to one review state (the Auto-resolutions view defaults to `pending`).
         - name: subject
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: Filter to one subject key (e.g. `owner/repo#123` or a delivery run key).
         - name: kind
           in: query
+          example: "feature-escalation"
           required: false
           schema:
             type: string
@@ -5855,6 +5860,7 @@ paths:
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
+          example: "owner/repo"
           required: false
           schema:
             type: array
@@ -5863,6 +5869,7 @@ paths:
           description: "Only escalations whose subject is in this owner/repo (repeatable)."
         - name: key
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: array
@@ -5900,6 +5907,7 @@ paths:
       parameters:
         - name: root
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
@@ -5929,12 +5937,14 @@ paths:
       parameters:
         - name: prKey
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: The PR key ("<owner>/<repo>#<number>"). Provide this or processInstanceKey.
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
@@ -5978,6 +5988,7 @@ paths:
       parameters:
         - name: key
           in: query
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -6030,6 +6041,7 @@ paths:
       parameters:
         - name: key
           in: query
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -6045,6 +6057,7 @@ paths:
           description: The state to wait for.
         - name: timeout
           in: query
+          example: "PT10M"
           required: false
           schema:
             type: string
@@ -6305,6 +6318,7 @@ paths:
       parameters:
         - name: stream
           in: query
+          example: "job:2251799813685250"
           required: false
           schema:
             type: string
@@ -6326,18 +6340,21 @@ paths:
             when supplied without `stream`.
         - name: jobKey
           in: query
+          example: "2251799813685250"
           required: false
           schema:
             type: string
           description: Return only the transcript for this Camunda-8 job key (its `job:<jobKey>` stream).
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only transcripts whose (still-known) correlation names this process instance.
         - name: elementInstanceKey
           in: query
+          example: "2251799813685251"
           required: false
           schema:
             type: string
@@ -6345,12 +6362,14 @@ paths:
             resolves a session to one occupancy of a looping / retried activity, unlike the static elementId.
         - name: planKey
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: Return only transcripts whose (still-known) correlation names this plan / epic key.
         - name: instance
           in: query
+          example: "worker-1"
           required: false
           schema:
             type: string
@@ -6358,12 +6377,14 @@ paths:
             per-worker history view. Survives worker exit / process restart.
         - name: since
           in: query
+          example: "2026-01-31T12:00:00Z"
           required: false
           schema:
             type: string
           description: Return only sessions created at or after this ISO-8601 instant.
         - name: until
           in: query
+          example: "2026-01-31T13:00:00Z"
           required: false
           schema:
             type: string
@@ -6416,6 +6437,7 @@ paths:
       parameters:
         - name: stream
           in: path
+          example: "job:2251799813685250"
           required: true
           schema:
             type: string
@@ -6471,24 +6493,28 @@ paths:
       parameters:
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only agent instances owned by this process instance.
         - name: rootProcessInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only agent instances in this root process-instance hierarchy.
         - name: elementId
           in: query
+          example: "implement-task"
           required: false
           schema:
             type: string
           description: Return only agent instances owned by this BPMN element (the AI-agent task).
         - name: status
           in: query
+          example: "THINKING"
           required: false
           schema:
             type: string
@@ -6531,6 +6557,7 @@ paths:
       parameters:
         - name: agentInstanceKey
           in: path
+          example: "2251799813685252"
           required: true
           schema:
             type: string
@@ -6551,6 +6578,7 @@ paths:
           description: Only turns produced in this agent-loop iteration.
         - name: elementInstanceKey
           in: query
+          example: "2251799813685251"
           required: false
           schema:
             type: string
@@ -6799,6 +6827,7 @@ paths:
         # client-usable as-is (no request body; the inline-mcp-bodies generator does not apply here).
         - name: section
           in: query
+          example: "orient"
           required: false
           schema:
             type: string
@@ -8125,6 +8154,7 @@ paths:
       parameters:
         - name: digest
           in: path
+          example: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
           required: true
           schema:
             type: string
@@ -8176,6 +8206,7 @@ paths:
       parameters:
         - name: runKey
           in: path
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -8623,6 +8654,7 @@ paths:
       parameters:
         - name: id
           in: path
+          example: "release-train-1a2b3c4d"
           required: true
           schema:
             type: string
@@ -8662,6 +8694,7 @@ paths:
       parameters:
         - name: id
           in: path
+          example: "release-train-1a2b3c4d"
           required: true
           schema:
             type: string
@@ -8748,6 +8781,7 @@ paths:
       parameters:
         - name: issue
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
