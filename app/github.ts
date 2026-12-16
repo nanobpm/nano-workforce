@@ -3094,7 +3094,7 @@ async function branchHeadSha(repo: string, branch: string, token: string): Promi
     } catch (err) {
       if (err instanceof MalformedRefError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (/\b404\b|not found|no such/i.test(msg)) return null;
+      if (isNotFoundMessage(msg)) return null;
       throw err;
     }
   }
