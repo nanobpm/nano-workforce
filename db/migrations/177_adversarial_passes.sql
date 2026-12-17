@@ -24,17 +24,7 @@ CREATE INDEX IF NOT EXISTS ix_adversarial_passes_created ON adversarial_passes (
 -- Velocity panel read model: per-day hit rate of the stage, plus the mean rounds-to-merge of the PRs
 -- merged that day (the outcome the stage exists to shorten).
 CREATE VIEW IF NOT EXISTS "adversarial_hit_rate" AS
-SELECT
-  p.day AS day,
-  p.passes AS passes,
-  p.blocking_passes AS blocking_passes,
-  ROUND(100.0 * p.blocking_passes / p.passes, 1) AS hit_rate_pct,
-  p.findings_blocking AS findings_blocking,
-  p.findings_minor AS findings_minor,
-  p.avg_duration_s AS avg_duration_s,
-  m.merged AS merged,
-  m.avg_rounds_to_merge AS avg_rounds_to_merge
-FROM (
+WITH p AS (
   SELECT
     substr(created_at, 1, 10) AS day,
     COUNT(*) AS passes,
@@ -44,8 +34,7 @@ FROM (
     CAST(AVG(duration_ms) / 1000 AS INTEGER) AS avg_duration_s
   FROM adversarial_passes
   GROUP BY substr(created_at, 1, 10)
-) p
-LEFT JOIN (
+), m AS (
   SELECT
     substr(merged_at, 1, 10) AS day,
     COUNT(*) AS merged,
@@ -53,4 +42,21 @@ LEFT JOIN (
   FROM pull_requests
   WHERE merged_at IS NOT NULL
   GROUP BY substr(merged_at, 1, 10)
-) m ON m.day = p.day;
+), days AS (
+  -- Union of pass days and merge days: a merge-only day (no passes, e.g. the stage disabled) still
+  -- shows its merge count and rounds-to-merge.
+  SELECT day FROM p UNION SELECT day FROM m
+)
+SELECT
+  d.day AS day,
+  COALESCE(p.passes, 0) AS passes,
+  COALESCE(p.blocking_passes, 0) AS blocking_passes,
+  CASE WHEN p.passes > 0 THEN ROUND(100.0 * p.blocking_passes / p.passes, 1) END AS hit_rate_pct,
+  COALESCE(p.findings_blocking, 0) AS findings_blocking,
+  COALESCE(p.findings_minor, 0) AS findings_minor,
+  p.avg_duration_s AS avg_duration_s,
+  COALESCE(m.merged, 0) AS merged,
+  m.avg_rounds_to_merge AS avg_rounds_to_merge
+FROM days d
+LEFT JOIN p ON p.day = d.day
+LEFT JOIN m ON m.day = d.day;
