@@ -1346,7 +1346,7 @@ async function laneSerialisedPairs(
   // is irrelevant — and recomputing it for the repo's whole history made enrollment O(history).
   const repo = parsePr(selfKey)?.repo;
   const live = (await prsTracking(data).all()).filter(
-    (p) => p.pr_key !== selfKey && p.repo === repo && !TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged",
+    (p) => p.pr_key !== selfKey && p.repo === repo && (isEnrolling(p.pr_key) || (!TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged")),
   );
   for (const p of live) cache.set(p.pr_key, await peersOf(p.pr_key));
   // Lane waits are DIRECTED by the canonical landing order (#1137 review): modelling both directions

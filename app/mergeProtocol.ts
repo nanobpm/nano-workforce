@@ -253,7 +253,7 @@ export async function loadMergeProtocolChecked(
     if (block !== null) {
       protocol = parseMergeProtocol(parseJsonLoose(block));
     } else {
-      const json = await fetchFile(repo, ".github/merge-protocol.json", token);
+      const json = await fetchFile(repo, ".github/merge-protocol.json", token, opts);
       if (json !== null) protocol = parseMergeProtocol(parseJsonLoose(json));
     }
   } catch {
