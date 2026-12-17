@@ -3491,17 +3491,26 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
       convergeConnectors.set(node.id, isRecord(node.connector.payload) ? node.connector.payload.pr : undefined);
     }
   }
+  const edges: unknown[] = Array.isArray(graph.edges) ? graph.edges : [];
+  // A `default: true` edge is only a conditional branch when its source ALSO has a guarded (`when`)
+  // sibling — a lone default always fires (mirrors the compiler's split detection), so it is decided
+  // from the source's effective fan-out, not the edge marker alone.
+  const guardedSources = new Set<string>();
+  for (const edge of edges) {
+    if (!isRecord(edge) || typeof edge.from !== "string" || edge.when === undefined || edge.default === true) continue;
+    guardedSources.add(resolveDeliveryFrom(edge.from, nodeFacts).nodeId);
+  }
   const bound = new Map<string, BoundFact[]>();
-  for (const edge of Array.isArray(graph.edges) ? graph.edges : []) {
+  for (const edge of edges) {
     if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
     if (!convergeConnectors.has(edge.to)) continue;
-    // A CONDITIONAL edge (a `when` guard or the `default` branch) only enrolls the PR on the branch it
+    // A CONDITIONAL edge (a `when` guard, or the `default` branch of a guarded split) only enrolls the PR on the branch it
     // guards; a sibling branch can bypass enrollment and leave the PR unmanaged. Enrollment must be
     // guaranteed, so only an unconditional edge exempts its producer (fail closed). It still COUNTS
     // toward the binding (at runtime its fact reaches the connector when its branch fires, making an
     // auto-bind ambiguous), so it is recorded but tagged and never itself exempts.
-    const conditional = edge.when !== undefined || edge.default === true;
     const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
+    const conditional = edge.when !== undefined || (edge.default === true && guardedSources.has(nodeId));
     if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
     const list = bound.get(edge.to) ?? [];
     list.push({ from: nodeId, name: fact, value: { producer: nodeId, conditional } });

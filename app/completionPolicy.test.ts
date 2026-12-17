@@ -78,7 +78,13 @@ describe("completion policy — authoring-time gate (#553)", () => {
     // A conditional (guarded or default) edge does not guarantee enrollment: the producer is NOT exempt.
     const guarded = { ...agent("a"), emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] };
     assert.deepEqual(ids({ name: "when", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", when: "a.drive", equals: true }] }), ["nodes[0].agent"]);
-    assert.deepEqual(ids({ name: "dflt", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", default: true }] }), ["nodes[0].agent"]);
+    // A default edge with a guarded sibling is a real branch: the guarded arm bypasses enrollment.
+    const other = { id: "other", kind: "agent", agent: { jobType: "senior:feature", land: "none" } };
+    assert.deepEqual(ids({ name: "dflt", nodes: [guarded, conn(), other], edges: [{ from: "a.pr", to: "land", default: true }, { from: "a", to: "other", when: "a.drive", equals: true }] }), ["nodes[0].agent"]);
+    // …but a LONE default edge always fires: enrollment stays guaranteed, so the producer is exempt.
+    const lone = { name: "lone", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", default: true }] };
+    assert.deepEqual(validateDeliveryGraph(lone), []);
+    assert.deepEqual(ids(lone), []);
     // Mixed unconditional + conditional producers: the conditional fact still counts toward the
     // runtime auto-bind ambiguity, so neither producer is exempt (guarded or default sibling).
     const gb = { ...agent("b"), emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] };
