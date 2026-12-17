@@ -2498,10 +2498,8 @@ components:
           description: The full operator guide as markdown.
     AgentSkill:
       type: object
-      description: The portable Nano Workforce operator skill (SKILL.md) — a thin bootstrap an agent
-        runtime loads on demand. It resolves which instance to drive and then fetches the live
-        operator guide. The `skill` markdown has any embedded example keyed to this instance's
-        `baseUrl`.
+      description: A Nano Workforce agent skill (SKILL.md) — the c8ctl bootstrap or the c8ctl nwf
+        driver. The `skill` markdown has its examples keyed to this instance's `baseUrl`.
       additionalProperties: false
       required:
         - format
@@ -6950,19 +6948,31 @@ paths:
       operationId: getAgentSkill
       x-cli:
         command: [guide, skill]
-      summary: The portable operator skill (markdown SKILL.md) an agent runtime loads on demand — a
-        thin bootstrap that resolves which instance to drive, then fetches the live operator guide
-        (GET /agent). Surfaced from the Overview tab's "Agent Instructions" prompt.
+      summary: Agent skill (markdown SKILL.md) — the c8ctl bootstrap (default), or the c8ctl nwf
+        driver with variant=driver. Keyed to this instance.
       security:
         - hookSecret: []
         - {}
+      parameters:
+        - name: variant
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [bootstrap, driver]
       responses:
         "200":
-          description: The operator skill, with any example keyed to this instance.
+          description: The skill, keyed to this instance.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AgentSkill"
+        "400":
+          description: Unknown variant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationError"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:

@@ -735,7 +735,8 @@ return `401` without it. **Operator-only doors stay operator-only** —
 delivery-graph **dispatch** (and the stage/dismiss lifecycle) is `x-mcp`-excluded, so the
 human clicking Dispatch in the cockpit remains the approval (ADR 0005). MCP is a **third
 door**: `GET /app/api/agent` and `GET /app/api/agent/skill` are unchanged for agents
-without it.
+without it. The primary agent bootstrap is the c8ctl one served at `GET /app/api/agent/skill`
+(see [`skills/README.md`](skills/README.md)).
 
 The full recipe — multiple instances, Basic-Auth-fronted instances, LAN exposure,
 verification and wedged-instance debugging prompts — is the **agent-configuration

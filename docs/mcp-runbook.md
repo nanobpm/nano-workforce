@@ -312,8 +312,9 @@ that a large/dense graph stages fast rather than timing out.
 Agents without MCP are unchanged — resolve the instance, then
 `curl -sS $BASE/agent | jq -r .instructions`, or load the
 [`nano-workforce` skill](../skills/nano-workforce/SKILL.md), which fetches the same
-live guide. `GET /app/api/agent` and `GET /app/api/agent/skill` keep working exactly as
-before.
+live guide through the generated `c8ctl nwf` CLI (the primary path, see
+[`skills/README.md`](../skills/README.md)). `GET /app/api/agent` and `GET /app/api/agent/skill`
+keep working.
 
 ### Addressable guide (MCP) — `getAgentGuide`
 
