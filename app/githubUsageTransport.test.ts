@@ -56,3 +56,32 @@ test("githubFetch costs a REST call from the x-ratelimit-used delta and flags a 
   assertEquals(calls.map((c) => c.rateLimited), [false, false, true]);
   assertEquals(calls.every((c) => c.pool === "core"), true);
 });
+
+test("githubFetch bills GET /rate_limit nothing even when another client advanced the counter", async () => {
+  resetGithubUsageForTests();
+  const hdr = (used: string) => ({ "x-ratelimit-resource": "core", "x-ratelimit-used": used, "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "700" });
+  const responses = [new Response("[]", { status: 200, headers: hdr("10") }), new Response("{}", { status: 200, headers: hdr("60") }), new Response("[]", { status: 200, headers: hdr("61") })];
+  const fetchImpl = async () => responses.shift() ?? new Response("{}");
+  await githubFetch("https://api.github.com/repos/o/r/pulls", { site: "github.list-open-prs" }, fetchImpl);
+  await githubFetch("https://api.github.com/rate_limit", { site: "github.fetch-rate-limit" }, fetchImpl);
+  await githubFetch("https://api.github.com/repos/o/r/pulls?p=2", { site: "github.list-open-prs" }, fetchImpl);
+  // The sampler is free; the counter observation still advanced, so the next call's delta is its own.
+  assertEquals(drainGithubCalls().map((c) => c.cost), [null, 0, 1]);
+});
+
+test("githubFetch flags an HTTP-200 GraphQL RATE_LIMITED error and a secondary-limit 403 as rate-limited", async () => {
+  resetGithubUsageForTests();
+  const responses = [
+    new Response(JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] }), { status: 200, headers: { "x-ratelimit-resource": "graphql", "x-ratelimit-remaining": "0" } }),
+    new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), { status: 403, headers: { "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4000" } }),
+    new Response(JSON.stringify({ message: "Resource not accessible by integration" }), { status: 403, headers: { "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4000" } }),
+    // A successful body that merely mentions a rate limit is not a rate limit.
+    new Response(JSON.stringify([{ title: "rate limit docs" }]), { status: 200, headers: { "x-ratelimit-resource": "core" } }),
+  ];
+  const fetchImpl = async () => responses.shift() ?? new Response("{}");
+  await githubFetch("https://api.github.com/graphql", { site: "github.q", method: "POST", body: "{}" }, fetchImpl);
+  await githubFetch("https://api.github.com/repos/o/r/pulls", { site: "github.a" }, fetchImpl);
+  await githubFetch("https://api.github.com/repos/o/r/pulls?b", { site: "github.b" }, fetchImpl);
+  await githubFetch("https://api.github.com/repos/o/r/issues", { site: "github.c" }, fetchImpl);
+  assertEquals(drainGithubCalls().map((c) => c.rateLimited), [true, true, false, false]);
+});

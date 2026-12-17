@@ -203,7 +203,8 @@ export function resetGithubUsageForTests(): void {
 
 /** Whether a failure text / status indicates a rate limit. */
 export function isRateLimited(status: number | null, text = ""): boolean {
-  return status === 429 || /rate limit/i.test(text);
+  // "rate limit" (primary/secondary prose), GraphQL's `RATE_LIMITED` type, and abuse detection.
+  return status === 429 || /rate[ _]limit|abuse detection/i.test(text);
 }
 
 /** Persist the buffered nwf calls. Returns rows written. */
@@ -384,18 +385,33 @@ export function poolWindow(pool: string, samples: readonly RateSampleRow[], from
     }
     prev = s;
   }
-  // The state in effect at `from` also describes the window until the first in-window change.
+  // The state in effect at `from` also describes the window until the first in-window change — but
+  // only while its reset window is still open: past `reset_at` it describes nothing (issue #1345).
   const inEffect = [...samples].reverse().find((s) => Date.parse(s.sampled_at) <= fromMs) ?? null;
-  if (inEffect) {
+  if (inEffect && !(Date.parse(inEffect.reset_at) <= fromMs)) {
     out.limit = Math.max(out.limit ?? 0, inEffect.rate_limit);
     out.minRemaining = out.minRemaining === null ? inEffect.remaining : Math.min(out.minRemaining, inEffect.remaining);
   }
-  // Coverage: unobserved time (before the first sample) is unknown, not zero spend.
-  const firstInside = samples.find((s) => Date.parse(s.sampled_at) >= fromMs && Date.parse(s.sampled_at) < toMs);
-  const startMs = inEffect ? fromMs : firstInside ? Date.parse(firstInside.sampled_at) : toMs;
-  out.coveredMinutes = Math.max(0, toMs - startMs) / 60_000;
+  out.coveredMinutes = sampleCoverageMs(samples, fromMs, toMs) / 60_000;
   out.exhausted = out.minRemaining === 0;
   return out;
+}
+
+/** Pure: the observed time in [from, to). Samples are change-only, so each one vouches for the pool
+ * until the next sample — but never past its own `reset_at`: a sampler that is running records a new
+ * row at every reset (the reset time changes), so a gap past a reset is downtime or failed sampling,
+ * i.e. unknown, not a carried-forward observation. */
+export function sampleCoverageMs(samples: readonly RateSampleRow[], fromMs: number, toMs: number): number {
+  let covered = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const t = Date.parse(samples[i].sampled_at);
+    const next = i + 1 < samples.length ? Date.parse(samples[i + 1].sampled_at) : toMs;
+    const reset = Date.parse(samples[i].reset_at);
+    const a = Math.max(t, fromMs);
+    const b = Math.min(next, Number.isFinite(reset) ? reset : next, toMs);
+    if (b > a) covered += b - a;
+  }
+  return covered;
 }
 
 function poolSamplesFor(db: SqliteDb, pool: string, fromIso: string, toIso: string): RateSampleRow[] {
@@ -450,6 +466,9 @@ function tryBegin(db: SqliteDb): boolean {
   }
 }
 
+/** Complete hours re-folded on every rollup pass so records arriving after their hour closed count. */
+export const USAGE_RECOMPUTE_HOURS = 3;
+
 /** Fold every complete hour not yet rolled up, then apply retention. Idempotent (upserts by surrogate
  * id; the watermark only advances with a whole hour), and an hour missed while the app was down is
  * caught up from raw data, which is pruned only AFTER the catch-up. Defers (writes nothing) while
@@ -463,8 +482,14 @@ export function rollupGithubUsage(db: SqliteDb, nowMs: number): { hours: number;
   ]
     .filter((t): t is string => t !== null)
     .map((t) => Date.parse(t));
-  let start: number | null = mark ? Date.parse(mark) + HOUR_MS : earliest.length ? hourFloor(Math.min(...earliest)) : null;
+  const firstData = earliest.length ? hourFloor(Math.min(...earliest)) : null;
+  let start: number | null = mark ? Date.parse(mark) + HOUR_MS : firstData;
+  // Late records (a broker batch for 10:59 ingested after the 11:00 rollup, or an nwf call stamped at
+  // its start that flushes after the hour closes) land in an already-watermarked hour: re-fold a
+  // bounded recent window every pass so they are counted (the upserts make this idempotent).
+  if (start !== null && firstData !== null) start = Math.max(firstData, Math.min(start, currentHour - USAGE_RECOMPUTE_HOURS * HOUR_MS));
   if (start !== null) start = Math.max(start, hourFloor(nowMs - USAGE_HOURLY_RETENTION_MS));
+  const markMs = mark ? Date.parse(mark) : null;
   const stamp = new Date(nowMs).toISOString();
   const pools = knownPools(db);
   let hours = 0;
@@ -512,7 +537,7 @@ export function rollupGithubUsage(db: SqliteDb, nowMs: number): { hours: number;
       }
       db.run(
         "INSERT INTO github_usage_rollup (id, last_hour) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET last_hour = excluded.last_hour",
-        [hourIso],
+        [markMs !== null && markMs > h ? mark : hourIso],
       );
       db.run("COMMIT");
       hours++;
@@ -671,8 +696,9 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       const rl = d.groups.filter((x) => x.pool === w.pool).reduce((s, x) => s + x.rateLimitedCalls, 0);
       if (w.exhausted || rl > 0) alerts.push({ t: d.t, pool: w.pool, exhausted: w.exhausted, rateLimitedCalls: rl });
     }
-    if (rateLimitedCalls > 0 && !d.pools.length) {
-      for (const p of new Set(d.groups.filter((x) => x.rateLimitedCalls > 0).map((x) => x.pool))) {
+    if (rateLimitedCalls > 0) {
+      const sampled = new Set(d.pools.map((w) => w.pool));
+      for (const p of new Set(d.groups.filter((x) => x.rateLimitedCalls > 0 && !sampled.has(x.pool)).map((x) => x.pool))) {
         alerts.push({ t: d.t, pool: p, exhausted: false, rateLimitedCalls: d.groups.filter((x) => x.pool === p).reduce((s, x) => s + x.rateLimitedCalls, 0) });
       }
     }
@@ -687,7 +713,12 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
   ]
     .sort((a, b) => b.cost - a.cost || b.calls - a.calls)
     .slice(0, TOP_N);
-  const firstSample = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM github_rate_samples WHERE pool = ?", [pool])[0]?.ts ?? null;
+  // Coverage start from the same data the range reads: raw samples (~48h) for 24h, the hourly rollups
+  // (kept far longer) otherwise — raw samples alone would claim the coverage began after pruning.
+  const firstSample =
+    source === "raw"
+      ? (db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM github_rate_samples WHERE pool = ?", [pool])[0]?.ts ?? null)
+      : (db.all<{ ts: string | null }>("SELECT MIN(hour) AS ts FROM github_pool_hourly WHERE pool = ? AND covered_minutes > 0", [pool])[0]?.ts ?? null);
   return {
     since: opts.since,
     from: new Date(fromMs).toISOString(),
@@ -699,7 +730,9 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       used: usedTotal,
       nwf: sum((p) => p.nwf),
       agent: sum((p) => p.agent),
-      unattributed: usedTotal === null ? null : sum((p) => p.unattributed),
+      // From the range totals, clamped once: summing per-hour clamped remainders overstates it when a
+      // sampled burn and its calls fall in adjacent hours.
+      unattributed: usedTotal === null ? null : round2(Math.max(0, usedTotal - sum((p) => (p.used === null ? 0 : p.nwf + p.agent)))),
       calls: series.reduce((s, p) => s + p.calls, 0),
       uncostedCalls: series.reduce((s, p) => s + p.uncostedCalls, 0),
     },

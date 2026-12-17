@@ -14,7 +14,7 @@
 // PR head re-read every tick is free), and derives how far to space the poll loop from the remaining
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
-import { attributedSite, graphqlCostOfText, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
+import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
 
 export type GithubFailureCause =
   | "rate-limit"
@@ -450,26 +450,54 @@ export type GithubFetchInit = RequestInit & { readonly site: string };
 async function recordFetchCall(site: string, url: string, r: Response, replayed: boolean, started: number): Promise<void> {
   const pool = urlPool(url, r.headers.get("x-ratelimit-resource"));
   const delta = usedDelta(pool, r.headers.get("x-ratelimit-used"), r.headers.get("x-ratelimit-reset"));
-  let cost: number | null = replayed ? 0 : delta;
-  if (pool === "graphql" && r.ok) {
+  // `GET /rate_limit` is free (mirrors recordGhCall): the delta above still advances the counter
+  // observation, but another client's spend since the last response must not be billed to the sampler.
+  let cost: number | null = replayed || isRateLimitEndpoint(url) ? 0 : delta;
+  const remaining = r.headers.get("x-ratelimit-remaining");
+  let rateLimited = r.status === 429 || (r.status === 403 && remaining !== null && Number(remaining) === 0);
+  if (!replayed && (!r.ok || pool === "graphql")) {
     try {
-      const c = graphqlCostOfText(await r.clone().text());
-      if (c !== null) cost = c;
+      const text = await r.clone().text();
+      if (pool === "graphql" && r.ok) {
+        const c = graphqlCostOfText(text);
+        if (c !== null) cost = c;
+        rateLimited ||= graphqlRateLimited(text);
+      }
+      // A secondary limit is a 403 with healthy primary quota whose only marker is the body message.
+      if (!r.ok) rateLimited ||= isRateLimited(r.status, text);
     } catch {
-      // keep the header-derived cost
+      // keep the header-derived cost / classification
     }
   }
-  const remaining = r.headers.get("x-ratelimit-remaining");
   recordGithubCall({
     ts: new Date(started).toISOString(),
     site: attributedSite(site),
     pool,
     transport: "token",
     status: r.status,
-    rateLimited: r.status === 429 || (r.status === 403 && remaining !== null && Number(remaining) === 0),
+    rateLimited,
     cost,
     durationMs: Date.now() - started,
   });
+}
+
+/** Whether `url` is the free `GET /rate_limit` endpoint. */
+function isRateLimitEndpoint(url: string): boolean {
+  try {
+    return new URL(url).pathname.replace(/\/+$/, "") === "/rate_limit";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether an HTTP-200 GraphQL body reports a `RATE_LIMITED` error (GitHub's GraphQL rate limit shape). */
+function graphqlRateLimited(text: string): boolean {
+  try {
+    const errors: unknown = Reflect.get(Object(JSON.parse(text)), "errors");
+    return Array.isArray(errors) && errors.some((e) => e !== null && typeof e === "object" && Reflect.get(e, "type") === "RATE_LIMITED");
+  } catch {
+    return false;
+  }
 }
 
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves

@@ -164,6 +164,16 @@
   fill: #7ee787;
 }
 
+.velocity-chart .line.limit {
+  stroke: #f85149;
+  stroke-dasharray: 6 4;
+}
+
+.velocity-chart .pt.limit,
+.velocity-chart .legend.limit {
+  fill: #f85149;
+}
+
 .quota-table table {
   border-collapse: collapse;
   font-size: 12px;

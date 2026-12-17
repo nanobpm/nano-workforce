@@ -1,11 +1,11 @@
-// A minimal in-memory SqliteDb over migration 177 (issue #1345) for the GitHub-usage tests.
+// A minimal in-memory SqliteDb over migration 178 (issue #1345) for the GitHub-usage tests.
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { SqliteDb } from "@nanobpm/agentic/presence";
 
 export function githubUsageDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(new URL("../db/migrations/177_github_usage.sql", import.meta.url), "utf8"));
+  raw.exec(readFileSync(new URL("../db/migrations/178_github_usage.sql", import.meta.url), "utf8"));
   type P = (string | number | null)[];
   const db = {
     exec: (sql: string) => raw.exec(sql),

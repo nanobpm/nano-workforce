@@ -68,3 +68,10 @@ test("renderGithubQuota with no samples says so", () => {
   const html = renderGithubQuota({ since: "24h", pool: "graphql", pools: ["core", "graphql"], totals: {}, coverage: { sampledMinutes: 0, rangeMinutes: 1440, firstSampleAt: null }, series: [] });
   assert(html.includes("No GitHub quota samples recorded"));
 });
+
+test("renderGithubQuota draws the pool limit as its own series, even without point markers", () => {
+  const series = Array.from({ length: 72 }, (_, i) => ({ t: new Date(Date.UTC(2026, 11, 1, i)).toISOString(), coveredMinutes: 60, used: 10, limit: 5000, nwf: 1, agent: 1, unattributed: 8, calls: 1, uncostedCalls: 0 }));
+  const html = renderGithubQuota({ since: "7d", source: "hourly", pool: "graphql", pools: ["graphql"], totals: {}, coverage: { sampledMinutes: 0, rangeMinutes: 1, firstSampleAt: null }, series });
+  assert(html.includes('<polyline class="line limit" data-series="limit"'));
+  assert(!html.includes("<circle"));
+});

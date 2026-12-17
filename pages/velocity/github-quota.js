@@ -104,6 +104,8 @@ export function renderGithubQuota(s) {
       { name: "nwf", values: series.map((p) => p.nwf), cls: "alt", title: (i, v) => `${at(i)}: nwf ${v}` },
       { name: "agents", values: series.map((p) => p.agent), cls: "alt2", title: (i, v) => `${at(i)}: agents ${v}` },
       { name: "unattributed", values: series.map((p) => p.unattributed), cls: "highlight", title: (i, v) => `${at(i)}: unattributed ${v}` },
+      // The pool limit is its own series (issue #1345): visible even when point markers are off.
+      { name: "limit", values: series.map((p) => p.limit), cls: "limit", title: (i, v) => `${at(i)}: limit ${v}` },
     ],
     { label: `${s.pool} points per hour`, height: 240, points: series.length <= 48 },
   )}</section>`;

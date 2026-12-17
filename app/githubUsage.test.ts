@@ -201,7 +201,8 @@ test("rollup folds complete hours idempotently; the hourly summary matches the r
   const r1 = rollupGithubUsage(db, now);
   assertEquals(r1.hours, 2);
   assertEquals(r1.deferred, false);
-  assertEquals(rollupGithubUsage(db, now).hours, 0);
+  // A repeat pass re-folds the recent window (late records) without double counting.
+  assertEquals(rollupGithubUsage(db, now).hours, 2);
   const hourly = githubUsageSummary(db, { since: "7d", nowMs: now });
   assertEquals(hourly.source, "hourly");
   assertEquals(hourly.totals.used, 60);
@@ -231,4 +232,51 @@ test("retention: raw rows go after 48h (keeping each pool's carried-in sample), 
   assertEquals(db.all<{ used: number }>("SELECT used FROM github_rate_samples ORDER BY id").map((r) => r.used), [2, 3]);
   assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM github_calls")[0]?.n, 1);
   assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM github_usage_hourly")[0]?.n, 0);
+});
+
+test("poolWindow: a carried-in sample covers nothing past its reset (downtime stays unknown)", () => {
+  const s = (t: number, used: number, reset: number) => ({ pool: "graphql", sampled_at: iso(t), rate_limit: 5000, used, remaining: 5000 - used, reset_at: iso(reset) });
+  // Sampled exhausted at 10:59 (window resets 11:00); the app was down for the next hour.
+  const w = poolWindow("graphql", [s(T0 - 60_000, 5000, T0)], T0, T0 + H);
+  assertEquals(w.coveredMinutes, 0);
+  assertEquals(w.exhausted, false);
+  // Within one window, coverage runs only until the sample's reset.
+  assertEquals(poolWindow("graphql", [s(T0 + 10 * 60_000, 5, T0 + 30 * 60_000)], T0, T0 + H).coveredMinutes, 20);
+});
+
+test("rollup re-folds recent hours so late records are counted", () => {
+  const db = githubUsageDb();
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 100, reset: (T0 + 10 * H) / 1000 } }), iso(T0));
+  rollupGithubUsage(db, T0 + H + 60_000);
+  ingestAgentCalls(db, [agent({ ts: iso(T0 + 59 * 60_000), cost: 7 })]);
+  rollupGithubUsage(db, T0 + H + 2 * 60_000);
+  const s = githubUsageSummary(db, { since: "7d", nowMs: T0 + 2 * H });
+  assertEquals(s.totals.agent, 7);
+});
+
+test("summary: hourly alerts cover a rate-limited pool absent from the sampled pools; first coverage from rollups", () => {
+  const db = githubUsageDb();
+  recordRateLimitSamples(db, rateBody({ core: { limit: 5000, used: 10, reset: (T0 + 10 * H) / 1000 } }), iso(T0));
+  ingestAgentCalls(db, [agent({ pool: "search", rateLimited: true })]);
+  rollupGithubUsage(db, T0 + 2 * H);
+  // Raw samples pruned (only the carried-in core row stays), the rollup keeps the history.
+  db.run("DELETE FROM github_rate_samples");
+  recordRateLimitSamples(db, rateBody({ core: { limit: 5000, used: 10, reset: (T0 + 99 * H) / 1000 } }), iso(T0 + 50 * H));
+  const s = githubUsageSummary(db, { since: "7d", nowMs: T0 + 51 * H, pool: "core" });
+  assertEquals(s.alerts.map((a) => a.pool), ["search"]);
+  assertEquals(s.coverage.firstSampleAt, iso(T0));
+});
+
+test("summary: unattributed comes from range totals, clamped once", () => {
+  const db = githubUsageDb();
+  const reset = (T0 + 10 * H) / 1000;
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 100, reset } }), iso(T0));
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 120, reset } }), iso(T0 + 50 * 60_000));
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 121, reset } }), iso(T0 + H + 10 * 60_000));
+  // The 20-point burn was sampled in hour 0 but the agent calls are stamped in hour 1.
+  ingestAgentCalls(db, [agent({ ts: iso(T0 + H + 5 * 60_000), cost: 20 })]);
+  const s = githubUsageSummary(db, { since: "24h", nowMs: T0 + 2 * H });
+  assertEquals(s.totals.used, 21);
+  assertEquals(s.totals.agent, 20);
+  assertEquals(s.totals.unattributed, 1);
 });
