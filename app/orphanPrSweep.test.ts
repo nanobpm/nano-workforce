@@ -175,7 +175,7 @@ function releaseDb(): { db: DatabaseSync; q: ReleaseQuerier } {
   db.exec(`CREATE TABLE task_completions (id INTEGER PRIMARY KEY AUTOINCREMENT, process_instance_key TEXT, actor_id TEXT NOT NULL,
     variables_json TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
     CREATE TABLE feature_escalations (feature_key TEXT, question TEXT, job_key TEXT, created_at TEXT);`);
-  db.exec(readFileSync(new URL("../db/migrations/177_pr_releases.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/179_pr_releases.sql", import.meta.url), "utf8"));
   const q: ReleaseQuerier = {
     query: async <T extends object = object>(sql: string, params: unknown[] = []) =>
       // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params
