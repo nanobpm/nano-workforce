@@ -263,6 +263,10 @@
       "handler": "workers/retro-promote-pr/worker.ts"
     },
     {
+      "taskType": "pr.reconcile-delivery-pr",
+      "handler": "workers/reconcile-delivery-pr/worker.ts"
+    },
+    {
       "taskType": "pr.retro-record",
       "handler": "workers/retro-record/worker.ts"
     },
