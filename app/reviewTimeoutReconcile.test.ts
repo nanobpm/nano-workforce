@@ -9,7 +9,8 @@ import { readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "./reviewWait.ts";
-import { reconcileReviewTimeout, type ReviewTimeoutReads, selectFreshReview } from "./service.ts";
+import { consumeReview, reconcileReviewTimeout, type ReviewTimeoutReads, selectFreshReview } from "./service.ts";
+import { reviewCasOpen } from "../test/reviewCas.ts";
 import { makeHandler } from "../workers/review-timeout-reconcile/worker.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
@@ -105,7 +106,7 @@ function memData(row: Record<string, unknown> | null) {
       return Promise.resolve(r);
     },
   };
-  const data = { table: () => tbl, db: { get: () => undefined, all: () => [], run: () => undefined } };
+  const data = { table: () => tbl, open: reviewCasOpen(rows as never), db: { get: () => undefined, all: () => [], run: () => undefined } };
   return { data: data as never, rows };
 }
 
@@ -210,4 +211,37 @@ test("#791 worker: escalating without re-arming resets the extension budget", as
   const handler = makeHandler({ reads: () => reads({ reviewPending: async () => true }) });
   const out = await handler({ variables: { prKey: "o/r#1", reviewWaitExtensions: REVIEW_WAIT_MAX_EXTENSIONS } } as never, { data, log: { info: () => {} } } as never);
   assert(out.reviewExtend === false && out.reviewWaitExtensions === 0, JSON.stringify(out));
+});
+
+test("#791 reconcile: a hung head read escalates instead of consuming the review on a null head", async () => {
+  const { data, rows } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [{ id: 9, state: "COMMENTED", submitted_at: "x", commit_id: "head" }],
+    readHead: () => new Promise(() => {}),
+  }), { deadlineMs: 20 });
+  assertEquals(v.reviewFound, false);
+  assert(v.detail.includes("exceeded"), v.detail);
+  assertEquals(rows[0].last_review_id, 5, "not consumed");
+  assertEquals(rows[0].status, "waiting_review");
+});
+
+test("#791 reconcile: consumption is a compare-and-set on the sampled cursor — a racing consumer is never regressed", async () => {
+  const { data, rows } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [{ id: 9, state: "COMMENTED", submitted_at: "x", commit_id: "head" }],
+    // another consumer advanced the cursor (still parked) while we read the head
+    readHead: async () => { rows[0].last_review_id = 10; return "head"; },
+  }));
+  assertEquals(v.reviewFound, false);
+  assertEquals(rows[0].last_review_id, 10, "cursor never regresses");
+});
+
+test("#791: consumeReview wins once per sampled cursor (poller and reconcile share it)", async () => {
+  const { data, rows } = memData(waiting());
+  assertEquals(await consumeReview(data, "o/r#1", { lastReviewId: 5, processKey: null }, 9), true);
+  assertEquals(rows[0].last_review_id, 9);
+  rows[0].status = "waiting_review";
+  // a stale pass that sampled cursor 5 and review 8 loses and cannot regress the cursor
+  assertEquals(await consumeReview(data, "o/r#1", { lastReviewId: 5, processKey: null }, 8), false);
+  assertEquals(rows[0].last_review_id, 9);
 });

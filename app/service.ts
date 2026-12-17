@@ -2650,6 +2650,25 @@ export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
  * timer arm — on expiry the reconcile fails toward escalation, keeping the timeout a liveness backstop. */
 export const REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS = 30_000;
 
+/** The ONE review-consumption transition (#791 review), shared by `pollReviews` and the review-timeout
+ * reconcile: an atomic compare-and-set that only advances `last_review_id` and flips to `converging` while
+ * the row is STILL the wait the caller sampled (`waiting_review`, same cursor, same owning run). A racing
+ * actor that consumed a newer review first makes this lose, so the cursor can never regress and a review is
+ * never consumed twice. Returns whether this caller won (and so may publish readiness). */
+export async function consumeReview(
+  data: DataLayer,
+  prKey: string,
+  sampled: { lastReviewId: number; processKey: string | number | null | undefined },
+  reviewId: number,
+): Promise<boolean> {
+  const owner = sampled.processKey == null ? null : String(sampled.processKey);
+  const r = await data.open().exec(
+    "UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)",
+    [reviewId, now(), prKey, sampled.lastReviewId, owner, owner],
+  );
+  return r.changed > 0;
+}
+
 export async function reconcileReviewTimeout(
   data: DataLayer,
   prKey: string,
@@ -2667,6 +2686,8 @@ export async function reconcileReviewTimeout(
   if (pr.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review already consumed by the poller" };
   if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
   const { repo, number } = pr;
+  // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
+  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"deadline">((resolve) => {
@@ -2691,13 +2712,18 @@ export async function reconcileReviewTimeout(
     const reviews = await bounded(reads.fetchReviews(repo, number));
     if (reviews === null) return none("reviews unreadable");
     const assessment = ownedAssessmentWait(readCloserLook(data, prKey), pr.process_key);
-    const fresh = selectFreshReview(reviews, pr.last_review_id ?? 0, assessment !== null ? (pr.waiting_since ?? null) : null);
+    const fresh = selectFreshReview(reviews, sampled.lastReviewId, assessment !== null ? (pr.waiting_since ?? null) : null);
     if (fresh) {
-      const head = await bounded(reads.readHead(repo, number)).catch(() => null);
+      // No local catch (#791 review): a deadline rejection must reach the outer catch and escalate, never
+      // degrade to a null head (which `isReviewStale` treats as current and would consume the review).
+      const head = await bounded(reads.readHead(repo, number));
       if (!isReviewStale(fresh.commit_id, head)) {
         const held = await recheck();
         if (held !== "held") return held;
-        await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
+        if (!(await consumeReview(data, prKey, sampled, fresh.id))) {
+          const after = await recheck();
+          return after === "held" ? none("review consumption lost a concurrent race") : after;
+        }
         return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
       }
     }
@@ -2807,7 +2833,10 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         console.log(`[poller] review ${fresh.id} for ${prKey} superseded by a gate re-entry -> not released`);
         continue;
       }
-      await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
+      if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key }, fresh.id))) {
+        console.log(`[poller] review ${fresh.id} for ${prKey} consumed concurrently -> not republished`);
+        continue;
+      }
       await engine.publishMessage({
         name: READINESS_READY_MESSAGE,
         correlationKey: prKey,

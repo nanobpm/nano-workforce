@@ -5,6 +5,7 @@
 // dead "(no question provided)" question on the re-opened PR (the same stale-row class the plan
 // loop already guards in `startPlan`). Drives `submitPr` against an in-memory data layer with the
 // GitHub transport forced off so it is hermetic.
+import { reviewCasOpen } from "../test/reviewCas.ts";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
@@ -223,6 +224,7 @@ test("pollReviews publishes readiness-ready for a fresh review on the final page
   };
   const data = {
     table: (name: string, key: string) => memTable(stores[name]?.rows ?? [], key),
+    open: reviewCasOpen(stores.pull_requests.rows),
   } as any as DataLayer;
   const messages: { name: string; correlationKey?: string; variables?: Record<string, unknown> }[] = [];
   const engine = {
