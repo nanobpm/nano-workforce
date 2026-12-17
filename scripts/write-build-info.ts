@@ -3,7 +3,7 @@
 //
 // WHY: an npm-installed instance has no `.git` directory and no `NANO_WORKFORCE_GIT_SHA` env var,
 // so `app/version.ts` reported `gitSha: null` on exactly the deploys an operator most needs to
-// identify ("is the fix live on merlin?"). The release pipeline writes this file during
+// identify ("is the fix live on the engine host?"). The release pipeline writes this file during
 // semantic-release's `prepare` step — AFTER @semantic-release/npm bumps `package.json` to the
 // release version and BEFORE it packs/publishes the tarball — so every published package carries
 // its own identity and `app/version.ts` can fall back to it (env → .git → build-info.json).

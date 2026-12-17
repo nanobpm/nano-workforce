@@ -5,7 +5,7 @@
 // But a block whose SOLE cause is unacknowledged Copilot *suppressed advisories* (no unresolved
 // inline threads) is routine and recoverable: simply re-dispatching the review-round agent posts the
 // missing `nano-ack:` threads and converges. Pulling a human in as the FIRST recovery — before any
-// bounded agent retry — is the defect (#789/#1199 on merlin parked a human for exactly this).
+// bounded agent retry — is the defect (#789/#1199 on the engine host parked a human for exactly this).
 //
 // The fix models a bounded auto-ack retry (mirroring the merge loop's `gw-merge-retry`): an ack-only
 // block re-enters `review-round` up to `ackRetryMax` times, advancing `ackRetryRound` on each

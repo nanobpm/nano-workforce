@@ -118,7 +118,7 @@ test("deploy+advance: a stalled service node escalates on its node-timeout bound
   try {
     // A minimal agent → human graph. We deliberately register NO `senior:feature` worker, so the agent
     // node stalls and MUST escalate on its `=nodeTimeout` boundary timer — the exact path a stuck node
-    // takes on a live fleet (and the one hand-verified against merlin).
+    // takes on a live fleet (and the one hand-verified against the engine host).
     const graph: DeliveryGraph = {
       name: "escalation graph",
       nodes: [

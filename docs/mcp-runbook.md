@@ -15,7 +15,7 @@ runtime's derived **system brief** as an MCP resource plus an orientation prompt
 namespaced per server entry.
 
 This replaces the SKILL.md instance-probing dance for MCP clients: naming the
-instance (`"drive workforce-merlin"`) makes the wrong-instance mistake structurally
+instance (`"drive workforce-lan"`) makes the wrong-instance mistake structurally
 impossible. The named-instance registry (`NANO_WORKFORCE_INSTANCES` /
 `~/.config/nano-workforce/instances.json`) remains the source for the fallback path
 and a handy list of the entries to register here.
@@ -41,9 +41,9 @@ In `~/.copilot/mcp-config.json` (user-wide) or `.mcp.json` (repo-scoped):
       "url": "http://localhost:3000/app/mcp",
       "tools": ["*"]
     },
-    "workforce-merlin": {
+    "workforce-lan": {
       "type": "http",
-      "url": "http://merlin.local:3000/app/mcp",
+      "url": "http://engine.example.com:3000/app/mcp",
       "headers": { "x-hook-secret": "$NANO_PR_WEBHOOK_SECRET" },
       "tools": ["*"]
     },
@@ -62,7 +62,7 @@ Or from the terminal:
 ```bash
 copilot mcp add --transport http workforce-local http://localhost:3000/app/mcp
 # add --header for a guarded instance:
-copilot mcp add --transport http workforce-merlin http://merlin.local:3000/app/mcp \
+copilot mcp add --transport http workforce-lan http://engine.example.com:3000/app/mcp \
   --header "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"
 ```
 

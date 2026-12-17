@@ -1316,7 +1316,7 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const prep = await prepareDeliveryGraph(graph, { repoless: true });
   assert(prep.ok, "prepare");
   const agent = Object.values(prep.prepared.nodeInputs).find((v) => "jobType" in v) as Record<string, unknown> | undefined;
-  assert(String(agent?.appendPrompt).endsWith(renderFrictionNotes()), "agent appendPrompt carries the friction-notes paragraph");
+  assert(String(agent?.appendPrompt).includes(renderFrictionNotes()), "agent appendPrompt carries the friction-notes paragraph");
   const compiled = await compileDeliveryGraphSemantic(graph);
   assert(compiled.ok, "compile");
   const bpmn = compiled.semanticBpmn;

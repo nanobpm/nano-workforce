@@ -18,10 +18,10 @@ Everything here is `curl` against the app's HTTP API. No MCP.
 Every action has side effects, so never default silently to a URL. Look for candidates in
 this order:
 
-1. Whatever the user names ("drive merlin").
+1. Whatever the user names ("drive lan").
 2. `$NANO_WORKFORCE_INSTANCES` or `~/.config/nano-workforce/instances.json`. Each is a JSON
    map of `name → app API base`, for example
-   `{"merlin": "https://merlin.example.ts.net/console/app-view/Workforce/app/api"}`.
+   `{"lan": "https://engine.example.com/console/app-view/Workforce/app/api"}`.
 3. `$NANO_WORKFORCE_URL`. Append `/app/api` if it is a bare origin.
 4. `http://localhost:3000/app/api`.
 
@@ -44,7 +44,7 @@ so a netrc path or secret containing spaces stays one argument:
 ```bash
 C() {
   local a=(-sS --max-time 30)
-  # Instance behind HTTP Basic Auth (e.g. a Tailscale/Caddy front door): use a netrc file.
+  # Instance behind HTTP Basic Auth (e.g. a VPN or overlay network plus a same-host reverse proxy): use a netrc file.
   [ -n "$NANO_WORKFORCE_NETRC" ] && a+=(--netrc-file "$NANO_WORKFORCE_NETRC")
   # Instance guarded by a shared secret: send it on reads AND mutations.
   [ -n "$NANO_PR_WEBHOOK_SECRET" ] && a+=(-H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET")

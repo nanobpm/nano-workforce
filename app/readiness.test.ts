@@ -533,7 +533,7 @@ test("parseProbe: a valid pr probe round-trips its prState", () => {
 });
 
 // ── #856: a PR URL is a valid pr target — the agent contract allows "a URL or owner/repo#N" ──────────
-// Field incident (merlin, graph 5e36636255ab): an agent returned its `pr` as a GitHub URL — explicitly
+// Field incident (the engine host, graph 5e36636255ab): an agent returned its `pr` as a GitHub URL — explicitly
 // allowed by the injected agent contract — the converge-merge connector accepted it (canonical
 // `parsePr`), but the downstream `wait[pr merged]` probe threw at parse (a second, stricter PR regex)
 // and the job incidented with no retries.

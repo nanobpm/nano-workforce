@@ -54,6 +54,9 @@ There are no pre-existing failures or warnings, and you will not allow any to
 enter the codebase. `tsc`, `urban check`, `biome check`, and `node --test` must all
 be clean.
 
+### No internal infrastructure in public artefacts
+**No internal infrastructure in public artefacts.** Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs of private instances, or account names. Describe them by role ("the engine host", "a worker host", "a reverse proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ### No task without a tracked issue or PR
 Before starting planned work, check for an existing issue or PR. If one is
 already in progress, stop and flag it with a link. Otherwise create and claim an
@@ -543,7 +546,7 @@ instance-seed time** (`app/service.ts`), then rendered into each remote agent's 
   hostname the fleet can reach.
 - When the app runs **embedded behind the nano console**, the base **must include the
   reverse-proxy prefix**, e.g.
-  `http://<merlin-lan-ip>:<console-port>/console/app-view/Workforce`. `abandonUrl()`
+  `http://<engine-host-lan-ip>:<console-port>/console/app-view/Workforce`. `abandonUrl()`
   then appends `/app/api/hooks/abandon?token=...`.
 - The base is **captured at instance-seed time**. Changing `NANO_WORKFORCE_BASE_URL`
   later does **not** heal already-running instances — re-seed to pick up the new value.

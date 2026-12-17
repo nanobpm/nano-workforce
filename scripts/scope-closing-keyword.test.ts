@@ -1,7 +1,7 @@
 // Guard for issue #858: a planner must not scope an agent node to PART of an issue while still
 // telling it to CLOSE that issue, and the scope gate + agent contract must cover COMMIT bodies.
 //
-// Field case (merlin, delivery graph `5e36636255ab`): node `i12`'s prompt said "implement
+// Field case (the engine host, delivery graph `5e36636255ab`): node `i12`'s prompt said "implement
 // nano-supervisor#12 and open a PR … that closes it", but the body only described one of #12's
 // three acceptance criteria. The agent did exactly that and wrote `Closes #12` in BOTH the PR body
 // and the commit body. The convergence scope gate blocked, but a human still had to file the

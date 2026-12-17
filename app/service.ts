@@ -4333,7 +4333,7 @@ export async function fetchActiveIncident(
  * #931). A convergence, merge, or delivery-graph process instance can hit a *technical* incident —
  * an unhandled engine error that parks the token — and nothing on the record row reflected it: the
  * grid kept showing the last workflow status (`converging`, `merging`, `running`, …) while the run
- * was actually dead in the water (a PR sat "converging" all day on an incident; on merlin two loops
+ * was actually dead in the water (a PR sat "converging" all day on an incident; on the engine host two loops
  * sat dead for 1.3h/5h before anyone found them via a hand-run engine query).
  *
  * This pass reads the engine's Camunda-8 `/v2/incidents/search` for each tracked record that still

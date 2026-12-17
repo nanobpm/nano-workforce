@@ -45,13 +45,13 @@ which is live. Set `NANO_WORKFORCE_INSTANCES`, or write
 ```json
 {
   "local":  "http://localhost:3000/app/api",
-  "merlin": "http://merlin.local:3000/app/api",
+  "lan": "http://engine.example.com:3000/app/api",
   "remote": "https://<subdomain>.ngrok.app/app/api"
 }
 ```
 
-Then just say *"drive merlin"* — or let the skill probe reachability and ask which
-to use (off the LAN, `merlin.local` won't resolve, so it steers you to `remote`).
+Then just say *"drive lan"* — or let the skill probe reachability and ask which
+to use (off the LAN, `engine.example.com` won't resolve, so it steers you to `remote`).
 
 ## `nano-workforce-http`
 
@@ -60,7 +60,7 @@ for when the MCP gateway is unreliable. It does the same bootstrap with `curl`:
 
 1. Resolve and name the instance, using the same `NANO_WORKFORCE_INSTANCES` /
    `instances.json` / `NANO_WORKFORCE_URL` lookup as above.
-2. Authenticate. A Basic-Auth front door (for example over Tailscale) uses
+2. Authenticate. A Basic-Auth front door (for example over a VPN or overlay network) uses
    `NANO_WORKFORCE_NETRC`, a netrc file; a shared secret uses `NANO_PR_WEBHOOK_SECRET`.
 3. Fetch the live guide (`GET /app/api/agent`).
 

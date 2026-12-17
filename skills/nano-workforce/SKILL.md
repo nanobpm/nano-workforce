@@ -22,7 +22,7 @@ app's operations (projected from its OpenAPI spec) plus framework engine-debug t
 operator guide itself is the `getAgentInstructions` tool.
 
 **Register one MCP server entry per instance.** Naming the instance
-(`"drive workforce-merlin"`) makes the wrong-instance mistake structurally
+(`"drive workforce-lan"`) makes the wrong-instance mistake structurally
 impossible — tool calls are namespaced per server entry. For the Copilot CLI, in
 `~/.copilot/mcp-config.json` (user-wide) or `.mcp.json` (repo-scoped):
 
@@ -34,9 +34,9 @@ impossible — tool calls are namespaced per server entry. For the Copilot CLI, 
       "url": "http://localhost:3000/app/mcp",
       "tools": ["*"]
     },
-    "workforce-merlin": {
+    "workforce-lan": {
       "type": "http",
-      "url": "http://merlin.local:3000/app/mcp",
+      "url": "http://engine.example.com:3000/app/mcp",
       "headers": { "x-hook-secret": "$NANO_PR_WEBHOOK_SECRET" },
       "tools": ["*"]
     }
@@ -69,7 +69,7 @@ live guide.
 ### B.1 Confirm which instance you are driving — always
 
 A user typically runs **several** instances — a local dev copy, one on the LAN
-(`http://merlin.local:3000/app/api`), and a public tunnel (ngrok) when off the LAN.
+(`http://engine.example.com:3000/app/api`), and a public tunnel (ngrok) when off the LAN.
 Every action is **side-effecting**, so targeting the wrong instance is a real
 mistake. **Never silently default to a base URL.** Gather candidates, in order:
 
@@ -80,7 +80,7 @@ mistake. **Never silently default to a base URL.** Gather candidates, in order:
 
    ```json
    { "local": "http://localhost:3000/app/api",
-     "merlin": "http://merlin.local:3000/app/api",
+     "lan": "http://engine.example.com:3000/app/api",
      "remote": "https://<subdomain>.ngrok.app/app/api" }
    ```
 
