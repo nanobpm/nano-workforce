@@ -885,7 +885,7 @@ export async function fetchReviewThreads(
 
   const fetchPage = async (after: string | null): Promise<ReviewThreadsResponse> => {
     if (useGh) {
-      const args = ["api", "graphql", "-f", `query=${query}`, "-F", `o=${owner}`, "-F", `r=${name}`, "-F", `n=${number}`];
+      const args = ["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-F", `after=${after}`);
       const out = await runGh(args);
       const payload: unknown = JSON.parse(out);
@@ -1714,6 +1714,7 @@ interface MergeQueueMembershipResponse {
       pullRequest?: { mergeQueueEntry?: { id?: string } | null } | null;
     } | null;
   } | null;
+  errors?: unknown[] | null;
 }
 
 /** Remove a PR from its base branch's native GitHub merge queue (GraphQL `dequeuePullRequest`), e.g.
@@ -1759,6 +1760,109 @@ export async function dequeuePr(
   } catch {
     return false;
   }
+}
+
+/** Cancel a PR's pending GitHub AUTO-MERGE request (GraphQL `disablePullRequestAutoMerge`), PR #1314
+ * review: `gh pr merge` can report `queued` by ENABLING auto-merge while required checks are pending,
+ * before any native queue entry exists — so a dequeue that finds no queue entry is NOT a withdrawal
+ * while auto-merge is still armed to land the PR later. Resolves `true` when no auto-merge request is
+ * pending (none armed, or the disable was accepted and confirmed), `false` when the disable was
+ * refused or the request is still present, `null` with no usable transport. */
+export async function cancelPendingAutoMerge(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const mutation = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}";
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  const before = await readNativeMergeArm(call, repo, number);
+  if (before === undefined) return false; // fail closed: never call an unreadable state "cancelled"
+  if (!before.armed) return true;
+  try {
+    await call(mutation, { id: before.id });
+  } catch {
+    return false;
+  }
+  const after = await readNativeMergeArm(call, repo, number);
+  return after !== undefined && !after.armed;
+}
+
+type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
+
+/** A GraphQL caller over the active transport that THROWS on any `errors` (PR #1314 review): a PARTIAL
+ * response can carry data with a nulled `autoMergeRequest` (that field FAILED — not "none armed"), so a
+ * response carrying errors is never interpreted. `null` with no usable transport. */
+async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGraphql | null> {
+  const mode = githubTransport();
+  const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGhHere && !token) return null;
+  const rawCall = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
+    if (useGhHere) {
+      const args = ["api", "graphql", "-f", `query=${query}`];
+      for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
+      return JSON.parse(await runGh(args, { timeoutMs }));
+    }
+    const r = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: vars }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.json();
+  };
+  return async (query, vars) => {
+    const res = await rawCall(query, vars);
+    if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
+      throw new Error("GraphQL response carried errors");
+    }
+    return res;
+  };
+}
+
+/** The ONE reader of a PR's native merge arm: its node id, whether a GitHub auto-merge request is armed,
+ * and whether it sits in the native merge queue. `undefined` when unreadable (fail closed). */
+async function readNativeMergeArm(
+  call: StrictGraphql,
+  repo: string,
+  number: number | string,
+  withQueue = false,
+): Promise<{ id: string; armed: boolean; inQueue: boolean | null } | undefined> {
+  const [owner, name] = repo.split("/");
+  const lookup = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id autoMergeRequest{enabledAt}${withQueue ? " mergeQueueEntry{id}" : ""}}}}`;
+  let looked: unknown;
+  try {
+    looked = await call(lookup, { o: owner, r: name, n: Number(number) });
+  } catch {
+    return undefined;
+  }
+  const pr =
+    isRecord(looked) && isRecord(looked.data) && isRecord(looked.data.repository) && isRecord(looked.data.repository.pullRequest)
+      ? looked.data.repository.pullRequest
+      : undefined;
+  if (!pr || typeof pr.id !== "string" || !("autoMergeRequest" in pr)) return undefined;
+  // An OMITTED `mergeQueueEntry` is not a verified absence — only an explicit `null` is.
+  const inQueue = "mergeQueueEntry" in pr ? pr.mergeQueueEntry != null : null;
+  return { id: pr.id, armed: pr.autoMergeRequest != null, inQueue };
+}
+
+/** Whether GitHub will still land the PR on its own (issue #1140 operator decision): `true` when an
+ * auto-merge request is armed OR the PR sits in the native merge queue, `false` when verifiably
+ * neither, `null` when unknown (no transport / unreadable). Gates reclaiming an expired native merge
+ * reservation: only a verified `false` lets it expire. */
+export async function nativeMergeArmed(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  const state = await readNativeMergeArm(call, repo, number, true);
+  if (state === undefined) return null;
+  return state.armed ? true : state.inQueue;
 }
 
 /** Read GROUND-TRUTH native-merge-queue membership for a PR the merge loop enqueued (parked at
@@ -1819,6 +1923,9 @@ export async function fetchMergeQueueMembership(
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       payload = (await r.json()) as MergeQueueMembershipResponse;
     }
+    // ANY GraphQL error (even a partial one alongside readable data) makes absence unverifiable: a
+    // field-level failure nulls `mergeQueueEntry` exactly like a genuine removal (PR #1314 review).
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) return null;
     const repository = payload.data?.repository;
     if (!repository) return null; // unreadable / GraphQL error → indeterminate
     // No native merge queue on this base branch → an eviction is unobservable here (Mergify/plain).
@@ -1827,6 +1934,8 @@ export async function fetchMergeQueueMembership(
     // NOT an eviction — treat it as indeterminate so a transport hiccup can't thrash `arm-merge`.
     const pr = repository.pullRequest;
     if (pr == null) return null;
+    // An OMITTED `mergeQueueEntry` field is not a verified absence — only an explicit `null` is.
+    if (!Object.hasOwn(pr, "mergeQueueEntry")) return null;
     // Native queue exists and the PR is readable: enrolled iff it still carries a live queue entry.
     return pr.mergeQueueEntry != null;
   } catch {
@@ -2701,6 +2810,10 @@ export interface MergeOptions {
 export interface MergeResult {
   outcome: "merged" | "queued" | "blocked" | "retry";
   detail: string;
+  /** `true` when a `blocked` answer is NOT a confirmed GitHub refusal (an unrecognised gh error or a
+   * 5xx): GitHub may still have armed auto-merge / enqueued the PR, so a caller holding a write-ahead
+   * reservation must keep it outstanding until queue absence is confirmed (PR #1314 review). */
+  uncertain?: boolean;
 }
 
 /** GitHub-flagged *retryable* merge races: the base (or head) branch advanced between the
@@ -2784,6 +2897,15 @@ async function verifiedMergeOutcome(
   return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
 }
 
+/** Classify a non-queue, non-race `gh pr merge` failure. gh's own preflight refuses a PR it reads as
+ * "not mergeable" BEFORE issuing any merge mutation, so that refusal is a definitive block (no
+ * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
+ * error after GitHub accepted the request). Pure; unit-tested. */
+export function classifyGhMergeFailure(msg: string): MergeResult {
+  if (/\bis not mergeable\b/i.test(msg)) return { outcome: "blocked", detail: msg };
+  return { outcome: "blocked", detail: msg, uncertain: true };
+}
+
 /** Attempt to land the PR. Returns `merged` (landed now), `queued` (added to the repo's merge
  * queue — the poller then watches for it to land), `retry` (a transient base/head-moved race —
  * GitHub says to re-attempt on the settled base, no human needed), or `blocked` (GitHub refused —
@@ -2816,7 +2938,7 @@ export async function mergePr(
       // A base/head-moved race is transient (GitHub says to retry) — re-enter the merge loop
       // rather than escalate. Checked before the catch-all block so it is never swallowed as blocked.
       if (isTransientMergeRace(msg)) return { outcome: "retry", detail: msg };
-      return { outcome: "blocked", detail: msg };
+      return classifyGhMergeFailure(msg);
     }
   }
   if (!token) return null;
@@ -2848,7 +2970,8 @@ export async function mergePr(
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
-  return { outcome: "blocked", detail };
+  // A 5xx is not a confirmed refusal: the request may have been applied before the error.
+  return r.status >= 500 ? { outcome: "blocked", detail, uncertain: true } : { outcome: "blocked", detail };
 }
 
 // ── Merge-protocol execution helpers (issue #43) ────────────────────────────
@@ -3775,6 +3898,95 @@ export async function fetchIssueState(
     });
     if (!r.ok) return null;
     return norm(await r.json());
+  } catch {
+    return null;
+  }
+}
+
+/** A draft-state timeline event as the draft-hold classifier reads it (issue #1140). */
+export interface DraftTimelineEvent {
+  /** `ConvertToDraftEvent` (someone converted an open PR to draft) or `ReadyForReviewEvent`. */
+  type: string;
+}
+
+/** Provenance marker the implement reconcile stamps into the body of a recovered draft PR (issue #967 /
+ * #1138). The draft-hold classifier exempts a BORN draft only when its body carries this marker (or the
+ * pre-marker legacy recovered-body sentence): a human who OPENS a draft and enrols it is not exempt. */
+export const RECOVERED_DRAFT_MARKER = "<!-- nwf:recovered-draft -->";
+/** Legacy (pre-marker) bodies of BOTH nwf recovery builders (PR #1314 review): the implement-cell
+ *  reconcile AND the feature-run blocked reconcile (`reconcilePrBody`, issue #967). */
+const LEGACY_RECOVERED_DRAFT_TEXTS = [
+  "so the implement-cell reconcile opened this PR from the",
+  "reconciled with the remote and opened this PR from the pushed branch itself (issue #967)",
+];
+
+/** Pure: does this PR body prove nwf opened the PR as a recovered draft? */
+export function isRecoveredDraftBody(body: string | null | undefined): boolean {
+  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)));
+}
+
+/** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)
+ *
+ * The app only ever opens a PR AS a draft (a recovered PR, issue #967) — it never CONVERTS an open
+ * PR to draft. So a `ConvertToDraftEvent` that is the latest draft-state transition on the timeline
+ * means a person deliberately pulled the PR back to draft: that is a merge hold the poller must never
+ * override. A draft with NO transition (born draft) is exempt ONLY when its provenance is verified
+ * (`recovered` — the body carries the recovered-draft marker): a person can open a draft themselves and
+ * enrol it, and that draft is a hold too. `null` (timeline unreadable) is returned as `null` — callers
+ * fail CLOSED on it. A trailing `ReadyForReviewEvent` means the PR is no longer held. */
+export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null, recovered = false): boolean | null {
+  if (events === null) return null;
+  const last = events[events.length - 1];
+  if (last === undefined) return !recovered;
+  return last.type === "ConvertToDraftEvent";
+}
+
+/** Pure: map timeline nodes to draft transitions, or `null` (unreadable → callers fail CLOSED) when any
+ * node is null or not a recognised draft transition (PR #1314 review: a null node must never read as
+ * "no hold"). */
+export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelineEvent[] | null {
+  const out: DraftTimelineEvent[] = [];
+  for (const n of nodes) {
+    const t = n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : undefined;
+    if (t !== "ConvertToDraftEvent" && t !== "ReadyForReviewEvent") return null;
+    out.push({ type: t });
+  }
+  return out;
+}
+
+/** Read the PR's draft-state transitions (oldest → newest) and classify a human draft hold
+ * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
+ * caller fails closed (treats the draft as held). Never throws. Bounded by `timeoutMs` on both transports
+ * (gh killed / fetch aborted → `null`) so a stalled read can never wedge the poll loop (PR #1314 review). */
+export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
+  const [owner, name] = repo.split("/");
+  const query =
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+  const parse = (raw: unknown): boolean | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    // A partial GraphQL response (errors present) is unreadable — fail closed (PR #1314 review).
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
+    if (!Array.isArray(nodes)) return null;
+    const body = Reflect.get(pull, "body");
+    return classifyDraftHold(parseDraftTimelineNodes(nodes), isRecoveredDraftBody(typeof body === "string" ? body : null));
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
   } catch {
     return null;
   }

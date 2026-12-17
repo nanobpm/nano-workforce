@@ -60,6 +60,8 @@ When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, o
    `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and if pushes don't re-run CI,
    produce a fresh head run as documented (typically `gh pr ready` for a draft, or
    close+reopen).
+   **Never `gh pr ready` a PR a person converted to draft** — a human draft is a
+   merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
 
 ## Operator resolution instructions
 
