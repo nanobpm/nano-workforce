@@ -171,8 +171,15 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
  *  original's in-flight acquire. A key no graph run claims stays unfenced, like a feature-less run. */
 async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
   const db = data.open();
-  const bound = await db.query<{ run_key: string; status: string }>(`SELECT "run_key", "status" FROM "delivery_graph_runs" WHERE "process_key" = ?`, [processKey]);
-  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && r.status === "running");
+  // Read the DERIVED tracking status (like the feature-run fence): cancellation updates the tracking
+  // projection, not the base `status`, so the base column still says `running` after a cancel.
+  const gv = trackingTargetFor("delivery_graph_runs");
+  const active = new Set(activeStatusesFor("delivery_graph_runs"));
+  const bound = await db.query<{ run_key: string; status: string }>(
+    `SELECT "run_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "process_key" = ?`,
+    [processKey],
+  );
+  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(r.status));
   const owners = (await db.query<{ run_key: string; process_key: string | null }>(`SELECT "run_key", "process_key" FROM "delivery_graph_runs"`)).filter((r) =>
     runKey.startsWith(`${r.run_key}:`),
   );
@@ -321,6 +328,36 @@ export async function liveRepoLocksForProcess(data: DataLayer, processKey: strin
     [processKey, processKey, processKey],
   );
   return Number(rows[0]?.n ?? 0);
+}
+
+/** Release (and confirm) every live repo lock of a delivery graph RUN, keyed by its node-qualified lock
+ *  run-key prefix (`<graphRunKey>:`) rather than by an engine instance (PR #1363 review). Cleanup thus
+ *  never depends on rediscovering the (possibly already-terminated) instance that took the lock, so a
+ *  release left unconfirmed by an earlier pass is still found and retried. Only safe while no live
+ *  incarnation of the run exists (retiring/relaunching a claim, or after the run ended). */
+export async function releaseGraphRunLocksConfirmed(
+  data: DataLayer,
+  engine: LockEngine | null,
+  graphRunKey: string,
+  attempts = 3,
+): Promise<{ confirmed: boolean; error?: string }> {
+  const prefix = `${graphRunKey}:`;
+  const live = async () =>
+    (await data.open().query<{ repo: string; run_key: string; process_key: string | null }>(
+      `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND substr("run_key", 1, ?) = ?`,
+      [prefix.length, prefix],
+    ));
+  let error: string | undefined;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      for (const row of await live()) await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key });
+      if ((await live()).length === 0) return { confirmed: true };
+      error = "repo locks still held after release";
+    } catch (err) {
+      error = String(err);
+    }
+  }
+  return { confirmed: false, ...(error !== undefined ? { error } : {}) };
 }
 
 /** Release the run's locks, retrying transient failures, and confirm none remain. True once confirmed. */

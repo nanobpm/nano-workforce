@@ -21,7 +21,7 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
-import { redactConnectorValue } from "./deliveryGraph.ts";
+import { deliveryNodeFacts, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -154,8 +154,11 @@ export function agentsFeedingConvergeConnector(graph: Pick<DeliveryGraph, "nodes
   const converge = new Set(graph.nodes.filter((n) => n.kind === "connector" && isConvergeTarget(String(n.connector?.target ?? "").trim())).map((n) => n.id));
   const agents = new Set(graph.nodes.filter((n) => n.kind === "agent").map((n) => n.id));
   const out = new Set<string>();
+  // Resolve `from` with the validator's canonical rule (a node id may contain dots; a fact cannot) —
+  // never split on the first dot, which maps `open.impl.pr` to `open`.
+  const nodeFacts = deliveryNodeFacts(graph);
   for (const e of graph.edges ?? []) {
-    const from = String(e.from).split(".")[0] ?? "";
+    const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
     if (agents.has(from) && converge.has(String(e.to))) out.add(from);
   }
   return out;

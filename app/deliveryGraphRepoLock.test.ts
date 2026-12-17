@@ -9,9 +9,9 @@ import { assert, assertEquals } from "#test-assert";
 import { bootTestApp } from "@nanobpm/urban-testkit";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
-import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS } from "./deliveryGraphRun.ts";
+import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./service.ts";
-import { agentStepLockRunKey, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { agentStepLockRunKey, agentsFeedingConvergeConnector, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -271,7 +271,8 @@ test("PR #1363: the stale-claim recovery releases a cancelled original's step lo
   await withApp(async (app) => {
     const runs = deliveryGraphRuns(app.db);
     await runs.insert({ ...graphRow("rk", null), digest: "d", updated_at: new Date(Date.now() - LAUNCH_CLAIM_TTL_MS - 1000).toISOString() });
-    await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "other-feature-step", mode: "shared", processKey: "PI-live" });
+    // Seeded directly: the original's lock was taken while it was the live incarnation.
+    await app.db.open().exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', ?, ?, ?)`, [REPO, agentStepLockRunKey("rk", "n0"), "t", "t", "PI-live"]);
     const engine = {
       searchProcessInstances: async (f?: { state?: string }) => (f?.state === "ACTIVE" ? [{ processInstanceKey: "PI-live", state: "ACTIVE" }] : []),
       searchVariables: async () => [{ variableKey: "v", name: "runKey", value: JSON.stringify("rk"), scopeKey: "PI-live", processInstanceKey: "PI-live", isTruncated: false }],
@@ -280,9 +281,55 @@ test("PR #1363: the stale-claim recovery releases a cancelled original's step lo
       publishMessage: async () => {},
     };
     await pollDeliveryGraphPhase(app.db, engine as never);
-    assertEquals(rowOf(app, "other-feature-step")?.state, "released", "the cancelled original's lock is released");
+    assertEquals(rowOf(app, agentStepLockRunKey("rk", "n0"))?.state, "released", "the cancelled original's lock is released");
     assertEquals((await runs.get("rk"))?.status, "failed");
   });
+});
+
+test("PR #1363: a stale claim whose cancelled original is no longer ACTIVE still has its step locks released", async () => {
+  await withApp(async (app) => {
+    const runs = deliveryGraphRuns(app.db);
+    await runs.insert({ ...graphRow("rk", null), digest: "d", updated_at: new Date(Date.now() - LAUNCH_CLAIM_TTL_MS - 1000).toISOString() });
+    // A previous pass cancelled the original but could not confirm its lock release: the instance is gone
+    // from the ACTIVE search, yet its step lock is still held.
+    // Seeded directly: the original's lock was taken while it was the live incarnation.
+    await app.db.open().exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', ?, ?, ?)`, [REPO, agentStepLockRunKey("rk", "n0"), "t", "t", "PI-gone"]);
+    const engine = {
+      searchProcessInstances: async () => [],
+      searchVariables: async () => [],
+      cancelInstance: async () => {},
+      searchUserTasks: async () => [],
+      publishMessage: async () => {},
+    };
+    await pollDeliveryGraphPhase(app.db, engine as never);
+    assertEquals(rowOf(app, agentStepLockRunKey("rk", "n0"))?.state, "released", "pending cleanup is keyed by the run, not instance discovery");
+    assertEquals((await runs.get("rk"))?.status, "failed");
+  });
+});
+
+test("PR #1363: dispatch-side settlement of an ended run releases its step locks before retiring it", async () => {
+  await withApp(async (app) => {
+    const runs = deliveryGraphRuns(app.db);
+    await runs.insert({ ...graphRow("rk", "PI-done") });
+    await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: agentStepLockRunKey("rk", "n0"), mode: "shared", processKey: "PI-done" });
+    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "PI-done", state: "COMPLETED" }], publishMessage: async () => {} };
+    const row = await runs.get("rk");
+    assert(row);
+    assertEquals(await settleEndedRunningRun(app.db, engine as never, row), "done");
+    assertEquals(rowOf(app, agentStepLockRunKey("rk", "n0"))?.state, "released", "settlement never strands a retained lock");
+  });
+});
+
+test("PR #1363: a dotted agent id feeding a converge connector is resolved canonically (not split on the first dot)", () => {
+  const graph = {
+    nodes: [
+      { id: "open.impl", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
+      { id: "open", kind: "agent" },
+      { id: "cm", kind: "connector", connector: { target: "converge-merge" } },
+    ],
+    edges: [{ from: "open.impl.pr", to: "cm" }],
+  };
+  assertEquals([...agentsFeedingConvergeConnector(graph as never)], ["open.impl"]);
 });
 
 function graphRow(runKey: string, processKey: string | null) {
