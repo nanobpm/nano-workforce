@@ -130,6 +130,14 @@
   ],
   "workers": [
     {
+      "taskType": "release.deferred-collect",
+      "handler": "workers/release-deferred-collect/worker.ts"
+    },
+    {
+      "taskType": "release.deferred-record",
+      "handler": "workers/release-deferred-record/worker.ts"
+    },
+    {
       "taskType": "pr.ensure-base-branch",
       "handler": "workers/ensure-base-branch/worker.ts"
     },

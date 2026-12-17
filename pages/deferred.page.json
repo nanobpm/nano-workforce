@@ -1,0 +1,293 @@
+{
+  "schemaVersion": "1.0",
+  "title": "Deferred",
+  "nodes": [
+    {
+      "type": "nav",
+      "id": "nav",
+      "props": {
+        "variant": "bar",
+        "title": "Nano Workforce",
+        "items": [
+          {
+            "label": "Overview",
+            "page": "overview"
+          },
+          {
+            "label": "Connect over MCP",
+            "page": "mcp"
+          },
+          {
+            "label": "Lineage",
+            "page": "lineage"
+          },
+          {
+            "label": "Convergence",
+            "page": "home"
+          },
+          {
+            "label": "Unmanaged PRs",
+            "page": "unmanaged-prs",
+            "badge": {
+              "source": "app",
+              "table": "unmanaged_prs",
+              "filter": [],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Epics",
+            "page": "epic"
+          },
+          {
+            "label": "Feature",
+            "page": "feature"
+          },
+          {
+            "label": "Delivery Graphs",
+            "page": "delivery-graphs",
+            "badge": {
+              "source": "app",
+              "table": "delivery_graph_proposals",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "staged"
+                }
+              ],
+              "tone": "ok",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Tasks",
+            "page": "tasks",
+            "badge": {
+              "source": "app",
+              "table": "user_tasks",
+              "filter": [],
+              "tone": "danger",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Auto-resolutions",
+            "page": "auto-resolutions",
+            "badge": {
+              "source": "app",
+              "table": "escalation_auto_resolutions__read_model",
+              "filter": [
+                {
+                  "field": "review_state",
+                  "eq": "pending"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Cockpit",
+            "page": "cockpit"
+          },
+          {
+            "label": "Board",
+            "page": "board"
+          },
+          {
+            "label": "Velocity",
+            "page": "velocity"
+          },
+          {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Friction",
+            "page": "friction"
+          },
+          {
+            "label": "Triage",
+            "page": "triage"
+          }
+        ],
+        "sticky": true
+      }
+    },
+    {
+      "type": "text",
+      "id": "title",
+      "props": {
+        "text": "Deferred follow-ups",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "text",
+      "id": "subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Open follow-up issues labelled deferred-from-review (issue #1359): residual review findings accepted on a PR (manually, by the steward, or by the closer-look round cap) and filed for later. Each body starts with “Deferred from <PR URL> at <sha7>”. Rows are added when nwf files a follow-up and refreshed from GitHub (including hand-labelled issues) every time a release gate runs for the repo. Before releasing a repo, start its release gate: open follow-ups whose source PR merged since the last release either block on a Release approval task (default) or are listed as Known limitations (NANO_RELEASE_GATE_MODES=owner/repo=notes)."
+      }
+    },
+    {
+      "type": "actionForm",
+      "id": "release-gate-start",
+      "props": {
+        "title": "Check a release",
+        "submitLabel": "Start release gate",
+        "action": {
+          "path": "/app/api/actions/start/release-gate",
+          "body": "{{form}}",
+          "successLabel": "Release gate started — its result is listed below; an approval, if needed, is in Tasks."
+        },
+        "fields": [
+          {
+            "key": "repo",
+            "label": "owner/repo",
+            "type": "text",
+            "required": true,
+            "requiredMessage": "A repository (owner/repo) is required"
+          }
+        ]
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "deferred-open",
+      "props": {
+        "title": "Open deferred follow-ups",
+        "rowKey": "issue_key",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "deferred_followups_open",
+          "orderBy": {
+            "field": "filed_at",
+            "dir": "asc"
+          }
+        },
+        "columns": [
+          {
+            "field": "title",
+            "template": "{{title}}",
+            "header": "Follow-up",
+            "subtitleField": "issue_key",
+            "truncate": true,
+            "width": "36%",
+            "linkField": "issue_url"
+          },
+          {
+            "field": "repo",
+            "header": "Repository"
+          },
+          {
+            "field": "age_days",
+            "header": "Age (days)"
+          },
+          {
+            "field": "source_pr_url",
+            "header": "Source PR",
+            "linkField": "source_pr_url",
+            "truncate": true
+          },
+          {
+            "field": "source_sha7",
+            "header": "At"
+          },
+          {
+            "field": "filed_at",
+            "header": "Filed",
+            "format": "datetime"
+          }
+        ]
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "release-gates",
+      "props": {
+        "title": "Release gates",
+        "rowKey": "gate_key",
+        "refreshMs": 10000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "release_gates",
+          "orderBy": {
+            "field": "created_at",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "repo",
+            "header": "Repository"
+          },
+          {
+            "field": "status",
+            "header": "Status",
+            "badge": true
+          },
+          {
+            "field": "mode",
+            "header": "Mode",
+            "badge": true
+          },
+          {
+            "field": "last_release_tag",
+            "header": "Since release"
+          },
+          {
+            "field": "item_count",
+            "header": "Deferred"
+          },
+          {
+            "field": "created_at",
+            "header": "Started",
+            "format": "datetime"
+          }
+        ],
+        "detail": {
+          "fields": [
+            {
+              "field": "listing",
+              "label": "Deferred follow-ups"
+            },
+            {
+              "field": "known_limitations",
+              "label": "Known limitations (release notes)"
+            },
+            {
+              "field": "decision",
+              "label": "Decision"
+            },
+            {
+              "field": "triage",
+              "label": "Triage"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
