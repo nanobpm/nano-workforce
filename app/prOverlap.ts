@@ -98,9 +98,34 @@ export function isMergeReady(status: string | null | undefined): boolean {
  *                            (the ready PR lands first, the other rebases on it). */
 export type OverlapHold = "leader-ready" | "follower-not-ready" | "swap";
 
-export function overlapHold(followerStatus: string | null | undefined, leaderStatus: string | null | undefined): OverlapHold {
-  if (isMergeReady(leaderStatus)) return "leader-ready";
-  if (!isMergeReady(followerStatus)) return "follower-not-ready";
+/** Statuses whose name alone does NOT establish current-head readiness (PR #1400 review):
+ * `waiting_merge` can carry pending/red checks, a conflict, or a human draft hold, and `merging` also
+ * covers fix-ci and rebase remediation. For these the live GitHub mergeability verdict decides. */
+const LIVE_GATED = new Set(["waiting_merge", "merging"]);
+
+/** Whether `status` needs the live mergeability gate to decide overlap readiness. */
+export function needsLiveReadiness(status: string | null | undefined): boolean {
+  return LIVE_GATED.has(String(status ?? ""));
+}
+
+/** Live landability per side: `true` = GitHub says it can land now, `false` = it cannot (checks
+ * pending/red, conflict, draft hold, merge intent withdrawn), `null`/absent = unknown. */
+export interface OverlapLiveReadiness {
+  follower?: boolean | null;
+  leader?: boolean | null;
+}
+
+export function overlapHold(
+  followerStatus: string | null | undefined,
+  leaderStatus: string | null | undefined,
+  live: OverlapLiveReadiness = {},
+): OverlapHold {
+  // Asymmetric on unknown, so the edge never flips on a guess: an unknown live verdict keeps the
+  // LEADER ready (no swap) and keeps the FOLLOWER not-ready (no swap).
+  const leaderReady = isMergeReady(leaderStatus) && (!needsLiveReadiness(leaderStatus) || live.leader !== false);
+  if (leaderReady) return "leader-ready";
+  const followerReady = isMergeReady(followerStatus) && (!needsLiveReadiness(followerStatus) || live.follower === true);
+  if (!followerReady) return "follower-not-ready";
   return "swap";
 }
 
