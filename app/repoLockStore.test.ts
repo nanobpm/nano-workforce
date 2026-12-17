@@ -249,3 +249,35 @@ test("PR #1330 r5: a released row stays final for its bound incarnation — a de
   raw.exec(`UPDATE feature_runs SET process_key = 'p2', status = 'running' WHERE feature_key = 'o/r#1'`);
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
 });
+
+test("issue #1338: the repository-history scan runs before the repo mutex, never under it", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  const { withKeyLock } = await import("./autoAccept.ts");
+  const scans: string[] = [];
+  const open = data.open.bind(data);
+  // biome-ignore lint/suspicious/noExplicitAny: spy over the DataLayer's query surface.
+  (data as any).open = () => {
+    const db = open();
+    return {
+      ...db,
+      exec: db.exec.bind(db),
+      query: (sql: string, params?: unknown[]) => {
+        if (sql.includes("__tracking") && sql.includes(`"repo" = ?`)) scans.push(sql);
+        return db.query(sql, params);
+      },
+    };
+  };
+  let acquire: Promise<unknown> | undefined;
+  let release: Promise<unknown> | undefined;
+  await withKeyLock("repo-lock:o/r", async () => {
+    acquire = acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared" });
+    release = releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#9" });
+    await new Promise((r) => setTimeout(r, 20));
+    // Both callers are parked on the mutex we hold, yet both already finished their history scans.
+    assertEquals(scans.length, 4);
+  });
+  await acquire;
+  await release;
+  assertEquals(scans.length, 4);
+});
