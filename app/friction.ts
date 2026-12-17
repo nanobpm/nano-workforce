@@ -1259,6 +1259,12 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
     // keeps re-reads from inflating the count.
     // A truncated (byte-capped) history is excluded: it was not fully read, so it cannot vouch for a clean run.
     const truncated = new Set(fullyRead.filter((r) => r.truncated).map((r) => r.key));
+    // Every candidate NOT fully read this sweep (deferred by the byte cap) also loses any earlier
+    // entry: a deferred re-read may carry new covered errors nobody has read yet (#1382 review).
+    const readKeys = new Set(fullyRead.map((r) => r.key));
+    for (const c of candidates) {
+      if (!readKeys.has(c.agentInstanceKey)) t.exec("DELETE FROM friction_run_log WHERE run_key = ?", [c.agentInstanceKey]);
+    }
     for (const key of new Set([...fullyRead.map((r) => r.key), ...runs.map((r) => r.runKey)])) {
       if (truncated.has(key)) {
         // Revoke an earlier entry too: a re-read that is now truncated may hide a new covered error

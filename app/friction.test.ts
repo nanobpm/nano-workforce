@@ -1491,3 +1491,21 @@ test("a takeover racing the fenced commit cannot interleave writes after the fen
     assertEquals(leaseHolder(data), "P2");
   });
 });
+
+test("a DEFERRED re-read (after a complete candidate) revokes the run's earlier verification entry (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const run = { key: "GROWS", at: new Date(t0.getTime() - 3600_000).toISOString(), records: [rec("ASSISTANT", "small", [], 0)] };
+    const runs = [run];
+    const { engine } = engineStub({ runs });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log").map((r) => r.run_key), ["GROWS"]);
+    // A small, older candidate is read in full first; the grown re-read then hits the cap and is deferred.
+    runs.unshift({ key: "SMALL", at: new Date(t0.getTime() + 10 * 60_000).toISOString(), records: [rec("ASSISTANT", "tiny", [], 0)] });
+    run.records = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    run.at = new Date(t0.getTime() + 30 * 60_000).toISOString();
+    await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 60 * 60_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    const keys = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log ORDER BY run_key").map((r) => r.run_key);
+    assertEquals(keys, ["SMALL"], "a deferred (unread) re-read cannot keep vouching for the run");
+  });
+});
