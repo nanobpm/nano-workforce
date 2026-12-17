@@ -50,10 +50,13 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
       exec: async (sql: string, params: any[] = []) => {
+        // The waiting_deps pass parks/takes back a PR run's repo-lock hold (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
         return res;
       },
+      query: async () => [],
     }),
   } as any as DataLayer;
   return { data, stores };

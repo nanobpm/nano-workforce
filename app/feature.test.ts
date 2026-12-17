@@ -787,3 +787,27 @@ test("startFeature: no explicit value and no size label ⇒ the global default (
 test("startFeature: an over-cap agentSlaTimeout is rejected before anything is written (#1160)", async () => {
   await assertRejects(() => startWithLabels([], "PT9H"), Error, "PT8H");
 });
+
+test("startFeature: a redispatch is rejected while the handed-off PR run is still in flight (#1316 review)", async () => {
+  // Re-seeding clears `pr_key`, the association the PR's terminal release uses to free the hold the
+  // feature run retains for it — so a redispatch from `converging` with a live PR must fail clearly.
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "converging", process_key: "PI-OLD", pr_key: "owner/repo#7" }], key: "feature_key" },
+    pull_requests: { rows: [{ pr_key: "owner/repo#7", status: "waiting_review" }], key: "pr_key" },
+  };
+  let created = 0;
+  const engine = { createInstance: () => { created++; return Promise.resolve({ processInstanceKey: "PI-NEW" }); } } as any;
+  await assertRejects(() => startFeature(memData(stores as any), engine, PARSED, "main", true, false), Error, "still in flight");
+  assertEquals(created, 0);
+  assertEquals(stores.feature_runs.rows[0].pr_key, "owner/repo#7");
+});
+
+test("startFeature: a redispatch proceeds once the handed-off PR run has settled (#1316 review)", async () => {
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "converging", process_key: "PI-OLD", pr_key: "owner/repo#7" }], key: "feature_key" },
+    pull_requests: { rows: [{ pr_key: "owner/repo#7", status: "merged" }], key: "pr_key" },
+  };
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-NEW" }) } as any;
+  const result = await startFeature(memData(stores as any), engine, PARSED, "main", true, false);
+  assertEquals(result.outcome, "started");
+});

@@ -163,7 +163,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { rebindRepoLock, releasePrRunLock, wakeLockWaiter } from "./repoLockStore.ts";
+import { parkPrRunSharedHold, reacquireParkedPrRunLock, rebindRepoLock, releasePrRunLock, wakeLockWaiter } from "./repoLockStore.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -3657,7 +3657,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
       const cleared = await withDependencyLock(prKey, async () => {
-        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // Waiting on another PR must not keep a SHARED repo-lock hold (issue #1316 review): A holding
+          // while it waits on B, with an exclusive run X queued behind A and B queued behind X, is a
+          // cycle no re-check breaks. Park it; it is taken back below once the deps clear.
+          await parkPrRunSharedHold(data, engine, prKey);
+          return false;
+        }
+        // Leave `waiting_deps` only once the hold is back; otherwise stay parked (the request keeps its place).
+        if (!(await reacquireParkedPrRunLock(data, engine, prKey))) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,

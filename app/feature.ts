@@ -20,7 +20,7 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { resolveAgentSla } from "./agentSla.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
-import { derivedTrackingTable } from "./instanceTracking.ts";
+import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
@@ -532,6 +532,18 @@ export async function startFeature(
       alreadyRunning: true,
       baseBranch: trackedExisting.base_branch,
     };
+  }
+  // A settled feature run whose handed-off PR run is still in flight must not be re-dispatched (issue
+  // #1316 review): re-seeding clears `pr_key`, the association the PR's terminal release uses to free the
+  // hold the feature run retains for it — stranding an exclusive lock or stripping its protection.
+  const childPr = trackedExisting?.pr_key
+    ? await derivedTrackingTable<{ derived_status: string }>(data, "pull_requests", "pr_key").get(trackedExisting.pr_key)
+    : null;
+  if (trackedExisting?.pr_key && childPr && activeStatusesFor("pull_requests").some((s) => s === childPr.derived_status)) {
+    throw new Error(
+      `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still in flight — ` +
+        "wait for that PR to merge or be abandoned (or cancel it) before re-dispatching this issue.",
+    );
   }
   const base = normalizeBaseBranch(baseBranch);
   // Per-run agent SLA (issue #1160): explicit > issue size label > global default, resolved through the

@@ -28,6 +28,13 @@ const RELEASED = "released";
  *  could deadlock it against an exclusive run it is itself waiting on (issue #1315 review). */
 const ADMITTED = "admitted";
 
+/** A shared PR-run hold set aside while its PR waits on dependencies (`waiting_deps`, issue #1316
+ *  review): holding it there can deadlock (PR A holds shared waiting on PR B, an exclusive run X queues
+ *  behind A, and B's convergence acquire queues behind X). Not live — the grant rule ignores it — but the
+ *  row keeps the run lock-aware (never an implicit legacy holder), and only a parked row is revived by
+ *  {@link reacquireParkedPrRunLock} when the dependencies clear. Any release finalises it. */
+const PARKED = "parked";
+
 /** States that are a live request/hold the grant rule sees. */
 const isLive = (state: string): boolean => state === "held" || state === "queued";
 
@@ -468,4 +475,47 @@ export async function releasePrRunLock(data: DataLayer, engine: EngineClient | n
   const pr = parsePr(prKey);
   if (!pr) return false;
   return (await releaseRepoLock(data, engine, { repo: pr.repo, runKey: prKey })).released;
+}
+
+/** Set aside PR run `prKey`'s SHARED hold while it waits on dependencies (see {@link PARKED}) and grant
+ *  whoever is next. An exclusive hold is kept (an exclusive run must keep its protection). Idempotent;
+ *  returns whether a hold was parked. */
+export async function parkPrRunSharedHold(data: DataLayer, engine: EngineClient | null, prKey: string, now?: string): Promise<boolean> {
+  const pr = parsePr(prKey);
+  if (!pr) return false;
+  const repo = normaliseRepo(pr.repo);
+  return withKeyLock(lockKey(repo), async () => {
+    const res = await data
+      .open()
+      .exec(`UPDATE "repo_locks" SET "state" = '${PARKED}', "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "mode" = 'shared' AND "state" IN ('held','queued')`, [
+        repo,
+        prKey,
+      ]);
+    if (res.changed > 0) await regrant(data, engine, repo, now ?? new Date().toISOString());
+    return res.changed > 0;
+  });
+}
+
+/** Take back PR run `prKey`'s hold as it leaves `waiting_deps` (issue #1316 review): a parked row is
+ *  re-queued (at the back — it gave up its place) and the grant rule re-run. True when the run holds the
+ *  lock now, or has no lock-aware row to take back (a covered or legacy run); false while it still
+ *  waits — the caller keeps the PR parked and retries on its next pass (the request keeps its place). */
+export async function reacquireParkedPrRunLock(data: DataLayer, engine: EngineClient | null, prKey: string, now?: string): Promise<boolean> {
+  const pr = parsePr(prKey);
+  if (!pr) return true;
+  const repo = normaliseRepo(pr.repo);
+  const ts = now ?? new Date().toISOString();
+  return withKeyLock(lockKey(repo), async () => {
+    const db = data.open();
+    await db.exec(`UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${PARKED}'`, [
+      ts,
+      repo,
+      prKey,
+    ]);
+    const mine = (await rowsFor(data, repo)).find((r) => r.run_key === prKey);
+    if (!mine || !isLive(mine.state)) return true;
+    if (mine.state === "queued") await regrant(data, engine, repo, ts, prKey);
+    const after = (await rowsFor(data, repo)).find((r) => r.run_key === prKey);
+    return after?.state === "held";
+  });
 }

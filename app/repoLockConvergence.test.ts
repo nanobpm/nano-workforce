@@ -11,6 +11,8 @@ import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts"
 import {
   acquireRepoLock,
   coveringRunFor,
+  parkPrRunSharedHold,
+  reacquireParkedPrRunLock,
   lockRunKeyOf,
   rebindRepoLock,
   releasePrRunLock,
@@ -372,4 +374,44 @@ test("cancel: a successor that adopts the PR lock during cancellation cleanup ke
   } as typeof data;
   await releaseRepoLocksForProcess(racing, engine, "c1");
   assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
+});
+
+test("review #6: a shared PR hold is parked in waiting_deps, so A→B→X→A cannot deadlock; it is taken back after", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_deps", "mA"); // A: waits on B
+  pr(raw, "o/r#2", "converging", "cB"); // B: A's dependency
+  feature(raw, "o/r#900", "running", "fX"); // X: an exclusive run
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA", now: "2026-01-01T00:00:01Z" });
+  const x = await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#900", mode: "exclusive", processKey: "fX", now: "2026-01-01T00:00:02Z" });
+  assertEquals(x.granted, false);
+  const b = await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#2", mode: "shared", processKey: "cB", now: "2026-01-01T00:00:03Z" });
+  assertEquals(b.granted, false, "B queues behind the exclusive X: the deadlock cycle without parking");
+  // A enters waiting_deps: its shared hold is set aside, so X runs, then B.
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", "2026-01-01T00:00:04Z"), true);
+  assertEquals(lockRow(raw, "o/r#900")?.state, "held");
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1", "2026-01-01T00:00:05Z"), false); // still waits behind X
+  await releaseRepoLock(full, engine, { repo: REPO, runKey: "o/r#900", now: "2026-01-01T00:00:06Z" });
+  assertEquals(lockRow(raw, "o/r#2")?.state, "held");
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+});
+
+test("review #6: an exclusive PR hold is kept in waiting_deps; a run with no row reacquires trivially", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_deps", "mA");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "mA" });
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1"), false);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#5"), true);
+});
+
+test("review #6: a parked hold is finalised by the PR's terminal release", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_deps", "mA");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+  await parkPrRunSharedHold(full, engine, "o/r#1");
+  await releasePrRunLock(full, engine, "o/r#1");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "released");
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "released");
 });
