@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { pollUserTasks } from "../app/service.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -173,7 +173,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
         path,
         body: JSON.stringify({ answer: "x" }),
       });
-      assert.equal(res.status, 404, `retired webhook ${path} is unmounted (404)`);
+      assertThatResponse(res).hasStatus(404);
     }
   });
 
@@ -199,7 +199,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
         path,
         body: JSON.stringify({ userTaskKey: "x" }),
       });
-      assert.equal(res.status, 404, `retired feature door ${path} is unmounted (404)`);
+      assertThatResponse(res).hasStatus(404);
     }
   });
 
@@ -211,7 +211,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true },
     });
-    assert.equal(started.status, 202, "start returns 202 Accepted");
+    assertThatResponse(started).hasStatus(202);
 
     const prs = app.db.table<{ pr_key: string; status: string; process_key: string | null }>(
       "pull_requests",
@@ -230,7 +230,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
       path: "/tasks/api/tasks",
       query: { processInstanceKey },
     });
-    assert.equal(listed.status, 200, "the taskInbox surface serves the task list");
+    assertThatResponse(listed).hasStatus(200);
     assert.equal(listed.body.length, 1, "exactly one escalation userTask is open");
     const task = listed.body[0];
     assert.equal(task.elementId, "wait-answer", "the open task is the review-loop escalation userTask");
@@ -257,7 +257,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
       path: "/tasks/api/complete",
       body: JSON.stringify({ userTaskKey: task.userTaskKey, variables: { answer } }),
     });
-    assert.equal(completed.status, 200, "the completion route accepts the typed submission");
+    assertThatResponse(completed).hasStatus(200);
     assert.equal(completed.body.ok, true, "the userTask was completed");
 
     // The answer resumed the loop and reached the resumed review round (drained-old path).

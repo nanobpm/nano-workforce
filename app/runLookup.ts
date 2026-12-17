@@ -10,6 +10,7 @@
 // come from the ONE `user_tasks` read model. Nothing here re-derives a status rule.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { type AssessorDecision, listAssessments } from "./closerLookAssessor.ts";
 import { epicIsAcknowledgeable } from "./delivery.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRunsTracking } from "./deliveryGraphRun.ts";
 import { blockedOnOf } from "./effectiveSettings.ts";
@@ -85,7 +86,20 @@ export interface RunView {
   plannedChildren: number | null;
   /** Child runs (feature → its convergence loop PR; epic → its slice PRs). Children carry no children. */
   children: RunView[];
+  /** PR runs only: every closer-look assessor decision (issue #1398) — per head, the decision
+   *  (accept / send-back / escalate), the reason and the filed follow-up, oldest first. */
+  closerLookAssessments?: CloserLookAssessmentView[];
 }
+
+export type CloserLookAssessmentView = {
+  head: string;
+  decision: AssessorDecision;
+  category: string | null;
+  reason: string;
+  instruction: string | null;
+  followUpUrl: string | null;
+  at: string;
+};
 
 type Engine = Pick<EngineClient, "searchVariables"> & Partial<Pick<EngineClient, "searchElementInstances">>;
 
@@ -248,6 +262,15 @@ async function prViews(
         updatedAt: p.updatedAt,
         plannedChildren: null,
         children: [],
+        closerLookAssessments: listAssessments(data, row.pr_key).map((a) => ({
+          head: a.head,
+          decision: a.decision,
+          category: a.category,
+          reason: a.reason,
+          instruction: a.instruction,
+          followUpUrl: a.followUpUrl,
+          at: a.createdAt,
+        })),
       };
     }),
   );
@@ -289,7 +312,7 @@ async function featureRollup(data: DataLayer, engine: Engine | undefined, featur
       rolledStatus = !child.terminal && child.incident ? child.status : terminalBasis;
     }
   }
-  const terminal = isFeatureDismissableTerminal({ derived_status: terminalBasis, converge: feature.converge, pr_key: feature.pr_key });
+  const terminal = isFeatureDismissableTerminal({ derived_status: terminalBasis, engine_completed_at: feature.engine_completed_at });
   return { children, child, delegating, terminalBasis, rolledStatus, terminal };
 }
 
@@ -326,6 +349,18 @@ async function preferPlan(data: DataLayer, engine: Engine | undefined, feature: 
 
 function launchGeneration(processKey: string | null | undefined): bigint | null {
   return typeof processKey === "string" && /^[0-9]+$/.test(processKey) ? BigInt(processKey) : null;
+}
+
+/** Lease precedence for a feature run (issue #1071 review): the child PR loop's lease wins when it
+ * HAS one (its agent is the active one); otherwise fall back to the poller-projected implement-cell
+ * lease on the feature row — e.g. the PR row exists but its loop agent hasn't activated yet while the
+ * implement agent still holds its job. Worker and deadline always come from the SAME source, never mixed. */
+export function featureLease(
+  child: { activeWorker: string | null; leaseUntil: string | null } | null | undefined,
+  feature: { active_worker?: string | null; lease_until?: string | null },
+): { activeWorker: string | null; leaseUntil: string | null } {
+  if (child?.activeWorker) return { activeWorker: child.activeWorker, leaseUntil: child.leaseUntil };
+  return { activeWorker: feature.active_worker ?? null, leaseUntil: feature.active_worker ? (feature.lease_until ?? null) : null };
 }
 
 function withChildKeys(view: RunView): RunView {
@@ -386,8 +421,9 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
       // its loop, the loop's worker/lease is the active one.
-      activeWorker: child?.activeWorker ?? null,
-      leaseUntil: child?.leaseUntil ?? null,
+      // Before the PR exists, the implement-cell agent's lease is the poller-projected one on the
+      // feature row (issue #1071).
+      ...featureLease(child, feature),
       prUrl: child?.prUrl ?? (parsePr(feature.pr_key)?.url ?? null),
       openEscalation: openEsc ?? child?.openEscalation ?? null,
       // A delegating feature's blocking incident lives on its child PR's loop: propagate it (the

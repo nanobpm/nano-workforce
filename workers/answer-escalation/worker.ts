@@ -16,6 +16,7 @@
 // resume itself is owned by the engine (userTask completion), so this worker only reconciles the
 // durable rows; it returns no variables, leaving the submitted `answer` untouched so it flows on to
 // the next review round.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
@@ -23,6 +24,7 @@ import { runGh, useGh } from "../../app/github.ts";
 import { githubFetch, githubHttpError } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
+import { serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 interface Escalation extends Record<string, unknown> {
@@ -251,7 +253,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // moving the PR status and (for a merge answer) closing the audit wait commit together or not at
     // all, so a failure mid-way can never leave the escalation answered with a stale status/wait. A
     // redelivery after a rollback re-finds the still-open row and redoes the whole unit.
-    retiredNow = await app.data.open().tx(async (db) => {
+    retiredNow = await serialTx(app.data.open(), async (db) => {
       const res = await db.exec(
         `UPDATE "escalations" SET "answer" = ?, "status" = 'answered', "answered_at" = ? WHERE "id" = ? AND "status" = 'open' AND ${guard.sql}`,
         [answer ?? null, ts, target.id, ...guard.params],

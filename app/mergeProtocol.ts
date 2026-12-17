@@ -1,13 +1,13 @@
 // Per-repo merge protocol (issue #43).
 //
-// Merlin's merge stage was repo-blind: it ran a plain `gh pr merge` and, on refusal, escalated to
+// The app's merge stage was repo-blind: it ran a plain `gh pr merge` and, on refusal, escalated to
 // a human. That breaks on any repo with a frugal-CI + on-demand-queue posture — e.g.
 // `nanobpm/nano-bpm`, where auto-merge is OFF, CI runs only on `opened` (review-fix pushes do
 // NOT re-run it), and the documented way to land is: produce a fresh head run (`gh pr ready` /
 // close+reopen) → wait for it to go green → `@mergifyio queue`. See that repo's
 // `AGENTS.md → ## Merging PRs`.
 //
-// This module lets a target repo PUBLISH its landing protocol in a form Merlin can execute
+// This module lets a target repo PUBLISH its landing protocol in a form the app can execute
 // deterministically. Discovery order (first hit wins):
 //   1. a fenced ```merge-protocol JSON block inside the repo's `AGENTS.md` (preferred — the human
 //      doc and the machine descriptor live together and can't drift), else
@@ -28,7 +28,7 @@ export type FreshHeadRun = "none" | "ready" | "reopen" | "ready-or-reopen";
 /** How to actually land the PR once its head checks are green. `gh-merge` = `gh pr merge`.
  * `admin` = `gh pr merge --admin` (bypass required checks). `mergify-queue` = post the enqueue
  * comment (`land.comment`, default `@mergifyio queue`) and wait for the queue to land it.
- * `ui` = a human clicks Merge (Merlin can't do it → escalate). */
+ * `ui` = a human clicks Merge (the app can't do it → escalate). */
 export type LandMethod = "gh-merge" | "admin" | "mergify-queue" | "ui";
 
 /** One required status check a repo declares in its merge protocol. `name` is the check-run /
@@ -42,7 +42,7 @@ export interface RequiredCheck {
 }
 
 export interface MergeProtocol {
-  /** Does the repo auto-merge a PR once its checks go green? (Informational; Merlin never relies
+  /** Does the repo auto-merge a PR once its checks go green? (Informational; the app never relies
    * on auto-merge — it lands deliberately.) */
   autoMerge: boolean;
   /** Whether/how to produce a fresh head CI run before landing. */
@@ -62,9 +62,12 @@ export interface MergeProtocol {
   autoAcceptAfterRounds?: number;
   /** Overlap-serialisation knobs (issue #1279, app/overlapPolicy.ts). Absent = the defaults. */
   overlap?: OverlapPolicy;
+  /** Per-repo switch for the closer-look assessor agent (issue #1398, app/closerLookAssessor.ts).
+   * Absent/true = on; `false` = every thread-less "Needs a closer look" verdict goes to a human. */
+  closerLookAssessor?: boolean;
 }
 
-/** Absent-descriptor behaviour = exactly what Merlin did before #43: no synthetic head run, a
+/** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
  * direct `gh pr merge`. Opting in is purely additive. */
 export const DEFAULT_MERGE_PROTOCOL: MergeProtocol = {
   autoMerge: true,
@@ -149,7 +152,13 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
     ...(raw.overlap !== undefined ? { overlap: parseOverlapPolicy(raw.overlap) } : {}),
+    ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
   };
+}
+
+/** Pure: is the closer-look assessor on for a repo with this descriptor? On unless explicitly disabled. */
+export function closerLookAssessorEnabled(protocol: Pick<MergeProtocol, "closerLookAssessor">): boolean {
+  return protocol.closerLookAssessor !== false;
 }
 
 /** STRICT descriptor validation for safety gates (issue #1133): unlike the lenient

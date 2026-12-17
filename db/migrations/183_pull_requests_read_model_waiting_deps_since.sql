@@ -1,7 +1,7 @@
 -- Re-create the `pull_requests_read_model` VIEW so it re-exports the new base column
--- `waiting_deps_since` (171, issue #1279) — the VIEW must pass through EVERY base `pull_requests`
+-- `waiting_deps_since` (182, issue #1279) — the VIEW must pass through EVERY base `pull_requests`
 -- column (app/pullRequestReadModel.test.ts DRIFT GUARD). A mechanical re-emission of 155; the derived
--- columns are unchanged. No BEGIN/COMMIT (the runner wraps each file). Numbered after 171.
+-- columns are unchanged. No BEGIN/COMMIT (the runner wraps each file). Numbered after 182.
 
 DROP VIEW IF EXISTS pull_requests_read_model;
 

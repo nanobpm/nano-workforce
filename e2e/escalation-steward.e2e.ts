@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "../app/escalationSteward.ts";
 import { pollUserTasks } from "../app/service.ts";
@@ -176,7 +176,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true, autoResolveEscalations: true },
     });
-    assert.equal(started.status, 202, "start returns 202 Accepted");
+    assertThatResponse(started).hasStatus(202);
     await app.settle();
 
     // Project the parked `wait-answer` escalation into the `user_tasks` read model the collect worker

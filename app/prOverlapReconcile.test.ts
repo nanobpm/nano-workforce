@@ -27,34 +27,34 @@ const NOW = Date.parse("2026-12-16T05:00:00Z");
 
 // ── pure rules ──────────────────────────────────────────────────────────────────────────────────
 
-test("readiness wins: the edge flips when the follower reaches the merge stage before its leader", () => {
-  assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: "waiting_review", round: 2 }, policy, NOW), "flip");
-  assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: "converging", round: 1 }, policy, NOW), "flip");
-  // A follower still in review does not flip.
+test("the cap never reorders: readiness ordering is reevaluateOverlapOrdering's (#1397)", () => {
+  assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: "waiting_review", round: 2 }, policy, NOW), "keep");
+  assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: "converging", round: 1 }, policy, NOW), "keep");
+  // A follower still in review is never released.
   assertEquals(overlapEdgeAction({ status: "waiting_review" }, { status: "converging", round: 1 }, policy, NOW), "keep");
   // A leader that is in the merge stage itself keeps the lead (no ping-pong between two ready PRs).
   for (const s of ["waiting_deps", "waiting_merge", "waiting_lane", "queued", "merging"])
     assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 2 }, policy, NOW), "keep");
 });
 
-test("head-of-line cap also bounds a merge-stage leader (never flipped), unless it is already landing", () => {
+test("head-of-line cap also bounds a merge-stage leader (never reordered), unless it is already landing", () => {
   for (const s of ["waiting_deps", "waiting_merge", "waiting_lane"])
     assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 7 }, policy, NOW), "release");
   for (const s of ["queued", "merging"])
     assertEquals(overlapEdgeAction({ status: "waiting_deps" }, { status: s, round: 9 }, policy, NOW), "keep");
 });
 
-test("head-of-line cap: release after N rounds or M minutes of escalation when the flip is refused", () => {
+test("head-of-line cap: release after N rounds or M minutes of escalation", () => {
   const f = { status: "waiting_deps" };
-  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 4 }, policy, NOW, false), "keep");
-  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 5 }, policy, NOW, false), "release");
+  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 4 }, policy, NOW), "keep");
+  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 5 }, policy, NOW), "release");
   const esc = (min: number) => new Date(NOW - min * 60_000).toISOString();
-  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(10) }, policy, NOW, false), "keep");
-  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(31) }, policy, NOW, false), "release");
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(10) }, policy, NOW), "keep");
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(31) }, policy, NOW), "release");
   // Per-repo settings.
   const custom = { maxLeaderRounds: 1, maxLeaderEscalatedMinutes: 5 };
-  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 2 }, custom, NOW, false), "release");
-  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(6) }, custom, NOW, false), "release");
+  assertEquals(overlapEdgeAction(f, { status: "waiting_review", round: 2 }, custom, NOW), "release");
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: esc(6) }, custom, NOW), "release");
 });
 
 test("ignored globs: tests, Markdown and docs never count; custom globs replace the defaults", () => {
@@ -94,7 +94,7 @@ test("real-collision check: no edge when the heads merge cleanly (informational)
 function detectIo(clean: boolean | null, added: string[], informational: string[]): OverlapIo {
   return {
     fetchFiles: async () => ["src/profiles.ts"],
-    fetchBody: async () => null,
+    fetchBody: async () => "",
     updateBody: async () => {},
     addDependency: async (p, d) => {
       added.push(`${p}->${d}`);
@@ -195,7 +195,7 @@ function realDb(prs: [string, string, number][]) {
     PRIMARY KEY (pr_key, depends_on_key))`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT, process_key TEXT)`);
-  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/171_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/182_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests (pr_key, status, current_round, updated_at) VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
   const q = {
@@ -229,24 +229,22 @@ function realDb(prs: [string, string, number][]) {
 
 const io = { policy: async () => DEFAULT_OVERLAP_POLICY, refreshBodies: async () => undefined, nowMs: () => NOW };
 
-test("reconcile flips the edge when the follower is ready first, and the recorded direction follows", async () => {
+test("reconcile never reverses an edge: a leader within the cap keeps its follower", async () => {
   const { data, db, edge, edges } = realDb([
     ["o/r#1", "waiting_review", 2],
     ["o/r#2", "waiting_deps", 5],
   ]);
   edge("o/r#2", "o/r#1");
-  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), [{ leader: "o/r#1", action: "flip" }]);
-  assertEquals(edges(), ["o/r#1->o/r#2"]);
-  const view = await readOverlapsByPr(data);
-  assertEquals(view.get("o/r#1")?.[0].relation, "waits-on");
-  assertEquals(view.get("o/r#2")?.[0].relation, "leads");
-  assertEquals(view.get("o/r#2")?.[0].otherState, { status: "waiting_review", round: 2 });
-  // Idempotent: the follower is now the leader and has no edge left to reconcile.
   assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), []);
+  assertEquals(edges(), ["o/r#2->o/r#1"]);
+  const view = await readOverlapsByPr(data);
+  assertEquals(view.get("o/r#1")?.[0].relation, "leads");
+  assertEquals(view.get("o/r#2")?.[0].relation, "waits-on");
+  assertEquals(view.get("o/r#2")?.[0].otherState, { status: "waiting_review", round: 2 });
   db.close();
 });
 
-test("no cycles after a flip: a flip that would close a cycle is refused (and the cap releases instead)", async () => {
+test("the cap releases an over-round leader without adding any edge (no cycles)", async () => {
   const { data, db, edge, edges } = realDb([
     ["o/r#1", "waiting_review", 7],
     ["o/r#2", "waiting_deps", 1],
@@ -255,14 +253,14 @@ test("no cycles after a flip: a flip that would close a cycle is refused (and th
   edge("o/r#2", "o/r#1");
   // #2 also (explicitly, transitively) waits on #1 via #3, so #1 -> #2 would close a cycle.
   db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#2','o/r#3','t',NULL), ('o/r#3','o/r#1','t',NULL)`);
-  // Leader round 7 > 4: released, never flipped into a cycle.
+  // Leader round 7 > 4: released; no reverse edge is added.
   assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", io), [{ leader: "o/r#1", action: "release" }]);
   assertEquals(edges(), ["o/r#2->o/r#3", "o/r#3->o/r#1"]);
   assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].relation, "released");
   db.close();
 });
 
-test("a cycle-refused flip with a young leader keeps the edge", async () => {
+test("a young leader keeps the edge", async () => {
   const { data, db, edge, edges } = realDb([
     ["o/r#1", "waiting_review", 2],
     ["o/r#2", "waiting_deps", 1],
@@ -275,7 +273,7 @@ test("a cycle-refused flip with a young leader keeps the edge", async () => {
   db.close();
 });
 
-test("an explicit dependency is never flipped or released", async () => {
+test("an explicit dependency is never released", async () => {
   const { data, db, edges } = realDb([
     ["o/r#1", "escalated", 9],
     ["o/r#2", "waiting_deps", 1],
@@ -286,7 +284,7 @@ test("an explicit dependency is never flipped or released", async () => {
   db.close();
 });
 
-test("replay of camunda/c8ctl 2026-12-16: the shared test scenario adds no edge, and #1345 is released from #1341", async () => {
+test("replay of camunda/c8ctl 2026-12-16: the shared test scenario adds no edge, and #1352 is released from #1345", async () => {
   const k = (n: number) => `camunda/c8ctl#${n}`;
   // Enrolment with today's defaults: a scenario Markdown shared by #1341 and #1345 no longer serialises.
   const files = new Map([
@@ -312,10 +310,10 @@ test("replay of camunda/c8ctl 2026-12-16: the shared test scenario adds no edge,
   // The poller visits every waiting_deps PR; the followers of a merge-stage leader keep waiting.
   for (const n of [1345, 1352, 1364, 1366, 1368]) await reconcileOverlapLeaders(data, k(n), "", io);
   const after = edges();
-  assert(!after.includes(`${k(1345)}->${k(1341)}`), "#1345 released from #1341");
-  assert(after.includes(`${k(1341)}->${k(1345)}`), "#1341 now follows #1345");
-  // #1345 now has no prerequisite: the chain behind it drains as each head lands.
-  assertEquals(after.filter((e) => e.startsWith(`${k(1345)}->`)), []);
+  // The cap never reorders: swapping #1345 ahead of the not-ready #1341 is reevaluateOverlapOrdering's
+  // job (#1397), so a round-2 leader keeps its follower here.
+  assert(after.includes(`${k(1345)}->${k(1341)}`), "#1341 is within the cap");
+  assert(!after.includes(`${k(1341)}->${k(1345)}`), "the cap adds no reverse edge");
   // #1345 is in the merge stage but had 5 rounds (> 4): the cap releases #1352 from it too.
   assert(!after.includes(`${k(1352)}->${k(1345)}`), "#1352 released from a 5-round merge-stage leader");
   // Leaders within the cap keep their followers.
@@ -385,21 +383,21 @@ test("a keep pass refreshes the PR bodies whose displayed wait changed, and only
   db.close();
 });
 
-test("#1279 review: an escalated leader is never flipped — the escalation cap releases it instead", () => {
+test("#1279 review: an escalated leader without a timestamp is kept", () => {
   const f = { status: "waiting_deps" };
-  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: null }, DEFAULT_OVERLAP_POLICY, NOW, true), "keep");
+  assertEquals(overlapEdgeAction(f, { status: "escalated", round: 1, escalatedSince: null }, DEFAULT_OVERLAP_POLICY, NOW), "keep");
 });
 
-test("#1279 review: a status change during the policy await is revalidated in the tx (no stale flip)", async () => {
+test("#1279 review: a status change during the policy await is revalidated in the tx (no stale release)", async () => {
   const { data, db, edge, edges } = realDb([
-    ["o/r#1", "waiting_review", 2],
+    ["o/r#1", "waiting_review", 7],
     ["o/r#2", "waiting_deps", 5],
   ]);
   edge("o/r#2", "o/r#1");
   const racing = {
     ...io,
     policy: async () => {
-      db.exec(`UPDATE pull_requests SET status = 'waiting_merge' WHERE pr_key = 'o/r#1'`);
+      db.exec(`UPDATE pull_requests SET status = 'queued' WHERE pr_key = 'o/r#1'`);
       return DEFAULT_OVERLAP_POLICY;
     },
   };
@@ -410,7 +408,7 @@ test("#1279 review: a status change during the policy await is revalidated in th
 
 test("#1279 review: a stalled policy read is bounded and falls back to the default policy", async () => {
   const { data, db, edge } = realDb([
-    ["o/r#1", "waiting_review", 2],
+    ["o/r#1", "waiting_review", 7],
     ["o/r#2", "waiting_deps", 5],
   ]);
   edge("o/r#2", "o/r#1");
@@ -420,7 +418,7 @@ test("#1279 review: a stalled policy read is bounded and falls back to the defau
   // Fast-forward the deadline timer so the test does not wait OVERLAP_IO_TIMEOUT_MS.
   globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 0)) as unknown as typeof setTimeout;
   try {
-    assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", stalled), [{ leader: "o/r#1", action: "flip" }]);
+    assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", stalled), [{ leader: "o/r#1", action: "release" }]);
   } finally {
     globalThis.setTimeout = realSetTimeout;
   }

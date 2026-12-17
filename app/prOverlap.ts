@@ -86,6 +86,83 @@ export function overlapLeader(a: OverlapCandidate, b: OverlapCandidate): Overlap
   return a.prKey < b.prKey ? a : b;
 }
 
+/** Statuses at which a PR is MERGE-READY now (issue #1397): it converged (green, review-gated, not
+ * draft) and is in the merge stage — waiting on its dependencies, its lane, the merge, or already in
+ * the landing queue. A PR still converging, escalated, or merely `converged` is not ready. */
+const MERGE_READY = new Set(["waiting_deps", "waiting_lane", "waiting_merge", "queued", "merging"]);
+
+/** Whether a PR at `status` is ready to land now (issue #1397). The ONE readiness predicate the
+ * overlap re-evaluation, the enrollment planner and `/status` share. */
+export function isMergeReady(status: string | null | undefined): boolean {
+  return MERGE_READY.has(String(status ?? ""));
+}
+
+/** Why an overlap edge `follower -> leader` currently holds (or should not), from the two PRs'
+ * statuses (issue #1397). Overlap ordering is SOFT: readiness decides it on every poll.
+ *  • `leader-ready`        — the leader can land now, so the follower waits behind it;
+ *  • `follower-not-ready`  — neither can land yet; the order is moot until the follower is ready;
+ *  • `swap`                — the follower is ready and the leader is not: the edge must be reversed
+ *                            (the ready PR lands first, the other rebases on it). */
+export type OverlapHold = "leader-ready" | "follower-not-ready" | "swap";
+
+/** Statuses whose name alone does NOT establish current-head readiness (PR #1400 review):
+ * `waiting_merge` can carry pending/red checks, a conflict, or a human draft hold, and `merging` also
+ * covers fix-ci and rebase remediation. For these the live GitHub mergeability verdict decides. */
+const LIVE_GATED = new Set(["waiting_merge", "merging"]);
+
+/** Whether `status` needs the live mergeability gate to decide overlap readiness. */
+export function needsLiveReadiness(status: string | null | undefined): boolean {
+  return LIVE_GATED.has(String(status ?? ""));
+}
+
+/** Live landability per side: `true` = GitHub says it can land now, `false` = it cannot (checks
+ * pending/red, conflict, draft hold, merge intent withdrawn), `null`/absent = unknown. */
+export interface OverlapLiveReadiness {
+  follower?: boolean | null;
+  leader?: boolean | null;
+}
+
+export function overlapHold(
+  followerStatus: string | null | undefined,
+  leaderStatus: string | null | undefined,
+  live: OverlapLiveReadiness = {},
+): OverlapHold {
+  // Asymmetric on unknown, so the edge never flips on a guess: an unknown live verdict keeps the
+  // LEADER ready (no swap) and keeps the FOLLOWER not-ready (no swap).
+  const leaderReady = isMergeReady(leaderStatus) && (!needsLiveReadiness(leaderStatus) || live.leader !== false);
+  if (leaderReady) return "leader-ready";
+  const followerReady = isMergeReady(followerStatus) && (!needsLiveReadiness(followerStatus) || live.follower === true);
+  if (!followerReady) return "follower-not-ready";
+  return "swap";
+}
+
+/** Human-readable reason for an overlap edge's current hold, for `/status` (`nwf status`). */
+export function overlapHoldReason(hold: OverlapHold): string {
+  switch (hold) {
+    case "leader-ready":
+      return "leader ready";
+    case "follower-not-ready":
+      return "follower not ready";
+    default:
+      return "leader not ready (follower ready: order swaps on the next poll)";
+  }
+}
+
+/** The `/status` reason for an overlap edge from STATUSES ONLY (PR #1400 review). It never presents
+ * a conservative guess as confirmed: a leader whose status needs the live mergeability gate reads as
+ * "readiness unknown", and an edge that is a HARD dependency (an explicit/agent-discovered edge over
+ * the same pair, which the re-evaluator never reverses) never promises a swap. */
+export function overlapStatusReason(
+  followerStatus: string | null | undefined,
+  leaderStatus: string | null | undefined,
+  hard = false,
+): string {
+  if (hard) return "hard dependency (declared; never swapped)";
+  const hold = overlapHold(followerStatus, leaderStatus);
+  if (hold === "leader-ready" && needsLiveReadiness(leaderStatus)) return "leader readiness unknown (decided live by the poller)";
+  return overlapHoldReason(hold);
+}
+
 /** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
  * waits on this PR; `informational`: the two share files but merge cleanly together, so neither
  * waits (#1279); `released`: an edge dropped by the head-of-line cap (#1279). */
@@ -106,6 +183,8 @@ export interface PrOverlap {
   otherState?: OverlapPeerState | null;
   /** `waits-on` only: when this PR began waiting in `waiting_deps`, else null. */
   waitingSince?: string | null;
+  /** True when the ordering edge is a HARD dependency (`source` is not `overlap`): never swapped. */
+  hard?: boolean;
 }
 
 const ORDERING: ReadonlySet<string> = new Set(["waits-on", "leads"]);
@@ -115,32 +194,23 @@ const isOverlapRelation = (v: string): v is OverlapRelation =>
 /** The merge stage starts at `waiting_deps`: a PR there is converged and only waits on prerequisites. */
 const MERGE_STAGE = MERGE_PROXIMITY.waiting_deps;
 
-/** What to do with an automatic overlap edge `follower -> leader` while the follower waits in the
- * merge stage (#1279), pure:
- *   • `flip` — readiness wins: the follower reached the merge stage first and the leader has not, so
- *     the order is reversed (the caller still refuses a flip that would close a cycle);
- *   • `release` — the head-of-line cap: the leader has had more than `maxLeaderRounds` convergence
- *     rounds, or has been `escalated` for more than `maxLeaderEscalatedMinutes`;
+/** The head-of-line cap on an automatic overlap edge `follower -> leader` while the follower waits in
+ * the merge stage (#1279), pure. Readiness ORDERING is not decided here — `reevaluateOverlapOrdering`
+ * (#1397) owns it; this only bounds how long a ready follower waits on a slow leader:
+ *   • `release` — the leader has had more than `maxLeaderRounds` convergence rounds (unless it is
+ *     already landing: `queued`/`merging`), or has been `escalated` for more than
+ *     `maxLeaderEscalatedMinutes`;
  *   • `keep` — wait. */
 export function overlapEdgeAction(
   follower: { status: string },
   leader: { status: string; round: number; escalatedSince?: string | null } | null,
   policy: Pick<OverlapPolicy, "maxLeaderRounds" | "maxLeaderEscalatedMinutes">,
   nowMs: number,
-  canFlip = true,
-): "flip" | "release" | "keep" {
+): "release" | "keep" {
   if (!leader) return "keep"; // an untracked leader is handled by the moot-edge rule
   if ((MERGE_PROXIMITY[follower.status] ?? 0) < MERGE_STAGE) return "keep";
-  const leaderInMergeStage = (MERGE_PROXIMITY[leader.status] ?? 0) >= MERGE_STAGE;
-  // An `escalated` leader is never flipped (#1279 review): it may still hold a live external queue
-  // entry, so a reversed edge could strand the follower behind it or let it land first. The
-  // escalation cap below releases it instead (no new edge onto the leader).
-  if (!leaderInMergeStage && canFlip && leader.status !== "escalated") return "flip";
-  // A merge-stage leader is never flipped (no ping-pong between two ready PRs), but the round cap
-  // still bounds it — unless it is already landing (`queued`/`merging`), which ends the wait anyway.
   const landing = leader.status === "queued" || leader.status === "merging";
   if (!landing && leader.round > policy.maxLeaderRounds) return "release";
-  if (leaderInMergeStage) return "keep";
   if (leader.status === "escalated" && leader.escalatedSince) {
     const since = Date.parse(leader.escalatedSince);
     if (Number.isFinite(since) && nowMs - since > policy.maxLeaderEscalatedMinutes * 60_000) return "release";
@@ -245,7 +315,7 @@ export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[
     const state = o.otherState ? ` (${o.otherState.status}, round ${o.otherState.round})` : "";
     const since = o.waitingSince ? ` Waiting since ${o.waitingSince}.` : "";
     const text: Record<OverlapRelation, string> = {
-      "waits-on": `- Waits on ${url}${state}: it leads this overlap. This PR merges after it.${since} Shared files: ${shown}${more}`,
+      "waits-on": `- Waits on ${url}${state}: it is closer to merging (re-evaluated by readiness on every poll). This PR merges after it.${since} Shared files: ${shown}${more}`,
       leads: `- Leads ${url}${state}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
       informational: `- Overlaps ${url}${state}, but the two merge cleanly together, so neither waits. Shared files: ${shown}${more}`,
       released: `- Released from ${url}${state}: the head-of-line cap dropped the merge order between the two PRs, so neither waits for the other. Shared files: ${shown}${more}`,
@@ -283,11 +353,13 @@ function decodeFiles(raw: string): string[] {
 export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
   const out = new Map<string, PrOverlap[]>();
   let rows: OverlapRow[] = [];
-  let edges = new Set<string>();
+  let edges = new Map<string, boolean>();
   try {
     rows = await overlapTable(data).all();
-    const depRows = await data.table<{ pr_key: string; depends_on_key: string }>("pr_dependencies", "pr_key").all();
-    edges = new Set(depRows.map((d) => `${d.pr_key}->${d.depends_on_key}`));
+    const depRows = await data
+      .table<{ pr_key: string; depends_on_key: string; source?: string | null }>("pr_dependencies", "pr_key")
+      .all();
+    edges = new Map(depRows.map((d) => [`${d.pr_key}->${d.depends_on_key}`, d.source !== "overlap"]));
   } catch {
     return out;
   }
@@ -308,7 +380,7 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
       prState.set(p.pr_key, {
         status,
         current_round: typeof p.current_round === "number" ? p.current_round : Number(p.current_round ?? 0),
-        // Set by migration 171's trigger when the PR ENTERS `waiting_deps` — not `updated_at`, which
+        // Set by migration 182's trigger when the PR ENTERS `waiting_deps` — not `updated_at`, which
         // unrelated writers (incident mirror, lease cleanup) bump without a status change.
         waiting_deps_since: typeof p.waiting_deps_since === "string" ? p.waiting_deps_since : undefined,
       });
@@ -326,10 +398,9 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
       else if (edges.has(`${r.other_key}->${r.pr_key}`)) relation = "leads";
     }
     // An ordering row is live only while its edge exists; an informational/released row is a record.
-    if (ORDERING.has(relation)) {
-      const edge = relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
-      if (!edges.has(edge)) continue;
-    }
+    const edge = relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
+    if (ORDERING.has(relation) && !edges.has(edge)) continue;
+    const hard = ORDERING.has(relation) && edges.get(edge) === true;
     const other = prState.get(r.other_key);
     const self = prState.get(r.pr_key);
     const list = out.get(r.pr_key) ?? [];
@@ -340,6 +411,7 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
       files: decodeFiles(r.files),
       otherState: other ? { status: other.status, round: other.current_round } : null,
       waitingSince: relation === "waits-on" && self?.status === "waiting_deps" ? (self.waiting_deps_since ?? null) : null,
+      ...(hard ? { hard: true } : {}),
     });
     out.set(r.pr_key, list);
   }

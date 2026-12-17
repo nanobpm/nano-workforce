@@ -20,14 +20,15 @@ import type { DeliveryFact, DeliveryGraph, DeliveryNode } from "../nano-generate
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
-import { redactConnectorValue } from "./deliveryGraph.ts";
-import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId } from "./deliveryGraphCompiler.ts";
+import { deliveryNodeFacts, redactConnectorValue } from "./deliveryGraph.ts";
+import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
-import { DEFAULT_EVERY_MS, msToIsoDuration, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
+import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
@@ -117,7 +118,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
 const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
-  probePollEvery: msToIsoDuration(DEFAULT_EVERY_MS),
+  probePollEvery: DEFAULT_PROBE_POLL_EVERY,
   escalationSlaTimeout: "P1D",
 };
 
@@ -129,8 +130,8 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; enrollment?: { target: string; dedupeKey: string } }
-  | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; enrollment?: { target: string; dedupeKey: string } }
+  | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
 
@@ -212,17 +213,21 @@ export async function prepareDeliveryGraph(
     escalationSlaTimeout: isoDuration(options.escalationSlaTimeout, DEFAULTS.escalationSlaTimeout),
     escalationAssignee: options.escalationAssignee ?? null,
   };
+  // Whether the run-level cadence is the built-in default (no valid dispatch override), so progress can
+  // report default provenance from the seed rather than infer it from the duration (issue #1080).
+  const probePollEveryDefaulted = isoDuration(options.probePollEvery, "") === "";
   const elementByNodeId = new Map(compiled.resolved.nodes.map((n) => [n.id, n.element]));
   // Required-emit subset per node (#761), derived from the SAME canonical `resolved.edges` the compiler's
   // `requiredEmitsByElement` gate uses — via the ONE shared {@link requiredEmitsByNodeId} derivation,
   // which also counts the converge/merge enrollment as a required consumer of `pr` (#962), so the
   // prompt can never omit a requirement the compiled gate enforces.
   const requiredByNodeId = requiredEmitsByNodeId(graph.nodes, compiled.resolved.edges);
+  const nodeFacts = deliveryNodeFacts(graph);
   const nodeInputs: Record<string, NodeInput> = {};
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
+    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, probePollEveryDefaulted, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS, skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts) });
   }
   return {
     ok: true,
@@ -446,7 +451,7 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     const effBase = trimOrNull(declared.baseBranch) ?? runBase;
     // The deterministic per-node isolation branch (issue #776): the harness cuts `feat/<node.id>` itself
     // so a cell can never leave its agent committing on the checked-out base branch (a non-ff push that
-    // strands the run — merlin job 20974). The node id rides the marker so it survives into this
+    // strands the run — job 20974). The node id rides the marker so it survives into this
     // per-block rewrite; delivery-graph agent cells are single-instance, so the static per-node branch
     // never collides across siblings. Omitted when the marker predates the id (a blank id degrades to the
     // pre-#776 agent-cuts-its-own-branch behaviour rather than an ill-formed `feat/`).
@@ -628,7 +633,7 @@ const PRODUCER_STATUS_SEMANTICS: Readonly<Record<string, string>> = {
  * accepted alias silently drops out instead of contradicting the accepted list. */
 const PRODUCER_REJECTED_STATUS_EXAMPLES: readonly string[] = ["in_progress", "failed", "partial", "success"];
 
-export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): string {
+export function renderProducerContract(requiredEmits: readonly DeliveryFact[], skipNullable: readonly DeliveryFact[] = []): string {
   const list = AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => `\`${s}\``).join(", ");
   const semantics = AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => {
     const doc = PRODUCER_STATUS_SEMANTICS[s];
@@ -670,6 +675,17 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
       "",
       ...requiredEmits.map((f) => `- \`${f.name}\``),
     );
+    // Issue #1028 (PR #1302 review): mirror the gate's skip exemption EXACTLY (same `skipNullableEmits`
+    // source), so the agent is never told to fabricate a value the gate would accept as null.
+    if (skipNullable.length > 0) {
+      lines.push(
+        "",
+        `Exception — ONLY when your \`status\` is \`skipped\` (nothing to do, so no PR was opened), you may`,
+        "return these as `null` (or omit them); every OTHER status must populate them non-null:",
+        "",
+        ...skipNullable.map((f) => `- \`${f.name}\``),
+      );
+    }
   }
   return lines.join("\n");
 }
@@ -679,7 +695,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string> },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -713,7 +729,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true)) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
@@ -736,6 +752,7 @@ function buildNodeInput(
         // `ctx.probeTimeout` (which itself honors the dispatch override / default) when undeclared.
         probeTimeout: declaredTimeout ? readinessTimeout(probe, {}) : ctx.probeTimeout,
         probePollEvery: declaredEvery ? readinessPollEvery(probe, {}) : ctx.probePollEvery,
+        probePollEveryDefaulted: !declaredEvery && ctx.probePollEveryDefaulted,
       };
     }
     case "human":
@@ -879,6 +896,20 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
         return assertNever(node, "summarizeDeliverySteps");
     }
   });
+}
+
+/** Issue #1020: the agent node's separate, LONGER queue-wait threshold — twice its work SLA (the same
+ * 2× ratio as implement-cell's queue-starvation limit), offset by HALF a work-SLA check tick. Once a
+ * never-activated job has waited this long, the node raises a non-cancelling capacity alert.
+ * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick: 2× the SLA is itself a
+ * tick, so the queue check would otherwise fire in the same instant as the SLA check whose verdict
+ * interrupts `<el>_work`, cancelling the queue check's job mid-flight. Non-positive/invalid ⇒
+ * {@link AGENT_QUEUE_WAIT_DEFAULT}. */
+export function agentQueueWait(timeout: string): string {
+  const ms = isoDurationToMs(timeout, "PT0S");
+  if (!(ms > 0)) return AGENT_QUEUE_WAIT_DEFAULT;
+  const every = isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL);
+  return `PT${Math.ceil((2 * ms + every / 2) / 1000)}S`;
 }
 
 /** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at

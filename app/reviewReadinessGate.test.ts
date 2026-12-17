@@ -76,15 +76,18 @@ test("the migrated wait stays bounded: an event-based gateway races the signal a
 });
 
 test("the timeout arm escalates to a human (the wait cannot hang forever)", () => {
-  // timer catch → persist-review-stalled (records the escalation) → gw-escalated → wait-answer.
+  // timer catch → reconcile-review-timeout (#791) → (no review) persist-review-stalled (records the escalation) → gw-escalated → wait-answer.
   // Since #340 every escalation arm converges on the shared `gw-escalated` gateway (no per-arm twin
   // edge to the userTask — derivation over duplication), which routes to the native `wait-answer`
   // userTask when an escalation actually opened (`escalated = true`). Assert that canonical path.
   assert(
-    /sourceRef="wait-review-timeout"[^>]*targetRef="persist-review-stalled"|targetRef="persist-review-stalled"[^>]*sourceRef="wait-review-timeout"/.test(
-      flat,
-    ),
-    "a timed-out review wait routes to the stalled-review escalation",
+    /sourceRef="wait-review-timeout"[^>]*targetRef="reconcile-review-timeout"/.test(flat),
+    "a timed-out review wait reconciles GitHub review state first (#791)",
+  );
+  assert(
+    /sourceRef="gw-review-reconciled"[^>]*targetRef="persist-review-stalled"/.test(flat) &&
+      /id="gw-review-reconciled"[^>]*default="f_reviewReallyStalled"/.test(flat),
+    "a timed-out wait with no review (the reconcile default) routes to the stalled-review escalation",
   );
   assert(
     /sourceRef="persist-review-stalled"[^>]*targetRef="gw-escalated"|targetRef="gw-escalated"[^>]*sourceRef="persist-review-stalled"/.test(

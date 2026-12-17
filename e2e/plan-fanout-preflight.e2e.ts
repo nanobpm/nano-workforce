@@ -140,7 +140,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       // Only AFTER the gate does it reach ensure-base-branch — the head of the fan-out (wave 0 is
       // downstream of it). The gate is a true PREFLIGHT, not a parallel afterthought.
       assert.ok(
-        flows.includes("readiness-preflight->ensure-base-branch"),
+        flows.includes("readiness-preflight->lock-acquire"),
         "the green gate leads into the fan-out head",
       );
       // A green probe never escalates.
@@ -167,7 +167,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
 
       const flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-readiness->ensure-base-branch"),
+        flows.includes("gw-readiness->lock-acquire"),
         `a root skips straight to the fan-out head (flows: ${flows.join(", ")})`,
       );
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "a root never enters the preflight");

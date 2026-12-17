@@ -134,6 +134,22 @@ test("RED→GREEN: an epoch regression orphans dangling inflight rows with prove
   assertEquals(rec.epoch, 2);
 });
 
+test("RED→GREEN: concurrent reconciliations of one regression decide it once (epoch read inside the queued tx)", async () => {
+  const { data, raw } = freshData();
+  await reconcileEngineBackedWork(data, { reachable: true, epoch: 10 }, { now: AT, runId: "run-0" });
+  seedFeatureRun(raw, "o/r#1", "running", "41");
+
+  const [a, b] = await Promise.all([
+    reconcileEngineBackedWork(data, { reachable: true, epoch: 2 }, { now: AT, runId: "run-a" }),
+    reconcileEngineBackedWork(data, { reachable: true, epoch: 2 }, { now: AT, runId: "run-b" }),
+  ]);
+
+  assertEquals([a.reason, b.reason].sort(), ["epoch-regression", "no-op"]);
+  const second = a.reason === "no-op" ? a : b;
+  assertEquals(second.recordedEpoch, 2);
+  assertEquals(second.orphanedCount, 0);
+});
+
 test("terminal history and rows without a process_key are NEVER touched", async () => {
   const { data, raw } = freshData();
   await reconcileEngineBackedWork(data, { reachable: true, epoch: 10 }, { now: AT, runId: "run-0" });
@@ -398,14 +414,14 @@ test("idempotent: a second vanished pass is a no-op (the orphaned row left activ
 // --- Engine-truth cross-check before orphaning a "vanished" row (issue #736) -------------------
 // The `_urban_instance_state` projection is an app-side read model that can lag / be pruned / be
 // rebuilt while the instance is still ACTIVE on the engine. "No projection row" is therefore NOT
-// "instance vanished": on merlin (whose engine exposes no incarnation epoch, so the robust epoch
+// "instance vanished": on the engine host (whose engine exposes no incarnation epoch, so the robust epoch
 // detector is disabled) this false-orphaned 3 concurrently-LIVE instances in one pass. The vanished
 // pass now cross-checks ENGINE TRUTH via `engineActive` before folding — an ACTIVE instance is spared.
 
 test("RED→GREEN #736: an engine-ACTIVE instance with no _urban_instance_state row (past grace) is NOT orphaned", async () => {
   const { data, raw } = freshData();
   ensureInstanceState(raw);
-  // The merlin repro: an inflight run past grace whose projection row is absent (lagging/pruned) but
+  // The production repro: an inflight run past grace whose projection row is absent (lagging/pruned) but
   // whose instance the engine still reports ACTIVE. RED (pre-fix): folded to `orphaned`. GREEN: spared.
   seedFeatureRun(raw, "nanobpm/nano-workforce#336", "running", "11625");
   // Engine truth says ACTIVE for this key.
@@ -481,9 +497,9 @@ function engineFetch(
 test("runEngineReconcile #736: a reachable engine reporting the instance ACTIVE spares it (no false-orphan)", async () => {
   const { data, raw } = freshData();
   ensureInstanceState(raw);
-  // No projection row, past grace — but the engine (reachable, no epoch, like merlin) reports ACTIVE.
+  // No projection row, past grace — but the engine (reachable, no epoch, like the production engine host) reports ACTIVE.
   seedFeatureRun(raw, "nanobpm/nano-workforce#731", "escalated", "11644");
-  const fetchImpl = engineFetch({ nano: { engine: "merlin" } }, [{ processInstanceKey: "11644", state: "ACTIVE" }]);
+  const fetchImpl = engineFetch({ nano: { engine: "engine-host" } }, [{ processInstanceKey: "11644", state: "ACTIVE" }]);
 
   const res = await runEngineReconcile(data, { restAddress: "http://engine.local/v2" }, { now: AT, fetchImpl });
 
@@ -500,7 +516,7 @@ test("runEngineReconcile #736: a reachable engine that no longer knows the insta
   ensureInstanceState(raw);
   // A genuinely-vanished orphan (escalated, past grace); the engine answers but the instance is absent.
   seedFeatureRun(raw, "Magikcraft/nano-bpm#1051", "escalated", "71506");
-  const fetchImpl = engineFetch({ nano: { engine: "merlin" } }, []);
+  const fetchImpl = engineFetch({ nano: { engine: "engine-host" } }, []);
 
   const res = await runEngineReconcile(data, { restAddress: "http://engine.local/v2" }, { now: AT, fetchImpl });
 
@@ -595,7 +611,7 @@ test("RED→GREEN #736: a malformed search item (no `state`) spares the candidat
   // Past grace, no projection row, and the engine ANSWERS — but its item carries no lifecycle state, so
   // engine truth is unestablished and the row must survive (RED pre-fix: folded to `orphaned`).
   seedFeatureRun(raw, "nanobpm/nano-workforce#731", "escalated", "11644");
-  const fetchImpl = engineFetch({ nano: { engine: "merlin" } }, [{ processInstanceKey: "11644" }]);
+  const fetchImpl = engineFetch({ nano: { engine: "engine-host" } }, [{ processInstanceKey: "11644" }]);
 
   const res = await runEngineReconcile(data, { restAddress: "http://engine.local/v2" }, { now: AT, fetchImpl });
 

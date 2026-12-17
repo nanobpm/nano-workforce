@@ -21,7 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { settleFully } from "./support/time.ts";
 import { pollUserTasks } from "../app/service.ts";
@@ -105,7 +105,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       }
       const featureKey = "owner/repo#7";
       const started = await app.api?.call("startFeature", { body: { issue: featureKey, ...startBody } });
-      assert.equal(started?.status, 202, "startFeature accepted the issue");
+      assert.ok(started, "the OpenAPI driver is available");
+      assertThatResponse(started).hasStatus(202);
       // Fixpoint (not a single tick): the `converge` hand-off enrolls the opened PR via `submitPr`,
       // whose nested `createInstance` re-entrantly runs the new `capture-head` host task (#786) and
       // leaves `pr.converge-feature`'s own completion undrained until a later settle — see
@@ -145,7 +146,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-converge->End"),
+          flows.includes("gw-converge->lock-release") && flows.includes("lock-release->End"),
           `converge=false took the raise-only branch (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("gw-converge->converge"), "the converge hand-off branch was NOT taken");
@@ -158,11 +159,13 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         assert.equal(agentTask.branch.create, "feat/issue-7", "the harness cuts the deterministic feature branch");
 
         const run = await featureRow(app, featureKey);
-        assert.equal(run.status, "opened", "the run settled at opened");
-        assert.equal(run.pr_key, "owner/repo#101", "the raised PR key was recorded");
+        // The run settled at opened with the raised PR key recorded.
+        await assertThatDb(app)
+          .table("feature_runs")
+          .hasRow({ feature_key: featureKey, status: "opened", pr_key: "owner/repo#101" });
 
-        const prs = await app.db.table<PrRow>("pull_requests", "pr_key").find({});
-        assert.equal(prs.length, 0, "raise-only did NOT enroll the PR into the convergence loop");
+        // Raise-only did NOT enroll the PR into the convergence loop.
+        await assertThatDb(app).table("pull_requests").isEmpty();
 
         // Issue #907: the HOST posted exactly one idempotent "PR opened" comment on the claimed
         // issue, and recorded the link on the run row so a repeated pass never double-posts.
@@ -221,11 +224,9 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
           `converge=true took the hand-off branch (flows: ${flows.join(", ")})`,
         );
 
-        const run = await featureRow(app, featureKey);
-        assert.equal(run.status, "converging", "the run settled at converging");
-
-        const pr = await app.db.table<PrRow>("pull_requests", "pr_key").findOne({ pr_key: "owner/repo#102" });
-        assert.ok(pr, "converge enrolled the raised PR into pull_requests (submitPr hand-off)");
+        await assertThatDb(app).table("feature_runs").hasRow({ feature_key: featureKey, status: "converging" });
+        // Converge enrolled the raised PR into pull_requests (submitPr hand-off).
+        await assertThatDb(app).table("pull_requests").hasRow({ pr_key: "owner/repo#102" });
       },
     );
   });
@@ -239,10 +240,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         // pr.converge-feature → submitPr → the live loop instance (still ACTIVE, so its vars are readable).
         const pr = await app.db.table<PrRow>("pull_requests", "pr_key").findOne({ pr_key: "owner/repo#103" });
         assert.ok(pr?.process_key, "converge enrolled the raised PR into a live convergence loop");
-        const instances = app.snapshot().instances;
-        assert.ok(Array.isArray(instances), "snapshot.instances is an array of instance rows");
-        const loop = instances.find((i) => i?.key === pr.process_key);
-        assert.equal(loop?.variables?.humanApproval, true, "the convergence loop was seeded with humanApproval");
+        // The convergence loop is live and was seeded with humanApproval.
+        assertThatInstance(app, pr.process_key).isActive().hasVariable("humanApproval", true);
       },
     );
   });
@@ -254,7 +253,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey, processKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-blocked->feature-blocked"),
+          flows.includes("lock-release-blocked->feature-blocked"),
           `a blocked run routes to the operators' user task, not the converge gateway (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("gw-blocked->gw-converge"), "a blocked run never reaches the converge gateway");
@@ -269,6 +268,10 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         const parked = await featureRow(app, featureKey);
         assert.equal(parked.status, "awaiting_operator", "while parked the run is non-terminal awaiting_operator");
         assert.equal(parked.pr_key, null);
+        // The repo lock is released BEFORE the human wait, so a parked blocked run never starves
+        // a queued exclusive run in the same repo for as long as the operator takes to ack.
+        const lockRows = await app.db.open().query<{ state: string }>(`SELECT state FROM repo_locks WHERE run_key = ?`, [featureKey]);
+        assert.deepEqual(lockRows.map((r) => r.state), ["released"], "the blocked run released its lock while parked");
         const prs = await app.db.table<PrRow>("pull_requests", "pr_key").find({});
         assert.equal(prs.length, 0, "a blocked run never enrolled a PR into the convergence loop");
 
@@ -290,14 +293,16 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         const acked = await app.api?.call("completeUserTask", {
           body: { userTaskKey: task!.userTaskKey, variables: { note: "reassigned to a human" } },
         });
-        assert.equal(acked?.status, 200, "the operator acknowledgement completed the blocked task");
+        assert.ok(acked, "the OpenAPI driver is available");
+        assertThatResponse(acked).hasStatus(200);
         await app.settle();
         const flows2 = takenFlows(app);
         assert.ok(flows2.includes("feature-blocked->record-blocked-ack"), "ack routes through record-blocked-ack");
-        assert.ok(flows2.includes("record-blocked-ack->End"), "the acknowledged run ends");
-        const settled = await featureRow(app, featureKey);
-        assert.equal(settled.status, "blocked", "the acknowledged run settles at terminal blocked");
-        assert.equal(settled.delivery_label, "operator: reassigned to a human", "the operator note is recorded");
+        assert.ok(flows2.includes("record-blocked-ack->lock-release") && flows2.includes("lock-release->End"), "the acknowledged run ends");
+        // The acknowledged run settles at terminal blocked with the operator note recorded.
+        await assertThatDb(app)
+          .table("feature_runs")
+          .hasRow({ feature_key: featureKey, status: "blocked", delivery_label: "operator: reassigned to a human" });
 
         // A further poll pass is an idempotent no-op — the task is completed, so the read-model row is
         // reconciled away and a terminal run is not a candidate.
@@ -376,7 +381,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       });
       const featureKey = "owner/repo#7";
       const started = await app.api?.call("startFeature", { body: { issue: featureKey, baseBranch: "epic/e2e" } });
-      assert.equal(started?.status, 202, "startFeature accepted the issue");
+      assert.ok(started, "the OpenAPI driver is available");
+      assertThatResponse(started).hasStatus(202);
       await app.settle();
 
       const parked = await featureRow(app, featureKey);
@@ -621,7 +627,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         async ({ app, featureKey }) => {
           const flows = takenFlows(app);
           assert.ok(
-            !flows.includes("gw-blocked->feature-blocked"),
+            !flows.includes("lock-release-blocked->feature-blocked"),
             `the run did NOT park on the operator inbox (flows: ${flows.join(", ")})`,
           );
           assert.ok(
@@ -687,7 +693,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         { baseBranch: "epic/e2e", converge: true },
         async ({ app, featureKey }) => {
           const flows = takenFlows(app);
-          assert.ok(!flows.includes("gw-blocked->feature-blocked"), "the run did NOT park on the operator inbox");
+          assert.ok(!flows.includes("lock-release-blocked->feature-blocked"), "the run did NOT park on the operator inbox");
           assert.ok(flows.includes("gw-converge->converge"), "the adopted PR was handed to the convergence loop");
           assert.equal(
             githubState.createdPrs.length,
@@ -720,7 +726,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey, processKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-blocked->feature-blocked"),
+          flows.includes("lock-release-blocked->feature-blocked"),
           `a genuinely undelivered run still routes to the operators (flows: ${flows.join(", ")})`,
         );
         assert.equal(githubState.createdPrs.length, createsBefore, "no PR was opened for an empty remote");
@@ -747,7 +753,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         { baseBranch: "epic/e2e", converge: true },
         async ({ app, featureKey, processKey }) => {
           const flows = takenFlows(app);
-          assert.ok(flows.includes("gw-blocked->feature-blocked"), "a branch with nothing over base still escalates");
+          assert.ok(flows.includes("lock-release-blocked->feature-blocked"), "a branch with nothing over base still escalates");
           assert.equal(githubState.createdPrs.length, createsBefore, "an empty PR was never opened");
           const tasks = await app.engine.searchUserTasks({ processInstanceKey: processKey });
           assert.ok(
@@ -842,7 +848,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         const answered = await app.api?.call("completeUserTask", {
           body: { userTaskKey: task!.userTaskKey, variables: { resolution: "answer", answer: "use v2" } },
         });
-        assert.equal(answered?.status, 200, "the operator answer completed the escalation task");
+        assert.ok(answered, "the OpenAPI driver is available");
+        assertThatResponse(answered).hasStatus(200);
         await app.settle();
 
         const flows = takenFlows(app);

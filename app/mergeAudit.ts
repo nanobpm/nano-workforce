@@ -81,6 +81,29 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
   await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
 }
 
+/** Detail prefix of the merge worker's write-ahead reservation row for a NATIVE merge attempt. */
+export const NATIVE_RESERVATION_PREFIX = "native merge attempt";
+
+/** Detail prefix a KEPT native reservation is rewritten to (queued / uncertain / threw mid-call):
+ * deliberately NOT matching {@link NATIVE_RESERVATION_PREFIX}, so the lease never reclaims it — a
+ * possibly-armed auto-merge stays outstanding until confirmed withdrawal or landing. */
+export const NATIVE_RESERVATION_KEPT_PREFIX = "native merge kept";
+
+/** Lease on a native merge reservation (PR #1314 review). The worker releases it in a `finally`;
+ * this bounds the crash case: a holder that died between the write-ahead insert and its release
+ * must not keep the entry outstanding (blocking dependent runs) forever on a repo with no native
+ * merge queue to confirm absence. An expired reservation is reclaimed — treated as absent — ONLY when
+ * GitHub verifiably reports no armed auto-merge and no merge-queue entry (issue #1140 operator
+ * decision); while a merge is armed (or unknown) it is renewed / kept, see {@link hasOutstandingQueueEntry}. */
+export const NATIVE_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+/** Pure: whether `r` is a native merge reservation whose lease has expired (or whose time is unreadable). */
+export function nativeReservationExpired(r: { outcome?: unknown; at?: unknown; detail?: unknown }, nowMs: number): boolean {
+  if (r.outcome !== "enqueue-posted" || typeof r.detail !== "string" || !r.detail.startsWith(NATIVE_RESERVATION_PREFIX)) return false;
+  const t = typeof r.at === "string" ? Date.parse(r.at) : Number.NaN;
+  return !Number.isFinite(t) || nowMs - t >= NATIVE_RESERVATION_TTL_MS;
+}
+
 /** Pure: the external landing-queue entry an audit trail leaves OUTSTANDING, or null. The newest
  * `queued` row — or `enqueue-posted` write-ahead row (a Mergify command whose confirmation timed out
  * can still enqueue the PR; PR #1137 review) — not followed by a confirmed `dequeued` or a `merged`
@@ -89,10 +112,13 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
  * landing. `since` is that attempt's time: a queue departure reported BEFORE it says nothing about
  * the entry it may have created, so the liveness check anchors on it. */
 export function outstandingQueueEntry(
-  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[],
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+  opts: { reclaimExpired?: boolean } = {},
 ): { since?: string } | null {
   let lastId = Number.NEGATIVE_INFINITY;
   let lastCleared = Number.NEGATIVE_INFINITY;
+  if (opts.reclaimExpired !== false) rows = rows.filter((r) => !nativeReservationExpired(r, nowMs));
   for (const r of rows) {
     const id = Number(r.id);
     if (!Number.isFinite(id)) continue;
@@ -120,11 +146,38 @@ export function outstandingQueueEntry(
 }
 
 /** Pure: whether {@link outstandingQueueEntry} finds an outstanding entry. */
-export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[]): boolean {
-  return outstandingQueueEntry(rows) !== null;
+export function queueEntryOutstanding(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+): boolean {
+  return outstandingQueueEntry(rows, nowMs) !== null;
 }
 
-/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. */
-export async function hasOutstandingQueueEntry(data: DataLayer, prKey: string): Promise<{ since?: string } | null> {
-  return outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }));
+/** Asks GitHub whether the PR's native merge is still armed (auto-merge request or merge-queue
+ * entry): `true` armed, `false` verifiably not, `null` unknown. */
+export type NativeArmProbe = () => Promise<boolean | null>;
+
+/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger.
+ *
+ * An EXPIRED native reservation (a crashed holder's lease) is never reclaimed on time alone (issue
+ * #1140 operator decision): GitHub is asked first. Armed auto-merge or a merge-queue entry RENEWS the
+ * reservation (its lease restarts) and it stays outstanding; only a verified "nothing armed" reclaims
+ * it. An unknown answer — or no probe — keeps it outstanding (fail closed). */
+export async function hasOutstandingQueueEntry(
+  data: DataLayer,
+  prKey: string,
+  probe?: NativeArmProbe,
+  nowMs: number = Date.now(),
+): Promise<{ since?: string } | null> {
+  const merges = data.table("merges", "id");
+  const rows = await merges.find({ pr_key: prKey });
+  const expired = rows.filter((r) => nativeReservationExpired(r, nowMs));
+  if (expired.length === 0) return outstandingQueueEntry(rows, nowMs);
+  const armed = probe ? await probe().catch(() => null) : null;
+  if (armed === false) return outstandingQueueEntry(rows, nowMs);
+  if (armed === true) {
+    const at = new Date(nowMs).toISOString();
+    for (const r of expired) await merges.update(Number(r.id), { at });
+  }
+  return outstandingQueueEntry(rows, nowMs, { reclaimExpired: false });
 }

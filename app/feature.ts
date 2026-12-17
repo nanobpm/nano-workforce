@@ -17,7 +17,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
-import { resolveAgentSla } from "./agentSla.ts";
+import { agentSlaForJobType, resolveAgentSla } from "./agentSla.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
@@ -25,6 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
+import { admitRepoLock, wakeLockWaiter } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -84,6 +85,11 @@ export interface FeatureRun {
    * outcome is written to `status` itself; this carries the sub-state / note (e.g. "merged",
    * "waiting_review", or "operator: <note>"). */
   delivery_label: string | null;
+  /** The worker leasing the implement-cell `senior:feature` job (171, issue #1071) — projected by
+   * `pollFeatureJobActivationImpl`; NULL while queued or once the run stops implementing. */
+  active_worker?: string | null;
+  /** The lock deadline of that leased job (171, issue #1071). */
+  lease_until?: string | null;
   /** CONFIRMED "PR opened" link (issue #907, app/issuePrLink.ts): the `owner/repo#N` PR key whose
    * comment is known to be on the claimed issue (set only after a successful POST or marker match). */
   pr_linked_pr_key?: string | null;
@@ -96,6 +102,11 @@ export interface FeatureRun {
   /** Timestamp an operator dismissed a TERMINAL run (§5, `acknowledge-done`); NULL until then. When
    * set on a terminal row, `list_bucket` flips from 'active' to 'history'. Projection surface. */
   acknowledged_at: string | null;
+  /** Persisted ENGINE-COMPLETION marker (issue #810 §B, migration 171): stamped by the poller once this
+   * incarnation's engine instance is observed settled. An `opened` row is dismissable-terminal ONLY when
+   * set, so a still-live run (the `record-feature`→gateway→End window) is never offered Dismiss. Cleared
+   * on re-seed. */
+  engine_completed_at?: string | null;
   /** RETIRED as a write-time projection (issue #439): the pipeline `stage` is now DERIVED by the
    * `feature_read_model` VIEW (073) from `status`/`pr_key`/`converge`/`auto_merge`, mirroring
    * `deriveStage` (app/stage.ts). The Feature page binds the VIEW's `stage`, never this base column,
@@ -135,6 +146,7 @@ export const FEATURE_RUN_STATUSES = [
   "failed", // an unexpected failure
   "abandoned", // reconciled: the handed-off PR was abandoned (pollFeatureDelivery), or the process
   // instance itself was cancelled (set by instanceTracking.onTerminated)
+  "waiting_lock", // NON-terminal: parked on the per-repo lock before implementing (lock.acquire, issue #1315)
 ] as const;
 export type FeatureRunStatus = typeof FEATURE_RUN_STATUSES[number];
 
@@ -267,7 +279,7 @@ export async function recordFeatureEscalation(
 /** The static last-resort question a `feature-blocked` task renders when the run reported neither a
  *  question nor a summary (issue #1081) — a human-facing task must never render a blank question. */
 export const BLOCKED_NO_REASON_QUESTION =
-  "The implementation agent reported `blocked` without a reason. Inspect the run's transcript and branch, then acknowledge to close the run.";
+  "The implementation agent reported `blocked` without a reason (agent gave no reason). Inspect the run's transcript and branch, then acknowledge to close the run.";
 
 /** The ONE canonical derivation of a `feature-blocked` task's question (issue #1081): the agent's
  *  reported `question` when present, else its `summary`, else a static fallback — never blank. */
@@ -328,6 +340,90 @@ export async function foldCompletedFeatureRun(
       [status, label, new Date().toISOString(), featureKey, processKey, expectStatus],
     );
   return res.changed > 0;
+}
+
+/** Stamp the persisted ENGINE-COMPLETION marker (issue #810 §B) on an `opened` run whose engine
+ * instance the poller has OBSERVED settled. The `feature_read_model` gates an `opened` row's
+ * dismissability on this marker, so it must only ever be written for the exact incarnation observed:
+ * the guarded UPDATE pins `process_key` (null-safe via `IS`, so a keyless row is stamped only while
+ * still keyless) + `status = 'opened'` + marker still NULL, so a concurrent `startFeature` re-seed
+ * (which resets `status`, swaps `process_key` and clears the marker) matches zero rows. Returns whether
+ * a row was stamped. */
+export async function stampFeatureEngineCompleted(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string | null,
+): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "engine_completed_at" = ? WHERE "feature_key" = ? AND "process_key" IS ? AND "status" = 'opened' AND "engine_completed_at" IS NULL`,
+      [new Date().toISOString(), featureKey, processKey],
+    );
+  return res.changed > 0;
+}
+
+/** Atomic incarnation-guarded settle of a run to `skipped` by the delivery precheck (#1254 review):
+ * the `process_key` predicate lives IN the UPDATE, so a `startFeature` re-seed between any read and
+ * this write (which NULLs then replaces `process_key`) matches zero rows. An empty `processKey` fails
+ * closed without touching the store. Returns whether a row was settled. */
+export async function settleSkippedFeatureRun(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  outcome: string,
+  label: string,
+): Promise<boolean> {
+  if (processKey === "") return false;
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "status" = 'skipped', "outcome" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" = ?`,
+      [outcome, label, new Date().toISOString(), featureKey, processKey],
+    );
+  return res.changed > 0;
+}
+
+/** Guarded lease projection (issue #1071 review): write the observed agent lease only if the row is
+ * still the SAME incarnation we read (same `process_key` + `status`). The poller awaits engine calls
+ * between reading and writing, during which `startFeature` may re-seed the row; an unguarded write
+ * would publish the old instance's worker onto the replacement run. Returns whether a row changed. */
+export async function projectFeatureLease(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string | null,
+  status: string,
+  worker: string | null,
+  leaseUntil: string | null,
+): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "active_worker" = ?, "lease_until" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" IS ? AND "status" = ?`,
+      [worker, leaseUntil, new Date().toISOString(), featureKey, processKey, status],
+    );
+  return res.changed > 0;
+}
+
+/** Outcome of {@link settlePrecheckedFeatureRun}: `settled` (this incarnation's row was written),
+ *  `pending-key` (the row exists but `startFeature` has not yet published its `process_key`, so the
+ *  decision must NOT be dropped — the caller retries), or `stale` (another incarnation / no row). */
+export type PrecheckSettlement = "settled" | "pending-key" | "stale";
+
+/** Settle a precheck decision against THIS job's incarnation, distinguishing the launch-window race
+ *  (key not yet published — retry, PR #1258 review) from a replacement incarnation (never clobbered). */
+export async function settlePrecheckedFeatureRun(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  outcome: string,
+  label: string,
+): Promise<PrecheckSettlement> {
+  if (await settleSkippedFeatureRun(data, featureKey, processKey, outcome, label)) return "settled";
+  if (processKey === "") return "stale";
+  const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [featureKey]);
+  const key = rows[0]?.process_key;
+  return rows.length > 0 && (key === null || key === undefined || key === "") ? "pending-key" : "stale";
 }
 
 /** Guarded fold for a KEYLESS run (issue #1089): a crash after the engine accepted a start but before
@@ -413,7 +509,31 @@ export function featureTaskId(issueNumber: number): string {
  * short-circuits; a settled prior run is restarted in place. `baseBranch` is admitted at
  * the operation edge (`admitPlan`, ADR 0003) exactly as the epic path — this seam only
  * normalizes it again defensively before seeding the brief. */
-export async function startFeature(
+/** Per-feature-key launch serialization (issue #810 §A). The intake path writes the row to
+ * `running`/`process_key=null` BEFORE awaiting `createInstance` (load-bearing for the #808 fold guard),
+ * and the already-active guard is deliberately null-blind (a keyless row is a resubmittable phantom,
+ * #704). Without serialization an interleaved concurrent `startFeature` for the SAME key — reachable
+ * via the `startFeature` MCP tool — read that keyless row inside the window, bypassed the guard and
+ * launched a DUPLICATE instance that overwrote and orphaned the first. Chaining every launch for a key
+ * makes the whole read→classify→re-seed→createInstance→install-key sequence atomic with respect to
+ * other launches of that key: the next caller only reads AFTER the prior launch installed its
+ * `process_key`, so it classifies `already-active`. This is the intake twin of `withPrSubmitLock`
+ * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
+const featureLaunchChains = new Map<string, Promise<void>>();
+
+export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = featureLaunchChains.get(key) ?? Promise.resolve();
+  // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => undefined, () => undefined);
+  featureLaunchChains.set(key, tail);
+  tail.then(() => {
+    if (featureLaunchChains.get(key) === tail) featureLaunchChains.delete(key);
+  });
+  return run;
+}
+
+export function startFeature(
   data: DataLayer,
   engine: EngineClient,
   parsed: ParsedIssue,
@@ -425,6 +545,26 @@ export async function startFeature(
   humanApproval = false,
   autoResolveEscalations = false,
   agentSlaOverride: string | null = null,
+  exclusive = false,
+): Promise<StartFeatureResult> {
+  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
+    startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive),
+  );
+}
+
+async function startFeatureSerialized(
+  data: DataLayer,
+  engine: EngineClient,
+  parsed: ParsedIssue,
+  baseBranch: string,
+  converge: boolean,
+  autoMerge: boolean,
+  customInstructions: string | null = null,
+  readiness: FeatureReadinessOptions = {},
+  humanApproval = false,
+  autoResolveEscalations = false,
+  agentSlaOverride: string | null = null,
+  exclusive = false,
 ): Promise<StartFeatureResult> {
   // Intake-time readiness gate (issue #295): the probes the run must satisfy before it implements,
   // and the bound its preflight escalation timers fire off. Both are load-bearing together —
@@ -478,7 +618,11 @@ export async function startFeature(
   if (
     trackedExisting &&
     trackedExisting.process_key != null &&
-    !FEATURE_TERMINAL_STATUSES.some((s) => s === trackedExisting.derived_status)
+    (!FEATURE_TERMINAL_STATUSES.some((s) => s === trackedExisting.derived_status) ||
+      // `record-feature` writes `opened` BEFORE the instance reaches its End event (issue #810 §B), so
+      // an `opened` incarnation WITHOUT the engine-completion marker may still be live: never launch a
+      // second instance over it. Edge (4)/(2) of the poller stamps the marker once it settles.
+      (trackedExisting.derived_status === "opened" && trackedExisting.engine_completed_at == null))
   ) {
     return {
       featureKey: parsed.planKey,
@@ -496,6 +640,7 @@ export async function startFeature(
     explicit: agentSlaOverride,
     labels: agentSlaOverride ? [] : await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
   });
+  const implementSla = agentSlaForJobType(agentSla, "senior:feature");
   const ts = now();
   // Human-readable identity for the feature grids (issue #248): fetch the issue title best-effort
   // and coalesce to the `owner/repo#N` key so `feature_runs.title` is ALWAYS non-blank (see the
@@ -520,15 +665,14 @@ export async function startFeature(
       // guard match zero rows during the window, so the race collapses to a no-op. The new key is
       // written back once the instance is created.
       //
-      // DEFERRED (issue #810): nulling `process_key` across the `createInstance` await also opens a
-      // SECOND, distinct window — a concurrent `startFeature` for the same key sees `process_key=null`
-      // and, because the already-active guard is null-blind by design, can launch a DUPLICATE instance
-      // that orphans the first. This is a pre-existing intake-path race (the fresh-insert branch below
-      // already nulls the key the same way), out of scope for this reconciliation PR. The race-free fix
-      // — a launch-generation claim / serialized re-seed-and-recheck on the intake path — is tracked in
-      // issue #810; do NOT expand this PR back into the intake path to fix it here.
+      // The OTHER window this opens — a concurrent `startFeature` for the same key reading the keyless row
+      // and launching a duplicate — is closed by `withFeatureLaunchLock` (issue #810 §A).
       process_key: null,
       pr_key: null,
+      // Issue #1071 review: drop the prior incarnation's projected agent lease atomically with the
+      // process-key reset, so the new run's lookup never shows the old agent.
+      active_worker: null,
+      lease_until: null,
       converge: converge ? 1 : 0,
       auto_merge: autoMerge ? 1 : 0,
       human_approval: humanApproval ? 1 : 0,
@@ -543,6 +687,8 @@ export async function startFeature(
       // `deriveListBucket` flip the row to 'history' the moment it completes again, skipping the
       // intended operator dismissal. A fresh run must re-earn its tick-off.
       acknowledged_at: null,
+      // A fresh incarnation re-earns its engine-completion marker (issue #810 §B).
+      engine_completed_at: null,
       updated_at: ts,
     });
   } else {
@@ -569,6 +715,9 @@ export async function startFeature(
       updated_at: ts,
     });
   }
+  // Mark the run lock-aware before its instance starts (issue #1315 review): its pre-acquire readiness
+  // wait must never count as an implicit legacy holder of the repo lock.
+  await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.planKey, now: ts });
   const taskId = featureTaskId(parsed.number);
   // Pre-PR feature branch (issue #684): the deterministic `feat/<task.id>` the harness creates off the
   // base for the implementation agent (the agent-guide's `feat/*` convention), matching `task.id`.
@@ -606,6 +755,9 @@ export async function startFeature(
     // steward's eligibility derivation reads the ROW (the durable source), so an agent-completion
     // clobber of the variable can never silently opt a run in or out (#887/#888).
     autoResolveEscalations,
+    // Repo-lock mode (issue #1315): feature.bpmn `lock-acquire` requests a shared lock by default, an
+    // exclusive one when the run was started with `exclusive: true` (`nwf start feature --exclusive=true`).
+    lockMode: exclusive ? "exclusive" : "shared",
     // A single-issue feature run OWNS its issue (the whole issue is the slice), so the agent may
     // claim it with a "starting work" comment on a first run (resources/prompts/feature.md). Epic slices
     // (plan-fanout) deliberately DO NOT set this — their `issue` is the shared parent epic, which
@@ -629,6 +781,11 @@ export async function startFeature(
     // is persisted on `run_agent_sla` (shown on the feature page, named in the SLA escalation).
     agentSlaTimeout: agentSla.timeout,
     agentSlaSource: agentSla.source,
+    // Issue #1336: the implement job (`senior:feature`) gets its own per-type budget (default PT3H)
+    // unless the run's budget is explicit or label-driven. feature.bpmn maps it into the
+    // implement-cell's `agentSlaTimeout`; every other boundary keeps reading `agentSlaTimeout`.
+    implementAgentSlaTimeout: implementSla.timeout,
+    implementAgentSlaSource: implementSla.source,
     // Base branch (ADR 0003): the branch the agent branches off and opens its PR against. The
     // brief rides `appendPrompt` in the implement task, exactly like the epic implementer.
     baseBranch: base,
@@ -671,11 +828,14 @@ export async function startFeature(
     // that would degrade the agent to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
-  await recordRunAgentSla(data, parsed.planKey, agentSla);
+  await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded });
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    // The instance may already have hit `lock-acquire` before its key was bound and been refused by
+    // the incarnation fence; wake it so it re-acquires now rather than after its re-check timer.
+    await wakeLockWaiter(engine, parsed.planKey);
     return { featureKey: parsed.planKey, outcome: "started", processKey, alreadyRunning: false, baseBranch: base, effective: deriveEffectiveSettings(seeded) };
   }
   // The engine accepted the start but returned NO instance key — nothing was actually dispatched.

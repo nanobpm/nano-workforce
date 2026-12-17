@@ -118,7 +118,7 @@ test("deploy+advance: a stalled service node escalates on its node-timeout bound
   try {
     // A minimal agent → human graph. We deliberately register NO `senior:feature` worker, so the agent
     // node stalls and MUST escalate on its `=nodeTimeout` boundary timer — the exact path a stuck node
-    // takes on a live fleet (and the one hand-verified against merlin).
+    // takes on a live fleet (and the one hand-verified against the engine host).
     const graph: DeliveryGraph = {
       name: "escalation graph",
       nodes: [
@@ -260,6 +260,84 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
     const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
     assertEquals(pi?.state, "COMPLETED", "the pending SLA check must not hold the node open after the agent completes");
     assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "finished work is never escalated");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("issue #1020: a never-activated agent job past its queue-wait threshold raises a NON-cancelling capacity alert; the job stays queued and completion withdraws the alert", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "starved graph",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" } }],
+      edges: [],
+    };
+    let queueChecks = 0;
+    await engine.registerWorker("pr.agent-sla-check", async (job: { variables: Record<string, unknown> }) => {
+      if (typeof job.variables.queueCheck === "string" && job.variables.queueCheck.length > 0) {
+        queueChecks++;
+        return { agentQueueStarved: true, agentQueueReason: "no worker picked up `senior:feature` for 2m; 0 workers are serving it" };
+      }
+      return { agentSlaExpired: false, agentSlaReason: "not yet activated" };
+    });
+    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+
+    // One work SLA elapses: below the (2×) queue-wait threshold — no alert yet.
+    await engine.advanceTime(60_000);
+    await engine.drain();
+    assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "no alert before the queue-wait threshold");
+
+    // The queue-wait threshold (2× the SLA + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
+    await engine.advanceTime(90_000);
+    await engine.drain();
+    assertEquals(queueChecks, 1, "the queue-wait check runs once per attempt");
+    const alerts = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    assertEquals(alerts.length, 1, "a capacity alert is raised");
+    assert(alerts[0].elementId?.endsWith("__esc__queue"), `expected a __esc__queue alert, saw ${alerts[0].elementId}`);
+    assert(isDeliveryEscalationTwin(alerts[0].elementId ?? ""), "the alert is a recognised escalation twin (Tasks inbox)");
+    const queued = await engine.searchJobs({ processInstanceKey: key, type: "senior:feature", state: "CREATED" });
+    assertEquals(queued.length, 1, "the agent job keeps its queue position (never cancelled / re-queued)");
+
+    // A worker finally picks it up: completion withdraws the unanswered alert and finishes the run.
+    await engine.registerWorker("senior:feature", async () => ({}));
+    await engine.drain();
+    const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    assertEquals(pi?.state, "COMPLETED", "the alert never holds the node open once the agent completes");
+    assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "the alert is withdrawn");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("issue #1020: acknowledging the capacity alert leaves the queued agent job untouched", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "ack graph",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" } }],
+      edges: [],
+    };
+    await engine.registerWorker("pr.agent-sla-check", async (job: { variables: Record<string, unknown> }) =>
+      typeof job.variables.queueCheck === "string" && job.variables.queueCheck.length > 0
+        ? { agentQueueStarved: true, agentQueueReason: "starved" }
+        : { agentSlaExpired: false, agentSlaReason: "" });
+    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    await engine.advanceTime(150_000);
+    await engine.drain();
+    const [alert] = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    assert(alert !== undefined, "precondition: a capacity alert is open");
+    await engine.completeUserTask(alert.userTaskKey, HUMAN_PAYLOAD);
+    await engine.drain();
+    assertEquals((await engine.searchJobs({ processInstanceKey: key, type: "senior:feature", state: "CREATED" })).length, 1, "the queued job survives the acknowledgement");
+    const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    assertEquals(pi?.state, "ACTIVE", "the node keeps waiting for a worker");
   } finally {
     await engine.close();
   }
@@ -1204,4 +1282,63 @@ test("#1083 deploy+route: a nested split runs each inner arm once, merges, and c
   const r = await driveCounted(NESTED_SPLIT, { decide: { go: false } });
   assertEquals(r.state, "COMPLETED");
   assertEquals(r.runs, { decide: 1, inner: 0, x: 0, y: 0, merge: 0, skip: 1, done: 1 });
+});
+
+test("#878 deploy+route: a multi-emit wait escalation Continue re-arms (fresh bound, re-escalates) and the consumer only runs once a ready probe binds EVERY fact", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    // Probe phases: 0 = not ready; 1 = ready but mergedSha unbound (must NOT release); 2 = fully bound.
+    let phase = 0;
+    let consumerInput: Record<string, unknown> | null = null;
+    await engine.registerWorker("pr.readiness-probe", async () =>
+      phase === 0 ? { ready: false, detail: "not yet" } : phase === 1 ? { ready: true, detail: "ready-no-sha" } : { ready: true, mergedSha: "deadbeefcafe", detail: "merged" },
+    );
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job: { variables?: Record<string, unknown> }) => {
+      consumerInput = job.variables ?? {};
+      return {};
+    });
+    const graph: DeliveryGraph = {
+      name: "multi-emit re-arm",
+      nodes: [
+        { id: "watch", kind: "wait", wait: { kind: "pr", target: "owner/repo#42", match: { prState: "merged" }, onTimeout: "escalate" }, emits: [{ name: "mergedSha", type: "string" }, { name: "note", type: "string" }] },
+        { id: "consume", kind: "connector", connector: { target: "npm:install", dedupeKey: "consume-878" } },
+      ],
+      edges: [{ from: "watch.mergedSha", to: "consume" }, { from: "watch.note", to: "consume" }],
+    };
+    const run = await runDeliveryGraph(engine, graph, { probeTimeout: "PT10M", probePollEvery: "PT1M", escalationSlaTimeout: "PT24H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    const escTasks = async () => (await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).filter((t) => isDeliveryEscalationTwin(t.elementId ?? ""));
+    const tick = async (ms: number) => {
+      for (let i = 0; i < ms / 60_000; i++) {
+        await engine.advanceTime(60_000);
+        await engine.drain();
+      }
+    };
+
+    await engine.drain();
+    await tick(11 * 60_000);
+    let esc = await escTasks();
+    assertEquals(esc.length, 1, "the not-ready wait escalates at its probeTimeout bound");
+    await engine.completeUserTask(esc[0].userTaskKey, { note: "continue" });
+    await engine.drain();
+    assertEquals(consumerInput, null, "Continue while not ready must NOT release the consumer");
+    assertEquals((await escTasks()).length, 0, "Continue re-arms: no escalation until the fresh bound elapses");
+    // Ready but a fact unbound: still must not release; the fresh bound re-escalates.
+    phase = 1;
+    await tick(11 * 60_000);
+    assertEquals(consumerInput, null, "a ready probe that binds no mergedSha must NOT release the consumer");
+    esc = await escTasks();
+    assertEquals(esc.length, 1, "the fresh bound re-escalates");
+    await engine.completeUserTask(esc[0].userTaskKey, { note: "continue" });
+    phase = 2;
+    await engine.drain();
+    await tick(2 * 60_000);
+    const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    assertEquals(pi?.state, "COMPLETED", "a fully bound ready probe completes the run");
+    assert(consumerInput !== null, "the consumer ran");
+    assertEquals(JSON.stringify(consumerInput).includes("deadbeefcafe"), true, `the consumer sees the bound mergedSha, saw ${JSON.stringify(consumerInput)}`);
+  } finally {
+    await engine.close();
+  }
 });

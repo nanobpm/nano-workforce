@@ -9,7 +9,7 @@
 // that delivered a keyed PR, the comment targets the CLAIMED issue (the run row's repo +
 // issue_number, not the PR's repository), and a failed comment never fails the job.
 import { test } from "node:test";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
 import handler from "./worker.ts";
@@ -431,5 +431,139 @@ test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)
     assertEquals(rows[0].status, "skipped");
   } finally {
     restore();
+  }
+});
+
+// Issue #1254: an agent that reports `skipped` because the scope is ALREADY delivered and links the
+// merged PR gets its claim verified; a verified claim closes the issue with evidence (no escalation).
+function stubDeliveredClaim(pr: { merged_at: string | null; body: string }) {
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevToken = process.env.GITHUB_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  process.env.GITHUB_TOKEN = "t";
+  const calls: string[] = [];
+  const posted: string[] = [];
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    const u = new URL(String(url));
+    calls.push(`${method} ${u.pathname}`);
+    if (method === "GET" && /\/issues\/7$/.test(u.pathname)) return new Response(JSON.stringify({ state: "open" }), { status: 200 });
+    if (method === "GET" && /\/issues\/7\/timeline$/.test(u.pathname)) return new Response("[]", { status: 200 });
+    if (method === "GET" && /\/pulls\/3027$/.test(u.pathname)) {
+      return new Response(JSON.stringify({
+          ...pr,
+          merged: pr.merged_at !== null,
+          state: "closed",
+          base: { ref: "main", repo: { full_name: "owner/repo" } },
+          title: "feat: x",
+          html_url: "https://github.com/owner/repo/pull/3027",
+        }), { status: 200 });
+    }
+    if (method === "POST" && /\/issues\/7\/comments$/.test(u.pathname)) {
+      posted.push(String(JSON.parse(String(init?.body ?? "{}")).body ?? ""));
+      return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+    }
+    if (method === "PATCH" && /\/issues\/7$/.test(u.pathname)) return new Response(JSON.stringify({ state: "closed" }), { status: 200 });
+    return new Response("Not Found", { status: 404 });
+  }) as typeof fetch;
+  return {
+    calls,
+    posted,
+    restore: () => {
+      globalThis.fetch = prevFetch;
+      if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+      else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    },
+  };
+}
+
+const deliveredJob = {
+  jobKey: "j-delivered",
+  variables: {
+    featureKey: "owner/repo#7",
+    status: "skipped",
+    summary: "Scope already delivered by https://github.com/owner/repo/pull/3027 (merged).",
+    claimIssue: true,
+  },
+};
+
+test("#1254: a VERIFIED already-delivered skip closes the issue with evidence instead of escalating", async () => {
+  const gh = stubDeliveredClaim({ merged_at: "2026-12-01T00:00:00Z", body: "Closes #7" });
+  const rows = [{ ...ROW }];
+  const { app } = fakeApp(rows);
+  try {
+    const out = await handler(deliveredJob as never, app);
+    assertEquals(out.featureStatus, "skipped");
+    assertEquals(rows[0].status, "skipped");
+    assertEquals(rows[0].delivery_label, "already delivered");
+    assertEquals(app.stores.feature_escalations, undefined, "no escalation recorded");
+    assertEquals(gh.posted.length, 1);
+    assert(gh.posted[0].includes("https://github.com/owner/repo/pull/3027"), "the comment links the evidence");
+    assert(gh.calls.includes("PATCH /repos/owner/repo/issues/7"), "the issue is closed");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("#1254: an UNVERIFIABLE already-delivered claim (PR not merged) still escalates", async () => {
+  const gh = stubDeliveredClaim({ merged_at: null, body: "Closes #7" });
+  const rows = [{ ...ROW }];
+  const { app } = fakeApp(rows);
+  try {
+    const out = await handler(deliveredJob as never, app);
+    assertEquals(out.featureStatus, "blocked");
+    assertEquals(gh.posted.length, 0);
+    assert(!gh.calls.some((c) => c.startsWith("PATCH")), "the issue is not closed");
+  } finally {
+    gh.restore();
+  }
+});
+
+// Issue #1369: a MISSING status (engine var-spill) must fail the job, never record `blocked`.
+for (const status of [undefined, null, "  "]) {
+  test(`a missing status (${JSON.stringify(status)}) fails the job and records nothing`, async () => {
+    const gh = stubGithubComments();
+    const rows = [{ ...ROW }];
+    const { app } = fakeApp(rows);
+    try {
+      await assertRejects(
+        () => handler({ jobKey: "jm", variables: { featureKey: "owner/repo#7", status } } as never, app),
+        Error,
+        "required variable `status` missing",
+      );
+      assertEquals(rows[0].status, "running", "the run row was not recorded as blocked");
+      assertEquals((app.stores.feature_escalations ?? []).length, 0, "no blocked escalation recorded");
+    } finally {
+      gh.restore();
+    }
+  });
+}
+
+test("a status-less ABANDONED cell escalation still records blocked (a human decision)", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    const out = await handler(
+      { jobKey: "ja", variables: { featureKey: "owner/repo#7", status: null, cellResolution: "abandon" } } as never,
+      app,
+    );
+    assertEquals(out.featureStatus, "blocked");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("a blocked result without a reason says the agent gave no reason", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    await handler({ jobKey: "jr", variables: { featureKey: "owner/repo#7", status: "blocked" } } as never, app);
+    const rows = app.stores.feature_escalations as Record<string, unknown>[];
+    assert(String(rows[0].question).includes("agent gave no reason"));
+  } finally {
+    gh.restore();
   }
 });

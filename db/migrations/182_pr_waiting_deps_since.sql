@@ -1,4 +1,4 @@
--- 171_pr_waiting_deps_since.sql — issue #1279: when a PR ENTERED `waiting_deps`.
+-- 182_pr_waiting_deps_since.sql — issue #1279: when a PR ENTERED `waiting_deps`.
 --
 -- `updated_at` is bumped by writers that do not change `status` (incident mirroring, activation
 -- lease cleanup), so it cannot say how long a follower has waited on its overlap leader. Triggers

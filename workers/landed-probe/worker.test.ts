@@ -109,3 +109,22 @@ test("merge-loop #1220: arming a fresh merge attempt resets landedExtensions (ev
   const body = arm.slice(0, arm.indexOf("</bpmn:serviceTask>"));
   assertEquals(/<zeebe:output source="=0" target="landedExtensions" \/>/.test(body), true);
 });
+
+test("landed-probe: a timer-won non-conflict eviction is recorded through the canonical classifier (#1395 review)", async () => {
+  const seen: PrState[] = [];
+  const rec = async (st: PrState) => {
+    seen.push(st);
+  };
+  const dropped = { ...base, mergeQueueEntry: false };
+  assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, rec)).landedVerdict, "evicted");
+  assertEquals(seen.length, 1);
+  // A conflict / closed PR is not a merge-group failure: not recorded.
+  await probe("a/b", 1, "", fake({ ...dropped, mergeStateStatus: "DIRTY" }), noComments, 0, rec);
+  await probe("a/b", 1, "", fake({ ...base, state: "closed" }), noComments, 0, rec);
+  assertEquals(seen.length, 1);
+  // A recorder failure still re-arms.
+  const boom = async () => {
+    throw new Error("x");
+  };
+  assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, boom)).landedVerdict, "evicted");
+});

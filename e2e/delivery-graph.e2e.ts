@@ -1065,6 +1065,39 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     assert.ok(esc.length >= 1, `the unresolved-target gate escalates (bounded), got ${JSON.stringify((await app.engine.searchUserTasks({ state: "CREATED" })).map((t) => t.elementId))}`);
   });
 
+  test("#1028 a SKIPPED agent (no PR) lets its converge-merge connector and pr wait complete as skipped — no incident, no escalation, the run ends", async () => {
+    const app = track(await boot(freshDir()));
+
+    // A real delivery-run shape: the agent's idempotency preflight found the work already done,
+    // so it reports `status: "skipped"` and opens no PR. The REAL connector and readiness-probe workers
+    // (manifest-registered) must treat the skipped producer's null `pr` as "nothing to do" — not fail
+    // closed into a JOB_NO_RETRIES incident, nor poll a null target until the gate times out.
+    await app.engine.registerWorker("senior:demo", async () => ({ status: "skipped", summary: "already fixed on main", pr: null }));
+
+    const graph: DeliveryGraph = {
+      name: "e2e skipped agent",
+      nodes: [
+        { id: "open-1", kind: "agent", agent: { jobType: "senior:demo" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open-1.pr" } } },
+        { id: "merged", kind: "wait", wait: { kind: "pr", target: "open-1.pr", match: { prState: "merged" }, poll: { everyMs: 5, backoff: "fixed" } } },
+      ],
+      edges: [
+        { from: "open-1.pr", to: "land" },
+        { from: "open-1.pr", to: "merged" },
+        { from: "land", to: "merged" },
+      ],
+    };
+
+    const run = await runDeliveryGraph(app.engine, graph, { probeTimeout: "PT2S", probePollEvery: "PT1S", escalationSlaTimeout: "PT1H", repoless: true });
+    assert.ok(run.ok, `graph should deploy + run, got ${JSON.stringify(run)}`);
+    await app.settle();
+
+    const tasks = await app.engine.searchUserTasks({ state: "CREATED" });
+    assert.deepEqual(tasks.map((t) => t.elementId), [], "no escalation for a skipped producer's downstream nodes");
+    assert.ok(takenFlows(app).some((f) => f.endsWith("->End")), "the run ends normally");
+    assert.equal((await deliveryConnectorDispatches(app.db).all()).length, 0, "the skipped connector enrolled nothing");
+  });
+
   test("#1016 the REAL SLA check measures elapsed work on the injected clock: within budget it does NOT escalate", async () => {
     const app = track(await boot(freshDir()));
     const graph: DeliveryGraph = {
@@ -1203,7 +1236,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test("#962 the converge+merge policy LOWERS to a real enrollment: the node's PR is enrolled with merge requested, no explicit connector authored", async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin `staged-dfc122d107e9f86e` wedge: a `converge: true, merge: true` agent node completed
+    // The production `staged-dfc122d107e9f86e` wedge: a `converge: true, merge: true` agent node completed
     // and bound its `pr`, yet NOTHING enrolled the PR — the flags validated but were never lowered into
     // a convergence enrollment. The fix lowers them to an in-body `pr.delivery-connector` task seated
     // after the producer-contract gate, driving the SAME dispatch path an authored `connector[
@@ -1277,7 +1310,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test(`#1029 an agent node with converge+merge and NO declared emits threads its job's pr (${label}) to the enrollment`, async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin graph ea02c3162926 wedge: five `converge: true, merge: true` agent nodes with NO
+    // The production graph ea02c3162926 wedge: five `converge: true, merge: true` agent nodes with NO
     // explicit `emits` opened PRs, yet every enroll step bound `pr: null` — the job result stayed
     // task-local because the agent task carries an output mapping (the contract gate), and the implied
     // `pr` was never propagated to the node scope the enrollment reads.

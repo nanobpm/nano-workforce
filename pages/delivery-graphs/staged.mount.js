@@ -89,7 +89,7 @@ export function previewDiOutcome(status, body) {
 // rejects the fetch, surfacing as an error banner and re-enabling the controls via the finally blocks.
 const REQUEST_TIMEOUT_MS = 30000;
 // The dispatch POST gets its own, much longer budget (#852): the server lays out + deploys the graph
-// before it answers, which for a large graph legitimately takes minutes (54 nodes ≈ 105 s on merlin).
+// before it answers, which for a large graph legitimately takes minutes (54 nodes ≈ 105 s on the engine host).
 // Aborting at 30 s showed the operator a failure while the launch was still in flight. Stays bounded so
 // a genuinely hung door still releases the controls. Kept under the server's launch-claim TTL
 // (`LAUNCH_CLAIM_TTL_MS`, 15 min) so the UI never gives up AFTER a crashed launch became re-claimable.
@@ -228,7 +228,7 @@ function renderList(proposals, pending) {
   if (!Array.isArray(proposals) || proposals.length === 0) {
     return `<section class="card">
       <h2>Staged proposals <span class="count">0</span></h2>
-      <p class="muted">No staged proposals awaiting dispatch. Compile a graph (as an agent) or preview + stage one in the compose view above, then Preview &amp; Dispatch it here.</p>
+      <p class="muted">No staged proposals awaiting dispatch. Compile a graph (as an agent) or preview + stage one in the Compose panel, then Preview &amp; Dispatch it here.</p>
     </section>`;
   }
   const header = `<section class="card card-ok">

@@ -5,13 +5,14 @@
 // dead "(no question provided)" question on the re-opened PR (the same stale-row class the plan
 // loop already guards in `startPlan`). Drives `submitPr` against an in-memory data layer with the
 // GitHub transport forced off so it is hermetic.
+import { reviewCasOpen } from "../test/reviewCas.ts";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, latestLeasedJob, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -69,6 +70,16 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      if (/^UPDATE "feature_runs" SET "active_worker" = \?, "lease_until" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "process_key" IS \? AND "status" = \?$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.feature_runs?.rows ?? []) {
+          if (r.feature_key === params[3] && (r.process_key ?? null) === params[4] && r.status === params[5]) {
+            Object.assign(r, { active_worker: params[0], lease_until: params[1], updated_at: params[2] });
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (/^UPDATE "pull_requests" SET "merge_human_approval" = 1, "human_approval_submitted" = 1 WHERE "pr_key" = \? AND "process_key" = \? AND "converged_at" IS NULL$/.test(sql)) {
         let changed = 0;
         for (const r of stores.pull_requests?.rows ?? []) {
@@ -87,6 +98,17 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         for (const r of stores.pull_requests?.rows ?? []) {
           if (r.pr_key === params[0] && r.process_key === params[1] && r.converged_at == null) {
             r.merge_requested = 0;
+            changed++;
+          }
+        }
+        return { changed };
+      }
+      // Merge-stage intent withdraw/restore (issue #1140): compare-and-set on the CURRENT owner.
+      if (/^UPDATE "pull_requests" SET "merge_requested" = \? WHERE "pr_key" = \? AND "process_key" IS \? AND "converged_at" IS NOT NULL$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.pull_requests?.rows ?? []) {
+          if (r.pr_key === params[1] && (r.process_key ?? null) === params[2] && r.converged_at != null) {
+            r.merge_requested = params[0];
             changed++;
           }
         }
@@ -212,6 +234,7 @@ test("pollReviews publishes readiness-ready for a fresh review on the final page
   };
   const data = {
     table: (name: string, key: string) => memTable(stores[name]?.rows ?? [], key),
+    open: reviewCasOpen(stores.pull_requests.rows),
   } as any as DataLayer;
   const messages: { name: string; correlationKey?: string; variables?: Record<string, unknown> }[] = [];
   const engine = {
@@ -1695,6 +1718,98 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
   });
 });
 
+// Issue #1140: `--autoMerge=false` against a loop already in its MERGE stage (converged, `process_key`
+// re-pointed at the merge-loop, which reads no merge-intent variable) must withdraw merge intent on the
+// durable projection that /status, the merge poller and the land-time worker read — camunda-schema-
+// bundler#67 answered "reconciled" yet kept `merge.effective=true` and merged.
+test("a review-only adopter withdraws merge intent from a loop in its merge stage (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    assertEquals(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "merge intent withdrawn on the merge stage");
+    assertEquals(merging.narrowed, [], "the merge-loop instance itself is not written to");
+    assertEquals((await rows.get(pr.prKey))?.auto_resolve_escalations ?? 0, 0, "the steward opt-in is untouched");
+
+    // A plain resubmit (no explicit autoMerge) does NOT release the hold; an explicit autoMerge=true does.
+    await submitPr(merging.data, merging.engine, pr);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "an implicit default never releases the hold");
+    // An INHERITED autoMerge=true from an automated caller (e.g. a resumed delivery connector) must not.
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "inherited autoMerge=true never releases the hold");
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true, null, null, null, null, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "an operator's explicit autoMerge=true releases the hold");
+  });
+});
+
+// PR #1314 review: adopting with a dependency waits on the PR's dependency lock (`unionDependencies`),
+// which the land-time `pr.merge` worker holds through landing. The hold must be applied BEFORE that
+// wait, so a worker still holding the lock re-reads `merge_requested = 0` at its late intent checks.
+test("a review-only adopter applies the merge-stage hold before waiting on the dependency lock (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let release: () => void = () => {};
+    let seenByWorker: unknown;
+    const worker = withDependencyLock(pr.prKey, async () => {
+      await new Promise<void>((r) => (release = r));
+      seenByWorker = (await rows.get(pr.prKey))?.merge_requested;
+    });
+    const adopting = submitPr(merging.data, merging.engine, pr, ["owner/repo#15"], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied while the merge worker holds the lock");
+    release();
+    await worker;
+    assertEquals(await adopting, { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(seenByWorker, 0, "the lock-holding worker's late intent check sees the withdrawal");
+  });
+});
+
+// PR #1314 review: adoption racing the finalize handoff (`startMerge` re-pointed `process_key` to the
+// merge loop but `converged_at` is not stamped yet) must retry and still apply the hold, never answer
+// "reconciled" with the hold silently skipped.
+test("a review-only adopter mid-finalize-handoff retries until the merge-stage hold lands (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let searches = 0;
+    loop.engine.searchProcessInstances = async () => {
+      searches++;
+      // The handoff completes while the adopter is reading: the owner is the merge loop.
+      await rows.update(pr.prKey, { converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: "PI-LOOP", state: "ACTIVE", processDefinitionId: "merge-loop" }];
+    };
+    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(searches >= 1, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied on the merge stage after the handoff");
+  });
+});
+
+// PR #1314 review: the handoff can complete BETWEEN the row read and the engine lookup, so the captured
+// convergence instance reads COMPLETED while the row already belongs to a live merge loop. A terminal
+// owner must only settle when ownership is unchanged; otherwise re-read and apply the merge-stage hold.
+test("a terminal convergence owner after a completed handoff re-reads and applies the merge-stage hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    const oldKey = (await rows.get(pr.prKey)).process_key;
+    loop.engine.searchProcessInstances = async () => {
+      await rows.update(pr.prKey, { process_key: "PI-MERGE", converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: oldKey, state: "COMPLETED", processDefinitionId: "convergence-loop" }];
+    };
+    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied to the new merge-loop owner");
+  });
+});
+
 // Steward opt-in is monotonic too (issue #889 review): an opted-in caller adopting a live loop widens
 // the durable subject row to opted-in (the steward reads `auto_resolve_escalations` off the row, not a
 // process variable), and a non-opted-in retry must never downgrade an already-opted-in row. This is
@@ -2124,6 +2239,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,
       agentSla: { timeout: successorVars.agentSlaTimeout, source: successorVars.agentSlaSource },
+      implementAgentSla: null,
     });
     assertEquals(successorVars.customInstructions, "steer me", "the fresh convergence instance is re-seeded with the steering");
     assert(successorVars !== firstVars, "a successor instance was actually created (not the first submission's captured variables)");
@@ -3275,6 +3391,46 @@ test("pollCapabilityGatesImpl: two needs sharing a capabilityRef across packages
   assertEquals(published.length, 0, "barrier NOT released while either need is unresolved");
 });
 
+test("pollCapabilityGatesImpl: a permanent probe failure on one need still reconciles the remaining needs (#1141)", async () => {
+  const PLAN_KEY = "owner/repo#13";
+  const PI = "PI-1141";
+  const TASK = "gap-g";
+  const barrierKey = `${PLAN_KEY}:${TASK}`;
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, process_key: PI }], key: "plan_key" },
+    plan_task_needs: {
+      rows: [
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban-testkit", verify_command: null },
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban", verify_command: null },
+      ],
+      key: "plan_key",
+    },
+    capability_gates: { rows: [], key: "gate_key" },
+  };
+  const data = capsDataLayer(stores);
+  const { engine, created, published } = capsEngine();
+  const ok = capsProbeExec(true).exec;
+  let n = 0;
+  const exec = {
+    httpGet: ok.httpGet,
+    run: (command: string) =>
+      n++ === 0 ? Promise.resolve({ code: 1, stdout: "", stderr: "HTTP 404: Not Found" }) : ok.run(command),
+  };
+  const headers = { "content-type": "application/json" };
+  const open = new Set<string>([`${PI}|${barrierKey}`]);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = capsSubscriptionFetch(open) as typeof fetch;
+  try {
+    await pollCapabilityGatesImpl(data, engine, "http://engine/v2", headers, exec, {});
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(created.length, 2, "the second need's readiness-gate is still started");
+  const second = stores.capability_gates.rows.find((r) => r.gate_key.endsWith(":@nanobpm/urban"));
+  assertEquals(second?.status, "resolved", "the second need is still probed");
+  assertEquals(published.length, 0, "barrier NOT released while the first need is unobservable");
+});
+
 test("pollCapabilityGatesImpl: scopes the barrier subscription search server-side by correlationKey (#290)", async () => {
   // Regression for the page-limit false negative: the capability barrier opens ONE subscription per
   // task, so a plan with many parked siblings can overflow a process+message-only search page and omit
@@ -3733,4 +3889,209 @@ test("concurrent case-variant adopts start exactly one loop (#1223 review)", asy
     assertEquals(f.stores.pull_requests.rows.length, 1);
     assertEquals(results.filter((r) => r.alreadyRunning === true).length, 1);
   });
+});
+
+// PR #1314 review: a KEYLESS internal handoff retry (the first attempt wrote `process_key = null`) is
+// no longer owner-matched, but it is still the internal handoff carrying the stale `autoMerge=true` —
+// it must preserve the operator's durable merge hold, never reset `merge_requested` to 1.
+test("submitPr handoffFrom: a keyless handoff retry preserves the operator merge hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#80";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "waiting_review", current_round: 4, process_key: null, merge_requested: 0, merge_human_approval: 0 }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    const engine = { createInstance: async () => ({ processInstanceKey: "PI-CONV-9" }), cancelInstance: async () => {} } as any;
+    const parsed = { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY };
+    await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
+    assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-9");
+    assertEquals(stores.pull_requests.rows[0].merge_requested, 0, "the hold survives the keyless retry");
+  });
+});
+
+// Issue #1071: before a feature opens its PR, the implement-cell agent's lease must be projected onto
+// the feature row (resolved through the feature's callActivity child instance).
+function featureActivationFetch(children: Record<string, string[]>, jobs: Record<string, unknown[]>) {
+  const jobFetch = jobActivationFetch(jobs);
+  return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = typeof url === "string" ? url : url.toString();
+    if (u.endsWith("/process-instances/search")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { filter?: { parentProcessInstanceKey?: string } };
+      const items = (children[body.filter?.parentProcessInstanceKey ?? ""] ?? []).map((k) => ({ processInstanceKey: k }));
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return jobFetch(url, init);
+  };
+}
+
+test("pollFeatureJobActivation surfaces the implement-cell agent lease on a running feature (issue #1071)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null as string | null, lease_until: null as string | null, updated_at: "t0" };
+  const stopped = { feature_key: "o/r#2", status: "opened", process_key: "F-2", active_worker: "stale", lease_until: "x", updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run, stopped], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = featureActivationFetch(
+    { "F-1": ["CELL-1"] },
+    { "CELL-1": [{ type: "senior:feature", worker: "agent-impl", deadline: "2024-01-01T02:00:00Z", state: "CREATED" }] },
+  ) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, "agent-impl");
+  assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+  assertEquals(stopped.active_worker, null);
+  assertEquals(stopped.lease_until, null);
+});
+
+test("pollFeatureJobActivation never publishes an old instance's lease onto a re-seeded run (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null as string | null, lease_until: null as string | null, updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const inner = featureActivationFetch(
+    { "F-1": ["CELL-1"] },
+    { "CELL-1": [{ type: "senior:feature", worker: "old-agent", deadline: "2024-01-01T02:00:00Z", state: "CREATED" }] },
+  );
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    // startFeature re-seeds the row mid-walk: the old key is replaced.
+    run.process_key = "F-NEW";
+    return inner(url, init);
+  }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, null, "the replaced run must not inherit the old agent");
+  assertEquals(run.lease_until, null);
+});
+
+test("pollFeatureJobActivation keeps the last-known lease when an incomplete walk only finds a queued job (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl" as string | null, lease_until: "2024-01-01T02:00:00Z" as string | null, updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const jobs = jobActivationFetch({ "F-1": [{ type: "senior:feature", state: "CREATED" }] });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = typeof url === "string" ? url : url.toString();
+    // The descendant search fails → the walk is incomplete (the leased cell is unvisited).
+    if (u.endsWith("/process-instances/search")) return new Response("boom", { status: 500 });
+    return jobs(url, init);
+  }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, "agent-impl", "a queued job in a partial walk must not clear the lease");
+  assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+});
+
+// Issue #1071 review: lease precedence among several open jobs — latest deadline (as an instant) wins
+// in EVERY input ordering; unleased/foreign-type jobs never win.
+test("latestLeasedJob: latest deadline wins regardless of order, compared as instants", () => {
+  const a = { type: "senior:feature", worker: "a", deadline: "2024-01-01T02:00:00Z" };
+  const b = { type: "senior:feature", worker: "b", deadline: "2024-01-01T03:00:00.5Z" };
+  const c = { type: "senior:feature", worker: "c", deadline: "2024-01-01T04:30:00+02:00" }; // = 02:30Z
+  for (const order of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+    assertEquals(latestLeasedJob(order, ["senior:feature"])?.worker, "b", JSON.stringify(order.map((j) => j.worker)));
+  }
+});
+
+test("latestLeasedJob: a queued job or a foreign type never wins; an undated lease ranks below a dated one", () => {
+  const queued = { type: "senior:feature", worker: "", deadline: "2099-01-01T00:00:00Z" };
+  const foreign = { type: "pr.slice-branch", worker: "w", deadline: "2099-01-01T00:00:00Z" };
+  const undated = { type: "senior:feature", worker: "undated" };
+  const dated = { type: "senior:feature", worker: "dated", deadline: "2024-01-01T00:00:00Z" };
+  assertEquals(latestLeasedJob([queued, foreign, undated, dated], ["senior:feature"])?.worker, "dated");
+  assertEquals(latestLeasedJob([dated, undated, foreign, queued], ["senior:feature"])?.worker, "dated");
+  assertEquals(latestLeasedJob([undated, queued], ["senior:feature"])?.worker, "undated");
+  assertEquals(latestLeasedJob([queued, foreign], ["senior:feature"]), undefined);
+});
+
+function featureLeaseFixture(run: Record<string, unknown>) {
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  return {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+}
+
+test("pollFeatureJobActivation: the latest-deadline lease across root + child instances wins (issue #1071 review)", async () => {
+  for (const [rootDl, cellDl, want] of [["2024-01-01T05:00:00Z", "2024-01-01T02:00:00Z", "root-agent"], ["2024-01-01T01:00:00Z", "2024-01-01T02:00:00Z", "cell-agent"]] as const) {
+    const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null, lease_until: null, updated_at: "t0" };
+    const data = featureLeaseFixture(run);
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = featureActivationFetch(
+      { "F-1": ["CELL-1"] },
+      {
+        "F-1": [{ type: "senior:feature", worker: "root-agent", deadline: rootDl, state: "CREATED" }],
+        "CELL-1": [{ type: "senior:feature", worker: "cell-agent", deadline: cellDl, state: "CREATED" }],
+      },
+    ) as typeof fetch;
+    try {
+      await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+    assertEquals(run.active_worker, want);
+  }
+});
+
+test("pollFeatureJobActivation: a failing job search (non-ok or throw) keeps the last-known lease (issue #1071 review)", async () => {
+  for (const mode of ["status", "throw"] as const) {
+    const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl", lease_until: "2024-01-01T02:00:00Z", updated_at: "t0" };
+    const data = featureLeaseFixture(run);
+    const inner = featureActivationFetch({ "F-1": ["CELL-1"] }, { "F-1": [] });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.endsWith("/jobs/search") && JSON.parse(String(init?.body)).filter.processInstanceKey === "CELL-1") {
+        if (mode === "throw") throw new Error("ECONNRESET");
+        return new Response("boom", { status: 503 });
+      }
+      return inner(url, init);
+    }) as typeof fetch;
+    const prevErr = console.error;
+    console.error = () => {};
+    try {
+      await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+      console.error = prevErr;
+    }
+    assertEquals(run.active_worker, "agent-impl", mode);
+    assertEquals(run.lease_until, "2024-01-01T02:00:00Z", mode);
+  }
+});
+
+test("pollFeatureJobActivation: a complete walk with no leased job clears the lease (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl", lease_until: "2024-01-01T02:00:00Z", updated_at: "t0" };
+  const data = featureLeaseFixture(run);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = featureActivationFetch({ "F-1": ["CELL-1"] }, { "CELL-1": [{ type: "senior:feature", state: "CREATED" }] }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, null);
+  assertEquals(run.lease_until, null);
 });
