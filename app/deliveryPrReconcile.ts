@@ -147,3 +147,18 @@ export async function reconcileDeliveryPr(
     return { ...pass, evidence: `GitHub call failed for ${branch}`, lookupError: err };
   }
 }
+
+/** The reconcile result fields that DIFFER from the agent's own result (issue #1201 review). The compiled
+ *  `_prr` task maps no outputs, so only what the worker returns is written; returning an unchanged field
+ *  would be an equal-value write that escapes the node-local seed toward the shared root and breaks node
+ *  isolation. An unreconciled result therefore returns nothing at all. */
+export function changedReconcileFields(
+  input: { pr?: unknown; status?: unknown; question?: unknown },
+  res: Pick<DeliveryPrReconcileResult, "pr" | "status" | "question">,
+): Partial<Pick<DeliveryPrReconcileResult, "pr" | "status" | "question">> {
+  const out: Partial<Pick<DeliveryPrReconcileResult, "pr" | "status" | "question">> = {};
+  if (res.pr !== (input.pr ?? null)) out.pr = res.pr;
+  if (res.status !== (input.status ?? null)) out.status = res.status;
+  if (res.question !== (input.question ?? null)) out.question = res.question;
+  return out;
+}

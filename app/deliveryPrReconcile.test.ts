@@ -1,7 +1,7 @@
 // Unit coverage for the compiled delivery-graph cell's post-push PR create/adopt (issue #1201).
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { type DeliveryPrIo, deliveryPrBody, reconcileDeliveryPr, shouldReconcileDeliveryPr } from "./deliveryPrReconcile.ts";
+import { changedReconcileFields, type DeliveryPrIo, deliveryPrBody, reconcileDeliveryPr, shouldReconcileDeliveryPr } from "./deliveryPrReconcile.ts";
 import { type HeadPr, isRecoveredDraftBody } from "./github.ts";
 
 const BASE = { repo: "owner/repo", base: "main", branch: "feat/open-abc", nodeId: "open", status: "opened", question: null, pr: null };
@@ -120,4 +120,15 @@ test("a skipped producer is never reconciled into an adopted/opened PR from the 
 
 test("the opened recovery PR body carries the shared recovered-draft marker (never classified as a human hold)", () => {
   assert(isRecoveredDraftBody(deliveryPrBody("open", "feat/open-abc")), "the body is recognised as an nwf recovery draft");
+});
+
+test("#1201 review: changedReconcileFields returns only the fields the reconcile changed", () => {
+  // Reconciled `{opened, null, null}` → only `pr` changes; the unchanged status/question must NOT be
+  // re-written (an equal-value write escapes the node-local seed toward the shared root).
+  assertEquals(changedReconcileFields({ status: "opened", pr: null, question: null }, { status: "opened", pr: "o/r#7", question: null }), { pr: "o/r#7" });
+  // An unreconciled result (incl. one that already carries a pr) writes nothing at all.
+  assertEquals(changedReconcileFields({ status: "opened", pr: "o/r#3", question: null }, { status: "opened", pr: "o/r#3", question: null }), {});
+  assertEquals(changedReconcileFields({ status: "done" }, { status: "done", pr: null, question: null }), {});
+  // An auth-fault escalation that reconciles clears its question and adopts a success status.
+  assertEquals(changedReconcileFields({ status: "needs_input", pr: null, question: "fix auth" }, { status: "opened", pr: "o/r#9", question: null }), { pr: "o/r#9", status: "opened", question: null });
 });

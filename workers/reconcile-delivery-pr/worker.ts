@@ -5,13 +5,14 @@
 // resolves per cell (the same effective repo/base and run-scoped branch the harness envelope carries).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { supervisorPush } from "../../app/authFaultEscalation.ts";
-import { type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
+import { changedReconcileFields, type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, fetchDefaultBranch, listPrsForHead } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
 
-// Only names that are already node-LOCAL agent result vars (AGENT_RESULT_LOCAL_VARS) are returned, so
-// nothing leaks to the shared root scope; `reconciled`/`evidence` are logged instead.
-type Out = Pick<DeliveryPrReconcileResult, "pr" | "status" | "question">;
+// Only node-LOCAL agent result vars (AGENT_RESULT_LOCAL_VARS) that the reconcile actually CHANGED are
+// returned (`changedReconcileFields`): the compiled task maps no outputs, and an unchanged write would
+// escape the node-local seed toward the shared root. `reconciled`/`evidence` are logged instead.
+type Out = Partial<Pick<DeliveryPrReconcileResult, "pr" | "status" | "question">>;
 
 const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) => {
   const v = job.variables;
@@ -41,7 +42,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     if (failure.transient) throw new Error(`reconcile-delivery-pr: transient GitHub failure — ${describeGithubFailure(failure)}`);
   }
   app.log.info("reconcile-delivery-pr", { node: v.prReconcileNode ?? null, reconciled: res.reconciled, pr: res.pr, evidence: res.evidence });
-  return { pr: res.pr, status: res.status, question: res.question };
+  return changedReconcileFields({ pr: v.pr, status: v.status, question: v.question }, res);
 };
 
 export default handler;

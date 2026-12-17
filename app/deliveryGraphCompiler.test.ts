@@ -4897,9 +4897,14 @@ test("issue #1201: only an agent cell that hands a PR onward lowers the post-pus
   const el = elementForNode(withPr.bpmn, "open");
   assert(withPr.bpmn.includes(`<bpmn:serviceTask id="${el}_prr"`) && withPr.bpmn.includes('type="pr.reconcile-delivery-pr"'), "the pr-producing cell lowers the reconcile");
   assert(withPr.bpmn.includes(`__prReconcile.branch:open`), "the reconcile carries the runner-resolved branch placeholder");
-  assert(new RegExp(`target="${el}_contractMet" />[\\s\\S]*id="${el}_prr"|id="${el}_prr"[\\s\\S]*?target="${el}_contractMet"`).test(withPr.bpmn), "the reconcile re-evaluates the contract-met flag");
+  const prr = withPr.bpmn.match(new RegExp(`<bpmn:serviceTask id="${el}_prr"[\\s\\S]*?</bpmn:serviceTask>`));
+  assert(prr && !prr[0].includes("zeebe:output"), "the reconcile maps NO outputs: an unchanged result write would leak out of the node scope");
+  const g0 = withPr.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_g0"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(g0 && g0[1].includes(`${el}_contractMet = true or (`), "the producer gate re-evaluates the contract over the reconciled result");
   const plain = await compileOk({ name: "plain", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature" } }], edges: [] });
   assert(!plain.bpmn.includes("pr.reconcile-delivery-pr"), "a cell with no PR hand-off lowers no reconcile");
+  const plainG0 = plain.bpmn.match(/<bpmn:sequenceFlow id="[^"]*_g0"[^>]*>(.*?)<\/bpmn:sequenceFlow>/s);
+  assert(!plainG0 || !plainG0[1].includes(" or ("), "a cell without a reconcile keeps the bare contract-met gate");
 });
 
 test("#1201 a converge/merge agent with NO declared emits still requires a non-null pr in its contract (enrollment's implicit requirement)", async () => {

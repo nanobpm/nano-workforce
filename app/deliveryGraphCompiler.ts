@@ -2465,11 +2465,16 @@ export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnro
  * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
  * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
  * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
-function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, contractMetVar: string, proceed: string): string[] {
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string): string[] {
   const inputs = PR_RECONCILE_FIELDS.map((f) => {
     const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
     return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
   });
+  // NO output mappings: an output re-writes its target even when the value is unchanged, and an
+  // equal-value write escapes the node-local seed toward the shared root (engine default-branch
+  // propagation), breaking node isolation. The worker returns ONLY the result fields it changed
+  // ({@link changedReconcileFields}), which propagate verbatim onto the node-local seeds; the producer
+  // gate re-evaluates the contract over them (see the `_g0` condition).
   return [
     `      <bpmn:serviceTask id="${el}_prr" name="Create/adopt PR after supervisor push">`,
     "        <bpmn:extensionElements>",
@@ -2477,10 +2482,6 @@ function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing
     "          <zeebe:ioMapping>",
     ...inputs,
     `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
-    '            <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />',
-    '            <zeebe:output source="=if (is defined(status)) then status else null" target="status" />',
-    '            <zeebe:output source="=if (is defined(question)) then question else null" target="question" />',
-    `            <zeebe:output ${attr("source", proceed)} target="${contractMetVar}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${incoming}</bpmn:incoming>`,
@@ -2752,7 +2753,14 @@ function serviceBodyLines(
   // contract escalation is RESUMABLE (it grew a validation gate), its return flow `${el}_g2` routes to
   // the GATE (not straight to the end), and the gate's valid branch flows to the end (PR #876 review).
   const emits = contractEmits;
-  const proceedCondition = `=${contractMetVar} = true`;
+  // Issue #1201: a PR-handing cell's reconcile writes back only CHANGED result fields (no outputs, so
+  // nothing unchanged leaks to the shared root), so the gate re-evaluates the contract over the current
+  // node-local result as well as honouring the task's flag. On every non-reconciled path the result is
+  // exactly what the task's flag was computed over, so the disjunct changes nothing there.
+  const reconcileProceed = needsPrReconcile(contractEmits, hasEnrollment)
+    ? ` or (${agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null).replace(/^=/, "")})`
+    : "";
+  const proceedCondition = escapeXmlText(`=${contractMetVar} = true${reconcileProceed}`);
   // Issue #962: the first-class `converge`/`merge` completion policy (ADR 0006 §3) lowers to a REAL
   // enrollment INSIDE this agent node's body — after the producer contract is met, the node's opened
   // PR is enrolled into the shared convergence (+ merge) loop through the SAME `pr.delivery-connector`
@@ -2795,7 +2803,7 @@ function serviceBodyLines(
           "      </bpmn:exclusiveGateway>",
           `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
           flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
-          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null)),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`),
           flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
         ]
       : []),

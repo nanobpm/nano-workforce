@@ -1364,9 +1364,8 @@ async function runPrHandoff(reconciledPr: string | null): Promise<{ state: strin
     await engine.registerWorker("senior:feature", async () => ({ status: "opened", pr: null, summary: "built it; could not push" }));
     await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
       reconcileVars.push({ ...job.variables });
-      return reconciledPr === null
-        ? { pr: null, status: "opened", question: null }
-        : { pr: reconciledPr, status: "opened", question: null };
+      // The real worker returns only CHANGED fields (changedReconcileFields): nothing when unreconciled.
+      return reconciledPr === null ? {} : { pr: reconciledPr };
     });
     await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
       connectorVars.push({ ...job.variables });
