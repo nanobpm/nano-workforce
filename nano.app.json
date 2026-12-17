@@ -301,8 +301,8 @@
     {
       "taskType": "pr.delivery-precheck",
       "handler": "workers/delivery-precheck/worker.ts"
-      },
-      {
+    },
+    {
       "taskType": "pr.record-feature-abandoned",
       "handler": "workers/record-feature-abandoned/worker.ts"
     },
@@ -393,10 +393,15 @@
     {
       "taskType": "pr.issue-labelling-review",
       "handler": "workers/issue-labelling-review/worker.ts"
+    },
+    {
+      "taskType": "pr.apply-closer-look-assessment",
+      "handler": "workers/apply-closer-look-assessment/worker.ts"
     }
   ],
   "externalTaskTypes": [
     "senior:pr-review",
+    "senior:closer-look-assess",
     "senior:fix-ci",
     "senior:rebase",
     "senior:plan",

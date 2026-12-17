@@ -10,6 +10,7 @@
 // come from the ONE `user_tasks` read model. Nothing here re-derives a status rule.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { type AssessorDecision, listAssessments } from "./closerLookAssessor.ts";
 import { epicIsAcknowledgeable } from "./delivery.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRunsTracking } from "./deliveryGraphRun.ts";
 import { blockedOnOf } from "./effectiveSettings.ts";
@@ -85,7 +86,20 @@ export interface RunView {
   plannedChildren: number | null;
   /** Child runs (feature → its convergence loop PR; epic → its slice PRs). Children carry no children. */
   children: RunView[];
+  /** PR runs only: every closer-look assessor decision (issue #1398) — per head, the decision
+   *  (accept / send-back / escalate), the reason and the filed follow-up, oldest first. */
+  closerLookAssessments?: CloserLookAssessmentView[];
 }
+
+export type CloserLookAssessmentView = {
+  head: string;
+  decision: AssessorDecision;
+  category: string | null;
+  reason: string;
+  instruction: string | null;
+  followUpUrl: string | null;
+  at: string;
+};
 
 type Engine = Pick<EngineClient, "searchVariables"> & Partial<Pick<EngineClient, "searchElementInstances">>;
 
@@ -248,6 +262,15 @@ async function prViews(
         updatedAt: p.updatedAt,
         plannedChildren: null,
         children: [],
+        closerLookAssessments: listAssessments(data, row.pr_key).map((a) => ({
+          head: a.head,
+          decision: a.decision,
+          category: a.category,
+          reason: a.reason,
+          instruction: a.instruction,
+          followUpUrl: a.followUpUrl,
+          at: a.createdAt,
+        })),
       };
     }),
   );
