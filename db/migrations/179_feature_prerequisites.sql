@@ -1,4 +1,4 @@
--- 178_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
+-- 179_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
 --
 -- When an implement agent reports that its subject code exists only on an unmerged PR
 -- (`status: "waiting"` + `blockedOnPr`, or an escalation that names one), the implement cell records
@@ -17,10 +17,10 @@ CREATE TABLE IF NOT EXISTS feature_prerequisites (
   depends_on_key  TEXT NOT NULL,
   source          TEXT NOT NULL DEFAULT 'prerequisite',
   state           TEXT NOT NULL,
-  process_key     TEXT,
+  process_key     TEXT NOT NULL DEFAULT '',  -- the owning implement-cell instance ('' when unknown)
   reason          TEXT,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
-  PRIMARY KEY (subject_key, depends_on_key)
+  PRIMARY KEY (subject_key, depends_on_key, process_key)
 );
 CREATE INDEX IF NOT EXISTS ix_feature_prerequisites_state ON feature_prerequisites (state);

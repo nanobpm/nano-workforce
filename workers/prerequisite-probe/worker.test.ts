@@ -24,11 +24,20 @@ async function withApp(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   }
 }
 
-const job = (variables: Record<string, unknown>) => ({ jobKey: "J", processInstanceKey: "PI-1", variables }) as never;
+const job = (variables: Record<string, unknown>, pi = "PI-1") => ({ jobKey: "J", processInstanceKey: pi, variables }) as never;
+
+/** Project an implement-cell instance's lifecycle the way urban's instance tracker does. */
+function instanceState(data: DataLayer, pi: string, state: string): void {
+  data.source().db.run(
+    "INSERT INTO _urban_instance_state (process_instance_key, state, waiting_on_human, updated_at) VALUES (?, ?, 0, 't') ON CONFLICT (process_instance_key) DO UPDATE SET state = excluded.state",
+    [pi, state],
+  );
+}
 
 test("detect records the parked edge, /status projects it, and a merged parent settles it with a resume nudge", async () => {
   await withApp(async (data) => {
     const app = { data, log } as never;
+    instanceState(data, "PI-1", "ACTIVE");
     const detect = makeDetect(async () => ({ merged: false, state: "open" }));
     const out = await detect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: "o/r#100" }), app);
     assertEquals(out, { prerequisitePr: "o/r#7" });
@@ -64,5 +73,31 @@ test("a PR inferred from escalation text must be readable on GitHub to park", as
     assertEquals(await makeDetect(async () => null)(job(v), app), { prerequisitePr: null });
     assertEquals(readParkedPrerequisites(data).length, 0);
     assertEquals(await makeDetect(async () => ({ merged: false, state: "open" }))(job(v), app), { prerequisitePr: "o/r#7" });
+  });
+});
+
+test("two cells of one plan waiting on the same parent keep separate edges; settling one leaves the other", async () => {
+  await withApp(async (data) => {
+    const app = { data, log } as never;
+    instanceState(data, "PI-A", "ACTIVE");
+    instanceState(data, "PI-B", "ACTIVE");
+    const detect = makeDetect(async () => ({ merged: false, state: "open" }));
+    const v = { status: "waiting", blockedOnPr: "o/r#7", subjectKey: "plan-1" };
+    await detect(job(v, "PI-A"), app);
+    await detect(job(v, "PI-B"), app);
+    assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey).sort(), ["PI-A", "PI-B"]);
+    await makeProbe(async () => ({ merged: true, state: "closed" }))(job({ prerequisitePr: "o/r#7", subjectKey: "plan-1" }, "PI-A"), app);
+    assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-B"], "PI-B is still parked");
+  });
+});
+
+test("a parked edge whose owning run was cancelled (terminated or pruned) leaves /status", async () => {
+  await withApp(async (data) => {
+    const app = { data, log } as never;
+    const detect = makeDetect(async () => ({ merged: false, state: "open" }));
+    for (const pi of ["PI-live", "PI-term", "PI-gone"]) await detect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: pi }, pi), app);
+    instanceState(data, "PI-live", "ACTIVE");
+    instanceState(data, "PI-term", "TERMINATED");
+    assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-live"]);
   });
 });

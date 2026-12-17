@@ -57,8 +57,10 @@ export function prRefsIn(text: string, repo?: string | null): string[] {
     const p = parsePr(t);
     if (p) keys.add(p.prKey);
   }
+  // Bare `#N` / `PR N` refs are collected ALONGSIDE qualified ones (the Set deduplicates), so a text
+  // naming `o/r#7` and a bare `#8` stays ambiguous (two parents) instead of silently parking on one.
   const r = str(repo);
-  if (r && keys.size === 0) {
+  if (r) {
     tokens.forEach((t, i) => {
       const prev = i > 0 ? tokens[i - 1].toLowerCase() : "";
       const num = /^#\d+$/.test(t) ? t.slice(1) : /^\d+$/.test(t) && (prev === "pr" || prev === "request") ? t : null;
@@ -98,7 +100,9 @@ export function detectPrerequisite(input: {
 
 const table = (data: DataLayer) => data.source().db;
 
-/** Record (or re-park) the subject → parent edge. Idempotent per `(subject, parent)`. */
+/** Record (or re-park) the subject → parent edge. Idempotent per `(subject, parent, owning implement-cell
+ *  instance)`: several slices of one plan share a `subjectKey`, so the cell instance keeps their edges
+ *  (and their settlements) apart. */
 export function recordPrerequisite(
   data: DataLayer,
   e: { subjectKey: string; dependsOnKey: string; processKey: string | null },
@@ -107,30 +111,58 @@ export function recordPrerequisite(
   table(data).run(
     `INSERT INTO feature_prerequisites (subject_key, depends_on_key, source, state, process_key, reason, created_at, updated_at)
      VALUES (?, ?, ?, 'parked', ?, NULL, ?, ?)
-     ON CONFLICT (subject_key, depends_on_key) DO UPDATE SET state = 'parked', process_key = excluded.process_key,
+     ON CONFLICT (subject_key, depends_on_key, process_key) DO UPDATE SET state = 'parked',
        reason = NULL, updated_at = excluded.updated_at`,
-    [e.subjectKey, e.dependsOnKey, PREREQUISITE_SOURCE, e.processKey, ts, ts],
+    [e.subjectKey, e.dependsOnKey, PREREQUISITE_SOURCE, e.processKey ?? "", ts, ts],
   );
 }
 
-/** Settle a parked edge once the probe has a verdict. */
+/** Settle a parked edge once the probe has a verdict — only the edge owned by THIS cell instance. */
 export function settlePrerequisite(
   data: DataLayer,
-  e: { subjectKey: string; dependsOnKey: string; state: Exclude<PrerequisiteState, "parked">; reason?: string | null },
+  e: {
+    subjectKey: string;
+    dependsOnKey: string;
+    processKey: string | null;
+    state: Exclude<PrerequisiteState, "parked">;
+    reason?: string | null;
+  },
 ): void {
   table(data).run(
-    "UPDATE feature_prerequisites SET state = ?, reason = ?, updated_at = ? WHERE subject_key = ? AND depends_on_key = ?",
-    [e.state, e.reason ?? null, new Date().toISOString(), e.subjectKey, e.dependsOnKey],
+    "UPDATE feature_prerequisites SET state = ?, reason = ?, updated_at = ? WHERE subject_key = ? AND depends_on_key = ? AND process_key = ?",
+    [e.state, e.reason ?? null, new Date().toISOString(), e.subjectKey, e.dependsOnKey, e.processKey ?? ""],
   );
 }
 
-/** Every follow-up currently parked behind an unmerged parent PR, oldest first. Best-effort: a store
- *  predating migration 178 reads as an empty queue. */
+/** Every follow-up currently parked behind an unmerged parent PR, oldest first. A `parked` row is
+ *  only shown while its owning implement-cell instance is ACTIVE in the framework's engine-lifecycle
+ *  projection (`_urban_instance_state`): a cancelled/terminated run leaves no live probe loop to settle
+ *  its edge, so a lifecycle filter (not a second settlement path) keeps `/status` honest. Best-effort:
+ *  a store predating migration 179 reads as an empty queue. */
 export function readParkedPrerequisites(data: DataLayer): ParkedFeature[] {
+  let db: ReturnType<typeof table>;
   try {
-    return table(data)
-      .all<FeaturePrerequisiteRow>("SELECT * FROM feature_prerequisites WHERE state = 'parked' ORDER BY created_at, subject_key")
-      .map((r) => ({ subjectKey: r.subject_key, waitsOnPr: r.depends_on_key, processInstanceKey: r.process_key, since: r.created_at }));
+    db = table(data);
+  } catch {
+    return [];
+  }
+  let liveFilter = "";
+  try {
+    db.all("SELECT 1 FROM _urban_instance_state LIMIT 0");
+    liveFilter =
+      " AND EXISTS (SELECT 1 FROM _urban_instance_state s WHERE s.process_instance_key = p.process_key AND UPPER(s.state) = 'ACTIVE')";
+  } catch {
+    // No lifecycle projection on this store — fall back to the stored state alone.
+  }
+  try {
+    return db
+      .all<FeaturePrerequisiteRow>(`SELECT p.* FROM feature_prerequisites p WHERE p.state = 'parked'${liveFilter} ORDER BY p.created_at, p.subject_key`)
+      .map((r) => ({
+        subjectKey: r.subject_key,
+        waitsOnPr: r.depends_on_key,
+        processInstanceKey: r.process_key ? r.process_key : null,
+        since: r.created_at,
+      }));
   } catch {
     return [];
   }

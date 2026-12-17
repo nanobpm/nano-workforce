@@ -26,6 +26,12 @@ test("ambiguous or unrelated escalations are not parked", () => {
   assertEquals(detectPrerequisite({ status: "blocked", question: "o/r#1 is unmerged" }), null);
 });
 
+test("a qualified ref plus a bare ref stays ambiguous (bare refs are not dropped)", () => {
+  assertEquals(prRefsIn("Both o/r#7 and #8 are unmerged", "o/r").sort(), ["o/r#7", "o/r#8"]);
+  assertEquals(detectPrerequisite({ status: "escalated", repo: "o/r", question: "Both o/r#7 and #8 are unmerged." }), null);
+  assertEquals(detectPrerequisite({ status: "escalated", repo: "o/r", question: "o/r#7 (#7) is unmerged." }), "o/r#7");
+});
+
 test("prRefsIn dedupes URL and shorthand forms", () => {
   assertEquals(prRefsIn("https://github.com/o/r/pull/5 and o/r#5"), ["o/r#5"]);
 });

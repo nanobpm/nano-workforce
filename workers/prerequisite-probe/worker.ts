@@ -27,7 +27,12 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, un
     const verdict: ProbeVerdict = classifyParent(st, job.variables.lastAttempt === true);
     app.log.info("prerequisite-probe", { subjectKey, prerequisitePr: parent.prKey, verdict });
     if (verdict === "open") return { prerequisiteState: verdict };
-    settlePrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, state: verdict });
+    settlePrerequisite(app.data, {
+      subjectKey,
+      dependsOnKey: parent.prKey,
+      processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+      state: verdict,
+    });
     if (verdict === "merged") return { prerequisiteState: verdict, retryNudge: resumeNudge(parent.prKey) };
     return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey) };
   };
