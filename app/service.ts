@@ -952,7 +952,7 @@ export async function reconcileOverlapLeaders(
       const action = await withRewriteLocks(
         prKey,
         () =>
-          data.open().tx(async (q): Promise<"keep" | "release"> => {
+          serialTx(data.open(), async (q): Promise<"keep" | "release"> => {
             const all = await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`);
             const live = all.find((e) => e.pr_key === prKey && e.depends_on_key === leaderKey && e.source === "overlap");
             if (!live) return "keep";
