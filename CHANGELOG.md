@@ -1,3 +1,9 @@
+## [0.270.0](https://github.com/nanobpm/nano-workforce/compare/v0.269.0...v0.270.0) (2026-12-17)
+
+### Features
+
+* **overlap:** re-evaluate overlap ordering by readiness on every poll ([#1400](https://github.com/nanobpm/nano-workforce/issues/1400)) ([0a764c9](https://github.com/nanobpm/nano-workforce/commit/0a764c929958f0c11db3ad1341c1434b6d90477c)), closes [#1397](https://github.com/nanobpm/nano-workforce/issues/1397)
+
 ## [0.269.0](https://github.com/nanobpm/nano-workforce/compare/v0.268.0...v0.269.0) (2026-12-17)
 
 ### Features
