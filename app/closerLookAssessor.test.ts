@@ -161,6 +161,33 @@ test("cap: a send-back beyond the cap escalates to a human", async () => {
   });
 });
 
+test("budget: a send-back with the ack-retry budget exhausted becomes the canonical assessor escalation", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const send = { decision: "send-back", category: "correctness", reason: "r", instruction: "fix it" };
+    const out = await applyAssessment(data, gh, { ...ctx(HEAD, send), retryBudgetExhausted: true });
+    assertEquals(out.assessorDecision, "escalate");
+    assertEquals(out.convergeAckOnly, false);
+    assertEquals(out.operatorFeedbackBrief, "");
+    // The canonical question: a `nano-assessment: accept <sha>` comment resumes the human task.
+    assertEquals(assessmentHeadFromQuestion(out.convergeBlockReason), HEAD);
+    assertStringIncludes(out.convergeBlockReason, "retry budget");
+    // One escalation per head: a same-head re-entry parks instead of re-raising.
+    assertEquals(readCloserLook(data, PR)?.phase, "escalated");
+    assertEquals(listAssessments(data, PR)[0].decision, "escalate");
+    assertEquals(countSendBacks(data, PR), 0);
+    assertEquals(issues.length + comments.length, 0);
+  });
+});
+
+test("budget: an accept is unaffected by an exhausted ack-retry budget", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    const out = await applyAssessment(data, gh, { ...ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded." }), retryBudgetExhausted: true });
+    assertEquals(out.assessorDecision, "accept");
+  });
+});
+
 test("normalise: unknown decision, instruction-less send-back and reason-less accept fail closed", () => {
   assertEquals(normaliseAssessment({ decision: "done" }).decision, "escalate");
   assertEquals(normaliseAssessment({ decision: "send-back", reason: "x" }).decision, "escalate");

@@ -238,6 +238,8 @@
           <nano:extend name="closerLookInstruction" type="string" optional="true" />
           <nano:extend name="followUpTitle" type="string" optional="true" />
           <nano:extend name="followUpBody" type="string" optional="true" />
+          <nano:extend name="ackRetryRound" type="integer" optional="true" />
+          <nano:extend name="ackRetryMax" type="integer" optional="true" />
         </nano:shape>
         <nano:shape id="PrApplyAssessmentOut" name="Apply closer-look assessment — result">
           <nano:extend name="convergeBlocked" type="boolean" />

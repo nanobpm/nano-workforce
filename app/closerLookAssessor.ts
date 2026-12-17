@@ -110,7 +110,11 @@ export function normaliseAssessment(raw: {
 export type AssessorOutcome =
   | { action: "accept" }
   | { action: "send-back" }
-  | { action: "escalate"; why: "security" | "cap" | "assessor" };
+  | { action: "escalate"; why: EscalationWhy };
+
+/** Why an assessment escalates to a human. `budget` = a send-back the loop can no longer dispatch
+ *  (its ack-retry budget is spent), so it becomes the canonical per-head assessor escalation. */
+export type EscalationWhy = "security" | "cap" | "assessor" | "budget";
 
 /** Pure: the host-side security screen over the verdict AND every piece of assessor-authored text. The
  *  agent's `category` is a label it chose, so it can never be the only check: an `accept` labelled
@@ -190,13 +194,15 @@ export function assessorAcceptComment(args: { prKey: string; head: string; reaso
 }
 
 /** Pure: the human escalation question for a closer-look head the assessor could not (or must not) clear. */
-export function assessorEscalationReason(args: { repo: string; prNumber: number; head: string; verdict: string; a: Assessment; why: "security" | "cap" | "assessor" }): string {
+export function assessorEscalationReason(args: { repo: string; prNumber: number; head: string; verdict: string; a: Assessment; why: EscalationWhy }): string {
   const why =
     args.why === "security"
       ? "The concern touches a SECURITY surface (by the assessor's category or the host-side screen of the verdict and analysis), which always needs a human."
       : args.why === "cap"
         ? `The assessor already sent this PR back ${CLOSER_LOOK_SEND_BACK_CAP} time(s) for closer-look verdicts (cap ${CLOSER_LOOK_SEND_BACK_CAP}) — escalating to stop the churn.`
-        : "The assessor could not decide this verdict.";
+        : args.why === "budget"
+          ? "The assessor sent this head back for a narrow fix, but the loop's ack-retry budget is exhausted, so no fix round can be dispatched — escalating instead."
+          : "The assessor could not decide this verdict.";
   const analysis = [args.a.category ? `category: ${args.a.category}` : "", args.a.reason, args.a.instruction ? `suggested fix: ${args.a.instruction}` : ""]
     .filter((s) => s !== "")
     .join(" — ");
@@ -327,7 +333,16 @@ export interface AssessorResult {
 export async function applyAssessment(
   data: DataLayer,
   gh: AssessorGithub,
-  ctx: { prKey: string; repo: string; prNumber: number; head: string; verdict: string; raw: Parameters<typeof normaliseAssessment>[0] },
+  ctx: {
+    prKey: string;
+    repo: string;
+    prNumber: number;
+    head: string;
+    verdict: string;
+    raw: Parameters<typeof normaliseAssessment>[0];
+    /** The loop's ack-retry budget is spent: a send-back could not be dispatched as a fix round. */
+    retryBudgetExhausted?: boolean;
+  },
 ): Promise<AssessorResult> {
   // Overlapping deliveries for one (PR, head) must not both pass the marker lookups and double-post:
   // serialize the whole read → decide → effects sequence (same pattern as applyAutoAccept).
@@ -341,10 +356,13 @@ async function applyAssessmentExclusive(
 ): Promise<AssessorResult> {
   const a = normaliseAssessment(ctx.raw);
   const prior = readAssessment(data, ctx.prKey, ctx.head);
-  const outcome = decideOutcome(a, countSendBacks(data, ctx.prKey, ctx.head), CLOSER_LOOK_SEND_BACK_CAP, ctx.verdict);
+  const decided = decideOutcome(a, countSendBacks(data, ctx.prKey, ctx.head), CLOSER_LOOK_SEND_BACK_CAP, ctx.verdict);
+  // An undispatchable send-back (budget spent) must reach the human as the canonical, per-head
+  // assessor escalation — never as a bare ack-only block the marker resume cannot recognise.
+  const outcome: AssessorOutcome = decided.action === "send-back" && ctx.retryBudgetExhausted === true ? { action: "escalate", why: "budget" } : decided;
   const none = { convergeBlockReason: "", convergeAckOnly: false, operatorFeedbackBrief: "", followUpUrl: null };
   if (outcome.action === "escalate") {
-    const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false };
+    const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : outcome.why === "budget" ? `ack-retry budget exhausted: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false };
     recordAssessment(data, decision);
     // One human escalation per head (#1176): a later same-head gate pass parks instead of re-raising.
     writeCloserLook(data, ctx.prKey, { phase: "escalated", head: ctx.head });

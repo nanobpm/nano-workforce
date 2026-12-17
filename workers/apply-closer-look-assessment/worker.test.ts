@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { makeHandler } from "./worker.ts";
+import { makeHandler, retryBudgetExhausted } from "./worker.ts";
 
 test("a superseded run applies nothing: no GitHub write, no durable record", async () => {
   let ghCalls = 0;
@@ -21,4 +21,13 @@ test("a superseded run applies nothing: no GitHub write, no durable record", asy
   assertEquals(ghCalls, 0);
   assertEquals(out.convergeBlocked, true);
   assertEquals(out.assessorDecision, "superseded");
+});
+
+test("retryBudgetExhausted mirrors gw-ack-retry: the next ack-only block must keep ackRetryRound + 1 <= ackRetryMax", () => {
+  assertEquals(retryBudgetExhausted(0, 2), false);
+  assertEquals(retryBudgetExhausted(1, 2), false);
+  assertEquals(retryBudgetExhausted(2, 2), true);
+  assertEquals(retryBudgetExhausted(0, 0), true);
+  assertEquals(retryBudgetExhausted(null, 0), true);
+  assertEquals(retryBudgetExhausted(3, null), false);
 });

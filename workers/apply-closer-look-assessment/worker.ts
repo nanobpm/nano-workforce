@@ -52,6 +52,16 @@ export const dbOwnsRun: OwnsRun = async (app, prKey, processInstanceKey) => {
   return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
 };
 
+/** Pure: would the NEXT ack-only block exceed the loop's budget? Mirrors the BPMN: the apply step's
+ *  output increments `ackRetryRound` on an ack-only block and `gw-ack-retry` dispatches only while
+ *  `ackRetryRound <= ackRetryMax`. Absent/non-numeric values fail closed to "exhausted" only when a
+ *  max is known; with no max at all there is no budget to exhaust. */
+export function retryBudgetExhausted(round: unknown, max: unknown): boolean {
+  if (typeof max !== "number" || !Number.isFinite(max)) return false;
+  const r = typeof round === "number" && Number.isFinite(round) ? round : 0;
+  return r + 1 > max;
+}
+
 /** Build the handler with an injectable GitHub client and ownership fence (tests stub them). */
 export function makeHandler(github: () => AssessorGithub, ownsRun: OwnsRun = dbOwnsRun): AppJobHandler<In, Out> {
   return async (job, app) => {
@@ -74,6 +84,7 @@ export function makeHandler(github: () => AssessorGithub, ownsRun: OwnsRun = dbO
       prNumber: v.prNumber,
       head: v.assessorHead,
       verdict: typeof v.assessorVerdict === "string" ? v.assessorVerdict : "",
+      retryBudgetExhausted: retryBudgetExhausted(v.ackRetryRound, v.ackRetryMax),
       raw: {
         decision: v.closerLookDecision,
         category: v.closerLookCategory,
