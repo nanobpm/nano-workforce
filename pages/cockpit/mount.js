@@ -1333,6 +1333,9 @@ export function mountCockpit(host, opts = {}) {
       return;
     }
     pastRefreshing = true;
+    // This idle start fetches the current route's transcripts, so it consumes any request queued
+    // behind an earlier run that settled while hidden (#1368) — otherwise it would fetch twice.
+    pastRefreshPending = false;
     try {
       let report;
       try {
@@ -1469,6 +1472,9 @@ export function mountCockpit(host, opts = {}) {
       return;
     }
     agentRefreshing = true;
+    // An idle start consumes any refresh queued behind an earlier run that settled while hidden
+    // (#1368), so returning to the tab performs one list refresh, not two.
+    agentRefreshPending = false;
     // Mark the next periodic refresh not-due while this one is in flight; rescheduled on settle.
     agentHistoryDueAt = Number.POSITIVE_INFINITY;
     const startedAt = Date.now();

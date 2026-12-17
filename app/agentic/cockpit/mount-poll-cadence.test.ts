@@ -19,7 +19,8 @@ const AGENT_MS = 20_000;
 const MAX_MS = 120_000;
 
 interface Env {
-  readonly calls: { supply: number; agents: number };
+  readonly calls: { supply: number; agents: number; transcripts: number };
+  setTranscriptLatency(ms: number): void;
   setAgentLatency(ms: number): void;
   setSupplyLatency(ms: number): void;
   setHidden(hidden: boolean): void;
@@ -32,7 +33,8 @@ function installEnv(): Env {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
   const g = globalThis as Record<string, unknown>;
   const saved = { window: g.window, document: g.document, location: g.location, WebSocket: g.WebSocket, fetch: g.fetch };
-  const calls = { supply: 0, agents: 0 };
+  const calls = { supply: 0, agents: 0, transcripts: 0 };
+  let transcriptLatency = 0;
   let agentLatency = 0;
   let supplyLatency = 0;
   const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
@@ -54,13 +56,21 @@ function installEnv(): Env {
       if (agentLatency === 0) return Promise.resolve(body);
       return new Promise((resolve) => setTimeout(() => resolve(body), agentLatency));
     }
-    if (url.includes("/transcripts")) return Promise.resolve(ok({ sessions: [] }));
+    if (url.includes("/transcripts")) {
+      calls.transcripts++;
+      const body = ok({ sessions: [] });
+      if (transcriptLatency === 0) return Promise.resolve(body);
+      return new Promise((resolve) => setTimeout(() => resolve(body), transcriptLatency));
+    }
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   };
   return {
     calls,
     setAgentLatency: (ms) => {
       agentLatency = ms;
+    },
+    setTranscriptLatency: (ms) => {
+      transcriptLatency = ms;
     },
     setSupplyLatency: (ms) => {
       supplyLatency = ms;
@@ -164,6 +174,39 @@ test("an agent-history read in flight on visible cannot swallow the visibility-t
     env.setAgentLatency(0);
     await advance(4_000); // the in-flight read settles; the queued refresh must still fire promptly
     assertEquals(env.calls.agents, 3, "visibility refresh preserved, not deferred by a full interval");
+  });
+});
+
+test("a history refresh queued then settled while hidden does not double the visibility refresh", async () => {
+  await withCockpit(async (env) => {
+    env.setAgentLatency(3_000);
+    await advance(AGENT_MS + SUPPLY_MS); // the 2nd search is in flight
+    env.setHidden(true);
+    await flush();
+    env.setHidden(false); // queues a refresh behind the outstanding read
+    await flush();
+    env.setHidden(true); // ...which then settles while hidden, leaving the queued flag set
+    await advance(5_000);
+    env.setAgentLatency(0);
+    const before = env.calls.agents;
+    env.setHidden(false);
+    await advance(SUPPLY_MS);
+    assertEquals(env.calls.agents, before + 1, "returning to the tab performs one list refresh, not two");
+  });
+});
+
+test("a transcript refresh queued then settled while hidden does not double the visibility refresh", async () => {
+  await withCockpit(async (env) => {
+    env.setTranscriptLatency(3_000);
+    await advance(2 * SUPPLY_MS); // a transcripts fetch is in flight and a later supply tick queued another
+    env.setHidden(true);
+    await advance(5_000); // the outstanding fetch settles while hidden, leaving the queued flag set
+    env.setTranscriptLatency(0);
+    const before = env.calls.transcripts;
+    env.setHidden(false);
+    await flush();
+    await flush();
+    assertEquals(env.calls.transcripts, before + 1, "returning to the tab fetches transcripts once, not twice");
   });
 });
 
