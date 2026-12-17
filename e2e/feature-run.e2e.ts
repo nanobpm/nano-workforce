@@ -146,7 +146,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-converge->End"),
+          flows.includes("gw-converge->lock-release") && flows.includes("lock-release->End"),
           `converge=false took the raise-only branch (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("gw-converge->converge"), "the converge hand-off branch was NOT taken");
@@ -253,7 +253,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey, processKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-blocked->feature-blocked"),
+          flows.includes("lock-release-blocked->feature-blocked"),
           `a blocked run routes to the operators' user task, not the converge gateway (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("gw-blocked->gw-converge"), "a blocked run never reaches the converge gateway");
@@ -268,6 +268,10 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         const parked = await featureRow(app, featureKey);
         assert.equal(parked.status, "awaiting_operator", "while parked the run is non-terminal awaiting_operator");
         assert.equal(parked.pr_key, null);
+        // The repo lock is released BEFORE the human wait, so a parked blocked run never starves
+        // a queued exclusive run in the same repo for as long as the operator takes to ack.
+        const lockRows = await app.db.open().query<{ state: string }>(`SELECT state FROM repo_locks WHERE run_key = ?`, [featureKey]);
+        assert.deepEqual(lockRows.map((r) => r.state), ["released"], "the blocked run released its lock while parked");
         const prs = await app.db.table<PrRow>("pull_requests", "pr_key").find({});
         assert.equal(prs.length, 0, "a blocked run never enrolled a PR into the convergence loop");
 
@@ -294,7 +298,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         await app.settle();
         const flows2 = takenFlows(app);
         assert.ok(flows2.includes("feature-blocked->record-blocked-ack"), "ack routes through record-blocked-ack");
-        assert.ok(flows2.includes("record-blocked-ack->End"), "the acknowledged run ends");
+        assert.ok(flows2.includes("record-blocked-ack->lock-release") && flows2.includes("lock-release->End"), "the acknowledged run ends");
         // The acknowledged run settles at terminal blocked with the operator note recorded.
         await assertThatDb(app)
           .table("feature_runs")
@@ -623,7 +627,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         async ({ app, featureKey }) => {
           const flows = takenFlows(app);
           assert.ok(
-            !flows.includes("gw-blocked->feature-blocked"),
+            !flows.includes("lock-release-blocked->feature-blocked"),
             `the run did NOT park on the operator inbox (flows: ${flows.join(", ")})`,
           );
           assert.ok(
@@ -689,7 +693,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         { baseBranch: "epic/e2e", converge: true },
         async ({ app, featureKey }) => {
           const flows = takenFlows(app);
-          assert.ok(!flows.includes("gw-blocked->feature-blocked"), "the run did NOT park on the operator inbox");
+          assert.ok(!flows.includes("lock-release-blocked->feature-blocked"), "the run did NOT park on the operator inbox");
           assert.ok(flows.includes("gw-converge->converge"), "the adopted PR was handed to the convergence loop");
           assert.equal(
             githubState.createdPrs.length,
@@ -722,7 +726,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       async ({ app, featureKey, processKey }) => {
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-blocked->feature-blocked"),
+          flows.includes("lock-release-blocked->feature-blocked"),
           `a genuinely undelivered run still routes to the operators (flows: ${flows.join(", ")})`,
         );
         assert.equal(githubState.createdPrs.length, createsBefore, "no PR was opened for an empty remote");
@@ -749,7 +753,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         { baseBranch: "epic/e2e", converge: true },
         async ({ app, featureKey, processKey }) => {
           const flows = takenFlows(app);
-          assert.ok(flows.includes("gw-blocked->feature-blocked"), "a branch with nothing over base still escalates");
+          assert.ok(flows.includes("lock-release-blocked->feature-blocked"), "a branch with nothing over base still escalates");
           assert.equal(githubState.createdPrs.length, createsBefore, "an empty PR was never opened");
           const tasks = await app.engine.searchUserTasks({ processInstanceKey: processKey });
           assert.ok(

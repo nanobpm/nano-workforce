@@ -103,7 +103,12 @@ function openDataSource(db: DatabaseSync): MemDataSource {
 /** A `DataLayer` stub over a fresh in-memory db with the given migration files applied (in order).
  * The generic factory behind {@link memWorldData} — reused by tests that need a different durable
  * table (e.g. `worker_durable_resume`, migration 052) without re-authoring the gateway/tx shim. */
-export function memDataFor(migrationFiles: readonly string[]): { data: DataLayer; db: DatabaseSync } {
+/** `realTrackingViews`: the caller provisions the `<table>__tracking` VIEWs (and the instance-state
+ *  projection) as real SQL, so tracking reads go straight to them instead of the pass-through shim. */
+export function memDataFor(
+  migrationFiles: readonly string[],
+  opts: { realTrackingViews?: boolean } = {},
+): { data: DataLayer; db: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
   openDbs.add(db);
   // SQLite disables FK enforcement by default; enable it so migrations with foreign keys are
@@ -114,7 +119,9 @@ export function memDataFor(migrationFiles: readonly string[]): { data: DataLayer
     db.exec(sql);
   }
   const data = {
-    table: withTrackingViews((name: string, pk = "id") => gateway(db, name, pk)),
+    table: opts.realTrackingViews
+      ? (name: string, pk = "id") => gateway(db, name, pk)
+      : withTrackingViews((name: string, pk = "id") => gateway(db, name, pk)),
     open: () => openDataSource(db),
   } as unknown as DataLayer;
   return { data, db };

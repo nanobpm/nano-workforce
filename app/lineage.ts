@@ -305,7 +305,7 @@ export function deriveLineage(origin: LineageOrigin, prsIn: readonly LineagePr[]
 
 function isPreHandoff(status: string): boolean {
   return status === "running" || status === "escalated" || status === "awaiting_operator" ||
-    status === "opened";
+    status === "opened" || status === "waiting_lock";
 }
 
 function featureStageLabel(stage: LineageStage): string {

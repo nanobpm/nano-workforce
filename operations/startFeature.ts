@@ -180,6 +180,12 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // Opt-in escalation steward (issue #889): only when explicitly requested does this run's
   // escalations become eligible for steward auto-resolution. Default off.
   const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Repo-lock mode (issue #1315): `exclusive: true` waits for every other run in the repo to finish and
+  // holds the repo alone; the default (absent/false) is a shared lock. A non-boolean is a 400.
+  const exclusive = parseExclusive(body);
+  if (exclusive === null) {
+    return { status: 400, body: { error: "exclusive must be a boolean" } };
+  }
   // Optional operator steering threaded to the implementation agent's prompt. Empty/whitespace is
   // normalized to null downstream (startFeature) so it never appends an empty instruction block.
   const customInstructions = "customInstructions" in body && typeof body.customInstructions === "string"
@@ -276,6 +282,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     humanApproval,
     autoResolveEscalations,
     agentSlaTimeout,
+    exclusive,
   );
   // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
   // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
@@ -289,6 +296,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoMerge,
     humanApproval,
     autoResolveEscalations,
+    exclusive,
     hasCustomInstructions: typeof customInstructions === "string" && customInstructions.trim() !== "",
     readinessProbes: readiness.probes.length,
     blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
@@ -333,4 +341,13 @@ function featureWarnings(body: object, flags: FeatureFlags, omittedBase: boolean
   if (omittedBase) warnings.push(`baseBranch was omitted — resolved to the repository default branch "${base}"`);
   if ("customInstructions" in body) warnings.push(...customInstructionsWarnings(Reflect.get(body, "customInstructions")));
   return warnings;
+}
+
+/** Admit the optional `exclusive` lock-mode flag (issue #1315; CLI `--exclusive=true`): a boolean, like
+ *  every other start flag. Absent/null ⇒ `false` (shared); a non-boolean ⇒ `null` (a 400 at the edge). */
+export function parseExclusive(body: object): boolean | null {
+  if (!("exclusive" in body)) return false;
+  const raw: unknown = body.exclusive;
+  if (raw === undefined || raw === null) return false;
+  return typeof raw === "boolean" ? raw : null;
 }

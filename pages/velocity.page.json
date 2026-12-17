@@ -135,6 +135,22 @@
         "title": "PRs merged per day",
         "embed": "./velocity/embed.html"
       }
+    },
+    {
+      "type": "text",
+      "id": "capacity-subtitle",
+      "props": {
+        "text": "Capacity \u2014 worker idle capacity and agent-job queue depth over time. Idle while queued is time when workers sat idle while this kind of work waited.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "capacity",
+      "props": {
+        "title": "Worker capacity and queue depth",
+        "embed": "./velocity/capacity.html"
+      }
     }
   ]
 }

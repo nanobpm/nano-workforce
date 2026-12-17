@@ -11,8 +11,17 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
-import { AGENT_SLA_JOB_TYPES, deliveryNodeActivationJobType, recordAgentJobObservation } from "./agentActivationLedger.ts";
+import {
+  AGENT_SLA_JOB_TYPES,
+  agentJobAttempts,
+  deliveryNodeActivationJobType,
+  pruneAgentActivationLedger,
+  recordAgentJobAttempt,
+  recordAgentJobObservation,
+} from "./agentActivationLedger.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
+import { currentClaimRegistry } from "./agentic/claim-registry.ts";
+import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
@@ -26,6 +35,7 @@ import {
   renderResolvedDepsBrief,
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
+import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import {
   activeConformanceReviews,
@@ -36,7 +46,7 @@ import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
-import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
@@ -153,7 +163,8 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { pollRepoLocks, rebindRepoLocks, rebindRepoLocksIn, withLockFence, withRepoAdmission } from "./repoLockReconciler.ts";
+import { pollRepoLocks } from "./repoLockReconciler.ts";
+import { rebindRepoLocks, rebindRepoLocksIn, withLockFence, withRepoLock } from "./repoLockStore.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1142,7 +1153,7 @@ export async function submitPr(
 ) {
   // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
   // reconciler can never grant between this admission being decided and being recorded.
-  return withPrSubmitLock(parsed.prKey, () => withRepoAdmission(parsed.repo, async () => {
+  return withPrSubmitLock(parsed.prKey, () => withRepoLock(parsed.repo, async () => {
     try {
       return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla);
     } finally {
@@ -4085,6 +4096,11 @@ export async function pollAgentActivationsImpl(
   // the other engine sweeps use (`page: { from, limit }`, stop on a short page). (#881 review)
   const limit = 200;
   let from = 0;
+  // Issue #1262: the open agent jobs this sweep sees also feed the capacity sampler (no extra call).
+  const seen: CapacityJob[] = [];
+  const liveJobKeys: string[] = [];
+  let complete = false;
+  let observationFailed = false;
   for (let guard = 0; guard < 1000; guard++) {
     let items: JobSearchItem[] = [];
     try {
@@ -4111,23 +4127,71 @@ export async function pollAgentActivationsImpl(
     for (const j of items) {
       const key = agentActivationLedgerKey(j);
       const pik = j.processInstanceKey ?? "";
-      if (key == null || pik.length === 0) continue;
+      // Capacity (issue #1262) covers EVERY agent job, not only SLA-ledgered ones: a non-SLA agent
+      // job (e.g. `senior:plan`) skips the SLA ledger but still records its attempt and is sampled.
+      if (pik.length === 0 || (key == null && !isAgentJobType(j.type ?? ""))) continue;
       const worker = typeof j.worker === "string" && j.worker.length > 0 ? j.worker : null;
       const jobKey = typeof j.jobKey === "string" && j.jobKey.length > 0 ? j.jobKey : null;
+      if (jobKey) liveJobKeys.push(jobKey);
       try {
-        await recordAgentJobObservation(data, {
-          processInstanceKey: pik,
-          jobType: key,
-          worker,
-          jobKey,
-          now: now(), // per-observation, never a pass-start stamp
-        });
+        const stamp = now(); // per-observation, never a pass-start stamp
+        if (key != null) {
+          await recordAgentJobObservation(data, { processInstanceKey: pik, jobType: key, worker, jobKey, now: stamp });
+        } else if (jobKey) {
+          await recordAgentJobAttempt(data, { processInstanceKey: pik, jobType: j.type ?? "", worker, jobKey, now: stamp });
+        }
+        const attempt = jobKey ? await agentJobAttempts(data).get(jobKey) : undefined;
+        seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null, agent: true });
       } catch (err) {
         console.error(`[poller] agent-activation upsert ${pik}:${key}: ${err}`);
+        observationFailed = true; // this job is missing from `seen`: the sweep is no longer a full picture
       }
     }
-    if (items.length < limit) break; // last page
+    if (items.length < limit) {
+      complete = true;
+      break; // last page
+    }
     from += items.length;
+  }
+  // Only a COMPLETE sweep is a true picture of the queue; a partial one would record a false drop.
+  // An observation failure drops a fetched job from `seen`, which would also read as a false drop.
+  if (complete && !observationFailed) sampleCapacity(data, seen, Date.now(), liveJobKeys);
+}
+
+let lastCapacityRollupHour = -1;
+
+/** Issue #1262: write the change-only capacity sample for this pass and, once per hour, fold complete
+ * hours into `capacity_hourly` and prune the raw samples and the activation ledger. Best-effort. */
+export function sampleCapacity(
+  data: DataLayer,
+  jobs: readonly CapacityJob[],
+  nowMs: number,
+  liveJobKeys: readonly string[] = [],
+): void {
+  const db = typeof data.source === "function" ? data.source()?.db : undefined;
+  if (!db) return;
+  try {
+    const registry = currentPresenceRegistry();
+    const claims = currentClaimRegistry();
+    const workers = registry
+      ? registry.snapshot(claims ? { jobKeysFor: (i) => claims.jobKeysFor(i) } : {}).workers.map((w) => ({
+          instance: w.instance,
+          host: w.host,
+          live: w.live,
+          busy: w.jobKeys.length > 0,
+        }))
+      : [];
+    const state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
+    recordCapacitySamples(db, state, new Date(nowMs).toISOString());
+    const hour = Math.floor(nowMs / 3_600_000);
+    // Advance the hour marker only after the rollup actually ran: a deferral (another transaction
+    // open on the shared connection) or a throw retries on the next pass, not next hour.
+    if (hour !== lastCapacityRollupHour && !rollupCapacity(db, nowMs).deferred) {
+      pruneAgentActivationLedger(db, nowMs, liveJobKeys);
+      lastCapacityRollupHour = hour;
+    }
+  } catch (err) {
+    console.error(`[poller] capacity sample: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -4142,7 +4206,10 @@ export function agentActivationLedgerKey(j: JobSearchItem): string | null {
   const el = j.elementId ?? "";
   const def = j.processDefinitionId ?? "";
   if (def.startsWith(`${DELIVERY_GRAPH_PROCESS_ID}-`) && el.endsWith("_task")) {
-    return deliveryNodeActivationJobType(jobType, el);
+    // Issue #1262: only AGENT leaves — a `wait` node's `pr.readiness-probe` never "activates".
+    // Classified by the compiler's node-kind delegate table, not job-type spelling: an agent node's
+    // type need not be `<rank>:<task>`.
+    return isDeliveryHostDelegateJobType(jobType) ? null : deliveryNodeActivationJobType(jobType, el);
   }
   return AGENT_SLA_JOB_TYPES.includes(jobType) ? jobType : null;
 }

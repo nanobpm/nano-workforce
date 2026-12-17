@@ -70,7 +70,12 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
         throw new Error(`memData.query: unhandled sql: ${sql}`);
       },
       exec: (sql: string, params: any[]) => {
-        if (/"repo_locks"/.test(sql)) return { changed: 0 };
+        // Repo-lock admission (issue #1315 review): startFeature marks the run lock-aware.
+        if (/^INSERT INTO "repo_locks"/.test(sql)) {
+          admittedLocks.push(String(params[1]));
+          return Promise.resolve({ changed: 1 });
+        }
+        if (/"repo_locks"/.test(sql)) return Promise.resolve({ changed: 0 });
         if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {
           throw new Error(`memData.exec: unhandled sql: ${sql}`);
         }
@@ -91,12 +96,23 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
   } as any;
 }
 
+/** Run keys `startFeature` admitted as lock-aware, across every memData in this file. */
+const admittedLocks: string[] = [];
+
 const PARSED = {
   repo: "owner/repo",
   number: 42,
   url: "https://github.com/owner/repo/issues/42",
   planKey: "owner/repo#42",
 };
+
+test("startFeature: admits the run as lock-aware so its readiness wait is not a legacy holder (#1315 review)", async () => {
+  const data = memData({ feature_runs: { rows: [] as any[], key: "feature_key" } });
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }) } as any;
+  const before = admittedLocks.length;
+  await startFeature(data, engine, PARSED, "main", true, false);
+  assertEquals(admittedLocks.slice(before), ["owner/repo#42"]);
+});
 
 test("featureTaskId: deterministic branch slug derivable from the issue number alone", () => {
   assertEquals(featureTaskId(42), "issue-42");

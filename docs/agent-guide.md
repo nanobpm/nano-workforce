@@ -136,6 +136,13 @@ curl -sS -X POST __BASE__/actions/start/feature \
 A started run's 202 echoes the **effective** `converge`, `autoMerge`, `humanApproval`, so the
 caller sees the implied value. A non-boolean flag (e.g. `"true"`) is a `400`.
 
+**`start/feature` repo lock (`exclusive`).** Every feature run takes a per-repo lock before it
+implements. The default is **shared**: shared runs work side by side and only wait behind an
+exclusive one. `exclusive: true` (`nwf start feature --exclusive=true`) waits until every other run
+in the repo has finished — including runs started before the lock shipped, which count as implicit
+shared holders — and no other run starts while it holds the repo. A waiting run shows status
+`waiting_lock`. The lock is released when the run ends, and on `nwf cancel`.
+
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
 `autoResolveEscalations` (default `false`), and it propagates to every child the run spawns.

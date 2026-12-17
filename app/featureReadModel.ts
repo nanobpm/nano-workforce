@@ -87,7 +87,7 @@ const statusIn = (...statuses: readonly string[]): Expr =>
 /** The terminal tier — the row's effective (terminal-folded) status is one of the 6 `Done` statuses. */
 const isDone: Expr = statusIn(...STAGE_DONE_STATUSES);
 
-/** The canonical pipeline `stage`. TOTAL over all 11 statuses. Terminal → `Done`; else `converging`
+/** The canonical pipeline `stage`. TOTAL over all 12 statuses (a `waiting_lock` run is still `Requested`). Terminal → `Done`; else `converging`
  * → `Converging`; else a raised PR (`pr_key` set, mirroring `(pr_key ?? "") !== ""`) or `opened` →
  * `PR open`; else a live/parked implementation status → `Implementing`; else `Requested`. Classifies
  * on the terminal-folded `derived_status` so a cancelled/terminated run is `Done`, not frozen. */

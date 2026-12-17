@@ -2,12 +2,19 @@
 // steady state, and never move/clear an earlier activation timestamp — so the SLA escalation reads a
 // stable never-started-vs-activated signal regardless of how many poll passes observe the job.
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
-import { getAgentJobActivation, recordAgentJobObservation } from "./agentActivationLedger.ts";
+import { assert, assertEquals } from "#test-assert";
+import {
+  agentJobAttempts,
+  getAgentJobActivation,
+  pruneAgentActivationLedger,
+  recordAgentJobObservation,
+} from "./agentActivationLedger.ts";
+import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { agentActivationLedgerKey } from "./service.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 function ledger() {
-  return memDataFor(["119_agent_job_activations.sql"]).data;
+  return memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]).data;
 }
 
 test("first observation of a queued job records first_seen_at, no activation", async () => {
@@ -106,4 +113,99 @@ test("the SAME job key keeps the first-activation sticky across re-observations"
   assertEquals(row?.first_seen_at, "t0");
   assertEquals(row?.activated_at, "t1");
   assertEquals(row?.worker, "agent-a");
+});
+
+// ── Issue #1262: per-attempt history, non-agent exclusion, bounded pruning ──────────────────────────
+
+test("a retry keeps the earlier attempt's queue wait in agent_job_attempts", async () => {
+  const data = ledger();
+  const obs = (jobKey: string, worker: string | null, now: string) =>
+    recordAgentJobObservation(data, { processInstanceKey: "PI-R", jobType: "senior:feature", worker, jobKey, now });
+  await obs("J1", null, "2026-12-15T10:00:00.000Z");
+  await obs("J1", "w1", "2026-12-15T10:30:00.000Z");
+  await obs("J2", null, "2026-12-15T11:00:00.000Z"); // retry: the 119 row resets…
+  const attempts = await agentJobAttempts(data).find({});
+  const byKey = new Map(attempts.map((a) => [a.job_key, a]));
+  // …but the first attempt's 30-minute wait survives.
+  assertEquals(byKey.get("J1")?.first_seen_at, "2026-12-15T10:00:00.000Z");
+  assertEquals(byKey.get("J1")?.activated_at, "2026-12-15T10:30:00.000Z");
+  assertEquals(byKey.get("J2")?.activated_at, null);
+  assertEquals((await getAgentJobActivation(data, "PI-R", "senior:feature"))?.job_key, "J2");
+});
+
+test("a delivery-graph attempt is stored under its plain job type", async () => {
+  const data = ledger();
+  await recordAgentJobObservation(data, { processInstanceKey: "PI-D", jobType: "senior:feature@n1_task", worker: null, jobKey: "J9", now: "t0" });
+  assertEquals((await agentJobAttempts(data).get("J9"))?.job_type, "senior:feature");
+});
+
+test("readiness probes are excluded from the ledger; agent delivery-graph leaves are kept", () => {
+  const dg = `${DELIVERY_GRAPH_PROCESS_ID}-abc`;
+  assertEquals(agentActivationLedgerKey({ type: "pr.readiness-probe", elementId: "w1_task", processDefinitionId: dg }), null);
+  assertEquals(agentActivationLedgerKey({ type: "senior:feature", elementId: "n1_task", processDefinitionId: dg }), "senior:feature@n1_task");
+  assertEquals(agentActivationLedgerKey({ type: "pr.readiness-probe" }), null);
+});
+
+test("pruning deletes ledger rows unchanged for 30 days and keeps recent ones", async () => {
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
+  const now = Date.parse("2026-12-16T00:00:00.000Z");
+  const old = new Date(now - 31 * 86_400_000).toISOString();
+  const recent = new Date(now - 86_400_000).toISOString();
+  await recordAgentJobObservation(data, { processInstanceKey: "OLD", jobType: "senior:feature", worker: null, jobKey: "O1", now: old });
+  await recordAgentJobObservation(data, { processInstanceKey: "NEW", jobType: "senior:feature", worker: null, jobKey: "N1", now: recent });
+  const sqlite = {
+    run: (sql: string, params: unknown[] = []) => {
+      const r = db.prepare(sql).run(...(params as string[]));
+      return { changes: Number(r.changes), lastInsertRowid: r.lastInsertRowid };
+    },
+  };
+  assertEquals(pruneAgentActivationLedger(sqlite as never, now), 2);
+  assertEquals(await getAgentJobActivation(data, "OLD", "senior:feature"), undefined);
+  assert((await getAgentJobActivation(data, "NEW", "senior:feature")) !== undefined);
+  assertEquals((await agentJobAttempts(data).find({})).map((a) => a.job_key), ["N1"]);
+});
+
+test("pruning keeps a still-open job's rows even when unchanged for 30 days", async () => {
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
+  const now = Date.parse("2026-12-16T00:00:00.000Z");
+  const old = new Date(now - 31 * 86_400_000).toISOString();
+  await recordAgentJobObservation(data, { processInstanceKey: "LIVE", jobType: "senior:feature", worker: null, jobKey: "L1", now: old });
+  const sqlite = {
+    run: (sql: string, params: unknown[] = []) => {
+      const r = db.prepare(sql).run(...(params as string[]));
+      return { changes: Number(r.changes), lastInsertRowid: r.lastInsertRowid };
+    },
+  };
+  assertEquals(pruneAgentActivationLedger(sqlite as never, now, ["L1"]), 0);
+  assert((await getAgentJobActivation(data, "LIVE", "senior:feature")) !== undefined);
+});
+
+test("a compiled agent node whose job type has no colon still records its activation (issue #1262)", () => {
+  const dg = `${DELIVERY_GRAPH_PROCESS_ID}-abc`;
+  assertEquals(agentActivationLedgerKey({ type: "researcher", elementId: "n2_task", processDefinitionId: dg }), "researcher@n2_task");
+  assertEquals(agentActivationLedgerKey({ type: "pr.delivery-connector", elementId: "c1_task", processDefinitionId: dg }), null);
+});
+
+test("migration 174 backfills agent_job_attempts from the activation ledger on upgrade (issue #1262)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { data, db } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
+  const ins = db.prepare(
+    "INSERT INTO agent_job_activations (id, process_instance_key, job_type, first_seen_at, activated_at, worker, job_key, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+  );
+  ins.run("PI-Q:senior:feature", "PI-Q", "senior:feature", "t-queued", null, null, "JQ", "t-queued");
+  ins.run("PI-R:senior:feature@n1_task", "PI-R", "senior:feature@n1_task", "t-seen", "t-act", "agent-a", "JR", "t-act");
+  ins.run("PI-N:senior:feature", "PI-N", "senior:feature", "t0", null, null, null, "t0");
+  db.prepare("INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, updated_at) VALUES ('JX','PI-X','senior:feature','keep','keep')").run();
+  const sql = readFileSync(new URL("../db/migrations/174_backfill_agent_job_attempts.sql", import.meta.url), "utf8");
+  db.exec(sql);
+  db.exec(sql); // idempotent
+  const q = await agentJobAttempts(data).get("JQ");
+  assertEquals([q?.first_seen_at, q?.activated_at, q?.worker], ["t-queued", null, null]);
+  const r = await agentJobAttempts(data).get("JR");
+  assertEquals([r?.job_type, r?.first_seen_at, r?.activated_at, r?.worker], ["senior:feature", "t-seen", "t-act", "agent-a"]);
+  assertEquals((await agentJobAttempts(data).get("JX"))?.first_seen_at, "keep");
+  assertEquals(db.prepare("SELECT COUNT(*) AS n FROM agent_job_attempts").get()?.n, 3);
+  // A live job then observed by the poller keeps its backfilled age.
+  await recordAgentJobObservation(data, { processInstanceKey: "PI-Q", jobType: "senior:feature", worker: "agent-b", jobKey: "JQ", now: "t-later" });
+  assertEquals((await agentJobAttempts(data).get("JQ"))?.first_seen_at, "t-queued");
 });

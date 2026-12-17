@@ -25,7 +25,13 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
-import { rebindRepoLocks, releaseRepoLocksOf, withRepoAdmission } from "./repoLockRows.ts";
+import {
+  admitRepoLock,
+  rebindRepoLocks,
+  releaseRepoLocksOf,
+  wakeLockWaiter,
+  withRepoLock,
+} from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -136,6 +142,7 @@ export const FEATURE_RUN_STATUSES = [
   "failed", // an unexpected failure
   "abandoned", // reconciled: the handed-off PR was abandoned (pollFeatureDelivery), or the process
   // instance itself was cancelled (set by instanceTracking.onTerminated)
+  "waiting_lock", // NON-terminal: parked on the per-repo lock before implementing (lock.acquire, issue #1315)
 ] as const;
 export type FeatureRunStatus = typeof FEATURE_RUN_STATUSES[number];
 
@@ -459,7 +466,7 @@ export function featureTaskId(issueNumber: number): string {
 export function startFeature(...args: Parameters<typeof startFeatureAdmitted>): Promise<StartFeatureResult> {
   // Per-repo admission mutex (PR #1331): the liveness check, restart/re-seed and instance creation are
   // one admission the lock reconciler can never interleave a grant into.
-  return withRepoAdmission(args[2].repo, () => startFeatureAdmitted(...args));
+  return withRepoLock(args[2].repo, () => startFeatureAdmitted(...args));
 }
 
 async function startFeatureAdmitted(
@@ -474,6 +481,7 @@ async function startFeatureAdmitted(
   humanApproval = false,
   autoResolveEscalations = false,
   agentSlaOverride: string | null = null,
+  exclusive = false,
 ): Promise<StartFeatureResult> {
   // Intake-time readiness gate (issue #295): the probes the run must satisfy before it implements,
   // and the bound its preflight escalation timers fire off. Both are load-bearing together —
@@ -651,6 +659,9 @@ async function startFeatureAdmitted(
       updated_at: ts,
     });
   }
+  // Mark the run lock-aware before its instance starts (issue #1315 review): its pre-acquire readiness
+  // wait must never count as an implicit legacy holder of the repo lock.
+  await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.planKey, now: ts });
   const taskId = featureTaskId(parsed.number);
   // Pre-PR feature branch (issue #684): the deterministic `feat/<task.id>` the harness creates off the
   // base for the implementation agent (the agent-guide's `feat/*` convention), matching `task.id`.
@@ -688,6 +699,9 @@ async function startFeatureAdmitted(
     // steward's eligibility derivation reads the ROW (the durable source), so an agent-completion
     // clobber of the variable can never silently opt a run in or out (#887/#888).
     autoResolveEscalations,
+    // Repo-lock mode (issue #1315): feature.bpmn `lock-acquire` requests a shared lock by default, an
+    // exclusive one when the run was started with `exclusive: true` (`nwf start feature --exclusive=true`).
+    lockMode: exclusive ? "exclusive" : "shared",
     // A single-issue feature run OWNS its issue (the whole issue is the slice), so the agent may
     // claim it with a "starting work" comment on a first run (resources/prompts/feature.md). Epic slices
     // (plan-fanout) deliberately DO NOT set this — their `issue` is the shared parent epic, which
@@ -758,6 +772,9 @@ async function startFeatureAdmitted(
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    // The instance may already have hit `lock-acquire` before its key was bound and been refused by
+    // the incarnation fence; wake it so it re-acquires now rather than after its re-check timer.
+    await wakeLockWaiter(engine, parsed.planKey);
     return { featureKey: parsed.planKey, outcome: "started", processKey, alreadyRunning: false, baseBranch: base, effective: deriveEffectiveSettings(seeded) };
   }
   // The engine accepted the start but returned NO instance key — nothing was actually dispatched.
