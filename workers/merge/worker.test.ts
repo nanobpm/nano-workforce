@@ -1731,15 +1731,21 @@ test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
     async (calls) => {
+      let seen: AbortSignal | undefined;
       const h = makeHandler({
         readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
         readHeadSha: async () => "reviewedhead",
         lockIoBudgetMs: 50,
-        loadProtocol: () => new Promise(() => {}),
+        loadProtocol: (_repo, _token, signal) => {
+          seen = signal;
+          return new Promise(() => {});
+        },
       });
       const { app } = fakeApp();
       const out = (await h({ variables: { prKey: "acme/widgets#47", repo: "acme/widgets", prNumber: 47 } } as any, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "retry");
+      // The overrun read is CANCELLED, not left running behind the retry (closer-look review).
+      assertEquals(seen?.aborted, true);
       assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
       assertEquals(await withDependencyLock("acme/widgets#47", async () => "free"), "free");
     },

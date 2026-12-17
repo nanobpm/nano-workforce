@@ -59,7 +59,8 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
       "gh",
       args,
       // `timeout` (0 = none) kills a hung `gh` so a bounded caller's deadline is actually enforced.
-      { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0 },
+      // `signal` (issue #1246) kills the child when a bounded caller abandons the read.
+      { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, ...(opts.signal ? { signal: opts.signal } : {}) },
       (err, stdout, stderr) => {
         recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
         // A GithubReadError carries the timeout signal (issue #1183) so the shared classifier can
@@ -79,6 +80,8 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
 export interface GhCallOpts {
   readonly site: string;
   readonly timeoutMs?: number;
+  /** Kills the child when a bounded caller abandons the read (issue #1246). */
+  readonly signal?: AbortSignal;
 }
 
 /** Record one `gh` call for quota attribution (issue #1345). The cost comes from a GraphQL response's
@@ -104,6 +107,13 @@ function recordGhCall(site: string, args: readonly string[], exitCode: number, s
 export function ghGraphqlCost(args: readonly string[], stdout: string): number | null {
   const included = args.some((a) => a === "-i" || a === "--include");
   return graphqlCostOfText(included ? parseGhIncludeOutput(stdout).body : stdout);
+}
+
+/** The fetch `signal` for a bounded read: a timeout, a caller's abort, both (`AbortSignal.any`), or none. */
+function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortSignal } {
+  const parts = [...(timeoutMs > 0 ? [AbortSignal.timeout(timeoutMs)] : []), ...(signal ? [signal] : [])];
+  if (parts.length === 0) return {};
+  return { signal: parts.length === 1 ? parts[0] : AbortSignal.any(parts) };
 }
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
@@ -2597,14 +2607,14 @@ export async function fetchPrHead(
   repo: string,
   number: number | string,
   token: string,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null } | null> {
   // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
   // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
   // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
   const timeoutMs = opts.timeoutMs ?? 0;
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs });
+    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null };
     const owner = j.headRepositoryOwner?.login;
@@ -2615,7 +2625,7 @@ export async function fetchPrHead(
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    ...fetchSignal(timeoutMs, opts.signal),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2634,6 +2644,7 @@ export async function fetchBranchHead(
   repo: string,
   branch: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<string | null> {
   // Honor the documented no-transport contract at this public boundary, exactly like the sibling
   // readers `fetchPrHead`/`fetchPrBase`: with no `gh` CLI and no token there is no usable transport,
@@ -2641,7 +2652,7 @@ export async function fetchBranchHead(
   // throws in that case for `ensureBaseBranch`'s callers, which treat a missing transport as a hard
   // failure; this wrapper's `Promise<string | null>` contract promises `null` instead.
   if (!(await useGh()) && !token) return null;
-  return branchHeadSha(repo, branch, token);
+  return branchHeadSha(repo, branch, token, undefined, opts.signal);
 }
 
 /** The branch head SHA, or `null` ONLY when a successful read found no such ref (404) — issue #1198's
@@ -3300,11 +3311,11 @@ export async function fetchRepoFile(
 /** STRICT variant of {@link fetchRepoFile} for safety gates: `null` ONLY when the file is confirmed
  * absent (HTTP 404); any other failure — no usable transport, auth, rate limit, 5xx, network — THROWS,
  * so a caller can never mistake an unreadable authoritative descriptor for a missing one. */
-export async function fetchRepoFileStrict(repo: string, path: string, token: string): Promise<string | null> {
+export async function fetchRepoFileStrict(repo: string, path: string, token: string, opts: { signal?: AbortSignal } = {}): Promise<string | null> {
   const apiPath = `repos/${repo}/contents/${path}`;
   if (await useGh()) {
     try {
-      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"], { site: "github.fetch-repo-file-strict" });
+      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"], { site: "github.fetch-repo-file-strict", ...(opts.signal ? { signal: opts.signal } : {}) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isNotFoundMessage(msg)) return null;
@@ -3314,6 +3325,7 @@ export async function fetchRepoFileStrict(repo: string, path: string, token: str
   if (!token) throw new Error(`fetchRepoFileStrict ${repo}:${path}: no usable GitHub transport`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.fetch-repo-file-strict",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   if (r.status === 404) return null;
   if (!r.ok) {
@@ -3530,7 +3542,7 @@ function isEpicBranch(branch: string): boolean {
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
  * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
  * `object.sha`) — only an explicit 404 proves absence. */
-async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number): Promise<string | null> {
+async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
   // raw name would, in the direct `fetch` URL, let a `#` start a fragment (and `?` a query) — the
@@ -3541,7 +3553,7 @@ async function branchHeadSha(repo: string, branch: string, token: string, timeou
   if (await useGh()) {
     try {
       // A bounded caller's `timeoutMs` kills a hung gh child; a kill is a non-404 failure → throws.
-      const out = await runGh(["api", apiPath], { site: "github.branch-head-sha", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+      const out = await runGh(["api", apiPath], { site: "github.branch-head-sha", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { object?: { sha?: string } };
       return requireRefSha(j, apiPath);
@@ -3555,7 +3567,7 @@ async function branchHeadSha(repo: string, branch: string, token: string, timeou
   if (!token) throw new Error(`no GitHub transport available to read ${apiPath}`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.branch-head-sha",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+    ...fetchSignal(timeoutMs ?? 0, signal),
   });
   if (r.status === 404) return null;
   if (!r.ok) throw await githubHttpErrorFrom(r);

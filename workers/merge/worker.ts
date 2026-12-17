@@ -174,7 +174,7 @@ export function makeHandler(deps: {
   lockIoBudgetMs?: number;
   /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
-  loadProtocol?: (repo: string, token: string) => Promise<MergeProtocol | null>;
+  loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -194,7 +194,7 @@ export function makeHandler(deps: {
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const lockIoMs = deps.lockIoBudgetMs ?? LOCK_IO_BUDGET_MS;
-  const loadProtocol = deps.loadProtocol ?? ((r: string, t: string) => loadMergeProtocolChecked(r, t));
+  const loadProtocol = deps.loadProtocol ?? ((r: string, t: string, signal?: AbortSignal) => loadMergeProtocolChecked(r, t, undefined, signal ? { signal } : {}));
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -557,7 +557,7 @@ export function makeHandler(deps: {
     }
     // Load the repo protocol for every worker invocation. A retry after fix-ci/rebase is a fresh
     // landing attempt, so land-method decisions must not be latched across earlier heads.
-    const protocol = await boundedRead(() => loadProtocol(repo, token), lockIoMs);
+    const protocol = await boundedRead((signal) => loadProtocol(repo, token, signal), lockIoMs);
     if (protocol === null) {
       // A hung/failed protocol read must not hold the lock, nor default a Mergify repo to a native
       // merge (issue #1246): retry via the bounded merge-retry gate.
@@ -579,7 +579,7 @@ export function makeHandler(deps: {
       // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
       // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
       // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
-      const headNow = await boundedRead(() => readHeadSha(repo, prNumber), lockIoMs);
+      const headNow = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), lockIoMs);
       if (priorUnreadable) {
         outcome = "retry";
         detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
@@ -651,7 +651,7 @@ export function makeHandler(deps: {
           priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-        const headAfterLookup = await boundedRead(() => readHeadSha(repo, prNumber), lockIoMs);
+        const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), lockIoMs);
         // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
         // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
         // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
@@ -741,7 +741,7 @@ export function makeHandler(deps: {
           // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
           // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
           const headBeforePost = await boundedRead(
-            () => readHeadSha(repo, prNumber),
+            (signal) => readHeadSha(repo, prNumber, undefined, { signal }),
             Math.min(confirmBoundMs, postPhaseDeadline - clock()),
           ).catch(() => null);
           const holdBeforePost =
@@ -788,7 +788,7 @@ export function makeHandler(deps: {
               beforeRetry: async () => {
                 const hold = await remoteHold();
                 if (hold !== null) return hold;
-                const h = await boundedRead(() => readHeadSha(repo, prNumber), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
+                const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
                 if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
                 return await intentHold();
@@ -1019,10 +1019,16 @@ async function withinDeadline<T>(
 }
 
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */
-async function boundedRead<T>(read: () => Promise<T>, budgetMs: number): Promise<T | null> {
+async function boundedRead<T>(read: (signal: AbortSignal) => Promise<T>, budgetMs: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Like withinDeadline: abort the read on expiry (issue #1246 closer look), so a fail-closed retry
+  // never leaves a hung request or gh child running behind it.
+  const ctl = new AbortController();
   const expired = new Promise<null>((r) => {
-    timer = setTimeout(() => r(null), Math.max(0, budgetMs));
+    timer = setTimeout(() => {
+      ctl.abort();
+      r(null);
+    }, Math.max(0, budgetMs));
   });
-  return await Promise.race([read().catch(() => null), expired]).finally(() => clearTimeout(timer));
+  return await Promise.race([read(ctl.signal).catch(() => null), expired]).finally(() => clearTimeout(timer));
 }
