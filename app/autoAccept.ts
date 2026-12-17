@@ -103,6 +103,13 @@ const DIVERGENCE_RE =
 
 /** Pure: the terms an issue explicitly scopes in — every `nano-scope-in: <term>` line (case-insensitive,
  *  line-start, not quoted). A residual finding mentioning one of them must still escalate. */
+/** Pure: the first sensitive-surface (security) term in `text`, or null. The ONE host-side security
+ *  screen — shared by the residual-findings classifier and the closer-look assessor (#1398), so an
+ *  agent-supplied label can never talk a security concern past it. */
+export function securityTermIn(text: string): string | null {
+  return SECURITY_RE.exec(text)?.[0] ?? null;
+}
+
 export function scopedInTerms(issueTexts: readonly string[]): string[] {
   const out: string[] = [];
   for (const text of issueTexts) {
@@ -138,9 +145,9 @@ export function classifyResidualFindings(input: {
       reason: `round ${round} has not reached the auto-accept threshold of ${input.afterRounds} round(s)`,
     };
   }
-  const sec = SECURITY_RE.exec(input.findings);
+  const sec = securityTermIn(input.findings);
   if (sec) {
-    return { decision: "escalate", category: "security", reason: `findings mention a security concern ("${sec[0]}") — never auto-accepted` };
+    return { decision: "escalate", category: "security", reason: `findings mention a security concern ("${sec}") — never auto-accepted` };
   }
   const div = DIVERGENCE_RE.exec(input.findings);
   if (div) {

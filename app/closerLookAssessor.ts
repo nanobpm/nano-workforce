@@ -18,11 +18,11 @@
 //                 assessor's analysis attached. More than {@link CLOSER_LOOK_SEND_BACK_CAP} send-backs on
 //                 one PR also escalates (churn guard).
 //
-// Every decision is recorded per (PR, head) in `closer_look_assessments` (migration 178), shown by
+// Every decision is recorded per (PR, head) in `closer_look_assessments` (migration 180), shown by
 // `nwf show`. A repo turns the assessor off with `closerLookAssessor: false` in its merge-protocol
 // descriptor, which restores the #1176 human assessment.
 import type { DataLayer } from "@nanobpm/urban";
-import { markerScanSince, withKeyLock } from "./autoAccept.ts";
+import { markerScanSince, securityTermIn, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
 import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
@@ -111,11 +111,26 @@ export type AssessorOutcome =
   | { action: "send-back" }
   | { action: "escalate"; why: "security" | "cap" | "assessor" };
 
+/** Pure: the host-side security screen over the verdict AND every piece of assessor-authored text. The
+ *  agent's `category` is a label it chose, so it can never be the only check: an `accept` labelled
+ *  `correctness` whose reason (or the reviewer's verdict) names a sensitive surface still escalates.
+ *  Reuses the auto-accept classifier's screen ({@link securityTermIn}) — one net, no drift. */
+export function securityConcern(a: Assessment, verdict = ""): string | null {
+  if (isSecurityCategory(a.category)) return a.category;
+  for (const text of [verdict, a.reason, a.instruction, a.followUpTitle, a.followUpBody]) {
+    const term = securityTermIn(text);
+    if (term) return term;
+  }
+  return null;
+}
+
 /** Pure: what the app does with an assessment, given how many send-backs the PR already had. Security
- *  always escalates (even if the agent tried to accept or send back); the cap escalates a send-back
- *  that would exceed {@link CLOSER_LOOK_SEND_BACK_CAP}. */
-export function decideOutcome(a: Assessment, priorSendBacks: number, cap = CLOSER_LOOK_SEND_BACK_CAP): AssessorOutcome {
-  if (isSecurityCategory(a.category)) return { action: "escalate", why: "security" };
+ *  always escalates (even if the agent tried to accept or send back) — judged by the host-side screen
+ *  over the verdict and assessment text, not the agent's label alone; a missing category escalates
+ *  (fail closed); the cap escalates a send-back that would exceed {@link CLOSER_LOOK_SEND_BACK_CAP}. */
+export function decideOutcome(a: Assessment, priorSendBacks: number, cap = CLOSER_LOOK_SEND_BACK_CAP, verdict = ""): AssessorOutcome {
+  if (securityConcern(a, verdict) !== null) return { action: "escalate", why: "security" };
+  if (a.decision !== "escalate" && a.category === "unspecified") return { action: "escalate", why: "assessor" };
   if (a.decision === "escalate") return { action: "escalate", why: "assessor" };
   if (a.decision === "send-back") return priorSendBacks >= cap ? { action: "escalate", why: "cap" } : { action: "send-back" };
   return { action: "accept" };
@@ -177,7 +192,7 @@ export function assessorAcceptComment(args: { prKey: string; head: string; reaso
 export function assessorEscalationReason(args: { repo: string; prNumber: number; head: string; verdict: string; a: Assessment; why: "security" | "cap" | "assessor" }): string {
   const why =
     args.why === "security"
-      ? "The assessor classified the concern as SECURITY, which always needs a human."
+      ? "The concern touches a SECURITY surface (by the assessor's category or the host-side screen of the verdict and analysis), which always needs a human."
       : args.why === "cap"
         ? `The assessor already sent this PR back ${CLOSER_LOOK_SEND_BACK_CAP} time(s) for closer-look verdicts (cap ${CLOSER_LOOK_SEND_BACK_CAP}) — escalating to stop the churn.`
         : "The assessor could not decide this verdict.";
@@ -325,7 +340,7 @@ async function applyAssessmentExclusive(
 ): Promise<AssessorResult> {
   const a = normaliseAssessment(ctx.raw);
   const prior = readAssessment(data, ctx.prKey, ctx.head);
-  const outcome = decideOutcome(a, countSendBacks(data, ctx.prKey, ctx.head));
+  const outcome = decideOutcome(a, countSendBacks(data, ctx.prKey, ctx.head), CLOSER_LOOK_SEND_BACK_CAP, ctx.verdict);
   const none = { convergeBlockReason: "", convergeAckOnly: false, operatorFeedbackBrief: "", followUpUrl: null };
   if (outcome.action === "escalate") {
     const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false };

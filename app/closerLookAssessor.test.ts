@@ -211,3 +211,49 @@ test("accept: overlapping deliveries for one (PR, head) file one follow-up and o
     assertEquals(comments.length, 1);
   });
 });
+
+test("security is screened host-side: a mislabelled category cannot carry a security concern past the veto", () => {
+  const ok = { decision: "accept", category: "correctness", reason: "a trade-off", followUpTitle: "t", followUpBody: "b" };
+  assertEquals(decideOutcome(normaliseAssessment(ok), 0), { action: "accept" });
+  // Each assessor-authored field, and the reviewer's verdict, is screened.
+  for (const field of ["reason", "followUpTitle", "followUpBody"] as const) {
+    const a = normaliseAssessment({ ...ok, [field]: "Unauthenticated users can read other customers' records" });
+    assertEquals(decideOutcome(a, 0), { action: "escalate", why: "security" }, field);
+  }
+  const sendBack = normaliseAssessment({ decision: "send-back", category: "validation", instruction: "stop the token leaking into logs" });
+  assertEquals(decideOutcome(sendBack, 0), { action: "escalate", why: "security" });
+  assertEquals(decideOutcome(normaliseAssessment(ok), 0, CLOSER_LOOK_SEND_BACK_CAP, "The password is written to the log"), { action: "escalate", why: "security" });
+});
+
+test("a missing category fails closed to a human for accept and send-back", () => {
+  assertEquals(decideOutcome(normaliseAssessment({ decision: "accept", reason: "a trade-off" }), 0), { action: "escalate", why: "assessor" });
+  assertEquals(decideOutcome(normaliseAssessment({ decision: "send-back", instruction: "add a test" }), 0), { action: "escalate", why: "assessor" });
+});
+
+test("apply: an accept whose reason names a security surface escalates and files nothing", async () => {
+  await withData(async (data) => {
+    let writes = 0;
+    const gh: AssessorGithub = {
+      createIssue: async () => {
+        writes++;
+        return { number: 1, url: "https://example.com/i/1" };
+      },
+      comment: async () => {
+        writes++;
+      },
+      findIssueByMarker: async () => null,
+      hasCommentWithMarker: async () => false,
+    };
+    const r = await applyAssessment(data, gh, {
+      prKey: PR,
+      repo: "o/r",
+      prNumber: 7,
+      head: HEAD,
+      verdict: VERDICT,
+      raw: { decision: "accept", category: "correctness", reason: "Unauthenticated users can read other customers' records" },
+    });
+    assertEquals(r.assessorDecision, "escalate");
+    assertEquals(r.convergeBlocked, true);
+    assertEquals(writes, 0);
+  });
+});

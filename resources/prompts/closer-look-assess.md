@@ -16,8 +16,12 @@ The job payload (stdin JSON) carries, in `variables`:
 
 Read, read-only, before you decide:
 
-1. The verdict (`assessorVerdict`) and the full review:
-   `gh pr view <prNumber> -R <repo> --json reviews --jq '.reviews[-1].body'`.
+1. The verdict (`assessorVerdict`) and the full review. Read the **latest Copilot
+   review on `assessorHead`**, not simply the last review: a human or another bot may
+   have reviewed since, and their review is not the verdict you are assessing:
+   `gh pr view <prNumber> -R <repo> --json reviews --jq '[.reviews[] | select((.author.login | test("^(copilot-pull-request-reviewer|Copilot)")) and .commit.oid == "<assessorHead>")] | last | .body'`.
+   If that returns nothing (or `null`) or the call fails, you cannot read the verdict:
+   return `escalate` with a reason saying so. Never assess a different review.
 2. The diff at the head: `gh pr diff <prNumber> -R <repo>`.
 3. The PR body: `gh pr view <prNumber> -R <repo> --json title,body`.
 4. The linked issue(s) the PR closes or references, with comments:
@@ -48,7 +52,11 @@ decision. You only return it.
 `closerLookCategory` is a short lowercase word for the kind of concern:
 `security`, `correctness`, `durability`, `concurrency`, `test`, `validation`,
 `performance`, `trade-off`, `pre-existing`, `documentation` or `coverage`. The app
-escalates every `security` category to a human, whatever decision you return.
+escalates every `security` category to a human, whatever decision you return. It
+also screens the verdict and your reason, instruction and follow-up text itself, and
+escalates anything that touches a security surface (credentials, auth, access to
+other users' data, exposure, crypto) whatever category you chose. A missing
+category escalates too.
 After two send-backs on one PR, it also escalates any further send-back to stop
 churn.
 
