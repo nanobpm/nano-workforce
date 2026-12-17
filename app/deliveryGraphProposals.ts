@@ -20,6 +20,7 @@ import type {
   DeliverySideEffect,
 } from "../nano-generated/api-io.d.ts";
 import { publicBaseUrl } from "./blackboard.ts";
+import { serialTx } from "./serialTx.ts";
 
 const now = () => new Date().toISOString();
 
@@ -224,7 +225,7 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
   const at = now();
   const atExpiry = proposalExpiry(at);
   const nextSeq = `(SELECT COALESCE(MAX("stage_seq"), 0) + 1 FROM "delivery_graph_proposals")`;
-  await data.open().tx(async (t) => {
+  await serialTx(data.open(), async (t) => {
     // Single idempotent UPSERT rather than a read-`existing`-then-branch INSERT/UPDATE: reading the row
     // BEFORE the transaction meant two concurrent FIRST stages of the same digest both saw `null` and
     // would both take an INSERT — the second hitting a primary-key conflict that fails the stage and drops

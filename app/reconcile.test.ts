@@ -134,6 +134,22 @@ test("RED→GREEN: an epoch regression orphans dangling inflight rows with prove
   assertEquals(rec.epoch, 2);
 });
 
+test("RED→GREEN: concurrent reconciliations of one regression decide it once (epoch read inside the queued tx)", async () => {
+  const { data, raw } = freshData();
+  await reconcileEngineBackedWork(data, { reachable: true, epoch: 10 }, { now: AT, runId: "run-0" });
+  seedFeatureRun(raw, "o/r#1", "running", "41");
+
+  const [a, b] = await Promise.all([
+    reconcileEngineBackedWork(data, { reachable: true, epoch: 2 }, { now: AT, runId: "run-a" }),
+    reconcileEngineBackedWork(data, { reachable: true, epoch: 2 }, { now: AT, runId: "run-b" }),
+  ]);
+
+  assertEquals([a.reason, b.reason].sort(), ["epoch-regression", "no-op"]);
+  const second = a.reason === "no-op" ? a : b;
+  assertEquals(second.recordedEpoch, 2);
+  assertEquals(second.orphanedCount, 0);
+});
+
 test("terminal history and rows without a process_key are NEVER touched", async () => {
   const { data, raw } = freshData();
   await reconcileEngineBackedWork(data, { reachable: true, epoch: 10 }, { now: AT, runId: "run-0" });

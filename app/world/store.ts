@@ -9,8 +9,10 @@
 // restore path (read the last checkpoint, fence-replay its effect tail) need — nothing derivable is
 // duplicated (AGENTS.md "derivation over duplication": the tree is derived from `remote SHA +
 // effect-tail`, never snapshot into a log).
+
 import type { DataLayer, Table } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "../dbFence.ts";
+import { serialTx } from "../serialTx.ts";
 import type { Effect, EffectKind, Fence } from "./effect-ledger.ts";
 
 /** A persisted push-checkpoint row (`world_checkpoints`). */
@@ -205,7 +207,7 @@ export class WorldStore {
     const effects: readonly Effect[] = input.effects ?? [{ kind: "push", idempotencyKey: commitSha }];
     const applied = input.applied ?? true;
     const now = new Date().toISOString();
-    return this.#data.open().tx(async (t) => {
+    return serialTx(this.#data.open(), async (t) => {
       const checkpoints = t.table<WorldCheckpointRow>("world_checkpoints", "id");
       const effectsTable = t.table<WorldEffectRow>("world_effects", "id");
       const existing = await checkpoints.findOne({ pr_key: prKey, commit_sha: commitSha });
