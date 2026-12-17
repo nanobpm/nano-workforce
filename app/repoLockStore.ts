@@ -210,6 +210,40 @@ async function releaseRetainingParents(data: DataLayer, repo: string, prKey: str
   return res.changed;
 }
 
+/** The OTHER repos (than `homeRepo`) on which a feature run retains a live parent hold for PR run
+ *  `prKey` — a cross-repository feature PR (issue #1364 review): the parent locks the ISSUE's repo while
+ *  its PR lives in another, so a release scoped to the PR's repo alone would leak that hold. */
+async function crossRepoParentRepos(data: DataLayer, homeRepo: string, prKey: string): Promise<string[]> {
+  const rows = await data.open().query<{ repo: string }>(
+    `SELECT DISTINCT "repo" FROM "repo_locks" WHERE "state" IN ('held','queued','${PARKED}') AND "run_key" != ?
+       AND "run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?)`,
+    [prKey, prKey],
+  );
+  const home = normaliseRepo(homeRepo).toLowerCase();
+  const out = new Set<string>();
+  for (const { repo } of rows) {
+    const r = normaliseRepo(repo);
+    if (r.toLowerCase() !== home) out.add(r);
+  }
+  return [...out];
+}
+
+/** Release the parent holds retained for PR run `prKey` on every repo OTHER than `homeRepo`, each under
+ *  ITS repo's mutex (taken one at a time, never nested, so no lock-order deadlock), and grant whoever is
+ *  next there. Same `force` semantics as {@link releaseRetainingParents}. Returns the rows released. */
+async function releaseCrossRepoParents(data: DataLayer, engine: EngineClient | null, homeRepo: string, prKey: string, force: boolean): Promise<number> {
+  if (!parsePr(prKey)) return 0;
+  let n = 0;
+  for (const repo of await crossRepoParentRepos(data, homeRepo, prKey)) {
+    n += await withKeyLock(lockKey(repo), async () => {
+      const released = await releaseRetainingParents(data, repo, prKey, force);
+      if (released > 0) await regrant(data, engine, repo, new Date().toISOString());
+      return released;
+    });
+  }
+  return n;
+}
+
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
  *  {@link ADMITTED}). Idempotent and non-destructive: an existing row (a prior incarnation's hold or
  *  tombstone) is left alone — the new incarnation's fenced acquire takes it over. */
@@ -317,7 +351,7 @@ export async function releaseRepoLock(
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
-  return withKeyLock(lockKey(input.repo), async () => {
+  const home = await withKeyLock(lockKey(input.repo), async () => {
     // PR-owner fence, UNDER the mutex (issue #1316 review): a PR run's lock follows the RUN, so once a
     // successor instance owns the PR its (possibly not yet adopted) hold must survive the predecessor's
     // cancel — a check made before the mutex can be overtaken by the successor's publish.
@@ -339,8 +373,13 @@ export async function releaseRepoLock(
     );
     const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);
     const granted = await regrant(data, engine, input.repo, ts);
-    return { released: res.changed + parents > 0, granted };
+    return { released: res.changed + parents > 0, granted, proceed: true };
   });
+  if (!("proceed" in home)) return home;
+  // A cross-repository feature PR's parent hold lives on the issue's repo (issue #1364 review): free it
+  // under that repo's own mutex once this one is dropped. Gated on the PR having settled, as above.
+  const cross = await releaseCrossRepoParents(data, engine, input.repo, input.runKey, false);
+  return { released: home.released || cross > 0, granted: home.granted };
 }
 
 /**
@@ -394,6 +433,10 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
       return own.changed + parents;
     });
     released += n;
+    // Cross-repository parent cover (issue #1364 review), under each repo's own mutex. Forced like the
+    // home-repo release, but only while this process still owns the PR run.
+    const cur = await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]);
+    if (String(cur[0]?.process_key ?? "") === processKey) released += await releaseCrossRepoParents(data, engine, r, prKey, true);
   }
   return released;
 }
@@ -512,6 +555,9 @@ export const HOLD_PARKING_STAGES: ReadonlySet<string> = new Set(["waiting_deps",
 export interface ParkExpectation {
   status: string;
   processKey: string | number | null;
+  /** Move the PR to this stage in the SAME critical section as the park (issue #1364 review), so no
+   *  merge-work claim can slip between parking and the stage write and re-take the hold. */
+  moveTo?: string;
 }
 
 /** Outcome of {@link parkPrRunSharedHold}: `parked` — a shared hold was set aside; `kept` — nothing to
@@ -539,6 +585,14 @@ export async function parkPrRunSharedHold(
     const cur = (await db.query<{ status: string; process_key: string | number | null }>(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
     const ownerOf = (k: string | number | null | undefined): string => (k == null ? "" : String(k));
     if (!cur || cur.status !== expect.status || ownerOf(cur.process_key) !== ownerOf(expect.processKey)) return "stale";
+    if (expect.moveTo !== undefined) {
+      await db.exec(`UPDATE "pull_requests" SET "status" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "status" = ?`, [
+        expect.moveTo,
+        now ?? new Date().toISOString(),
+        prKey,
+        expect.status,
+      ]);
+    }
     const res = await db.exec(
       `UPDATE "repo_locks" SET "state" = '${PARKED}', "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
       [repo, prKey, prKey],
@@ -575,6 +629,35 @@ export async function claimMergeWorkLock(data: DataLayer, engine: EngineClient |
     const cur = (await data.open().query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
     if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
     return reacquireUnderMutex(data, engine, repo, prKey, now ?? new Date().toISOString());
+  });
+}
+
+/** Commit merge-loop remediation work (`pr.merge-stall-probe` — issue #1364 review) once the probe has
+ *  a work verdict (merge / CI-fix / rebase). Under the repo mutex it re-checks the stage (no
+ *  hold-parking stage), the merge lane (`laneHeld`, for a merge verdict — a lane wait must not be
+ *  bypassed), and the lock (still all held), then RECORDS the claim by moving `waiting_merge` →
+ *  `merging` — exactly what the poller's own `merge-ready` dispatch does. The poller's parking pass is
+ *  fenced on `waiting_merge`, so it can never park a hold under in-flight work; the arm re-arms
+ *  (`pr.arm-merge`) back to `waiting_merge` when the work is done. False → no work, keep waiting. */
+export async function commitMergeWork(
+  data: DataLayer,
+  engine: EngineClient | null,
+  prKey: string,
+  laneHeld?: () => Promise<boolean>,
+  now?: string,
+): Promise<boolean> {
+  const pr = parsePr(prKey);
+  if (!pr) return true;
+  const repo = normaliseRepo(pr.repo);
+  return withKeyLock(lockKey(repo), async () => {
+    const ts = now ?? new Date().toISOString();
+    const db = data.open();
+    const cur = (await db.query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
+    if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
+    if (laneHeld && (await laneHeld())) return false;
+    if (!(await reacquireUnderMutex(data, engine, repo, prKey, ts))) return false;
+    await db.exec(`UPDATE "pull_requests" SET "status" = 'merging', "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'waiting_merge'`, [ts, prKey]);
+    return true;
   });
 }
 

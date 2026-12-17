@@ -3854,8 +3854,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           // issue #1316 review). Park it like `waiting_deps`; the lock gate above takes it back before
           // any merge work resumes.
           // Fenced on the stage + owner this pass read: a successor owner or a stage change since is left alone.
-          if ((await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_merge", processKey: pr.process_key })) === "stale") continue;
-          await prs(data).update(prKey, { status: "waiting_lane", updated_at: now() });
+          // The stage write happens in the park's own critical section (`moveTo`), so a merge-work claim
+          // can't re-take the hold between the two (issue #1364 review).
+          if ((await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_merge", processKey: pr.process_key, moveTo: "waiting_lane" })) === "stale") continue;
           await mirrorTaskStatusForPr(data, prKey, "waiting-for-lane");
           console.log(`[poller] merge lane held by ${lane.laneHeadOf ?? "unknown"} -> ${prKey}`);
           continue;

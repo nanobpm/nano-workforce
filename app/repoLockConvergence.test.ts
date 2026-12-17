@@ -12,6 +12,7 @@ import {
   acquireRepoLock,
   coveringRunFor,
   claimMergeWorkLock,
+  commitMergeWork,
   parkPrRunSharedHold,
   reacquireParkedPrRunLock,
   lockRunKeyOf,
@@ -511,4 +512,67 @@ test("review #10: merge-stall remediation cannot claim the lock while the PR is 
     assertEquals(await claimMergeWorkLock(full, engine, "o/r#1"), true);
     assertEquals(lockRow(raw, "o/r#1")?.state, "held");
   }
+});
+
+test("review #11: a cross-repository feature PR frees its parent's hold on the ISSUE repo at merge, release and cancel", async () => {
+  const { raw, app, data, engine, published } = world();
+  const ISSUE = "i/x";
+  const xfeature = (key: string, pk: string, prKey: string) =>
+    raw
+      .prepare(
+        `INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at)
+         VALUES (?, ?, 1, 'u', 'main', 'running', ?, ?, 't', 't')`,
+      )
+      .run(key, ISSUE, pk, prKey);
+  // Merge (terminal release of the PR run on its own repo).
+  xfeature("i/x#1", "f1", "o/r#50");
+  assertEquals((await acquire(job({ featureKey: "i/x#1", repo: ISSUE, lockMode: "exclusive" }, "f1"), app)).lockGranted, true);
+  pr(raw, "o/r#50", "converging", "c1");
+  await release(job({ featureKey: "i/x#1", repo: ISSUE }, "f1"), app);
+  assertEquals(lockRow(raw, "i/x#1")?.state, "held", "retained while the cross-repo PR is live");
+  feature(raw, "i/x#9", "running", "f9");
+  raw.exec(`UPDATE feature_runs SET repo = '${ISSUE}' WHERE feature_key = 'i/x#9'`);
+  assertEquals((await acquireRepoLock(data, engine, { repo: ISSUE, runKey: "i/x#9", mode: "shared", processKey: "f9" })).granted, false);
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
+  await releasePrRunLock(data, engine, "o/r#50");
+  assertEquals(lockRow(raw, "i/x#1")?.state, "released", "the issue-repo parent hold is freed");
+  assertEquals(published.includes("i/x#9"), true, "and the issue repo's waiter is granted");
+
+  await releaseRepoLock(data, engine, { repo: ISSUE, runKey: "i/x#9" });
+  // Cancel of the PR run's instance.
+  xfeature("i/x#2", "f2", "o/r#60");
+  await acquire(job({ featureKey: "i/x#2", repo: ISSUE, lockMode: "exclusive" }, "f2"), app);
+  pr(raw, "o/r#60", "converging", "c6");
+  await release(job({ featureKey: "i/x#2", repo: ISSUE }, "f2"), app);
+  assertEquals(lockRow(raw, "i/x#2")?.state, "held");
+  const { releaseRepoLocksConfirmed } = await import("./repoLockStore.ts");
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "c6")).confirmed, true, "cancel confirms");
+  assertEquals(lockRow(raw, "i/x#2")?.state, "released");
+});
+
+test("review #11: committed merge work records its claim, so lane parking can't strip the hold from in-flight remediation", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_merge", "mA");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+  assertEquals(await commitMergeWork(full, engine, "o/r#1"), true, "CI-fix / rebase claim");
+  const status = () => (raw.prepare(`SELECT status FROM pull_requests WHERE pr_key = 'o/r#1'`).get() as { status: string }).status;
+  assertEquals(status(), "merging", "the claim is recorded as the merging stage");
+  // The poller's delayed lane park (read waiting_merge before the claim) is now stale.
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_merge", processKey: "mA", moveTo: "waiting_lane" }), "stale");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  assertEquals(status(), "merging");
+});
+
+test("review #11: lane parking moves the stage atomically; a merge claim then refuses, and a held lane refuses a merge", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_merge", "mA");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_merge", processKey: "mA", moveTo: "waiting_lane" }), "parked");
+  assertEquals((raw.prepare(`SELECT status FROM pull_requests WHERE pr_key = 'o/r#1'`).get() as { status: string }).status, "waiting_lane");
+  assertEquals(await commitMergeWork(full, engine, "o/r#1"), false, "no work while lane-parked");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "parked");
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_merge' WHERE pr_key = 'o/r#1'`);
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", async () => true), false, "a held lane refuses a merge claim");
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", async () => false), true);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
 });

@@ -232,3 +232,50 @@ test("merge-stall-probe: a PR whose parked repo-lock hold is not yet back waits 
   assertEquals(waiting.updatePending, true, "re-polls past the stall cap while waiting on the lock");
   assertEquals(((await probe(true)(job, app)) as Record<string, unknown>).mergeState, "blocked");
 });
+
+test("merge-stall-probe: a repo-lock wait does not spend the stall budget; a head change still resets it (#1364 review)", async () => {
+  const blocked = state({ failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  const probe = makeHandler({
+    readState: () => Promise.resolve(blocked),
+    readProtocol: () => Promise.resolve(MERGIFY),
+    isUpdatePending: () => false,
+    now: () => 0,
+    reacquireLock: async () => false,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: app double
+  const app: any = { log: noopLog(), data: {}, engine: null };
+  const vars = { prKey: "o/r#1", repo: "o/r", prNumber: 1, mergeStallRounds: 2, stallHead: blocked.headRefOid };
+  // biome-ignore lint/suspicious/noExplicitAny: job double
+  const same = (await probe({ variables: vars } as any, app)) as Record<string, unknown>;
+  assertEquals(same.mergeState, "waiting");
+  assertEquals(same.stallRoundsNext, 2, "a lock wait carries the round count unchanged");
+  // biome-ignore lint/suspicious/noExplicitAny: job double
+  const moved = (await probe({ variables: { ...vars, stallHead: "old-head" } } as any, app)) as Record<string, unknown>;
+  assertEquals(moved.stallRoundsNext, 0, "a head change still resets the budget");
+});
+
+test("merge-stall-probe: a work verdict whose claim is refused (lane / lock) waits without spending the budget (#1364 review)", async () => {
+  const blocked = state({ failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  const seen: string[] = [];
+  const probe = (ok: boolean) =>
+    makeHandler({
+      readState: () => Promise.resolve(blocked),
+      readProtocol: () => Promise.resolve(MERGIFY),
+      isUpdatePending: () => false,
+      now: () => 0,
+      reacquireLock: async () => true,
+      commitWork: async (_d, _e, _k, verdict) => {
+        seen.push(verdict);
+        return ok;
+      },
+    });
+  // biome-ignore lint/suspicious/noExplicitAny: app double
+  const app: any = { log: noopLog(), data: {}, engine: null };
+  // biome-ignore lint/suspicious/noExplicitAny: job double
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, mergeStallRounds: 1, stallHead: blocked.headRefOid } };
+  const refused = (await probe(false)(job, app)) as Record<string, unknown>;
+  assertEquals(refused.mergeState, "waiting");
+  assertEquals(refused.stallRoundsNext, 1);
+  assertEquals(((await probe(true)(job, app)) as Record<string, unknown>).mergeState, "blocked");
+  assertEquals(seen, ["blocked", "blocked"]);
+});
