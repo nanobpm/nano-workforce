@@ -1,3 +1,9 @@
+## [0.263.0](https://github.com/nanobpm/nano-workforce/compare/v0.262.0...v0.263.0) (2026-12-17)
+
+### Features
+
+* **agent:** serve a c8ctl-extension bootstrap + generic driver skill ([#1322](https://github.com/nanobpm/nano-workforce/issues/1322)) ([7b2cb12](https://github.com/nanobpm/nano-workforce/commit/7b2cb1227f8397b51dec8e1c5466d698aac87cc1)), closes [#1310](https://github.com/nanobpm/nano-workforce/issues/1310)
+
 ## [0.262.0](https://github.com/nanobpm/nano-workforce/compare/v0.261.0...v0.262.0) (2026-12-17)
 
 ### Features
