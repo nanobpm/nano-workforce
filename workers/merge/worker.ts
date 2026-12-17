@@ -59,7 +59,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
-import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
+import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
@@ -133,6 +133,13 @@ const BLOCK_NO_HEAD_CURRENT_REVIEW =
 /** Real-time budget for each operator-hold GitHub read (draft state / draft-hold timeline). */
 export const HOLD_READ_BUDGET_MS = 30_000;
 
+/** Transport deadline for every GitHub/Mergify call made INSIDE the land-time dependency lock
+ * (issue #1246). Overlap enrollment waits for that lock while holding the repo-wide overlap lock, so
+ * an unbounded call here would stall every later enrollment in the repo. Writes (merge, enqueue
+ * comment) are cancelled at this deadline and reconciled (uncertain → write-ahead entry kept); reads
+ * that overrun fail closed (re-park / retry). */
+export const LOCK_IO_BUDGET_MS = 60_000;
+
 export function makeHandler(deps: {
   readReview: MergeReviewReader;
   readHeadSha: HeadReader;
@@ -153,6 +160,10 @@ export function makeHandler(deps: {
   };
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
+  /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
+  lockIoBudgetMs?: number;
+  /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocol}. */
+  loadProtocol?: (repo: string, token: string) => Promise<MergeProtocol>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -171,6 +182,8 @@ export function makeHandler(deps: {
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
+  const lockIoMs = deps.lockIoBudgetMs ?? LOCK_IO_BUDGET_MS;
+  const loadProtocol = deps.loadProtocol ?? loadMergeProtocol;
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -517,7 +530,15 @@ export function makeHandler(deps: {
   // and the merge decision. A pending dependency parks the PR back at `wait-deps` (bounded by its
   // escalating timer), never lands it.
   return await withDependencyLock(prKey, async (): Promise<Out> => {
-    const pendingDep = await firstPendingDependency(app.data, prKey, token);
+    // Every GitHub call in this lock section is deadline-bounded (issue #1246). A dependency check
+    // that cannot finish in time fails CLOSED: re-park at wait-deps, never land past an unknown edge.
+    const depCheck = await withinDeadline(() => firstPendingDependency(app.data, prKey, token), lockIoMs);
+    if (!depCheck.done) {
+      await app.data.table("pull_requests", "pr_key").update(prKey, { status: "waiting_deps", updated_at: now });
+      app.log("warn", `merge: ${prKey} dependency check exceeded ${lockIoMs} ms — re-parking at wait-deps`, { prKey });
+      return { mergeStatus: "deps-pending" };
+    }
+    const pendingDep = depCheck.value;
     if (pendingDep !== null) {
       await app.data.table("pull_requests", "pr_key").update(prKey, { status: "waiting_deps", updated_at: now });
       app.log("info", `merge: ${prKey} still waits on ${pendingDep} — re-parking at wait-deps`, { prKey, pendingDep });
@@ -525,8 +546,15 @@ export function makeHandler(deps: {
     }
     // Load the repo protocol for every worker invocation. A retry after fix-ci/rebase is a fresh
     // landing attempt, so land-method decisions must not be latched across earlier heads.
-    const protocol = await loadMergeProtocol(repo, token).catch(() => null);
-    const method = protocol?.land.method ?? "gh-merge";
+    const protocol = await boundedRead(() => loadProtocol(repo, token), lockIoMs);
+    if (protocol === null) {
+      // A hung/failed protocol read must not hold the lock, nor default a Mergify repo to a native
+      // merge (issue #1246): retry via the bounded merge-retry gate.
+      const detail = `could not read the repo merge protocol within ${lockIoMs} ms; retrying`;
+      await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "protocol", detail, at: now });
+      return { mergeStatus: "retry", mergeCooldown: false };
+    }
+    const method = protocol.land.method;
 
     let outcome: "merged" | "queued" | "blocked" | "retry";
     let cooldown = false;
@@ -540,7 +568,7 @@ export function makeHandler(deps: {
       // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
       // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
       // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
-      const headNow = await readHeadSha(repo, prNumber).catch(() => null);
+      const headNow = await boundedRead(() => readHeadSha(repo, prNumber), lockIoMs);
       if (priorUnreadable) {
         outcome = "retry";
         detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
@@ -612,7 +640,7 @@ export function makeHandler(deps: {
           priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-        const headAfterLookup = await readHeadSha(repo, prNumber).catch(() => null);
+        const headAfterLookup = await boundedRead(() => readHeadSha(repo, prNumber), lockIoMs);
         // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
         // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
         // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
@@ -731,7 +759,7 @@ export function makeHandler(deps: {
             // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
             // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
             const postOutcome = await postEnqueueCommentWithRetry({
-              post: () => enqueueViaComment(repo, prNumber, token, comment),
+              post: () => enqueueViaComment(repo, prNumber, token, comment, lockIoMs),
               // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
               // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
               findPosted: async () =>
@@ -749,7 +777,7 @@ export function makeHandler(deps: {
               beforeRetry: async () => {
                 const hold = await remoteHold();
                 if (hold !== null) return hold;
-                const h = await readHeadSha(repo, prNumber).catch(() => null);
+                const h = await boundedRead(() => readHeadSha(repo, prNumber), lockIoMs);
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
                 if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
                 return await intentHold();
@@ -878,7 +906,16 @@ export function makeHandler(deps: {
           res = { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false };
         } else {
           attempted = true;
-          res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+          // Cancellable deadline (issue #1246) — the transport is killed/aborted at `lockIoMs`; the race
+          // is a backstop for a non-cancellable stall. Either way the answer is UNCERTAIN, so the
+          // write-ahead reservation is kept outstanding and overlap barriers hold until reconciled.
+          const bounded = await withinDeadline(
+            () => mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead, timeoutMs: lockIoMs }),
+            lockIoMs + 5_000,
+          );
+          res = bounded.done
+            ? bounded.value
+            : { outcome: "blocked" as const, detail: `merge request did not complete within ${lockIoMs} ms (outcome uncertain)`, uncertain: true };
         }
       } finally {
         if (reservationId !== null) {
@@ -950,6 +987,16 @@ const handler = makeHandler({
   },
 });
 export default handler;
+
+/** Race `run` against a real-time deadline, propagating its errors: `{done:false}` when it overran
+ * (the caller fails closed / treats the outcome as uncertain), never a hang (issue #1246). */
+async function withinDeadline<T>(run: () => Promise<T>, budgetMs: number): Promise<{ done: true; value: T } | { done: false }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<{ done: false }>((r) => {
+    timer = setTimeout(() => r({ done: false }), Math.max(0, budgetMs));
+  });
+  return await Promise.race([run().then((value) => ({ done: true as const, value })), expired]).finally(() => clearTimeout(timer));
+}
 
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */
 async function boundedRead<T>(read: () => Promise<T>, budgetMs: number): Promise<T | null> {

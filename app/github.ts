@@ -107,14 +107,16 @@ export function ghGraphqlCost(args: readonly string[], stdout: string): number |
 }
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
-async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
+  const timeoutMs = opts.timeoutMs ?? 0;
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
-      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")) });
+      const timedOut = !!err && "killed" in err && err.killed === true && timeoutMs > 0;
+      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")), timedOut });
     });
   });
 }
@@ -3050,6 +3052,11 @@ export interface MergeOptions {
    * the PR head moved since — gh `--match-head-commit`, REST `sha` — so a later, unreviewed head
    * can never be landed by a check-then-merge race. The refusal surfaces as a transient `retry`. */
   expectedHeadSha?: string;
+  /** Transport deadline (issue #1246): the gh child is killed / the REST request aborted past it.
+   * The merge worker calls this inside its dependency lock, so a hung call must never hold that lock.
+   * An expired call answers an UNCERTAIN `blocked` (GitHub may have accepted it), so the caller
+   * keeps its write-ahead reservation outstanding until the outcome is reconciled. Absent = unbounded. */
+  timeoutMs?: number;
 }
 export interface MergeResult {
   outcome: "merged" | "queued" | "blocked" | "retry";
@@ -3176,7 +3183,7 @@ async function mergePrUnfenced(
     if (opts.admin) args.push("--admin");
     if (opts.expectedHeadSha) args.push("--match-head-commit", opts.expectedHeadSha);
     try {
-      const out = await runGh(args, { site: "github.merge-pr" });
+      const out = await runGh(args, { site: "github.merge-pr", ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }) });
       // gh prints "… will be added to the merge queue" when the branch requires one.
       if (/merge queue/i.test(out)) return { outcome: "queued", detail: out.trim() };
       // A zero exit is NOT proof the PR landed (issue #1221): gh exits 0 when it enables auto-merge or
@@ -3195,8 +3202,11 @@ async function mergePrUnfenced(
     }
   }
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, { site: "github.merge-pr",
+  let r: Response;
+  try {
+  r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, { site: "github.merge-pr",
     method: "PUT",
+    ...(opts.timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(opts.timeoutMs) }),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -3206,6 +3216,12 @@ async function mergePrUnfenced(
       opts.expectedHeadSha ? { merge_method: opts.method, sha: opts.expectedHeadSha } : { merge_method: opts.method },
     ),
   });
+  } catch (err) {
+    // An aborted (deadline) or failed transport is NOT a confirmed refusal: the PUT may have been
+    // applied before the error, so the answer is uncertain (issue #1246).
+    if (opts.timeoutMs === undefined) throw err;
+    return { outcome: "blocked", detail: `merge request did not complete within ${opts.timeoutMs} ms: ${err instanceof Error ? err.message : String(err)}`, uncertain: true };
+  }
   if (r.ok) {
     // A 2xx from the REST merge endpoint does not guarantee the PR has *landed*: the body's
     // `merged` flag is authoritative, and a merge-queue-required branch is enrolled (not merged)
@@ -3400,8 +3416,9 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
+  timeoutMs?: number,
 ): Promise<EnqueuePostAttempt> {
-  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment));
+  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment, timeoutMs));
 }
 
 async function enqueueViaCommentUnfenced(
@@ -3409,15 +3426,18 @@ async function enqueueViaCommentUnfenced(
   number: number | string,
   token: string,
   comment: string,
+  timeoutMs?: number,
 ): Promise<EnqueuePostAttempt> {
-  // Returns the posted comment's id (null when the transport answered without a readable one), or
+  // `timeoutMs` (issue #1246) bounds the post: the gh child is killed / the request aborted, so a
+  // caller inside a lock section is never held by a hung post (the outcome is reconciled from the
+  // posted comments, never assumed). Returns the posted comment's id (null when the transport answered without a readable one), or
   // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
   // it). The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
     // `-i` makes gh print the HTTP status line + headers (on failure too), so a secondary-limit
     // `Retry-After` reaches the classifier instead of being lost with stdout (review #1240).
-    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`], { site: "github.enqueue-via-comment" });
+    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`], { site: "github.enqueue-via-comment", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     if (r.ok) {
       const parsed = parseGhIncludeOutput(r.stdout);
       let id = Number.NaN;
@@ -3429,6 +3449,8 @@ async function enqueueViaCommentUnfenced(
       }
       return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
     }
+    // A killed (deadline) post is transient + uncertain: the caller reconciles it from the comments.
+    if (r.timedOut) return { ok: false, error: new GithubReadError(`comment post exceeded ${timeoutMs} ms`, { timedOut: true }) };
     return { ok: false, error: ghIncludeError(r.stdout, r.stderr) };
   }
   if (!token) return { ok: false, error: new GithubReadError("no GitHub transport available (configure gh or GITHUB_TOKEN)") };
@@ -3436,6 +3458,7 @@ async function enqueueViaCommentUnfenced(
   try {
     r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, { site: "github.enqueue-via-comment",
     method: "POST",
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",

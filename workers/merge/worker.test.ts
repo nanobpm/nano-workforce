@@ -1689,3 +1689,59 @@ test("pr.merge #1140: a refusal after the write-ahead reservation releases the r
     assertEquals(stores.merges.some((r) => r.outcome === "enqueue-abandoned" && String(r.detail).startsWith("native merge attempt released")), true);
   });
 });
+
+// Issue #1246: every GitHub/Mergify call inside the land-time dependency lock carries a transport
+// deadline, so a hung call can never hold the lock (overlap enrollment waits on it while holding the
+// repo-wide overlap lock). An expired merge is UNCERTAIN: its write-ahead reservation stays outstanding.
+test("pr.merge #1246: a hung native merge PUT is aborted at the lock-section deadline and its reservation kept", async () => {
+  let aborted = false;
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    async () => {
+      const routed = globalThis.fetch;
+      globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+        if (/\/pulls\/\d+\/merge$/.test(String(input))) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("aborted"));
+            });
+          });
+        }
+        return routed(input, init);
+      }) as typeof fetch;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        lockIoBudgetMs: 50,
+      });
+      const { app, stores } = fakeApp();
+      const out = (await h({ variables: { prKey: "acme/widgets#46", repo: "acme/widgets", prNumber: 46 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(aborted, true);
+      const reservation = stores.merges.find((r) => r.outcome === "enqueue-posted");
+      assertEquals(String(reservation?.detail ?? "").startsWith("native merge kept"), true);
+      // The lock is free again: a peer acquires it immediately.
+      assertEquals(await withDependencyLock("acme/widgets#46", async () => "free"), "free");
+    },
+  );
+});
+
+test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead of holding the lock", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    async (calls) => {
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        lockIoBudgetMs: 50,
+        loadProtocol: () => new Promise(() => {}),
+      });
+      const { app } = fakeApp();
+      const out = (await h({ variables: { prKey: "acme/widgets#47", repo: "acme/widgets", prNumber: 47 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "retry");
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(await withDependencyLock("acme/widgets#47", async () => "free"), "free");
+    },
+  );
+});
