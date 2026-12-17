@@ -40,6 +40,16 @@ interface RepoLockRow {
   process_key: string | null;
 }
 
+/** The ONE lock run key of a lock.acquire/lock.release job (issue #1317): a feature run locks on its
+ *  `featureKey`; a plan-fanout run on `plan:<planKey>` — prefixed so an epic's plan can never share a
+ *  `repo_locks` row (or a `lock-granted` correlation) with a feature run of the same issue key. The
+ *  plan-fanout.bpmn `Message_lockGranted` correlation (`="plan:" + planKey`) mirrors this. */
+export function lockRunKeyOf(vars: { featureKey?: string | null; planKey?: string | null }): string | null {
+  if (vars.featureKey) return vars.featureKey;
+  if (vars.planKey) return `plan:${vars.planKey}`;
+  return null;
+}
+
 /** Normalise a caller-supplied mode: only the literal `exclusive` is exclusive; anything else is shared. */
 export function lockModeOf(raw: unknown): LockMode {
   return raw === "exclusive" ? "exclusive" : "shared";

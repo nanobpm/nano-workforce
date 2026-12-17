@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -280,4 +280,19 @@ test("issue #1338: the repository-history scan runs before the repo mutex, never
   await acquire;
   await release;
   assertEquals(scans.length, 4);
+});
+
+test("lockRunKeyOf: featureKey verbatim, planKey prefixed plan:, neither → null (issue #1317)", () => {
+  assertEquals(lockRunKeyOf({ featureKey: "o/r#1" }), "o/r#1");
+  assertEquals(lockRunKeyOf({ planKey: "o/r#1" }), "plan:o/r#1");
+  assertEquals(lockRunKeyOf({ featureKey: null, planKey: null }), null);
+});
+
+test("nwf cancel of a plan-fanout instance frees its bound plan lock (issue #1317)", async () => {
+  const { data, raw, engine } = world();
+  const runKey = lockRunKeyOf({ planKey: "o/r#9" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "plan-p" })).granted, true);
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "plan-p"), 1);
+  assertEquals(await liveRepoLocksForProcess(data, "plan-p"), 0);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(runKey) as { state: string }).state, "released");
 });
