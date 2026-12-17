@@ -257,3 +257,10 @@ test("apply: an accept whose reason names a security surface escalates and files
     assertEquals(writes, 0);
   });
 });
+
+test("decideOutcome: a security-category variant (e.g. `auth`) on an accept escalates via the term screen", () => {
+  for (const category of ["auth", "oauth-token", "csrf"]) {
+    const a = normaliseAssessment({ decision: "accept", category, reason: "looks fine" });
+    assertEquals(decideOutcome(a, 0).action, "escalate", category);
+  }
+});

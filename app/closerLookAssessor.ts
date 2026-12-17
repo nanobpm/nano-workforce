@@ -117,7 +117,7 @@ export type AssessorOutcome =
  *  Reuses the auto-accept classifier's screen ({@link securityTermIn}) — one net, no drift. */
 export function securityConcern(a: Assessment, verdict = ""): string | null {
   if (isSecurityCategory(a.category)) return a.category;
-  for (const text of [verdict, a.reason, a.instruction, a.followUpTitle, a.followUpBody]) {
+  for (const text of [a.category, verdict, a.reason, a.instruction, a.followUpTitle, a.followUpBody]) {
     const term = securityTermIn(text);
     if (term) return term;
   }
