@@ -71,3 +71,12 @@ test("arm-merge writes no audit row when no review wait is open", async () => {
   await handler({ variables: { prKey: "o/r#1" } } as any, empty.app);
   assertEquals(empty.stores.merges.length, 0);
 });
+
+test("arm-merge with a null prKey fails the job by name and arms nothing (issue #1369)", async () => {
+  const { app, stores } = fakeApp([]);
+  await (await import("node:assert/strict")).rejects(
+    handler({ variables: { prKey: null } } as any, app),
+    /pr\.arm-merge: required variable `prKey` missing/,
+  );
+  assertEquals(stores.pull_requests[0].status, "merging");
+});

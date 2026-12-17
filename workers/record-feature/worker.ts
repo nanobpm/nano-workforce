@@ -1,9 +1,9 @@
 // pr.record-feature — the single-issue `implement` block has finished (issue #172).
 //
 // The `senior:feature` agent reported one of `opened` / `blocked` / `skipped` (resources/prompts/feature.md);
-// anything else — including a missing status, or an `escalated` status that fell through to abandon
+// anything else — e.g. an `escalated` status that fell through to abandon
 // (the human abandoned or the SLA fired) — is treated as `blocked`: we must not assume a PR was
-// opened. This worker:
+// opened. A MISSING status (outside an abandoned escalation) fails the job (issue #1369). This worker:
 //   • resolves the run's terminal status from the agent result,
 //   • records the PR key + outcome on the `feature_runs` row,
 //   • emits `featureStatus` + `prKey` so the `converge?` gateway can decide whether to hand the
@@ -37,6 +37,7 @@ import { compareCommits, createPullRequest, fetchBranchHead, fetchIssueState, gi
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
+import { MissingRequiredVariableError } from "../../app/requiredVariables.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -57,6 +58,14 @@ const isAgentStatus = (s: string): s is AgentStatus => s === "opened" || s === "
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const featureKey = job.variables.featureKey;
   let rawStatus = str(job.variables.status);
+  // Issue #1369: a MISSING status is not a business outcome. Engine var-spill once handed this
+  // worker no `status` and it recorded `blocked` with no reason (20+ false escalations). Fail the job
+  // instead, so it retries and then raises a named incident. The one legitimate status-less arrival
+  // is an abandoned cell escalation (operator Abandon / escalation-SLA auto-abandon after an agent
+  // SLA timeout, where no agent result exists) — that IS a recorded human decision → blocked.
+  if (rawStatus === undefined && str(job.variables.cellResolution) !== "abandon") {
+    throw new MissingRequiredVariableError("pr.record-feature", "status", job.variables.status);
+  }
   let deliveredPr = str(job.variables.pr);
   let reconciled = false;
   // Issue #967: a self-reported `blocked` is reconciled against the remote BEFORE it is persisted

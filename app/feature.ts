@@ -269,7 +269,7 @@ export async function recordFeatureEscalation(
 /** The static last-resort question a `feature-blocked` task renders when the run reported neither a
  *  question nor a summary (issue #1081) — a human-facing task must never render a blank question. */
 export const BLOCKED_NO_REASON_QUESTION =
-  "The implementation agent reported `blocked` without a reason. Inspect the run's transcript and branch, then acknowledge to close the run.";
+  "The implementation agent reported `blocked` without a reason (agent gave no reason). Inspect the run's transcript and branch, then acknowledge to close the run.";
 
 /** The ONE canonical derivation of a `feature-blocked` task's question (issue #1081): the agent's
  *  reported `question` when present, else its `summary`, else a static fallback — never blank. */
