@@ -541,6 +541,15 @@
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RecordFeatureImplementingIn" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:output source="=null" target="status" />
+          <zeebe:output source="=null" target="summary" />
+          <zeebe:output source="=null" target="pr" />
+          <zeebe:output source="=null" target="question" />
+          <zeebe:output source="=null" target="transcriptUrl" />
+          <zeebe:output source="=null" target="cellResolution" />
+          <zeebe:output source="=null" target="prerequisitePr" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toImplement</bpmn:incoming>
       <bpmn:outgoing>f_implementing</bpmn:outgoing>

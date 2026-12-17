@@ -101,7 +101,11 @@ test("an ordinary escalation without a prerequisite PR still reaches a human", a
 // Human decision on PR #1392: a 7-day wait must never hold the repo lock. feature.bpmn passes
 // `parkInCaller`, so the cell hands the park back; the feature run RELEASES its lock, parks on the
 // canonical `prerequisite-wait` process, and re-acquires the lock only once the parent has settled.
-async function bootFeature(parentStates: string[], firstResult: Record<string, unknown> = { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" }) {
+async function bootFeature(
+  parentStates: string[],
+  firstResult: Record<string, unknown> = { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" },
+  resumeResult: Record<string, unknown> = { status: "opened", pr: "o/r#9" },
+) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([model("feature"), model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
@@ -122,11 +126,12 @@ async function bootFeature(parentStates: string[], firstResult: Record<string, u
   await engine.registerWorker("senior:feature", (job) => {
     agentRuns.push({ vars: vars(job), lockHeld: held });
     if (agentRuns.length === 1) return firstResult;
-    return { status: "opened", pr: "o/r#9" };
+    return resumeResult;
   });
   for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.ensure-base-branch", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
   await engine.registerWorker("pr.delivery-precheck", () => ({ deliveryVerdict: "none" }));
-  await engine.registerWorker("pr.record-feature", (job) => ({ featureStatus: vars(job).status === "opened" ? "opened" : "blocked", prKey: null }));
+  const recorded: Record<string, unknown>[] = [];
+  await engine.registerWorker("pr.record-feature", (job) => (recorded.push(vars(job)), { featureStatus: vars(job).status === "opened" ? "opened" : "blocked", prKey: null }));
   await engine.registerWorker("pr.detect-prerequisite", (job) => ({ prerequisitePr: vars(job).blockedOnPr ?? null }));
   await engine.registerWorker("pr.prerequisite-probe", () => {
     const s = parentStates[Math.min(probes.length, parentStates.length - 1)];
@@ -155,7 +160,7 @@ async function bootFeature(parentStates: string[], firstResult: Record<string, u
     },
   });
   await settle();
-  return { engine, agentRuns, probes, lockLog, isHeld: () => held };
+  return { engine, agentRuns, probes, lockLog, recorded, isHeld: () => held };
 }
 
 test("a feature run parked behind its parent PR holds NO repo lock while it waits, and re-acquires it to resume", async () => {
@@ -195,4 +200,20 @@ test("a feature run whose parent closes unmerged escalates once — after re-acq
   assertEquals(open.length, 1, "one escalation for the closed parent");
   assertEquals(agentRuns.length, 1, "the agent is not re-run before the human answers");
   assertEquals(lockLog, ["acquire", "park", "acquire"]);
+});
+
+test("review #1392 r8: a merged-parent resume does not inherit the parked attempt's draft PR/result", async () => {
+  const { agentRuns, recorded } = await bootFeature(
+    ["merged"],
+    { status: "waiting", blockedOnPr: "o/r#7", pr: "o/r#55", summary: "draft parked on o/r#7" },
+    { status: "opened" },
+  );
+  assertEquals(agentRuns.length, 2, "the merged parent re-dispatched the agent");
+  assertEquals(agentRuns[1].vars.pr ?? null, null, "the resumed agent job does not see the stale draft PR");
+  // A resumed `opened` result that omits `pr` is not clean, so it goes to reconciliation instead of
+  // being recorded against the parked attempt's stale draft key.
+  assert(
+    recorded.every((r) => r.pr !== "o/r#55"),
+    "a resumed result that omits pr never reuses the parked attempt's key",
+  );
 });

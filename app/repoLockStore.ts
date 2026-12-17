@@ -421,7 +421,13 @@ export async function acquireRepoLock(
     await db.exec(
       `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'queued',?,NULL,?)
        ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'queued',
-         "requested_at" = excluded."requested_at", "granted_at" = NULL, "process_key" = excluded."process_key"
+         "requested_at" = excluded."requested_at", "granted_at" = NULL,
+         -- The park fence belongs to the incarnation that parked: engine keys can rewind across a
+         -- reset, so a takeover by a DIFFERENT process must not inherit it (it would reject the new
+         -- owner's own parking release). A same-incarnation resume keeps it.
+         "park_fence" = CASE WHEN "repo_locks"."process_key" IS NOT NULL AND excluded."process_key" IS NOT NULL
+           AND "repo_locks"."process_key" != excluded."process_key" THEN NULL ELSE "repo_locks"."park_fence" END,
+         "process_key" = excluded."process_key"
        WHERE "repo_locks"."state" = '${ADMITTED}'
           -- A released row is FINAL for its bound incarnation: a delayed duplicate acquire from the same
           -- process must not revive it (e.g. while that run waits on an operator after lock-release-blocked).

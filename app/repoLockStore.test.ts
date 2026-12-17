@@ -575,3 +575,22 @@ test("review #1392 r7: a delayed duplicate PARK release cannot re-park a resumed
   assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "400" })).released, true);
   assertEquals(stateOf(), "parked");
 });
+
+test("review #1392 r8: a takeover by a NEW incarnation drops the old park fence (engine keys can rewind); a same-incarnation resume keeps it", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  const rowOf = () => raw.prepare(`SELECT state, park_fence FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string; park_fence: string | null };
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "150" })).granted, true);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "200" });
+  // Same-incarnation resume keeps the fence (replay protection).
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "300" })).granted, true);
+  assertEquals(rowOf().park_fence, "200");
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "400" });
+  // A replacement incarnation after an engine reset (lower keys) takes the row over...
+  raw.prepare(`UPDATE feature_runs SET process_key = 'p-2' WHERE feature_key = 'o/r#1'`).run();
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-2", jobKey: "50" })).granted, true);
+  assertEquals(rowOf().park_fence, null);
+  // ...and its own parking release (key 100 < the old fence 400) parks, freeing the lock.
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-2", park: true, jobKey: "100" })).released, true);
+  assertEquals(rowOf().state, "parked");
+});
