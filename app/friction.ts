@@ -1787,8 +1787,44 @@ export interface ReplayResult {
 /** Durable replay of failed filings (issue #1078): re-file every failed sweep's kept findings under
  *  ITS OWN sweep key, so the per-sweep markers reconcile anything the failed attempt already wrote
  *  (issue #1077) — a replay never duplicates an issue or a comment. Run by the lease-holding sweep
- *  after its own filing. Success marks the old sweep `filed`; failure bumps `replay_attempts`. A lost
+ *  in its release step (every outcome, incl. no-op sweeps). Success marks the old sweep `filed`; failure bumps `replay_attempts`. A lost
  *  lease stops the pass immediately (the successor replays instead). */
+/** The sweep's release step (issue #1073/#1078), shared by EVERY outcome — filed, no-op (no new
+ *  signals), failed, analyst SLA: while `holder` still holds the lease, replay earlier failed filings
+ *  (best-effort), then release the lease. Returns whether the lease was released. */
+export async function replayAndRelease(
+  data: DataLayer,
+  holder: string,
+  deps: Omit<ReplayDeps, "leaseHeld">,
+  now: () => Date,
+  onReplay: (r: ReplayResult | { error: string }) => void = () => {},
+): Promise<boolean> {
+  if (holder === "") return false;
+  if (leaseHeldBy(data, holder, now())) {
+    try {
+      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder);
+      if (r.replayed.length + r.failed.length > 0) onReplay(r);
+    } catch (err) {
+      onReplay({ error: String(err) });
+    }
+  }
+  return releaseLease(data, holder, now());
+}
+
+/** Synchronous success bookkeeping for a replay (mirrors {@link recordFiled}); callers fence it. */
+function recordReplayFiled(data: DataLayer, sweepKey: string, res: FileResult, at: string): void {
+  const db = data.source().db;
+  db.run(
+    "UPDATE friction_sweeps SET status = 'filed', error = NULL, replay_attempts = replay_attempts + 1, created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ?",
+    [res.created.join("\n") || null, res.updated.join("\n") || null, res.created.length, res.updated.length, res.skipped, at, sweepKey],
+  );
+  for (const [action, urls] of [["opened", res.created], ["updated", res.updated]] as const) {
+    for (const url of urls) {
+      db.run("INSERT OR IGNORE INTO friction_filings (sweep_key, action, issue_url, created_at) VALUES (?, ?, ?, ?)", [sweepKey, action, url, at]);
+    }
+  }
+}
+
 export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = ""): Promise<ReplayResult> {
   const out: ReplayResult = { replayed: [], failed: [] };
   for (const row of replayableSweeps(data, excludeKey)) {
@@ -1809,19 +1845,22 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
         findings,
         malformed,
       );
-      await recordFiled(data, key, res, now.toISOString());
-      await data.open().exec("UPDATE friction_sweeps SET error = NULL, replay_attempts = replay_attempts + 1 WHERE sweep_key = ?", [key]);
+      // Fence the bookkeeping: re-check the lease and write synchronously (no await between the
+      // check and the writes), so a holder whose lease expired during the awaited GitHub calls
+      // never updates replay state its successor now owns.
+      if (!deps.leaseHeld()) break;
+      recordReplayFiled(data, key, res, now.toISOString());
       out.replayed.push(key);
     } catch (err) {
-      await data
-        .open()
-        .exec("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
-          redact(`failed (replay): ${String(err)}`).slice(0, 2000),
-          now.toISOString(),
-          key,
-        ]);
+      // Lease loss is not a filing failure: it must not consume a replay attempt (the successor
+      // replays instead), and an expired holder writes nothing.
+      if (err instanceof LeaseLostError || !deps.leaseHeld()) break;
+      data.source().db.run("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
+        redact(`failed (replay): ${String(err)}`).slice(0, 2000),
+        now.toISOString(),
+        key,
+      ]);
       out.failed.push(key);
-      if (err instanceof LeaseLostError) break;
     }
   }
   return out;

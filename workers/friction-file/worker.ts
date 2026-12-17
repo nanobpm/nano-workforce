@@ -16,7 +16,6 @@ import {
   observedSignalCounts,
   parseFindings,
   recordFiled,
-  replayFailedFilings,
   signalRunUrls,
 } from "../../app/friction.ts";
 
@@ -63,16 +62,6 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   }
   const at = new Date().toISOString();
   if (sweepKey !== "" && (await frictionSweeps(app.data).get(sweepKey))) await recordFiled(app.data, sweepKey, res, at);
-  // Durable replay (issue #1078): while this sweep holds the lease, re-file earlier failed sweeps'
-  // kept findings. Best-effort — a replay failure never fails THIS sweep's filing.
-  if (sweepKey !== "") {
-    try {
-      const replay = await replayFailedFilings(app.data, { github, config, leaseHeld: () => leaseHeldBy(app.data, sweepKey, new Date()) }, new Date(), sweepKey);
-      if (replay.replayed.length + replay.failed.length > 0) app.log.info("friction replay", { sweepKey, ...replay });
-    } catch (err) {
-      app.log.warn("friction replay failed", { sweepKey, error: String(err) });
-    }
-  }
   app.log.info("friction file", { sweepKey, created: res.created.length, updated: res.updated.length, skipped: res.skipped });
   return {
     fileStatus: "filed",

@@ -43,6 +43,7 @@ import {
   markFailed,
   MAX_FILING_REPLAYS,
   replayableSweeps,
+  replayAndRelease,
   replayFailedFilings,
   parseFindings,
   parseFrictionNotes,
@@ -1592,5 +1593,60 @@ test("issue #1078: a failing replay is bounded by MAX_FILING_REPLAYS and a lost 
     assertEquals(row?.replay_attempts, MAX_FILING_REPLAYS);
     assert(row?.error?.includes("503"));
     assertEquals(replayableSweeps(data), [], "exhausted → left failed for an operator");
+  });
+});
+
+test("issue #1078: a lease lost DURING a replay's GitHub calls consumes no attempt and writes nothing", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await markFailed(data, "S1", "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    // Failure variant: the lease expires while the GitHub read is in flight, then the read errors.
+    let held = true;
+    const failing = githubStub();
+    failing.github.listIssuesPage = async () => {
+      held = false;
+      throw new Error("GitHub 503");
+    };
+    assertEquals(await replayFailedFilings(data, { github: failing.github, config: CONFIG, leaseHeld: () => held }, new Date(), "S2"), { replayed: [], failed: [] });
+    let row = await frictionSweeps(data).get("S1");
+    assertEquals(row?.replay_attempts, 0, "lease loss must not consume a replay attempt");
+    assertEquals(row?.error, "failed: boom");
+    // Success variant: the GitHub calls succeed but the lease expired meanwhile → no bookkeeping.
+    held = true;
+    const ok = githubStub([{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: `${fingerprintMarker("redirect-blocked")}\n${sweepMarker("S1")}` }]);
+    const list = ok.github.listIssuesPage.bind(ok.github);
+    ok.github.listIssuesPage = async (...a: Parameters<typeof list>) => {
+      const r = await list(...a);
+      held = false;
+      return r;
+    };
+    const res = await replayFailedFilings(data, { github: ok.github, config: CONFIG, leaseHeld: () => held }, new Date(), "S2");
+    assertEquals(res, { replayed: [], failed: [] });
+    row = await frictionSweeps(data).get("S1");
+    assertEquals(row?.status, "failed");
+    assertEquals(row?.replay_attempts, 0);
+  });
+});
+
+test("issue #1078: the release step replays a failed sweep even when the current sweep had no new signals", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await markFailed(data, "S1", "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    // S2 takes the lease, collects nothing new and goes straight to release (fs_none).
+    const now = new Date("2026-01-03T00:00:00.000Z");
+    assert((await acquireLease(data, liveEngine(new Set()), "S2", now, LEASE)).acquired);
+    const { github } = githubStub([{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: `${fingerprintMarker("redirect-blocked")}\n${sweepMarker("S1")}` }]);
+    const seen: unknown[] = [];
+    assert(await replayAndRelease(data, "S2", { github, config: CONFIG }, () => now, (r) => seen.push(r)));
+    assertEquals(seen, [{ replayed: ["S1"], failed: [] }]);
+    assertEquals((await frictionSweeps(data).get("S1"))?.status, "filed");
+    assertEquals(leaseHolder(data), null);
+    // A non-holder neither replays nor releases.
+    await markFailed(data, "S1", "again", now);
+    await data.open().exec("UPDATE friction_sweeps SET replay_attempts = 0 WHERE sweep_key = 'S1'");
+    assert(!(await replayAndRelease(data, "S3", { github, config: CONFIG }, () => now)));
+    assertEquals((await frictionSweeps(data).get("S1"))?.status, "failed");
   });
 });
