@@ -2646,33 +2646,71 @@ export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
  * flip to `converging`) and the loop re-enters the review round. A row the poller already flipped to
  * `converging` means the poller consumed a review whose message lost the race — also found. Any read
  * failure fails toward escalation (the timeout stays the liveness backstop). */
+/** Upper bound on the whole reconcile read budget (#791 review): a hung GitHub read must never park the
+ * timer arm — on expiry the reconcile fails toward escalation, keeping the timeout a liveness backstop. */
+export const REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS = 30_000;
+
 export async function reconcileReviewTimeout(
   data: DataLayer,
   prKey: string,
   reads: ReviewTimeoutReads,
+  opts: { processInstanceKey?: string | number | null; deadlineMs?: number } = {},
 ): Promise<ReviewTimeoutVerdict> {
   const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
+  const jobOwner = opts.processInstanceKey ?? null;
+  // Fence against a replaced run (#791 review): a straggler job from a cancelled/replaced loop must never
+  // consume a review that belongs to the row's current owner. Fail open when either key is absent.
+  const superseded = (owner: unknown): boolean => owner != null && jobOwner !== null && String(owner) !== String(jobOwner);
   const pr = await prs(data).get(prKey);
   if (!pr) return none("no PR row");
+  if (superseded(pr.process_key)) return none("superseded: row owned by another run");
   if (pr.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review already consumed by the poller" };
   if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
   const { repo, number } = pr;
+  const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"deadline">((resolve) => {
+    timer = setTimeout(() => resolve("deadline"), deadlineMs);
+  });
+  const bounded = async <T>(p: Promise<T>): Promise<T> => {
+    const r = await Promise.race([p, deadline]);
+    if (r === "deadline") throw new Error(`reconcile reads exceeded ${deadlineMs}ms`);
+    return r;
+  };
+  // Re-read the row AFTER the async reads: the poller may have consumed the review meanwhile (its
+  // message then has no subscriber because the timer already won), so a concurrent consumption is found.
+  const recheck = async (): Promise<ReviewTimeoutVerdict | "held"> => {
+    const cur = await prs(data).get(prKey);
+    if (!cur) return none("no PR row");
+    if (superseded(cur.process_key)) return none("superseded: row owned by another run");
+    if (cur.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review consumed by the poller during reconcile" };
+    if (cur.status !== "waiting_review") return none(`PR row is ${cur.status}`);
+    return "held";
+  };
   try {
-    const reviews = await reads.fetchReviews(repo, number);
+    const reviews = await bounded(reads.fetchReviews(repo, number));
     if (reviews === null) return none("reviews unreadable");
     const assessment = ownedAssessmentWait(readCloserLook(data, prKey), pr.process_key);
     const fresh = selectFreshReview(reviews, pr.last_review_id ?? 0, assessment !== null ? (pr.waiting_since ?? null) : null);
     if (fresh) {
-      const head = await reads.readHead(repo, number).catch(() => null);
+      const head = await bounded(reads.readHead(repo, number)).catch(() => null);
       if (!isReviewStale(fresh.commit_id, head)) {
+        const held = await recheck();
+        if (held !== "held") return held;
         await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
         return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
       }
     }
-    const pending = await reads.reviewPending(repo, number).catch(() => null);
+    const pending = await bounded(reads.reviewPending(repo, number)).catch(() => null);
+    const held = await recheck();
+    if (held !== "held") return held;
     return none(pending === true ? "Copilot review in flight" : "no fresh review", pending === true);
   } catch (err) {
+    const held = await recheck().catch(() => "held" as const);
+    if (held !== "held") return held;
     return none(`reconcile read failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

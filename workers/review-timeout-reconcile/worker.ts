@@ -20,13 +20,15 @@ type Out = WorkerOutputs["pr.review-timeout-reconcile"];
 export function makeHandler(deps: { reads: () => ReviewTimeoutReads }): AppJobHandler<In, Out> {
   return async (job, app) => {
     const { prKey, reviewWaitExtensions } = job.variables;
-    const verdict = await reconcileReviewTimeout(app.data, prKey, deps.reads());
+    const verdict = await reconcileReviewTimeout(app.data, prKey, deps.reads(), { processInstanceKey: job.processInstanceKey ?? null });
     const ext = reviewTimeoutExtension(!verdict.reviewFound && verdict.reviewPending, reviewWaitExtensions);
     app.log.info("review-wait timeout reconciled", { prKey, ...verdict, ...ext });
     return {
       reviewFound: verdict.reviewFound,
       reviewExtend: ext.reviewExtend,
-      reviewWaitExtensions: verdict.reviewFound ? 0 : ext.reviewWaitExtensions,
+      // Reset the budget whenever the wait is left without re-arming (found OR escalating), so a
+      // resumed round gets its own extension allowance (#791 review).
+      reviewWaitExtensions: ext.reviewExtend ? ext.reviewWaitExtensions : 0,
       reviewReconcileDetail: verdict.detail,
     };
   };

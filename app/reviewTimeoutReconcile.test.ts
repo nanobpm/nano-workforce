@@ -168,3 +168,46 @@ test("#791 worker: maps the verdict to the gateway outputs", async () => {
   const out = await handler({ variables: { prKey: "o/r#1", reviewWaitExtensions: 0 } } as never, { data, log: { info: () => {} } } as never);
   assert(out.reviewFound === false && out.reviewExtend === true && out.reviewWaitExtensions === 1, JSON.stringify(out));
 });
+
+test("#791 reconcile: a hung read is bounded by the deadline and fails toward escalation", async () => {
+  const { data } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({ fetchReviews: () => new Promise(() => {}) }), { deadlineMs: 20 });
+  assertEquals(v.reviewFound, false);
+  assert(v.detail.includes("exceeded"), v.detail);
+  const v2 = await reconcileReviewTimeout(data, "o/r#1", reads({ reviewPending: () => new Promise(() => {}) }), { deadlineMs: 20 });
+  assertEquals(v2.reviewPending, false);
+});
+
+test("#791 reconcile: a straggler from a replaced run never consumes the current run's review", async () => {
+  const { data, rows } = memData({ ...waiting(), process_key: "222" });
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [{ id: 9, state: "COMMENTED", submitted_at: "x", commit_id: "head" }],
+  }), { processInstanceKey: 111 });
+  assertEquals(v.reviewFound, false);
+  assertEquals(rows[0].status, "waiting_review");
+  assertEquals(rows[0].last_review_id, 5);
+  // replaced DURING the reads: fenced before the durable write
+  const m2 = memData({ ...waiting(), process_key: "111" });
+  const v2 = await reconcileReviewTimeout(m2.data, "o/r#1", reads({
+    fetchReviews: async () => [{ id: 9, state: "COMMENTED", submitted_at: "x", commit_id: "head" }],
+    readHead: async () => { m2.rows[0].process_key = "222"; return "head"; },
+  }), { processInstanceKey: 111 });
+  assertEquals(v2.reviewFound, false);
+  assertEquals(m2.rows[0].last_review_id, 5);
+});
+
+test("#791 reconcile: a review the poller consumes during the reads is found, not escalated", async () => {
+  const { data, rows } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [],
+    reviewPending: async () => { rows[0].status = "converging"; return false; },
+  }));
+  assertEquals(v.reviewFound, true);
+});
+
+test("#791 worker: escalating without re-arming resets the extension budget", async () => {
+  const { data } = memData(waiting());
+  const handler = makeHandler({ reads: () => reads({ reviewPending: async () => true }) });
+  const out = await handler({ variables: { prKey: "o/r#1", reviewWaitExtensions: REVIEW_WAIT_MAX_EXTENSIONS } } as never, { data, log: { info: () => {} } } as never);
+  assert(out.reviewExtend === false && out.reviewWaitExtensions === 0, JSON.stringify(out));
+});
