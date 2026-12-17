@@ -31,7 +31,7 @@
 // deliver parks for a human.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim } from "../../app/deliveryPrecheck.ts";
-import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
+import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, featureRunsTracking, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
 import { compareCommits, createPullRequest, type FirstPushDraftPromotion, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead, promoteFirstPushDraft } from "../../app/github.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
@@ -56,10 +56,34 @@ type AgentStatus = "opened" | "blocked" | "skipped";
 const isAgentStatus = (s: string): s is AgentStatus => s === "opened" || s === "blocked" || s === "skipped";
 
 /** Promotes the implement agent's first-push draft (issue #846). Injectable so tests never touch GitHub. */
-export type RaiseOnlyDraftPromoter = (repo: string, prNumber: number) => Promise<FirstPushDraftPromotion>;
+export type RaiseOnlyDraftPromoter = (
+  repo: string,
+  prNumber: number,
+  stillOwns: () => Promise<boolean>,
+) => Promise<FirstPushDraftPromotion>;
 
-const defaultPromoteDraft: RaiseOnlyDraftPromoter = (repo, prNumber) =>
-  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+const defaultPromoteDraft: RaiseOnlyDraftPromoter = (repo, prNumber, stillOwns) =>
+  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns);
+
+/** Terminal edges at which a feature run no longer owns its PR (cancelled / replaced / failed). */
+const NON_OWNING_DERIVED = new Set(["abandoned", "failed"]);
+
+/** Issue #846 review: does THIS job's feature-run incarnation still own the run? Reads the derived
+ * tracking VIEW so an in-app cancel / out-of-band terminate (folded to `abandoned`) is seen, and
+ * matches the row's `process_key` to this job's instance so a replacement incarnation is never
+ * promoted for by a straggler. Fails closed on a missing row, key, or read error. */
+export async function featureRunStillOwns(
+  data: Parameters<typeof featureRunsTracking>[0],
+  featureKey: string,
+  processKey: string,
+): Promise<boolean> {
+  if (processKey === "") return false;
+  const row = await featureRunsTracking(data)
+    .get(featureKey)
+    .catch(() => undefined);
+  if (!row || row.process_key === null || String(row.process_key) !== processKey) return false;
+  return !NON_OWNING_DERIVED.has(String(row.derived_status ?? row.status));
+}
 
 /** Pure (issue #846 review): does this delivered run end WITHOUT the convergence loop, so nothing else
  * will un-draft the agent's first-push draft? Mirrors `gw-converge`'s `f_converge` condition in
@@ -234,7 +258,8 @@ const handle = async (
   // loop's review-wait park un-drafts. A raise-only run (`converge` unset/false) never enters that
   // loop, so promote the draft here — the run's last word on the PR. Best-effort: never fails the run.
   if (parsed && isRaiseOnlyDelivery(status, prKey, job.variables.converge)) {
-    const promoted = await promoteDraft(parsed.repo, parsed.number).catch((): FirstPushDraftPromotion => "failed");
+    const processKey = job.processInstanceKey === undefined || job.processInstanceKey === null ? "" : String(job.processInstanceKey);
+    const promoted = await promoteDraft(parsed.repo, parsed.number, () => featureRunStillOwns(app.data, featureKey, processKey)).catch((): FirstPushDraftPromotion => "failed");
     if (promoted !== "not-applicable") app.log.info("record-feature: raise-only draft promotion", { featureKey, prKey, promoted });
   }
 
