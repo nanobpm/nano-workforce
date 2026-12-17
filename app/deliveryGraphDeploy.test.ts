@@ -291,8 +291,8 @@ test("issue #1020: a never-activated agent job past its queue-wait threshold rai
     await engine.drain();
     assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "no alert before the queue-wait threshold");
 
-    // The queue-wait threshold elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
-    await engine.advanceTime(60_000);
+    // The queue-wait threshold (2× the SLA + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
+    await engine.advanceTime(90_000);
     await engine.drain();
     assertEquals(queueChecks, 1, "the queue-wait check runs once per attempt");
     const alerts = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
@@ -329,7 +329,7 @@ test("issue #1020: acknowledging the capacity alert leaves the queued agent job 
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
     await engine.drain();
-    await engine.advanceTime(120_000);
+    await engine.advanceTime(150_000);
     await engine.drain();
     const [alert] = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
     assert(alert !== undefined, "precondition: a capacity alert is open");

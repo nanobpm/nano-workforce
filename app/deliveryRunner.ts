@@ -887,12 +887,17 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
 }
 
 /** Issue #1020: the agent node's separate, LONGER queue-wait threshold — twice its work SLA (the same
- * 2× ratio as implement-cell's queue-starvation limit). Once a never-activated job has waited this long,
- * the node raises a non-cancelling capacity alert. Non-positive/invalid ⇒ {@link AGENT_QUEUE_WAIT_DEFAULT}. */
+ * 2× ratio as implement-cell's queue-starvation limit), offset by HALF a work-SLA check tick. Once a
+ * never-activated job has waited this long, the node raises a non-cancelling capacity alert.
+ * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick: 2× the SLA is itself a
+ * tick, so the queue check would otherwise fire in the same instant as the SLA check whose verdict
+ * interrupts `<el>_work`, cancelling the queue check's job mid-flight. Non-positive/invalid ⇒
+ * {@link AGENT_QUEUE_WAIT_DEFAULT}. */
 export function agentQueueWait(timeout: string): string {
   const ms = isoDurationToMs(timeout, "PT0S");
   if (!(ms > 0)) return AGENT_QUEUE_WAIT_DEFAULT;
-  return `PT${Math.ceil((2 * ms) / 1000)}S`;
+  const every = isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL);
+  return `PT${Math.ceil((2 * ms + every / 2) / 1000)}S`;
 }
 
 /** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at

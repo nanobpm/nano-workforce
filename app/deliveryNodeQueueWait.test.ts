@@ -7,7 +7,8 @@ import { deliveryNodeActivationJobType, recordAgentJobObservation } from "./agen
 import { buildQueueWaitAlertReason, deliveryNodeQueueWaitCheck, observeAgentTypeCapacity } from "./agentSlaEscalation.ts";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import { reservedDeliveryFactNames } from "./deliveryGraph.ts";
-import { agentQueueWait } from "./deliveryRunner.ts";
+import { agentQueueWait, agentSlaCheckEvery } from "./deliveryRunner.ts";
+import { isoDurationToMs } from "./reviewWait.ts";
 import { escalationFormId } from "./agentCompletion.ts";
 import { GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryQueueEscalationTwin, needsLiveDeliveryPrompt, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
 import { watchedJobAttempt, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
@@ -65,10 +66,19 @@ test("capacity: serving = distinct workers ever seen on the type (incl. node-qua
   assertEquals(await observeAgentTypeCapacity(data, broken, "senior:feature"), { serving: 2, busy: null });
 });
 
-test("the queue-wait threshold is twice the work SLA, with a safe default", () => {
-  assertEquals(agentQueueWait("PT1H"), "PT7200S");
+test("the queue-wait threshold is twice the work SLA, offset by half a check tick, with a safe default", () => {
+  assertEquals(agentQueueWait("PT1H"), "PT7350S");
+  assertEquals(agentQueueWait("PT2S"), "PT5S");
   assertEquals(agentQueueWait("PT0S"), "PT2H");
   assertEquals(agentQueueWait("garbage"), "PT2H");
+});
+
+test("the queue-wait timer never coincides with a work-SLA check tick (the SLA boundary cannot cancel an in-flight queue check)", () => {
+  for (const timeout of ["PT2S", "PT10S", "PT1M", "PT5M", "PT1H", "PT2H"]) {
+    const every = isoDurationToMs(agentSlaCheckEvery(timeout), "PT0S");
+    const wait = isoDurationToMs(agentQueueWait(timeout), "PT0S");
+    assertEquals(wait % every !== 0, true, `${timeout}: queueWait ${wait}ms lands on an SLA tick (every ${every}ms)`);
+  }
 });
 
 test("the compiled agent node carries a non-cancelling queue-wait branch inside its work scope", async () => {
