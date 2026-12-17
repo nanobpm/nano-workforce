@@ -333,6 +333,10 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
       if (!pr || head === "") {
         outcome = "abstained";
         rationale = "abstained: closer-look claim has no PR subject/head — left for a human";
+      } else if (d.rationale != null && typeof d.rationale !== "string") {
+        // A malformed rationale may carry sensitive findings; never drop it and accept (review r4963916151).
+        outcome = "abstained";
+        rationale = "abstained: closer-look assessment carried a non-string rationale — left for a human";
       } else if (typeof d.evidence !== "string" || d.evidence.trim() === "") {
         // Checked BEFORE anything is posted, so an unauditable decision never leaves an acceptance behind.
         outcome = "abstained";

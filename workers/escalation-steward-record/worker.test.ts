@@ -870,6 +870,28 @@ for (const [label, bad] of [
   });
 }
 
+for (const [label, badRationale] of [
+  ["array", ["Reproduced SQL injection using an unauthenticated request"]],
+  ["object", { text: "fine" }],
+  ["number", 7],
+] as const) {
+  test(`record worker: a closer-look ACCEPT with a non-string ${label} rationale is abstained, never accepted (review r4963916151)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "fine" }, rationale: badRationale, evidence: "y" }],
+      (data) => seedCloserLook(data),
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0);
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assertEquals(rows[0].outcome, "abstained");
+        assert(/non-string rationale/.test(rows[0].rationale ?? ""));
+      },
+      closerLookHandler(posted),
+    );
+  });
+}
+
 test("record worker: at the round cap a send-back becomes the default ACCEPT (#1358)", async () => {
   const posted: { repo: string; number: number; body: string }[] = [];
   await run(
