@@ -536,3 +536,22 @@ test("review #1392: a FINAL release stays final for its incarnation, and cancel 
   assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string }).state, "released");
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1" })).granted, false);
 });
+
+test("review #1392 r5: a delayed duplicate of a PRE-park acquire cannot regrant a parked lock; the post-wait resume can", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "100" })).granted, true);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "200" });
+  const stateOf = () => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string }).state;
+  // The replayed pre-park job (older key), and a job with no/garbled key, leave the row parked.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "100" })).granted, false);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1" })).granted, false);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "x" })).granted, false);
+  assertEquals(stateOf(), "parked");
+  // Another run is free to take the lock meanwhile.
+  feature(raw, "o/r#2", "running", "p-2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p-2", jobKey: "150" })).granted, true);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", processKey: "p-2", jobKey: "250" });
+  // The resume acquire (minted after the park) re-queues and is granted.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "300" })).granted, true);
+});

@@ -6,7 +6,8 @@ import { assert, assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { noopLog } from "../test/log.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import handler from "./listActivePrs.ts";
+import handler, { parkedForFilter } from "./listActivePrs.ts";
+import { parseStatusFilter } from "../app/listFilters.ts";
 
 // #972: /status is ONE Camunda `items` list discriminated by `kind`; these split it back per kind.
 // biome-ignore lint/suspicious/noExplicitAny: test projection over an untyped response body
@@ -795,4 +796,18 @@ test("rejects unknown /status filter values with 400 (issue #1060)", async () =>
     assertEquals(res.status, 400, JSON.stringify(query));
     assert(typeof res.body.error === "string" && res.body.error.length > 0);
   }
+});
+
+test("review #1392 r5: the repo filter applies to parked follow-ups, keyed on the subject's repo", () => {
+  const parked = [
+    { subjectKey: "o/r#1", waitsOnPr: "x/y#9" },
+    { subjectKey: "a/b#2", waitsOnPr: "o/r#3" },
+    { subjectKey: "garbage", waitsOnPr: "o/r#4" },
+  ];
+  const f = parseStatusFilter({ repo: "o/r" });
+  assert(f.ok);
+  assertEquals(parkedForFilter(parked, f.filter).map((p) => p.subjectKey), ["o/r#1"]);
+  const all = parseStatusFilter({});
+  assert(all.ok);
+  assertEquals(parkedForFilter(parked, all.filter).length, 3);
 });

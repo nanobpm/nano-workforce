@@ -9,7 +9,7 @@
 
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { readParkedPrerequisites } from "../app/featurePrerequisite.ts";
-import { applyStatusFilter, parseStatusFilter, type StatusFilter } from "../app/listFilters.ts";
+import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } from "../app/listFilters.ts";
 import { activeDeliveries, activePrs } from "../app/service.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -48,8 +48,19 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (readMs > STATUS_SLOW_MS) {
     app.log.warn("listActivePrs slow", { ms: readMs, prRows: prs.length, deliveryRows: deliveries.length });
   }
-  return { status: 200, body: { ...activePrsBody(prs, deliveries, { version, gitSha }, parsed.filter), parked: readParkedPrerequisites(app.data) } };
+  return { status: 200, body: { ...activePrsBody(prs, deliveries, { version, gitSha }, parsed.filter), parked: parkedForFilter(readParkedPrerequisites(app.data), parsed.filter) } };
 });
+
+/** The parked follow-ups visible under `filter`: the `repo` filter applies to them too, keyed on the
+ *  SUBJECT's repository (its prerequisite PR may live in another repo). A subject whose repo cannot be
+ *  derived is excluded under a repo filter (fail closed — "only rows in this owner/repo"). */
+export function parkedForFilter<P extends { subjectKey: string }>(parked: readonly P[], filter?: StatusFilter): P[] {
+  if (!filter?.repos.length) return [...parked];
+  return parked.filter((p) => {
+    const repo = repoOfKey(p.subjectKey);
+    return repo !== null && filter.repos.includes(repo);
+  });
+}
 
 /** The wall-clock budget over which a /status serve is logged as slow (issue #947: raised from the
  *  #936 1 s to 5 s — the console-proxy timeout is the hard ceiling this must never approach; the

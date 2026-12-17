@@ -28,7 +28,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
     }
   }
   const mode = lockModeOf(job.variables.lockMode);
-  const { granted } = await acquireRepoLock(app.data, app.engine, { repo, runKey, mode, processKey });
+  const { granted } = await acquireRepoLock(app.data, app.engine, { repo, runKey, mode, processKey, jobKey: job.jobKey ?? null });
   app.log.info("lock.acquire", { runKey, repo, mode, granted });
   return { lockGranted: granted };
 };

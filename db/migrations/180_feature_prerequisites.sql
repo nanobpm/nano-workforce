@@ -1,4 +1,4 @@
--- 179_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
+-- 180_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
 --
 -- When an implement agent reports that its subject code exists only on an unmerged PR
 -- (`status: "waiting"` + `blockedOnPr`, or an escalation that names one), the implement cell records
@@ -12,7 +12,11 @@
 --         = 'timed_out'→ the parent stayed open past the wait bound; the run escalated
 --
 -- EXPAND only. The runner wraps each file in its own transaction, so no BEGIN/COMMIT here.
+-- `id` is the single-column row identity the vanished-instance reconcile pass keys its orphan update
+-- on (it reads the FIRST pk column), so orphaning one slice's edge never touches a live sibling that
+-- shares its subject_key; the edge's natural identity stays UNIQUE below.
 CREATE TABLE IF NOT EXISTS feature_prerequisites (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
   subject_key     TEXT NOT NULL,
   depends_on_key  TEXT NOT NULL,
   source          TEXT NOT NULL DEFAULT 'prerequisite',
@@ -21,6 +25,6 @@ CREATE TABLE IF NOT EXISTS feature_prerequisites (
   reason          TEXT,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
-  PRIMARY KEY (subject_key, depends_on_key, process_key)
+  UNIQUE (subject_key, depends_on_key, process_key)
 );
 CREATE INDEX IF NOT EXISTS ix_feature_prerequisites_state ON feature_prerequisites (state);

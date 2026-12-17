@@ -328,6 +328,28 @@ async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKe
   return owners.length === 0;
 }
 
+/** Engine keys are decimal integers minted in increasing order; null when `raw` is not one. */
+function keyOf(raw: string | null): bigint | null {
+  return raw != null && /^\d+$/.test(raw) ? BigInt(raw) : null;
+}
+
+/** Whether an acquire job `jobKey` may re-queue `runKey`'s PARKED row: true when the row is not
+ *  parked or carries no fence (a pre-fence park), else only for a job key strictly newer than the
+ *  parking release's. Fails closed: an unparseable/absent job key never passes a recorded fence. */
+async function parkFenceAllows(data: DataLayer, repo: string, runKey: string, jobKey: string | null): Promise<boolean> {
+  const rows = await data
+    .open()
+    .query<{ state: string; park_fence: string | null }>(
+      `SELECT "state", "park_fence" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`,
+      [repo, runKey],
+    );
+  const row = rows[0];
+  if (!row || row.state !== PARKED || row.park_fence == null) return true;
+  const fence = keyOf(row.park_fence);
+  const mine = keyOf(jobKey);
+  return fence !== null && mine !== null && mine > fence;
+}
+
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
  *  {@link ADMITTED}). Idempotent and non-destructive: an existing row (a prior incarnation's hold or
  *  tombstone) is left alone — the new incarnation's fenced acquire takes it over. */
@@ -358,7 +380,7 @@ export interface AcquireResult {
 export async function acquireRepoLock(
   data: DataLayer,
   engine: LockEngine | null,
-  input: { repo: string; runKey: string; mode: LockMode; processKey?: string | null; now?: string },
+  input: { repo: string; runKey: string; mode: LockMode; processKey?: string | null; jobKey?: string | null; now?: string },
 ): Promise<AcquireResult> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
@@ -378,6 +400,10 @@ export async function acquireRepoLock(
     }
     // Only a run with a `pull_requests` row is a PR run (feature keys share the `owner/repo#N` shape).
     const isPrRun = incarnation.prRun;
+    // Park fence: a PARKED row may only be re-queued by an acquire job minted AFTER the parking release
+    // (the post-wait resume). A delayed duplicate of a pre-park acquire carries the same process key
+    // but an older job key, so it must not regrant the lock during the prerequisite wait.
+    const parkOk = await parkFenceAllows(data, input.repo, input.runKey, input.jobKey ?? null);
     await db.exec(
       `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'queued',?,NULL,?)
        ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'queued',
@@ -388,11 +414,11 @@ export async function acquireRepoLock(
           -- Only an unbound (pre-173) row, an unfenced acquire, or a NEW incarnation (below) may requeue it.
           OR ("repo_locks"."state" = '${RELEASED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL))
           -- A PARKED feature row (issue #1384) is a deliberate, resumable release: its own incarnation (or an
-          -- unfenced acquire) re-queues it. A parked PR-run hold is revived only by reacquireParkedPrRunLock.
-          OR (NOT ? AND "repo_locks"."state" = '${PARKED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL OR "repo_locks"."process_key" = excluded."process_key"))
+          -- unfenced acquire) past the park fence re-queues it. A parked PR-run hold is revived only by reacquireParkedPrRunLock.
+          OR ("repo_locks"."state" = '${PARKED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL OR "repo_locks"."process_key" = excluded."process_key") AND ?)
           OR (excluded."process_key" IS NOT NULL AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key"
               AND NOT (? AND "repo_locks"."state" IN ('held','queued')))`,
-      [input.repo, input.runKey, input.mode, ts, pk, isPrRun ? 1 : 0, isPrRun ? 1 : 0],
+      [input.repo, input.runKey, input.mode, ts, pk, parkOk && !isPrRun ? 1 : 0, isPrRun ? 1 : 0],
     );
     // A PR run's live hold FOLLOWS the run across its instances (issue #1316 review): the
     // merge→convergence continuations (`pr.reconverge`, `handoffWaitingMergeToConvergence`) start a new
@@ -438,7 +464,17 @@ export async function acquireRepoLock(
 export async function releaseRepoLock(
   data: DataLayer,
   engine: LockEngine | null,
-  input: { repo: string; runKey: string; processKey?: string | null; park?: boolean; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean },
+  input: {
+    repo: string;
+    runKey: string;
+    processKey?: string | null;
+    park?: boolean;
+    jobKey?: string | null;
+    now?: string;
+    retainWhileChildPrLive?: boolean;
+    fencePrOwner?: boolean;
+    onlyIfPrSettled?: boolean;
+  },
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
@@ -465,9 +501,11 @@ export async function releaseRepoLock(
     // A park only parks a LIVE row (never revives a final release); a final release also finalises a parked one.
     const target = input.park ? PARKED : RELEASED;
     const from = input.park ? `"state" IN ('held','queued')` : `"state" != '${RELEASED}'`;
+    // A park stamps the parking job's key as the fence only its later resume acquire can pass.
+    const fence = input.park ? `, "park_fence" = ?` : "";
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${target}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${guard}`,
-      [input.repo, input.runKey, ...(pk ? [pk] : [])],
+      `UPDATE "repo_locks" SET "state" = '${target}'${fence} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${guard}`,
+      [...(input.park ? [input.jobKey ?? null] : []), input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
     const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
