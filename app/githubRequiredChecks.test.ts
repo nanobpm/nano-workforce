@@ -2,7 +2,7 @@
 // the default branch) must classify `blocked` → fix-ci, even when the repo declares no merge protocol.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { classicProtectionRequiredCheckNames, classifyMergeability, githubRequiredChecksVerdict, type PrState, rulesetRequiredCheckNames } from "./github.ts";
+import { classicProtectionRequiredCheckNames, classifyMergeability, collectGithubPages, githubRequiredChecksVerdict, type PrState, rulesetRequiredCheckNames } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { landTimeFailingChecks } from "../workers/merge/worker.ts";
 
@@ -154,4 +154,22 @@ test("an app-unknown requirement does not block while a same-named run is green 
   assertEquals(githubRequiredChecksVerdict(st, [{ name: "build" }]), "blocked");
   const allRed = prState({ failingChecks: 1, presentCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] }, checkGateApps: { build: [2] } });
   assertEquals(githubRequiredChecksVerdict(allRed, [{ name: "build", appUnknown: true }]), "blocked");
+});
+
+test("#1396: collectGithubPages reads every page, so a required rule on page 2 is not lost", async () => {
+  const page1 = Array.from({ length: 100 }, (_, i) => ({ type: "deletion", i }));
+  const page2 = [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "late" }] } }];
+  const seen: number[] = [];
+  const all = await collectGithubPages(async (p) => {
+    seen.push(p);
+    return p === 1 ? page1 : page2;
+  });
+  assertEquals(seen, [1, 2]);
+  assertEquals(rulesetRequiredCheckNames(all), [{ name: "late" }]);
+});
+
+test("#1396: collectGithubPages fails closed (null) on an unreadable page or runaway pagination", async () => {
+  const full = Array.from({ length: 100 }, () => ({}));
+  assertEquals(await collectGithubPages(async (p) => (p === 1 ? full : null)), null);
+  assertEquals(await collectGithubPages(async () => full, 100, 3), null);
 });

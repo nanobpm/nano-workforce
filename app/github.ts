@@ -2056,8 +2056,12 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     const url = entry.detailsUrl;
     if (typeof url === "string" && url !== "" && byUrl.has(url)) {
       const stamp = byUrl.get(url);
-      if (stamp) stampEntry(entry, stamp);
-      continue; // joined (or ambiguous) by identity — never fall back to the heuristic bucket
+      if (stamp) {
+        stampEntry(entry, stamp);
+        continue; // joined by identity — never fall back to the heuristic bucket
+      }
+      // A SHARED url (e.g. an external app's one dashboard link for several checks) identifies
+      // nothing: fall through to the `(name, startedAt)` bucket instead of dropping the app id.
     }
     const name = entry.name || entry.workflowName || "";
     const startedAt = entry.startedAt ?? "";
@@ -4149,6 +4153,24 @@ async function readGithubJson(apiPath: string, token: string): Promise<unknown> 
   }
 }
 
+/** Concatenate every page of a paginated GitHub array endpoint (`per_page=100`). Any unreadable or
+ * non-array page makes the WHOLE read `null` — a partial rule list must never be mistaken for the
+ * complete policy (PR #1396). Bounded by `maxPages` (also `null` when exceeded). Exported for tests. */
+export async function collectGithubPages(
+  readPage: (page: number) => Promise<unknown>,
+  perPage = 100,
+  maxPages = 20,
+): Promise<unknown[] | null> {
+  const all: unknown[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const body = await readPage(page);
+    if (!Array.isArray(body)) return null;
+    all.push(...body);
+    if (body.length < perPage) return all;
+  }
+  return null;
+}
+
 /** Issue #901: the checks GitHub itself requires on the repo's DEFAULT branch — the branch a PR
  * lands on — from rulesets (`rules/branches/{b}`) plus classic branch protection. Evaluated
  * against the default branch, not the PR's current base: a PR stacked on an unprotected branch
@@ -4164,7 +4186,7 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
   if (!branch) return [];
   const b = encodeURIComponent(branch);
   const [rules, protectionChecks, branchInfo] = await Promise.all([
-    readGithubJson(`repos/${repo}/rules/branches/${b}`, token),
+    collectGithubPages((page) => readGithubJson(`repos/${repo}/rules/branches/${b}?per_page=100&page=${page}`, token)),
     // App-aware source (`checks[].app_id`); needs admin read, so fall back to the branch response,
     // whose name-only contexts are marked app-unknown (PR #1396).
     readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),

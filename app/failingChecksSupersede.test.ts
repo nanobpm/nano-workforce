@@ -378,3 +378,22 @@ test("#957: a same-event multi-run bucket is stamped order-independently", () =>
   assertEquals(rollup[0].event, "pull_request");
   assertEquals(rollup[1].event, "pull_request");
 });
+
+// ── PR #1396 review: shared dashboard URLs must not drop app identity ───────────────────────────
+
+test("#1396: checks sharing one dashboard detailsUrl fall back to (name, startedAt) and keep their app id", () => {
+  const url = "https://ci.example.com/dashboard";
+  const rollup = [
+    { name: "build", conclusion: "FAILURE", status: "COMPLETED", startedAt: "2026-12-01T00:00:00Z", detailsUrl: url },
+    { name: "lint", conclusion: "SUCCESS", status: "COMPLETED", startedAt: "2026-12-01T00:00:01Z", detailsUrl: url },
+  ];
+  const nodes = [
+    { __typename: "CheckRun", databaseId: 1, name: "build", startedAt: "2026-12-01T00:00:00Z", detailsUrl: url, checkSuite: { app: { databaseId: 42 } } },
+    { __typename: "CheckRun", databaseId: 2, name: "lint", startedAt: "2026-12-01T00:00:01Z", detailsUrl: url, checkSuite: { app: { databaseId: 42 } } },
+  ];
+  applyRollupEvents(rollup, nodes);
+  assertEquals(rollup[0].appId, 42);
+  assertEquals(rollup[0].databaseId, 1);
+  assertEquals(rollup[1].appId, 42);
+  assertEquals(rollup[1].databaseId, 2);
+});
