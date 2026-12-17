@@ -629,6 +629,14 @@ export function agentStatusVar(element: string): string {
  * the nodes bound to them complete as no-ops instead of incident-ing / polling a null target (#1028). */
 export const AGENT_SKIPPED_STATUS = "skipped";
 
+/** FEEL true iff THIS wait was satisfied as skipped (its node-local typed `waitSkipped` flag). The ONE
+ * predicate the wait's skip marker, its null-on-skip emits and its ready exits share. */
+const WAIT_SKIPPED_FEEL = "(is defined(waitSkipped) and waitSkipped = true)";
+
+/** FEEL true iff THIS connector completed as a skip no-op (its node-local `connectorOutcome`). The ONE
+ * predicate the connector's skip marker and its null-on-skip emits share. */
+const CONNECTOR_SKIPPED_FEEL = `(is defined(connectorOutcome) and connectorOutcome = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+
 /** Issue #1028 (PR #1302 review): the root boolean a `wait`/`connector` node publishes when it completed
  * as SKIPPED, so skip provenance propagates transitively (agent → wait → wait/connector). Deliberately
  * NOT `<element>_<name>`-shaped: elements are `n<i>`, so `nodeSkipped_<el>` can never collide with a
@@ -2147,11 +2155,17 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       node.kind === "human" && fact.type !== "artifact" && humanValueEmit === undefined;
     // PR #1302 review: a wait satisfied as SKIPPED carries only a diagnostic `detail`, never a value, so
     // every emit of a skipped wait publishes null (a diagnostic string can never trigger downstream work).
+    // The same null-on-skip rule covers a skipped CONNECTOR (PR #1302 review r4958029524): its no-op
+    // returns a non-null `connectorOutcome`/`connectorDetail`, which a connector may legally emit — left
+    // unmasked a downstream wait bound to it would probe the diagnostic instead of skipping. The metadata
+    // itself stays node-local (CONNECTOR_RESULT_LOCAL_VARS) for progress.
     const source = discardHumanValue
       ? "=null"
       : node.kind === "wait"
-        ? `=if (is defined(waitSkipped) and waitSkipped = true) then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
-        : guarded(factSourceVar(node.kind, fact));
+        ? `=if ${WAIT_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+        : node.kind === "connector"
+          ? `=if ${CONNECTOR_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+          : guarded(factSourceVar(node.kind, fact));
     outputs.push({ source, target: `${el}_${fact.name}` });
   }
 
@@ -2169,12 +2183,12 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     // too, so a node bound to the wait's emitted facts (e.g. `closingPr`) completes as a no-op instead
     // of incident-ing on a null PR or polling a null target until timeout.
     outputs.push({
-      source: "=if (is defined(waitSkipped) and waitSkipped = true) then true else null",
+      source: `=if ${WAIT_SKIPPED_FEEL} then true else null`,
       target: nodeSkippedVar(el),
     });
   } else if (node.kind === "connector") {
     outputs.push({
-      source: `=if (is defined(connectorOutcome) and connectorOutcome = ${feelStr(AGENT_SKIPPED_STATUS)}) then true else null`,
+      source: `=if ${CONNECTOR_SKIPPED_FEEL} then true else null`,
       target: nodeSkippedVar(el),
     });
   }
@@ -3020,10 +3034,12 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   // can report ready without e.g. a `mergedSha`. For a re-arming multi-emit wait both ready exits
   // (`_li2` in-loop, `_i7` at the boundary) therefore also require every emitted fact's source var to be
   // non-null: an in-loop ready-without-facts keeps polling, a boundary one escalates (and re-arms), so a
-  // consumer is never released with a null fact.
+  // consumer is never released with a null fact. Issue #1028 (PR #1302 review r4958029495): a wait
+  // satisfied as SKIPPED publishes null for EVERY emit (and the skip marker), so the typed `waitSkipped`
+  // flag bypasses the value-presence checks — otherwise a skipped multi-emit wait polls until escalation.
   const readyCond = escapeXml(
     waitRearm
-      ? `=ready = true${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => ` and ${v} != null`).join("")}`
+      ? `=ready = true and (${WAIT_SKIPPED_FEEL} or (${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => `${v} != null`).join(" and ")}))`
       : "=ready = true",
   );
   // Defect A: read-only probe diagnostics seeded onto the escalation task so the operator/agent can

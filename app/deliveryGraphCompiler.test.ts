@@ -1445,7 +1445,8 @@ test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the g
   for (const [id, src] of [[`${wEl}_li2`, `${wEl}_gw`], [`${wEl}_i7`, `${wEl}_lastGw`]]) {
     const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${id}" name="ready" sourceRef="${src}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
     assert(m, `ready exit ${id} present`);
-    assert(/=ready = true( and \w+ != null)+$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
+    // (issue #1028: a typed skip — `waitSkipped` — bypasses the fact checks; every normal ready needs them)
+    assert(/^=ready = true and \(\(is defined\(waitSkipped\) and waitSkipped = true\) or \(\w+ != null( and \w+ != null)*\)\)$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
   }
 });
 
@@ -4838,4 +4839,47 @@ test("#1028 the skip exemption requires the consumer to bind the fact as its tar
     { id: "x", kind: "wait", wait: { kind: "pr", target: "o/r#9", match: { prState: "merged" } } },
   ] as Parameters<typeof skipExemptEmits>[1][number][];
   assert(!skipExemptEmits(a, chain, [...edge, { fromNode: "w", fromFact: "pr", to: "x" }]).has("pr"), "transitive literal keeps the gate");
+});
+
+// PR #1302 review r4958029495: a skipped MULTI-emit wait publishes null for every emit, so its ready
+// exits must let the typed `waitSkipped` flag bypass the value-presence checks (a normal completion still
+// needs every fact bound) — otherwise it polls until escalation.
+test("#1028 a skipped multi-emit wait can take its ready exits without its emitted facts", async () => {
+  const r = await compileOk({
+    name: "skip-multi-emit-wait",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "impl.pr", match: { prState: "merged" } }, emits: [{ name: "mergedSha", type: "string" }, { name: "note", type: "string" }] },
+    ],
+    edges: [{ from: "impl.pr", to: "merged" }],
+  });
+  const el = elementForNode(r.bpmn, "merged");
+  for (const flow of [`${el}_li2`, `${el}_i7`]) {
+    const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${flow}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
+    assert(m, `${flow} is rendered`);
+    const cond = m[1] ?? "";
+    assert(cond.startsWith("=ready = true and ((is defined(waitSkipped) and waitSkipped = true) or ("), `${flow} lets a skip bypass the fact checks: ${cond}`);
+    assert(cond.includes("mergedSha != null"), `${flow} still requires the facts on a normal completion`);
+  }
+});
+
+// PR #1302 review r4958029524: a skipped connector's no-op returns non-null diagnostics
+// (`connectorOutcome`/`connectorDetail`); a connector emitting either must publish null on skip, so a
+// downstream wait bound to it skips instead of probing a diagnostic string.
+test("#1028 a skipped connector publishes null for its emits (no diagnostic leaks downstream)", async () => {
+  const r = await compileOk({
+    name: "skip-connector-emits",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge-merge", payload: { pr: "impl.pr" } }, emits: [{ name: "connectorOutcome", type: "string" }, { name: "connectorDetail", type: "string" }] },
+    ],
+    edges: [{ from: "impl.pr", to: "conv" }],
+  });
+  const el = elementForNode(r.bpmn, "conv");
+  for (const f of ["connectorOutcome", "connectorDetail"]) {
+    assert(
+      r.bpmn.includes(`source='=if (is defined(connectorOutcome) and connectorOutcome = "skipped") then null else if (is defined(${f})) then ${f} else null' target="${el}_${f}"`),
+      `the skipped connector's ${f} emit publishes null`,
+    );
+  }
 });

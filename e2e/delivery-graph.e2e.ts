@@ -1068,7 +1068,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test("#1028 a SKIPPED agent (no PR) lets its converge-merge connector and pr wait complete as skipped — no incident, no escalation, the run ends", async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin run 19a7a498a3a5 shape: the agent's idempotency preflight found the work already done,
+    // A real delivery-run shape: the agent's idempotency preflight found the work already done,
     // so it reports `status: "skipped"` and opens no PR. The REAL connector and readiness-probe workers
     // (manifest-registered) must treat the skipped producer's null `pr` as "nothing to do" — not fail
     // closed into a JOB_NO_RETRIES incident, nor poll a null target until the gate times out.
