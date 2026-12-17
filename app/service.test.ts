@@ -4000,6 +4000,38 @@ test("#1379 automatic adoptUnmanagedPr re-checks releases under the lock, throws
   });
 });
 
+test("#1379 automatic adoptUnmanagedPr re-checks committed operator cancels under the lock (a cancel during the preflight wins)", async () => {
+  await withGithubOff(async () => {
+    const withCancels = (f: ReturnType<typeof adoptFixture>, cancelled: string[]) => {
+      const base = f.data.open;
+      f.data.open = () => {
+        const o = base();
+        return {
+          ...o,
+          query: async (sql: string, params: any[] = []) => {
+            if (/run_cancellations/.test(sql)) return cancelled.map((k) => ({ k }));
+            if (/pr_releases|task_completions|feature_escalations/.test(sql)) return [];
+            return o.query(sql, params);
+          },
+        };
+      };
+      return f;
+    };
+    const can = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-old"]);
+    await assertRejects(() => adoptUnmanagedPr(can.data, can.engine, can.parsed, undefined, async () => null, async () => false, true), Error, "cancelled by an operator");
+    assertEquals(can.calls(), 0, "no loop replaces the cancelled process key");
+    assertEquals(can.stores.pull_requests.rows[0].process_key, "PI-old");
+    assertEquals(can.stores.unmanaged_prs.rows.length, 1, "the row stays listed for a manual Adopt");
+    // An unrelated cancellation does not block, and the explicit door still restarts a cancelled PR.
+    const other = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-x"]);
+    await adoptUnmanagedPr(other.data, other.engine, other.parsed, undefined, async () => null, async () => false, true);
+    assertEquals(other.calls(), 1);
+    const manual = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-old"]);
+    await adoptUnmanagedPr(manual.data, manual.engine, manual.parsed, undefined, async () => null, async () => false);
+    assertEquals(manual.calls(), 1);
+  });
+});
+
 test("adoptUnmanagedPr via an alternate-case reference drops the scan's row (#1223 review)", async () => {
   await withGithubOff(async () => {
     const f = adoptFixture(null);

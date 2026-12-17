@@ -8263,6 +8263,14 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
 /** The unmanaged-PR scan's view of one repo's tracked PRs (issue #1223): `managed` = a row whose loop
  *  is live (active, not orphaned) or finished-but-kept (`converged` — handed to a human merge);
  *  `known` = ANY row this app ever tracked (abandoned/orphaned → the open PR is `orphaned`). */
+/** The process keys an operator cancel committed — the ONE read both the tracked index and the
+ *  in-lock automatic-adoption recheck use (issue #1379), so the two admission checks cannot drift. */
+async function committedCancellationKeys(data: DataLayer): Promise<Set<string>> {
+  return new Set(
+    (await data.open().query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)).map((r) => String(r.k)),
+  );
+}
+
 export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Promise<TrackedIndex> {
   // Case-insensitive (GitHub repo names are): a loop submitted as `acme/app#42` must index the
   // watched `Acme/App`'s PR, incl. historical mixed-case rows. Keys are `identityOf` form.
@@ -8273,9 +8281,7 @@ export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Prom
   // never auto-adopted — only an explicit operator re-entry clears that decision.
   // Fold any not-yet-ingested `leave:` answer first, so a pending answer is honoured here too.
   const released = new Set([...(await ingestLeaveAnswers(sqlPrReleaseStore(data.open())))].map(identityOf));
-  const cancelled = new Set(
-    (await data.open().query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)).map((r) => String(r.k)),
-  );
+  const cancelled = await committedCancellationKeys(data);
   for (const p of await prsTracking(data).find({})) {
     if (identityOf(p.repo) !== want) continue;
     known.add(identityOf(p.pr_key));
@@ -8391,6 +8397,10 @@ export async function adoptUnmanagedPr(
     }
     const confirm = () => readMerged(parsed.repo, parsed.number);
     const row = await prsTracking(data).get(parsed.prKey);
+    // Likewise an operator cancel committed during the waits: never replace a cancelled loop's key.
+    if (automatic && row && !isManagedPrRow(row) && row.process_key != null && (await committedCancellationKeys(data)).has(String(row.process_key))) {
+      throw new Error(`${parsed.prKey} was cancelled by an operator; not auto-adopting`);
+    }
     if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
