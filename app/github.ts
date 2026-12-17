@@ -3111,10 +3111,18 @@ export async function confirmMergedOnGitHub(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
+  // `timeoutMs` (issue #1246 review) bounds the whole read — the gh child is killed / the fetch (and
+  // its body read) aborted — so a hung confirmation can't pin the caller's write fence. Expired → null.
+  const { timeoutMs } = opts;
+  if (timeoutMs !== undefined && timeoutMs <= 0) return null;
   try {
     if (await useGh()) {
-      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], { site: "github.confirm-merged-on-git-hub" });
+      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], {
+        site: "github.confirm-merged-on-git-hub",
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const v = JSON.parse(out) as { state?: string; mergedAt?: string | null };
       const view = { state: v.state ?? null, mergedAt: v.mergedAt ?? null };
@@ -3123,6 +3131,7 @@ export async function confirmMergedOnGitHub(
     }
     if (!token) return null;
     const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.confirm-merged-on-git-hub",
+      ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) return null;
@@ -3143,8 +3152,12 @@ async function verifiedMergeOutcome(
   number: number | string,
   token: string,
   detail: string,
+  deadlineAt?: number,
 ): Promise<MergeResult> {
-  if ((await confirmMergedOnGitHub(repo, number, token)) === true) return { outcome: "merged", detail };
+  // The confirmation shares the merge call's ONE deadline (issue #1246 review): only the remaining
+  // budget is spent, and an expired budget reads as unconfirmed → `queued` (reservation kept).
+  const opts = deadlineAt === undefined ? {} : { timeoutMs: deadlineAt - Date.now() };
+  if ((await confirmMergedOnGitHub(repo, number, token, opts)) === true) return { outcome: "merged", detail };
   return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
 }
 
@@ -3178,6 +3191,8 @@ async function mergePrUnfenced(
   opts: MergeOptions,
 ): Promise<MergeResult | null> {
   const methodFlag = `--${opts.method}`;
+  // ONE absolute deadline for the whole call, including post-merge confirmation (issue #1246 review).
+  const deadlineAt = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
   if (await useGh()) {
     const args = ["pr", "merge", String(number), "--repo", repo, methodFlag];
     if (opts.admin) args.push("--admin");
@@ -3189,7 +3204,7 @@ async function mergePrUnfenced(
       // A zero exit is NOT proof the PR landed (issue #1221): gh exits 0 when it enables auto-merge or
       // hands the PR to an external queue without saying "merge queue", and the loop then recorded a
       // terminal `merged` for a PR GitHub still reports OPEN (orphaning it). Verify before terminal.
-      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged");
+      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged", deadlineAt);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // A merge-queue-required branch surfaces as an error on older gh; treat as queued when the
@@ -3233,7 +3248,7 @@ async function mergePrUnfenced(
     // `merged: true` in the merge PUT's own response IS GitHub's confirmation that the merge commit
     // exists; anything else is verified against the live PR before a terminal `merged` (issue #1221).
     if (body.merged === true) return { outcome: "merged", detail: "merged" };
-    return await verifiedMergeOutcome(repo, number, token, "merge accepted");
+    return await verifiedMergeOutcome(repo, number, token, "merge accepted", deadlineAt);
   }
   const detail = `github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim();
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."

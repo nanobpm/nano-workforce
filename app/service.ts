@@ -111,7 +111,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -4292,7 +4292,7 @@ export async function queuedFollowerBarrier(
     // releases its prerequisite (PR #1137 review).
     const cancelled = row !== undefined && TERMINAL_STATUSES.includes(row.derived_status);
     if (status === "queued" && !cancelled) return d.pr_key;
-    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key, nativeArmProbeFor(d.pr_key, token))) ?? (status === "queued" ? {} : null);
+    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key, nativeArmProbeFor(d.pr_key, token))) ?? (status === "queued" ? { since: undefined } : null);
     if (outstanding === null) continue;
     // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
     // authoritative terminal state releases; unknown (no transport) fails closed.
@@ -4310,7 +4310,12 @@ export async function queuedFollowerBarrier(
  * dependency check shared by the poller's `waiting_deps` pass and the `pr.merge` worker's
  * land-time re-check (issue #1134): call it under {@link withDependencyLock}(prKey) so no edge can be
  * added between the check and the decision it gates. */
-export async function firstPendingDependency(data: DataLayer, prKey: string, token: string): Promise<string | null> {
+export async function firstPendingDependency(
+  data: DataLayer,
+  prKey: string,
+  token: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<string | null> {
   const depRows = await deps(data).find({ pr_key: prKey });
   for (const d of depRows) {
     if (await isDepMerged(data, d.depends_on_key, token)) continue;
@@ -4322,6 +4327,10 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
         queueOutstanding: (k) => hasOutstandingQueueEntry(data, k, nativeArmProbeFor(k, token)),
       }))
     ) {
+      // Cancelled (issue #1246 review): the caller's deadline fired and its dependency lock is
+      // released, so a concurrent enrollment may have recreated this edge since the moot check —
+      // never mutate outside the lock. Fail closed; the next (locked) check retires it.
+      if (opts.signal?.aborted) return d.depends_on_key;
       // Retire the waived automatic edge (#1134 review) so a later re-enrollment of the dead
       // leader is not kept AHEAD of this PR by a stale edge in the cycle guard.
       await data
@@ -4959,9 +4968,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // The enqueue GENERATION this pass observes (issue #1246), read BEFORE any queue observation:
       // a withdrawal recorded below is scoped to it, so a re-enqueue racing a slow observation (a
       // landing/mergeability timer re-arming meanwhile) is never cleared by this stale withdrawal.
-      const observedGeneration = outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }), Date.now(), {
-        reclaimExpired: false,
-      })?.generation;
+      // No outstanding entry → an explicit empty-generation sentinel, never legacy unscoped semantics.
+      const observedGeneration = queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
       const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal FIRST (reusing `st`): a queued PR merged out-of-band lands
@@ -4987,6 +4995,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // A `queued` row with NO clearing ledger row (legacy / unaudited) still fails closed: evict.
         const withdrawn = await withDependencyLock(prKey, async (): Promise<boolean> => {
         const heldOutstanding = await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token));
+        const heldGeneration = heldOutstanding?.generation ?? queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
         const removalRecorded =
           heldOutstanding === null &&
           (await data.table("merges", "id").find({ pr_key: prKey })).some((r) => r.outcome === DEQUEUED_OUTCOME);
@@ -5004,7 +5013,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           console.log(`[poller] held queued PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
           return false;
         }
-        await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now(), heldOutstanding?.generation);
+        await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now(), heldGeneration);
         }
         return true;
         });

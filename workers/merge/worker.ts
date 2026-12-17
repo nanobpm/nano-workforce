@@ -532,7 +532,7 @@ export function makeHandler(deps: {
   return await withDependencyLock(prKey, async (): Promise<Out> => {
     // Every GitHub call in this lock section is deadline-bounded (issue #1246). A dependency check
     // that cannot finish in time fails CLOSED: re-park at wait-deps, never land past an unknown edge.
-    const depCheck = await withinDeadline(() => firstPendingDependency(app.data, prKey, token), lockIoMs);
+    const depCheck = await withinDeadline((signal) => firstPendingDependency(app.data, prKey, token, { signal }), lockIoMs);
     if (!depCheck.done) {
       await app.data.table("pull_requests", "pr_key").update(prKey, { status: "waiting_deps", updated_at: now });
       app.log("warn", `merge: ${prKey} dependency check exceeded ${lockIoMs} ms — re-parking at wait-deps`, { prKey });
@@ -990,12 +990,21 @@ export default handler;
 
 /** Race `run` against a real-time deadline, propagating its errors: `{done:false}` when it overran
  * (the caller fails closed / treats the outcome as uncertain), never a hang (issue #1246). */
-async function withinDeadline<T>(run: () => Promise<T>, budgetMs: number): Promise<{ done: true; value: T } | { done: false }> {
+async function withinDeadline<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  budgetMs: number,
+): Promise<{ done: true; value: T } | { done: false }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // The signal is aborted the moment the deadline fires (issue #1246 review), so a cancellation-aware
+  // `run` skips any mutation it had not yet made once the caller has stopped awaiting (lock released).
+  const ctl = new AbortController();
   const expired = new Promise<{ done: false }>((r) => {
-    timer = setTimeout(() => r({ done: false }), Math.max(0, budgetMs));
+    timer = setTimeout(() => {
+      ctl.abort();
+      r({ done: false });
+    }, Math.max(0, budgetMs));
   });
-  return await Promise.race([run().then((value) => ({ done: true as const, value })), expired]).finally(() => clearTimeout(timer));
+  return await Promise.race([run(ctl.signal).then((value) => ({ done: true as const, value })), expired]).finally(() => clearTimeout(timer));
 }
 
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */

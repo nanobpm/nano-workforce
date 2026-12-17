@@ -92,10 +92,34 @@ export function dequeuedGeneration(detail: unknown): number | null {
  * `generation` (issue #1246) is the {@link outstandingQueueEntry} `generation` read BEFORE the
  * queue observation/removal. The record then clears ONLY attempts up to that generation: when the
  * observation is slow and a timer re-arms + re-enqueues meanwhile, the stale withdrawal lands after
- * the NEW `queued` row but cannot clear it. Omitted → legacy semantics (clears everything before it). */
-export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string, generation?: number): Promise<void> {
-  const tagged = generation !== undefined && Number.isFinite(generation) ? `${detail} [gen ${generation}]` : detail;
+ * the NEW `queued` row but cannot clear it. With no outstanding entry, pass
+ * {@link queueObservationGeneration}'s empty-generation sentinel — never an unscoped row. */
+export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string, generation: number): Promise<void> {
+  // ALWAYS generation-scoped (issue #1246 review): an untagged row would clear every attempt before
+  // it, including a re-enqueue that raced the observation. A non-finite generation fails safe to 0
+  // (clears no attempt at all) rather than to the legacy unscoped semantics.
+  const gen = Number.isFinite(generation) && generation >= 0 ? Math.floor(generation) : 0;
+  const tagged = `${detail} [gen ${gen}]`;
   await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail: tagged, at });
+}
+
+/** Pure: the enqueue generation a queue OBSERVATION is scoped to (issue #1246 review) — the
+ * outstanding entry's generation when there is one, else an explicit EMPTY-generation sentinel: the
+ * newest ledger row id seen (0 for an empty ledger). Every attempt it could clear is already cleared,
+ * so a re-enqueue recorded after the observation always stays outstanding — never `undefined`, which
+ * would fall back to legacy unscoped semantics and clear that new attempt. */
+export function queueObservationGeneration(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+): number {
+  const entry = outstandingQueueEntry(rows, nowMs, { reclaimExpired: false });
+  if (entry !== null) return entry.generation;
+  let max = 0;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (Number.isFinite(id) && id > max) max = id;
+  }
+  return max;
 }
 
 /** Detail prefix of the merge worker's write-ahead reservation row for a NATIVE merge attempt. */
@@ -132,7 +156,7 @@ export function outstandingQueueEntry(
   rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
   nowMs: number = Date.now(),
   opts: { reclaimExpired?: boolean } = {},
-): { since?: string; generation?: number } | null {
+): { since?: string; generation: number } | null {
   let lastId = Number.NEGATIVE_INFINITY;
   let lastCleared = Number.NEGATIVE_INFINITY;
   if (opts.reclaimExpired !== false) rows = rows.filter((r) => !nativeReservationExpired(r, nowMs));
@@ -191,7 +215,7 @@ export async function hasOutstandingQueueEntry(
   prKey: string,
   probe?: NativeArmProbe,
   nowMs: number = Date.now(),
-): Promise<{ since?: string; generation?: number } | null> {
+): Promise<{ since?: string; generation: number } | null> {
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });
   const expired = rows.filter((r) => nativeReservationExpired(r, nowMs));

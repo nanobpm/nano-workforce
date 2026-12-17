@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { dequeuedGeneration, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, recordDequeued, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
+import { dequeuedGeneration, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, queueObservationGeneration, recordDequeued, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -137,10 +137,36 @@ test("generation-scoped dequeued row never clears a later re-enqueue", async () 
   const { data } = fakeData();
   const merges = data.table("merges", "id");
   await merges.insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:00:00Z" });
-  const gen = outstandingQueueEntry(await merges.find({ pr_key: "o/r#1" }))?.generation;
+  const gen = queueObservationGeneration(await merges.find({ pr_key: "o/r#1" }));
   await merges.insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:05:00Z" });
   await recordDequeued(data, "o/r#1", "withdrawn", "2026-12-01T00:06:00Z", gen);
   assertEquals(await hasOutstandingQueueEntry(data, "o/r#1"), { since: "2026-12-01T00:05:00Z", generation: 2 });
+});
+
+// Issue #1246 review: an observation that found NO outstanding entry (e.g. a withdrawal already
+// recorded whose wake-up publish failed) must still scope its withdrawal — to an empty-generation
+// sentinel — so a re-enqueue racing it is never cleared by legacy unscoped semantics.
+test("empty-generation sentinel: a withdrawal observing no entry never clears a racing re-enqueue", async () => {
+  assertEquals(queueObservationGeneration([]), 0);
+  const settled = [
+    { id: 1, outcome: "queued", at: "2026-12-01T00:00:00Z" },
+    { id: 2, outcome: "dequeued", detail: "x [gen 1]" },
+  ];
+  assertEquals(queueObservationGeneration(settled), 2);
+  for (const seed of [[], settled]) {
+    const { data } = fakeData();
+    const merges = data.table("merges", "id");
+    for (const r of seed) await merges.insert({ pr_key: "o/r#1", ...r });
+    const gen = queueObservationGeneration(await merges.find({ pr_key: "o/r#1" }));
+    await merges.insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:05:00Z" }); // timer re-enqueue
+    await recordDequeued(data, "o/r#1", "evicted: stale", "2026-12-01T00:06:00Z", gen);
+    assertEquals((await hasOutstandingQueueEntry(data, "o/r#1"))?.since, "2026-12-01T00:05:00Z");
+  }
+  // A non-finite generation fails safe (clears nothing), never unscoped.
+  const { data } = fakeData();
+  await data.table("merges", "id").insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:05:00Z" });
+  await recordDequeued(data, "o/r#1", "x", "2026-12-01T00:06:00Z", Number.NaN);
+  assertEquals((await hasOutstandingQueueEntry(data, "o/r#1")) !== null, true);
 });
 
 // PR #1314 review (human): a native merge reservation is a lease — released by a withdrawal, and
