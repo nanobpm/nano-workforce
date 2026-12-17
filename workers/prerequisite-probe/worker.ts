@@ -34,12 +34,34 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, un
     // parks (implement-cell for epic slices, feature.bpmn after releasing its repo lock). Upserting it
     // here keeps `/status` keyed on the instance that is actually waiting, whichever caller parked.
     const processKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
-    recordPrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey });
+    const runKey = await resolveRunKey(app.engine, processKey, app.log);
+    recordPrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, runKey });
     if (verdict === "open") return { prerequisiteState: verdict };
     settlePrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, state: verdict });
     if (verdict === "merged") return { prerequisiteState: verdict, retryNudge: resumeNudge(parent.prKey) };
     return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey) };
   };
+}
+
+type RootReader = { searchProcessInstances?: (f: { processInstanceKeys: string[] }) => Promise<readonly { rootProcessInstanceKey?: string }[]> };
+
+/** The owning run (root instance) of the wait helper, so `/status` reports the key that actually
+ *  cancels the parked run — cancelling the helper alone leaves its parent stuck. Best-effort: an engine
+ *  that omits the root (or a failed read) yields null, and the stored root is kept. */
+export async function resolveRunKey(
+  engine: RootReader | undefined,
+  processKey: string | null,
+  log: { warn: (m: string, d?: Record<string, unknown>) => void },
+): Promise<string | null> {
+  if (!processKey || !engine?.searchProcessInstances) return null;
+  try {
+    const [inst] = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
+    const root = inst?.rootProcessInstanceKey;
+    return typeof root === "string" && root !== "" ? root : null;
+  } catch (err: unknown) {
+    log.warn("prerequisite-probe: owning run key unresolved", { processKey, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
 }
 
 /** A failed parent read is classified through the ONE GitHub failure classifier (#1252) and logged;

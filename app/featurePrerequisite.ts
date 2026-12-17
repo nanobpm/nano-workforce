@@ -29,6 +29,7 @@ export interface FeaturePrerequisiteRow {
   source: string;
   state: string;
   process_key: string | null;
+  run_key?: string | null;
   reason: string | null;
   created_at: string;
   updated_at: string;
@@ -38,7 +39,12 @@ export interface FeaturePrerequisiteRow {
 export interface ParkedFeature {
   subjectKey: string;
   waitsOnPr: string;
+  /** The `prerequisite-wait` helper instance (lifecycle tracking only — cancelling it does NOT
+   *  release the owning run). */
   processInstanceKey: string | null;
+  /** The OWNING run's root process-instance key — the key to cancel the parked run with. Null when the
+   *  engine did not report the helper's root. */
+  runKey: string | null;
   since: string;
 }
 
@@ -105,15 +111,17 @@ const table = (data: DataLayer) => data.source().db;
  *  (and their settlements) apart. */
 export function recordPrerequisite(
   data: DataLayer,
-  e: { subjectKey: string; dependsOnKey: string; processKey: string | null },
+  e: { subjectKey: string; dependsOnKey: string; processKey: string | null; runKey?: string | null },
 ): void {
   const ts = new Date().toISOString();
+  // A probe that could not resolve the root this time never erases a root an earlier probe recorded.
   table(data).run(
-    `INSERT INTO feature_prerequisites (subject_key, depends_on_key, source, state, process_key, reason, created_at, updated_at)
-     VALUES (?, ?, ?, 'parked', ?, NULL, ?, ?)
+    `INSERT INTO feature_prerequisites (subject_key, depends_on_key, source, state, process_key, run_key, reason, created_at, updated_at)
+     VALUES (?, ?, ?, 'parked', ?, ?, NULL, ?, ?)
      ON CONFLICT (subject_key, depends_on_key, process_key) DO UPDATE SET state = 'parked',
+       run_key = COALESCE(excluded.run_key, feature_prerequisites.run_key),
        reason = NULL, updated_at = excluded.updated_at`,
-    [e.subjectKey, e.dependsOnKey, PREREQUISITE_SOURCE, e.processKey ?? "", ts, ts],
+    [e.subjectKey, e.dependsOnKey, PREREQUISITE_SOURCE, e.processKey ?? "", e.runKey ?? null, ts, ts],
   );
 }
 
@@ -163,6 +171,7 @@ export function readParkedPrerequisites(data: DataLayer): ParkedFeature[] {
         subjectKey: r.subject_key,
         waitsOnPr: r.depends_on_key,
         processInstanceKey: r.process_key ? r.process_key : null,
+        runKey: r.run_key ? r.run_key : null,
         since: r.created_at,
       }));
   } catch {

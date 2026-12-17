@@ -122,3 +122,30 @@ test("a parked edge whose owning wait was cancelled leaves /status; a live wait 
     assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-live", "PI-nofact"]);
   });
 });
+
+test("review #1392: /status reports the OWNING run key (the helper's root) to cancel, not only the helper", async () => {
+  await withApp(async (data) => {
+    let root: string | undefined = "ROOT-9";
+    const engine = { searchProcessInstances: async () => [{ rootProcessInstanceKey: root }] };
+    const app = { data, log, engine } as never;
+    const probe = makeProbe(async () => ({ merged: false, state: "open" }));
+    await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }, "PI-wait"), app);
+    assertEquals(readParkedPrerequisites(data).map((p) => [p.processInstanceKey, p.runKey]), [["PI-wait", "ROOT-9"]]);
+    root = undefined; // a later probe that cannot resolve the root keeps the recorded one
+    await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }, "PI-wait"), app);
+    assertEquals(readParkedPrerequisites(data)[0].runKey, "ROOT-9");
+  });
+});
+
+test("review #1392: an engine read failure or no engine leaves runKey null without failing the probe", async () => {
+  await withApp(async (data) => {
+    const engine = {
+      searchProcessInstances: async () => {
+        throw new Error("down");
+      },
+    };
+    const probe = makeProbe(async () => ({ merged: false, state: "open" }));
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#1" }, "PI-a"), { data, log, engine } as never), { prerequisiteState: "open" });
+    assertEquals(readParkedPrerequisites(data)[0].runKey, null);
+  });
+});

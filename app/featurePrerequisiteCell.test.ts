@@ -21,6 +21,7 @@ async function boot(parentStates: string[]) {
   await engine.deployResources([model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
   const agentRuns: Record<string, unknown>[] = [];
   const probes: string[] = [];
+  const lastAttempts: unknown[] = [];
   await engine.registerWorker("senior:feature", (job) => {
     agentRuns.push(vars(job));
     if (agentRuns.length === 1) return { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" };
@@ -29,9 +30,13 @@ async function boot(parentStates: string[]) {
   await engine.registerWorker("pr.slice-branch", () => ({}));
   await engine.registerWorker("pr.capture-friction", () => ({}));
   await engine.registerWorker("pr.detect-prerequisite", (job) => ({ prerequisitePr: vars(job).blockedOnPr ?? null }));
-  await engine.registerWorker("pr.prerequisite-probe", () => {
-    const s = parentStates[Math.min(probes.length, parentStates.length - 1)];
+  await engine.registerWorker("pr.prerequisite-probe", (job) => {
+    lastAttempts.push(vars(job).lastAttempt ?? null);
+    // Mirror the real probe: the last attempt on a still-open parent settles as `timed_out` and escalates.
+    const s0 = parentStates[Math.min(probes.length, parentStates.length - 1)];
+    const s = s0 === "open" && vars(job).lastAttempt === true ? "timed_out" : s0;
     probes.push(s);
+    if (s === "timed_out") return { prerequisiteState: s, status: "escalated", question: "Parent o/r#7 still open after the wait bound." };
     if (s === "merged") return { prerequisiteState: s, retryNudge: "\n\nparent merged" };
     if (s === "closed") return { prerequisiteState: s, status: "escalated", question: "Parent o/r#7 closed unmerged." };
     return { prerequisiteState: s };
@@ -45,7 +50,7 @@ async function boot(parentStates: string[]) {
     variables: { task: { id: "t1", prompt: "Build it." }, subjectKey: "o/r#100", agentSlaTimeout: "PT1H", escalationSlaTimeout: "PT1H", status: null, answer: null, question: null },
   });
   await settle();
-  return { engine, agentRuns, probes };
+  return { engine, agentRuns, probes, lastAttempts };
 }
 
 const escalations = async (engine: WasmEngineClient) => (await engine.openUserTasks()).filter((t) => t.elementId === "escalation");
@@ -64,6 +69,31 @@ test("a follow-up on an unmerged parent parks without a human task, and the pare
   assertEquals(agentRuns.length, 2, "the parent merging re-dispatched the agent");
   assert(String(agentRuns[1].appendPrompt).includes("parent merged"), "the re-run is told the parent merged");
   assertEquals((await escalations(engine)).length, 0, "no escalation at any point");
+});
+
+test("review #1392: the 7-day bound interrupts polling, runs ONE last-attempt probe, escalates once, then stops polling", async () => {
+  const { engine, agentRuns, probes, lastAttempts } = await boot(["open"]);
+  assertEquals(probes, ["open"]);
+  // Keep the parent open, polling every ten minutes, until just before the bound.
+  for (let i = 0; i < 6; i++) {
+    await engine.advanceTime(24 * 60 * 60_000);
+    await settle();
+  }
+  const before = probes.length;
+  assert(before > 1, "the ten-minute loop kept polling while the parent stayed open");
+  assert(lastAttempts.every((l) => l !== true), "no last-attempt marker before the bound");
+  assertEquals((await escalations(engine)).length, 0, "no escalation before the bound");
+  await engine.advanceTime(24 * 60 * 60_000 + 60_000);
+  await settle();
+  assertEquals(lastAttempts.filter((l) => l === true).length, 1, "exactly one last-attempt probe, carrying lastAttempt: true");
+  assertEquals(lastAttempts[lastAttempts.length - 1], true, "the last-attempt probe is the final probe");
+  assertEquals(probes[probes.length - 1], "timed_out");
+  assertEquals((await escalations(engine)).length, 1, "exactly one escalation for the timed-out parent");
+  const after = probes.length;
+  await engine.advanceTime(60 * 60_000 - 120_000); // stay inside the escalation SLA
+  await settle();
+  assertEquals(probes.length, after, "the boundary interrupted the polling loop: no probe after the bound");
+  assertEquals(agentRuns.length, 1, "the agent is not re-run before the human answers");
 });
 
 test("the parent closing unmerged escalates exactly once", async () => {

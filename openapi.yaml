@@ -366,7 +366,7 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [subjectKey, waitsOnPr, processInstanceKey, since]
+            required: [subjectKey, waitsOnPr, processInstanceKey, runKey, since]
             properties:
               subjectKey:
                 type: string
@@ -377,7 +377,15 @@ components:
               processInstanceKey:
                 type: string
                 nullable: true
-                description: The implement-cell instance parked on the parent.
+                description: >-
+                  The prerequisite-wait helper instance parked on the parent (lifecycle tracking only;
+                  cancelling it does not release the owning run).
+              runKey:
+                type: string
+                nullable: true
+                description: >-
+                  The owning run's root process-instance key — cancel THIS to cancel the parked run.
+                  Null when the engine did not report the helper's root.
               since:
                 type: string
                 description: When it parked (ISO-8601).
