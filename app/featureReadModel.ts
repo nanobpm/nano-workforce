@@ -32,7 +32,7 @@
 
 import { and, caseWhen, col, defineReadModel, type Expr, eq, exists, lit, neq, not, or, pcol, type ReadModel, when } from "@nanobpm/urban";
 import { deriveAckOpenFromTerminal, deriveListBucketFromTerminal, terminalStatusIn } from "./listBucket.ts";
-import { cancellationProvenance, cancelledStatusExpr, runCancellationLookup } from "./runTerminal.ts";
+import { cancellationProvenance, cancelledStatusExpr, RUN_TERMINAL_STATUS, runCancellationLookup } from "./runTerminal.ts";
 
 /** The 6 TRULY-terminal statuses that map to the `Done` stage — the single source of truth for the
  * terminal tier of the pipeline `stage`/`stage_state` derivations (and the `stepAxis` render tier).
@@ -104,10 +104,17 @@ const stage: Expr = caseWhen(
 
 /** The active stage's render state in the `kind:"pipeline"` column's vocabulary: `ok` (merged/
  * converged), `blocked` (terminal blocked), `failed` (failed/skipped/abandoned), else NULL (in
- * progress). A pure function of the terminal-folded `derived_status`, so a terminated run renders a
+ * progress, or operator-cancelled — a neutral stop). A pure function of the terminal-folded `derived_status`, so a terminated run renders a
  * terminal `failed` state instead of a frozen NULL. */
+/** The operator-cancel lookup alias (issue #995) — `LEFT JOIN delivery_graph_cancellations cx ON
+ * fr.process_key = cx.process_key`, the ONE shared cancellation rollup (app/runTerminal.ts). */
+export const FEATURE_CANCELLATION_LOOKUP = "cx";
+
 const stageState: Expr = caseWhen(
   [
+    // A committed operator cancel is a deliberate stop, not a failure: NEUTRAL (null), like the
+    // delivery-graph model (issue #994/#995). An un-cancelled out-of-band terminate stays `failed`.
+    when(eq(cancelledStatusExpr(col(EFFECTIVE_STATUS_COLUMN), FEATURE_CANCELLATION_LOOKUP), lit(RUN_TERMINAL_STATUS.operatorCancel)), lit(null)),
     when(statusIn("merged", "converged"), lit("ok")),
     when(eq(col(EFFECTIVE_STATUS_COLUMN), lit("blocked")), lit("blocked")),
     when(statusIn("failed", "skipped", "abandoned"), lit("failed")),
@@ -220,9 +227,6 @@ const ackOpen: Expr = deriveAckOpenFromTerminal(featureDismissableTerminal);
  * Base columns are identity pass-throughs (not derivations) and are listed in the migration directly. */
 export const FEATURE_READ_MODEL_DERIVED = ["stage", "stage_state", "stage_skipped", "attention", "list_bucket", "ack_open", "status", "cancelled_by", "cancelled_at", "cancel_reason"] as const;
 
-/** The operator-cancel lookup alias (issue #995) — `LEFT JOIN delivery_graph_cancellations cx ON
- * fr.process_key = cx.process_key`, the ONE shared cancellation rollup (app/runTerminal.ts). */
-export const FEATURE_CANCELLATION_LOOKUP = "cx";
 export type FeatureReadModelDerivedColumn = (typeof FEATURE_READ_MODEL_DERIVED)[number];
 
 /**

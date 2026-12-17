@@ -489,9 +489,10 @@ test("issue #995 — feature: an operator-cancelled run (terminated + COMMITTED 
   cx.run("pk-cancel", "superseded", 1);
   cx.run("pk-prov", "provisional", 0);
   const row = (key: string) =>
-    db.prepare("SELECT status, cancelled_by, cancelled_at, cancel_reason FROM feature_read_model WHERE feature_key = ?").get(key) as Record<string, unknown>;
-  assertEquals({ ...row("k-cancel") }, { status: "cancelled", cancelled_by: "jwulf", cancelled_at: "2026-12-01T00:00:00Z", cancel_reason: "superseded" });
-  assertEquals({ ...row("k-prov") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
-  assertEquals({ ...row("k-oob") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+    db.prepare("SELECT status, stage_state, cancelled_by, cancelled_at, cancel_reason FROM feature_read_model WHERE feature_key = ?").get(key) as Record<string, unknown>;
+  // A committed cancel is a deliberate stop: NEUTRAL pipeline state (null), never failure styling.
+  assertEquals({ ...row("k-cancel") }, { status: "cancelled", stage_state: null, cancelled_by: "jwulf", cancelled_at: "2026-12-01T00:00:00Z", cancel_reason: "superseded" });
+  assertEquals({ ...row("k-prov") }, { status: "abandoned", stage_state: "failed", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  assertEquals({ ...row("k-oob") }, { status: "abandoned", stage_state: "failed", cancelled_by: null, cancelled_at: null, cancel_reason: null });
   db.close();
 });
