@@ -1,3 +1,9 @@
+## [0.260.1](https://github.com/nanobpm/nano-workforce/compare/v0.260.0...v0.260.1) (2026-12-17)
+
+### Performance Improvements
+
+* **repo-lock:** take the repository-history scan outside the lock mutex ([#1356](https://github.com/nanobpm/nano-workforce/issues/1356)) ([441dfcc](https://github.com/nanobpm/nano-workforce/commit/441dfcc6125749e1002497d351e374ec1802c634)), closes [#1338](https://github.com/nanobpm/nano-workforce/issues/1338)
+
 ## [0.260.0](https://github.com/nanobpm/nano-workforce/compare/v0.259.0...v0.260.0) (2026-12-16)
 
 ### Features
