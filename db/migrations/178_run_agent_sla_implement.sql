@@ -1,4 +1,4 @@
--- 175_run_agent_sla_implement.sql — issue #1336: persist the implement (senior:feature) job's own
+-- 178_run_agent_sla_implement.sql — issue #1336: persist the implement (senior:feature) job's own
 -- SLA separately from the run's global budget, so the feature page shows both.
 -- Adds nullable implement_timeout/implement_source to run_agent_sla (NULL = no separate budget) and
 -- re-creates the feature_read_model VIEW VERBATIM from 161 with an extended agent_sla display column.
