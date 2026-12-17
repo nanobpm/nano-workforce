@@ -13,6 +13,7 @@ import {
   ReleaseGateInputError,
   releaseApprovalQuestion,
   releaseGates,
+  releaseGatesTracking,
   setReleaseGateGithubFactory,
   validateReleaseDecision,
 } from "./releaseGate.ts";
@@ -133,4 +134,19 @@ test("#1359 the record step fails closed on a missing/unknown decision or blank 
     }
     assert(threw, `rejects decision=${String(d)} triage=${String(t)}`);
   }
+});
+
+test("#1359 a terminated gate is tracked: derived status folds to abandoned and no reader sees it as awaiting approval", async () => {
+  const app = await boot([issue(10, 1)]);
+  const { gateKey, processInstanceKey } = await start(app);
+  await app.settle();
+  assertEquals((await releaseGatesTracking(app.db).find({ derived_status: "awaiting_approval" })).length, 1);
+  await app.engine.cancelInstance({ processInstanceKey });
+  await app.settle();
+  // The instance-tracking reconciler folds the terminal edge on its own poll (pollMs) — advance past it.
+  await app.advanceTime(6000);
+  assertEquals((await releaseGatesTracking(app.db).get(gateKey))?.derived_status, "abandoned");
+  assertEquals((await releaseGatesTracking(app.db).find({ derived_status: "awaiting_approval" })).length, 0);
+  const [view] = app.db.source().db.all<{ effective_status: string }>("SELECT effective_status FROM release_gates_view WHERE gate_key = ?", [gateKey]);
+  assertEquals(view?.effective_status, "abandoned", "the Deferred page reads the terminal status, not the frozen base row");
 });
