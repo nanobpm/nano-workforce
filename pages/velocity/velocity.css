@@ -135,3 +135,18 @@
   font-weight: 600;
   margin: 12px 0 4px;
 }
+
+.velocity .velocity-window {
+  display: inline-block;
+  color: #8a99aa;
+  margin: 0 0 8px;
+}
+
+.velocity .velocity-window select {
+  margin-left: 6px;
+  background: #121821;
+  color: #d7e0ea;
+  border: 1px solid #2a3442;
+  border-radius: 4px;
+  padding: 2px 6px;
+}

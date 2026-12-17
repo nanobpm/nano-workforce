@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
-import { buildChartModel, mountVelocity, renderChartSvg, renderDailyTable } from "../pages/velocity/mount.js";
+import { applyWindow, buildChartModel, DEFAULT_WINDOW_DAYS, localToday, mountVelocity, renderChartSvg, renderDailyTable, renderWindowSelect, WINDOWS } from "../pages/velocity/mount.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const MOUNT_JS = readFileSync(`${ROOT}pages/velocity/mount.js`, "utf8");
@@ -83,11 +83,12 @@ test("mountVelocity never overlaps polls and stops rendering after cleanup", asy
     });
   };
   const host = { innerHTML: "" };
-  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x" });
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x", today: () => "2026-12-16" });
   await new Promise((r) => setTimeout(r, 20));
   assertEquals(calls, 1, "no second poll while the first is still pending");
   releases.shift()!();
-  await new Promise((r) => setTimeout(r, 20));
+  // Wait for the condition, not a fixed wall-clock slice: a loaded host can delay the 1ms re-poll past 20ms.
+  for (let i = 0; i < 500 && calls < 2; i++) await new Promise((r) => setTimeout(r, 10));
   assert(calls >= 2, "the next poll is scheduled once the first settles");
   assertEquals(maxInFlight, 1);
   stop();
@@ -120,7 +121,7 @@ test("mountVelocity preserves an expanded daily-counts disclosure and its focus 
     },
     querySelector: () => details,
   };
-  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x" });
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x", today: () => "2026-12-16" });
   await tick();
   pending.shift()!(1);
   await tick();
@@ -140,4 +141,75 @@ test("mountVelocity preserves an expanded daily-counts disclosure and its focus 
   assertEquals(writes, before + 1, "changed data re-renders once");
   assertEquals(details!.open, true, "disclosure stays expanded");
   assert(summary.focused, "summary focus restored");
+});
+
+// Issue #347: a configurable window (last 14/30/90 days or all time).
+test("applyWindow scopes to the last N days ending today, zero-filling quiet and trailing days", () => {
+  const series = buildChartModel([
+    { day: "2026-11-01", merged: 9 },
+    { day: "2026-12-10", merged: 2 },
+  ]);
+  const w = applyWindow(series, 14, "2026-12-16");
+  assertEquals(w.length, 14);
+  assertEquals(w[0], { day: "2026-12-03", merged: 0 });
+  assertEquals(w[w.length - 1], { day: "2026-12-16", merged: 0 });
+  assertEquals(w.find((p) => p.day === "2026-12-10")?.merged, 2);
+  assertEquals(w.reduce((s, p) => s + p.merged, 0), 2, "merges before the window are excluded");
+  assertEquals(applyWindow(series, 0, "2026-12-16"), series, "all time is unscoped");
+});
+
+test("localToday formats the local calendar day", () => {
+  assertEquals(localToday(new Date(2026, 0, 5, 23, 59)), "2026-01-05");
+});
+
+test("renderWindowSelect offers 14/30 days and all time with the current window selected", () => {
+  const html = renderWindowSelect(14);
+  for (const w of WINDOWS) assert(html.includes(`<option value="${w.days}"`));
+  assert(html.includes('<option value="14" selected>'));
+  assert(!html.includes('<option value="30" selected>'));
+  assert(WINDOWS.some((w) => w.days === 14) && WINDOWS.some((w) => w.days === 30) && WINDOWS.some((w) => w.days === 0));
+  assertEquals(DEFAULT_WINDOW_DAYS, 30);
+});
+
+test("mountVelocity re-renders the chart when the window selector changes", async () => {
+  let listener: ((ev: unknown) => void) | undefined;
+  const host = {
+    innerHTML: "",
+    addEventListener: (_t: string, fn: (ev: unknown) => void) => { listener = fn; },
+    removeEventListener: () => { listener = undefined; },
+  };
+  const fakeFetch = async () => ({
+    ok: true,
+    json: async () => ({ rows: [{ day: "2026-11-01", merged: 9 }, { day: "2026-12-10", merged: 2 }] }),
+  });
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 60_000, dataUrl: "x", today: () => "2026-12-16", windowDays: 14 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert(host.innerHTML.includes("14 day(s) · 2 merged"), host.innerHTML);
+  listener!({ target: { value: "0", classList: { contains: (c: string) => c === "velocity-window-select" } } });
+  assert(host.innerHTML.includes("40 day(s) · 11 merged"), host.innerHTML);
+  assert(host.innerHTML.includes('<option value="0" selected>'));
+  stop();
+  assertEquals(listener, undefined, "cleanup detaches the listener");
+});
+
+test("mountVelocity shows the empty state for no merges even with a zero-filling window", async () => {
+  const host = { innerHTML: "", addEventListener: () => {}, removeEventListener: () => {} };
+  const fakeFetch = async () => ({ ok: true, json: async () => ({ rows: [] }) });
+  const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 60_000, dataUrl: "x", today: () => "2026-12-16" });
+  await new Promise((r) => setTimeout(r, 10));
+  const html = host.innerHTML;
+  stop();
+  assert(html.includes("No merges recorded yet."), html);
+  assert(!html.includes("day(s)"), html);
+});
+
+test("applyWindow never drops a merge bucketed on a server day ahead of the browser's today (tz skew)", () => {
+  const series = [
+    { day: "2026-12-15", merged: 1 },
+    { day: "2026-12-16", merged: 3 },
+  ];
+  const w = applyWindow(series, 14, "2026-12-15");
+  assertEquals(w.length, 14);
+  assertEquals(w[w.length - 1], { day: "2026-12-16", merged: 3 });
+  assertEquals(w.reduce((a, p) => a + p.merged, 0), 4);
 });

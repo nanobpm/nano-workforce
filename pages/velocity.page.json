@@ -124,7 +124,7 @@
       "type": "text",
       "id": "subtitle",
       "props": {
-        "text": "Merged-per-day throughput \u2014 how many PRs the fleet landed each calendar day (local time), derived directly from the merge audit trail. Days with no merges plot as zero.",
+        "text": "Merged-per-day throughput \u2014 how many PRs the fleet landed each calendar day (local time), derived directly from the merge audit trail. Days with no merges plot as zero. Use the window selector to scope the chart to the last 14, 30 or 90 days, or all time.",
         "variant": "sub"
       }
     },
