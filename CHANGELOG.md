@@ -1,3 +1,9 @@
+## [0.273.1](https://github.com/nanobpm/nano-workforce/compare/v0.273.0...v0.273.1) (2026-12-17)
+
+### Bug Fixes
+
+* **delivery-graph:** create/adopt PR after supervisor push before the required-PR producer gate ([#1312](https://github.com/nanobpm/nano-workforce/issues/1312)) ([a036899](https://github.com/nanobpm/nano-workforce/commit/a036899654ac28acc17939fe08ddd54227842b26)), closes [#1201](https://github.com/nanobpm/nano-workforce/issues/1201)
+
 ## [0.273.0](https://github.com/nanobpm/nano-workforce/compare/v0.272.1...v0.273.0) (2026-12-17)
 
 ### Features
