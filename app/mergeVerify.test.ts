@@ -149,3 +149,26 @@ test("#1246 mergePr (REST): a hung confirmation after an accepted-but-unmerged P
     else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
   }
 });
+
+test("#1246 mergePr (REST): a non-2xx body read that fails past the deadline is an uncertain block, not a throw", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = (async () => {
+    const body = new ReadableStream({
+      start(c) {
+        c.error(new Error("aborted mid-body"));
+      },
+    });
+    return new Response(body, { status: 502, statusText: "Bad Gateway" });
+  }) as typeof fetch;
+  try {
+    const res = await mergePr("o/r", 1137, "test-token", { ...OPTS, timeoutMs: 300 });
+    assert.equal(res?.outcome, "blocked");
+    assert.equal(res && "uncertain" in res ? res.uncertain : undefined, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+});

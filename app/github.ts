@@ -3250,7 +3250,16 @@ async function mergePrUnfenced(
     if (body.merged === true) return { outcome: "merged", detail: "merged" };
     return await verifiedMergeOutcome(repo, number, token, "merge accepted", deadlineAt);
   }
-  const detail = `github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim();
+  // The response BODY read shares the request's abort signal: a deadline that expires after the
+  // headers arrive rejects here, and must map to the same uncertain `blocked` as a transport abort.
+  let text: string;
+  try {
+    text = await r.text();
+  } catch (err) {
+    if (opts.timeoutMs === undefined) throw err;
+    return { outcome: "blocked", detail: `github ${r.status} ${r.statusText}: response body did not complete within ${opts.timeoutMs} ms: ${err instanceof Error ? err.message : String(err)}`, uncertain: true };
+  }
+  const detail = `github ${r.status} ${r.statusText}: ${text.slice(0, 300)}`.trim();
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };

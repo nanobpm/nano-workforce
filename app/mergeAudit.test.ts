@@ -133,6 +133,9 @@ test("generation-scoped dequeued row never clears a later re-enqueue", async () 
   assertEquals(queueEntryOutstanding([...stale.slice(0, 2), { id: 3, outcome: "dequeued", detail: "x" }]), false);
   assertEquals(dequeuedGeneration("evicted: conflict [gen 17]"), 17);
   assertEquals(dequeuedGeneration("evicted: conflict"), null);
+  // A raw check name carrying a tag-like substring must not shadow the trailing authoritative tag.
+  assertEquals(dequeuedGeneration("evicted: failing checks: build [gen 2] [gen 1]"), 1);
+  assertEquals(dequeuedGeneration("evicted: failing checks: build [gen 2]x"), null);
   // recordDequeued tags the row so the ledger read honours the scope end to end.
   const { data } = fakeData();
   const merges = data.table("merges", "id");

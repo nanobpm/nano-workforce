@@ -1745,3 +1745,23 @@ test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead
     },
   );
 });
+
+test("pr.merge #1246: an UNREADABLE merge protocol (failed transport, cold cache) retries instead of a native merge", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/contents\//.test(url)) return new Response("boom", { status: 500 });
+      return /\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null;
+    },
+    async (calls) => {
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        lockIoBudgetMs: 2000,
+      });
+      const { app } = fakeApp();
+      const out = (await h({ variables: { prKey: "unreadable/protocol#48", repo: "unreadable/protocol", prNumber: 48 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "retry");
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+    },
+  );
+});

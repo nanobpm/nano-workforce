@@ -77,7 +77,9 @@ export async function recordUnlessRepeat(data: DataLayer, row: MergeAuditRow): P
 export const DEQUEUED_OUTCOME = "dequeued";
 
 /** Detail tag scoping a `dequeued` row to the enqueue GENERATION it observed (issue #1246). */
-const GENERATION_TAG = /\[gen (\d+)\]/;
+// Anchored to the END: `recordDequeued` appends the tag last, and an eviction detail can embed raw
+// check names (e.g. a check literally named `build [gen 2]`) that must never be read as the generation.
+const GENERATION_TAG = /\[gen (\d+)\]$/;
 
 /** Pure: the enqueue generation a `dequeued` row is scoped to — the id of the newest attempt row
  * (`queued` / `enqueue-posted`) the withdrawal observed — or null for an untagged (legacy) row. */

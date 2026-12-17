@@ -59,7 +59,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
-import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
@@ -162,8 +162,9 @@ export function makeHandler(deps: {
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
   /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
   lockIoBudgetMs?: number;
-  /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocol}. */
-  loadProtocol?: (repo: string, token: string) => Promise<MergeProtocol>;
+  /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
+   * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
+  loadProtocol?: (repo: string, token: string) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   enqueueConfirm?: {
     timeoutMs?: number;
@@ -183,7 +184,7 @@ export function makeHandler(deps: {
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const lockIoMs = deps.lockIoBudgetMs ?? LOCK_IO_BUDGET_MS;
-  const loadProtocol = deps.loadProtocol ?? loadMergeProtocol;
+  const loadProtocol = deps.loadProtocol ?? ((r: string, t: string) => loadMergeProtocolChecked(r, t));
   const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
