@@ -1483,15 +1483,14 @@ export async function recordIssueSignals(
   const fps = [...new Set(signalFingerprints.filter((f) => f !== ""))].slice(0, 200);
   if (fps.length === 0) return;
   const at = now.toISOString();
-  await serialTx(data.open(), async (t) => {
-    // When a sweep holder is given, the coverage write is fenced on its lease INSIDE the transaction:
-    // an expired or superseded sweep must not alter shared overlap/regression state (issue #1382 review).
-    if (holder !== undefined) {
-      const owned = await t.exec("UPDATE friction_sweep_lock SET updated_at = updated_at WHERE id = ? AND holder = ? AND expires_at > ?", [LEASE_ID, holder, at]);
-      if (holder === "" || owned.changed !== 1) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
-    }
+  // Synchronous critical section (issue #1382 review): `acquireLease` writes outside the `serialTx`
+  // queue, so an async transaction could let a takeover interleave at an `await` between the fence
+  // check and the inserts. With no await between BEGIN and COMMIT nothing can interleave.
+  await syncTx(data.source().db, (t) => {
+    // An expired or superseded sweep must not alter shared overlap/regression state.
+    if (holder !== undefined && !leaseFenceHolds(t, holder, at)) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
     for (const fp of fps) {
-      await t.exec("INSERT OR IGNORE INTO friction_issue_signals (repo, issue_number, fingerprint, created_at) VALUES (?, ?, ?, ?)", [repo, issueNumber, fp, at]);
+      t.exec("INSERT OR IGNORE INTO friction_issue_signals (repo, issue_number, fingerprint, created_at) VALUES (?, ?, ?, ?)", [repo, issueNumber, fp, at]);
     }
   });
 }
