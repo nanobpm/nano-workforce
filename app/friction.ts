@@ -26,7 +26,7 @@ import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSync, serialTx } from "./serialTx.ts";
 
 /** The friction-sweep BPMN process id (resources/processes/friction-sweep.bpmn). */
 export const FRICTION_PROCESS_ID = "friction-sweep";
@@ -829,6 +829,16 @@ export interface CollectDeps {
   log?: { warn(msg: string, meta?: Record<string, unknown>): void };
   /** Per-sweep history byte cap (default {@link HISTORY_SWEEP_BYTE_CAP}). */
   historyByteCap?: number;
+  /** Clock read at COMMIT time for the lease-expiry fence (default `() => new Date()`). `now` is the
+   *  sweep's start instant; a collect that outlives its lease must be judged against the commit-time
+   *  clock, not the captured start, or an expired-but-not-yet-taken-over lease still writes. */
+  clock?: () => Date;
+  /** Fencing token (issue #1075): the lease holder this collect runs under — the sweep's
+   *  process-instance key. When set, the commit transaction re-checks INSIDE the transaction that
+   *  this holder still holds the unexpired singleton lease, and persists nothing (`superseded`)
+   *  otherwise, so a sweep whose lease expired and was taken over can never write shared state
+   *  (watermark, swept-run ledger, signals) after its successor acquired it. */
+  fence?: string;
 }
 
 export interface CollectResult {
@@ -1171,11 +1181,17 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const counts = countByKind(signals);
   const at = deps.now.toISOString();
   const status: CollectResult["status"] = signals.length > 0 ? "collected" : "noop";
-  const superseded = await serialTx(data.open(), async (t) => {
+  // The commit runs SYNCHRONOUSLY on the raw connection (issue #1075 review): the async gateway `tx`
+  // awaits its callback on a SHARED connection without serialization, so an `acquireLease` takeover
+  // landing at any `await` after the fence check would join this very transaction and the stale sweep
+  // would keep writing. With no `await` between BEGIN and COMMIT, nothing can interleave — the fence
+  // check and every guarded write are one uninterruptible critical section.
+  const superseded = await syncTx(data.source().db, (t) => {
+    if (deps.fence !== undefined && !leaseFenceHolds(t, deps.fence, (deps.clock ?? (() => new Date()))().toISOString())) return true; // lease lost — persist nothing
     const cas =
       priorWatermark === null
-        ? await t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])
-        : await t.exec("UPDATE friction_watermark SET watermark = ?, updated_at = ? WHERE id = ? AND watermark = ?", [
+        ? t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])
+        : t.exec("UPDATE friction_watermark SET watermark = ?, updated_at = ? WHERE id = ? AND watermark = ?", [
             windowEnd,
             at,
             WATERMARK_ID,
@@ -1183,7 +1199,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
           ]);
     if (cas.changed !== 1) return true; // a concurrent sweep claimed this window — persist nothing
     for (const r of fullyRead) {
-      await t.exec(`INSERT INTO friction_swept_runs (run_key, run_instant, sweep_key, swept_at) VALUES (?, ?, ?, ?)
+      t.exec(`INSERT INTO friction_swept_runs (run_key, run_instant, sweep_key, swept_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(run_key) DO UPDATE SET run_instant = excluded.run_instant, sweep_key = excluded.sweep_key, swept_at = excluded.swept_at`, [
         r.key,
         r.instant,
@@ -1193,14 +1209,14 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
     }
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
-    await t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
+    t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
     for (const s of signals) {
-      await t.exec(
+      t.exec(
         "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [s.id, sweepKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at],
       );
     }
-    await t.exec(
+    t.exec(
       `INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count,
          tool_error_count, permission_block_count, timeout_count, missing_generated_count, repeated_command_count,
          failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at)
@@ -1331,6 +1347,44 @@ export function signalRunUrls(data: DataLayer, sweepKey: string, signalFingerpri
       [sweepKey, ...fps, MAX_EVIDENCE_LINKS],
     )
     .map((r) => String(r.u));
+}
+
+/** The synchronous statement surface the commit critical section uses (mirrors the gateway's
+ *  `exec`/`query` shape so the guarded SQL reads the same). */
+interface SyncTx {
+  exec(sql: string, params?: unknown[]): { changed: number };
+  query<T extends object>(sql: string, params?: unknown[]): T[];
+}
+
+/** Run `fn` in one SQLite transaction with NO await between BEGIN and COMMIT, so no other task on the
+ *  shared connection (e.g. a lease takeover) can interleave its statements into it. */
+function syncTx<R>(db: ReturnType<DataLayer["source"]>["db"], fn: (t: SyncTx) => R): Promise<R> {
+  // Queued on the shared `serialTx` coordinator so it never BEGINs inside another handler's open,
+  // awaiting transaction; the body still runs with no await between BEGIN and COMMIT.
+  return serialSync(() => syncTxNow(db, fn));
+}
+
+function syncTxNow<R>(db: ReturnType<DataLayer["source"]>["db"], fn: (t: SyncTx) => R): R {
+  const t: SyncTx = {
+    exec: (sql, params) => ({ changed: db.run(sql, params).changes }),
+    query: <T extends object>(sql: string, params?: unknown[]) => db.all<T>(sql, params),
+  };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const out = fn(t);
+    db.exec("COMMIT");
+    return out;
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+/** The fencing check (issue #1075), evaluated inside the SAME synchronous transaction as the write it
+ *  guards: does `holder` still hold the unexpired singleton lease at `nowIso`? */
+function leaseFenceHolds(t: SyncTx, holder: string, nowIso: string): boolean {
+  if (holder === "") return false;
+  return t.query<{ ok: number }>("SELECT 1 AS ok FROM friction_sweep_lock WHERE id = ? AND holder = ? AND expires_at > ?", [LEASE_ID, holder, nowIso]).length > 0;
 }
 
 /** Whether `holder` holds the sweep lease right now (unexpired). */

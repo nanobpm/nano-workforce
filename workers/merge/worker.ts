@@ -196,7 +196,8 @@ export function makeHandler(deps: {
   // state first and complete the loop directly. Runs AFTER ensurePr so the `merges` audit row has its
   // FK parent, and BEFORE the base-guard/protocol logic. Best-effort: a transport hiccup falls through
   // to the normal path rather than blocking a genuine merge.
-  const pre = await fetchPrState(repo, prNumber, token).catch(() => null);
+  // Right before a merge: a FRESH read through the snapshot fragment, never a cached one (#1344).
+  const pre = await fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null);
   const liveness = classifyPrLiveness(pre);
   // Verify-before-terminal (issue #1221, PR #1224 review): `fetchPrState`'s `merged` is a weaker OR
   // predicate, and a `merged` audit row alone makes the read model report terminal success. Only

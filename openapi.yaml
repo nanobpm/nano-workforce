@@ -2628,7 +2628,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla, implementAgentSla]
       properties:
         converge:
           type: boolean
@@ -2675,6 +2675,18 @@ components:
             source:
               type: string
               description: explicit | label:<name> | default
+        implementAgentSla:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [timeout, source]
+          description: The implement (senior:feature) job's own SLA (issue 1336); null when the run kind seeds none.
+          properties:
+            timeout:
+              type: string
+            source:
+              type: string
+              description: explicit | label:<name> | type:<jobType> (e.g. type:senior:feature, the normal feature/plan default) | default
     SubmitResult:
       type: object
       required:

@@ -20,3 +20,12 @@ export function serialTx<H, T>(src: TxCapable<H>, fn: (t: H) => Promise<T>): Pro
   tail = run.catch(() => undefined);
   return run;
 }
+
+/** Run a fully SYNCHRONOUS critical section (its own BEGIN…COMMIT with no await inside) through the
+ *  SAME process-wide queue, so it never issues a nested BEGIN while a `serialTx` transaction is open
+ *  and awaiting (issue #1075 review). The body itself stays uninterruptible. */
+export function serialSync<T>(fn: () => T): Promise<T> {
+  const run = tail.then(() => fn());
+  tail = run.catch(() => undefined);
+  return run;
+}

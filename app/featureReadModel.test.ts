@@ -31,7 +31,7 @@ import { deriveListBucket, deriveStage } from "./stage.ts";
 const MIG = (name: string) => readFileSync(fileURLToPath(new URL(`../db/migrations/${name}`, import.meta.url)), "utf8");
 const PAGE = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`../pages/${name}`, import.meta.url)), "utf8"));
 
-const MIGRATION_LATEST = "161_run_agent_sla.sql";
+const MIGRATION_LATEST = "178_run_agent_sla_implement.sql";
 
 // The base `feature_runs` shape the VIEW reads, plus the `user_tasks` inbox (034) the `attention`
 // derivation `EXISTS`-reads, plus a stand-in for the managed `feature_runs__tracking` derived VIEW
@@ -62,6 +62,8 @@ function viewDb(): DatabaseSync {
     `CREATE VIEW feature_runs__tracking AS
        SELECT f.*, COALESCE(f.derived_status_override, f.status) AS derived_status FROM feature_runs f;`,
   );
+  // 175 ALTERs the `run_agent_sla` table 161 creates, so apply that base first.
+  db.exec(MIG("161_run_agent_sla.sql"));
   db.exec(MIG(MIGRATION_LATEST));
   return db;
 }
@@ -437,6 +439,18 @@ test("RED/GREEN #503: a DERIVE-ONLY terminated run (base status frozen at 'runni
   assertEquals(row.attention, null, "the stale ⚠ badge is gone once the run is terminated");
   assertEquals(row.list_bucket, "active", "a just-cancelled run sits in Active until dismissed");
   assertEquals(row.ack_open, 1, "the derive-only terminated run is dismissable (ack_open=1) though base status is frozen non-terminal");
+});
+
+test("#1336: agent_sla shows the implement budget beside the global one (and only the global when none)", () => {
+  const db = viewDb();
+  for (const k of ["o/r#1", "o/r#2"]) {
+    db.prepare("INSERT INTO feature_runs (feature_key, status) VALUES (?, 'running')").run(k);
+  }
+  db.prepare("INSERT INTO run_agent_sla VALUES ('o/r#1', 'PT2H', 'default', 'now', 'PT3H', 'type:senior:feature')").run();
+  db.prepare("INSERT INTO run_agent_sla (subject_key, timeout, source, updated_at) VALUES ('o/r#2', 'PT4H', 'explicit', 'now')").run();
+  const sla = (k: string) => (db.prepare("SELECT agent_sla FROM feature_read_model WHERE feature_key = ?").get(k) as { agent_sla: string }).agent_sla;
+  assertEquals(sla("o/r#1"), "PT2H (default); implement: PT3H (type:senior:feature)");
+  assertEquals(sla("o/r#2"), "PT4H (explicit)");
 });
 
 test("the Feature page binds the derived feature_read_model VIEW (not the raw feature_runs table)", () => {

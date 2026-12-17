@@ -92,9 +92,11 @@ import {
   markPullRequestReady,
   nativeMergeArmed,
   type PrState,
+  prefetchPrSnapshots,
   removeCopilotReviewer,
   requestCopilotReview,
   runGh,
+  runInPollPass,
   useGh,
 } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
@@ -2230,6 +2232,14 @@ export function workforceOwnedProcessKeys(data: DataLayer): string[] {
     "SELECT DISTINCT process_key AS k FROM delivery_units WHERE process_key IS NOT NULL AND (dispatch_status IS NULL OR dispatch_status != 'settled')",
   );
   return [...new Set([...prs, ...units].map((r) => r.k))];
+}
+
+/** Issue #1344: the PRs this pass's stages will read — every PR row on an active status. */
+export function trackedPrRefs(data: DataLayer): { repo: string; number: number }[] {
+  return data.source().db.all<{ repo: string; number: number }>(
+    `SELECT DISTINCT repo, number FROM pull_requests WHERE status IN (${PR_ACTIVE_STATUSES.map(() => "?").join(",")})`,
+    [...PR_ACTIVE_STATUSES],
+  );
 }
 
 /** Whether a tracked PR row is orphaned (see {@link ORPHANED_PR_STATUS}). Exported for tests. */
@@ -7423,10 +7433,24 @@ export async function pollOnce(
   engineRest?: EngineRest,
   opts: { github?: boolean } = {},
 ) {
+  // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
+  return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
+}
+
+async function pollOncePass(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest: EngineRest | undefined,
+  opts: { github?: boolean },
+) {
   // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
   // the local/engine reconciliation stages still run on the base cadence.
   const github = opts.github !== false;
   if (github) {
+    // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
+    // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
+    await prefetchPrSnapshots(trackedPrRefs(data), token);
     await pollReviews(data, engine, token);
     await pollMerges(data, engine, token, engineRest);
   }

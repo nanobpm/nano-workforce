@@ -38,6 +38,8 @@
           <nano:extend name="agentSlaTimeout" type="string" />
           <nano:extend name="agentSlaSource" type="string" optional="true" />
           <nano:extend name="baseBranch" type="string" />
+          <nano:extend name="implementAgentSlaTimeout" type="string" optional="true" />
+          <nano:extend name="implementAgentSlaSource" type="string" optional="true" />
           <nano:extend name="baseBranchBrief" type="string" optional="true" />
           <nano:extend name="customInstructions" type="string" optional="true" />
           <nano:reference name="readinessProbes" ref="ReadinessProbe" list="true" optional="true" />
@@ -389,7 +391,8 @@
           <zeebe:input source="=if (is defined(transcriptUrlBase)) then transcriptUrlBase else null" target="transcriptUrlBase" />
           <zeebe:input source="=if (is defined(escalationAssignee)) then escalationAssignee else null" target="escalationAssignee" />
           <zeebe:input source="=escalationSlaTimeout" target="escalationSlaTimeout" />
-          <zeebe:input source="=agentSlaTimeout" target="agentSlaTimeout" />
+          <zeebe:input source="=if (is defined(implementAgentSlaTimeout) and implementAgentSlaTimeout != null) then implementAgentSlaTimeout else agentSlaTimeout" target="agentSlaTimeout" />
+          <zeebe:input source="=if (is defined(implementAgentSlaSource) and implementAgentSlaSource != null) then implementAgentSlaSource else null" target="agentSlaSource" />
           <zeebe:input source="=featureKey" target="subjectKey" />
           <zeebe:input source="=if (is defined(repo)) then repo else null" target="repo" />
           <zeebe:input source="=if (is defined(issue)) then issue else null" target="issue" />
