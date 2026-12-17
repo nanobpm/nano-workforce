@@ -11,7 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
-import handler, { makeHandler } from "./worker.ts";
+import handler, { makeHandler, phaseCappedTimeoutMs } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -1764,4 +1764,12 @@ test("pr.merge #1246: an UNREADABLE merge protocol (failed transport, cold cache
       assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
     },
   );
+});
+
+test("phaseCappedTimeoutMs caps the transport timeout to the remaining phase budget (issue #1246)", () => {
+  assertEquals(phaseCappedTimeoutMs(5000, 120), 120);
+  assertEquals(phaseCappedTimeoutMs(5000, 9000), 5000);
+  assertEquals(phaseCappedTimeoutMs(5000, 0), 1);
+  assertEquals(phaseCappedTimeoutMs(5000, -50), 1);
+  assertEquals(phaseCappedTimeoutMs(5000, Number.NaN), 1);
 });

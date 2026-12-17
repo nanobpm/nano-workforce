@@ -100,6 +100,16 @@ interface Out extends Record<string, unknown> {
 // The backstop's review reader — the SAME shape the converge-gate binds (`{ body, commitId }`,
 // `null` = unverifiable). Injectable so tests drive the missing/stale/head-current matrix without
 // a transport.
+/**
+ * Transport timeout for an I/O step inside a budgeted phase (issue #1246): never longer than the lock
+ * I/O budget NOR the phase's remaining budget, so the request cannot outlive the race that releases
+ * the dependency lock. Floors at 1 ms (an exhausted budget times out immediately, never unbounded).
+ */
+export function phaseCappedTimeoutMs(lockIoMs: number, remainingMs: number): number {
+  const r = Number.isFinite(remainingMs) ? remainingMs : 0;
+  return Math.max(1, Math.min(lockIoMs, Math.floor(r)));
+}
+
 export type MergeReviewReader = (repo: string, prNumber: number) => Promise<{ body: string; commitId: string | null } | null>;
 
 /** Absolute budget for the enqueue post phase: the 600 s `pr.merge` timeout (nano.app.json) minus the
@@ -760,7 +770,7 @@ export function makeHandler(deps: {
             // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
             // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
             const postOutcome = await postEnqueueCommentWithRetry({
-              post: () => enqueueViaComment(repo, prNumber, token, comment, lockIoMs),
+              post: () => enqueueViaComment(repo, prNumber, token, comment, phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock())),
               // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
               // "unknown" → deferred, write-ahead anchor kept), never one that outlives the job timeout.
               findPosted: async () =>
@@ -778,7 +788,7 @@ export function makeHandler(deps: {
               beforeRetry: async () => {
                 const hold = await remoteHold();
                 if (hold !== null) return hold;
-                const h = await boundedRead(() => readHeadSha(repo, prNumber), lockIoMs);
+                const h = await boundedRead(() => readHeadSha(repo, prNumber), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
                 if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
                 return await intentHold();
