@@ -187,7 +187,12 @@ function fakeApp(
     // empty list (read-as-absence → availability probe → null → no-advance) by default so a test
     // exercises the AVAILABILITY-AWARE default reader unless it injects its own readAgentWork or a
     // non-empty instance list.
-    engine: { searchAgentInstances },
+    // Engine liveness double (#846 review): the owning instance is ACTIVE unless a test overrides it.
+    engine: {
+      searchAgentInstances,
+      searchProcessInstances: async (q: { processInstanceKeys: string[] }): Promise<unknown[]> =>
+        q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state: "ACTIVE" })),
+    },
     log: { info() {}, warn() {}, error() {}, debug() {} },
     data: {
       table(_name: string, _key: string) {
@@ -1632,6 +1637,31 @@ test("progress-check: the promoter's stillOwns re-checks run ownership (#846 rev
     await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
     await handler({ processInstanceKey: "other", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
     assertEquals(owns, [true]);
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: a cancelled run (unchanged process key, instance TERMINATED) never promotes the draft (#846 review)", async () => {
+  const owns: boolean[] = [];
+  promoteDraftForTest = async (_repo, _n, stillOwns) => {
+    owns.push(await stillOwns());
+    return "not-applicable";
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    for (const state of ["TERMINATED", "THROW"]) {
+      const { app } = fakeApp({ last_round_head: "sha-1", process_key: "pik" });
+      app.engine.searchProcessInstances = async (q: { processInstanceKeys: string[] }) => {
+        if (state === "THROW") throw new Error("engine unreachable");
+        return q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state }));
+      };
+      await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    }
+    assertEquals(owns, [false, false]);
   } finally {
     promoteDraftForTest = undefined;
   }

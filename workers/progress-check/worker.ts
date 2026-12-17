@@ -28,6 +28,7 @@ import {
   promoteFirstPushDraft,
   updateBranchRef,
 } from "../../app/github.ts";
+import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
@@ -463,7 +464,7 @@ export function makeHandler(deps: {
         const pRepo = repo ?? target?.repo;
         const pNumber = typeof prNumber === "number" ? prNumber : target?.number;
         if (pRepo && typeof pNumber === "number") {
-          const promoted = await (deps.promoteDraft ?? defaultPromoteDraft)(pRepo, pNumber, async () => !(await isSuperseded())).catch((): FirstPushDraftPromotion => "failed");
+          const promoted = await (deps.promoteDraft ?? defaultPromoteDraft)(pRepo, pNumber, async () => !(await isSuperseded()) && (await processInstanceActive(app.engine, job.processInstanceKey))).catch((): FirstPushDraftPromotion => "failed");
           if (promoted !== "not-applicable") app.log.info("progress-check first-push draft promotion", { prKey, promoted });
         }
       }

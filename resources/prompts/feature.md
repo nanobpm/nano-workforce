@@ -81,7 +81,7 @@ Branch off — and open your PR against — the repository's **default branch**,
 UNLESS your appended task context carries a **"Base branch (authoritative)"**
 note pinning an epic integration branch. When it does, that branch wins
 everywhere below: branch off `origin/<that branch>`, read the epic's latest
-landed state there, and pass `gh pr create --base <that branch> --head feat/<task.id>`. A PR opened
+landed state there, and pass `gh pr create --draft --base <that branch> --head feat/<task.id>`. A PR opened
 against the wrong base will not be merged into the epic.
 
 ## What to do

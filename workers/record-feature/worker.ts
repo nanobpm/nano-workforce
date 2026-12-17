@@ -34,6 +34,7 @@ import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim 
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, featureRunsTracking, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
 import { compareCommits, createPullRequest, type FirstPushDraftPromotion, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead, promoteFirstPushDraft } from "../../app/github.ts";
+import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
@@ -76,13 +77,17 @@ export async function featureRunStillOwns(
   data: Parameters<typeof featureRunsTracking>[0],
   featureKey: string,
   processKey: string,
+  engine: Parameters<typeof processInstanceActive>[0],
 ): Promise<boolean> {
   if (processKey === "") return false;
   const row = await featureRunsTracking(data)
     .get(featureKey)
     .catch(() => undefined);
   if (!row || row.process_key === null || String(row.process_key) !== processKey) return false;
-  return !NON_OWNING_DERIVED.has(String(row.derived_status ?? row.status));
+  if (NON_OWNING_DERIVED.has(String(row.derived_status ?? row.status))) return false;
+  // `opened` is outside the binding's activeStatuses, so the tracking view never folds a terminated
+  // run to `abandoned` once it was recorded — ask the engine whether this incarnation still runs.
+  return processInstanceActive(engine, processKey);
 }
 
 /** Pure (issue #846 review): does this delivered run end WITHOUT the convergence loop, so nothing else
@@ -259,7 +264,7 @@ const handle = async (
   // loop, so promote the draft here — the run's last word on the PR. Best-effort: never fails the run.
   if (parsed && isRaiseOnlyDelivery(status, prKey, job.variables.converge)) {
     const processKey = job.processInstanceKey === undefined || job.processInstanceKey === null ? "" : String(job.processInstanceKey);
-    const promoted = await promoteDraft(parsed.repo, parsed.number, () => featureRunStillOwns(app.data, featureKey, processKey)).catch((): FirstPushDraftPromotion => "failed");
+    const promoted = await promoteDraft(parsed.repo, parsed.number, () => featureRunStillOwns(app.data, featureKey, processKey, app.engine)).catch((): FirstPushDraftPromotion => "failed");
     if (promoted !== "not-applicable") app.log.info("record-feature: raise-only draft promotion", { featureKey, prKey, promoted });
   }
 
