@@ -690,6 +690,8 @@ export interface FrictionGithub {
   listIssuesSincePage(repo: string, since: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<{ url: string }>;
+  /** Every comment body on an issue — the write-replay reconcile reads them for this sweep's marker. */
+  listComments(repo: string, issueNumber: number): Promise<string[]>;
   /** Replace an issue's body. */
   updateIssueBody(repo: string, issueNumber: number, body: string): Promise<void>;
 }
@@ -790,12 +792,29 @@ export function frictionGithub(token: string): FrictionGithub {
       const res = await api("POST", `repos/${repo}/issues/${issueNumber}/comments`, { body });
       return { url: isRecord(res) && typeof res.html_url === "string" ? res.html_url : `https://github.com/${repo}/issues/${issueNumber}` };
     },
+    async listComments(repo, issueNumber) {
+      const out: string[] = [];
+      for (let page = 1; page <= ISSUE_PAGE_CAP; page++) {
+        const res = await api("GET", `repos/${repo}/issues/${issueNumber}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(res)) throw new Error(`GitHub comments list for ${repo}#${issueNumber} returned a non-array`);
+        for (const c of res) if (isRecord(c) && typeof c.body === "string") out.push(c.body);
+        if (res.length < 100) return out;
+      }
+      throw new Error(`friction sweep: more than ${ISSUE_PAGE_CAP} pages of comments on ${repo}#${issueNumber} — refusing to write`);
+    },
   };
 }
 
 /** The hidden marker a filed finding carries, so a later sweep dedupes by fingerprint, not by title. */
 export function fingerprintMarker(fingerprint: string): string {
   return `<!-- nano-friction-fingerprint: ${fingerprint} -->`;
+}
+
+/** The hidden per-sweep marker every issue / recurrence comment a sweep posts carries (issue #1077).
+ *  A replayed `pr.friction-file` job (same sweep key) reconciles against it before posting, so a
+ *  retry after a partial write never re-posts the same issue or comment. */
+export function sweepMarker(sweepKey: string): string {
+  return `<!-- nano-friction-sweep: ${sweepKey.replace(/[^A-Za-z0-9_.:-]/g, "")} -->`;
 }
 
 /** Parse the fingerprint marker out of a filed finding's body (`null` when absent). */
@@ -1328,6 +1347,9 @@ export interface FileDeps {
   /** Host-built evidence links (the `run_url` of each persisted signal behind `signalFingerprints`),
    *  deduplicated — appended to every issue body / recurrence comment, never left to the analyst. */
   evidenceLinks: (signalFingerprints: readonly string[]) => string[];
+  /** The sweep's stable key (its process instance key). When set, every write carries
+   *  {@link sweepMarker} and is reconciled against GitHub first, making a replayed job idempotent. */
+  sweepKey?: string;
 }
 
 /** Thrown when the sweep lost its lease mid-filing: the worker stops and reports `failed`. */
@@ -1417,10 +1439,11 @@ export interface FileResult {
   skipped: number;
 }
 
-function issueBody(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[]): string {
+function issueBody(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
   return redact(
     [
       fingerprintMarker(f.fingerprint),
+      ...(marker ? [marker] : []),
       `**Fix surface:** ${f.fixSurface}  `,
       `**Target repo:** ${f.targetRepo}  `,
       `**Observed:** ${f.occurrences} occurrence(s) across ${f.runs} run(s), window ${window.start} → ${window.end}`,
@@ -1437,9 +1460,10 @@ function issueBody(f: FrictionFinding, window: { start: string; end: string }, l
   );
 }
 
-function recurrenceComment(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[]): string {
+function recurrenceComment(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
   return redact(
     [
+      ...(marker ? [marker] : []),
       `Seen again: ${f.occurrences} occurrence(s) across ${f.runs} run(s) in ${window.start} → ${window.end}.`,
       "",
       f.evidence || "_(no new evidence supplied)_",
@@ -1490,6 +1514,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   if (!complete) {
     throw new Error(`friction sweep: more than ${ISSUE_PAGE_CAP} pages of ${FRICTION_LABEL} issues — dedupe index incomplete, refusing to write`);
   }
+  const marker = deps.sweepKey ? sweepMarker(deps.sweepKey) : null;
   for (const f of byFp.values()) {
     // Match by fingerprint only: an agent-supplied `existingIssue` is untrusted — a stale or wrong
     // number would attach evidence to an unrelated finding and bypass the new-finding thresholds.
@@ -1499,20 +1524,29 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     const seen = deps.observed(f.signalFingerprints ?? []);
     f.occurrences = Math.min(f.occurrences, seen.occurrences);
     f.runs = Math.min(f.runs, seen.runs);
+    const matchUrl = match ? match.url || `https://github.com/${deps.config.repo}/issues/${match.number}` : "";
+    // Write-replay reconcile (issue #1077): this sweep already opened the issue on an earlier attempt.
+    if (match && marker && match.body.includes(marker)) {
+      result.created.push(matchUrl);
+      continue;
+    }
     if (match) {
       if (f.occurrences < 1 || f.runs < 1) {
         result.skipped++;
         continue;
       }
-      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before posting a recurrence comment");
-      await deps.github.comment(deps.config.repo, match.number, recurrenceComment(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? [])));
+      const alreadyCommented = marker !== null && (await deps.github.listComments(deps.config.repo, match.number)).some((b) => b.includes(marker));
+      if (!alreadyCommented) {
+        if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before posting a recurrence comment");
+        await deps.github.comment(deps.config.repo, match.number, recurrenceComment(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? []), marker));
+      }
       // A fix that was shipped (closed as completed) has regressed → reopen. Never reopen a
       // `not_planned` close: the operator decided not to act; the comment records the recurrence.
       if (match.state === "closed" && match.stateReason === "completed") {
         if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening an issue");
         await deps.github.reopen(deps.config.repo, match.number);
       }
-      result.updated.push(match.url || `https://github.com/${deps.config.repo}/issues/${match.number}`);
+      result.updated.push(matchUrl);
       continue;
     }
     if (f.occurrences < deps.config.minOccurrences || f.runs < deps.config.minRuns) {
@@ -1522,7 +1556,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before creating an issue");
     const made = await deps.github.createIssue(deps.config.repo, {
       title: redact(f.title).slice(0, 200),
-      body: issueBody(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? [])),
+      body: issueBody(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? []), marker),
       labels: [FRICTION_LABEL],
     });
     result.created.push(made.url || `https://github.com/${deps.config.repo}/issues/${made.number}`);
