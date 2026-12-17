@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { serialTx } from "./serialTx.ts";
+import { serialSync, serialTx } from "./serialTx.ts";
 
 // Mirrors @nanobpm/urban's SqliteGateway.tx: BEGIN, await fn, COMMIT/ROLLBACK on one connection.
 function gateway(db: DatabaseSync) {
@@ -39,6 +39,24 @@ test("concurrent serialTx calls on one connection never nest BEGIN (#1210)", asy
   const res = await Promise.all([serialTx(gateway(db), (t) => body(t, 1)), serialTx(gateway(db), (t) => body(t, 2))]);
   assertEquals(res, [1, 2]);
   assertEquals(db.prepare(`SELECT COUNT(*) AS n FROM t`).get()?.n, 2);
+});
+
+test("a synchronous serialSync critical section waits for an open serialTx instead of nesting BEGIN (#1075)", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE t (v INTEGER)`);
+  const open = serialTx(gateway(db), async (t) => {
+    await t.exec(`INSERT INTO t (v) VALUES (1)`);
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  const sync = serialSync(() => {
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare(`INSERT INTO t (v) VALUES (2)`).run();
+    db.exec("COMMIT");
+    return 2;
+  });
+  await open;
+  assertEquals(await sync, 2);
+  assertEquals(db.prepare(`SELECT v FROM t ORDER BY v`).all().map((r) => Number(r.v)), [1, 2]);
 });
 
 test("a failed serialTx rolls back and does not wedge the queue", async () => {
