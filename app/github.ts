@@ -1509,7 +1509,10 @@ function checkKey(c: RollupEntry): string {
 function gateKey(c: RollupEntry): string {
   const event = (c.event || "").trim().toLowerCase();
   const name = checkKey(c);
-  return `${name.length}:${name}${event}`;
+  // Issue #901: the producing app is part of the gate identity, so a newer run of a same-named
+  // check from a DIFFERENT app never collapses away the required app's run.
+  const app = typeof c.appId === "number" ? String(c.appId) : "";
+  return `${name.length}:${name}${event.length}:${event}${app}`;
 }
 
 /** A run's ordering timestamp (newest wins): its completion, else its start, else its creation.

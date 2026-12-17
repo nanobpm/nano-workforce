@@ -2066,3 +2066,20 @@ test("fetchDraftHold (token): the read carries an abort signal and an aborted re
   assertEquals(sawSignal instanceof AbortSignal, true);
   assertEquals(got, null);
 });
+
+test("PR #1396: a newer green same-named run from another app does not hide the required app's red run", async () => {
+  const { checkGateApps, githubRequiredChecksVerdict } = await import("./github.ts");
+  const rollup = [
+    { name: "build", conclusion: "FAILURE", completedAt: "2026-01-01T00:00:00Z", appId: 123 },
+    { name: "build", conclusion: "SUCCESS", completedAt: "2026-01-01T01:00:00Z", appId: 999 },
+  ];
+  const s = { failingChecks: 1, checkGateConclusions: checkGateConclusions(rollup), checkGateApps: checkGateApps(rollup) };
+  assertEquals(githubRequiredChecksVerdict(s, [{ name: "build", appId: 123 }]), "blocked");
+  // Same app reruns still collapse to the newest run (#348 semantics preserved).
+  const rerun = [
+    { name: "build", conclusion: "FAILURE", completedAt: "2026-01-01T00:00:00Z", appId: 123 },
+    { name: "build", conclusion: "SUCCESS", completedAt: "2026-01-01T01:00:00Z", appId: 123 },
+  ];
+  const s2 = { failingChecks: 0, checkGateConclusions: checkGateConclusions(rerun), checkGateApps: checkGateApps(rerun) };
+  assertEquals(githubRequiredChecksVerdict(s2, [{ name: "build", appId: 123 }]), "pass");
+});
