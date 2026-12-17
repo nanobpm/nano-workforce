@@ -4311,7 +4311,7 @@ components:
               type: string
             reason:
               type: string
-              enum: [timeout, contract, human]
+              enum: [timeout, capacity, contract, human]
         incident:
           type: object
           nullable: true

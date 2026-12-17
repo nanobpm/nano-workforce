@@ -165,8 +165,9 @@ export function deriveNodeProgress(input: {
     const escTask = input.userTasks.find((t) => t.elementId !== undefined && owningNodeElement(t.elementId, nodeElements) === node.element);
     let escalation: DeliveryNodeEscalation | null = null;
     if (escTask?.elementId) {
-      // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts.
-      const reason = escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
+      // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts;
+      // `…__esc__queue` is the non-cancelling queue-wait capacity alert (issue #1020).
+      const reason = escTask.elementId.endsWith("__esc__queue") ? "capacity" : escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
       escalation = { userTaskKey: escTask.userTaskKey, elementId: escTask.elementId, reason };
     }
     const inc = input.incidents.find((i) => i.elementId !== undefined && owningNodeElement(i.elementId, nodeElements) === node.element);

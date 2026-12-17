@@ -21,7 +21,7 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { deliveryNodeFacts, redactConnectorValue } from "./deliveryGraph.ts";
-import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
@@ -130,7 +130,7 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; enrollment?: { target: string; dedupeKey: string } }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; enrollment?: { target: string; dedupeKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
@@ -729,7 +729,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true)) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true)) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
@@ -896,6 +896,20 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
         return assertNever(node, "summarizeDeliverySteps");
     }
   });
+}
+
+/** Issue #1020: the agent node's separate, LONGER queue-wait threshold — twice its work SLA (the same
+ * 2× ratio as implement-cell's queue-starvation limit), offset by HALF a work-SLA check tick. Once a
+ * never-activated job has waited this long, the node raises a non-cancelling capacity alert.
+ * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick: 2× the SLA is itself a
+ * tick, so the queue check would otherwise fire in the same instant as the SLA check whose verdict
+ * interrupts `<el>_work`, cancelling the queue check's job mid-flight. Non-positive/invalid ⇒
+ * {@link AGENT_QUEUE_WAIT_DEFAULT}. */
+export function agentQueueWait(timeout: string): string {
+  const ms = isoDurationToMs(timeout, "PT0S");
+  if (!(ms > 0)) return AGENT_QUEUE_WAIT_DEFAULT;
+  const every = isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL);
+  return `PT${Math.ceil((2 * ms + every / 2) / 1000)}S`;
 }
 
 /** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at
