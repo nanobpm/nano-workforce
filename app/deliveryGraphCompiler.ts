@@ -2607,11 +2607,16 @@ function serviceBodyLines(
   const enrollTarget = hasEnrollment ? `${el}_enroll` : `${el}_end`;
   const timeoutResumable = resumeEmits.length > 0;
   const contractResumable = isAgent && contractEmits.length > 0;
+  // Issue #1201 review: a converge/merge enrollment binds `pr` even when `pr` is no required emit, so a
+  // contract-escalation Continue cannot supply it. Such a Continue must neither skip the enrollment nor
+  // reach it with a null `pr`: it re-enters the post-push PR reconcile (re-resolving the PR from the
+  // cell's branch) and the producer gate, which re-escalates when the PR still cannot be found.
+  const contractRecheck = hasEnrollment && !contractEmits.some((f) => f.name === "pr");
   const enrollment = hasEnrollment && enrollmentTarget !== null
     ? enrollmentLines(el, nodeId, enrollmentTarget, [
         `${el}_g0`,
         ...(timeoutResumable ? [`${esc}Vok`] : []),
-        ...(contractResumable ? [`${contractEsc}Vok`] : []),
+        ...(contractResumable && !contractRecheck ? [`${contractEsc}Vok`] : []),
       ])
     : [];
   // Issue #1016: an AGENT node's timeout escalation fires only once the work SLA has elapsed since job
@@ -2783,7 +2788,7 @@ function serviceBodyLines(
     // instead of threading null downstream (PR #876 review), and routed through the retry gate
     // (`retryElement`) so Retry resets+reruns the node (#863). With a converge/merge policy the valid
     // branch targets the ENROLLMENT (not the bare end), so a resumed producer's PR is enrolled too.
-    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
+    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: contractRecheck ? `${el}_prg` : enrollTarget } : {}), ...(contractRecheck ? { continueTarget: `${el}_prg` } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
   );
   // Issue #1201: a PR-handing cell reconciles its PR from the supervisor-pushed branch before the gate.
   const prReconcile = needsPrReconcile(contractEmits, hasEnrollment);
@@ -2798,6 +2803,7 @@ function serviceBodyLines(
       ? [
           `      <bpmn:exclusiveGateway id="${el}_prg" name="reconcile PR?" default="${el}_wn">`,
           `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+          ...(contractRecheck ? [`        <bpmn:incoming>${contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`}</bpmn:incoming>`] : []),
           `        <bpmn:outgoing>${el}_wp</bpmn:outgoing>`,
           `        <bpmn:outgoing>${el}_wn</bpmn:outgoing>`,
           "      </bpmn:exclusiveGateway>",
@@ -2818,7 +2824,7 @@ function serviceBodyLines(
     `      <bpmn:endEvent id="${el}_end">${[
       hasEnrollment ? `${el}_e1` : `${el}_g0`,
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
-      ...(hasEnrollment && contractResumable ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
+      ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]
       .map((f) => `<bpmn:incoming>${f}</bpmn:incoming>`)
       .join("")}</bpmn:endEvent>`,
@@ -3625,6 +3631,9 @@ function escalationTaskLines(
     /** The element the resume-validation gate's VALID branch flows to (the node end). Required iff
      * `resume` carries emits — a resumable escalation's Continue never routes straight to its end. */
     validTarget?: string;
+    /** Where a non-resumable Continue flows instead of the node end (issue #1201 review: a PR-enrolling
+     * cell re-enters its PR reconcile so a Continue never bypasses the enrollment). */
+    continueTarget?: string;
     /** The emit-source var ({@link factSourceVar}) of EVERY declared emit of this node — required AND
      * non-required (a routing-only `when`-guard emit, or a declared-but-unconsumed one) — that shares
      * this escalation's flat subprocess scope. The resumed required emits are reserved regardless; this
@@ -3782,7 +3791,7 @@ function escalationTaskLines(
     const rg = `${esc}Rg`;
     const rr = `${esc}Rr`;
     const rc = `${esc}Rc`;
-    const continueTarget = resumable ? `${esc}Vg` : `${retryEl}_end`;
+    const continueTarget = resumable ? `${esc}Vg` : (opts?.continueTarget ?? `${retryEl}_end`);
     tail.push(
       `      <bpmn:exclusiveGateway id="${rg}" name="retry node?" default="${rc}">`,
       `        <bpmn:incoming>${outgoing}</bpmn:incoming>`,
