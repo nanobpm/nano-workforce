@@ -340,13 +340,19 @@ export async function releaseGraphRunLocksConfirmed(
   engine: LockEngine | null,
   graphRunKey: string,
   attempts = 3,
+  processKey?: string,
 ): Promise<{ confirmed: boolean; error?: string }> {
-  const prefix = `${graphRunKey}:`;
   const live = async () =>
-    (await data.open().query<{ repo: string; run_key: string; process_key: string | null }>(
-      `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND substr("run_key", 1, ?) = ?`,
-      [prefix.length, prefix],
-    ));
+    (
+      await data.open().query<{ repo: string; run_key: string; process_key: string | null }>(
+        `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND "run_key" LIKE '%:lock'`,
+        [],
+      )
+    ).filter(
+      (row) =>
+        isGraphNodeLockKey(graphRunKey, row.run_key) &&
+        (processKey === undefined || row.process_key === null || row.process_key === processKey),
+    );
   let error: string | undefined;
   for (let i = 0; i < attempts; i++) {
     try {
@@ -358,6 +364,18 @@ export async function releaseGraphRunLocksConfirmed(
     }
   }
   return { confirmed: false, ...(error !== undefined ? { error } : {}) };
+}
+
+/** True iff `lockRunKey` is exactly a node-qualified lock key `<graphRunKey>:<element>:lock` of THIS
+ *  graph. BPMN element ids are NCNames (no `:`), so a key of another graph whose run key merely starts
+ *  with `<graphRunKey>:` (e.g. `deploy:child:n0:lock` vs graph `deploy`) never matches. Compared in JS
+ *  so no SQL/JS string-length unit mismatch (UTF-16 vs code points) can hide a row. */
+export function isGraphNodeLockKey(graphRunKey: string, lockRunKey: string): boolean {
+  const prefix = `${graphRunKey}:`;
+  const suffix = ":lock";
+  if (!lockRunKey.startsWith(prefix) || !lockRunKey.endsWith(suffix)) return false;
+  const element = lockRunKey.slice(prefix.length, lockRunKey.length - suffix.length);
+  return element.length > 0 && !element.includes(":");
 }
 
 /** Release the run's locks, retrying transient failures, and confirm none remain. True once confirmed. */

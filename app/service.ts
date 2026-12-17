@@ -6112,8 +6112,8 @@ export async function pollDeliveryGraphPhase(
   // retryable on the next pass.
   // Keyed by the graph RUN (its lock run-key prefix), not a rediscovered instance: an unconfirmed release
   // from an earlier pass is retried even after the cancelled instance stopped being ACTIVE.
-  const releaseGraphLocks = async (runKey: string): Promise<void> => {
-    const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey);
+  const releaseGraphLocks = async (runKey: string, processKey?: string): Promise<void> => {
+    const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey, 3, processKey);
     if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
   };
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
@@ -6177,7 +6177,7 @@ export async function pollDeliveryGraphPhase(
       const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
-      if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key);
+      if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);
       if (run.status !== projection.status || run.phase !== projection.phase || run.phase_node_id !== projection.phase_node_id) {
         // CAS on the snapshot we projected from (issue #1111 review): a dispatch may have settled this row
         // and launched a REPLACEMENT instance between our `find()` and here. Matching only `run_key` would

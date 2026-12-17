@@ -653,7 +653,7 @@ export async function settleEndedRunningRun(
   // Release the ended run's repo locks BEFORE settling (PR #1363 review) — the same confirmed release the
   // poller's terminal reconciliation does. Once settled the row leaves the running-only scan, so a lock
   // still held then (a hold-to-end step) would be stranded. Unconfirmed → leave the row running.
-  if (!(await releaseGraphRunLocksConfirmed(data, engine, run.run_key)).confirmed) return null;
+  if (!(await releaseGraphRunLocksConfirmed(data, engine, run.run_key, 3, processKey)).confirmed) return null;
   const projection = deriveDeliveryPhase(state, [], {});
   const flip = await data
     .open()

@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -248,4 +248,44 @@ test("PR #1330 r5: a released row stays final for its bound incarnation — a de
   // A NEW incarnation (redispatch) may still requeue the released row.
   raw.exec(`UPDATE feature_runs SET process_key = 'p2', status = 'running' WHERE feature_key = 'o/r#1'`);
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
+});
+
+function lockRow(raw: DatabaseSync, runKey: string, processKey: string | null) {
+  raw.prepare(
+    `INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', 't', 't', ?)`,
+  ).run(REPO, runKey, processKey);
+}
+const lockState = (raw: DatabaseSync, runKey: string) =>
+  (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(runKey) as { state: string }).state;
+
+test("graph cleanup: isGraphNodeLockKey matches only this graph's node-qualified keys", () => {
+  assertEquals(isGraphNodeLockKey("deploy", "deploy:n0:lock"), true);
+  assertEquals(isGraphNodeLockKey("deploy", "deploy:child:n0:lock"), false);
+  assertEquals(isGraphNodeLockKey("deploy", "deploy::lock"), false);
+  assertEquals(isGraphNodeLockKey("release-🚀", "release-🚀:n0:lock"), true);
+});
+
+test("graph cleanup: a non-BMP graph run key still finds and releases its locks", async () => {
+  const { data, raw, engine } = world();
+  lockRow(raw, "release-🚀:n0:lock", "p1");
+  assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "release-🚀")).confirmed, true);
+  assertEquals(lockState(raw, "release-🚀:n0:lock"), "released");
+});
+
+test("graph cleanup: never releases another graph whose key extends this one with a colon", async () => {
+  const { data, raw, engine } = world();
+  lockRow(raw, "deploy:n0:lock", "p1");
+  lockRow(raw, "deploy:child:n0:lock", "p2");
+  assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "deploy")).confirmed, true);
+  assertEquals(lockState(raw, "deploy:n0:lock"), "released");
+  assertEquals(lockState(raw, "deploy:child:n0:lock"), "held");
+});
+
+test("graph cleanup: scoped to the observed process key, a replacement incarnation's lock is untouched", async () => {
+  const { data, raw, engine } = world();
+  lockRow(raw, "g:n0:lock", "p-old");
+  lockRow(raw, "g:n1:lock", "p-new");
+  assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "g", 3, "p-old")).confirmed, true);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+  assertEquals(lockState(raw, "g:n1:lock"), "held");
 });
