@@ -187,6 +187,27 @@ test("issue #1147: a feature parked in its readiness preflight reports what it i
   assertEquals(after.body.settings.blockedOn, ["nanobpm/nano-bpm#2005", "<redacted>"]);
 });
 
+test("issue #1375: a parked feature shows its readiness bound and a wait label", async () => {
+  const vars = [
+    {
+      name: "readinessProbes",
+      processInstanceKey: "proc-f",
+      scopeKey: "proc-f",
+      value: JSON.stringify([{ kind: "command", target: issueStateCommand("camunda/c8ctl", 1397), match: { stdoutIncludes: "closed" } }]),
+    },
+    { name: "probeTimeout", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify("P3D") },
+  ];
+  const parked = memApp({ feature_runs: [feature()] }, PKS, vars, [
+    { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "e1" },
+  ]);
+  const res = (await handler(input("o/r#5"), parked)) as Row;
+  assertEquals(res.body.settings.readinessTimeout, "P3D");
+  assertEquals(res.body.waitLabel, "waiting on camunda/c8ctl#1397 · times out after 3d");
+  const released = (await handler(input("o/r#5"), memApp({ feature_runs: [feature()] }, PKS, vars))) as Row;
+  assertEquals(released.body.waitLabel, null);
+  assertEquals(released.body.settings.readinessTimeout, "P3D");
+});
+
 test("issue #1147: a partially completed preflight reports only the probes still unmet", async () => {
   const a = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
   const b = { kind: "command", target: issueStateCommand("o/b", 2), match: { stdoutIncludes: "closed" } };
