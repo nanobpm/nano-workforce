@@ -3987,12 +3987,17 @@ export async function releaseOverlapEdgesOnDepsTimeout(
  * re-opened subscription. Returns whether it restored the row. */
 export async function restoreDepsWaitAfterTimeout(data: DataLayer, prKey: string, owner: string): Promise<boolean> {
   if (owner === "") return false;
-  const res = await data
-    .open()
-    .exec(
-      "UPDATE pull_requests SET status = 'waiting_deps', updated_at = ? WHERE pr_key = ? AND status = 'merging' AND CAST(process_key AS TEXT) = ?",
-      [now(), prKey, owner],
-    );
+  // Serialised with the poller's publish under the PR's dependency lock (PR #1400 review), which
+  // re-checks the `wait-deps` subscription inside the same lock: a publication delayed past this
+  // restoration finds the subscription closed and leaves the row `waiting_deps` for the next pass.
+  const res = await withDependencyLock(prKey, () =>
+    data
+      .open()
+      .exec(
+        "UPDATE pull_requests SET status = 'waiting_deps', updated_at = ? WHERE pr_key = ? AND status = 'merging' AND CAST(process_key AS TEXT) = ?",
+        [now(), prKey, owner],
+      ),
+  );
   const restored = (res?.changed ?? 0) > 0;
   if (restored) console.log(`[overlap] ${prKey}: restored waiting_deps after a stale deps-cleared publication`);
   return restored;
@@ -4041,7 +4046,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
+      // Re-check the subscription INSIDE the lock (PR #1400 review): a dependency-wait timeout that
+      // fired after the outer check closed `wait-deps`; publishing now would drop `deps-cleared` and
+      // strand the row at `merging`. The timeout's restoration holds this same lock, so it and this
+      // publish are serialised — whichever runs second sees the other's effect.
       const cleared = await withDependencyLock(prKey, async () => {
+        if (!(await depsWaitOpen())) return false;
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",

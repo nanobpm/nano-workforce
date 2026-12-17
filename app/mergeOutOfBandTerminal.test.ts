@@ -535,3 +535,40 @@ test("held escalated PR with an outstanding queue entry is withdrawn without wak
   assertEquals(messages.length, 0, "no engine wake-up for a non-queued row");
   assert((stores["merges"] ?? []).some((r: any) => String(r.outcome).includes("dequeued") || r.outcome === "dequeued"), "withdrawal recorded");
 });
+
+// PR #1400 review: a dependency-wait timeout can close `wait-deps` AFTER a pass observed it open but
+// BEFORE that pass publishes. The subscription is re-checked inside the dependency lock (which the
+// timeout's `restoreDepsWaitAfterTimeout` also holds), so the delayed publication is suppressed and
+// the row stays `waiting_deps` for the next pass instead of stranding at `merging`.
+test("waiting_deps: a subscription closed by a deps timeout after the outer check suppresses the publish", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-1" }];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let searches = 0;
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "merged"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      searches += 1;
+      // Open on the outer check only; the timer then fires and the token leaves `wait-deps`.
+      const items =
+        searches === 1 ? [{ messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }] : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assert(searches >= 2, "the subscription is re-checked inside the dependency lock");
+  assertEquals(messages.length, 0, "no deps-cleared into a closed subscription");
+  assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
+});
