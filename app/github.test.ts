@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2082,4 +2082,23 @@ test("logExcerpt keeps the multiline check-migrations diagnostic incl. the colli
   const got = logExcerpt(log);
   assertEquals(got.includes("175_a.sql, 175_b.sql"), true);
   assertEquals(got.includes("> check:migrations"), false);
+});
+
+test("fetchMergeGroupFailures pages past 100 unrelated runs and counts timed_out (PR #1395 review)", async () => {
+  const urls: string[] = [];
+  const other = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, head_branch: `gh-readonly-queue/main/pr-9-${i}`, created_at: "2026-01-02T00:00:00Z", conclusion: "failure" }));
+  const ours = { id: 7, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", conclusion: "timed_out" };
+  const impl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    urls.push(url);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/actions/runs?")) return json({ workflow_runs: url.includes("page=1&") ? other : [ours] });
+    if (url.includes("/runs/7/jobs")) return json({ jobs: [{ id: 70, name: "e2e", conclusion: "timed_out" }, { id: 71, name: "lint", conclusion: "success" }] });
+    return new Response("", { status: 200 });
+  }) as typeof fetch;
+  const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
+  assertEquals(got?.group, "gh-readonly-queue/main/pr-5-abc");
+  assertEquals(got?.failures.map((f) => f.name), ["e2e"]);
+  assert(urls[0].includes("created=%3E%3D2026-01-01T00%3A00%3A00.000Z"), "bounded to the enqueue time");
+  assertEquals(isMergeGroupFailureConclusion("cancelled"), false);
 });

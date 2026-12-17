@@ -4302,7 +4302,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
 
 /** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
  * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
-async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: string; number: number | string; pr_key: string }, st: PrState, token: string) {
+/** Exported so the landed probe records a timer-won eviction through the SAME canonical path
+ *  (deduplicated per merge group) before re-arming (issue #1391). */
+export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: string; number: number | string; pr_key: string }, st: PrState, token: string) {
   const { repo, number, pr_key: prKey } = pr;
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });

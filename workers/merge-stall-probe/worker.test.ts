@@ -226,7 +226,7 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
     isUpdatePending: () => false,
     now: () => 0,
   });
-  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const job: any = { jobKey: "11", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
   const app: any = {
     log: noopLog(),
     data: { table: () => ({ find: async () => rows, insert: async (r: Record<string, unknown>) => void rows.push({ id: rows.length + 1, ...r }) }) },
@@ -234,7 +234,12 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
   const out = (await handler(job, app)) as Record<string, unknown>;
   assertEquals(out.mergeState, "blocked");
   assertEquals(String(out.failingChecksList).includes("check-migrations"), true);
-  // Consumed: a second probe on the same head is `ready` again (fresh budget after the fix round).
-  const again = (await handler(job, app)) as Record<string, unknown>;
+  // PR #1395 review: a RETRY of the same job (completion failed after the marker was written)
+  // replays `blocked` instead of re-enqueueing, and writes no second marker.
+  const retry = (await handler(job, app)) as Record<string, unknown>;
+  assertEquals(retry.mergeState, "blocked");
+  assertEquals(rows.length, 3);
+  // Consumed: a later probe (a new job) on the same head is `ready` again (fresh budget after the fix round).
+  const again = (await handler({ ...job, jobKey: "12" }, app)) as Record<string, unknown>;
   assertEquals(again.mergeState, "ready");
 });

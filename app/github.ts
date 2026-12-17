@@ -3996,6 +3996,14 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   }
 }
 
+/** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
+const MERGE_GROUP_RUN_MAX_PAGES = 10;
+
+/** Pure: a run/job conclusion that evicts a merge group — `failure` or `timed_out` (issue #1391). */
+export function isMergeGroupFailureConclusion(conclusion: string | null | undefined): boolean {
+  return conclusion === "failure" || conclusion === "timed_out";
+}
+
 /** The failing checks of the newest failed merge group run since `since` that is THIS PR's own
  * group (`gh-readonly-queue/<base>/pr-<N>-…`, issue #1391). A failure that cannot be associated with
  * this PR's enqueue answers `null` (unknown) — never a repository-wide fallback: an unrelated group's
@@ -4017,13 +4025,27 @@ export async function fetchMergeGroupFailures(
     if (!r.ok) throw await githubHttpErrorFrom(r);
     return await r.text();
   };
-  const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=failure&per_page=30`);
-  if (runsText === null) return null;
-  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const runs = ((JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string }[] })
-    .workflow_runs ?? []).filter((r) => typeof r.id === "number" && (r.head_branch ?? "").startsWith("gh-readonly-queue/"));
+  // Page through EVERY completed merge-group run since the enqueue (a fixed repository-wide page
+  // could hide this PR's group behind newer unrelated failures), keeping the failed ones — `failure`
+  // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
-  const recent = runs.filter((r) => !(Date.parse(r.created_at ?? "") < sinceMs));
+  const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
+  const runs: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
+    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
+    if (runsText === null) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    runs.push(...batch);
+    if (batch.length < 100) break;
+  }
+  const recent = runs.filter(
+    (r) =>
+      typeof r.id === "number" &&
+      (r.head_branch ?? "").startsWith("gh-readonly-queue/") &&
+      isMergeGroupFailureConclusion(r.conclusion) &&
+      !(Date.parse(r.created_at ?? "") < sinceMs),
+  );
   if (recent.length === 0) return null;
   const own = recent.filter((r) => /\/pr-(\d+)-/.exec(r.head_branch ?? "")?.[1] === String(prNumber));
   if (own.length === 0) return null; // no failed group of OUR enqueue: unknown, not "someone else's"
@@ -4037,7 +4059,7 @@ export async function fetchMergeGroupFailures(
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
     for (const job of jobs) {
-      if (job.conclusion !== "failure" || !job.name) continue;
+      if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
       let excerpt = "";
       try {
         const log = (await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "";

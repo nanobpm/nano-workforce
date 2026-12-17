@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
   attributeFailure,
+  replayableSkewRoute,
   routedRow,
   skewRouteOverride,
   decideEviction,
@@ -153,4 +154,25 @@ test("skewRouteOverride: the shared poller/timer gate surfaces a pending skew as
   assertEquals(o.failingChecksList.includes("check-migrations"), true);
   assertEquals(skewRouteOverride([...rows, { id: 3, ...routedRow(HEAD, o.route) }], HEAD, "main"), null);
   assertEquals(skewRouteOverride(rows, "other-head", "main"), null);
+});
+
+test("attribution: one batch-mate-attributed job beside an unattributed one is NOT innocent (#1395 review)", () => {
+  const unknown: MergeGroupFailure = { name: "test", excerpt: "AssertionError: expected 1 to equal 2" };
+  const other = [["db/migrations/175_foo.sql"]];
+  assertEquals(attributeFailure({ failures: [mig, unknown], prFiles: ["app/x.ts"], otherPrFiles: other }), "unattributed");
+  assertEquals(attributeFailure({ failures: [mig, { ...mig, name: "lint" }], prFiles: ["app/x.ts"], otherPrFiles: other }), "innocent");
+});
+
+test("replayableSkewRoute: a retry of the job that consumed the decision replays it (#1395 review)", () => {
+  const rows = [row(1, [mig], "transient"), row(2, [mig], "skew")];
+  const first = replayableSkewRoute(rows, HEAD, "main", "42");
+  assertEquals(first?.alreadyRouted, false);
+  assertEquals(first?.route.decision, "skew");
+  const consumed = [...rows, { id: 3, ...routedRow(HEAD, first!.route, "42") }];
+  // The same job retried: replays `skew` without writing a second marker.
+  const retry = replayableSkewRoute(consumed, HEAD, "main", "42");
+  assertEquals(retry?.alreadyRouted, true);
+  assertEquals(retry?.route.decision, "skew");
+  // A different job sees the decision consumed.
+  assertEquals(replayableSkewRoute(consumed, HEAD, "main", "43"), null);
 });

@@ -748,6 +748,17 @@ test("a stall escalation on a DIRTY PR never claims 'all checks green' — it na
   assertStringIncludes(q, "may not have run", "the escalation notes the check-skip caveat without asserting it");
 });
 
+test("an exhausted-budget merge-group skew escalation quotes the failingChecksList evidence (#1391 review)", async () => {
+  const brief = "check-migrations — failed on the merge queue's merge_group commit. Merge or rebase the latest `main`.";
+  const engine = await boot({ vars: { ciFixMax: 0 } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "blocked", failingChecks: 1, failingChecksList: brief } });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "failing required checks");
+  assertStringIncludes(q, brief, "the human must see the merge-group evidence and base-update instructions");
+});
+
 test("a conflict-verdict escalation with GREEN required checks still names only the conflict (#930 review)", async () => {
   // The mirror case the review called out: `conflict` with every required check successful. The
   // escalation must not claim the checks are absent or not-green — only the conflict is known.

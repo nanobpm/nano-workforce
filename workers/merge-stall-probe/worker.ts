@@ -20,7 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
-import { routedRow, skewRouteOverride } from "../../app/mergeGroupSkew.ts";
+import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -207,12 +207,13 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // window even once `mergeStallMax` is spent (an ordinary `waiting` still respects the stall cap).
   // Issue #1391 review: the SAME audit-aware skew gate the poller applies — a CLEAN head with a pending
   // merge-group skew/cap decision must enter fix-ci, not `ready` → attempt-merge (re-enqueue).
-  let skewOverride: ReturnType<typeof skewRouteOverride> = null;
+  // Retry-safe (issue #1391 review): a marker this SAME job wrote before a failed completion replays.
+  let skewOverride: ReturnType<typeof replayableSkewRoute> = null;
   if (mergeState === "ready" && st.headRefOid) {
     const rows = await Promise.resolve()
       .then(() => app.data.table("merges", "id").find({ pr_key: job.variables.prKey }))
       .catch(() => []);
-    skewOverride = skewRouteOverride(rows, st.headRefOid, "the base branch");
+    skewOverride = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
     if (skewOverride !== null) mergeState = "blocked";
   }
 
@@ -232,10 +233,11 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     mergeStateStatus: st.mergeStateStatus,
   });
 
-  if (skewOverride !== null && mergeState === "blocked") {
-    // The job's completion IS the handoff to fix-ci: consume the decision now (best-effort).
+  if (skewOverride !== null && mergeState === "blocked" && !skewOverride.alreadyRouted) {
+    // The job's completion IS the handoff to fix-ci: consume the decision, keyed by this job so a
+    // retry after a failed completion replays `blocked` instead of re-enqueueing (best-effort).
     await Promise.resolve()
-      .then(() => app.data.table("merges", "id").insert({ pr_key: job.variables.prKey, ...routedRow(st.headRefOid, skewOverride.route), at: new Date().toISOString() }))
+      .then(() => app.data.table("merges", "id").insert({ pr_key: job.variables.prKey, ...routedRow(st.headRefOid, skewOverride.route, String(job.jobKey)), at: new Date().toISOString() }))
       .catch(() => undefined);
   }
 

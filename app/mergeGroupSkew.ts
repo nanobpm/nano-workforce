@@ -99,7 +99,7 @@ export function namesAnyFile(excerpt: string, files: readonly string[]): boolean
 
 /** Pure: who caused a merge-group failure, from the PR's own point of view.
  *  `culprit` when the logs name one of this PR's changed files; `innocent` only on POSITIVE evidence
- *  (the logs name a batch-mate's files and not ours) — never inferred from the group's ref, which
+ *  (EVERY failed job's logs name a batch-mate's files, and none name ours) — never inferred from the group's ref, which
  *  does not rule out PRs ahead of the named one; else `unattributed` (counted against this PR). */
 export function attributeFailure(input: {
   failures: readonly MergeGroupFailure[];
@@ -108,7 +108,11 @@ export function attributeFailure(input: {
 }): Attribution {
   const text = input.failures.map((f) => `${f.name}\n${f.excerpt}`).join("\n");
   if (namesAnyFile(text, input.prFiles)) return "culprit";
-  if (input.otherPrFiles.some((files) => namesAnyFile(text, files))) return "innocent";
+  // Innocent only when EVERY failed job is positively attributed to a batch-mate: one unattributed
+  // failure beside a batch-mate's may still be ours, so the eviction stays counted.
+  const each = (f: MergeGroupFailure): boolean =>
+    input.otherPrFiles.some((files) => namesAnyFile(`${f.name}\n${f.excerpt}`, files));
+  if (input.failures.length > 0 && input.failures.every(each)) return "innocent";
   return "unattributed";
 }
 
@@ -199,8 +203,34 @@ export function skewRouteOverride(
 }
 
 /** The routing-marker audit row that consumes a decision — insert only AFTER a confirmed handoff. */
-export function routedRow(head: string | null, route: EvictionRecord): { outcome: string; method: string; detail: string } {
-  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
+export function routedRow(head: string | null, route: EvictionRecord, jobKey?: string): { outcome: string; method: string; detail: string } {
+  const job = jobKey ? `${routedJobTag(jobKey)} ` : "";
+  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `${job}[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
+}
+
+function routedJobTag(jobKey: string): string {
+  return `[job ${jobKey}]`;
+}
+
+/** Pure: the skew override for a job that may be a RETRY. A routing marker written by this same job
+ *  (keyed by `jobKey`) consumed the decision before the engine confirmed completion; a retry must
+ *  replay that decision (blocked → fix-ci), not see it consumed and return `ready` (re-enqueueing
+ *  the unchanged head). `alreadyRouted` tells the caller not to write a second marker. */
+export function replayableSkewRoute(
+  rows: readonly AuditRow[],
+  head: string | null,
+  base: string,
+  jobKey: string,
+): (ReturnType<typeof skewRouteOverride> & { alreadyRouted: boolean }) | null {
+  const tag = routedJobTag(jobKey);
+  const mine = rows.find((r) => r.outcome === MERGE_GROUP_ROUTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(`${tag} `));
+  if (mine === undefined) {
+    const o = skewRouteOverride(rows, head, base);
+    return o === null ? null : { ...o, alreadyRouted: false };
+  }
+  const before = rows.filter((r) => Number(r.id ?? 0) < Number(mine.id ?? 0));
+  const o = skewRouteOverride(before, head, base);
+  return o === null ? null : { ...o, alreadyRouted: true };
 }
 
 /** The `failingChecksList` handed to the fix-ci agent (and quoted by the escalation question). */
