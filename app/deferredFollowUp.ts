@@ -5,6 +5,7 @@
 // app/autoAccept.ts) goes through `deferredFollowUpBody` / `fileDeferredFollowUp`.
 import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
+import { githubHttpErrorFrom } from "./githubTransient.ts";
 
 /** The label every deferred follow-up carries (created on demand in the target repo). */
 export const DEFERRED_LABEL = "deferred-from-review";
@@ -174,8 +175,7 @@ async function ghApi(token: string, method: string, path: string, body?: Record<
   });
   if (r.status === 404) throw new GithubNotFoundError(`GitHub ${method} ${path} → 404`);
   if (!r.ok) {
-    const text = await r.text().catch(() => "");
-    throw new Error(`GitHub ${method} ${path} → ${r.status} ${text.slice(0, 200)}`);
+    throw await githubHttpErrorFrom(r);
   }
   return r.status === 204 ? null : await r.json();
 }
@@ -195,7 +195,12 @@ export async function ensureLabelVia(
   }
 }
 
-export function defaultDeferredGithub(token: string): DeferredFilingGithub & ReleaseGateGithub {
+/** Add labels to an existing issue (idempotent on GitHub's side). */
+export interface DeferredLabelling {
+  addLabels(repo: string, number: number, labels: string[]): Promise<void>;
+}
+
+export function defaultDeferredGithub(token: string): DeferredFilingGithub & ReleaseGateGithub & DeferredLabelling {
   return {
     async ensureLabel(repo, label) {
       await ensureLabelVia({
@@ -217,6 +222,9 @@ export function defaultDeferredGithub(token: string): DeferredFilingGithub & Rel
       const res = await ghApi(token, "POST", `repos/${repo}/issues`, { title: issue.title, body: issue.body, labels: issue.labels });
       if (!isRecord(res) || typeof res.number !== "number") throw new Error(`GitHub create issue on ${repo} returned no issue`);
       return { number: res.number, url: typeof res.html_url === "string" ? res.html_url : "" };
+    },
+    async addLabels(repo, number, labels) {
+      await ghApi(token, "POST", `repos/${repo}/issues/${number}/labels`, { labels });
     },
     async listOpenDeferred(repo) {
       const out: DeferredIssue[] = [];

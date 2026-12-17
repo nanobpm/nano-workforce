@@ -142,10 +142,12 @@ function fakeGithub() {
     issues: { repo: string; title: string; body: string }[];
     comments: { repo: string; n: number; body: string }[];
     updates: { n: number; body: string }[];
+    labelled: number[];
   } = {
     issues: [],
     comments: [],
     updates: [],
+    labelled: [],
   };
   const gh: AutoAcceptGithub = {
     async createIssue(repo, issue) {
@@ -157,6 +159,9 @@ function fakeGithub() {
     },
     async updateIssueBody(_repo, n, body) {
       calls.updates.push({ n, body });
+    },
+    async labelFollowUp(_repo, n) {
+      calls.labelled.push(n);
     },
     async findIssueByMarker(_repo, marker) {
       const i = calls.issues.findIndex((x) => x.body.includes(marker));
@@ -300,6 +305,8 @@ test("#1133 applyAutoAccept: a crash after createIssue does not file a second fo
     assertEquals(calls.issues.length, 1);
     assertEquals(out.followUpUrl, "https://github.com/o/r/issues/901");
     assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD)?.followup_issue, "o/r#901");
+    // #1359: the ADOPTED (marker-matched) follow-up is (re)labelled so the release gate sees it.
+    assertEquals(calls.labelled, [901]);
   });
 });
 
@@ -475,6 +482,8 @@ test("#1135 applyAutoAccept: a pending accept re-classified on a new review body
     assertEquals(calls.updates.length, 1);
     assertEquals(calls.updates[0]?.n, 901);
     assertStringIncludes(calls.updates[0]?.body ?? "", "Another benign wording nit.");
+    // #1359: the REUSED follow-up is (re)labelled too — a pre-upgrade unlabelled one must not bypass the gate.
+    assertEquals(calls.labelled, [901]);
     // Once the comment is posted the acceptance is final: no further rewrite.
     await applyAutoAccept(data, gh, { ...ctx, findings: newer });
     assertEquals(calls.updates.length, 1);

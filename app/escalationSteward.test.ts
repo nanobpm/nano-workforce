@@ -529,3 +529,8 @@ test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its ful
   const noFetch = await readPriorAgentResult(engine, "UT-1");
   assertEquals(noFetch, { status: "escalated", summary: null }, "without a full fetch a preview is never decoded");
 });
+
+test("#1359 release approval is human-only: the steward never resolves it", () => {
+  assertEquals(STEWARD_NEVER_RESOLVE_ELEMENTS.has("release-approval"), true);
+  assertEquals(isStewardAnswerableElement("release-approval"), false);
+});

@@ -89,6 +89,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   "feature-blocked",
   "conformance-escalation",
   "empty-plan-escalation",
+  // Release approval (issue #1359) — shipping a release past open deferred follow-ups is a human call.
+  "release-approval",
 ]);
 
 /** An `escalation_auto_resolutions` row — the durable, reviewable record of one steward action. */
