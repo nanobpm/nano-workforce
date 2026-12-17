@@ -4,9 +4,9 @@
 // rate-limit classification of a batched response.
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { fetchPrState, prefetchPrSnapshots, prSnapshots } from "./github.ts";
+import { fetchPrState, prefetchPrSnapshots, prSnapshots, withPrWrite } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
-import { buildBatchQuery, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
+import { buildBatchQuery, fetchPrSnapshot, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
 
 type Pr = Record<string, unknown>;
 
@@ -181,4 +181,68 @@ test("#1344 the batch query is well-formed and JSON-escapes repo/base literals",
     assert.ok(q.includes('mq0:mergeQueue(branch:"ma\\"in")'));
     assert.ok(q.includes("p1:pullRequest(number:1)") && q.includes("p2:pullRequest(number:2)"));
   }
+});
+
+/** A transport whose response is held until `release()`, so a read can straddle a write. */
+function gatedTransport(prs: Map<number, Pr>) {
+  const inner = fakeTransport(prs);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const post: GraphqlPost = async (q, ctx) => {
+    await gate;
+    return inner.post(q, ctx);
+  };
+  return { post, release: () => release() };
+}
+
+test("#1344 write fence: a single read completing DURING a write is not cached", async () => {
+  const store = new PrSnapshotStore();
+  const end = store.beginWrite("o/r", 1);
+  const snap = await fetchPrSnapshot(store, fakeTransport(new Map([[1, prNode(1)]])).post, "o/r", 1);
+  assert.ok(snap, "the caller still gets its read");
+  assert.equal(store.get("o/r", 1), null);
+  end();
+  assert.equal(store.get("o/r", 1), null);
+});
+
+test("#1344 write fence: a single read started before a write and landing after it is not cached", async () => {
+  const store = new PrSnapshotStore();
+  const t = gatedTransport(new Map([[1, prNode(1)]]));
+  const read = fetchPrSnapshot(store, t.post, "o/r", 1);
+  const end = store.beginWrite("o/r", 1);
+  end();
+  t.release();
+  await read;
+  assert.equal(store.get("o/r", 1), null);
+});
+
+test("#1344 write fence: a batched refresh overlapping a write does not cache that PR (others still cached)", async () => {
+  const store = new PrSnapshotStore();
+  const t = gatedTransport(new Map([[1, prNode(1)], [2, prNode(2)]]));
+  const refresh = refreshPrSnapshots(store, t.post, [{ repo: "o/r", number: 1 }, { repo: "o/r", number: 2 }]);
+  await new Promise((r) => setImmediate(r));
+  const end = store.beginWrite("o/r", 1);
+  t.release();
+  await refresh;
+  end();
+  assert.equal(store.get("o/r", 1), null);
+  assert.ok(store.get("o/r", 2));
+});
+
+test("#1344 withPrWrite drops a snapshot cached before the write and releases the fence even when the write throws", async () => {
+  const t = fakeTransport(new Map([[7, prNode(7)]]));
+  await fetchPrSnapshot(prSnapshots, t.post, "o/fence", 7);
+  assert.ok(prSnapshots.get("o/fence", 7));
+  await assert.rejects(
+    withPrWrite("o/fence", 7, async () => {
+      await fetchPrSnapshot(prSnapshots, t.post, "o/fence", 7); // an interleaved read mid-write
+      throw new Error("boom");
+    }),
+  );
+  assert.equal(prSnapshots.get("o/fence", 7), null);
+  await fetchPrSnapshot(prSnapshots, t.post, "o/fence", 7); // fence released: reads cache again
+  assert.ok(prSnapshots.get("o/fence", 7));
+  prSnapshots.invalidate("o/fence", 7);
 });

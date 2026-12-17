@@ -217,6 +217,11 @@ export class PrSnapshotStore {
   readonly maxReuseMs: number;
   readonly now: () => number;
   private readonly byKey = new Map<string, PrSnapshot>();
+  /** Per-PR write epoch: bumped at the start AND end of every write, so a read that began before
+   * (or during) a write can never store its pre-write result (#1344 adversarial review). */
+  private readonly epochs = new Map<string, number>();
+  /** Per-PR count of writes in flight: no snapshot is stored while one is running. */
+  private readonly writing = new Map<string, number>();
 
   constructor(opts: { maxAgeMs?: number; maxReuseMs?: number; now?: () => number } = {}) {
     this.maxAgeMs = opts.maxAgeMs ?? 30_000;
@@ -231,8 +236,41 @@ export class PrSnapshotStore {
     return this.now() - s.validatedAt <= maxAgeMs ? s : null;
   }
 
-  put(s: PrSnapshot): void {
-    this.byKey.set(key(s.repo, s.number), s);
+  /** The PR's current write epoch — capture it BEFORE a network read and pass it to `put`. */
+  epoch(repo: string, number: number | string): number {
+    return this.epochs.get(key(repo, number)) ?? 0;
+  }
+
+  /** Store a snapshot, unless a write is in flight or one started/finished since `epoch` was
+   * captured (the read may then reflect pre-write state). Returns whether it was stored. */
+  put(s: PrSnapshot, epoch?: number): boolean {
+    const k = key(s.repo, s.number);
+    if ((this.writing.get(k) ?? 0) > 0) return false;
+    if (epoch !== undefined && epoch !== (this.epochs.get(k) ?? 0)) return false;
+    this.byKey.set(k, s);
+    return true;
+  }
+
+  /** Mark a GitHub write to this PR as started: drops the cached snapshot and fences every read
+   * in flight. Call the returned function when the write settles (success OR failure) — it drops
+   * any snapshot again and re-bumps the epoch so a read overlapping the write cannot survive it. */
+  beginWrite(repo: string, number: number | string): () => void {
+    const k = key(repo, number);
+    const bump = (): void => {
+      this.epochs.set(k, (this.epochs.get(k) ?? 0) + 1);
+      this.byKey.delete(k);
+    };
+    bump();
+    this.writing.set(k, (this.writing.get(k) ?? 0) + 1);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const left = (this.writing.get(k) ?? 1) - 1;
+      if (left > 0) this.writing.set(k, left);
+      else this.writing.delete(k);
+      bump();
+    };
   }
 
   /** Re-validate a cached snapshot whose fingerprint is unchanged (and not past `maxReuseMs`). */
@@ -245,17 +283,21 @@ export class PrSnapshotStore {
   }
 
   invalidate(repo: string, number: number | string): void {
-    this.byKey.delete(key(repo, number));
+    const k = key(repo, number);
+    this.byKey.delete(k);
+    this.epochs.set(k, (this.epochs.get(k) ?? 0) + 1);
   }
 
   /** Drop snapshots for PRs no longer tracked, so the cache cannot grow without bound. */
   retain(refs: PrRef[]): void {
     const keep = new Set(refs.map((r) => key(r.repo, r.number)));
     for (const k of this.byKey.keys()) if (!keep.has(k)) this.byKey.delete(k);
+    for (const k of this.epochs.keys()) if (!keep.has(k) && !this.writing.has(k)) this.epochs.delete(k);
   }
 
   clear(): void {
     this.byKey.clear();
+    // epochs/writing are kept: clearing them could let a read overlapping a live write store.
   }
 }
 
@@ -318,6 +360,7 @@ export async function refreshPrSnapshots(
     for (const batch of chunks(changed, size)) {
       const bases = [...new Set(batch.map((c) => c.base).filter((b): b is string => b !== null && b !== ""))];
       stats.fullQueries++;
+      const epochs = new Map(batch.map((c) => [c.number, store.epoch(repo, c.number)]));
       const { payload, headers } = await post(
         buildBatchQuery(repo, batch.map((c) => c.number), PR_SNAPSHOT_FIELDS, bases),
         { site: opts.site ? `${opts.site}:full` : "pr-snapshot:full" },
@@ -330,8 +373,7 @@ export async function refreshPrSnapshots(
         const i = c.base === null ? -1 : bases.indexOf(c.base);
         // `mq<i>` absent from data = an errored probe → treat as unprobed (indeterminate).
         const mq = i < 0 || !data || !(`mq${i}` in data) ? undefined : data[`mq${i}`];
-        store.put(parseSnapshot(repo, c.number, node, now, mq));
-        stats.refreshed++;
+        if (store.put(parseSnapshot(repo, c.number, node, now, mq), epochs.get(c.number))) stats.refreshed++;
       }
     }
   }
@@ -341,11 +383,12 @@ export async function refreshPrSnapshots(
 /** Read ONE PR through the same fragment (a cache miss, or a caller that needs a fresh read).
  * Throws on any GraphQL error — the same contract as the single-PR read it replaces. */
 export async function fetchPrSnapshot(store: PrSnapshotStore, post: GraphqlPost, repo: string, number: number, opts: { site?: string } = {}): Promise<PrSnapshot | null> {
+  const epoch = store.epoch(repo, number);
   const { payload, headers } = await post(buildBatchQuery(repo, [number], PR_SNAPSHOT_FIELDS), { site: opts.site ?? "pr-snapshot:single" });
   throwOnGraphqlErrors(payload, headers ?? null);
   const node = obj(obj(obj(obj(payload)?.data)?.repository)?.[`p${number}`]);
   if (node === null) return null;
   const snap = parseSnapshot(repo, number, node, store.now());
-  store.put(snap);
+  store.put(snap, epoch); // a read overlapping a write is returned to its caller but never cached
   return snap;
 }

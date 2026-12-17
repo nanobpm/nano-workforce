@@ -1727,7 +1727,15 @@ export async function dequeuePr(
   token: string,
   timeoutMs = 15_000,
 ): Promise<boolean | null> {
-  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
+  return await withPrWrite(repo, number, () => dequeuePrUnfenced(repo, number, token, timeoutMs));
+}
+
+async function dequeuePrUnfenced(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
   const lookup = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id}}}";
   const mutation = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}";
@@ -2005,6 +2013,18 @@ export async function enrichRollupEvents(
 
 /** The process-wide snapshot store (exported for tests / diagnostics). */
 export const prSnapshots = new PrSnapshotStore();
+
+/** Run a GitHub write to one PR under the snapshot write fence (#1344): the cached snapshot is
+ * dropped before the write AND after it settles, and no read overlapping the write may cache its
+ * (possibly pre-write) result. The ONE path every PR-mutating helper goes through. */
+export async function withPrWrite<T>(repo: string, number: number | string, write: () => Promise<T>): Promise<T> {
+  const end = prSnapshots.beginWrite(repo, number);
+  try {
+    return await write();
+  } finally {
+    end();
+  }
+}
 
 /** The real GraphQL transport for snapshot reads, on the gh CLI (`gh api graphql -i`, so the
  * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
@@ -2927,7 +2947,15 @@ export async function mergePr(
   token: string,
   opts: MergeOptions,
 ): Promise<MergeResult | null> {
-  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
+  return await withPrWrite(repo, number, () => mergePrUnfenced(repo, number, token, opts));
+}
+
+async function mergePrUnfenced(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts: MergeOptions,
+): Promise<MergeResult | null> {
   const methodFlag = `--${opts.method}`;
   if (await useGh()) {
     const args = ["pr", "merge", String(number), "--repo", repo, methodFlag];
@@ -3055,7 +3083,14 @@ export async function ensureFreshHeadRun(
   number: number | string,
   action: "ready" | "reopen",
 ): Promise<boolean> {
-  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+}
+
+async function ensureFreshHeadRunUnfenced(
+  repo: string,
+  number: number | string,
+  action: "ready" | "reopen",
+): Promise<boolean> {
   if (!(await useGh())) return false;
   const n = String(number);
   try {
@@ -3084,7 +3119,14 @@ export async function markPullRequestReady(
   number: number | string,
   token: string,
 ): Promise<boolean> {
-  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
+  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token));
+}
+
+async function markPullRequestReadyUnfenced(
+  repo: string,
+  number: number | string,
+  token: string,
+): Promise<boolean> {
   const n = String(number);
   if (await useGh()) {
     try {
@@ -3144,7 +3186,15 @@ export async function enqueueViaComment(
   token: string,
   comment: string,
 ): Promise<EnqueuePostAttempt> {
-  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
+  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment));
+}
+
+async function enqueueViaCommentUnfenced(
+  repo: string,
+  number: number | string,
+  token: string,
+  comment: string,
+): Promise<EnqueuePostAttempt> {
   // Returns the posted comment's id (null when the transport answered without a readable one), or
   // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
   // it). The id anchors Mergify-reply classification to THIS command (#1165).
