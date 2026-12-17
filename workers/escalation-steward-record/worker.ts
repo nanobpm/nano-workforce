@@ -24,6 +24,14 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { getAgentJobActivation } from "../../app/agentActivationLedger.ts";
 import { completeEscalationAsAgent, escalationFormSelectKeys, priorAgentCompletion, snapshotEscalationFormOptions } from "../../app/agentCompletion.ts";
 import {
+  type CloserLookAssessment,
+  closerLookMaxRounds,
+  countCloserLookRounds,
+  decideCloserLook,
+  isCloserLookRow,
+  stewardAssessmentComment,
+} from "../../app/closerLookSteward.ts";
+import {
   countSubjectResolutions,
   ESCALATION_STEWARD_JOB_TYPE,
   type EscalationAutoResolution,
@@ -34,7 +42,10 @@ import {
   recordResolution,
   renewClaim,
 } from "../../app/escalationSteward.ts";
-import { captureFrictionFromJob } from "../../app/friction.ts";
+import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
+import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
 
 interface In extends Record<string, unknown> {
   stewardInstanceKey?: string;
@@ -53,6 +64,32 @@ interface StewardDecision {
   rationale?: string;
   evidence?: string;
   options?: unknown[];
+  /** Issue #1358: the agent's assessment of a "Needs a closer look" gate (closer-look claims only). */
+  assessment?: CloserLookAssessment;
+}
+
+/** The GitHub side effect a steward closer-look ACCEPT needs (injectable for tests). */
+export interface StewardRecordDeps {
+  /** Post the agent-attributed acceptance comment on the PR. Throws on failure (⇒ abstain). */
+  postPrComment(repo: string, number: number, body: string): Promise<void>;
+  /** The closer-look round cap (default: `NANO_CLOSER_LOOK_MAX_ROUNDS`). */
+  maxRounds?: number;
+}
+
+export const defaultStewardRecordDeps = (): StewardRecordDeps => ({
+  postPrComment: async (repo, number, body) => {
+    await frictionGithub(process.env.GITHUB_TOKEN ?? "").comment(repo, number, body);
+  },
+});
+
+/** Pure: narrow the agent's optional `assessment` field (a type guard, never an `as` cast). */
+function readAssessment(v: unknown): CloserLookAssessment | null {
+  if (!isPlainObject(v)) return null;
+  const action = v.action;
+  if (action !== "accept" && action !== "fix") return null;
+  const str = (x: unknown) => (typeof x === "string" ? x : undefined);
+  const followUps = Array.isArray(v.followUps) ? v.followUps.filter((f): f is string => typeof f === "string") : undefined;
+  return { action, reason: str(v.reason), instructions: str(v.instructions), findings: str(v.findings), followUps };
 }
 
 /** True only for a non-null, non-array plain object — the shape `variables`/`decisions` entries must
@@ -190,7 +227,8 @@ function claimOptions(claim: EscalationAutoResolution): string[] | null {
   return claim.element_id != null ? snapshotEscalationFormOptions(claim.element_id) : null;
 }
 
-const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
+export function createRecordHandler(deps: StewardRecordDeps = defaultStewardRecordDeps()): AppJobHandler<In, Record<string, never>> {
+  return async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   const raw = typeof job.variables.resolutions === "string" ? job.variables.resolutions : "";
@@ -272,7 +310,55 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
     // a first-nonblank sweep across every recognized key — a foreign safe key must not shadow a
     // destructive own-form key). Computed ONCE here so the destructive guard and the persisted
     // `selected_option` review column read the SAME value (issue #889 review).
-    const sel = selectedOption(d, claim.element_id ?? null);
+    let sel = selectedOption(d, claim.element_id ?? null);
+
+    // CLOSER-LOOK ASSESSMENT (issue #1358): a "Needs a closer look" gate on opted-in work. The host
+    // owns the variables (never the agent's) and enforces the ONE closer-look policy — loop guard,
+    // abstain categories, round cap (default accept) — before anything is posted or completed. An
+    // accept posts the agent-attributed `nano-assessment: accept` comment FIRST (a failed post ⇒
+    // abstain), so the gate the resumed token re-checks sees the steward's acceptance.
+    const closerLook = isCloserLookRow(claim);
+    let stewardAssessment = false;
+    if (closerLook && outcome === "resolved") {
+      const head = assessmentHeadFromQuestion(claim.question) ?? "";
+      const pr = claim.subject_type === "pr" ? parsePr(claim.subject_key) : null;
+      if (!pr || head === "") {
+        outcome = "abstained";
+        rationale = "abstained: closer-look claim has no PR subject/head — left for a human";
+      } else if (typeof d.evidence !== "string" || d.evidence.trim() === "") {
+        // Checked BEFORE anything is posted, so an unauditable decision never leaves an acceptance behind.
+        outcome = "abstained";
+        rationale = "abstained: closer-look assessment carried no evidence — left for a human";
+      } else {
+        const priorRounds = await countCloserLookRounds(app.data, `${pr.repo}#${pr.number}`);
+        const decision = decideCloserLook({
+          head,
+          question: claim.question,
+          assessment: readAssessment(d.assessment),
+          priorRounds,
+          maxRounds: deps.maxRounds ?? closerLookMaxRounds(),
+        });
+        if (decision.kind === "abstain") {
+          outcome = "abstained";
+          rationale = decision.reason;
+        } else if (decision.kind === "fix") {
+          d.variables = { answer: decision.answer };
+          rationale = rationale?.trim() ? rationale : decision.answer;
+          stewardAssessment = true;
+        } else {
+          try {
+            await deps.postPrComment(pr.repo, pr.number, stewardAssessmentComment({ head, reason: decision.reason, followUps: decision.followUps }));
+            d.variables = claim.element_id === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" };
+            rationale = decision.capDefault ? decision.reason : rationale?.trim() ? rationale : decision.reason;
+            stewardAssessment = true;
+          } catch (err) {
+            outcome = "abstained";
+            rationale = `abstained: could not post the steward acceptance comment (${err instanceof Error ? err.message : String(err)}) — left for a human`;
+          }
+        }
+        sel = selectedOption(d, claim.element_id ?? null);
+      }
+    }
     const selected = sel.value;
 
     // Conflicting-selection fence (fail-closed): the decision carries TWO OR MORE DISTINCT recognized
@@ -296,8 +382,8 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
       }
     }
 
-    if (outcome === "resolved") {
-      // Loop guard: look up the subject from the OWNED claim row and refuse to keep re-answering a
+    if (outcome === "resolved" && !closerLook) {
+      // Loop guard (closer-look gates use their own round-cap loop guard above): look up the subject from the OWNED claim row and refuse to keep re-answering a
       // subject that has already been auto-resolved LOOP_GUARD_MAX_RESOLUTIONS times. Count by BOTH
       // `subject_type` AND `subject_key` (issue #889 review): a bare `subject_key` collides across
       // subject types (a plan `o/r#1` and a PR `o/r#1` share the key), so an unscoped count would let
@@ -348,6 +434,7 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
           variables: vars,
           agentId,
           processInstanceKey: claim.process_instance_key ?? null,
+          stewardAssessment,
         });
         if (result.ok) {
           submitted = vars;
@@ -427,6 +514,7 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   }
   app.log.info("escalation-steward record", { processed: decisions.length });
   return {};
-};
+  };
+}
 
-export default handler;
+export default createRecordHandler();

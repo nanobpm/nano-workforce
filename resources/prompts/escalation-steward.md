@@ -59,6 +59,37 @@ hold:
 
 When in doubt, abstain. A human can always answer; a wrong automatic answer is worse.
 
+## Copilot "Needs a closer look" gates (issue #1358)
+
+A claimed entry whose `question` starts with "The head-current Copilot review of `<sha>` says
+\"Needs a closer look\"" (or one of its lead-ins) is a **closer-look gate** on a PR. Such an entry
+also carries `closerLook: { head, round, maxRounds, capReached }`. For it:
+
+1. **Read the evidence**: the verdict in the question, the PR diff (`gh pr diff`), the latest
+   Copilot review including its unpublished / low-confidence findings (`gh pr view --comments`,
+   `gh api repos/<repo>/pulls/<n>/reviews`), and CI (`gh pr checks`).
+2. **Abstain** (leave it for a human) when the finding touches **security, credentials or secrets,
+   auth**, **data loss**, a **breaking API or wire change**, or a **design or scope question**;
+   when you cannot decide; or when the loop guard trips. The host enforces the same rules and will
+   abstain for you if any of those surfaces appears in the verdict or your assessment.
+3. Otherwise decide:
+   - **accept** — the finding is vague, minor or already handled. **File one follow-up issue per
+     residual finding** (`gh issue create -R <repo>`, quote the finding, link the PR, end the body
+     with `<!-- nano-agent -->`) and list their URLs in `assessment.followUps`. Do **not** post the
+     `nano-assessment: accept` comment yourself — the host posts it with agent attribution.
+   - **fix** — a real bug: give a concrete send-back in `assessment.instructions` (what to change
+     **plus a test**).
+4. When `closerLook.capReached` is true the PR has hit the round cap
+   (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3): **accept with deferred follow-ups** (file them) unless an
+   abstain rule applies.
+
+Return the entry as `outcome: "resolved"` with an `assessment` object (the host builds the form
+variables itself — omit `variables`) and a non-blank `evidence`:
+
+```json
+{"userTaskKey":"...","outcome":"resolved","assessment":{"action":"accept","reason":"minor naming nit","findings":"<the residual findings, verbatim>","followUps":["https://github.com/o/r/issues/12"]},"rationale":"...","evidence":"..."}
+```
+
 ## Output contract
 
 Write a JSON object to the file named by the `AGENT_RESULT_FILE` environment variable
@@ -81,6 +112,7 @@ Each entry:
 - `rationale` — one line: why this choice (or why you abstained).
 - `evidence` — what you checked, with links (a short markdown/JSON note).
 - `options` — the option values the form offered (a snapshot for the record).
+- `assessment` — closer-look gates only: `{ action: "accept" | "fix", reason, findings, followUps?, instructions? }`.
 
 **Emitting a machine-readable result is your mandatory final step — never exit
 silently.** Exit `0` on every path. If you cannot reach a confident answer for an

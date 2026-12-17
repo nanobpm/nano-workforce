@@ -17,7 +17,8 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
 import { claimEscalations, escalationAutoResolutions, LOOP_GUARD_MAX_RESOLUTIONS, recordResolution } from "../../app/escalationSteward.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
-import handler, { FREE_TEXT_VALUE_KEYS, SELECTED_VALUE_KEYS } from "./worker.ts";
+import { assessmentQuestion } from "../../app/humanAssessment.ts";
+import handler, { createRecordHandler, FREE_TEXT_VALUE_KEYS, SELECTED_VALUE_KEYS } from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -46,6 +47,7 @@ async function run(
   decisions: Record<string, unknown>[],
   seed: (data: DataLayer) => Promise<void>,
   assertAfter: (data: DataLayer, completed: { userTaskKey: string; variables: Record<string, unknown> }[]) => Promise<void>,
+  h: typeof handler = handler,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
   const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
@@ -81,7 +83,7 @@ async function run(
       processInstanceKey: "PI-STEWARD",
       variables: { resolutions: JSON.stringify(decisions) },
     };
-    await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never);
+    await h(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never);
     await assertAfter(app.db, completed);
   } finally {
     await app.stop?.();
@@ -744,4 +746,117 @@ test("record worker: a service-job RETRY after the engine completion landed reco
     await app.stop?.();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ── Issue #1358: steward-assessed "Needs a closer look" gates ──────────────────────────────────────
+
+const CL_HEAD = "68de21c0aa";
+const clQuestion = (verdict = "naming could be clearer") => assessmentQuestion({ repo: "o/r", prNumber: 1, head: CL_HEAD, verdict, channel: "comment" });
+
+/** Seed one projected + claimed closer-look task, plus `priorRounds` earlier resolved closer-look rows. */
+async function seedCloserLook(data: DataLayer, opts: { elementId?: string; verdict?: string; priorRounds?: number } = {}): Promise<void> {
+  const row = taskRow({ element_id: opts.elementId ?? "wait-answer", question: clQuestion(opts.verdict) });
+  await userTasks(data).insert(row);
+  for (let i = 0; i < (opts.priorRounds ?? 0); i++) {
+    const prev = taskRow({ user_task_key: `UT-OLD-${i}`, question: clQuestion() });
+    await claimEscalations(data, [prev], "PI-STEWARD");
+    await recordResolution(data, prev.user_task_key, { outcome: "resolved", rationale: "earlier round" });
+  }
+  await claimEscalations(data, [row], "PI-STEWARD");
+}
+
+function closerLookHandler(posted: { repo: string; number: number; body: string }[]) {
+  return createRecordHandler({
+    maxRounds: 3,
+    postPrComment: async (repo, number, body) => {
+      posted.push({ repo, number, body });
+    },
+  });
+}
+
+test("record worker: a closer-look ACCEPT posts the agent-attributed steward comment and completes as the steward (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit", findings: "rename x", followUps: ["https://github.com/o/r/issues/9"] }, rationale: "nit", evidence: "read diff + CI green" }],
+    (data) => seedCloserLook(data),
+    async (data, completed) => {
+      assertEquals(posted.length, 1);
+      assertEquals(posted[0].repo, "o/r");
+      assertEquals(posted[0].body.split("\n")[0], "nano-assessment: accept 68de21c — minor naming nit");
+      assert(posted[0].body.includes("<!-- nano-agent -->"), "agent-attributed");
+      assert(posted[0].body.includes("https://github.com/o/r/issues/9"), "links the follow-up");
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "accept");
+      assertEquals(completed[0].variables.assessmentResume, true);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved");
+      const completions = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(completions[0].actor_kind, "agent");
+      assert(completions[0].actor_id.startsWith("escalation-steward:"));
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: a closer-look SEND-BACK answers fix: <instructions> without posting an acceptance (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", reason: "real bug", instructions: "handle the empty list; add a test" }, rationale: "bug", evidence: "repro in diff" }],
+    (data) => seedCloserLook(data, { elementId: "wait-merge-answer" }),
+    async (_data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "fix: handle the empty list; add a test");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: a closer-look finding in an abstain category is abstained, nothing posted or completed (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "fine", findings: "the password is written to the log" }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data),
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assert(/security/.test(rows[0].rationale ?? ""));
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: at the round cap a send-back becomes the default ACCEPT (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", instructions: "rename x; add a test", followUps: ["https://github.com/o/r/issues/10"] }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 3 }),
+    async (data, completed) => {
+      assertEquals(posted.length, 1);
+      assert(/round cap reached/.test(posted[0].body));
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "accept");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: past the cap the closer-look loop guard abstains (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit" }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 4 }),
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assert(/loop guard/.test(rows[0].rationale ?? ""));
+    },
+    closerLookHandler(posted),
+  );
 });

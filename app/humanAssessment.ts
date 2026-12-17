@@ -7,7 +7,7 @@
 // place that decides "this verdict needs a human", records/reads the human's acceptance for a head,
 // and words the escalation — shared by the merge backstop (`pr.merge`) and the converge-gate.
 import type { IssueComment } from "./issuePrLink.ts";
-import { ASSESSMENT_ACCEPT_LINE_RE, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
+import { ASSESSMENT_ACCEPT_LINE_RE, hasAgentAttributionLine, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 import { HUMAN_ASSESSMENT_WAIT_OUTCOME } from "./reviewWait.ts";
 
 /** The open-finding label `parseReviewOpenFindings` emits for the 🔵 verdict (app/github.ts). */
@@ -15,6 +15,44 @@ export const NEEDS_CLOSER_LOOK = "needs a closer look";
 
 /** The merge-audit outcome the backstop records when it parks a head on a human assessment. */
 export const HUMAN_ASSESSMENT_OUTCOME = HUMAN_ASSESSMENT_WAIT_OUTCOME;
+
+// ── Steward-assessed closer-look gates (issue #1358) ────────────────────────────────────────────
+// The escalation steward may assess a closer-look gate on OPTED-IN work (app/closerLookSteward.ts owns
+// the policy). Its acceptance comment is AGENT-attributed (`<!-- nano-agent -->`) and carries the
+// steward marker below. An agent-attributed acceptance counts ONLY with that marker — any other
+// agent-posted `nano-assessment: accept` is ignored — and it is reported as the steward, never as the
+// human whose credentials posted it.
+
+/** The hidden marker that makes an agent-attributed acceptance a STEWARD acceptance. */
+export const STEWARD_ASSESSMENT_MARKER = "<!-- nano-steward-assessment -->";
+
+/** The acceptor reported for a steward acceptance (never a human login). */
+export const STEWARD_ACCEPTOR = "escalation-steward";
+
+/** The agent id prefix the steward's record step completes tasks with (`escalation-steward:<pik>`). */
+export const STEWARD_AGENT_ID_PREFIX = "escalation-steward:";
+
+/** Pure: is this completing identity the escalation steward? */
+export function isStewardAgentId(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith(STEWARD_AGENT_ID_PREFIX) && id.length > STEWARD_AGENT_ID_PREFIX.length;
+}
+
+/** Pure: is this an agent-attributed STEWARD acceptance (both markers on their own lines)? */
+export function isStewardAcceptanceComment(body: string): boolean {
+  if (!hasAgentAttributionLine(body)) return false;
+  return markdownProseLines(body).some((l) => l.trim() === STEWARD_ASSESSMENT_MARKER);
+}
+
+/** Pure: who a first-hand `nano-assessment: accept` line in this comment is attributed to — the steward
+ *  for a steward comment, null (the accept line never counts) for any other agent-attributed comment,
+ *  else the human comment author. `undefined` = an untrusted author (no marker in it counts at all).
+ *  A carried line embeds its original acceptor, so it is read from an agent-posted audit comment too. */
+function acceptanceAuthor(c: IssueComment): string | null | undefined {
+  if (!isTrustedAuthor(c.association, c.login)) return undefined;
+  const body = c.body ?? "";
+  if (hasAgentAttributionLine(body)) return isStewardAcceptanceComment(body) ? STEWARD_ACCEPTOR : null;
+  return c.login;
+}
 
 /** The marker a trusted human posts on the PR to accept the verdict for one head. */
 export const ASSESSMENT_ACCEPT_PREFIX = "nano-assessment: accept";
@@ -112,9 +150,10 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
   const h = head.trim().toLowerCase();
   if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
   for (const c of comments) {
-    if (!isTrustedAuthor(c.association, c.login)) continue;
+    const author = acceptanceAuthor(c);
+    if (author === undefined) continue;
     for (const line of markdownProseLines(c.body ?? "")) {
-      const m = markedAcceptance(line, c.login);
+      const m = markedAcceptance(line, author);
       if (m === null) continue;
       const marked = m.sha;
       // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
@@ -159,6 +198,7 @@ export interface AssessmentCompletionRow {
   element_id: string | null;
   process_instance_key: string | null;
   actor_kind: string;
+  actor_id?: string | null;
   auto_applied?: number | null;
   reverted: number;
   variables_json: string;
@@ -175,7 +215,9 @@ export function verifiedAssessmentAnswer(
   expect: { elementId: string; processInstanceKey: string; parkedAt: string },
 ): string | null {
   if (!row) return null;
-  if (row.actor_kind !== "human") return null;
+  // A human answer, or the escalation steward's (issue #1358 — it may assess closer-look gates on
+  // opted-in work). Any other agent answer never counts.
+  if (row.actor_kind !== "human" && !(row.actor_kind === "agent" && isStewardAgentId(row.actor_id))) return null;
   if (Number(row.auto_applied ?? 0) !== 0 || Number(row.reverted) !== 0) return null;
   if (row.element_id !== expect.elementId) return null;
   if (expect.processInstanceKey === "" || String(row.process_instance_key ?? "") !== expect.processInstanceKey) return null;
@@ -213,9 +255,9 @@ export function assessmentCarriedMarker(head: string, from: string, acceptor: st
 
 /** Pure: the sha a line-start acceptance marker names and the human it is attributed to — the comment
  * author for a first-hand accept, the embedded original acceptor for a carried line — or null. */
-function markedAcceptance(line: string, author: string): { sha: string; login: string } | null {
+function markedAcceptance(line: string, author: string | null): { sha: string; login: string } | null {
   const a = ASSESSMENT_ACCEPT_LINE_RE.exec(line);
-  if (a) return { sha: a[1].toLowerCase(), login: author };
+  if (a) return author === null ? null : { sha: a[1].toLowerCase(), login: author };
   const c = ASSESSMENT_CARRIED_LINE_RE.exec(line);
   if (c && !isBotLogin(c[2])) return { sha: c[1].toLowerCase(), login: c[2] };
   return null;
@@ -226,10 +268,11 @@ function markedAcceptance(line: string, author: string): { sha: string; login: s
 export function latestAcceptance(comments: readonly IssueComment[]): { sha: string; login: string } | null {
   let best: { sha: string; login: string; at: string } | null = null;
   for (const c of comments) {
-    if (!isTrustedAuthor(c.association, c.login)) continue;
+    const author = acceptanceAuthor(c);
+    if (author === undefined) continue;
     const at = String(c.createdAt ?? "");
     for (const line of markdownProseLines(c.body ?? "")) {
-      const m = markedAcceptance(line, c.login);
+      const m = markedAcceptance(line, author);
       if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
     }
   }

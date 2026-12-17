@@ -104,7 +104,7 @@ import {
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { githubFetch } from "./githubTransient.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage, withGithubStage } from "./githubUsage.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, isAssessmentAccepted } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, isAssessmentAccepted, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
@@ -7975,7 +7975,9 @@ export async function pollUserTasks(
         try {
           const comments = await readAssessmentComments(pr.repo, pr.number);
           const acceptor = comments ? assessmentAcceptor(comments, assessedHead) : null;
-          if (acceptor) {
+          // A steward acceptance (issue #1358) is never resumed as a HUMAN decision: the steward's
+          // record step completes the task itself, with agent attribution.
+          if (acceptor && acceptor !== STEWARD_ACCEPTOR) {
             const done = await completeEscalationAsHuman(data, engine, {
               userTaskKey: rowKey,
               operatorId: acceptor,

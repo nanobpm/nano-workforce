@@ -1205,6 +1205,28 @@ for (const elementId of ["wait-merge-answer", "wait-answer"]) {
   });
 }
 
+for (const elementId of ["wait-merge-answer", "wait-answer"]) {
+  test(`${elementId}: the steward record path (and only it) may answer a closer-look gate (#1358)`, async () => {
+    const stores = {
+      task_completions: { rows: [] as any[], key: "id" },
+      user_tasks: { rows: [{ user_task_key: "ut-s", element_id: elementId, question: ASSESS_Q }] as any[], key: "user_task_key" },
+    };
+    const data = memData(stores);
+    const { engine, completed } = fakeEngine([{ userTaskKey: "ut-s", elementId }]);
+    // A non-steward agent asserting the steward flag is still refused.
+    const forged = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "implementer", variables: { answer: "accept" }, stewardAssessment: true });
+    assertEquals(forged.ok, false);
+    // The steward id without the record step's assertion is refused.
+    const bare = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "escalation-steward:42", variables: { answer: "accept" } });
+    assertEquals(bare.ok, false);
+    assertEquals(completed.length, 0);
+    const steward = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "escalation-steward:42", variables: { answer: "accept" }, stewardAssessment: true });
+    assertEquals(steward.ok, true);
+    assertEquals(stores.task_completions.rows[0].actor_kind, "agent");
+    assertEquals(stores.task_completions.rows[0].actor_id, "escalation-steward:42");
+  });
+}
+
 test("an ordinary PR escalation stays agent-answerable (#1037 refusal is assessment-scoped)", async () => {
   const stores = {
     task_completions: { rows: [] as any[], key: "id" },

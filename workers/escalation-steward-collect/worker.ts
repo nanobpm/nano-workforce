@@ -12,18 +12,34 @@
 // Overlap guard: if the PREVIOUS steward instance is still ACTIVE, this tick claims nothing and
 // reports `skippedOverlap` — the process's gateway then routes straight to done (a no-op tick), so
 // two steward runs never double-answer.
-import type { AppJobHandler } from "@nanobpm/urban";
+import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
+import { closerLookMaxRounds, countCloserLookRounds } from "../../app/closerLookSteward.ts";
 import {
   claimEscalations,
   DEFAULT_MIN_AGE_MS,
   ESCALATION_STEWARD_PROCESS_ID,
+  type EscalationAutoResolution,
   finalRecordedTaskKeys,
   isEligibleEscalation,
   liveClaimedTaskKeys,
   optInByProcessKey,
   optInBySubjectKey,
 } from "../../app/escalationSteward.ts";
+import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
+
+/** Issue #1358: annotate a claimed "Needs a closer look" gate with its round context, so the agent
+ *  knows the head, which round this is, and whether the cap's default accept applies. */
+export async function withCloserLook(
+  data: DataLayer,
+  row: EscalationAutoResolution,
+  maxRounds: number,
+): Promise<EscalationAutoResolution & { closerLook?: { head: string; round: number; maxRounds: number; capReached: boolean } }> {
+  const head = assessmentHeadFromQuestion(row.question);
+  if (head === null || row.subject_type !== "pr" || !row.subject_key) return row;
+  const prior = await countCloserLookRounds(data, row.subject_key);
+  return { ...row, closerLook: { head, round: prior + 1, maxRounds, capReached: prior >= maxRounds } };
+}
 
 interface In extends Record<string, unknown> {
   stewardInstanceKey?: string;
@@ -86,12 +102,13 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   }
 
   const claimed = await claimEscalations(app.data, eligible, stewardKey);
+  const maxRounds = closerLookMaxRounds();
   app.log.info("escalation-steward collect", { open: open.length, eligible: eligible.length, claimed: claimed.length });
   // Serialise the claimed rows for the agent (the message/job envelope is scalar-only for lists, so
   // carry each as a compact JSON string the agent + record step parse).
   return {
     eligibleCount: claimed.length,
-    claimed: claimed.map((r) => JSON.stringify(r)),
+    claimed: await Promise.all(claimed.map(async (r) => JSON.stringify(await withCloserLook(app.data, r, maxRounds)))),
     skippedOverlap: false,
   };
 };
