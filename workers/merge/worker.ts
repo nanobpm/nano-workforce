@@ -40,6 +40,7 @@ import {
   fetchPrState,
   fetchReviewThreads,
   mergePr,
+  type PrState,
   parseReviewOpenFindings,
   type ReviewThread,
   reconcileReviewOpenFindings,
@@ -95,6 +96,12 @@ interface Out extends Record<string, unknown> {
   /** A human's `fix: …` answer to a "Needs a closer look" assessment (issue #1037), carried into the
    * reconvergence hand-off as the round agent's instructions. */
   assessmentAnswer?: string;
+  /** Issue #901: on a land-time `blocked`, true when the live head carried failing checks — the
+   * model routes it to fix-ci (within `ciFixMax`) instead of escalating. */
+  blockedByChecks?: boolean;
+  /** Issue #901: the failing-check count/names read at land time, for the fix-ci route. */
+  attemptFailingChecks?: number;
+  attemptFailingChecksList?: string;
 }
 
 // The backstop's review reader — the SAME shape the converge-gate binds (`{ body, commitId }`,
@@ -930,6 +937,7 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
+        ...landTimeFailingChecks(pre),
         question:
           `Automated merge was blocked: ${o.detail}. ` +
           `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
@@ -957,4 +965,19 @@ async function boundedRead<T>(read: () => Promise<T>, budgetMs: number): Promise
     timer = setTimeout(() => r(null), Math.max(0, budgetMs));
   });
   return await Promise.race([read().catch(() => null), expired]).finally(() => clearTimeout(timer));
+}
+
+/** Issue #901: a land-time `blocked` on a head with failing checks (read on the same live state the
+ * merge was attempted against) is a CI problem, not a human decision — surface it so the model's
+ * `gw-merge` routes to fix-ci within its budget. Unreadable / token-mode (`failingChecks < 0`) or
+ * green state keeps the escalation. */
+export function landTimeFailingChecks(
+  st: Pick<PrState, "failingChecks" | "failingCheckNames"> | null,
+): Pick<Out, "blockedByChecks" | "attemptFailingChecks" | "attemptFailingChecksList"> {
+  if (!st || st.failingChecks <= 0) return { blockedByChecks: false };
+  return {
+    blockedByChecks: true,
+    attemptFailingChecks: st.failingChecks,
+    attemptFailingChecksList: st.failingCheckNames.join("\n"),
+  };
 }

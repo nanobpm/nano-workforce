@@ -1,0 +1,111 @@
+// Issue #901: an UNSTABLE PR whose red check GitHub REQUIRES (rulesets / classic branch protection on
+// the default branch) must classify `blocked` → fix-ci, even when the repo declares no merge protocol.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { classicProtectionRequiredCheckNames, classifyMergeability, githubRequiredChecksVerdict, type PrState, rulesetRequiredCheckNames } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
+import { landTimeFailingChecks } from "../workers/merge/worker.ts";
+
+function prState(over: Partial<PrState>): PrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: "UNSTABLE",
+    failingChecks: 0,
+    failingCheckNames: [],
+    presentCheckNames: [],
+    pendingCheckNames: [],
+    checkGateConclusions: {},
+    totalChecks: 0,
+    isDraft: false,
+    headRefOid: null,
+    mergeQueueEntry: null,
+    unresolvedThreads: -1,
+    ...over,
+  };
+}
+
+const RULES = [
+  { type: "pull_request", parameters: {} },
+  { type: "required_status_checks", parameters: { required_status_checks: [{ context: "rustfmt" }, { context: "commitlint", integration_id: 15368 }] } },
+];
+const CLASSIC = { name: "main", protection: { enabled: true, required_status_checks: { contexts: ["build"], checks: [{ context: "lint", app_id: null }] } } };
+
+const red = prState({
+  failingChecks: 2,
+  failingCheckNames: ["rustfmt", "docs"],
+  presentCheckNames: ["rustfmt", "docs", "build"],
+  checkGateConclusions: { rustfmt: ["FAILURE"], docs: ["FAILURE"], build: ["SUCCESS"] },
+});
+const optionalRed = prState({
+  failingChecks: 1,
+  failingCheckNames: ["docs"],
+  presentCheckNames: ["rustfmt", "docs"],
+  checkGateConclusions: { rustfmt: ["SUCCESS"], docs: ["FAILURE"] },
+});
+
+test("rulesetRequiredCheckNames reads required_status_checks rules and tolerates junk", () => {
+  assertEquals(rulesetRequiredCheckNames(RULES), ["rustfmt", "commitlint"]);
+  assertEquals(rulesetRequiredCheckNames(null), []);
+  assertEquals(rulesetRequiredCheckNames({ message: "Not Found" }), []);
+  assertEquals(rulesetRequiredCheckNames([{ type: "required_status_checks" }]), []);
+});
+
+test("classicProtectionRequiredCheckNames reads contexts and checks", () => {
+  assertEquals(classicProtectionRequiredCheckNames(CLASSIC), ["build", "lint"]);
+  assertEquals(classicProtectionRequiredCheckNames({ name: "main", protected: false }), []);
+  assertEquals(classicProtectionRequiredCheckNames(null), []);
+});
+
+test("UNSTABLE with a red ruleset-required check (no declared protocol) classifies blocked", async () => {
+  const protocol = await withGithubRequiredChecks(DEFAULT_MERGE_PROTOCOL, "o/r", "", async () => rulesetRequiredCheckNames(RULES));
+  assertEquals(classifyMergeability(red, protocol ?? undefined), "blocked");
+});
+
+test("UNSTABLE with a red classic-protection-required check classifies blocked", async () => {
+  const st = prState({ failingChecks: 1, presentCheckNames: ["lint"], checkGateConclusions: { lint: ["FAILURE"] } });
+  const protocol = await withGithubRequiredChecks(null, "o/r", "", async () => classicProtectionRequiredCheckNames(CLASSIC));
+  assertEquals(classifyMergeability(st, protocol ?? undefined), "blocked");
+});
+
+test("UNSTABLE whose only red checks are non-required still classifies ready", async () => {
+  const protocol = await withGithubRequiredChecks(DEFAULT_MERGE_PROTOCOL, "o/r", "", async () => ["rustfmt", "commitlint"]);
+  assertEquals(classifyMergeability(optionalRed, protocol ?? undefined), "ready");
+});
+
+test("GitHub-required checks that are absent or pending never newly wait (GitHub's state owns that)", () => {
+  const st = prState({ pendingCheckNames: ["rustfmt"], presentCheckNames: ["rustfmt"], checkGateConclusions: { rustfmt: [""] } });
+  const protocol: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: ["rustfmt", "merge-group-only"] };
+  assertEquals(classifyMergeability(st, protocol), "ready");
+});
+
+test("token mode (checks unenumerable) keeps today's behaviour", () => {
+  const st = prState({ failingChecks: -1 });
+  assertEquals(githubRequiredChecksVerdict(st, ["rustfmt"]), "pass");
+  assertEquals(classifyMergeability(st, { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: ["rustfmt"] }), "ready");
+});
+
+test("a declared protocol is authoritative: GitHub's required checks are not fetched", async () => {
+  let fetched = false;
+  const declared: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] };
+  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => {
+    fetched = true;
+    return ["rustfmt"];
+  });
+  assertEquals(fetched, false);
+  assertEquals(out, declared);
+});
+
+test("an unreadable GitHub policy adds nothing", async () => {
+  const out = await withGithubRequiredChecks(DEFAULT_MERGE_PROTOCOL, "o/r", "", async () => {
+    throw new Error("boom");
+  });
+  assertEquals(out, DEFAULT_MERGE_PROTOCOL);
+});
+
+test("landTimeFailingChecks flags a land-time block on a red head, not on a green/unreadable one", () => {
+  assertEquals(landTimeFailingChecks(red), { blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "rustfmt\ndocs" });
+  assertEquals(landTimeFailingChecks(prState({})), { blockedByChecks: false });
+  assertEquals(landTimeFailingChecks(prState({ failingChecks: -1 })), { blockedByChecks: false });
+  assertEquals(landTimeFailingChecks(null), { blockedByChecks: false });
+});

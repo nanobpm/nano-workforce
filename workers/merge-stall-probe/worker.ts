@@ -20,7 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
-import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -131,7 +131,7 @@ export function accountStall(a: {
 
 const realDeps: StallProbeDeps = {
   readState: (repo, prNumber, token) => fetchPrState(repo, prNumber, token, { withReviewThreads: true }),
-  readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
+  readProtocol: async (repo, token) => withGithubRequiredChecks(await loadMergeProtocolChecked(repo, token), repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
 };

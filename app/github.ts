@@ -2586,7 +2586,7 @@ export function requiredChecksVerdict(
   protocol?: MergeProtocol,
 ): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
-  if (required.length === 0) return "pass";
+  if (required.length === 0) return githubRequiredChecksVerdict(s, protocol?.githubRequiredChecks ?? []);
   // Token mode: the transport can't enumerate checks (`failingChecks === -1`), so the per-check lists
   // are empty and absence is indistinguishable from not-yet-run. Do NOT newly block/wait — fall
   // through to today's `mergeStateStatus` behaviour. (A real gh-mode head with no checks yet reports
@@ -2632,6 +2632,29 @@ export function requiredChecksVerdict(
   // A failing required check outranks a pending one: it needs fix-ci now, not more waiting.
   if (anyBlocked) return "blocked";
   if (anyPending) return "waiting";
+  return "pass";
+}
+
+/** Conclusions GitHub itself treats as satisfying a required status check. */
+const GITHUB_PASSING_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+
+/** Issue #901: the backstop for a repo with NO declared merge protocol, over the checks GitHub
+ * requires (rulesets / classic protection on the default branch, {@link fetchGithubRequiredChecks}).
+ * It only ever answers `blocked` (a GitHub-required check settled red on the head → fix-ci) or
+ * `pass`. Absence and pending stay GitHub's call (`mergeStateStatus`): a ruleset check that only
+ * runs on `merge_group` is legitimately absent from the head, and waiting on it would wedge the
+ * loop. Token mode (`failingChecks < 0`, checks unenumerable) keeps today's behaviour: `pass`. */
+export function githubRequiredChecksVerdict(
+  s: Pick<PrState, "failingChecks" | "checkGateConclusions">,
+  githubRequired: readonly string[],
+): "blocked" | "pass" {
+  if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
+  for (const name of githubRequired) {
+    for (const g of s.checkGateConclusions[name] ?? []) {
+      const conclusion = g.toUpperCase();
+      if (conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion)) return "blocked";
+    }
+  }
   return "pass";
 }
 
@@ -3994,4 +4017,88 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   } catch {
     return null;
   }
+}
+
+/** Pure (issue #901): the required status-check contexts a `GET /repos/{o}/{r}/rules/branches/{b}`
+ * response declares (every `required_status_checks` rule, from any active ruleset). Tolerates any
+ * malformed shape by contributing nothing. */
+export function rulesetRequiredCheckNames(rules: unknown): string[] {
+  if (!Array.isArray(rules)) return [];
+  const out: string[] = [];
+  for (const rule of rules) {
+    if (typeof rule !== "object" || rule === null || !("type" in rule) || rule.type !== "required_status_checks") continue;
+    const params = "parameters" in rule ? rule.parameters : null;
+    if (typeof params !== "object" || params === null || !("required_status_checks" in params)) continue;
+    const checks = params.required_status_checks;
+    if (!Array.isArray(checks)) continue;
+    for (const c of checks) {
+      if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") out.push(c.context);
+    }
+  }
+  return out;
+}
+
+/** Pure (issue #901): the classic branch-protection required contexts in a `GET
+ * /repos/{o}/{r}/branches/{b}` response (`protection.required_status_checks` — readable without
+ * admin rights, unlike the `/protection` endpoint). Both `contexts` and `checks[].context` count. */
+export function classicProtectionRequiredCheckNames(branch: unknown): string[] {
+  if (typeof branch !== "object" || branch === null || !("protection" in branch)) return [];
+  const prot = branch.protection;
+  if (typeof prot !== "object" || prot === null || !("required_status_checks" in prot)) return [];
+  const rsc = prot.required_status_checks;
+  if (typeof rsc !== "object" || rsc === null) return [];
+  const out: string[] = [];
+  if ("contexts" in rsc && Array.isArray(rsc.contexts)) {
+    for (const c of rsc.contexts) if (typeof c === "string" && c !== "") out.push(c);
+  }
+  if ("checks" in rsc && Array.isArray(rsc.checks)) {
+    for (const c of rsc.checks) {
+      if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") out.push(c.context);
+    }
+  }
+  return out;
+}
+
+/** GET a GitHub REST path as JSON via the configured transport; `null` when unreadable. */
+async function readGithubJson(apiPath: string, token: string): Promise<unknown> {
+  if (await useGh()) {
+    try {
+      return JSON.parse(await runGh(["api", apiPath]));
+    } catch {
+      return null;
+    }
+  }
+  if (!token) return null;
+  try {
+    const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Issue #901: the checks GitHub itself requires on the repo's DEFAULT branch — the branch a PR
+ * lands on — from rulesets (`rules/branches/{b}`) plus classic branch protection. Evaluated
+ * against the default branch, not the PR's current base: a PR stacked on an unprotected branch
+ * reports `UNSTABLE` even when the same checks are required where it will land. Each source that
+ * cannot be read contributes nothing (never throws), so an unreadable repo keeps today's behaviour.
+ * Deduplicated, order-preserving. */
+const githubRequiredChecksCache = new Map<string, { at: number; names: string[] }>();
+
+export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<string[]> {
+  const hit = githubRequiredChecksCache.get(repo);
+  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
+  const branch = await fetchDefaultBranch(repo, token).catch(() => null);
+  if (!branch) return [];
+  const b = encodeURIComponent(branch);
+  const [rules, branchInfo] = await Promise.all([
+    readGithubJson(`repos/${repo}/rules/branches/${b}`, token),
+    readGithubJson(`repos/${repo}/branches/${b}`, token),
+  ]);
+  const names = [...new Set([...rulesetRequiredCheckNames(rules), ...classicProtectionRequiredCheckNames(branchInfo)])];
+  githubRequiredChecksCache.set(repo, { at: Date.now(), names });
+  return names;
 }
