@@ -921,7 +921,9 @@ export function makeHandler(deps: {
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";
-      checksRefusal = attempted && res?.outcome === "blocked";
+      // An `uncertain` block (5xx / unrecognised gh failure) may already have armed the merge, and its
+      // reservation is kept: never route it to a branch-modifying fix-ci (PR #1396 review).
+      checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true;
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
     }

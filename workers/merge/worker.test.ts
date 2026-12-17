@@ -1755,3 +1755,21 @@ test("#901: a manual-UI protocol block is never a CI refusal, even with a red ch
     },
   );
 });
+
+test("#901: an UNCERTAIN merge failure (5xx) on a red head never routes to fix-ci", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("upstream error", { status: 502 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "blocked" }));
+      return null;
+    },
+    async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.blockedByChecks, false);
+      assertEquals(reads, 0);
+    },
+  );
+});

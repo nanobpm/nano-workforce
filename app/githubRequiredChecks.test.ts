@@ -104,8 +104,15 @@ test("an unreadable GitHub policy adds nothing", async () => {
 });
 
 test("landTimeFailingChecks flags a land-time block on a red head, not on a green/unreadable one", () => {
-  assertEquals(landTimeFailingChecks(red), { blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "rustfmt\ndocs" });
-  assertEquals(landTimeFailingChecks(prState({})), { blockedByChecks: false });
-  assertEquals(landTimeFailingChecks(prState({ failingChecks: -1 })), { blockedByChecks: false });
-  assertEquals(landTimeFailingChecks(null), { blockedByChecks: false });
+  const redAt = { ...red, headRefOid: "h1" };
+  assertEquals(landTimeFailingChecks(redAt, "h1"), { blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "rustfmt\ndocs" });
+  assertEquals(landTimeFailingChecks({ ...prState({}), headRefOid: "h1" }, "h1"), { blockedByChecks: false });
+  assertEquals(landTimeFailingChecks({ ...prState({ failingChecks: -1 }), headRefOid: "h1" }, "h1"), { blockedByChecks: false });
+  assertEquals(landTimeFailingChecks(null, "h1"), { blockedByChecks: false });
+});
+
+test("landTimeFailingChecks ignores a snapshot of a different or unknown head", () => {
+  assertEquals(landTimeFailingChecks({ ...red, headRefOid: "h2" }, "h1"), { blockedByChecks: false });
+  assertEquals(landTimeFailingChecks({ ...red, headRefOid: "h1" }, null), { blockedByChecks: false });
+  assertEquals(landTimeFailingChecks({ ...red, headRefOid: null }, "h1"), { blockedByChecks: false });
 });
