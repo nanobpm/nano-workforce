@@ -1797,7 +1797,7 @@ test("a review-only adopter withdraws merge intent from a loop in its merge stag
     const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
     const rows = merging.data.table("pull_requests", "pr_key") as any;
     await rows.update(pr.prKey, { merge_requested: 1 });
-    assertEquals(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "merge intent withdrawn on the merge stage");
     assertEquals(merging.narrowed, [], "the merge-loop instance itself is not written to");
     assertEquals((await rows.get(pr.prKey))?.auto_resolve_escalations ?? 0, 0, "the steward opt-in is untouched");
@@ -1833,7 +1833,7 @@ test("a review-only adopter applies the merge-stage hold before waiting on the d
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied while the merge worker holds the lock");
     release();
     await worker;
-    assertEquals(await adopting, { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await adopting), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(seenByWorker, 0, "the lock-holding worker's late intent check sees the withdrawal");
   });
 });
@@ -1854,7 +1854,7 @@ test("a review-only adopter mid-finalize-handoff retries until the merge-stage h
       await rows.update(pr.prKey, { converged_at: "2026-01-01T00:00:00.000Z" });
       return [{ processInstanceKey: "PI-LOOP", state: "ACTIVE", processDefinitionId: "merge-loop" }];
     };
-    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(searches >= 1, true);
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied on the merge stage after the handoff");
   });
@@ -1874,7 +1874,7 @@ test("a terminal convergence owner after a completed handoff re-reads and applie
       await rows.update(pr.prKey, { process_key: "PI-MERGE", converged_at: "2026-01-01T00:00:00.000Z" });
       return [{ processInstanceKey: oldKey, state: "COMPLETED", processDefinitionId: "convergence-loop" }];
     };
-    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied to the new merge-loop owner");
   });
 });

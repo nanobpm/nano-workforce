@@ -116,6 +116,8 @@ export function adoptedConvergenceWarning(req: { autoMerge: boolean | undefined;
   if (req.autoResolveEscalations) applied.push("autoResolveEscalations=true");
   applied.push("new dependsOn entries");
   return `a convergence loop is already active for this PR — it was adopted: ${applied.join(", ")} reconciled onto the live run; autoResolveEscalations is unchanged unless requested; maxRounds and customInstructions were NOT applied (the live run keeps its own)`;
+}
+
 /** What a caller asked an adoption to change — only the fields it actually SENT (issue #1125). */
 export interface AdoptionRequest {
   autoMerge?: boolean;
@@ -242,6 +244,7 @@ export function adoptedEffectiveSettings(
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
     baseBranch: null,
     agentSla: agentSla ? { timeout: agentSla.timeout, source: agentSla.source } : null,
+    implementAgentSla: null,
   };
 }
 
