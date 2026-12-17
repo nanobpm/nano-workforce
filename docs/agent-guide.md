@@ -548,6 +548,16 @@ clicks **Dispatch**. That click is the approval, bound to the previewed digest. 
 accepts `autoResolveEscalations` (§3). The running graph shows in **Active Delivery Graphs**,
 and `human` nodes are answered like escalations (§3), emitting their declared facts.
 
+**Operator one-call path (issue #1061).** An operator who has already approved a graph can skip
+the digest copy: `compileAndDispatchDeliveryGraph` (`POST /actions/delivery-graph/compile-and-dispatch`,
+`d8ctl nwf graph compile-and-dispatch`) takes `{ graph, dispatch? }` — `dispatch` carries the same
+fields as Dispatch minus `digest` (`repository` + `baseBranch`, or `repoless: true`, timeouts,
+`idempotencyKey`, `autoResolveEscalations`). It compiles and stages exactly like `compileDeliveryGraph`,
+then dispatches the staged digest exactly like Dispatch, returning
+`{ dispatched, compile (preview incl. sideEffects/humanNodes), dispatch }`. If the compile is not
+`ready` (`400`), nothing is staged or dispatched. It is **operator-only**, like Dispatch: not an MCP
+tool and an operator-audience CLI command — agents still stop at stage.
+
 **Re-dispatching a finished graph (issue #1111).** Dispatch never trusts a `running` run record:
 before it short-circuits a re-dispatch as `alreadyRunning`, it reads the record's engine instance. If
 that instance has already COMPLETED (or was TERMINATED), dispatch closes the record the same way the
