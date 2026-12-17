@@ -131,6 +131,20 @@ test("#791 reconcile: a fresh head-current review landing seconds before the tim
   assertEquals(rows[0].status, "converging");
 });
 
+test("#791 reconcile: selects the newest head-current review regardless of list order or a newer stale review", async () => {
+  const { data, rows } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [
+      { id: 10, state: "COMMENTED", submitted_at: "x", commit_id: "old" },
+      { id: 9, state: "COMMENTED", submitted_at: "x", commit_id: "head" },
+      { id: 7, state: "COMMENTED", submitted_at: "x", commit_id: "head" },
+      { id: 6, state: "COMMENTED", submitted_at: "x", commit_id: "old" },
+    ],
+  }));
+  assertEquals(v.reviewFound, true);
+  assertEquals(rows[0].last_review_id, 9, "the newest review on the current head, not the last listed or a newer stale one");
+});
+
 test("#791 reconcile: an already-consumed or stale review is not found; pending is reported", async () => {
   const { data, rows } = memData(waiting());
   const v = await reconcileReviewTimeout(data, "o/r#1", reads({

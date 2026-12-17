@@ -2712,12 +2712,19 @@ export async function reconcileReviewTimeout(
     const reviews = await bounded(reads.fetchReviews(repo, number));
     if (reviews === null) return none("reviews unreadable");
     const assessment = ownedAssessmentWait(readCloserLook(data, prKey), pr.process_key);
-    const fresh = selectFreshReview(reviews, sampled.lastReviewId, assessment !== null ? (pr.waiting_since ?? null) : null);
-    if (fresh) {
+    const notBefore = assessment !== null ? (pr.waiting_since ?? null) : null;
+    if (selectFreshReview(reviews, sampled.lastReviewId, notBefore)) {
       // No local catch (#791 review): a deadline rejection must reach the outer catch and escalate, never
       // degrade to a null head (which `isReviewStale` treats as current and would consume the review).
       const head = await bounded(reads.readHead(repo, number));
-      if (!isReviewStale(fresh.commit_id, head)) {
+      // Select the newest fresh review ON THE CURRENT HEAD, independent of the API's list order and of
+      // whether a newer stale review exists (#791 review): filter by head first, then pick the max id.
+      const fresh = selectFreshReview(
+        reviews.filter((rv) => !isReviewStale(rv.commit_id, head)),
+        sampled.lastReviewId,
+        notBefore,
+      );
+      if (fresh) {
         const held = await recheck();
         if (held !== "held") return held;
         if (!(await consumeReview(data, prKey, sampled, fresh.id))) {
