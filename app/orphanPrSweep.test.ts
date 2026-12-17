@@ -223,7 +223,7 @@ test("#1379 a leave answer suppresses that PR in later windows; converge clears 
   assert.deepEqual((await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps))?.map((o) => o.prKey), ["o/r#1", "o/r#2"]);
   assert.match(String(created[0].variables.question), /leave: <prKey>/);
   // The operator answers: leave o/r#1 (another tool owns it).
-  db.prepare("INSERT INTO task_completions (process_instance_key, actor_id, variables_json, created_at) VALUES ('PI-1', 'op', ?, 't')").run(
+  db.prepare("INSERT INTO task_completions (process_instance_key, actor_id, variables_json, created_at) VALUES ('PI-1', 'op', ?, '2026-01-01T00:00:00Z')").run(
     JSON.stringify({ answer: "leave: o/r#1" }),
   );
   t += 3 * day;
@@ -250,8 +250,9 @@ test("#1379 a reverted leave completion stops releasing the PR (audit row kept)"
 });
 
 test("#1379 leave -> converge -> first ingestion: the older answer never creates an active release", async () => {
-  const { q } = releaseDb();
+  const { db, q } = releaseDb();
   const store = sqlPrReleaseStore(q);
+  for (const id of [1, 2]) db.prepare("INSERT INTO task_completions (id, process_instance_key, actor_id, variables_json, created_at) VALUES (?, 'PI', 'op', '{}', 't')").run(id);
   await clearPrRelease(q, "o/r#1", "2026-01-02T00:00:00Z");
   await store.release("o/r#1", "task_completion:1", "op", "x", "2026-01-01T00:00:00Z");
   assert.deepEqual(await store.releasedPrKeys(), []);
@@ -264,4 +265,39 @@ test("#1379 shouldClearReleaseOnSubmit: internal no-op handoffs preserve release
   assert.equal(shouldClearReleaseOnSubmit("PI-1", { prKey: "o/r#1", alreadyRunning: true }), false);
   assert.equal(shouldClearReleaseOnSubmit("PI-1", { prKey: "o/r#1", processInstanceKey: "PI-2" }), true);
   assert.equal(shouldClearReleaseOnSubmit(null, { prKey: "o/r#1", alreadyRunning: true }), true);
+});
+
+test("#1379 parseLeaveAnswer normalises through the canonical PR grammar", () => {
+  assert.deepEqual(parseLeaveAnswer("leave: https://www.github.com/o/r/pull/42/files, o/r#042"), ["o/r#42"]);
+  assert.deepEqual(parseLeaveAnswer("leave: https://notgithub.com/o/r/pull/1 a/b/c#9"), []);
+});
+
+test("#1379 a release whose source completion was rolled back (deleted) stops releasing the PR", async () => {
+  const { db, q } = releaseDb();
+  const store = sqlPrReleaseStore(q);
+  db.prepare("INSERT INTO task_completions (id, process_instance_key, actor_id, variables_json, created_at) VALUES (8, 'PI', 'op', '{}', '2026-01-01T00:00:00Z')").run();
+  await store.release("o/r#1", "task_completion:8", "op", "x", "2026-01-01T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), ["o/r#1"]);
+  db.prepare("DELETE FROM task_completions WHERE id = 8").run();
+  assert.deepEqual(await store.releasedPrKeys(), []);
+});
+
+test("#1379 converge: a release ingested racing the clear is cleared (older) or kept (newer)", async () => {
+  const { q } = releaseDb();
+  const store = sqlPrReleaseStore(q);
+  const realExec = q.exec.bind(q);
+  let raced = false;
+  const racing: ReleaseQuerier = {
+    query: q.query.bind(q),
+    exec: async (sql, params) => {
+      const r = await realExec(sql, params);
+      if (!raced) {
+        raced = true; // ingestion lands between the two clear statements
+        await store.release("o/r#1", "task_completion:1", "op", "x", "2026-01-01T00:00:00Z");
+      }
+      return r;
+    },
+  };
+  await clearPrRelease(racing, "o/r#1", "2026-01-02T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), []);
 });

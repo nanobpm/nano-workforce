@@ -8,8 +8,10 @@
 // It escalates rather than auto-adopting: an orphan set can hold months-old PRs (28 on 2026-12-14),
 // and silently fanning a convergence agent onto each is a decision for a human, who can resubmit the
 // ones worth keeping through the normal convergence door.
+
 import type { EngineClient } from "@nanobpm/urban";
 import { listOpenPrs, type OpenPrSummary } from "./github.ts";
+import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
 /** The shared human-escalation cell (resources/processes/human-escalation.bpmn) the sweep raises. */
@@ -142,10 +144,10 @@ export function parseLeaveAnswer(answer: string): string[] {
   for (const line of answer.split(/\r?\n/)) {
     const m = /^\s*leave\s*:\s*(.+)$/i.exec(line);
     if (!m) continue;
+    // The ONE PR grammar (parsePr): normalises www./URL suffixes and leading zeros to a canonical prKey.
     for (const tok of m[1].split(/[\s,]+/)) {
-      const url = /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/i.exec(tok);
-      if (url) out.add(`${url[1]}#${url[2]}`);
-      else if (/^[^/\s#]+\/[^/\s#]+#\d+$/.test(tok)) out.add(tok);
+      const parsed = parsePr(tok);
+      if (parsed) out.add(parsed.prKey);
     }
   }
   return [...out];
@@ -212,8 +214,11 @@ export function sqlPrReleaseStore(q: ReleaseQuerier): PrReleaseStore {
         // A release whose source completion was since reverted (revertAgentCompletion) is no longer
         // effective; the audit row is kept, it just stops hiding the PR.
         await q.query<{ pr_key: unknown }>(
-          `SELECT DISTINCT r.pr_key FROM pr_releases r WHERE r.cleared_at IS NULL AND NOT EXISTS
-             (SELECT 1 FROM task_completions c WHERE c.reverted <> 0 AND r.source = 'task_completion:' || c.id)`,
+          // Fail closed: a completion-backed release needs an EXISTING, non-reverted source — a
+          // provisional completion rolled back (deleted) after ingestion must not keep hiding the PR.
+          `SELECT DISTINCT r.pr_key FROM pr_releases r WHERE r.cleared_at IS NULL AND
+             (r.source NOT LIKE 'task_completion:%' OR EXISTS
+               (SELECT 1 FROM task_completions c WHERE c.reverted = 0 AND r.source = 'task_completion:' || c.id))`,
         )
       ).map((r) =>
         String(r.pr_key),
@@ -223,13 +228,15 @@ export function sqlPrReleaseStore(q: ReleaseQuerier): PrReleaseStore {
 
 /** Clear every release mark on a PR — `nwf converge` re-enters it through the normal door (#1379). */
 export async function clearPrRelease(q: ReleaseQuerier, prKey: string, at = new Date().toISOString()): Promise<void> {
-  await q.exec(`UPDATE pr_releases SET cleared_at = ? WHERE pr_key = ? AND cleared_at IS NULL`, [at, prKey]);
-  // Durable convergence cutoff: a `leave:` answer given BEFORE this re-entry but not yet ingested
-  // (the sweep runs every few hours) must not later create an active release.
+  // Durable convergence cutoff FIRST: from here on release() refuses any `leave:` answer given at or
+  // before `at` (one answered BEFORE this re-entry but not yet ingested — the sweep runs every few
+  // hours). Then clear only releases at or before the cutoff, so an ingestion racing between the two
+  // statements can never leave an older release active, and newer answers stay effective.
   await q.exec(
     `INSERT OR IGNORE INTO pr_releases (pr_key, source, released_by, reason, released_at, cleared_at) VALUES (?, ?, 'nwf', 'converge cutoff', ?, ?)`,
     [prKey, `converge:${at}`, at, at],
   );
+  await q.exec(`UPDATE pr_releases SET cleared_at = ? WHERE pr_key = ? AND cleared_at IS NULL AND released_at <= ?`, [at, prKey, at]);
 }
 
 /** Pure (#1379): whether a `submitPr` outcome re-enters the PR into nwf (clearing releases) — an
