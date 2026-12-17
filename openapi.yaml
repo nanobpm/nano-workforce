@@ -341,6 +341,52 @@ components:
               type: string
               nullable: true
               description: The incident's creationTime (ISO).
+    ParkedFollowUp:
+      type: object
+      additionalProperties: false
+      description: >-
+        A follow-up parked behind an unmerged parent PR (issue 1384), oldest first. It resumes
+        automatically when its parent merges, and escalates once if the parent closes unmerged.
+      required: [kind, subjectKey, waitsOnPr, processInstanceKey, runKey, since, repo, status, updatedAt, openEscalation]
+      properties:
+        kind:
+          type: string
+          enum: [parked]
+        subjectKey:
+          type: string
+          description: The parked feature run or epic slice subject (owner/repo#N or a plan key).
+        waitsOnPr:
+          type: string
+          description: The unmerged parent PR (owner/repo#N) it waits on.
+        processInstanceKey:
+          type: string
+          nullable: true
+          description: >-
+            The prerequisite-wait helper instance parked on the parent (lifecycle tracking only;
+            cancelling it does not release the owning run).
+        runKey:
+          type: string
+          nullable: true
+          description: >-
+            The owning run's root process-instance key — cancel THIS to cancel the parked run.
+            Null when the engine did not report the helper's root.
+        since:
+          type: string
+          description: When it parked (ISO-8601).
+        repo:
+          type: string
+          nullable: true
+          description: The subject's repository (owner/repo); null when it cannot be derived from subjectKey.
+        status:
+          type: string
+          enum: [parked]
+        updatedAt:
+          type: string
+          description: Same as `since`.
+        openEscalation:
+          type: object
+          nullable: true
+          description: Always null for a parked follow-up.
     ActivePrList:
       type: object
       required:
@@ -350,45 +396,15 @@ components:
       properties:
         items:
           type: array
-          description: "The list items — the Camunda list shape (#972): ONE list over both kinds, discriminated by `kind`."
+          description: "The list items — the Camunda list shape (#972): ONE list over every kind, discriminated by `kind`."
           items:
             oneOf:
               - $ref: "#/components/schemas/ActivePr"
               - $ref: "#/components/schemas/ActiveDelivery"
-            description: "One row per in-flight PR (`kind: pr`) then per in-flight delivery-graph run (`kind: delivery`)."
+              - $ref: "#/components/schemas/ParkedFollowUp"
+            description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
-        parked:
-          type: array
-          description: >-
-            Follow-ups parked behind an unmerged parent PR (issue 1384), oldest first. Each resumes
-            automatically when its parent merges, and escalates once if the parent closes unmerged.
-          items:
-            type: object
-            additionalProperties: false
-            required: [subjectKey, waitsOnPr, processInstanceKey, runKey, since]
-            properties:
-              subjectKey:
-                type: string
-                description: The parked feature run or epic slice subject (owner/repo#N or a plan key).
-              waitsOnPr:
-                type: string
-                description: The unmerged parent PR (owner/repo#N) it waits on.
-              processInstanceKey:
-                type: string
-                nullable: true
-                description: >-
-                  The prerequisite-wait helper instance parked on the parent (lifecycle tracking only;
-                  cancelling it does not release the owning run).
-              runKey:
-                type: string
-                nullable: true
-                description: >-
-                  The owning run's root process-instance key — cancel THIS to cancel the parked run.
-                  Null when the engine did not report the helper's root.
-              since:
-                type: string
-                description: When it parked (ISO-8601).
         version:
           type: object
           additionalProperties: false
@@ -5934,7 +5950,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [pr, delivery]
+              enum: [pr, delivery, parked]
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
@@ -5953,7 +5969,7 @@ paths:
             type: array
             items:
               type: string
-          description: "Only the row with this key — a PR's prKey (owner/repo#N) or a delivery run's runKey (repeatable)."
+          description: "Only the row with this key — a PR's prKey (owner/repo#N), a delivery run's runKey, or a parked follow-up's subjectKey (repeatable)."
         - name: status
           in: query
           required: false
@@ -5961,7 +5977,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed]
+              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed, parked]
           description: "Only rows in this status (repeatable)."
         - name: hasEscalation
           in: query

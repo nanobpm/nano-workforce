@@ -48,19 +48,8 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (readMs > STATUS_SLOW_MS) {
     app.log.warn("listActivePrs slow", { ms: readMs, prRows: prs.length, deliveryRows: deliveries.length });
   }
-  return { status: 200, body: { ...activePrsBody(prs, deliveries, { version, gitSha }, parsed.filter), parked: parkedForFilter(readParkedPrerequisites(app.data), parsed.filter) } };
+  return { status: 200, body: activePrsBody(prs, deliveries, { version, gitSha }, parsed.filter, readParkedPrerequisites(app.data)) };
 });
-
-/** The parked follow-ups visible under `filter`: the `repo` filter applies to them too, keyed on the
- *  SUBJECT's repository (its prerequisite PR may live in another repo). A subject whose repo cannot be
- *  derived is excluded under a repo filter (fail closed — "only rows in this owner/repo"). */
-export function parkedForFilter<P extends { subjectKey: string }>(parked: readonly P[], filter?: StatusFilter): P[] {
-  if (!filter?.repos.length) return [...parked];
-  return parked.filter((p) => {
-    const repo = repoOfKey(p.subjectKey);
-    return repo !== null && filter.repos.includes(repo);
-  });
-}
 
 /** The wall-clock budget over which a /status serve is logged as slow (issue #947: raised from the
  *  #936 1 s to 5 s — the console-proxy timeout is the hard ceiling this must never approach; the
@@ -69,8 +58,9 @@ export function parkedForFilter<P extends { subjectKey: string }>(parked: readon
  *  of rows now that the merge policy is served from the app's own projection. */
 const STATUS_SLOW_MS = 5_000;
 
-/** The /status body: the Camunda `{ items, page }` list — ONE list over both kinds, discriminated by
- *  `kind` (`pr` | `delivery`; docs/api-conventions.md), each row keyed by `processInstanceKey`. */
+/** The /status body: the Camunda `{ items, page }` list — ONE list over every kind, discriminated by
+ *  `kind` (`pr` | `delivery` | `parked`; docs/api-conventions.md), each row keyed by `processInstanceKey`.
+ *  Parked follow-ups (issue #1384) are `kind: parked` items, so filters and `page.totalItems` cover them. */
 type Filterable = { processKey: string | null; status: string; updatedAt: string; openEscalation: unknown };
 
 export function activePrsBody<P extends Filterable, D extends Filterable, V>(
@@ -78,13 +68,38 @@ export function activePrsBody<P extends Filterable, D extends Filterable, V>(
   deliveries: readonly D[],
   version: V,
   filter?: StatusFilter,
+  parked: readonly ParkedRow[] = [],
 ) {
   const prRows = prs.map(withProcessInstanceKey);
   const deliveryRows = deliveries.map(withProcessInstanceKey);
   const items = [
     ...prRows.map((r) => ({ kind: "pr" as const, ...r })),
     ...deliveryRows.map((r) => ({ kind: "delivery" as const, ...r })),
+    ...parked.map(parkedItem),
   ];
   // `page.totalItems` reflects the FILTERED count (issue #1060).
   return { ...listEnvelope(filter ? applyStatusFilter(items, filter) : items), version };
+}
+
+/** A parked follow-up as read from the prerequisite store. */
+export interface ParkedRow {
+  subjectKey: string;
+  waitsOnPr: string;
+  processInstanceKey: string | null;
+  runKey: string | null;
+  since: string;
+}
+
+/** A parked follow-up as a `kind: parked` /status item. `repo` is the SUBJECT's repository (its
+ *  prerequisite PR may live in another repo); null when underivable, so a repo filter excludes it
+ *  (fail closed). `status` is always `parked` and `updatedAt` is when it parked. */
+export function parkedItem(p: ParkedRow) {
+  return {
+    kind: "parked" as const,
+    ...p,
+    repo: repoOfKey(p.subjectKey),
+    status: "parked" as const,
+    updatedAt: p.since,
+    openEscalation: null,
+  };
 }
