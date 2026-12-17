@@ -13,7 +13,7 @@ import {
   isRepoLockFenced,
   LOCK_GRANTED_MESSAGE,
   legacyHolders,
-  rebindRepoLocks, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, withLockFence } from "./repoLockReconciler.ts";
+  rebindRepoLocks, rebindRepoLocksIn, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, withLockFence } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
 
@@ -895,4 +895,52 @@ test("withRepoAdmission is re-entrant within one async context (a nested admissi
   const { withRepoAdmission } = await import("./repoLockRows.ts");
   const out = await withRepoAdmission("o/r", () => withRepoAdmission("O/R", async () => "nested"));
   assert.equal(out, "nested");
+});
+
+// PR #1331 review: a cancelled PR whose landing-queue entry is still outstanding can still land, so
+// its lock is NOT released and it still counts as in flight — under its PR key, its process key, and
+// as a feature run's own PR — until the ledger records a dequeue or a landing.
+test("a cancelled PR with an outstanding merge-queue entry keeps its lock and stays in flight", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "abandoned", "555");
+  seedRun(db, "o/r#3", "abandoned", "o/r#78");
+  seedPr(db, "o/r#78", "abandoned");
+  seedLock(db, "o/r", "o/r#77", "exclusive", "held", "1");
+  seedLock(db, "o/r", "555", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#3", "shared", "held", "1");
+  const ins = db.prepare(`INSERT INTO merges(pr_key,outcome,method,detail,at) VALUES(?,?,?,?,?)`);
+  ins.run("o/r#77", "enqueue-posted", "queue", "d", NOW);
+  ins.run("o/r#78", "queued", "queue", "d", NOW);
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  assert.deepEqual(
+    (await repoLockDeps(data, engine).inFlight("o/r")).map((h) => h.key).sort(),
+    ["o/r#3", "o/r#77"],
+  );
+  ins.run("o/r#77", "dequeued", "queue", "d", NOW);
+  ins.run("o/r#78", "dequeued", "queue", "d", NOW);
+  const released = (await reconcileRepoLocks(repoLockDeps(data, engine))).released.map((r) => r.runKey).sort();
+  assert.deepEqual(released, ["555", "o/r#3", "o/r#77"]);
+});
+
+// PR #1331 review: the reopen write and the lock rebind commit in ONE transaction — a crash (throw)
+// after both are staged leaves NEITHER applied, so the lock never strands under an unresolvable key.
+test("rebindRepoLocksIn commits atomically with the caller's write (a failure rolls both back)", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "abandoned", "old");
+  seedLock(db, "o/r", "old", "exclusive", "held", "1");
+  await assert.rejects(
+    data.open().tx(async (q) => {
+      await q.exec(`UPDATE "pull_requests" SET "process_key" = ? WHERE "pr_key" = ?`, ["new", "o/r#77"]);
+      await rebindRepoLocksIn(q, "old", "o/r#77");
+      throw new Error("crash");
+    }),
+  );
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "old", state: "held" }]);
+  assert.equal(db.prepare(`SELECT process_key FROM pull_requests`).get()?.process_key, "old");
+  await data.open().tx(async (q) => {
+    await q.exec(`UPDATE "pull_requests" SET "process_key" = ? WHERE "pr_key" = ?`, ["new", "o/r#77"]);
+    await rebindRepoLocksIn(q, "old", "o/r#77");
+  });
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
 });

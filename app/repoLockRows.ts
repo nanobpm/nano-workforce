@@ -13,8 +13,16 @@ import type { DataLayer } from "@nanobpm/urban";
 export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readonly string[], toKey: string): Promise<void> {
   const sources = [...new Set(typeof fromKeys === "string" ? [fromKeys] : fromKeys)].filter((k) => k && k !== toKey);
   if (!toKey || sources.length === 0) return;
+  await data.open().tx((q) => rebindRepoLocksIn(q, sources, toKey));
+}
+
+/** {@link rebindRepoLocks} inside a caller's transaction, so a caller can commit the rebind atomically
+ *  with the write that replaces the old key (PR #1331 review: no crash window between the two). */
+export async function rebindRepoLocksIn(q: LockTx, fromKeys: string | readonly string[], toKey: string): Promise<void> {
+  const sources = [...new Set(typeof fromKeys === "string" ? [fromKeys] : fromKeys)].filter((k) => k && k !== toKey);
+  if (!toKey || sources.length === 0) return;
   const keys = [toKey, ...sources];
-  await data.open().tx(async (q) => {
+  {
     const rows = await q.query(
       `SELECT "repo","run_key","mode","state","requested_at","granted_at","notified_at","rev" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
       keys,
@@ -45,8 +53,11 @@ export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readon
         [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, m.notified_at, rev],
       );
     }
-  });
+  }
 }
+
+/** The transaction handle `data.open().tx` passes its callback. */
+type LockTx = Parameters<Parameters<ReturnType<DataLayer["open"]>["tx"]>[0]>[0];
 
 interface LockRowShape {
   repo: string;

@@ -153,7 +153,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { pollRepoLocks, rebindRepoLocks, withLockFence, withRepoAdmission } from "./repoLockReconciler.ts";
+import { pollRepoLocks, rebindRepoLocks, rebindRepoLocksIn, withLockFence, withRepoAdmission } from "./repoLockReconciler.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1610,7 +1610,7 @@ async function submitPrCritical(
           // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
           // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
           // accepted as the current owner of a row that already belongs to the fresh run.
-          await table.update(parsed.prKey, {
+          const reopenRow: Partial<PullRequest> = {
             status: "converging",
             current_round: 1,
             url: parsed.url,
@@ -1677,17 +1677,22 @@ async function submitPrCritical(
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
             updated_at: ts,
+          };
+          // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
+          // Two separate writes left a crash window after `process_key` advanced but before the rebind, where
+          // the replaced run's lock sat under an old process key no row resolves (`unknown` forever).
+          // Rebind the replaced run's lock row from the old process key to the stable PR key in the SAME
+          // tx, so no observer (or restart) ever sees one write without the other.
+          // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
+          const priorKey = prior?.process_key ? String(prior.process_key) : null;
+          // `table.update` runs on the same synchronous SQLite handle, so inside this tx it commits (or rolls
+          // back) together with the rebind.
+          await data.open().tx(async (q) => {
+            await table.update(parsed.prKey, reopenRow);
+            if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey);
           });
           reopened = true;
-          // Issue #1319: keep the replaced run's lock row resolvable — rebind it from the old process key
-          // to the stable PR key. Ordered AFTER the reopen write: a poll between the two then sees the lock
-          // still under the OLD process key, which no row resolves any more (`unknown` → never released),
-          // whereas rebinding first exposed a PR-keyed lock while the PR row was still terminal (released).
-          // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
-          if (prior?.process_key) {
-            await rebindRepoLocks(data, String(prior.process_key), parsed.prKey);
-            rebound = true;
-          }
+          if (priorKey) rebound = true;
           // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
           // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
           // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.

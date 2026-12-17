@@ -17,11 +17,12 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 
-export { isLockFenced, isRepoLockFenced, rebindRepoLocks, releaseRepoLocksOf, repoLockKey, withLockFence, withRepoAdmission } from "./repoLockRows.ts";
+export { isLockFenced, isRepoLockFenced, rebindRepoLocks, rebindRepoLocksIn, releaseRepoLocksOf, repoLockKey, withLockFence, withRepoAdmission } from "./repoLockRows.ts";
 
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
+import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
 import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince, repoLockKey, withRepoAdmission } from "./repoLockRows.ts";
@@ -187,13 +188,25 @@ function asState(v: unknown): LockState {
 export function featureRunLiveness(
   run: Pick<TrackedFeatureRun, "derived_status" | "pr_key" | "converge">,
   pr: Pick<TrackedPullRequest, "derived_status"> | undefined,
+  prQueued = false,
 ): RunLiveness {
   if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
-  if (pr) return PR_ACTIVE_STATUSES.includes(pr.derived_status) ? "live" : "ended";
+  if (pr) return prLockLiveness(pr, prQueued);
   // `orphaned` (engine reset / vanished instance, app/reconcile.ts) is an explicit terminal too.
   if (run.derived_status === ORPHANED_STATUS) return "ended";
   return isFeatureDismissableTerminal(run) ? "ended" : "unknown";
 }
+
+/** The ONE PR liveness predicate for lock release and legacy counting: live while the PR loop is
+ *  active OR while its external landing-queue entry is still outstanding per the `merges` ledger
+ *  ({@link hasOutstandingQueueEntry}) — a cancelled/escalated PR can derive a terminal status while it
+ *  still sits in the merge queue and can land, so its exclusive hold must survive until withdrawal. */
+export function prLockLiveness(pr: Pick<TrackedPullRequest, "derived_status">, queued: boolean): RunLiveness {
+  return PR_ACTIVE_STATUSES.includes(pr.derived_status) || queued ? "live" : "ended";
+}
+
+const prQueued = async (data: DataLayer, prKey: string | null | undefined): Promise<boolean> =>
+  !!prKey && (await hasOutstandingQueueEntry(data, prKey)) !== null;
 
 /** The production wiring over the app DB and the engine. */
 export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?: EngineRest): ReconcileDeps {
@@ -223,10 +236,11 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
       const run = (await features.get(runKey)) ?? (await features.findOne({ process_key: runKey }));
       if (run) {
         const own = run.pr_key ? await prsTracking(data).get(run.pr_key) : undefined;
-        return featureRunLiveness(run, own);
+        return featureRunLiveness(run, own, await prQueued(data, own?.pr_key));
       }
-      const pr = await prsTracking(data).get(runKey);
-      if (pr) return PR_ACTIVE_STATUSES.includes(pr.derived_status) ? "live" : "ended";
+      // The PR may be keyed by its PR key or by its loop's process key (a lock alias).
+      const pr = (await prsTracking(data).get(runKey)) ?? (await prsTracking(data).findOne({ process_key: runKey }));
+      if (pr) return prLockLiveness(pr, await prQueued(data, pr.pr_key));
       const inst = await resolveTrackedInstance(data, runKey);
       if (inst) return inst.active ? "live" : "ended";
       return "unknown";
@@ -241,11 +255,13 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, engineRest?:
       const livePrs = new Map<string, TrackedPullRequest>();
       const prByKey = new Map<string, TrackedPullRequest>();
       for (const pr of await prsTracking(data).find()) if (repoLockKey(String(pr.repo ?? "")) === repoLockKey(repo)) prByKey.set(pr.pr_key, pr);
-      for (const pr of prByKey.values()) if (PR_ACTIVE_STATUSES.includes(pr.derived_status)) livePrs.set(pr.pr_key, pr);
+      const queued = new Set<string>();
+      for (const pr of prByKey.values()) if (await prQueued(data, pr.pr_key)) queued.add(pr.pr_key);
+      for (const pr of prByKey.values()) if (prLockLiveness(pr, queued.has(pr.pr_key)) === "live") livePrs.set(pr.pr_key, pr);
       for (const run of runs) {
         const pr = run.pr_key ? livePrs.get(run.pr_key) : undefined;
         // Same predicate as `liveness`; an unresolved handoff (unknown) still counts as in flight.
-        if (featureRunLiveness(run, prByKey.get(run.pr_key ?? "")) === "ended") continue;
+        if (featureRunLiveness(run, prByKey.get(run.pr_key ?? ""), queued.has(run.pr_key ?? "")) === "ended") continue;
         const ids = [run.feature_key, run.pr_key, run.process_key, pr?.process_key].filter((x): x is string => !!x);
         out.push({ key: run.feature_key, ids });
       }
