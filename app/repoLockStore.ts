@@ -11,6 +11,9 @@ import { withKeyLock } from "./autoAccept.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 
+/** The engine seam the lock store needs: only the `lock-granted` publish. */
+export type LockEngine = Pick<EngineClient, "publishMessage">;
+
 /** The message a grant publishes, correlated on the run key (feature.bpmn `wait-lock`). */
 export const LOCK_GRANTED_MESSAGE = "lock-granted";
 
@@ -107,7 +110,7 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
  *  reach `lock-acquire` while `createInstance` is still running, before the key is bound, and the exact
  *  incarnation fence then refuses it. Waking it re-runs the acquire with the key bound. A lost publish
  *  only falls back to the re-check timer. */
-export async function wakeLockWaiter(engine: EngineClient | null, runKey: string): Promise<void> {
+export async function wakeLockWaiter(engine: LockEngine | null, runKey: string): Promise<void> {
   if (!engine) return;
   try {
     await engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} });
@@ -118,7 +121,7 @@ export async function wakeLockWaiter(engine: EngineClient | null, runKey: string
 
 /** Re-run the grant rule for `repo`, persist the grants, un-park the granted feature runs, and publish
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
-async function regrant(data: DataLayer, engine: EngineClient | null, repo: string, ts: string, self?: string): Promise<string[]> {
+async function regrant(data: DataLayer, engine: LockEngine | null, repo: string, ts: string, self?: string): Promise<string[]> {
   const rows = await rowsFor(data, repo);
   const live = rows.filter((r) => isLive(r.state));
   const grants = planGrants(live.map(toEntry), await implicitHolders(data, repo, rows));
@@ -156,9 +159,24 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
       [runKey],
     );
   const row = rows[0];
-  if (!row) return true;
+  if (!row) return isLiveGraphIncarnation(data, runKey, processKey);
   if (!new Set(activeStatusesFor("feature_runs")).has(row.derived_status)) return false;
   return row.process_key === processKey;
+}
+
+/** The graph-step leg of {@link isLiveIncarnation} (PR #1363 review): a delivery-graph agent step's
+ *  node-qualified key (`<graphRunKey>:<element>:lock`) has no feature row, so it is fenced by its
+ *  graph run instead. Not live when the graph run bound to `processKey` is no longer `running`, or when
+ *  the graph run that owns this key is bound to a different (or no) instance — a cancelled/superseded
+ *  original's in-flight acquire. A key no graph run claims stays unfenced, like a feature-less run. */
+async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
+  const db = data.open();
+  const bound = await db.query<{ run_key: string; status: string }>(`SELECT "run_key", "status" FROM "delivery_graph_runs" WHERE "process_key" = ?`, [processKey]);
+  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && r.status === "running");
+  const owners = (await db.query<{ run_key: string; process_key: string | null }>(`SELECT "run_key", "process_key" FROM "delivery_graph_runs"`)).filter((r) =>
+    runKey.startsWith(`${r.run_key}:`),
+  );
+  return owners.length === 0;
 }
 
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
@@ -190,7 +208,7 @@ export interface AcquireResult {
  */
 export async function acquireRepoLock(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   input: { repo: string; runKey: string; mode: LockMode; processKey?: string | null; now?: string },
 ): Promise<AcquireResult> {
   const ts = input.now ?? new Date().toISOString();
@@ -241,7 +259,7 @@ export async function acquireRepoLock(
 /** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted. */
 export async function releaseRepoLock(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   input: { repo: string; runKey: string; processKey?: string | null; now?: string },
 ): Promise<{ released: boolean; granted: string[] }> {
   const ts = input.now ?? new Date().toISOString();
@@ -264,7 +282,7 @@ export async function releaseRepoLock(
  * Release every lock held or queued by the run behind `processKey` (a feature run's `feature_key`, or a
  * PR run's `pr_key`) — the `nwf cancel` path, so a terminated instance never leaks its lock.
  */
-export async function releaseRepoLocksForProcess(data: DataLayer, engine: EngineClient | null, processKey: string): Promise<number> {
+export async function releaseRepoLocksForProcess(data: DataLayer, engine: LockEngine | null, processKey: string): Promise<number> {
   const db = data.open();
   const owners = [
     ...(await db.query<{ k: string }>(`SELECT "feature_key" AS k FROM "feature_runs" WHERE "process_key" = ?`, [processKey])),
@@ -308,7 +326,7 @@ export async function liveRepoLocksForProcess(data: DataLayer, processKey: strin
 /** Release the run's locks, retrying transient failures, and confirm none remain. True once confirmed. */
 export async function releaseRepoLocksConfirmed(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   processKey: string,
   attempts = 3,
 ): Promise<{ confirmed: boolean; error?: string }> {

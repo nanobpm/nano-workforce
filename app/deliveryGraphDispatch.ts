@@ -35,6 +35,7 @@ import {
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
 import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+import { releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 export { freshBranchScope };
 
@@ -396,6 +397,12 @@ export async function dispatchDeliveryGraphRun(
       });
       if (cancelled.length > 0) {
         app.log.warn("dispatch-delivery-graph cancelled a still-running original instance before relaunch", { runKey, cancelled });
+      }
+      // The cancelled original never reaches its steps' lock release (PR #1363 review): free and confirm
+      // its repo locks before the relaunch, failing like a reconcile error (retried) when unconfirmed.
+      for (const key of cancelled) {
+        const lock = await releaseRepoLocksConfirmed(app.data, app.engine, key);
+        if (!lock.confirmed) throw new Error(`could not release the repo locks of cancelled original ${key}: ${lock.error ?? "unknown"}`);
       }
     } catch (err) {
       // A reconciliation read/cancel failure — OR a fail-closed `ReconcileConflictError` (an ACTIVE

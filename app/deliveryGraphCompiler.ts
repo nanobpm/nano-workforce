@@ -2534,6 +2534,14 @@ export function agentLockNeededFeel(el: string): string {
   return `=if (is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then true else false`;
 }
 
+/** FEEL: whether agent step `el` releases its repo lock at its OWN end — it holds one and was not
+ * seeded `holdToEnd` (a step feeding a downstream converge connector keeps the hold until the graph's
+ * terminal reconciliation, so the repo is never holder-less before the connector enrolls the PR). */
+export function agentLockReleaseFeel(el: string): string {
+  const lock = `nodeInputs.${el}.lock`;
+  return `=if (is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then (if (is defined(${lock}.holdToEnd) and ${lock}.holdToEnd = true) then false else true) else false`;
+}
+
 /** The node-local lock inputs (`featureKey`/`repo`/`lockMode`) the lock workers and the `lock-granted`
  * subscription read. `featureKey` is the lock workers' run-key field (feature.bpmn's contract); here
  * it carries the step's node-qualified key. Graph steps are always SHARED: a graph is never dispatched
@@ -2646,7 +2654,7 @@ function agentLockReleaseLines(el: string, incoming: readonly string[]): string[
     `        <bpmn:outgoing>${el}_ulDone</bpmn:outgoing>`,
     "      </bpmn:serviceTask>",
     `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_ulDone</bpmn:incoming><bpmn:incoming>${el}_ulSkip</bpmn:incoming></bpmn:endEvent>`,
-    `      <bpmn:sequenceFlow id="${el}_ulGo" name="release" sourceRef="${gw}" targetRef="${el}_unlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_ulGo" name="release" sourceRef="${gw}" targetRef="${el}_unlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockReleaseFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_ulSkip" name="no lock" sourceRef="${gw}" targetRef="${el}_end" />`,
     flow(`${el}_ulDone`, `${el}_unlock`, `${el}_end`),
   ];

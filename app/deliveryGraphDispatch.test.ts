@@ -135,7 +135,10 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
           });
         // The claim runs inside a transaction (`data.open().tx(...)`); model `tx` as a pass-through
         // that hands the same `exec` to the callback (the mock has no real isolation to model).
-        return { exec, tx: async (fn: (t: { exec: typeof exec }) => Promise<unknown>) => fn({ exec }) };
+        // `query` serves the repo-lock release a relaunch runs for a cancelled original (PR #1363 review):
+        // this mock holds no lock rows, so every lookup is empty and the release confirms.
+        const query = async () => [];
+        return { exec, query, tx: async (fn: (t: { exec: typeof exec }) => Promise<unknown>) => fn({ exec }) };
       },
     },
     engine: {

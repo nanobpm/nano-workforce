@@ -9,6 +9,8 @@ import { assert, assertEquals } from "#test-assert";
 import { bootTestApp } from "@nanobpm/urban-testkit";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
+import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS } from "./deliveryGraphRun.ts";
+import { pollDeliveryGraphPhase } from "./service.ts";
 import { agentStepLockRunKey, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
@@ -202,8 +204,98 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");
-  assertEquals((prep.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: "O/R", runKey: "rk:n0:lock" });
+  assertEquals((prep.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: "O/R", runKey: "rk:n0:lock", holdToEnd: false });
   const repoless = await prepareDeliveryGraph(oneStep(), { repoless: true, runKey: "rk" });
   assert(repoless.ok, "prepare repoless");
-  assertEquals((repoless.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: null, runKey: "rk:n0:lock" });
+  assertEquals((repoless.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: null, runKey: "rk:n0:lock", holdToEnd: false });
 });
+
+// ── PR #1363 review ────────────────────────────────────────────────────────────────────────────────
+
+test("PR #1363: an agent feeding a converge connector holds its lock to the graph's end; other steps release at their own end", async () => {
+  const graph: DeliveryGraph = {
+    name: "handoff",
+    nodes: [
+      { id: "open", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open.pr" } } },
+      { id: "solo", kind: "agent", agent: { jobType: "senior:feature", prompt: "other" } },
+    ],
+    edges: [{ from: "open.pr", to: "cm" }],
+  };
+  const r = await prepareDeliveryGraph(graph, { repository: REPO, baseBranch: "main", runKey: "rk" });
+  assert(r.ok, JSON.stringify(r));
+  const locks = Object.values(r.prepared.nodeInputs)
+    .map((n) => (n as { lock?: { runKey: string; holdToEnd: boolean } }).lock)
+    .filter((l) => l !== undefined);
+  assertEquals(locks.filter((l) => l.holdToEnd).length, 1, "only the converge-feeding step holds to the end");
+  const semantic = await compileDeliveryGraphSemantic(graph);
+  assert(semantic.ok);
+  assert(semantic.semanticBpmn.includes("holdToEnd = true"), "the release gate skips a hold-to-end step");
+});
+
+test("PR #1363: a hold-to-end step keeps its lock after completing; the terminal poll releases it", async () => {
+  await withApp(async (app) => {
+    await app.engine.registerWorker("senior:feature", async () => ({ status: "done" }));
+    const run = await runDeliveryGraph(app.engine, oneStep(), { repository: REPO, baseBranch: "main", runKey: "hold-run" });
+    assert(run.ok, JSON.stringify(run));
+    await app.engine.drain();
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    assertEquals(rowOf(app, stepKey)?.state, "released", "a non-handoff step releases at its own end (control)");
+    // A step still holding at graph end (a hold-to-end step, or one cut off by a terminate) is freed by
+    // the terminal reconciliation, keyed on the graph instance.
+    await app.db.open().exec(`UPDATE repo_locks SET state = 'held' WHERE run_key = ?`, [stepKey]);
+    await deliveryGraphRuns(app.db).insert({ ...graphRow(run.handle.runKey, String(run.handle.processInstanceKey)) });
+    await pollDeliveryGraphPhase(app.db, app.engine);
+    assertEquals(rowOf(app, stepKey)?.state, "released", "terminal reconciliation releases the step's lock");
+    assertEquals((await deliveryGraphRuns(app.db).get(run.handle.runKey))?.status, "done");
+  });
+});
+
+test("PR #1363: an in-flight graph-step acquire after the graph was cancelled or superseded creates no lock row", async () => {
+  await withApp(async (app) => {
+    const runs = deliveryGraphRuns(app.db);
+    await runs.insert({ ...graphRow("g-cancelled", "PK1"), status: "cancelled" });
+    await runs.insert({ ...graphRow("g-superseded", null) });
+    await runs.insert({ ...graphRow("g-live", "PK3") });
+    const res1 = await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: agentStepLockRunKey("g-cancelled", "n0"), mode: "shared", processKey: "PK1" });
+    assertEquals(res1.granted, false);
+    const res2 = await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: agentStepLockRunKey("g-superseded", "n0"), mode: "shared", processKey: "PK2" });
+    assertEquals(res2.granted, false);
+    assertEquals(lockRows(app).length, 0, "no held or queued row is left for a terminated/superseded instance");
+    const res3 = await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: agentStepLockRunKey("g-live", "n0"), mode: "shared", processKey: "PK3" });
+    assertEquals(res3.granted, true, "the live graph instance still acquires");
+  });
+});
+
+test("PR #1363: the stale-claim recovery releases a cancelled original's step locks", async () => {
+  await withApp(async (app) => {
+    const runs = deliveryGraphRuns(app.db);
+    await runs.insert({ ...graphRow("rk", null), digest: "d", updated_at: new Date(Date.now() - LAUNCH_CLAIM_TTL_MS - 1000).toISOString() });
+    await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "other-feature-step", mode: "shared", processKey: "PI-live" });
+    const engine = {
+      searchProcessInstances: async (f?: { state?: string }) => (f?.state === "ACTIVE" ? [{ processInstanceKey: "PI-live", state: "ACTIVE" }] : []),
+      searchVariables: async () => [{ variableKey: "v", name: "runKey", value: JSON.stringify("rk"), scopeKey: "PI-live", processInstanceKey: "PI-live", isTruncated: false }],
+      cancelInstance: async () => {},
+      searchUserTasks: async () => [],
+      publishMessage: async () => {},
+    };
+    await pollDeliveryGraphPhase(app.db, engine as never);
+    assertEquals(rowOf(app, "other-feature-step")?.state, "released", "the cancelled original's lock is released");
+    assertEquals((await runs.get("rk"))?.status, "failed");
+  });
+});
+
+function graphRow(runKey: string, processKey: string | null) {
+  return buildDeliveryGraphRunRow({
+    runKey,
+    digest: "d",
+    status: "running",
+    sideEffecting: true,
+    nodeCount: 1,
+    humanNodeCount: 0,
+    sideEffectCount: 1,
+    title: "t",
+    phase: DELIVERY_PHASE.RUNNING,
+    processKey,
+  });
+}

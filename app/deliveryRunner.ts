@@ -20,6 +20,7 @@ import type { DeliveryFact, DeliveryGraph, DeliveryNode } from "../nano-generate
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
+import { isConvergeTarget } from "./convergeTargets.ts";
 import { redactConnectorValue } from "./deliveryGraph.ts";
 import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
@@ -140,6 +141,24 @@ type NodeInput =
 export interface AgentStepLock {
   repo: string | null;
   runKey: string;
+  /** Keep the shared hold past the step's own completion (PR #1363 review): the step feeds a downstream
+   * `connector[converge*]` that enrolls its PR, so releasing at the step's end would leave the repo with
+   * no holder until enrollment and let a queued exclusive run in. The graph's terminal reconciliation
+   * (`pollDeliveryGraphPhase`) or the cancel door releases it instead. */
+  holdToEnd: boolean;
+}
+
+/** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
+ * steps whose repo lock must be held until the graph ends rather than released at the step's end. */
+export function agentsFeedingConvergeConnector(graph: Pick<DeliveryGraph, "nodes" | "edges">): Set<string> {
+  const converge = new Set(graph.nodes.filter((n) => n.kind === "connector" && isConvergeTarget(String(n.connector?.target ?? "").trim())).map((n) => n.id));
+  const agents = new Set(graph.nodes.filter((n) => n.kind === "agent").map((n) => n.id));
+  const out = new Set<string>();
+  for (const e of graph.edges ?? []) {
+    const from = String(e.from).split(".")[0] ?? "";
+    if (agents.has(from) && converge.has(String(e.to))) out.add(from);
+  }
+  return out;
 }
 
 /** The node-qualified repo-lock run key of a graph `agent` step (issue #1348) — the ONE derivation the
@@ -238,6 +257,7 @@ export async function prepareDeliveryGraph(
   const lockRepoByNodeId = new Map<string, string | null>(
     resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
   );
+  const holdToEnd = agentsFeedingConvergeConnector(graph);
   const nodeInputs: Record<string, NodeInput> = {};
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
@@ -249,6 +269,7 @@ export async function prepareDeliveryGraph(
       ...timeouts,
       requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS,
       lockRepo: lockRepoByNodeId.get(node.id) ?? null,
+      lockHoldToEnd: holdToEnd.has(node.id),
     });
   }
   return {
@@ -706,7 +727,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; lockRepo?: string | null },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -740,7 +761,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element) }, ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });

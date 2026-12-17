@@ -163,6 +163,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -6104,8 +6105,15 @@ export async function pollTasklessPlanTermination(
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchUserTasks" | "searchVariables" | "cancelInstance">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage">,
 ) {
+  // A cancelled graph instance never reaches its steps' lock release: free (and confirm) the repo locks
+  // its steps hold or queue (PR #1363 review). Throws when unconfirmed so the caller keeps the cleanup
+  // retryable on the next pass.
+  const releaseGraphLocks = async (processKey: string): Promise<void> => {
+    const lock = await releaseRepoLocksConfirmed(data, engine, processKey);
+    if (!lock.confirmed) throw new Error(`could not release the repo locks of graph instance ${processKey}: ${lock.error ?? "unknown"}`);
+  };
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
       // #852: a launch claim that never got an instance key within the TTL died mid-launch (the dispatch
@@ -6148,6 +6156,7 @@ export async function pollDeliveryGraphPhase(
         if (cancelled.length > 0) {
           console.error(`[poller] delivery graph ${run.run_key}: cancelled a still-running original instance before retiring the stale claim: ${cancelled.join(", ")}`);
         }
+        for (const key of cancelled) await releaseGraphLocks(key);
       };
       try {
         await reconcileStaleLaunchClaim(data, run, cancelOriginal);
@@ -6164,6 +6173,9 @@ export async function pollDeliveryGraphPhase(
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
       const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
+      // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
+      // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
+      if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(processKey);
       if (run.status !== projection.status || run.phase !== projection.phase || run.phase_node_id !== projection.phase_node_id) {
         // CAS on the snapshot we projected from (issue #1111 review): a dispatch may have settled this row
         // and launched a REPLACEMENT instance between our `find()` and here. Matching only `run_key` would
