@@ -776,3 +776,210 @@ test("reconcileImplement (#1143): an epic child's recovered PR is attributed to 
   assertEquals(d.creates[0].title, "feat: owner/repo#55 issue-55 (recovered delivery)");
   assertEquals(bodies[0].split("\n").slice(0, 2), ["Refs owner/repo#55", "Part of owner/repo#7"]);
 });
+
+// Issue #1198: a plan-local id (t1) slice is auto-opened ONLY with verified per-run ownership — the
+// remote branch head is exactly the SHA the supervisor reported pushing for THIS run.
+test("reconcileImplement (#1198): plan-local id whose remote head IS this run's supervisor-pushed head → opens a draft PR", async () => {
+  const bodies: string[] = [];
+  const d = deliverIo(2, undefined, { head: "abc123", messages: ["feat: t1 work"] });
+  const io = {
+    ...d.io,
+    createPr: async (r: string, h: string, b: string, title: string, body: string, draft: boolean) => {
+      bodies.push(body);
+      return d.io.createPr(r, h, b, title, body, draft);
+    },
+  };
+  const res = await reconcileImplement(
+    { status: "opened", pr: null, subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "epic/x", pushedHead: "ABC123", branchAbsentAtStart: true },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, true);
+  assertEquals(res.status, "opened");
+  assertEquals(res.pr, "owner/repo#900");
+  assertEquals(d.creates, [{ head: "feat/t1", base: "epic/x", title: "feat: owner/repo#7 t1 (recovered delivery)", draft: true }]);
+  assertEquals(bodies[0].split("\n")[0], "Refs owner/repo#7");
+  assertEquals(bodies[0].includes("Part of"), false);
+});
+
+for (const [name, pushedHead, branch] of [
+  ["no supervisor-reported head", undefined, undefined],
+  ["a blank reported head", "  ", undefined],
+  ["a remote head that differs from this run's push (another plan's leftover)", "def456", undefined],
+  ["a matching head on a NON-deterministic reported branch", "abc123", "feat/custom"],
+] as const) {
+  test(`reconcileImplement (#1198): plan-local id with ${name} escalates unverified — no PR opened`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead, branch, branchAbsentAtStart: true },
+      async () => [],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.retry, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+test("reconcileImplement (#1198): plan-local id with a verified push but nothing over base → confirmed absent, retry", async () => {
+  const d = deliverIo(0, undefined, { head: "abc123" });
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
+    async () => [],
+    "t",
+    d.io,
+  );
+  assertEquals(res.retry, true);
+  assertEquals(d.creates.length, 0);
+});
+
+test("reconcileImplement (#1198 review): plan-local branch that MOVES between the ownership check and PR creation escalates unverified", async () => {
+  const d = deliverIo(2, undefined, { head: "abc123" });
+  let reads = 0;
+  const io = {
+    ...d.io,
+    // First read (ownership check) sees this run's push; the post-create re-read sees another run's head.
+    branch: async (r: string, b: string, t: string) => (++reads === 1 ? d.io.branch(r, b, t) : "def456"),
+  };
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(res.retry, false);
+  assertEquals(res.deliveryVerified, false);
+});
+
+test("reconcileImplement (#1198 review): plan-local post-create head re-read failing escalates unverified", async () => {
+  const d = deliverIo(2, undefined, { head: "abc123" });
+  let reads = 0;
+  const io = {
+    ...d.io,
+    branch: async (r: string, b: string, t: string) => {
+      if (++reads === 1) return d.io.branch(r, b, t);
+      throw new Error("boom");
+    },
+  };
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
+    async () => [],
+    "t",
+    io,
+  );
+  assertEquals(res.reconciled, false);
+  assertEquals(res.deliveryVerified, false);
+});
+
+for (const [name, head] of [
+  ["another run's head", "def456"],
+  ["no head (branch deleted)", null],
+] as const) {
+  test(`reconcileImplement (#1198 review): plan-local open PR on feat/t1 whose branch carries ${name} is NOT adopted`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const io = { ...d.io, branch: async () => head };
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
+      async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
+      "t",
+      io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+// #1198 review: missing ownership proof (no run-authored head, e.g. a re-push with `commits: []`) must
+// fail ownership validation for an EXISTING plan-local PR too — never adopt it as delivery-verified.
+for (const [name, pushedHead] of [
+  ["no run-authored head", undefined],
+  ["a blank run-authored head", "  "],
+  ["a null run-authored head", null],
+] as const) {
+  test(`reconcileImplement (#1198 review): plan-local open PR on feat/t1 with ${name} is NOT adopted`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead, branchAbsentAtStart: true },
+      async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+test("reconcileImplement (#1198 review): plan-local open PR on feat/t1 whose head IS this run's push is adopted", async () => {
+  const d = deliverIo(2, undefined, { head: "abc123" });
+  const res = await reconcileImplement(
+    { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart: true },
+    async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
+    "t",
+    d.io,
+  );
+  assertEquals(res.reconciled, true);
+  assertEquals(res.pr, "owner/repo#901");
+});
+
+// #1198 review: the head check must read the branch the adopted PR was FOUND on, not the deterministic one —
+// and a reported branch OTHER than the probed `feat/<task.id>` is never owned: the slice-start absence
+// marker proves nothing about it, so even this run's push on top of it must not adopt its PR.
+for (const [name, heads, want] of [
+  ["reported branch carries this run's push but was never absence-probed", { "feat/custom": "abc123", "feat/t1": "old999" }, false],
+  ["feat/t1 matches but the reported branch's PR carries another head", { "feat/custom": "def456", "feat/t1": "abc123" }, false],
+] as const) {
+  test(`reconcileImplement (#1198 review): adopting a PR on the reported branch verifies THAT branch — ${name}`, async () => {
+    const d = deliverIo(2, undefined, { head: "abc123" });
+    const headsByBranch: Record<string, string> = heads;
+    const io = { ...d.io, branch: async (_r: string, b: string) => headsByBranch[b] ?? null };
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branch: "feat/custom", branchAbsentAtStart: true },
+      async (_r: string, b: string) => (b === "feat/custom" ? [{ number: 902, url: "u", state: "open", baseRef: "main" }] : []),
+      "t",
+      io,
+    );
+    assertEquals(res.reconciled, want);
+    if (want) assertEquals(res.pr, "owner/repo#902");
+    assertEquals(d.creates.length, 0);
+  });
+}
+
+// #1198 decision (fail closed): plan-local ownership ALSO requires proof this run CREATED the branch —
+// it was confirmed absent at slice start. A leftover branch with prior commits, on top of which this run
+// pushed its own head, is foreign: never opened, never adopted.
+for (const [name, branchAbsentAtStart] of [
+  ["a leftover branch that EXISTED at slice start", false],
+  ["no recorded slice-start absence", undefined],
+  ["a non-boolean absence marker", "true"],
+] as const) {
+  test(`reconcileImplement (#1198): ${name} (prior commits + this run's push on top) is NOT opened`, async () => {
+    const d = deliverIo(5, undefined, { head: "abc123", messages: ["feat: other plan t1", "feat: this run"] });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart },
+      async () => [],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.retry, false);
+    assertEquals(res.deliveryVerified, false);
+    assertEquals(d.creates.length, 0);
+  });
+  test(`reconcileImplement (#1198): open PR on ${name} is NOT adopted even at this run's head`, async () => {
+    const d = deliverIo(5, undefined, { head: "abc123" });
+    const res = await reconcileImplement(
+      { status: "completed", subjectKey: "owner/repo#7", taskId: "t1", baseBranch: "main", pushedHead: "abc123", branchAbsentAtStart },
+      async () => [{ number: 901, url: "u", state: "open", baseRef: "main" }],
+      "t",
+      d.io,
+    );
+    assertEquals(res.reconciled, false);
+    assertEquals(res.deliveryVerified, false);
+  });
+}

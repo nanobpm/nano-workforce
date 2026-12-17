@@ -1363,6 +1363,51 @@ components:
           description: The root process instance of the call hierarchy the job runs in (#948) — equal to
             processInstanceKey for a top-level instance. Lets the cockpit's process focus follow a job running
             in a callActivity child. Resolved from the engine after the link; advisory.
+    CapacityPoint:
+      type: object
+      description: One hour of the capacity series.
+      required: [t, queued, maxQueued, oldestQueuedAgeS, idleSlots, busySlots, utilisationPct, idleWhileQueuedMinutes, waitP50S, waitP90S]
+      properties:
+        t: { type: string, description: Hour start (ISO-8601). }
+        queued: { type: number, description: Time-weighted average queued jobs. }
+        maxQueued: { type: integer }
+        oldestQueuedAgeS: { type: integer }
+        idleSlots: { type: number, description: Time-weighted average idle slots. }
+        busySlots: { type: number }
+        utilisationPct: { type: [number, "null"] }
+        idleWhileQueuedMinutes: { type: number }
+        waitP50S: { type: [integer, "null"] }
+        waitP90S: { type: [integer, "null"] }
+    CapacityTiles:
+      type: object
+      description: Every tile covers the SAME span, coveredFrom → to (issue 1343); the p90 wait is clamped to it.
+      required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, utilisationPct, waitP90S, waitP90Approx, deepestQueue, deepestQueueApprox, coveredFrom, coveredMinutes]
+      properties:
+        pctTimeIdle: { type: [number, "null"], description: "Time with ANY fleet slot idle (secondary)." }
+        pctTimeQueued: { type: [number, "null"] }
+        pctTimeIdleWhileQueued: { type: [number, "null"], description: Time with work queued AND an idle slot. }
+        utilisationPct: { type: [number, "null"], description: Busy slot-minutes / total slot-minutes over the coverage. }
+        waitP90S: { type: [integer, "null"], description: p90 queue wait of jobs activated within the coverage. }
+        deepestQueue: { type: integer, description: Max total queued across job types at one sample instant. }
+        waitP90Approx: { type: boolean, description: "True when part of the span predates the 30-day activation ledger, so older hours contribute their hourly p90 (max), not exact waits." }
+        deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
+        coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
+        coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }
+    CapacitySummary:
+      type: object
+      description: Worker capacity and queue depth for a range (issue 1262).
+      required: [since, from, to, jobType, host, source, jobTypes, hosts, tiles, series]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        jobType: { type: [string, "null"] }
+        host: { type: [string, "null"] }
+        source: { type: string, enum: [raw, hourly] }
+        jobTypes: { type: array, items: { type: string } }
+        hosts: { type: array, items: { type: string } }
+        tiles: { $ref: "#/components/schemas/CapacityTiles" }
+        series: { type: array, items: { $ref: "#/components/schemas/CapacityPoint" } }
     AgenticSupplyReport:
       type: object
       description: The SUPPLY-ONLY visibility report — the live worker list grouped by leaf. No demand-side
@@ -2459,10 +2504,8 @@ components:
           description: The full operator guide as markdown.
     AgentSkill:
       type: object
-      description: The portable Nano Workforce operator skill (SKILL.md) — a thin bootstrap an agent
-        runtime loads on demand. It resolves which instance to drive and then fetches the live
-        operator guide. The `skill` markdown has any embedded example keyed to this instance's
-        `baseUrl`.
+      description: A Nano Workforce agent skill (SKILL.md) — the c8ctl bootstrap or the c8ctl nwf
+        driver. The `skill` markdown has its examples keyed to this instance's `baseUrl`.
       additionalProperties: false
       required:
         - format
@@ -2585,7 +2628,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla, implementAgentSla]
       properties:
         converge:
           type: boolean
@@ -2632,6 +2675,18 @@ components:
             source:
               type: string
               description: explicit | label:<name> | default
+        implementAgentSla:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [timeout, source]
+          description: The implement (senior:feature) job's own SLA (issue 1336); null when the run kind seeds none.
+          properties:
+            timeout:
+              type: string
+            source:
+              type: string
+              description: explicit | label:<name> | type:<jobType> (e.g. type:senior:feature, the normal feature/plan default) | default
     SubmitResult:
       type: object
       required:
@@ -3785,6 +3840,97 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+    DeliveryGraphCompileAndDispatchRequest:
+      description: >-
+        The OPERATOR one-call compile-and-dispatch request (issue #1061). Carries the structured
+        `graph` (the same `DeliveryGraph` object `compileDeliveryGraph` takes) plus OPTIONAL `dispatch`
+        settings — the same fields `dispatchDeliveryGraph` accepts, minus the `digest` (it is derived
+        from the compile). The door compiles + stages the graph and, only when the compile is `ready`,
+        dispatches the staged proposal by its digest through the SAME dispatch flow as
+        `dispatchDeliveryGraph`, so the provisioning rules (`repository` + `baseBranch`, `repoless: true`,
+        or a fully node-provisioned graph) and duration checks are identical.
+      type: object
+      additionalProperties: false
+      required:
+        - graph
+      properties:
+        graph:
+          $ref: "#/components/schemas/DeliveryGraph"
+        dispatch:
+          $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchSettings"
+    DeliveryGraphCompileAndDispatchSettings:
+      description: >-
+        The dispatch half of a compile-and-dispatch request (issue #1061) — `dispatchDeliveryGraph`'s
+        fields without `digest`. `repoless: true` is mutually exclusive with `repository`/`baseBranch`
+        (enforced by the shared dispatch flow, a 400), and `repository` + `baseBranch` must be supplied
+        together. Omit entirely for a fully node-provisioned graph.
+      type: object
+      additionalProperties: false
+      # Both-or-neither, in OpenAPI 3.0-compatible form (3.0.3 has no `dependentRequired`).
+      anyOf:
+        - required: [repository, baseBranch]
+        - not:
+            anyOf:
+              - required: [repository]
+              - required: [baseBranch]
+      properties:
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: OPTIONAL idempotency key. A re-dispatch with the same key (or, when omitted, the same digest) does not double-launch. Blank/whitespace is treated as absent.
+        nodeTimeout:
+          type: string
+          pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
+          maxLength: 64
+          description: OPTIONAL run-level ISO-8601 SLA timeout for `agent`/`connector` nodes (#505). Absent → `PT1H`.
+        probeTimeout:
+          type: string
+          pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
+          maxLength: 64
+          description: OPTIONAL run-level ISO-8601 poll budget for `wait` gates (#505). Absent → `PT30M`.
+        escalationSlaTimeout:
+          type: string
+          pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
+          maxLength: 64
+          description: OPTIONAL run-level ISO-8601 SLA for `human` nodes (#505). Absent → `P1D`.
+        repository:
+          type: string
+          maxLength: 255
+          pattern: '^[A-Za-z0-9-]+/(?!.*\.[Gg][Ii][Tt]$)[A-Za-z0-9._-]+$'
+          description: The run-level `owner/repo` fallback the run's `agent` nodes implement against (#684/#686) — together with `baseBranch`.
+        baseBranch:
+          type: string
+          maxLength: 255
+          pattern: '^(?![/.-])(?!.*[/.]$)(?!.*\.\.)(?!.*//)(?!.*/\.)(?!.*\.lock(?:/|$))[A-Za-z0-9._/-]+$'
+          description: The base branch the run's `agent` nodes branch off (#684/#686) — together with `repository`.
+        repoless:
+          type: boolean
+          enum: [true]
+          description: EXPLICIT opt-out of repository provisioning (#729) for a checkout-less graph. Mutually exclusive with `repository`/`baseBranch`.
+        autoResolveEscalations:
+          type: boolean
+          description: "Opt this run's escalations into the escalation steward (issue #889). Default off."
+    DeliveryGraphCompileAndDispatchResult:
+      description: >-
+        The one-call compile-and-dispatch result (issue #1061). `compile` is the compile outcome —
+        the staged preview (`status: ready`, with `preview.sideEffects` / `preview.humanNodes`) or the
+        path-qualified compile errors. `dispatch` is the dispatch result, present only when the compile
+        was `ready` and a dispatch was attempted; when the compile is not ready NOTHING is dispatched.
+      type: object
+      additionalProperties: false
+      required:
+        - dispatched
+        - compile
+      properties:
+        dispatched:
+          type: boolean
+          description: "`true` only when the graph compiled `ready` AND the dispatch succeeded (launched or short-circuited `alreadyRunning`)."
+        compile:
+          oneOf:
+            - $ref: "#/components/schemas/CompileDeliveryGraphStaged"
+            - $ref: "#/components/schemas/CompileDeliveryGraphErrors"
+        dispatch:
+          $ref: "#/components/schemas/DeliveryGraphTextResult"
     DeliveryGraphDismissRequest:
       description: >-
         The OPERATOR dismiss request (#520). The cockpit's staged-proposals grid posts the content
@@ -4149,10 +4295,16 @@ components:
             observed:
               nullable: true
               description: The probe's structured observation, when it reported one.
+            preTimeout:
+              type: boolean
+              description: Present (true) when the wait has timed out and this is the last probe from BEFORE the timeout — not current.
         pollEvery:
           type: string
           nullable: true
-          description: Wait nodes — the configured probe poll interval (ISO-8601).
+          description: Wait nodes — the probe poll interval (ISO-8601); the compiler's default cadence when none was configured.
+        pollEveryDefaulted:
+          type: boolean
+          description: Present (true) when pollEvery is the compiler's default cadence rather than a configured one.
         childRunKeys:
           type: array
           items:
@@ -5085,6 +5237,10 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+        exclusive:
+          type: boolean
+          default: false
+          description: "Repo lock (#1315): `true` waits (status `waiting_lock`) until no other run holds the repo, then runs alone. Default shared."
     FeatureStartByUrl:
       type: object
       additionalProperties: false
@@ -5117,6 +5273,10 @@ components:
         allowSharedBase:
           type: boolean
           description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+        exclusive:
+          type: boolean
+          default: false
+          description: "Exclusive repo lock (#1315); default shared."
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
@@ -6182,6 +6342,54 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /capacity:
+    get:
+      operationId: getCapacitySummary
+      x-cli:
+        command: [capacity]
+      summary: Worker capacity and queue depth over a range (issue 1262) — summary tiles (percent of time with idle capacity, with queued work, and both; p90 queue wait; deepest queue) plus an hourly series. 24h reads raw samples; 7d/30d/90d read the hourly rollup.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: jobType
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Only this agent job type (e.g. senior:feature)."
+        - name: host
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "Slot figures for this worker host only."
+      responses:
+        "200":
+          description: The capacity summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CapacitySummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /agentic/vocab:
     get:
       operationId: getAgenticVocab
@@ -6769,19 +6977,31 @@ paths:
       operationId: getAgentSkill
       x-cli:
         command: [guide, skill]
-      summary: The portable operator skill (markdown SKILL.md) an agent runtime loads on demand — a
-        thin bootstrap that resolves which instance to drive, then fetches the live operator guide
-        (GET /agent). Surfaced from the Overview tab's "Agent Instructions" prompt.
+      summary: Agent skill (markdown SKILL.md) — the c8ctl bootstrap (default), or the c8ctl nwf
+        driver with variant=driver. Keyed to this instance.
       security:
         - hookSecret: []
         - {}
+      parameters:
+        - name: variant
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [bootstrap, driver]
       responses:
         "200":
-          description: The operator skill, with any example keyed to this instance.
+          description: The skill, keyed to this instance.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AgentSkill"
+        "400":
+          description: Unknown variant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationError"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
@@ -7996,6 +8216,52 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeliveryGraphTextResult"
+  /actions/delivery-graph/compile-and-dispatch:
+    post:
+      operationId: compileAndDispatchDeliveryGraph
+      x-cli:
+        command: [graph, compile-and-dispatch]
+        audience: operator
+      # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): OPERATOR-ONLY, exactly like
+      # `dispatchDeliveryGraph` — it dispatches, so it is never a projected MCP tool and the agent
+      # surface still ends at compile → stage (issue #1061).
+      x-mcp:
+        exclude: true
+      summary: "OPERATOR COMPILE-AND-DISPATCH — compile, stage and dispatch a delivery graph in one call. (issue #1061)"
+      description: >-
+        The OPERATOR-ONLY one-step path (issue #1061): compiles and stages the given `DeliveryGraph`
+        (exactly as `compileDeliveryGraph`) and, when the compile is `ready`, dispatches the staged
+        proposal by its digest through the SAME flow as `dispatchDeliveryGraph` — no digest copying.
+        Returns the compile preview (side effects, human nodes) and the dispatch result. If the compile
+        is not `ready`, NOTHING is staged or dispatched (400). Marked operator-only like
+        `dispatchDeliveryGraph` (`x-cli.audience: operator`, `x-mcp.exclude`), so the agent surface
+        still ends at stage. A dispatch-side refusal (bad provisioning/duration, 409 idempotency
+        conflict) returns that status with `dispatched: false`; the proposal stays staged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchRequest"
+      responses:
+        "202":
+          description: The graph compiled ready, was staged, and was dispatched (or short-circuited an already-running run).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
+        "400":
+          description: The graph failed to compile (nothing staged or dispatched), or the dispatch settings were refused (staged, not dispatched).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
+        "409":
+          description: The dispatch was refused as a conflict (e.g. `idempotencyKey` bound to a different running graph); staged, not dispatched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
   /actions/delivery-graph/dismiss:
     post:
       operationId: dismissProposal
@@ -8985,6 +9251,10 @@ paths:
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this run's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+                    exclusive:
+                      type: boolean
+                      default: false
+                      description: 'Repo lock (#1315): `true` waits (status `waiting_lock`) until no other run holds the repo, then runs alone. Default shared.'
                 - type: object
                   additionalProperties: false
                   required:
@@ -9014,6 +9284,10 @@ paths:
                     allowSharedBase:
                       type: boolean
                       description: Share a custom integration base with another active epic. See `PlanStartByIssue.allowSharedBase`.
+                    exclusive:
+                      type: boolean
+                      default: false
+                      description: Exclusive repo lock (#1315); default shared.
                     agentSlaTimeout:
                       type: string
                       description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'

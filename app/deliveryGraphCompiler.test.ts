@@ -197,7 +197,7 @@ test("#884 agentDefinition: every compiled agent cell carries the engine-native 
 
 test("#884 agentDefinition: EVERY agent cell in a multi-agent graph is marked (not just the first)", async () => {
   // A marker emitted once (or only on a specific shape) would leave sibling agent cells transcript-less
-  // — the 269 failed creates on omarchy came from several processes. Compile a graph whose agent nodes
+  // — the 269 failed creates on a worker host came from several processes. Compile a graph whose agent nodes
   // differ (distinct job types, one with a repo spec + emits, one bare) and assert EVERY compiled
   // `<el>_task` service task carries the marker inside its own extensionElements.
   const r = await compileOk({
@@ -1415,28 +1415,49 @@ const MULTI_EMIT_WAIT_GRAPH = {
   ],
 };
 
-test("#863 review r4198123619: a MULTI-emit wait escalation grows NO resume-validation gate (would be an unresolvable loop: no retry, Continue always invalid) and continues straight to the node end", async () => {
+test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the gate (loops back into the probe loop) and never releases consumers to the node end without their facts", async () => {
   const r = await compileOk(MULTI_EMIT_WAIT_GRAPH);
   const wEl = elementForNode(r.bpmn, "w");
   const esc = `delivery-human-task__${wEl}__esc__wait`;
-  // The escalation task itself still exists (operator is stopped so a timed-out multi-emit gate is
-  // legible), but it is NOT value-resumable.
   assert(r.bpmn.includes(`<bpmn:userTask id="${esc}"`), "the multi-emit wait still parks on a human escalation task");
-  // NO resume-validation gateway: it would route every Continue to its invalid (default) branch and
-  // loop back onto the escalation task, which — with no Retry escape — can never advance.
+  // No resume-validation gate (#863 r4198123619: it would be an inescapable re-park loop).
   assert(!r.bpmn.includes(`<bpmn:exclusiveGateway id="${esc}Vg"`), "a multi-emit wait escalation grows NO resume-validation gateway");
-  assert(!r.bpmn.includes(`${esc}Vbad`), "a multi-emit wait escalation has NO invalid-resume re-park flow (no unresolvable loop)");
-  assert(!r.bpmn.includes(`${esc}Vok`), "a multi-emit wait escalation has NO valid-resume branch");
-  // Instead the escalation's return flow `_i5` flows straight to the node end — an acknowledged,
-  // value-less continue (the same path a no-emit wait escalation takes).
+  // RED before #878: `_i5` flowed straight to `${wEl}_end`, releasing `sink` with null facts.
   assert(
-    r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_end" />`),
-    "the multi-emit wait escalation continues straight to the node end",
+    !r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_end" />`),
+    "a multi-emit wait escalation must NOT continue to the node end (would release consumers without facts)",
   );
-  // And it binds NO fact value (the single value field can't supply two distinct facts).
+  assert(
+    r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_probeLoop" />`),
+    "a multi-emit wait escalation's Continue re-arms the probe loop",
+  );
+  const endStart = r.bpmn.indexOf(`<bpmn:endEvent id="${wEl}_end">`);
+  const endTag = r.bpmn.slice(endStart, r.bpmn.indexOf("</bpmn:endEvent>", endStart));
+  assert(!endTag.includes(`${wEl}_i5`), "the node end has no escalation-return incoming");
+  const loopStart = r.bpmn.indexOf(`<bpmn:subProcess id="${wEl}_probeLoop"`);
+  const loopHead = r.bpmn.slice(loopStart, r.bpmn.indexOf("<bpmn:startEvent", loopStart));
+  assert(loopHead.includes(`<bpmn:incoming>${wEl}_i5</bpmn:incoming>`), "the probe loop accepts the re-arm flow");
   const escBlock = escBlockForNodeSuffix(r.bpmn, "w", "esc__wait");
   assert(escBlock.includes('="none"') && escBlock.includes('target="emitMode"'), "a multi-emit wait escalation hides its value field (emitMode none)");
   assert(!/then value else null/.test(escBlock), "a multi-emit wait escalation writes NO value→emit mapping");
+  assert(escBlock.includes("RE-ARMS this gate") && escBlock.includes("does NOT advance"), "the prompt says Continue re-arms and does not advance");
+  // #878 review r4941368194: BOTH ready exits require every emitted fact's source to be bound.
+  for (const [id, src] of [[`${wEl}_li2`, `${wEl}_gw`], [`${wEl}_i7`, `${wEl}_lastGw`]]) {
+    const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${id}" name="ready" sourceRef="${src}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
+    assert(m, `ready exit ${id} present`);
+    assert(/=ready = true( and \w+ != null)+$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
+  }
+});
+
+test("#878 boundary: a SINGLE-emit wait escalation keeps its value-resumable validation gate (no re-arm)", async () => {
+  const g = structuredClone(MULTI_EMIT_WAIT_GRAPH);
+  g.nodes[1].emits = [{ name: "publishedVersion", type: "version" }];
+  g.edges = g.edges.filter((e) => e.from !== "w.artifactRef");
+  const r = await compileOk(g);
+  const wEl = elementForNode(r.bpmn, "w");
+  const esc = `delivery-human-task__${wEl}__esc__wait`;
+  assert(r.bpmn.includes(`<bpmn:exclusiveGateway id="${esc}Vg"`), "single-emit wait keeps its validation gate");
+  assert(!r.bpmn.includes(`targetRef="${wEl}_probeLoop" />`.replace("targetRef", `sourceRef="${esc}" targetRef`)), "single-emit wait does not re-arm");
 });
 
 test("#876 round-4 review: the resume-valid flag is distinct from any declared emit's fact-source var", async () => {
@@ -4265,7 +4286,7 @@ test("contract escalation context: carries the agent's own report, question, err
 });
 
 // ── Issue #962: the first-class `agent.converge`/`agent.merge` completion policy LOWERING ──────────
-// The flags validated but never acted (the merlin `staged-dfc122d107e9f86e` wedge: a `converge: true,
+// The flags validated but never acted (the production `staged-dfc122d107e9f86e` wedge: a `converge: true,
 // merge: true` node completed, bound its `pr`, and NOTHING enrolled it — the downstream `wait[pr
 // merged]` would have polled out its 3-day SLA). The compiler now lowers the policy to a real
 // enrollment INSIDE the agent node's body: a `pr.delivery-connector` service task seated between the
@@ -4275,7 +4296,7 @@ test("contract escalation context: carries the agent's own report, question, err
 test("#1029 every agent task maps EVERY result var (and declared emit source) out to the node scope explicitly", async () => {
   // Class guard: an agent task carrying ANY output mapping keeps its job result task-local under
   // Zeebe-parity semantics, so a result var with no explicit output never reaches the node scope the
-  // enrollment / contract escalation / `<el>_<fact>` publication read (merlin graph ea02c3162926).
+  // enrollment / contract escalation / `<el>_<fact>` publication read (graph ea02c3162926).
   const graph = {
     name: "result propagation",
     nodes: [

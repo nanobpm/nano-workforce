@@ -37,7 +37,15 @@ export interface EffectiveSettings {
   /** The run's agent SLA (issue #1160) and where it came from (`explicit` | `label:<name>` | `default`).
    * `null` when the run kind does not seed one. */
   agentSla: { timeout: string; source: string } | null;
+  /** The implement (`senior:feature`) job's own SLA (issue #1336), seeded as `implementAgentSlaTimeout`
+   * beside the global `agentSla` (which still bounds convergence/merge). `null` when not seeded. */
+  implementAgentSla: { timeout: string; source: string } | null;
 }
+
+const slaOf = (timeout: unknown, source: unknown): { timeout: string; source: string } | null =>
+  typeof timeout === "string" && timeout !== ""
+    ? { timeout, source: typeof source === "string" ? source : "default" }
+    : null;
 
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
@@ -79,12 +87,8 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     autoResolveEscalations: seeded.autoResolveEscalations === true,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
-    agentSla: typeof seeded.agentSlaTimeout === "string" && seeded.agentSlaTimeout !== ""
-      ? {
-          timeout: seeded.agentSlaTimeout,
-          source: typeof seeded.agentSlaSource === "string" ? seeded.agentSlaSource : "default",
-        }
-      : null,
+    agentSla: slaOf(seeded.agentSlaTimeout, seeded.agentSlaSource),
+    implementAgentSla: slaOf(seeded.implementAgentSlaTimeout, seeded.implementAgentSlaSource),
   };
 }
 
@@ -94,9 +98,19 @@ export const ALREADY_RUNNING_WARNING =
 
 /** The warning for an ADOPTED convergence loop: the live run keeps its own budget/instructions, but a
  * resubmission still reconciles a narrower merge policy, an escalation-steward opt-in, and new
- * dependencies onto it (`submitPrCritical`, app/service.ts), so "NOT applied" would be false there. */
-export const ADOPTED_CONVERGENCE_WARNING =
-  "a convergence loop is already active for this PR — it was adopted: autoMerge=false/convergeOnly, autoResolveEscalations=true and new dependsOn entries were reconciled onto the live run; maxRounds and customInstructions were NOT applied (the live run keeps its own)";
+ * dependencies onto it (`submitPrCritical`, app/service.ts), so "NOT applied" would be false there.
+ *
+ * Issue #1140: the warning names ONLY what THIS request actually asked for — the old static text
+ * claimed `autoResolveEscalations=true` was reconciled on every adoption, so an operator who never
+ * asked for it read it as having been switched on. */
+export function adoptedConvergenceWarning(req: { autoMerge: boolean | undefined; autoResolveEscalations: boolean }): string {
+  const applied: string[] = [];
+  if (req.autoMerge === false) applied.push("autoMerge=false (merge intent withdrawn, including a loop already in its merge stage)");
+  else if (req.autoMerge === true) applied.push("autoMerge=true (restores merge intent only on a loop already in its merge stage)");
+  if (req.autoResolveEscalations) applied.push("autoResolveEscalations=true");
+  applied.push("new dependsOn entries");
+  return `a convergence loop is already active for this PR — it was adopted: ${applied.join(", ")} reconciled onto the live run; autoResolveEscalations is unchanged unless requested; maxRounds and customInstructions were NOT applied (the live run keeps its own)`;
+}
 
 /** Warn when supplied custom instructions were normalised away (blank) or trimmed. */
 export function customInstructionsWarnings(requested: unknown): string[] {

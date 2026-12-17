@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { parseProbe } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind } from "./worker.ts";
+import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
+import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind, withLineage } from "./worker.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -358,3 +358,82 @@ test("#1055 probeResultVars: a poll with no observation CLEARS `observed` (empty
   assertEquals(second.observed, "");
   assertEquals(second.detail, "d2");
 });
+
+test("#1141 probeSingleShot: a probe that cannot observe its target fails the job (incident), never not-ready", async () => {
+  const probe = parseProbe({ kind: "capability", target: "github-releases:o/r", match: { package: "pkg", capabilityRef: "o/r#65" } });
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 500, body: "" };
+    },
+    async run() {
+      return { code: 1, stdout: "", stderr: "gh: Bad credentials (HTTP 401)" };
+    },
+  };
+  const warns: string[] = [];
+  let published = false;
+  await assertRejects(
+    () =>
+      probeSingleShot({
+        probe,
+        exec,
+        env: {},
+        publish: async () => {
+          published = true;
+        },
+        warn: (m) => warns.push(m),
+      }),
+    ProbeUnobservableError,
+    "HTTP 401",
+  );
+  assert(!published);
+  assertEquals(warns.length, 1);
+});
+
+test("#1141 withLineage: wires an in-process lineage read over app data", async () => {
+  const base: ProbeExec = {
+    async httpGet() {
+      return { status: 401, body: "" };
+    },
+    async run() {
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  const own: ProbeExec = { ...base, readLineage: async () => ({ items: [] }) };
+  assertEquals(withLineage(own, {} as never), own, "an executor with its own lineage read keeps it");
+  assert(typeof withLineage(base, {} as never).readLineage === "function");
+});
+
+// Drive the REAL adapter callback through probeOnce: the epic gate must open on a matching merged
+// lineage thread and stay closed otherwise. The sentinel proves the callback actually ran (a test
+// that never invokes it would otherwise pass vacuously).
+for (const c of [
+  { name: "matching merged lineage OPENS the epic gate", stage: "merged", root: "o/r#3", ready: true },
+  { name: "an unmerged lineage keeps the epic gate CLOSED", stage: "converging", root: "o/r#3", ready: false },
+  { name: "a lineage for another root keeps the epic gate CLOSED", stage: "merged", root: "o/r#99", ready: false },
+]) {
+  test(`#1141 withLineage adapter callback: ${c.name}`, async () => {
+    const data = { sentinel: "app.data" };
+    const seen: Array<{ data: unknown; root: string }> = [];
+    let httpCalls = 0;
+    const base: ProbeExec = {
+      async httpGet() {
+        httpCalls++;
+        return { status: 401, body: "" };
+      },
+      async run() {
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    };
+    const read = (async (d: unknown, root: string) => {
+      seen.push({ data: d, root });
+      return root === c.root ? { rootRequestKey: root, kind: "epic", stage: c.stage, active: false, prCount: 2 } : null;
+    }) as unknown as Parameters<typeof withLineage>[2];
+    const exec = withLineage(base, data as never, read);
+    const r = await probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {});
+    assertEquals(seen.length, 1, "sentinel: the adapter callback must be invoked exactly once");
+    assertEquals(seen[0].data, data, "the callback reads the app's own data layer");
+    assertEquals(seen[0].root, "o/r#3");
+    assertEquals(httpCalls, 0, "no HTTP self-call");
+    assertEquals(r.ready, c.ready, r.detail);
+  });
+}

@@ -63,12 +63,15 @@ test("drift guard: every deployed human user task is a known Tasks-inbox kind (i
   // Sanity: the sweep actually found the deployed escalations (guards against a parser that silently
   // matches nothing and vacuously passes).
   assert(tasks.length > 0, `expected the process sweep to find the deployed user tasks, got ${tasks.length}`);
-  // `readiness-escalation-pf` is no longer deployed (issue #1147: the feature/epic readiness preflights
-  // park instead of escalating). Its element id stays registered in the closed sets so a task opened by
-  // an instance started on the previous model still surfaces and completes.
+  // `readiness-escalation-pf` is deployed again in feature.bpmn (issue #1244: a stalled probe with
+  // `onTimeout: "escalate"` raises it; acknowledging re-parks, never dispatches — the #1147 invariant).
   assert(
     tasks.some((t) => t.elementId === "readiness-escalation"),
     "expected readiness-escalation among the deployed user tasks",
+  );
+  assert(
+    tasks.some((t) => t.file === "feature.bpmn" && t.elementId === "readiness-escalation-pf"),
+    "expected feature.bpmn's readiness-escalation-pf among the deployed user tasks (issue #1244)",
   );
 
   const unsurfaced = tasks.filter((t) => userTaskKindLabel(t.elementId) === undefined);

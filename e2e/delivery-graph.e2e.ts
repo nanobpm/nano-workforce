@@ -1203,7 +1203,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test("#962 the converge+merge policy LOWERS to a real enrollment: the node's PR is enrolled with merge requested, no explicit connector authored", async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin `staged-dfc122d107e9f86e` wedge: a `converge: true, merge: true` agent node completed
+    // The production `staged-dfc122d107e9f86e` wedge: a `converge: true, merge: true` agent node completed
     // and bound its `pr`, yet NOTHING enrolled the PR — the flags validated but were never lowered into
     // a convergence enrollment. The fix lowers them to an in-body `pr.delivery-connector` task seated
     // after the producer-contract gate, driving the SAME dispatch path an authored `connector[
@@ -1277,7 +1277,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test(`#1029 an agent node with converge+merge and NO declared emits threads its job's pr (${label}) to the enrollment`, async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin graph ea02c3162926 wedge: five `converge: true, merge: true` agent nodes with NO
+    // The production graph ea02c3162926 wedge: five `converge: true, merge: true` agent nodes with NO
     // explicit `emits` opened PRs, yet every enroll step bound `pr: null` — the job result stayed
     // task-local because the agent task carries an output mapping (the contract gate), and the implied
     // `pr` was never propagated to the node scope the enrollment reads.

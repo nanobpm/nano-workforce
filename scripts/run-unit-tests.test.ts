@@ -1,9 +1,28 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { activeChildren, filterDiscovered, killActiveChildren, positiveIntEnv, runFile, splitArgs } from "./run-unit-tests.ts";
+import {
+  activeChildren,
+  consoleDestinations,
+  fileTag,
+  MAX_TAG_LENGTH,
+  filterDiscovered,
+  junitOnStdout,
+  killActiveChildren,
+  mergeJunit,
+  mergeTap,
+  tapOnStdout,
+  perFileFlags,
+  positiveIntEnv,
+  reporterOwnsStdout,
+  resolveConcurrency,
+  resolveReporters,
+  runFile,
+  splitArgs,
+} from "./run-unit-tests.ts";
 
 test("a file that never exits is killed (with its node --test grandchild) and reported TIMEOUT", async () => {
   const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-"));
@@ -88,9 +107,215 @@ test("splitArgs: --test-shard is rejected (per-file children would silently run 
   assert.throws(() => splitArgs(["--test-shard", "2/2"]), /--test-shard/);
 });
 
-test("splitArgs: suite-level flags that break per-file are rejected (both forms)", () => {
+test("splitArgs: --test-concurrency and --test-reporter-destination are forwarded (both forms)", () => {
   for (const f of ["--test-concurrency", "--test-reporter-destination"]) {
-    assert.throws(() => splitArgs([`${f}=1`]), new RegExp(f));
-    assert.throws(() => splitArgs([f, "1"]), new RegExp(f));
+    assert.deepEqual(splitArgs([`${f}=1`, "a.test.ts"]).flags, [`${f}=1`]);
+    assert.deepEqual(splitArgs([f, "1", "a.test.ts"]), { flags: [f, "1"], files: ["a.test.ts"] });
   }
+});
+
+test("resolveConcurrency: precedence is CLI > env > config > default (an explicit limit is never overridden)", () => {
+  assert.equal(resolveConcurrency([], undefined, undefined, 8), 8);
+  assert.equal(resolveConcurrency([], undefined, 5, 8), 5);
+  assert.equal(resolveConcurrency([], "3", 5, 8), 3);
+  assert.equal(resolveConcurrency([], "", 5, 8), 5);
+  assert.equal(resolveConcurrency(["--test-concurrency=2"], "3", 5, 8), 2);
+  assert.equal(resolveConcurrency(["--test-concurrency", "16"], "3", 5, 4), 16);
+  assert.equal(resolveConcurrency(["--test-concurrency=1", "--test-concurrency=6"], "3", 5, 8), 6);
+  assert.throws(() => resolveConcurrency(["--test-concurrency=0"], "3", 5, 4), /--test-concurrency/);
+  assert.throws(() => resolveConcurrency([], "x", 5, 4), /TEST_CONCURRENCY/);
+});
+
+test("resolveReporters: builtins pass, a present custom module resolves, a missing one fails clearly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-rep-"));
+  try {
+    writeFileSync(join(dir, "rep.mjs"), "export default async function* (s) { for await (const _ of s) yield ''; }\n");
+    assert.equal(resolveReporters(["--test-reporter=junit", "--test-reporter", "spec"], dir).size, 0);
+    assert.equal(resolveReporters(["--test-reporter=./rep.mjs"], dir).get("./rep.mjs"), join(dir, "rep.mjs"));
+    assert.throws(() => resolveReporters(["--test-reporter=./missing.mjs"], dir), /--test-reporter "\.\/missing\.mjs": module not found/);
+    assert.throws(() => resolveReporters(["--test-reporter", "no-such-reporter-pkg-xyz"], dir), /cannot resolve reporter module/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveReporters: an ESM-only (import-condition exports) reporter package resolves", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-esm-"));
+  try {
+    const pkg = join(dir, "node_modules", "esm-only-rep");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "esm-only-rep", type: "module", exports: { ".": { import: "./index.js" } } }));
+    writeFileSync(join(pkg, "index.js"), "export default async function* (s) { for await (const _ of s) yield ''; }\n");
+    const sub = join(dir, "a", "b");
+    mkdirSync(sub, { recursive: true });
+    assert.equal(resolveReporters(["--test-reporter=esm-only-rep"], sub).get("esm-only-rep"), pkg);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reporterOwnsStdout / junitOnStdout: explicit stdout or an unpaired reporter owns stdout", () => {
+  assert.equal(reporterOwnsStdout([]), false);
+  assert.equal(reporterOwnsStdout(["--test-reporter=junit"]), true);
+  assert.equal(reporterOwnsStdout(["--test-reporter=junit", "--test-reporter-destination=r.xml"]), false);
+  assert.equal(reporterOwnsStdout(["--test-reporter=spec", "--test-reporter-destination=stdout"]), true);
+  assert.equal(junitOnStdout(["--test-reporter=junit"]), true);
+  assert.equal(junitOnStdout(["--test-reporter=junit", "--test-reporter-destination=r.xml"]), false);
+  assert.equal(junitOnStdout(["--test-reporter=spec", "--test-reporter=junit", "--test-reporter-destination=stdout", "--test-reporter-destination=stdout"]), true);
+});
+
+/** Minimal well-formedness check: one root element, every tag balanced. */
+function assertWellFormedXml(xml: string): void {
+  const body = xml.replace(/^<\?xml[^?]*\?>\s*/u, "").replace(/<!--[\s\S]*?-->/gu, "").trim();
+  const stack: string[] = [];
+  let roots = 0;
+  const re = /<(\/?)([A-Za-z_][\w.:-]*)[^>]*?(\/?)>/gu;
+  let last = 0;
+  for (let m = re.exec(body); m !== null; m = re.exec(body)) {
+    if (stack.length === 0) assert.equal(body.slice(last, m.index).trim(), "", `text outside the root: ${body.slice(last, m.index)}`);
+    const [, close, name, self] = m;
+    if (close === "/") assert.equal(stack.pop(), name, `unbalanced </${name}>`);
+    else if (self !== "/") {
+      if (stack.length === 0) roots++;
+      stack.push(name ?? "");
+    } else if (stack.length === 0) roots++;
+    last = re.lastIndex;
+  }
+  assert.equal(stack.length, 0, "unclosed tags");
+  assert.equal(body.slice(last).trim(), "", "trailing text after the root");
+  assert.equal(roots, 1, "exactly one root element");
+}
+
+test("mergeJunit folds per-file documents into one well-formed document", () => {
+  const doc = (n: string) => `<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n<testcase name="${n}"/>\n</testsuites>\n`;
+  const merged = mergeJunit([doc("a"), doc("b"), "truncated <testsu"]);
+  assertWellFormedXml(merged);
+  assert.match(merged, /name="a"[\s\S]*name="b"/u);
+});
+
+test("junit on stdout: the runner's stdout is ONE valid XML document; logs go to stderr", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-xml-"));
+  try {
+    const a = join(dir, "a.test.ts");
+    const b = join(dir, "b.test.ts");
+    writeFileSync(a, 'import { test } from "node:test";\ntest("a", () => { console.log("noise"); });\n');
+    writeFileSync(b, 'import { test } from "node:test";\ntest("b", () => { throw new Error("boom"); });\n');
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", join(import.meta.dirname, "run-unit-tests.ts"), "--test-reporter=junit", a, b], {
+      encoding: "utf8",
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))),
+    });
+    assert.equal(r.status, 1, r.stderr);
+    assertWellFormedXml(r.stdout);
+    assert.match(r.stdout, /name="a"/u);
+    assert.match(r.stdout, /name="b"/u);
+    assert.match(r.stderr, /ok\s+[\d.]+s\s+\S*a\.test\.ts/u);
+    assert.match(r.stderr, /1 file\(s\) failed/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("junit to a file: the runner's progress never goes to the reporter's stream", () => {
+  assert.equal(reporterOwnsStdout(["--test-reporter=junit", "--test-reporter-destination=out.xml"]), false);
+});
+
+test("perFileFlags: each file gets a distinct reporter destination; stdout/stderr untouched", () => {
+  assert.deepEqual(perFileFlags(["--test-reporter-destination=out/r.xml"], "app/a.test.ts"), [
+    "--test-reporter-destination=out/r.app_sa_dtest_dts.xml",
+  ]);
+  assert.deepEqual(perFileFlags(["--test-reporter-destination", "report"], "b.test.ts"), [
+    "--test-reporter-destination",
+    "report.b_dtest_dts",
+  ]);
+  assert.deepEqual(perFileFlags(["--test-reporter-destination=stdout", "--x"], "b.test.ts"), [
+    "--test-reporter-destination=stdout",
+    "--x",
+  ]);
+  const a = perFileFlags(["--test-reporter-destination=r.txt"], "a/x.test.ts");
+  const b = perFileFlags(["--test-reporter-destination=r.txt"], "b/x.test.ts");
+  assert.notDeepEqual(a, b);
+});
+
+test("per-file reporter destinations keep every child's report (none overwritten)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rut-rep-"));
+  try {
+    const files = ["one", "two"].map((n) => {
+      const f = join(dir, `${n}.test.ts`);
+      writeFileSync(f, `import { test } from "node:test";\ntest("${n}-case", () => {});\n`);
+      return f;
+    });
+    const dest = join(dir, "report.txt");
+    const base = ["--test-reporter=spec", `--test-reporter-destination=${dest}`];
+    const outs = await Promise.all(files.map((f) => runFile(f, 60000, process.execPath, perFileFlags(base, f))));
+    for (const r of outs) assert.equal(r.code, 0, r.output);
+    for (const [i, n] of ["one", "two"].entries()) {
+      const flag = perFileFlags(base, files[i] ?? "")[1] ?? "";
+      const path = flag.slice("--test-reporter-destination=".length);
+      assert.match(readFileSync(path, "utf8"), new RegExp(`${n}-case`));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fileTag is injective: separator/underscore/odd-char paths never collide", () => {
+  const paths = ["app/a_b.test.ts", "app_a/b.test.ts", "a/b.test.ts", "a_b.test.ts", "a__b.test.ts", "a_s/b.test.ts", "a/sb.test.ts", "a b.test.ts", "a_x20_b.test.ts", "./a/b.test.ts"];
+  const tags = paths.slice(0, -1).map(fileTag);
+  assert.equal(new Set(tags).size, tags.length);
+  for (const t of tags) assert.match(t, /^[A-Za-z0-9._-]+$/);
+  assert.equal(fileTag("./a/b.test.ts"), fileTag("a/b.test.ts"));
+});
+
+test("perFileFlags: dotted tags never collide and never yield a discoverable *.test.ts report", () => {
+  const p = (d: string, f: string) => perFileFlags([`--test-reporter-destination=${d}`], f)[0];
+  assert.notEqual(p("report.xml", "a.b.test.ts"), p("report.a.xml", "b.test.ts"));
+  for (const d of ["report", "out/report", "r.xml"]) assert.doesNotMatch(p(d, "x.test.ts") ?? "", /\.test\.ts$/);
+  assert.deepEqual(
+    perFileFlags(["--test-reporter-destination=a.xml", "--test-reporter-destination", "stdout"], "x.test.ts"),
+    ["--test-reporter-destination=a.x_dtest_dts.xml", "--test-reporter-destination", "stdout"],
+  );
+});
+
+test("consoleDestinations finds explicitly requested stdout/stderr reports (both forms)", () => {
+  assert.deepEqual([...consoleDestinations(["--test-reporter-destination=stdout", "--test-reporter-destination", "stderr"])].sort(), ["stderr", "stdout"]);
+  assert.equal(consoleDestinations(["--test-reporter-destination=r.xml"]).size, 0);
+});
+
+test("perFileFlags: Windows separators bound the basename (a dotted dir is not an extension)", () => {
+  assert.deepEqual(perFileFlags(["--test-reporter-destination=C:\\ci.reports\\report"], "a.test.ts"), [
+    `--test-reporter-destination=C:\\ci.reports\\report.${fileTag("a.test.ts")}`,
+  ]);
+  assert.deepEqual(perFileFlags(["--test-reporter-destination=C:\\ci.reports\\r.xml"], "a.test.ts"), [
+    `--test-reporter-destination=C:\\ci.reports\\r.${fileTag("a.test.ts")}.xml`,
+  ]);
+});
+
+test("fileTag: long paths get a bounded, distinct, dot-free tag", () => {
+  const deep = `${"very-long-directory-name/".repeat(20)}x.test.ts`;
+  const deep2 = `${"very-long-directory-name/".repeat(20)}y.test.ts`;
+  const other = `${"very-long-directory-nam3/".repeat(20)}x.test.ts`;
+  const tags = [deep, deep2, other].map(fileTag);
+  for (const t of tags) {
+    assert.ok(t.length <= MAX_TAG_LENGTH, t);
+    assert.ok(!t.includes("."));
+  }
+  assert.equal(new Set(tags).size, 3);
+  assert.equal(fileTag("a/b.test.ts"), "a_sb_dtest_dts");
+});
+
+test("mergeTap nests per-file TAP documents under ONE outer plan", () => {
+  const doc = (n: string) => `TAP version 13\n# Subtest: ${n}\nok 1 - ${n}\n1..1\n`;
+  const merged = mergeTap([
+    { file: "a.test.ts", ok: true, doc: doc("x") },
+    { file: "b#.test.ts", ok: false, doc: doc("y") },
+  ]);
+  const lines = merged.trimEnd().split("\n");
+  assert.equal(lines.filter((l) => l.startsWith("TAP version")).length, 1);
+  assert.equal(lines.filter((l) => /^1\.\.\d+$/u.test(l)).length, 1);
+  assert.equal(lines.at(-1), "1..2");
+  assert.ok(lines.includes("ok 1 - a.test.ts"));
+  assert.ok(lines.includes("not ok 2 - b_.test.ts"));
+  assert.ok(lines.includes("    ok 1 - x"));
+  assert.equal(tapOnStdout(["--test-reporter=tap"]), true);
+  assert.equal(tapOnStdout(["--test-reporter=tap", "--test-reporter-destination=r.tap"]), false);
 });

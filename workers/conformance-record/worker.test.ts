@@ -74,7 +74,7 @@ test("conformance-record: persists a filed conformance from hoisted result vars"
   assertEquals(row.process_key, "retro-inst-5");
   assertEquals(row.review_status, "reviewing");
   // The gateway routes off the returned ground-truth flag, not the agent's hoisted var.
-  assertEquals(out, { hasDeviations: true });
+  assertEquals(out, { status: null, pr: null, branch: null, "io.nanobpm.agentResult": null, hasDeviations: true });
 });
 
 test("conformance-record: derives has_deviations from ground truth even when the agent flag is absent", async () => {
@@ -97,7 +97,7 @@ test("conformance-record: a clean epic records has_deviations = 0", async () => 
   assertEquals(stores.plan_conformance[0].slices_met, 3);
   // No deviation → settles straight to `reviewed`, never entering the inbox scan.
   assertEquals(stores.plan_conformance[0].review_status, "reviewed");
-  assertEquals(out, { hasDeviations: false });
+  assertEquals(out, { status: null, pr: null, branch: null, "io.nanobpm.agentResult": null, hasDeviations: false });
 });
 
 test("conformance-record: coerces filed without a comment URL to skipped", async () => {
@@ -271,7 +271,7 @@ test("conformance-record: an agent-SLA timeout persists a reviewing row (so the 
   assertEquals(row.summary, "The spec-conformance agent exceeded its time budget (SLA PT2H) without returning a verdict.");
   // The SLA arm routes to the escalation task directly (not via gw-deviations), so the returned flag
   // stays the ground-truth `hasDeviations` (false) — it is not read on the SLA path.
-  assertEquals(out, { hasDeviations: false });
+  assertEquals(out, { status: null, pr: null, branch: null, "io.nanobpm.agentResult": null, hasDeviations: false });
 });
 
 test("conformance-record: an agent-SLA timeout with no processKey fails loudly (untrackable escalation)", async () => {
@@ -324,4 +324,16 @@ test("DEFECT-CLASS GUARD: every pr.conformance-record task pins agentSlaElapsed 
   }
   // Sanity: there really are recorder tasks (guard is not vacuously green) — normal + 2 SLA arms.
   assert(recorders.length >= 3, `expected >=3 pr.conformance-record tasks, found ${recorders.length}`);
+});
+
+test("conformance-record: clears the filed conformance status/pr/branch so a result-less synthesis cannot inherit it (#1199)", async () => {
+  for (const variables of [
+    { planKey: "o/r#20", status: "filed", commentUrl: "https://github.com/o/r/issues/20#issuecomment-1", pr: "o/r#3", branch: "x" },
+    { planKey: "o/r#21", agentSlaElapsed: true, preserveConformance: true, status: "filed" },
+    { planKey: "o/r#22", agentSlaElapsed: true, status: "filed" },
+  ]) {
+    const { app } = fakeApp();
+    const out: any = await handler({ processInstanceKey: "retro-inst-20", variables } as any, app as any);
+    assertEquals([out.status, out.pr, out.branch, out["io.nanobpm.agentResult"]], [null, null, null, null]);
+  }
 });

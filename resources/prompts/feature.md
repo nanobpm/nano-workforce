@@ -274,7 +274,10 @@ Rules:
   - `blocked` — you could not proceed and are **giving up** (no human can help);
     explain in `summary`. Prefer `escalated` whenever a human answer would unblock
     you.
-  - `skipped` — nothing to do.
+  - `skipped` — nothing to do. If you skip because the scope is **already delivered**, put the
+    merged PR's URL in `summary` (e.g. `already delivered by https://github.com/o/r/pull/123`): the
+    app verifies it (merged, and closes/references this issue) and closes the issue with that
+    evidence instead of escalating. An unverifiable claim is escalated to an operator.
 - `pr` — the PR as `owner/repo#<number>` (or its URL). For `opened` it is the
   ready PR the app enrolls into the review-convergence loop automatically; for
   `escalated` it is the draft PR preserving your work. Omit / null it for
@@ -369,3 +372,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

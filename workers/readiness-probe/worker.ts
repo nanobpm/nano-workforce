@@ -10,11 +10,14 @@
 // execution time from the typed env-contract (`credentialEnv` → `readEnv`) and the probe's
 // target/output is redacted before logging (ADR 0004 pinned decision 2).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { listEnvelope } from "../../app/apiShape.ts";
+import { getLineage } from "../../app/lineage.ts";
 import {
   defaultProbeExec,
   makeCapabilityFallback,
   type ProbeExec,
   type ProbeResult,
+  ProbeUnobservableError,
   parseProbe,
   probeOnce,
   READINESS_READY_MESSAGE,
@@ -84,10 +87,16 @@ export async function probeSingleShot(deps: {
   warn?: (msg: string) => void;
 }): Promise<ProbeResult> {
   const label = redactTarget(deps.probe);
-  const res: ProbeResult = await probeOnce(deps.probe, deps.exec, deps.env).catch((err) => ({
-    ready: false,
-    detail: errorDetail(err),
-  }));
+  const res: ProbeResult = await probeOnce(deps.probe, deps.exec, deps.env).catch((err) => {
+    // A probe that cannot observe its target (issue #1141) must be RAISED, not read as not-ready:
+    // rethrow so the job fails and the engine opens an incident carrying the reason now, instead of
+    // the gate sitting silent until its multi-day timeout.
+    if (err instanceof ProbeUnobservableError) {
+      deps.warn?.(`readiness probe ${label}: ${err.message}`);
+      throw err;
+    }
+    return { ready: false, detail: errorDetail(err) };
+  });
   deps.log?.(`readiness probe ${label}: ${res.detail}`);
   if (res.ready) {
     await deps.publish(res.detail, res.bind);
@@ -169,6 +178,25 @@ function resolveProbeExec(): ProbeExec {
   return probeExecOverride ?? defaultProbeExec();
 }
 
+/** Give the executor an in-process lineage read over the app's own data (issue #1141), so an `epic`
+ * probe never self-calls the app over HTTP (where a gateway in front of NANO_WORKFORCE_BASE_URL
+ * answered 401). An executor that already supplies one (a test seam) keeps it. */
+export function withLineage(
+  exec: ProbeExec,
+  data: Parameters<typeof getLineage>[0],
+  read: typeof getLineage = getLineage,
+): ProbeExec {
+  if (exec.readLineage) return exec;
+  return {
+    httpGet: (url, headers) => exec.httpGet(url, headers),
+    run: (command, env) => exec.run(command, env),
+    readLineage: async (root) => {
+      const thread = await read(data, root);
+      return listEnvelope(thread ? [thread] : []);
+    },
+  };
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Fail closed on an unresolved late-bound target (issue #872): a null/blank target means the
   // upstream emit this gate waits on never resolved — the gate is not satisfiable, so stay parked (and
@@ -190,7 +218,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   }
   const probe = parseProbe(job.variables.probe);
   const { gateKey } = readGateVars(job.variables);
-  const exec = resolveProbeExec();
+  const exec = withLineage(resolveProbeExec(), app.data);
   const result = await probeSingleShot({
     probe,
     exec,

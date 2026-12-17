@@ -24,6 +24,12 @@ export const PINNED_AGENT_SLA = "PT2H";
 
 process.env.NANO_PR_AGENT_SLA_TIMEOUT = PINNED_AGENT_SLA;
 
+/** The pinned `senior:feature` (implement) per-type SLA (issue #1336), equal to the production
+ * default `DEFAULT_FEATURE_AGENT_SLA_TIMEOUT` (PT3H). */
+export const PINNED_FEATURE_AGENT_SLA = "PT3H";
+
+process.env.NANO_PR_AGENT_SLA_TIMEOUT_FEATURE = PINNED_FEATURE_AGENT_SLA;
+
 /** Parse the subset of ISO-8601 durations this suite uses (`PT#H#M#S`) to milliseconds. Throws on an
  * unparseable value so a mistyped pin fails loudly rather than silently yielding a 0ms threshold. */
 function isoDurationToMs(iso: string): number {
@@ -37,6 +43,9 @@ function isoDurationToMs(iso: string): number {
 
 /** The pinned SLA in ms — the single source both advance thresholds derive from. */
 export const PINNED_AGENT_SLA_MS = isoDurationToMs(PINNED_AGENT_SLA);
+
+/** The pinned implement (`senior:feature`) SLA in ms (issue #1336). */
+export const PINNED_FEATURE_AGENT_SLA_MS = isoDurationToMs(PINNED_FEATURE_AGENT_SLA);
 
 /** Comfortably PAST the SLA (1.5×) so the agent boundary fires, yet well under the downstream
  * human-escalation SLA (PT24H) so that one stays dormant — isolating the agent-SLA arm. */

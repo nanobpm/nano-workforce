@@ -86,7 +86,7 @@ test("activation unknown: the poller never observed the job → honest ambiguity
 });
 
 test("agentSlaEscalationQuestion reads the ledger and distinguishes never-started", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   // A queued-but-never-activated observation (worker null).
   await recordAgentJobObservation(data, {
     processInstanceKey: "PI-1",
@@ -106,7 +106,7 @@ test("agentSlaEscalationQuestion reads the ledger and distinguishes never-starte
 });
 
 test("agentSlaEscalationQuestion reads an activated observation as started-but-hung", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   await recordAgentJobObservation(data, {
     processInstanceKey: "PI-2",
     jobType: "senior:feature",
@@ -125,7 +125,7 @@ test("agentSlaEscalationQuestion reads an activated observation as started-but-h
 });
 
 test("agentSlaEscalationQuestion with no ledger row reports activation unknown", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   const q = await agentSlaEscalationQuestion(data, {
     processInstanceKey: "PI-404",
     jobType: "senior:feature",

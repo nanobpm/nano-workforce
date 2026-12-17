@@ -58,6 +58,29 @@ export function agentSlaTimeout(
 export const AGENT_SLA_TIMEOUT = agentSlaTimeout(readEnv("NANO_PR_AGENT_SLA_TIMEOUT"));
 
 // ---------------------------------------------------------------------------------------------------
+// Per-job-type agent SLA defaults (issue #1336). Implement (`senior:feature`) jobs legitimately run
+// for about 2h, so they get a longer default budget; every other agent job type keeps the global
+// AGENT_SLA_TIMEOUT as its hang detector. Precedence: explicit > size label > per-type > global.
+
+/** Default agent SLA for `senior:feature` (implement-cell) jobs. */
+export const DEFAULT_FEATURE_AGENT_SLA_TIMEOUT = "PT3H";
+
+/** The validated `senior:feature` default (env `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`). A malformed,
+ * zero, or above-cap value falls back to {@link DEFAULT_FEATURE_AGENT_SLA_TIMEOUT}. */
+export function featureAgentSlaTimeout(raw: string | undefined): string {
+  try {
+    return parseAgentSlaOverride(raw ?? null) ?? DEFAULT_FEATURE_AGENT_SLA_TIMEOUT;
+  } catch {
+    return DEFAULT_FEATURE_AGENT_SLA_TIMEOUT;
+  }
+}
+
+/** Per-job-type default agent SLAs, keyed by job type. Absent ⇒ the global default. */
+export function agentSlaTypeDefaults(): Readonly<Record<string, string>> {
+  return Object.freeze({ "senior:feature": featureAgentSlaTimeout(readEnv("NANO_PR_AGENT_SLA_TIMEOUT_FEATURE")) });
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Per-run agent SLA override (issue #1160). The global AGENT_SLA_TIMEOUT stays the hang detector for
 // every run; a run KNOWN to be large may ask for a longer budget — explicitly (the start doors'
 // `agentSlaTimeout`) or via an issue/PR size label. Precedence: explicit > label > global default.
@@ -74,7 +97,7 @@ export const SIZE_LABEL_AGENT_SLA: Readonly<Record<string, string>> = Object.fre
 
 /** Where a run's effective agent SLA came from: an explicit request, a size label (`label:<name>`),
  * or the global default. Shown on the run and named in the SLA escalation text. */
-export type AgentSlaSource = "explicit" | `label:${string}` | "default";
+export type AgentSlaSource = "explicit" | `label:${string}` | `type:${string}` | "default";
 
 export interface ResolvedAgentSla {
   readonly timeout: string;
@@ -117,6 +140,9 @@ export function resolveAgentSla(input: {
   explicit?: unknown;
   labels?: readonly string[] | null;
   fallback?: string;
+  /** The agent job type this budget bounds (issue #1336): its per-type default beats the global one. */
+  jobType?: string;
+  typeDefaults?: Readonly<Record<string, string>>;
 }): ResolvedAgentSla {
   const explicit = parseAgentSlaOverride(input.explicit);
   if (explicit !== null) return { timeout: explicit, source: "explicit" };
@@ -133,13 +159,32 @@ export function resolveAgentSla(input: {
     }
   }
   if (best !== null) return best;
+  if (input.jobType !== undefined) {
+    const defaults = input.typeDefaults ?? agentSlaTypeDefaults();
+    if (Object.hasOwn(defaults, input.jobType)) {
+      const timeout = defaults[input.jobType];
+      if (typeof timeout === "string") return { timeout, source: `type:${input.jobType}` };
+    }
+  }
   return { timeout: input.fallback ?? AGENT_SLA_TIMEOUT, source: "default" };
+}
+
+/** Derive a job type's effective SLA from a run's resolved SLA (issue #1336): an explicit or label
+ * budget wins; a run on the global default gets the job type's per-type default when it has one. */
+export function agentSlaForJobType(
+  run: ResolvedAgentSla,
+  jobType: string,
+  typeDefaults: Readonly<Record<string, string>> = agentSlaTypeDefaults(),
+): ResolvedAgentSla {
+  if (run.source !== "default") return run;
+  return resolveAgentSla({ jobType, typeDefaults, fallback: run.timeout });
 }
 
 /** Human phrase for a source, used in the SLA escalation text and on the run. */
 export function describeAgentSlaSource(source: string): string {
   if (source === "explicit") return "set explicitly for this run";
   if (source.startsWith("label:")) return `from the ${source.slice("label:".length)} label`;
+  if (source.startsWith("type:")) return `the ${source.slice("type:".length)} job-type default (${source})`;
   return "the global default";
 }
 
