@@ -1985,6 +1985,15 @@ test("#1222 review: restMergeView rejects every inconsistent REST merge read (sh
   assertEquals(restMergeView({ merged: false, state: "open", merged_at: null }), { state: "open", mergedAt: null });
 });
 
+test("fetchIssueTitle: a hung REST read is aborted at its deadline and yields null (issue #1259 review)", async () => {
+  const stub = ((_u: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_res, rej) => {
+      init?.signal?.addEventListener("abort", () => rej(new Error("aborted")));
+    })) as typeof fetch;
+  const title = await withTitleFetch(stub, "t0ken", () => fetchIssueTitle("owner/repo", 7, "t0ken", 50));
+  assertEquals(title, null);
+});
+
 // PR #1314 review: a PARTIAL GraphQL response (`errors` alongside data with a nulled
 // `autoMergeRequest`) must never read as "no auto-merge armed" — fail closed on any `errors`,
 // for the lookup AND for the disable mutation.

@@ -1,0 +1,244 @@
+{
+  "schemaVersion": "1.0",
+  "title": "Follow-ups",
+  "nodes": [
+    {
+      "type": "nav",
+      "id": "nav",
+      "props": {
+        "variant": "bar",
+        "title": "Nano Workforce",
+        "items": [
+          {
+            "label": "Overview",
+            "page": "overview"
+          },
+          {
+            "label": "Connect over MCP",
+            "page": "mcp"
+          },
+          {
+            "label": "Lineage",
+            "page": "lineage"
+          },
+          {
+            "label": "Convergence",
+            "page": "home"
+          },
+          {
+            "label": "Unmanaged PRs",
+            "page": "unmanaged-prs",
+            "badge": {
+              "source": "app",
+              "table": "unmanaged_prs",
+              "filter": [],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Epics",
+            "page": "epic"
+          },
+          {
+            "label": "Feature",
+            "page": "feature"
+          },
+          {
+            "label": "Delivery Graphs",
+            "page": "delivery-graphs",
+            "badge": {
+              "source": "app",
+              "table": "delivery_graph_proposals",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "staged"
+                }
+              ],
+              "tone": "ok",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Tasks",
+            "page": "tasks",
+            "badge": {
+              "source": "app",
+              "table": "user_tasks",
+              "filter": [],
+              "tone": "danger",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Auto-resolutions",
+            "page": "auto-resolutions",
+            "badge": {
+              "source": "app",
+              "table": "escalation_auto_resolutions__read_model",
+              "filter": [
+                {
+                  "field": "review_state",
+                  "eq": "pending"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Cockpit",
+            "page": "cockpit"
+          },
+          {
+            "label": "Board",
+            "page": "board"
+          },
+          {
+            "label": "Velocity",
+            "page": "velocity"
+          },
+          {
+            "label": "Friction",
+            "page": "friction"
+          },
+          {
+            "label": "Triage",
+            "page": "triage"
+          }
+        ],
+        "sticky": true
+      }
+    },
+    {
+      "type": "text",
+      "id": "title",
+      "props": {
+        "text": "Follow-ups",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "text",
+      "id": "subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Follow-up issues harvested from merged PRs (issue #1259): every Deferred-to / Tracked-in / Follow-up link in the PR body or commits, plus agent-filed issues carrying the hidden nwf:followup provenance marker. Policy task (default) opens ONE Follow-up review in Tasks per merged PR; dispatch starts each follow-up with the parent run's settings (bounded by depth and per-parent caps, else it falls back to a review); off only lists them here."
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "followups",
+      "props": {
+        "title": "Harvested follow-ups",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "followups",
+          "orderBy": {
+            "field": "created_at",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "issue_ref",
+            "header": "Follow-up",
+            "linkField": "issue_url"
+          },
+          {
+            "field": "status",
+            "header": "Status",
+            "badge": true
+          },
+          {
+            "field": "pr_key",
+            "header": "Merged PR"
+          },
+          {
+            "field": "source",
+            "header": "Source",
+            "badge": true
+          },
+          {
+            "field": "policy",
+            "header": "Policy"
+          },
+          {
+            "field": "depth",
+            "header": "Depth"
+          },
+          {
+            "field": "created_at",
+            "header": "Harvested",
+            "format": "datetime"
+          }
+        ],
+        "rowActions": [
+          {
+            "label": "Dispatch",
+            "confirm": "Approve this follow-up for dispatch? The poller starts a feature run for it on its next pass.",
+            "action": {
+              "path": "/app/api/actions/followups/dispatch",
+              "body": {
+                "prKey": "{{row.pr_key}}",
+                "issueRef": "{{row.issue_ref}}"
+              }
+            }
+          }
+        ],
+        "detail": {
+          "fields": [
+            {
+              "field": "reason",
+              "label": "Reason"
+            },
+            {
+              "field": "parent_ref",
+              "label": "Parent"
+            },
+            {
+              "field": "epic_key",
+              "label": "Epic"
+            },
+            {
+              "field": "base_branch",
+              "label": "Base branch"
+            },
+            {
+              "field": "dispatch_error",
+              "label": "Last dispatch error"
+            },
+            {
+              "field": "dispatched_at",
+              "label": "Dispatched"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

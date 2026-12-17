@@ -351,6 +351,10 @@
       "handler": "workers/friction-file/worker.ts"
     },
     {
+      "taskType": "pr.followups-apply",
+      "handler": "workers/followups-apply/worker.ts"
+    },
+    {
       "taskType": "pr.start-feature-mcp",
       "handler": "workers/start-feature-mcp/worker.ts"
     },

@@ -1,0 +1,25 @@
+// pr.followups-apply — records the operator's Dispatch / Hold / Close decisions from the follow-up review
+// task (issue #1259, resources/processes/followup-review.bpmn) onto the `followups` rows. Deterministic and
+// idempotent (only `review` rows move); the `pollFollowUps` pass then dispatches/closes them through the
+// ONE shared dispatch loop.
+import type { AppJobHandler } from "@nanobpm/urban";
+import { recordReviewDecisions } from "../../app/followUps.ts";
+
+interface Out extends Record<string, unknown> {
+  approvedCount: number;
+  heldCount: number;
+  closeCount: number;
+}
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) => {
+  const v = job.variables;
+  const prKey = str(v.followupPrKey);
+  if (prKey === "") throw new Error("pr.followups-apply: blank followupPrKey");
+  const counts = recordReviewDecisions(app.data, prKey, { dispatch: str(v.dispatch), hold: str(v.hold), close: str(v.close) });
+  app.log.info("follow-up decisions recorded", { prKey, ...counts });
+  return { approvedCount: counts.approved ?? 0, heldCount: counts.held ?? 0, closeCount: counts.close ?? 0 };
+};
+
+export default handler;

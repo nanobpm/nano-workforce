@@ -831,6 +831,21 @@ components:
         answer:
           type: string
           description: "Answer / guidance for the implementation agent Required when resolution == \"answer\"."
+    EscalationAnswerFollowupReview:
+      title: followup-review
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `followup-review` (issue #1259; see Escalation.formKey / expectedFields). Human-only. Comma-separated issue refs; a ref named nowhere is held."
+      properties:
+        dispatch:
+          type: string
+          description: "Dispatch"
+        hold:
+          type: string
+          description: "Hold"
+        close:
+          type: string
+          description: "Close"
     EscalationAnswerFrictionSummary:
       title: friction-summary
       type: object
@@ -3195,6 +3210,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -3234,6 +3253,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -4279,6 +4302,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerEmptyPlanEscalation"
             - $ref: "#/components/schemas/EscalationAnswerFeatureBlocked"
             - $ref: "#/components/schemas/EscalationAnswerFeatureEscalation"
+            - $ref: "#/components/schemas/EscalationAnswerFollowupReview"
             - $ref: "#/components/schemas/EscalationAnswerFrictionSummary"
             - $ref: "#/components/schemas/EscalationAnswerIssueLabellingReview"
             - $ref: "#/components/schemas/EscalationAnswerMergeApproval"
@@ -5393,6 +5417,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -5492,6 +5520,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -7463,6 +7495,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -7501,6 +7540,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -9488,6 +9534,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -9666,6 +9719,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -9990,6 +10050,15 @@ paths:
                             - abandon
                         answer:
                           type: string
+                    - title: followup-review
+                      type: object
+                      properties:
+                        dispatch:
+                          type: string
+                        hold:
+                          type: string
+                        close:
+                          type: string
                     - title: friction-summary
                       type: object
                       properties: {}
@@ -10260,6 +10329,61 @@ paths:
                 $ref: "#/components/schemas/MessageResult"
         "409":
           description: The pull request is not terminal, so it cannot be dismissed yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+  /actions/followups/dispatch:
+    post:
+      operationId: dispatchFollowUp
+      x-cli:
+        command: [followups, dispatch]
+        audience: operator
+      # x-mcp exclusion (ADR 0067 §2): operator-only door — the Follow-ups page's Dispatch row action.
+      x-mcp:
+        exclude: true
+      summary: "Approve one harvested follow-up for dispatch (issue #1259). Moves a `review`, `held`,
+        `listed` or `skipped` follow-up row to `approved`; the poller's replay-safe dispatch loop then
+        starts it (a live run, closed issue or prior dispatch is still never restarted). Rejects (409)
+        a row that is already approved, dispatched or closed."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [prKey, issueRef]
+              properties:
+                prKey:
+                  type: string
+                  minLength: 1
+                  description: The merged PR the follow-up was harvested from (followups.pr_key).
+                issueRef:
+                  type: string
+                  minLength: 1
+                  description: The follow-up issue (followups.issue_ref, owner/repo#N).
+      responses:
+        "200":
+          description: The follow-up was approved for dispatch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "400":
+          description: prKey or issueRef was missing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "404":
+          description: No follow-up matches prKey + issueRef.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "409":
+          description: The follow-up is not awaiting a decision.
           content:
             application/json:
               schema:

@@ -23,7 +23,7 @@ import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFor
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
+import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -59,6 +59,8 @@ import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
+import { defaultFollowUpGithub } from "./followUpGithub.ts";
+import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys, pollFollowUps } from "./followUps.ts";
 import {
   FRICTION_PROCESS_ID,
   FRICTION_SUMMARY_ELEMENT,
@@ -7728,6 +7730,8 @@ export async function pollUserTasks(
     frictionSummary?: string | null;
     /** An issue-triage run's before-video review context (issue #1157). */
     triageReview?: string | null;
+    /** A merged PR's follow-up review question (issue #1259). */
+    followUpQuestion?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
   for (const run of await featureRuns(data).all()) {
@@ -7773,6 +7777,13 @@ export async function pollUserTasks(
     }
   }
 
+  // A merged PR's follow-up review (issue #1259) parks on its own `followup-review` instance; its subject
+  // is the merged PR and its "Decision context" lists the deferred follow-ups.
+  for (const r of await followUpReviewSubjects(data)) {
+    const pr = parsePr(r.prKey);
+    subjectByInstance.set(r.processKey, { type: "pr", key: r.prKey, title: `Follow-ups of ${r.prKey}`, url: pr ? `https://github.com/${pr.repo}/pull/${pr.number}` : null, followUpQuestion: r.question });
+  }
+
   // Per-element subject type for an ORPHANED task (no subject row) — the kind implies its aggregate even
   // when tracking is lost, so the fallback row still buckets correctly on the page.
   const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage">> = {
@@ -7792,6 +7803,7 @@ export async function pollUserTasks(
     // The batched issue-labelling review (issue #896) has no subject row: its subject is the triage
     // instance itself (`subjectKey` falls back to the process instance key).
     [ISSUE_LABELLING_REVIEW_ELEMENT]: "triage",
+    [FOLLOWUP_REVIEW_ELEMENT]: "pr",
   };
 
   // PR subject recovery for an instance NO row tracks (issue #940): a PR's `process_key` names only ONE
@@ -7909,6 +7921,9 @@ export async function pollUserTasks(
         break;
       case TRIAGE_REVIEW_ELEMENT:
         question = subj?.triageReview ?? null;
+        break;
+      case FOLLOWUP_REVIEW_ELEMENT:
+        question = subj?.followUpQuestion ?? null;
         break;
       case CONFORMANCE_ESCALATION_ELEMENT:
         question = conformanceEscalationQuestion(subj ? { summary: subj.conformanceSummary } : undefined);
@@ -8116,6 +8131,8 @@ export async function pollUserTasks(
     // An issue-labelling instance parked on its batched review task (issue #896) is tracked only by its
     // `escalated` ledger rows.
     for (const row of await issueLabellingDecisions(data).find({ status: "escalated" })) await scanInstance(row.process_key);
+    // A merged PR's follow-up review (issue #1259) until its decisions are recorded.
+    for (const key of await openFollowUpReviewKeys(data)) await scanInstance(key);
   }
 
   const desired = [...desiredByKey.values()];
@@ -8563,7 +8580,7 @@ export async function adoptUnmanagedPr(
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
     const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge, null, null, null, null, false, !automatic);
-    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
+    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFreshRunPolicies(data, parsed.prKey);
     return r;
   });
   // Only drop the row once a loop actually owns the PR — never on a no-op submit.
@@ -8616,6 +8633,34 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
     );
   } catch (err) {
     console.error(`[poller] auto-accept follow-ups: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #1259: harvest merged PRs' follow-ups → ONE review task per PR (or auto-dispatch), then
+  // dispatch/close the decided ones through the SAME dispatch loop and starter as auto-accept.
+  try {
+    const isMerged = async (prKey: string) => {
+      const pr = parsePr(prKey);
+      return pr !== null && (await fetchPrState(pr.repo, pr.number, token))?.merged === true;
+    };
+    await pollFollowUps(data, {
+      github: defaultFollowUpGithub(token, isMerged),
+      engine,
+      // Fail closed on an unreadable descriptor: the harvest retries next pass instead of recording `task`.
+      repoPolicy: async (repo) => {
+        const protocol = await loadMergeProtocolChecked(repo, token);
+        if (protocol === null) throw new Error(`merge protocol unreadable for ${repo}`);
+        return protocol.followUps ?? null;
+      },
+      planDelivery: (plan) => derivePlanDelivery(data, plan),
+      dispatch: defaultFollowUpStarter(
+        data,
+        engine,
+        (repo, base) => admitPlan(data, repo, base, token, { confirmDefaultBase: true, allowSharedBase: true }),
+        isMerged,
+        (issue) => issueDependencyReadiness(issue, token),
+      ),
+    });
+  } catch (err) {
+    console.error(`[poller] follow-ups: ${err instanceof Error ? err.message : String(err)}`);
   }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);

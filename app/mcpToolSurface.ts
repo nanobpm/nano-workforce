@@ -207,6 +207,10 @@ export const MCP_TOOL_COUNT_BUDGET = 68;
  *
  * RAISE PROVENANCE — 101_000 → 102_000 (issue 1262): the read-only `getCapacitySummary` door (see
  * MCP_TOOL_COUNT_BUDGET). Measured 101,470 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 102_000 → 103_000 (issue 1259): the `dispatchFollowUp` operation for
+ * harvested agent-filed follow-ups. Measured 102,409 bytes serialized. Deliberate, documented
+ * growth of a new operator surface.
  */
 /*
  * RAISE PROVENANCE — 102_000 → 102_800 (issue 1345): the read-only `getGithubUsage` door (see

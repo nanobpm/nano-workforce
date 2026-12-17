@@ -17,6 +17,7 @@ import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
+import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
 import { getRunAgentSla } from "../app/runAgentSla.ts";
 import { assertAdoptableHead, clampRounds, defaultAdoptHeadReader, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
@@ -78,6 +79,13 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
   // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
   const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  // Per-run merged-PR follow-up policy (issue #1259): task | dispatch | off; omitted = repo default.
+  const rawFollowUps = Reflect.get(body, "followUps");
+  const followUps = parseFollowUpPolicy(rawFollowUps);
+  if (rawFollowUps !== undefined && rawFollowUps !== null && followUps === undefined) {
+    app.log.warn("start-convergence rejected: invalid followUps");
+    return { status: 400, body: { error: "followUps must be one of task, dispatch, off" } };
+  }
   if ("error" in autoAccept) {
     app.log.warn("start-convergence rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
@@ -101,10 +109,13 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
     if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
+    // Follow-up override: written only after validation, inside serialized admission (issue #1259 review).
+    if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
     const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
     // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
     if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);
+    if (followUps === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(app.data, parsed.prKey);
     return r;
   });
   app.log.info("convergence loop started", {
