@@ -2593,6 +2593,89 @@ export function isFreshReview(
 
 const readCurrentHead = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
+/** The newest review satisfying {@link isFreshReview} — the ONE selector the poller and the
+ * review-wait timeout reconcile (#791) share, so both agree on what "a fresh review" is. */
+export function selectFreshReview<R extends { id: number; submitted_at?: string | null }>(
+  reviews: readonly R[],
+  lastReviewId: number,
+  notBefore: string | null = null,
+): R | undefined {
+  return reviews
+    .filter((rv) => isFreshReview(rv, lastReviewId, notBefore))
+    .sort((a, b) => a.id - b.id)
+    .pop();
+}
+
+/** GitHub reads {@link reconcileReviewTimeout} needs — injectable so tests never touch the network. */
+export interface ReviewTimeoutReads {
+  fetchReviews(repo: string, number: number): Promise<readonly { id: number; state?: string; submitted_at?: string | null; commit_id?: string | null }[] | null>;
+  readHead(repo: string, number: number): Promise<string | null>;
+  /** Is a Copilot review demonstrably in flight (pending reviewer, or started but not submitted)? */
+  reviewPending(repo: string, number: number): Promise<boolean | null>;
+}
+
+export interface ReviewTimeoutVerdict {
+  /** A fresh, head-current review is on the PR (now consumed) — re-enter the review round. */
+  reviewFound: boolean;
+  /** No fresh review, but Copilot is still reviewing — extend the wait rather than escalate. */
+  reviewPending: boolean;
+  detail: string;
+}
+
+/** Default reads for {@link reconcileReviewTimeout}, bound to the same transports the poller uses. */
+export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
+  return {
+    fetchReviews: (repo, number) => fetchPrReviews(repo, number, token),
+    readHead: (repo, number) => readCurrentHead(repo, number, token),
+    reviewPending: async (repo, number) => {
+      const [pending, inFlight] = await Promise.all([
+        hasPendingCopilotReviewer(repo, number, token).catch(() => null),
+        isCopilotReviewInFlight(repo, number, token).catch(() => null),
+      ]);
+      return pending === true || inFlight === true;
+    },
+  };
+}
+
+/** Issue #791: reconcile GitHub review state BEFORE the review-wait timeout escalates to a human.
+ *
+ * The timer arm of the `gw-review-wait` race can win by seconds against a review that already landed
+ * but that the poller has not yet correlated. This synchronous read applies the poller's exact
+ * freshness ({@link selectFreshReview}) and head-currency ({@link isReviewStale}) rules; when a
+ * consumable review is present it is consumed exactly as `pollReviews` would (bump `last_review_id`,
+ * flip to `converging`) and the loop re-enters the review round. A row the poller already flipped to
+ * `converging` means the poller consumed a review whose message lost the race — also found. Any read
+ * failure fails toward escalation (the timeout stays the liveness backstop). */
+export async function reconcileReviewTimeout(
+  data: DataLayer,
+  prKey: string,
+  reads: ReviewTimeoutReads,
+): Promise<ReviewTimeoutVerdict> {
+  const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
+  const pr = await prs(data).get(prKey);
+  if (!pr) return none("no PR row");
+  if (pr.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review already consumed by the poller" };
+  if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
+  const { repo, number } = pr;
+  try {
+    const reviews = await reads.fetchReviews(repo, number);
+    if (reviews === null) return none("reviews unreadable");
+    const assessment = ownedAssessmentWait(readCloserLook(data, prKey), pr.process_key);
+    const fresh = selectFreshReview(reviews, pr.last_review_id ?? 0, assessment !== null ? (pr.waiting_since ?? null) : null);
+    if (fresh) {
+      const head = await reads.readHead(repo, number).catch(() => null);
+      if (!isReviewStale(fresh.commit_id, head)) {
+        await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
+        return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
+      }
+    }
+    const pending = await reads.reviewPending(repo, number).catch(() => null);
+    return none(pending === true ? "Copilot review in flight" : "no fresh review", pending === true);
+  } catch (err) {
+    return none(`reconcile read failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 export async function pollReviews(data: DataLayer, engine: EngineClient, token: string) {
   const waiting = await prs(data).find({ status: "waiting_review" });
   for (const pr of waiting) {
@@ -2634,15 +2717,12 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       }
       const reviews = await fetchPrReviews(repo, number, token);
       if (reviews === null) return; // no usable transport (no gh, no token) → idle
-      const fresh = reviews
-        // Freshness is `id > last_review_id` ONLY (issue #920) — NOT `submitted_at >= waiting_since`.
-        // `waiting_since` is stamped at park time (after the round), so a review that landed DURING
-        // the round, or one already on the head before the loop started, was permanently excluded and
-        // the wait could only end via the timeout escalation. `last_review_id` already prevents
-        // double-consumption and `isReviewStale` (#799) below rejects reviews of a superseded head.
-        .filter((rv) => isFreshReview(rv, lastId, assessment !== null ? (pr.waiting_since ?? null) : null))
-        .sort((a, b) => a.id - b.id)
-        .pop();
+      // Freshness is `id > last_review_id` ONLY (issue #920) — NOT `submitted_at >= waiting_since`.
+      // `waiting_since` is stamped at park time (after the round), so a review that landed DURING
+      // the round, or one already on the head before the loop started, was permanently excluded and
+      // the wait could only end via the timeout escalation. `last_review_id` already prevents
+      // double-consumption and `isReviewStale` (#799) below rejects reviews of a superseded head.
+      const fresh = selectFreshReview(reviews, lastId, assessment !== null ? (pr.waiting_since ?? null) : null);
       if (!fresh) {
         if (assessment !== null) continue; // awaiting a human assessment — don't nudge Copilot
         // No fresh review yet. Copilot won't re-review a round with no new commit and dismisses

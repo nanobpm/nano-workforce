@@ -1,0 +1,170 @@
+// Issue #791: the review-wait timeout must reconcile GitHub review state BEFORE escalating.
+//
+// Red-first reproduction: a review that landed just before the `reviewWaitTimeout` timer fired — but
+// before the poller's next pass correlated it — used to take the timeout arm straight to a human
+// escalation. Now the timer arm runs `pr.review-timeout-reconcile`; a present review re-enters the
+// round, an in-flight review re-arms the wait (bounded), and only a genuine no-review escalates.
+import { after, test } from "node:test";
+import { readFileSync } from "node:fs";
+import { assert, assertEquals } from "#test-assert";
+import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "./reviewWait.ts";
+import { reconcileReviewTimeout, type ReviewTimeoutReads, selectFreshReview } from "./service.ts";
+import { makeHandler } from "../workers/review-timeout-reconcile/worker.ts";
+
+const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
+type Output = Record<string, unknown>;
+
+const RESPONSES: Record<string, Output> = {
+  "senior:pr-review": { status: "addressed", summary: "fixed things" },
+  "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "" },
+  "pr.capture-head": { roundEntryHead: "sha-entry" },
+  "pr.liveness-check": { prGone: "" },
+  "pr.persist-round": {},
+  "pr.progress-check": { progressed: true, huskRetries: 0, huskRetry: false, ciRed: false, prGone: "" },
+  "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false },
+  "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.finalize": {},
+  "pr.persist-escalation": { escalated: true },
+  "pr.answer-escalation": {},
+};
+
+const VARS: Record<string, unknown> = {
+  prKey: "o/r#1", repo: "o/r", prNumber: 1, prUrl: "https://example.test/pr/1",
+  round: 1, maxRounds: 20, reviewWaitTimeout: "PT30M", ackRetryRound: 0, ackRetryMax: 2,
+  advPass: 0, advMax: 0, abandonBrief: null, status: null, question: null, summary: null, answer: null,
+  scopePending: false, scopeAnswer: null, convergeBlocked: null, convergeBlockReason: null,
+  convergeAckOnly: null, reviewStale: null, assessmentPending: null, roundEntryHead: null,
+  huskRetries: 0, progressed: true, escalated: null, humanApproval: false,
+};
+
+const engines: WasmEngineClient[] = [];
+after(async () => {
+  await Promise.all(engines.map((e) => e.close()));
+});
+
+async function boot(reconcile: (n: number) => Output) {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "convergence-loop.bpmn", content: MODEL, contentType: "text/xml" }]);
+  const calls: Record<string, number> = {};
+  const all: Record<string, Output> = { ...RESPONSES };
+  for (const jobType of [...Object.keys(all), "pr.review-timeout-reconcile"]) {
+    calls[jobType] = 0;
+    await engine.registerWorker(jobType, () => {
+      calls[jobType]++;
+      if (jobType === "pr.review-timeout-reconcile") return reconcile(calls[jobType]);
+      return all[jobType];
+    });
+  }
+  await engine.createInstance({ processDefinitionId: "convergence-loop", awaitCompletion: false, variables: VARS });
+  return { engine, calls };
+}
+
+const FOUND = { reviewFound: true, reviewExtend: false, reviewWaitExtensions: 0, reviewReconcileDetail: "review 9" };
+const NONE = { reviewFound: false, reviewExtend: false, reviewWaitExtensions: 0, reviewReconcileDetail: "no fresh review" };
+const EXTEND = { reviewFound: false, reviewExtend: true, reviewWaitExtensions: 1, reviewReconcileDetail: "in flight" };
+
+test("#791: a review present at the timeout re-enters the round — no human escalation", async () => {
+  const { engine, calls } = await boot(() => FOUND);
+  assertEquals(calls["senior:pr-review"], 1, "first round ran and parked on the review wait");
+  await engine.advanceTime(31 * 60_000);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(calls["pr.review-timeout-reconcile"], 1, "the timer arm reconciles first");
+  assertEquals(calls["pr.persist-escalation"], 0, "a present review must NOT page a human");
+  assertEquals(calls["senior:pr-review"], 2, "the loop consumed the review in a new round");
+});
+
+test("#791: no review at the timeout still escalates (the liveness backstop is kept)", async () => {
+  const { engine, calls } = await boot(() => NONE);
+  await engine.advanceTime(31 * 60_000);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(calls["pr.persist-escalation"], 1, "a genuinely stalled review escalates");
+  assertEquals(calls["senior:pr-review"], 1);
+});
+
+test("#791: an in-flight review re-arms the wait instead of escalating", async () => {
+  const { engine, calls } = await boot((n) => (n === 1 ? EXTEND : NONE));
+  await engine.advanceTime(31 * 60_000);
+  assertEquals(calls["pr.review-timeout-reconcile"], 1);
+  assertEquals(calls["pr.persist-escalation"], 0, "an in-flight review is not pre-empted");
+  await engine.advanceTime(31 * 60_000);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(calls["pr.review-timeout-reconcile"], 2, "the re-armed timer reconciles again");
+  assertEquals(calls["pr.persist-escalation"], 1);
+});
+
+// ── reconcile logic ─────────────────────────────────────────────────────────────────────────────
+function memData(row: Record<string, unknown> | null) {
+  const rows = row ? [row] : [];
+  const tbl = {
+    get: (k: string) => Promise.resolve(rows.find((r) => r.pr_key === k) ?? null),
+    update: (k: string, patch: Record<string, unknown>) => {
+      const r = rows.find((x) => x.pr_key === k);
+      if (r) Object.assign(r, patch);
+      return Promise.resolve(r);
+    },
+  };
+  const data = { table: () => tbl, db: { get: () => undefined, all: () => [], run: () => undefined } };
+  return { data: data as never, rows };
+}
+
+const waiting = () => ({ pr_key: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", last_review_id: 5, waiting_since: "2026-09-13T21:23:40Z", process_key: null });
+
+function reads(over: Partial<ReviewTimeoutReads> = {}): ReviewTimeoutReads {
+  return {
+    fetchReviews: async () => [],
+    readHead: async () => "head",
+    reviewPending: async () => false,
+    ...over,
+  };
+}
+
+test("#791 reconcile: a fresh head-current review landing seconds before the timer is found and consumed", async () => {
+  const { data, rows } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [{ id: 9, state: "COMMENTED", submitted_at: "2026-09-13T21:43:00Z", commit_id: "head" }],
+  }));
+  assertEquals(v.reviewFound, true);
+  assertEquals(rows[0].last_review_id, 9, "consumed exactly as the poller would");
+  assertEquals(rows[0].status, "converging");
+});
+
+test("#791 reconcile: an already-consumed or stale review is not found; pending is reported", async () => {
+  const { data, rows } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => [{ id: 5, state: "COMMENTED", submitted_at: "x", commit_id: "head" }, { id: 6, state: "COMMENTED", submitted_at: "x", commit_id: "old" }],
+    reviewPending: async () => true,
+  }));
+  assertEquals(v, { reviewFound: false, reviewPending: true, detail: "Copilot review in flight" });
+  assertEquals(rows[0].last_review_id, 5, "nothing consumed");
+});
+
+test("#791 reconcile: a row the poller already flipped to converging counts as found", async () => {
+  const { data } = memData({ ...waiting(), status: "converging" });
+  assertEquals((await reconcileReviewTimeout(data, "o/r#1", reads())).reviewFound, true);
+});
+
+test("#791 reconcile: read failures fail toward escalation", async () => {
+  const { data } = memData(waiting());
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({ fetchReviews: async () => { throw new Error("502"); } }));
+  assertEquals(v.reviewFound, false);
+  assertEquals(v.reviewPending, false);
+});
+
+test("#791: selectFreshReview picks the newest unconsumed submitted review", () => {
+  assertEquals(selectFreshReview([{ id: 7, submitted_at: "a" }, { id: 8, submitted_at: null }, { id: 6, submitted_at: "a" }], 5)?.id, 7);
+});
+
+test("#791: extensions are bounded", () => {
+  assertEquals(reviewTimeoutExtension(true, 0), { reviewExtend: true, reviewWaitExtensions: 1 });
+  assertEquals(reviewTimeoutExtension(true, REVIEW_WAIT_MAX_EXTENSIONS).reviewExtend, false);
+  assertEquals(reviewTimeoutExtension(false, 0), { reviewExtend: false, reviewWaitExtensions: 0 });
+});
+
+test("#791 worker: maps the verdict to the gateway outputs", async () => {
+  const { data } = memData(waiting());
+  const handler = makeHandler({ reads: () => reads({ reviewPending: async () => true }) });
+  const out = await handler({ variables: { prKey: "o/r#1", reviewWaitExtensions: 0 } } as never, { data, log: { info: () => {} } } as never);
+  assert(out.reviewFound === false && out.reviewExtend === true && out.reviewWaitExtensions === 1, JSON.stringify(out));
+});
