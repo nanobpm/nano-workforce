@@ -204,6 +204,9 @@ export interface ProbeExec {
 // ── Poll-policy defaults ──────────────────────────────────────────────────────────────────────
 /** Default interval between poll attempts (ms) when the descriptor omits `poll.everyMs`. */
 export const DEFAULT_EVERY_MS = 15_000;
+/** The default probe poll cadence as the ISO-8601 duration the delivery-graph compiler/runner seeds when a
+ * wait node declares none (issue #1080) — the ONE derivation of the default cadence string. */
+export const DEFAULT_PROBE_POLL_EVERY: string = msToIsoDuration(DEFAULT_EVERY_MS);
 /** Default bounded budget (ms) when the descriptor omits `poll.timeoutMs` (30 minutes). */
 export const DEFAULT_TIMEOUT_MS = 1_800_000;
 /** Default backoff shape when the descriptor omits `poll.backoff`. */

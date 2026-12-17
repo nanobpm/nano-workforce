@@ -90,6 +90,7 @@ test("nodeInputs seeds the exact per-kind fields each node's subProcess ioMappin
   assertEquals(wait?.gateKey, "run-7:n3");
   assertEquals(wait?.probeTimeout, "PT20M");
   assertEquals(wait?.probePollEvery, "PT15S");
+  assertEquals(wait?.probePollEveryDefaulted, true); // no dispatch/per-node cadence: seed records the default (#1080)
   assert(wait?.probe && typeof wait.probe === "object", "the wait node carries its ReadinessProbe descriptor");
 
   const human = byField((v) => "escalationSlaTimeout" in v);
@@ -491,6 +492,7 @@ test("an invalid per-node poll.timeoutMs/everyMs falls back to the run-level ctx
   const wait = Object.values(p.nodeInputs).find((v) => "gateKey" in v) as { probeTimeout: string; probePollEvery: string } | undefined;
   assertEquals(wait?.probeTimeout, "PT20M"); // run-level override, NOT the built-in PT30M default
   assertEquals(wait?.probePollEvery, "PT42S"); // run-level cadence, NOT DEFAULT_EVERY_MS
+  assertEquals((wait as { probePollEveryDefaulted?: boolean } | undefined)?.probePollEveryDefaulted, false);
 });
 
 test("a malformed graph returns the S1 compile errors and prepares nothing", async () => {
