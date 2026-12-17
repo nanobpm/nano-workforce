@@ -2227,6 +2227,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,
       agentSla: { timeout: successorVars.agentSlaTimeout, source: successorVars.agentSlaSource },
+      implementAgentSla: null,
     });
     assertEquals(successorVars.customInstructions, "steer me", "the fresh convergence instance is re-seeded with the steering");
     assert(successorVars !== firstVars, "a successor instance was actually created (not the first submission's captured variables)");

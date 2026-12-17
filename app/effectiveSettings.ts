@@ -37,7 +37,15 @@ export interface EffectiveSettings {
   /** The run's agent SLA (issue #1160) and where it came from (`explicit` | `label:<name>` | `default`).
    * `null` when the run kind does not seed one. */
   agentSla: { timeout: string; source: string } | null;
+  /** The implement (`senior:feature`) job's own SLA (issue #1336), seeded as `implementAgentSlaTimeout`
+   * beside the global `agentSla` (which still bounds convergence/merge). `null` when not seeded. */
+  implementAgentSla: { timeout: string; source: string } | null;
 }
+
+const slaOf = (timeout: unknown, source: unknown): { timeout: string; source: string } | null =>
+  typeof timeout === "string" && timeout !== ""
+    ? { timeout, source: typeof source === "string" ? source : "default" }
+    : null;
 
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
@@ -79,12 +87,8 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     autoResolveEscalations: seeded.autoResolveEscalations === true,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
-    agentSla: typeof seeded.agentSlaTimeout === "string" && seeded.agentSlaTimeout !== ""
-      ? {
-          timeout: seeded.agentSlaTimeout,
-          source: typeof seeded.agentSlaSource === "string" ? seeded.agentSlaSource : "default",
-        }
-      : null,
+    agentSla: slaOf(seeded.agentSlaTimeout, seeded.agentSlaSource),
+    implementAgentSla: slaOf(seeded.implementAgentSlaTimeout, seeded.implementAgentSlaSource),
   };
 }
 

@@ -17,7 +17,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
-import { resolveAgentSla } from "./agentSla.ts";
+import { agentSlaForJobType, resolveAgentSla } from "./agentSla.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
@@ -541,6 +541,7 @@ export async function startFeature(
     explicit: agentSlaOverride,
     labels: agentSlaOverride ? [] : await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
   });
+  const implementSla = agentSlaForJobType(agentSla, "senior:feature");
   const ts = now();
   // Human-readable identity for the feature grids (issue #248): fetch the issue title best-effort
   // and coalesce to the `owner/repo#N` key so `feature_runs.title` is ALWAYS non-blank (see the
@@ -680,6 +681,11 @@ export async function startFeature(
     // is persisted on `run_agent_sla` (shown on the feature page, named in the SLA escalation).
     agentSlaTimeout: agentSla.timeout,
     agentSlaSource: agentSla.source,
+    // Issue #1336: the implement job (`senior:feature`) gets its own per-type budget (default PT3H)
+    // unless the run's budget is explicit or label-driven. feature.bpmn maps it into the
+    // implement-cell's `agentSlaTimeout`; every other boundary keeps reading `agentSlaTimeout`.
+    implementAgentSlaTimeout: implementSla.timeout,
+    implementAgentSlaSource: implementSla.source,
     // Base branch (ADR 0003): the branch the agent branches off and opens its PR against. The
     // brief rides `appendPrompt` in the implement task, exactly like the epic implementer.
     baseBranch: base,
@@ -722,7 +728,7 @@ export async function startFeature(
     // that would degrade the agent to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
-  await recordRunAgentSla(data, parsed.planKey, agentSla);
+  await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded });
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {

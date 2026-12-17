@@ -16,6 +16,8 @@ test("deriveEffectiveSettings: reads every setting from the seeded variables", (
     baseBranch: "epic/x",
     agentSlaTimeout: "PT4H",
     agentSlaSource: "label:size:large",
+    implementAgentSlaTimeout: "PT3H",
+    implementAgentSlaSource: "type:senior:feature",
   });
   assertEquals(eff, {
     converge: true,
@@ -27,6 +29,7 @@ test("deriveEffectiveSettings: reads every setting from the seeded variables", (
     customInstructions: { present: true, length: 8 },
     baseBranch: "epic/x",
     agentSla: { timeout: "PT4H", source: "label:size:large" },
+    implementAgentSla: { timeout: "PT3H", source: "type:senior:feature" },
   });
 });
 
@@ -41,6 +44,7 @@ test("deriveEffectiveSettings: an unseeded setting is null, never a guessed defa
     customInstructions: { present: false, length: 0 },
     baseBranch: null,
     agentSla: null,
+    implementAgentSla: null,
   });
 });
 
