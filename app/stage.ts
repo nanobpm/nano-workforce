@@ -14,7 +14,7 @@
 // anywhere (not in SQL, not in the page, not in each poller/worker): every reader flows through the
 // VIEW or these adapters, both sourced from the one declaration.
 
-import { EFFECTIVE_STATUS_COLUMN, type FeatureReadModelDerivedColumn, featureReadModel, STAGE_DONE_STATUSES, USER_TASKS_PROJECTION } from "./featureReadModel.ts";
+import { EFFECTIVE_STATUS_COLUMN, FEATURE_CANCELLATION_LOOKUP, type FeatureReadModelDerivedColumn, featureReadModel, STAGE_DONE_STATUSES, USER_TASKS_PROJECTION } from "./featureReadModel.ts";
 
 // Re-exported for back-compat with existing importers (operations/acknowledgeDone.ts). Its canonical
 // home is now app/featureReadModel.ts, where it feeds the terminal tier of the derived columns.
@@ -79,8 +79,11 @@ function openTaskRows(run: StageInput): Array<Record<string, unknown>> {
  * compiled-function boundary is crossed: `fnFor(column)` returns `unknown` (a derivation can compile to
  * any DSL value), while the caller statically knows the declared `lit(...)` shape of each column. */
 function evalDerived<T>(column: FeatureReadModelDerivedColumn, baseRow: Record<string, unknown>, projections?: Record<string, Array<Record<string, unknown>>>): T {
+  // `deriveStage` callers carry no operator-cancel provenance: resolve the cancellation lookup as a
+  // LEFT-JOIN miss (no committed cancel), the same NULL-filled row the VIEW sees for such a run.
+  const lookups = featureReadModel.resolveLookups(baseRow, { [FEATURE_CANCELLATION_LOOKUP]: [] });
   // biome-ignore lint/plugin: runtime/framework contract boundary — `fnFor` returns `unknown`; each derived column yields one of its declared DSL `lit(...)` values, whose type the caller knows.
-  return featureReadModel.fnFor(column)(baseRow, projections) as T;
+  return featureReadModel.fnFor(column)(baseRow, projections, lookups) as T;
 }
 
 /** Derive the canonical pipeline stage, its render state, its not-in-path set, and its attention badge
