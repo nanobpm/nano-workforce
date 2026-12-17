@@ -129,9 +129,23 @@ export function accountStall(a: {
   };
 }
 
+/** The probe's policy read. An unreadable policy (`null`) stays `null` — it is NOT completed onto
+ * the default protocol with GitHub's required checks, because the probe uses `null` to mean "the
+ * policy read failed" and keeps the pending-check deadline instead of restarting it (PR #1396). */
+export async function readStallProtocol(
+  repo: string,
+  token: string,
+  load: (repo: string, token: string) => Promise<MergeProtocol | null> = loadMergeProtocolChecked,
+  fetchRequired?: (repo: string, token: string) => Promise<string[]>,
+): Promise<MergeProtocol | null> {
+  const protocol = await load(repo, token);
+  if (protocol === null) return null;
+  return withGithubRequiredChecks(protocol, repo, token, fetchRequired);
+}
+
 const realDeps: StallProbeDeps = {
   readState: (repo, prNumber, token) => fetchPrState(repo, prNumber, token, { withReviewThreads: true }),
-  readProtocol: async (repo, token) => withGithubRequiredChecks(await loadMergeProtocolChecked(repo, token), repo, token),
+  readProtocol: (repo, token) => readStallProtocol(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
 };

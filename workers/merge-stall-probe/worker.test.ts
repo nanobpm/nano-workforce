@@ -7,7 +7,7 @@ import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
-import { accountStall, makeHandler } from "./worker.ts";
+import { accountStall, makeHandler, readStallProtocol } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
@@ -211,4 +211,28 @@ test("loadMergeProtocolChecked: a failed refresh returns the last good policy, n
   const absent = await loadMergeProtocolChecked("o/absent", "", () => Promise.resolve(null));
   assertEquals(absent?.requiredChecks.length, 0);
   _clearMergeProtocolCache();
+});
+
+// PR #1396 review: a transient policy-read failure must not reset the pending-check budget. The
+// GitHub-required-checks completion used to turn an unreadable (null) protocol into the default one,
+// which hid the read failure from `accountStall` and restarted the pending clock.
+test("an unreadable policy between pending probes keeps the original pending deadline", async () => {
+  let fetched = false;
+  const read = (load: () => Promise<MergeProtocol | null>) =>
+    readStallProtocol("o/r", "", load, async () => {
+      fetched = true;
+      return ["rustfmt"];
+    });
+  assertEquals(await read(async () => null), null);
+  assertEquals(fetched, false);
+  const ok = await read(async () => DEFAULT_MERGE_PROTOCOL);
+  assertEquals(ok?.githubRequiredChecks, ["rustfmt"]);
+
+  const since = "2026-01-01T00:00:00.000Z";
+  const base = { rounds: 0, max: 3, prevHead: "h", head: "h", mergeState: "waiting", pendingNames: ["ci"], timeout: "PT30M" };
+  // first probe: pending, clock already started; then a failing policy read in between; then pending again.
+  const mid = accountStall({ ...base, prevPendingSince: since, pendingNames: [], unreadable: (await read(async () => null)) === null, nowMs: Date.parse(since) + 10 * 60_000 });
+  assertEquals(mid.checksPendingSince, since);
+  const after = accountStall({ ...base, prevPendingSince: mid.checksPendingSince, nowMs: Date.parse(since) + 31 * 60_000 });
+  assertEquals(after.pendingTimedOut, true);
 });
