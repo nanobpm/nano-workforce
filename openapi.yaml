@@ -1381,7 +1381,7 @@ components:
     CapacityTiles:
       type: object
       description: Every tile covers the SAME span, coveredFrom → to (issue 1343); the p90 wait is clamped to it.
-      required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, utilisationPct, waitP90S, deepestQueue, deepestQueueApprox, coveredFrom, coveredMinutes]
+      required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, utilisationPct, waitP90S, waitP90Approx, deepestQueue, deepestQueueApprox, coveredFrom, coveredMinutes]
       properties:
         pctTimeIdle: { type: [number, "null"], description: "Time with ANY fleet slot idle (secondary)." }
         pctTimeQueued: { type: [number, "null"] }
@@ -1389,6 +1389,7 @@ components:
         utilisationPct: { type: [number, "null"], description: Busy slot-minutes / total slot-minutes over the coverage. }
         waitP90S: { type: [integer, "null"], description: p90 queue wait of jobs activated within the coverage. }
         deepestQueue: { type: integer, description: Max total queued across job types at one sample instant. }
+        waitP90Approx: { type: boolean, description: "True when part of the span predates the 30-day activation ledger, so older hours contribute their hourly p90 (max), not exact waits." }
         deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
         coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
         coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }

@@ -351,3 +351,28 @@ test("#1343 acceptance: 16 busy slots and 50 queued → high utilisation and the
   assertEquals(day.tiles.pctTimeIdleWhileQueued, 0);
   assertEquals(day.tiles.coveredMinutes, 30);
 });
+
+test("#1343 hourly coverage starts at the first sample and stops at the last rolled hour; waits clamp to it", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(1, 1, 2, 1), iso(T0 + 30 * 60_000));
+  // Before sampling started, inside the first (partial) hour, and after the last rolled hour.
+  db.run("INSERT INTO agent_job_attempts VALUES ('pre','p','senior:feature',?,?,'w','x')", [iso(T0), iso(T0 + 10 * 60_000)]);
+  db.run("INSERT INTO agent_job_attempts VALUES ('in','p','senior:feature',?,?,'w','x')", [iso(T0 + 40 * 60_000), iso(T0 + 41 * 60_000)]);
+  db.run("INSERT INTO agent_job_attempts VALUES ('post','p','senior:feature',?,?,'w','x')", [iso(T0 + 2 * H), iso(T0 + 2 * H + 5 * 60_000 + 3_000)]);
+  rollupCapacity(db, T0 + 2 * H);
+  const week = capacitySummary(db, { since: "7d", nowMs: T0 + 2 * H + 15 * 60_000 });
+  assertEquals(week.tiles.coveredFrom, iso(T0 + 30 * 60_000));
+  assertEquals(week.tiles.coveredMinutes, 90);
+  assertEquals(week.tiles.waitP90S, 60);
+  assertEquals(week.tiles.waitP90Approx, false);
+});
+
+test("#1343 90d waits: hours older than the activation ledger keep their hourly p90, flagged approximate", () => {
+  const db = memDb();
+  seedHour(db);
+  rollupCapacity(db, T0 + H + 1);
+  db.run("DELETE FROM agent_job_attempts"); // pruned by the 30-day ledger retention
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 40 * 24 * H });
+  assertEquals(later.tiles.waitP90S, 660);
+  assertEquals(later.tiles.waitP90Approx, true);
+});

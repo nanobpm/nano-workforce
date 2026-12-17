@@ -78,7 +78,7 @@ export function renderCapacity(s) {
     tile("idle while queued", pct(t.pctTimeIdleWhileQueued), "highlight"),
     tile("utilisation", pct(t.utilisationPct), "highlight"),
     tile("time with queued work", pct(t.pctTimeQueued)),
-    tile("p90 queue wait", dur(t.waitP90S)),
+    tile(t.waitP90Approx ? "p90 queue wait (approx.)" : "p90 queue wait", dur(t.waitP90S)),
     tile(t.deepestQueueApprox ? "deepest queue (approx.)" : "deepest queue", `${t.deepestQueueApprox ? "≤ " : ""}${t.deepestQueue ?? 0}`),
     tile("time with any slot idle", pct(t.pctTimeIdle)),
   ].join("")}</div>${coverageNote(since, t)}`;
