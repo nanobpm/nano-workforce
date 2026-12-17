@@ -335,22 +335,40 @@ export function maxConcurrentQueued(
   fromMs: number,
   toMs: number,
 ): number {
-  const points = new Set<number>([fromMs]);
-  for (const s of series) for (const r of s) {
-    const t = Date.parse(r.sampled_at);
-    if (t > fromMs && t < toMs) points.add(t);
-  }
-  let max = 0;
-  for (const p of points) {
-    let total = 0;
-    for (const s of series) {
-      let v = 0;
-      for (const r of s) if (Date.parse(r.sampled_at) <= p) v = r.queued;
-      total += v;
+  // One sweep over time-ordered changes (timestamps parsed once): simultaneous changes are applied
+  // together before the total is measured, so the work is O(n log n), not O(points × samples).
+  const events = stepEvents(series, (r) => r.queued);
+  const cur = series.map(() => 0);
+  let total = 0;
+  let i = 0;
+  const apply = (limit: number) => {
+    while (i < events.length && events[i].t <= limit) {
+      const e = events[i++];
+      total += e.v - cur[e.s];
+      cur[e.s] = e.v;
     }
+  };
+  apply(fromMs);
+  let max = total;
+  while (i < events.length && events[i].t < toMs) {
+    apply(events[i].t);
     max = Math.max(max, total);
   }
   return max;
+}
+
+/** Per-series step changes, timestamps parsed once, sorted by time (stable within a series). */
+function stepEvents<R extends { sampled_at: string }>(
+  series: readonly (readonly R[])[],
+  value: (r: R) => number,
+): { t: number; s: number; v: number }[] {
+  const events: { t: number; s: number; v: number; k: number }[] = [];
+  let k = 0;
+  series.forEach((rows, s) => {
+    for (const r of rows) events.push({ t: Date.parse(r.sampled_at), s, v: value(r), k: k++ });
+  });
+  events.sort((a, b) => a.t - b.t || a.k - b.k);
+  return events;
 }
 
 /** Time segments in [from, to) during which the fleet (all hosts, optionally one) had an idle slot. */
@@ -372,17 +390,24 @@ export function fleetIdleSegments(db: SqliteDb, fromMs: number, toMs: number, ho
     return [...before, ...inside];
   });
   const points = new Set<number>([fromMs, toMs]);
-  for (const s of series) for (const r of s) points.add(Math.max(fromMs, Math.min(toMs, Date.parse(r.sampled_at))));
+  const events = stepEvents(series, (r) => r.idle_slots);
+  for (const e of events) points.add(Math.max(fromMs, Math.min(toMs, e.t)));
   const sorted = [...points].sort((a, b) => a - b);
-  const idleAt = (t: number) =>
-    series.some((s) => {
-      let v = 0;
-      for (const r of s) if (Date.parse(r.sampled_at) <= t) v = r.idle_slots;
-      return v > 0;
-    });
+  // Sweep: count of series currently idle, updated as changes at or before each point are applied.
+  const cur = series.map(() => 0);
+  let idleCount = 0;
+  let ei = 0;
+  const idleFlags = sorted.map((t) => {
+    while (ei < events.length && events[ei].t <= t) {
+      const e = events[ei++];
+      idleCount += (e.v > 0 ? 1 : 0) - (cur[e.s] > 0 ? 1 : 0);
+      cur[e.s] = e.v;
+    }
+    return idleCount > 0;
+  });
   const out: { from: number; to: number }[] = [];
   for (let i = 0; i + 1 < sorted.length; i++) {
-    if (!idleAt(sorted[i])) continue;
+    if (!idleFlags[i]) continue;
     const last = out[out.length - 1];
     if (last && last.to === sorted[i]) last.to = sorted[i + 1];
     else out.push({ from: sorted[i], to: sorted[i + 1] });

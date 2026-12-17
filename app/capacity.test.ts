@@ -11,6 +11,7 @@ import {
   pruneCapacity,
   deriveCapacityState,
   isAgentJobType,
+  maxConcurrentQueued,
   parseCapacityRange,
   recordCapacitySamples,
   rollupCapacity,
@@ -386,4 +387,16 @@ test("#1343 90d waits: the hour straddling the ledger cutoff keeps its hourly p9
   const later = capacitySummary(db, { since: "90d", nowMs: T0 + 30 * 24 * H + 15 * 60_000 });
   assertEquals(later.tiles.waitP90S, 660);
   assertEquals(later.tiles.waitP90Approx, true);
+});
+
+test("maxConcurrentQueued applies simultaneous changes together and scales to many samples", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  // Type A drops 5→0 at the same instant type B rises 0→5: the true peak stays 5, never 10 or 0-mid-step.
+  const a = [{ sampled_at: iso(0), queued: 5 }, { sampled_at: iso(1000), queued: 0 }];
+  const b = [{ sampled_at: iso(0), queued: 0 }, { sampled_at: iso(1000), queued: 5 }];
+  assertEquals(maxConcurrentQueued([a, b], 0, 2000), 5);
+  const many = Array.from({ length: 20_000 }, (_, i) => ({ sampled_at: iso(i * 1000), queued: i % 7 }));
+  const started = Date.now();
+  assertEquals(maxConcurrentQueued([many, many], 0, 20_000_000), 12);
+  assert(Date.now() - started < 2000, "peak sweep must be sub-quadratic");
 });
