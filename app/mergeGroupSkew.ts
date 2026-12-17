@@ -266,6 +266,10 @@ export function mergeGroupWaitReason(rows: readonly AuditRow[], head: string | n
 
 /** Ports for {@link recordMergeGroupEviction} (injected so the orchestration is unit-testable). */
 export interface EvictionPorts {
+  /** Serialisation key (one per PR): every classifier of this PR's evictions — the poller and the
+   *  landed probe — runs its audit read → insert critical section under it, so two concurrent passes
+   *  can never both classify one merge group from a pre-insert snapshot and double-count it. */
+  lockKey: string;
   /** The PR's `merges` audit rows. */
   readRows(): Promise<AuditRow[]>;
   /** The failing merge-group checks since `since` (null: unreadable / none found). */
@@ -280,7 +284,31 @@ export interface EvictionPorts {
 
 /** Classify and record ONE merge-queue eviction of a non-conflicting PR. Returns the decision, or
  *  null when no merge-group failure could be read (nothing recorded: the eviction re-arms as before). */
-export async function recordMergeGroupEviction(
+export function recordMergeGroupEviction(
+  ports: EvictionPorts,
+  st: { headRefOid: string | null; failingCheckNames: readonly string[] },
+  since: string | null,
+): Promise<{ decision: EvictionDecision; record: EvictionRecord } | null> {
+  return withEvictionLock(ports.lockKey, () => recordMergeGroupEvictionLocked(ports, st, since));
+}
+
+const evictionChains = new Map<string, Promise<unknown>>();
+/** In-process keyed serializer (the poller and the landed-probe worker share this one Node process). */
+function withEvictionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = evictionChains.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  evictionChains.set(key, tail);
+  void tail.then(() => {
+    if (evictionChains.get(key) === tail) evictionChains.delete(key);
+  });
+  return run;
+}
+
+async function recordMergeGroupEvictionLocked(
   ports: EvictionPorts,
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,

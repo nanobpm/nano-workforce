@@ -95,6 +95,7 @@ test("waitReason names the merge-group state", () => {
 test("recordMergeGroupEviction: two deterministic evictions of a green head record skew, which the merge pass then routes", async () => {
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
+    lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: `gh-readonly-queue/main/pr-1-g${rows.length}` }),
     prFiles: async () => ["db/migrations/175_foo.sql"],
@@ -116,6 +117,7 @@ test("recordMergeGroupEviction: two deterministic evictions of a green head reco
 test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and never routes", async () => {
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
+    lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: `gh-readonly-queue/main/pr-1-g${rows.length}` }),
     prFiles: async () => ["app/other.ts"],
@@ -132,6 +134,7 @@ test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and 
 test("recordMergeGroupEviction: a retried classification of the SAME merge group never double-counts (PR #1395 review)", async () => {
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
+    lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-abc" }),
     prFiles: async () => ["db/migrations/175_foo.sql"],
@@ -175,4 +178,26 @@ test("replayableSkewRoute: a retry of the job that consumed the decision replays
   assertEquals(retry?.route.decision, "skew");
   // A different job sees the decision consumed.
   assertEquals(replayableSkewRoute(consumed, HEAD, "main", "43"), null);
+});
+
+test("recordMergeGroupEviction: concurrent classifiers of one merge group (poller + landed probe) record it once", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  const ports = {
+    lockKey: "o/r#1",
+    readRows: async () => [...rows],
+    fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-g0" }),
+    prFiles: async () => {
+      await tick();
+      return ["db/migrations/175_foo.sql"];
+    },
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  const [a, b] = await Promise.all([recordMergeGroupEviction(ports, st, null), recordMergeGroupEviction(ports, st, null)]);
+  assertEquals(rows.length, 1);
+  assertEquals([a?.decision, b?.decision], ["transient", "transient"]);
 });

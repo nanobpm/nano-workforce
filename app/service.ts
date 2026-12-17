@@ -4311,7 +4311,9 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
   const since = outstandingQueueEntry(rows)?.since ?? null;
   return await recordMergeGroupEviction(
     {
-      readRows: async () => rows,
+      lockKey: prKey,
+      // Re-read inside the per-PR lock: the pre-lock snapshot may predate a concurrent insert.
+      readRows: () => merges.find({ pr_key: prKey }),
       fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
       otherPrFiles: async () => {
