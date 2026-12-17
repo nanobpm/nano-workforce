@@ -41,6 +41,9 @@ import {
   frictionSweeps,
   leaseHolder,
   markFailed,
+  MAX_FILING_REPLAYS,
+  replayableSweeps,
+  replayFailedFilings,
   parseFindings,
   parseFrictionNotes,
   parseFingerprintMarker,
@@ -1526,4 +1529,68 @@ test("collect pages agent instances past the first server page (#1076)", async (
     ["A1", "A2", "A3", "A4"],
   );
   assertEquals(requests, [{ limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c1", limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c2", limit: AGENT_INSTANCE_PAGE_SIZE }]);
+});
+
+test("issue #1078: a failed filing keeps its findings and the next sweep's replay re-files them once", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    const { findings } = parseFindings([finding({ signalFingerprints: [] })]);
+    await markFailed(data, "S1", "GitHub 502", new Date("2026-01-02T00:01:00.000Z"), findings);
+    assertEquals(replayableSweeps(data).map((r) => r.sweep_key), ["S1"]);
+    assertEquals(replayableSweeps(data, "S1"), [], "the replaying sweep never replays itself");
+    const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: fingerprintMarker("redirect-blocked") }];
+    const { github, calls, comments } = githubStub(open);
+    const deps = { github, config: CONFIG, leaseHeld: HELD };
+    // Host recount backs nothing (no matching signal) → skipped, but the replay still completes the sweep.
+    const res = await replayFailedFilings(data, deps, new Date("2026-01-02T12:00:00.000Z"), "S2");
+    assertEquals(res, { replayed: ["S1"], failed: [] });
+    const row = await frictionSweeps(data).get("S1");
+    assertEquals(row?.status, "filed");
+    assertEquals(row?.error, null);
+    assertEquals(row?.replay_attempts, 1);
+    assertEquals(replayableSweeps(data), []);
+    const again = await replayFailedFilings(data, deps, new Date("2026-01-03T00:00:00.000Z"), "S3");
+    assertEquals(again, { replayed: [], failed: [] });
+    assert(calls.length >= 1);
+    assertEquals(comments.size, 0);
+  });
+});
+
+test("issue #1078: a replay carries the FAILED sweep's marker, so a partial earlier write is reconciled, not duplicated", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await markFailed(data, "S1", "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    // The failed attempt already opened the issue (with S1's marker) before erroring.
+    const open = [{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: `${fingerprintMarker("redirect-blocked")}\n${sweepMarker("S1")}` }];
+    const { github, calls } = githubStub(open);
+    const res = await replayFailedFilings(data, { github, config: CONFIG, leaseHeld: HELD }, new Date("2026-01-02T12:00:00.000Z"), "S2");
+    assertEquals(res.replayed, ["S1"]);
+    assertEquals(calls, ["list"], "no create, no comment");
+    assertEquals((await frictionSweeps(data).get("S1"))?.created_issues, "https://github.com/acme/friction/issues/9");
+  });
+});
+
+test("issue #1078: a failing replay is bounded by MAX_FILING_REPLAYS and a lost lease writes nothing", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await markFailed(data, "S1", "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    const lost = githubStub();
+    assertEquals(await replayFailedFilings(data, { github: lost.github, config: CONFIG, leaseHeld: () => false }, new Date(), "S2"), { replayed: [], failed: [] });
+    assertEquals(lost.calls, []);
+    const broken = githubStub();
+    broken.github.listIssuesPage = async () => {
+      throw new Error("GitHub 503");
+    };
+    for (let i = 0; i < MAX_FILING_REPLAYS; i++) {
+      assertEquals((await replayFailedFilings(data, { github: broken.github, config: CONFIG, leaseHeld: HELD }, new Date(), "S2")).failed, ["S1"]);
+    }
+    const row = await frictionSweeps(data).get("S1");
+    assertEquals(row?.status, "failed");
+    assertEquals(row?.replay_attempts, MAX_FILING_REPLAYS);
+    assert(row?.error?.includes("503"));
+    assertEquals(replayableSweeps(data), [], "exhausted → left failed for an operator");
+  });
 });

@@ -647,6 +647,10 @@ export interface FrictionSweepRow {
   digest: string | null;
   /** Why the filing stage failed (`markFailed`) — kept apart from `digest` so the findings survive. */
   error: string | null;
+  /** The analyst findings (redacted JSON) a FAILED filing kept for durable replay (issue #1078). */
+  findings?: string | null;
+  /** How many times a failed filing has been replayed (bounded by {@link MAX_FILING_REPLAYS}). */
+  replay_attempts?: number;
   created_issues: string | null;
   updated_issues: string | null;
   created_count: number;
@@ -1744,7 +1748,81 @@ export async function recordSkipped(data: DataLayer, sweepKey: string, heldBy: s
     );
 }
 
-/** Mark a sweep row `failed` (the filing step errored after collection). */
-export async function markFailed(data: DataLayer, sweepKey: string, error: string, now: Date): Promise<void> {
-  await frictionSweeps(data).update(sweepKey, { status: "failed", error: redact(`failed: ${error}`).slice(0, 2000), updated_at: now.toISOString() });
+/** Mark a sweep row `failed` (the filing step errored after collection). When `findings` are given
+ *  they are kept (redacted) so {@link replayFailedFilings} can re-file them later (issue #1078). */
+export async function markFailed(data: DataLayer, sweepKey: string, error: string, now: Date, findings?: readonly FrictionFinding[]): Promise<void> {
+  await frictionSweeps(data).update(sweepKey, {
+    status: "failed",
+    error: redact(`failed: ${error}`).slice(0, 2000),
+    ...(findings && findings.length > 0 ? { findings: serialiseRedacted(findings) } : {}),
+    updated_at: now.toISOString(),
+  });
+}
+
+/** How many times one failed sweep's filing is replayed before it is left `failed` for an operator. */
+export const MAX_FILING_REPLAYS = 5;
+
+/** Failed sweeps still eligible for replay (kept findings, attempts below the cap), oldest first. */
+export function replayableSweeps(data: DataLayer, excludeKey = ""): FrictionSweepRow[] {
+  return data
+    .source()
+    .db.all<FrictionSweepRow>(
+      "SELECT * FROM friction_sweeps WHERE status = 'failed' AND findings IS NOT NULL AND findings <> '' AND replay_attempts < ? AND sweep_key <> ? ORDER BY created_at, sweep_key",
+      [MAX_FILING_REPLAYS, excludeKey],
+    );
+}
+
+export interface ReplayDeps {
+  github: FrictionGithub;
+  config: FrictionConfig;
+  /** Whether the REPLAYING sweep still holds the singleton lease (re-checked before every write). */
+  leaseHeld: () => boolean;
+}
+
+export interface ReplayResult {
+  replayed: string[];
+  failed: string[];
+}
+
+/** Durable replay of failed filings (issue #1078): re-file every failed sweep's kept findings under
+ *  ITS OWN sweep key, so the per-sweep markers reconcile anything the failed attempt already wrote
+ *  (issue #1077) — a replay never duplicates an issue or a comment. Run by the lease-holding sweep
+ *  after its own filing. Success marks the old sweep `filed`; failure bumps `replay_attempts`. A lost
+ *  lease stops the pass immediately (the successor replays instead). */
+export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = ""): Promise<ReplayResult> {
+  const out: ReplayResult = { replayed: [], failed: [] };
+  for (const row of replayableSweeps(data, excludeKey)) {
+    if (!deps.leaseHeld()) break;
+    const { findings, malformed } = parseFindings(row.findings ?? "");
+    const key = row.sweep_key;
+    try {
+      const res = await fileFindings(
+        {
+          github: deps.github,
+          config: deps.config,
+          window: { start: row.window_start, end: row.window_end },
+          observed: (fps) => observedSignalCounts(data, key, fps),
+          leaseHeld: deps.leaseHeld,
+          evidenceLinks: (fps) => signalRunUrls(data, key, fps),
+          sweepKey: key,
+        },
+        findings,
+        malformed,
+      );
+      await recordFiled(data, key, res, now.toISOString());
+      await data.open().exec("UPDATE friction_sweeps SET error = NULL, replay_attempts = replay_attempts + 1 WHERE sweep_key = ?", [key]);
+      out.replayed.push(key);
+    } catch (err) {
+      await data
+        .open()
+        .exec("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
+          redact(`failed (replay): ${String(err)}`).slice(0, 2000),
+          now.toISOString(),
+          key,
+        ]);
+      out.failed.push(key);
+      if (err instanceof LeaseLostError) break;
+    }
+  }
+  return out;
 }
