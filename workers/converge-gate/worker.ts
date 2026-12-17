@@ -62,6 +62,7 @@ import {
   withKeyLock,
 } from "../../app/autoAccept.ts";
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -99,7 +100,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, loadMergeProtocol, loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -246,6 +247,13 @@ export function makeHandler(deps: {
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
    * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
   endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
+  /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
+   * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
+   * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
+  assessor?: {
+    enabled: (app: Parameters<AppJobHandler<In, Out>>[1], repo: string) => Promise<boolean>;
+    assessed: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, head: string) => boolean;
+  };
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -449,6 +457,27 @@ export function makeHandler(deps: {
             }
             openFindings = [];
           } else {
+            // CLOSER-LOOK ASSESSOR (issue #1398): before asking a human, hand the verdict to the assessor
+            // agent once per head. It sends back a narrow fix, accepts with a filed follow-up, or escalates
+            // (security / cap / undecidable) — `pr.apply-closer-look-assessment` applies the decision.
+            if (deps.assessor && store) {
+              const step = assessorGateStep({
+                enabled: await deps.assessor.enabled(app, ghRepo).catch(() => false),
+                assessedThisHead: deps.assessor.assessed(app, closerKey, headSha),
+              });
+              if (step === "assess") {
+                return {
+                  convergeBlocked: false,
+                  convergeBlockReason: "",
+                  convergeAckOnly: false,
+                  reviewStale: false,
+                  operatorFeedbackBrief: "",
+                  assessorNeeded: true,
+                  assessorHead: headSha,
+                  assessorVerdict: reviewVerdictExcerpt(review.body) || review.body.slice(0, 4000),
+                };
+              }
+            }
             const out = {
               convergeBlocked: true,
               convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
@@ -765,6 +794,10 @@ export async function autoAcceptWithPolicy(
 
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
+  assessor: {
+    enabled: async (_app, repo) => closerLookAssessorEnabled(await loadMergeProtocol(repo, process.env.GITHUB_TOKEN ?? "")),
+    assessed: (app, prKey, head) => readAssessment(app.data, prKey, head) !== null,
+  },
   closerLook: (app) => dbCloserLookStore(app.data),
   ownsRun: async (app, prKey, processInstanceKey) => {
     // Same ownership fence as progress-check's commit: fail open only when either key is absent.

@@ -1,0 +1,151 @@
+// Issue #1398: the closer-look assessor — accept files the follow-up and posts the acceptance; a
+// send-back hands the loop a narrow instruction; security escalates; the send-back cap escalates.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import type { DataLayer } from "@nanobpm/urban";
+import { bootTestApp } from "@nanobpm/urban-testkit";
+import { readCloserLook } from "./closerLook.ts";
+import {
+  type AssessorGithub,
+  applyAssessment,
+  assessorGateStep,
+  CLOSER_LOOK_SEND_BACK_CAP,
+  countSendBacks,
+  DEFERRED_FROM_REVIEW_LABEL,
+  decideOutcome,
+  listAssessments,
+  normaliseAssessment,
+} from "./closerLookAssessor.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
+import { isRunOwnComment } from "./operatorFeedback.ts";
+
+const APP_ROOT = resolve(import.meta.dirname, "..");
+const PR = "o/r#7";
+const HEAD = "abcdef0123456789abcdef0123456789abcdef01";
+const VERDICT = "### 🔵 Needs a closer look\n\nThe retry loop may double-write on redelivery.";
+
+async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-closer-look-assessor-"));
+  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    await fn(app.db);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function fakeGithub() {
+  const issues: Array<{ repo: string; title: string; body: string; labels: string[] }> = [];
+  const comments: Array<{ repo: string; number: number; body: string }> = [];
+  const gh: AssessorGithub = {
+    createIssue: async (repo, issue) => {
+      issues.push({ repo, ...issue });
+      return { number: 100 + issues.length, url: `https://github.com/${repo}/issues/${100 + issues.length}` };
+    },
+    comment: async (repo, number, body) => {
+      comments.push({ repo, number, body });
+    },
+  };
+  return { gh, issues, comments };
+}
+
+const ctx = (head: string, raw: Parameters<typeof normaliseAssessment>[0]) => ({ prKey: PR, repo: "o/r", prNumber: 7, head, verdict: VERDICT, raw });
+
+test("accept: files a deferred-from-review follow-up and posts a gate-readable acceptance comment", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const out = await applyAssessment(
+      data,
+      gh,
+      ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation.", followUpTitle: "perf: cache lookup", followUpBody: "Cache it later." }),
+    );
+    assertEquals(out.convergeBlocked, false);
+    assertEquals(out.assessorDecision, "accept");
+    assertEquals(issues.length, 1);
+    assertEquals(issues[0].labels, [DEFERRED_FROM_REVIEW_LABEL]);
+    assertEquals(issues[0].title, "perf: cache lookup");
+    assertEquals(comments.length, 1);
+    const body = comments[0].body;
+    assert(body.startsWith(`nano-assessment: accept ${HEAD.slice(0, 7)} — Bounded cost; an optimisation. Follow-up: https://github.com/o/r/issues/101`));
+    // The converge-gate's acceptance reader matches it (as the operator account), and it is never feedback.
+    assertEquals(assessmentAcceptor([{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }], HEAD), "op");
+    assert(isRunOwnComment(body));
+    const rec = listAssessments(data, PR);
+    assertEquals(rec.length, 1);
+    assertEquals(rec[0].followUpUrl, "https://github.com/o/r/issues/101");
+    assertEquals(rec[0].commentPosted, true);
+    // A redelivery neither files a second follow-up nor posts a second comment.
+    await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation." }));
+    assertEquals(issues.length, 1);
+    assertEquals(comments.length, 1);
+  });
+});
+
+test("send-back: gives the loop a narrow, ack-only instruction and records it", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const out = await applyAssessment(data, gh, ctx(HEAD, { decision: "send-back", category: "durability", reason: "double write", instruction: "Make the insert idempotent and add a redelivery test." }));
+    assertEquals(out.convergeBlocked, true);
+    assertEquals(out.convergeAckOnly, true);
+    assertStringIncludes(out.operatorFeedbackBrief, "Fix EXACTLY this");
+    assertStringIncludes(out.operatorFeedbackBrief, "Make the insert idempotent and add a redelivery test.");
+    assertEquals(issues.length + comments.length, 0);
+    assertEquals(countSendBacks(data, PR), 1);
+  });
+});
+
+test("security: escalates to a human with the analysis, even when the agent tried to accept", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const out = await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "security", reason: "Session cookie scope widened to the parent domain." }));
+    assertEquals(out.convergeBlocked, true);
+    assertEquals(out.convergeAckOnly, false);
+    assertStringIncludes(out.convergeBlockReason, "SECURITY");
+    assertStringIncludes(out.convergeBlockReason, "Session cookie scope widened");
+    // The reason is a canonical assessment question (the steward / marker resume recognise its head).
+    assertEquals(assessmentHeadFromQuestion(out.convergeBlockReason), HEAD);
+    assertEquals(issues.length + comments.length, 0);
+    // One human escalation per head: the closer-look record dedupes a same-head re-entry.
+    assertEquals(readCloserLook(data, PR)?.phase, "escalated");
+    assertEquals(listAssessments(data, PR)[0].decision, "escalate");
+  });
+});
+
+test("cap: a send-back beyond the cap escalates to a human", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    const send = { decision: "send-back", category: "correctness", reason: "r", instruction: "fix it" };
+    for (let i = 0; i < CLOSER_LOOK_SEND_BACK_CAP; i++) {
+      const out = await applyAssessment(data, gh, ctx(`${i}`.repeat(7) + HEAD.slice(7), send));
+      assertEquals(out.assessorDecision, "send-back");
+    }
+    const third = await applyAssessment(data, gh, ctx(HEAD, send));
+    assertEquals(third.assessorDecision, "escalate");
+    assertEquals(third.convergeAckOnly, false);
+    assertStringIncludes(third.convergeBlockReason, "cap");
+    // A redelivery of an earlier send-back's head does not count itself against the cap.
+    assertEquals(countSendBacks(data, PR, "0000000" + HEAD.slice(7)), 1);
+  });
+});
+
+test("normalise: unknown decision, instruction-less send-back and reason-less accept fail closed", () => {
+  assertEquals(normaliseAssessment({ decision: "done" }).decision, "escalate");
+  assertEquals(normaliseAssessment({ decision: "send-back", reason: "x" }).decision, "escalate");
+  assertEquals(normaliseAssessment({ decision: "accept" }).decision, "escalate");
+  assertEquals(normaliseAssessment({ decision: "Send_Back", instruction: "fix" }).decision, "send-back");
+  assertEquals(decideOutcome(normaliseAssessment({ decision: "send-back", category: "Injection", instruction: "x" }), 0), { action: "escalate", why: "security" });
+});
+
+test("gate step and the per-repo switch: off restores the human path; an assessed head goes to a human", () => {
+  assertEquals(assessorGateStep({ enabled: false, assessedThisHead: false }), "off");
+  assertEquals(assessorGateStep({ enabled: true, assessedThisHead: true }), "assessed");
+  assertEquals(assessorGateStep({ enabled: true, assessedThisHead: false }), "assess");
+  assertEquals(closerLookAssessorEnabled(parseMergeProtocol({})), true);
+  assertEquals(closerLookAssessorEnabled(parseMergeProtocol({ closerLookAssessor: true })), true);
+  assertEquals(closerLookAssessorEnabled(parseMergeProtocol({ closerLookAssessor: false })), false);
+});

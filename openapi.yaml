@@ -433,6 +433,19 @@ components:
           type: integer
           nullable: true
           description: Epic only — the number of planned slices (children lists only slices whose PR exists). Null for other kinds.
+        closerLookAssessments:
+          type: array
+          description: "PR runs only — every closer-look assessor decision (issue #1398), oldest first."
+          items:
+            type: object
+            properties:
+              head: { type: string }
+              decision: { type: string, enum: [accept, send-back, escalate] }
+              category: { type: string, nullable: true }
+              reason: { type: string }
+              instruction: { type: string, nullable: true }
+              followUpUrl: { type: string, nullable: true }
+              at: { type: string }
         activeWorker:
           type: string
           nullable: true

@@ -59,6 +59,9 @@ export interface MergeProtocol {
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
    * rounds (issue #1133, app/autoAccept.ts). Absent/0 = off; a per-run setting overrides it. */
   autoAcceptAfterRounds?: number;
+  /** Per-repo switch for the closer-look assessor agent (issue #1398, app/closerLookAssessor.ts).
+   * Absent/true = on; `false` = every thread-less "Needs a closer look" verdict goes to a human. */
+  closerLookAssessor?: boolean;
 }
 
 /** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
@@ -145,7 +148,13 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
+    ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
   };
+}
+
+/** Pure: is the closer-look assessor on for a repo with this descriptor? On unless explicitly disabled. */
+export function closerLookAssessorEnabled(protocol: Pick<MergeProtocol, "closerLookAssessor">): boolean {
+  return protocol.closerLookAssessor !== false;
 }
 
 /** STRICT descriptor validation for safety gates (issue #1133): unlike the lenient

@@ -249,6 +249,31 @@ trusted comment). Every decision — accept or escalate, with its category and r
 per PR head in `auto_accept_decisions`, and an escalation's question names the category. Off by
 default.
 
+### The closer-look assessor (issue #1398)
+
+Suppose a head-current 🔵 "Needs a closer look" verdict leaves no open review thread, and
+auto-accept does not cover it. The converge-gate then hands the verdict to the
+`senior:closer-look-assess` agent (prompt `resources/prompts/closer-look-assess.md`) before it asks
+a human. The gate does this once per head. The agent reads the verdict, the head diff, the PR body
+and the linked issue. It returns one of three decisions, which `pr.apply-closer-look-assessment`
+applies:
+
+- **send back**: a real defect (correctness, durability/replay, concurrency, a flaky or missing
+  test, or an input-validation gap). The loop runs one more review round with only the agent's
+  narrow instruction.
+- **accept**: a trade-off, a pre-existing issue, a docs note or a test-coverage note. The app files
+  a `deferred-from-review` follow-up issue. It then posts `nano-assessment: accept <sha7>` with
+  the follow-up link, and the gate converges on that head.
+- **escalate**: a security concern, or a concern only a human can decide. The usual one-per-head
+  assessment escalation fires, and the agent's analysis is part of the question.
+
+Security always escalates, whatever decision the agent returns. After 2 closer-look send-backs on a
+PR, the next send-back escalates to a human. A re-reviewed head that was already assessed goes to a
+human. Each decision is recorded per PR head in `closer_look_assessments`, with its reason and
+follow-up URL. `nwf show <pr>` lists them as `closerLookAssessments`. The assessor is **on by
+default**. To turn it off for a repo, set `"closerLookAssessor": false` in its `merge-protocol`
+descriptor. Every such verdict then goes straight to a human again.
+
 ### The friction sweep (opt-in)
 
 The friction sweep reviews what agents did since the last sweep and files deduplicated,

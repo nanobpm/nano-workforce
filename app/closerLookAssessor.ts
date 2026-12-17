@@ -1,0 +1,344 @@
+// The closer-look ASSESSOR (issue #1398): an agent, not a human, handles a thread-less "Needs a
+// closer look" verdict.
+//
+// Before #1398 every head-current 🔵 "Needs a closer look" verdict with no open thread escalated to a
+// human (issue #1176) and only a `nano-assessment: accept <sha>` PR comment or a new head cleared it.
+// Most of those were either a real, narrow defect or a trade-off worth a follow-up issue — both
+// decisions an agent can make. The converge-gate now routes such a verdict to the `senior:closer-look-assess`
+// agent (resources/prompts/closer-look-assess.md), and `pr.apply-closer-look-assessment` applies its
+// decision through this module:
+//
+//   - send-back — a real defect in this change: the loop gets a NARROW instruction (the bounded
+//                 ack-only agent round with `operatorFeedbackBrief`), fix exactly this + a test.
+//   - accept    — a trade-off / pre-existing / docs-only / coverage nice-to-have: file a follow-up issue
+//                 labelled `deferred-from-review`, then post
+//                 `nano-assessment: accept <sha7> — <reason> Follow-up: <url>` (the gate's ONE acceptance
+//                 channel, so re-entry clears the verdict through the canonical path).
+//   - escalate  — SECURITY concerns (and anything the assessor cannot decide) still go to a human, with the
+//                 assessor's analysis attached. More than {@link CLOSER_LOOK_SEND_BACK_CAP} send-backs on
+//                 one PR also escalates (churn guard).
+//
+// Every decision is recorded per (PR, head) in `closer_look_assessments` (migration 178), shown by
+// `nwf show`. A repo turns the assessor off with `closerLookAssessor: false` in its merge-protocol
+// descriptor, which restores the #1176 human assessment.
+import type { DataLayer } from "@nanobpm/urban";
+import { writeCloserLook } from "./closerLook.ts";
+import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
+import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
+
+/** A PR may be sent back by the assessor at most this many times; the next send-back escalates. */
+export const CLOSER_LOOK_SEND_BACK_CAP = 2;
+
+/** The label every assessor-filed follow-up issue carries. */
+export const DEFERRED_FROM_REVIEW_LABEL = "deferred-from-review";
+
+/** Hidden marker on the assessor's acceptance comment (provenance, and per-(PR, head) dedupe). */
+export function assessorCommentMarker(prKey: string, head: string): string {
+  return `<!-- nwf:closer-look-assessor ${prKey}@${head} -->`;
+}
+
+/** Hidden marker on the assessor's follow-up issue body (provenance). */
+export function assessorFollowUpMarker(prKey: string, head: string): string {
+  return `<!-- nwf:closer-look-followup ${prKey}@${head} -->`;
+}
+
+export type AssessorDecision = "accept" | "send-back" | "escalate";
+
+/** The assessor agent's raw result, normalised. */
+export interface Assessment {
+  decision: AssessorDecision;
+  category: string;
+  reason: string;
+  instruction: string;
+  followUpTitle: string;
+  followUpBody: string;
+}
+
+const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
+/** Concern categories that ALWAYS escalate to a human, whatever the assessor decided. */
+const SECURITY_CATEGORIES: ReadonlySet<string> = new Set([
+  "security",
+  "authentication",
+  "authorization",
+  "secret",
+  "secrets",
+  "session",
+  "cookie",
+  "sandbox",
+  "sandbox-escape",
+  "injection",
+]);
+
+/** Pure: is this assessor category a security concern (always a human)? */
+export function isSecurityCategory(category: string): boolean {
+  return SECURITY_CATEGORIES.has(category.trim().toLowerCase());
+}
+
+/** Pure: normalise the agent's result variables. An unknown decision, a send-back with no instruction,
+ *  or an accept with no reason FAILS CLOSED to escalate — an unparseable assessment never lands a head. */
+export function normaliseAssessment(raw: {
+  decision?: unknown;
+  category?: unknown;
+  reason?: unknown;
+  instruction?: unknown;
+  followUpTitle?: unknown;
+  followUpBody?: unknown;
+}): Assessment {
+  const d = str(raw.decision).toLowerCase().replace(/[_ ]/g, "-");
+  const base = {
+    category: str(raw.category).toLowerCase() || "unspecified",
+    reason: str(raw.reason),
+    instruction: str(raw.instruction),
+    followUpTitle: str(raw.followUpTitle),
+    followUpBody: str(raw.followUpBody),
+  };
+  if (d === "send-back" || d === "sendback") {
+    if (base.instruction === "") return { ...base, decision: "escalate", reason: `assessor sent back without an instruction. ${base.reason}`.trim() };
+    return { ...base, decision: "send-back" };
+  }
+  if (d === "accept") {
+    if (base.reason === "") return { ...base, decision: "escalate", reason: "assessor accepted without a reason" };
+    return { ...base, decision: "accept" };
+  }
+  if (d === "escalate") return { ...base, decision: "escalate" };
+  return { ...base, decision: "escalate", reason: `assessor returned no usable decision (${JSON.stringify(str(raw.decision))}). ${base.reason}`.trim() };
+}
+
+export type AssessorOutcome =
+  | { action: "accept" }
+  | { action: "send-back" }
+  | { action: "escalate"; why: "security" | "cap" | "assessor" };
+
+/** Pure: what the app does with an assessment, given how many send-backs the PR already had. Security
+ *  always escalates (even if the agent tried to accept or send back); the cap escalates a send-back
+ *  that would exceed {@link CLOSER_LOOK_SEND_BACK_CAP}. */
+export function decideOutcome(a: Assessment, priorSendBacks: number, cap = CLOSER_LOOK_SEND_BACK_CAP): AssessorOutcome {
+  if (isSecurityCategory(a.category)) return { action: "escalate", why: "security" };
+  if (a.decision === "escalate") return { action: "escalate", why: "assessor" };
+  if (a.decision === "send-back") return priorSendBacks >= cap ? { action: "escalate", why: "cap" } : { action: "send-back" };
+  return { action: "accept" };
+}
+
+export type AssessorGateStep = "off" | "assess" | "assessed";
+
+/** Pure: the converge-gate's step for an unaccepted, not-yet-escalated closer-look head. `off` = the
+ *  #1176 human path; `assessed` = the assessor already decided this head (a send-back whose round did
+ *  not move the head, or an accept the gate could not read) → the human path; `assess` = dispatch the
+ *  agent. The send-back cap is applied to the agent's decision ({@link decideOutcome}), so a PR that
+ *  used its budget can still be ACCEPTED by the assessor; only another send-back escalates. */
+export function assessorGateStep(args: { enabled: boolean; assessedThisHead: boolean }): AssessorGateStep {
+  if (!args.enabled) return "off";
+  return args.assessedThisHead ? "assessed" : "assess";
+}
+
+/** Pure: the narrow instruction handed to the review-round agent on a send-back. */
+export function sendBackBrief(a: Assessment, head: string): string {
+  return (
+    "\n\n---\n\n## Closer-look assessment — narrow fix required\n\n" +
+    `An assessor reviewed the head-current Copilot "Needs a closer look" verdict on ${head.slice(0, 7)} and found a real defect in this change ` +
+    `(${a.category}). Fix EXACTLY this, add a test that covers it, and change nothing else:\n\n${a.instruction}\n` +
+    (a.reason ? `\nAssessor's reason: ${a.reason}\n` : "")
+  );
+}
+
+/** Pure: the follow-up issue filed for an accepted head. */
+export function assessorFollowUpIssue(args: { prKey: string; prUrl: string; head: string; verdict: string; a: Assessment }): { title: string; body: string } {
+  const title = (args.a.followUpTitle || `Follow-up: review concern deferred from ${args.prKey}`).slice(0, 200);
+  const quoted = args.verdict
+    .split(/\r?\n/)
+    .map((l) => `> ${l}`)
+    .join("\n");
+  return {
+    title,
+    body:
+      `${assessorFollowUpMarker(args.prKey, args.head)}\n` +
+      `Deferred from the review of ${args.prUrl} (head \`${args.head.slice(0, 7)}\`). The closer-look assessor accepted the head and deferred this concern.\n\n` +
+      `**Assessor's reason (${args.a.category}):** ${args.a.reason}\n\n` +
+      (args.a.followUpBody ? `${args.a.followUpBody}\n\n` : "") +
+      (args.verdict ? `## Reviewer verdict (verbatim)\n\n${quoted}\n` : ""),
+  };
+}
+
+/** Pure: the acceptance PR comment. Line 1 is the canonical `nano-assessment: accept <sha7> — …`, which
+ *  the converge-gate's acceptance reader matches. */
+export function assessorAcceptComment(args: { prKey: string; head: string; reason: string; followUpUrl: string }): string {
+  const reason = args.reason.replace(/\s+/g, " ").trim();
+  return (
+    `${assessmentAcceptMarker(args.head.slice(0, 7))} — ${reason} Follow-up: ${args.followUpUrl}\n` +
+    `${AUTO_ACCEPT_NOTE_MARKER}\n` +
+    `${assessorCommentMarker(args.prKey, args.head)}\n` +
+    "<!-- nano-agent -->"
+  );
+}
+
+/** Pure: the human escalation question for a closer-look head the assessor could not (or must not) clear. */
+export function assessorEscalationReason(args: { repo: string; prNumber: number; head: string; verdict: string; a: Assessment; why: "security" | "cap" | "assessor" }): string {
+  const why =
+    args.why === "security"
+      ? "The assessor classified the concern as SECURITY, which always needs a human."
+      : args.why === "cap"
+        ? `The assessor already sent this PR back ${CLOSER_LOOK_SEND_BACK_CAP} time(s) for closer-look verdicts (cap ${CLOSER_LOOK_SEND_BACK_CAP}) — escalating to stop the churn.`
+        : "The assessor could not decide this verdict.";
+  const analysis = [args.a.category ? `category: ${args.a.category}` : "", args.a.reason, args.a.instruction ? `suggested fix: ${args.a.instruction}` : ""]
+    .filter((s) => s !== "")
+    .join(" — ");
+  return (
+    "Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). " +
+    assessmentQuestion({ repo: args.repo, prNumber: args.prNumber, head: args.head, verdict: args.verdict, channel: "comment" }) +
+    ` Do NOT dispatch a fix round for this verdict. ${why}` +
+    (analysis ? ` Assessor's analysis: ${analysis}.` : "")
+  );
+}
+
+// ── Durable record ─────────────────────────────────────────────────────────────────────────────
+
+export interface AssessmentRecord {
+  prKey: string;
+  head: string;
+  decision: AssessorDecision;
+  category: string | null;
+  reason: string;
+  instruction: string | null;
+  followUpUrl: string | null;
+  commentPosted: boolean;
+  createdAt: string;
+}
+
+interface Row {
+  pr_key: string;
+  head_sha: string;
+  decision: string;
+  category: string | null;
+  reason: string;
+  instruction: string | null;
+  followup_url: string | null;
+  comment_posted: number | null;
+  created_at: string;
+}
+
+/** The table's CHECK constraint pins the column; anything else reads as an escalation (fail closed). */
+function asDecision(d: string): AssessorDecision {
+  return d === "accept" || d === "send-back" ? d : "escalate";
+}
+
+function toRecord(r: Row): AssessmentRecord {
+  return {
+    prKey: r.pr_key,
+    head: r.head_sha,
+    decision: asDecision(r.decision),
+    category: r.category,
+    reason: r.reason,
+    instruction: r.instruction,
+    followUpUrl: r.followup_url,
+    commentPosted: r.comment_posted === 1,
+    createdAt: r.created_at,
+  };
+}
+
+/** Every assessment recorded for a PR, oldest first ([] when none or unreadable). */
+export function listAssessments(data: DataLayer, prKey: string): AssessmentRecord[] {
+  try {
+    return data
+      .source()
+      .db.all<Row>(
+        "SELECT pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, created_at FROM closer_look_assessments WHERE pr_key = ? ORDER BY created_at, head_sha",
+        [prKey],
+      )
+      .map(toRecord);
+  } catch {
+    return [];
+  }
+}
+
+/** The assessment for (PR, head), or null. */
+export function readAssessment(data: DataLayer, prKey: string, head: string): AssessmentRecord | null {
+  return listAssessments(data, prKey).find((r) => r.head === head) ?? null;
+}
+
+/** How many send-backs the PR has had (excluding `exceptHead`, so a redelivery does not count itself). */
+export function countSendBacks(data: DataLayer, prKey: string, exceptHead?: string): number {
+  return listAssessments(data, prKey).filter((r) => r.decision === "send-back" && r.head !== exceptHead).length;
+}
+
+/** Upsert the (PR, head) assessment row. */
+export function recordAssessment(
+  data: DataLayer,
+  row: { prKey: string; head: string; decision: string; category: string | null; reason: string; instruction: string | null; followUpUrl: string | null; commentPosted: boolean },
+): void {
+  const now = new Date().toISOString();
+  data
+    .source()
+    .db.run(
+      "INSERT INTO closer_look_assessments (pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(pr_key, head_sha) DO UPDATE SET decision = excluded.decision, category = excluded.category, reason = excluded.reason, instruction = excluded.instruction, " +
+        "followup_url = excluded.followup_url, comment_posted = excluded.comment_posted, updated_at = excluded.updated_at",
+      [row.prKey, row.head, row.decision, row.category, row.reason, row.instruction, row.followUpUrl, row.commentPosted ? 1 : 0, now, now],
+    );
+}
+
+// ── The effectful apply step (pr.apply-closer-look-assessment) ─────────────────────────────────
+
+/** The GitHub side effects the assessor needs (injectable for tests). */
+export interface AssessorGithub {
+  createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
+  comment(repo: string, number: number, body: string): Promise<void>;
+}
+
+/** The gate-shaped result the apply step returns (routes like a converge-gate result). */
+export interface AssessorResult {
+  convergeBlocked: boolean;
+  convergeBlockReason: string;
+  convergeAckOnly: boolean;
+  operatorFeedbackBrief: string;
+  assessorDecision: string;
+  followUpUrl: string | null;
+}
+
+/** Apply the assessor's decision for (PR, head). Idempotent per (PR, head): a redelivery after the
+ *  follow-up was filed reuses it, and after the comment landed does not post it again. */
+export async function applyAssessment(
+  data: DataLayer,
+  gh: AssessorGithub,
+  ctx: { prKey: string; repo: string; prNumber: number; head: string; verdict: string; raw: Parameters<typeof normaliseAssessment>[0] },
+): Promise<AssessorResult> {
+  const a = normaliseAssessment(ctx.raw);
+  const prior = readAssessment(data, ctx.prKey, ctx.head);
+  const outcome = decideOutcome(a, countSendBacks(data, ctx.prKey, ctx.head));
+  const none = { convergeBlockReason: "", convergeAckOnly: false, operatorFeedbackBrief: "", followUpUrl: null };
+  if (outcome.action === "escalate") {
+    const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false };
+    recordAssessment(data, decision);
+    // One human escalation per head (#1176): a later same-head gate pass parks instead of re-raising.
+    writeCloserLook(data, ctx.prKey, { phase: "escalated", head: ctx.head });
+    return {
+      ...none,
+      convergeBlocked: true,
+      convergeBlockReason: assessorEscalationReason({ repo: ctx.repo, prNumber: ctx.prNumber, head: ctx.head, verdict: ctx.verdict, a, why: outcome.why }),
+      assessorDecision: "escalate",
+    };
+  }
+  if (outcome.action === "send-back") {
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "send-back", category: a.category, reason: a.reason, instruction: a.instruction, followUpUrl: null, commentPosted: false });
+    return {
+      ...none,
+      convergeBlocked: true,
+      convergeBlockReason: `Convergence blocked: the closer-look assessor sent ${ctx.head.slice(0, 7)} back for a narrow fix (${a.category}): ${a.instruction}`,
+      convergeAckOnly: true,
+      operatorFeedbackBrief: sendBackBrief(a, ctx.head),
+      assessorDecision: "send-back",
+    };
+  }
+  // accept: file the follow-up first (reused on redelivery), then post the acceptance comment.
+  let followUpUrl = prior?.decision === "accept" ? prior.followUpUrl : null;
+  if (!followUpUrl) {
+    const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
+    followUpUrl = (await gh.createIssue(ctx.repo, { ...issue, labels: [DEFERRED_FROM_REVIEW_LABEL] })).url;
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted: false });
+  }
+  if (!(prior?.decision === "accept" && prior.commentPosted)) {
+    await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted: true });
+  }
+  return { ...none, convergeBlocked: false, followUpUrl, assessorDecision: "accept" };
+}
