@@ -17,7 +17,7 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 
-export { isLockFenced, isRepoLockFenced, rebindRepoLocks, rebindRepoLocksIn, releaseRepoLocksOf, repoLockKey, withLockFence, withRepoAdmission } from "./repoLockRows.ts";
+export { isLockFenced, isRepoLockFenced, rebindRepoLocks, rebindRepoLocksIn, releaseRepoLocksOf, repoLockKey, tryRepoAdmission, withLockFence, withRepoAdmission } from "./repoLockRows.ts";
 
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
@@ -25,7 +25,7 @@ import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
-import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince, repoLockKey, withRepoAdmission } from "./repoLockRows.ts";
+import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince, repoLockKey, tryRepoAdmission } from "./repoLockRows.ts";
 import { FEATURE_ACTIVE_STATUSES, messageSubscriptionOpen, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 /** The message a waiting run's `wait-lock` catch correlates on (run key). */
@@ -78,8 +78,9 @@ export interface ReconcileDeps {
    *  snapshot sequence (even a fence that already closed) is not granted in. Default: in-process. */
   fenceSeq?: () => number;
   repoFencedSince?: (repo: string, since: number) => boolean;
-  /** Run one repo's decision under its admission mutex (default: the in-process {@link withRepoAdmission}). */
-  admission?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>;
+  /** Run one repo's decision under its admission mutex, or skip it (`undefined`) when busy
+   *  (default: the in-process, non-blocking {@link tryRepoAdmission}). */
+  admission?: <T>(repo: string, fn: () => Promise<T>) => Promise<T | undefined>;
   now?: () => string;
 }
 
@@ -119,7 +120,9 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   const isFenced = deps.fenced ?? isLockFenced;
   const isRepoFenced = deps.fencedRepo ?? isRepoLockFenced;
   const fencedSince = deps.repoFencedSince ?? repoFencedSince;
-  const admit = deps.admission ?? withRepoAdmission;
+  // Default: SKIP a repo whose admission mutex is busy rather than wait on it — an admission awaiting
+  // unbounded I/O (e.g. an issue-title `gh` call) must never stall the whole self-scheduling poller.
+  const admit = deps.admission ?? tryRepoAdmission;
   // Captured BEFORE the snapshot: a reopen fenced after this point (including one that starts and
   // finishes during an await below) invalidates the pass's view of its repo.
   const seq = (deps.fenceSeq ?? lockFenceSeq)();
@@ -187,7 +190,7 @@ function asState(v: unknown): LockState {
  *  enrollment — is an unresolved handoff → `unknown` (never released without terminal evidence). */
 export function featureRunLiveness(
   run: Pick<TrackedFeatureRun, "derived_status" | "pr_key" | "converge">,
-  pr: Pick<TrackedPullRequest, "derived_status"> | undefined,
+  pr: (Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">>) | undefined,
   prQueued = false,
 ): RunLiveness {
   if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
@@ -201,8 +204,13 @@ export function featureRunLiveness(
  *  active OR while its external landing-queue entry is still outstanding per the `merges` ledger
  *  ({@link hasOutstandingQueueEntry}) — a cancelled/escalated PR can derive a terminal status while it
  *  still sits in the merge queue and can land, so its exclusive hold must survive until withdrawal. */
-export function prLockLiveness(pr: Pick<TrackedPullRequest, "derived_status">, queued: boolean): RunLiveness {
-  return PR_ACTIVE_STATUSES.includes(pr.derived_status) || queued ? "live" : "ended";
+export function prLockLiveness(pr: Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">>, queued: boolean): RunLiveness {
+  if (PR_ACTIVE_STATUSES.includes(pr.derived_status) || queued) return "live";
+  // A reopened PR whose landing audit could not be retracted (unreadable GitHub state at reopen) derives
+  // `merged` from the stale `merges` row while its base row is a fresh, active loop: the current
+  // incarnation is unresolved, so it keeps its lock until the poller repairs the landing evidence.
+  if (pr.derived_status === "merged" && pr.status != null && PR_ACTIVE_STATUSES.includes(String(pr.status))) return "live";
+  return "ended";
 }
 
 const prQueued = async (data: DataLayer, prKey: string | null | undefined): Promise<boolean> =>

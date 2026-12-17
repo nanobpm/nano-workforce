@@ -13,7 +13,7 @@ import {
   isRepoLockFenced,
   LOCK_GRANTED_MESSAGE,
   legacyHolders,
-  rebindRepoLocks, rebindRepoLocksIn, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, withLockFence } from "./repoLockReconciler.ts";
+  prLockLiveness, rebindRepoLocks, rebindRepoLocksIn, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, tryRepoAdmission, withLockFence, withRepoAdmission } from "./repoLockReconciler.ts";
 
 const NOW = "2026-12-16T00:00:00Z";
 
@@ -831,12 +831,13 @@ async function assertNoGrantAcrossAdmission(
       done = true;
       return r;
     });
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(done, false, "the reconciler waits on the repo's admission mutex");
+    const r = await pass;
+    assert.equal(done, true, "the reconciler never blocks on a busy repo's admission mutex (it skips the repo)");
+    assert.deepEqual(r.granted, [], "a repo mid-admission is skipped, so nothing is granted from a stale view");
     g.open();
     await admitted;
-    const r = await pass;
-    assert.deepEqual(r.granted, [], "the freshly admitted lockless run blocks the exclusive grant");
+    const r2 = await reconcileRepoLocks(repoLockDeps(data, fakeEngine().engine));
+    assert.deepEqual(r2.granted, [], "the freshly admitted lockless run blocks the exclusive grant");
   });
   assert.deepEqual(locks(db).map((x) => ({ ...x })), [{ run_key: "o/r#900", state: "queued" }]);
 }
@@ -943,4 +944,28 @@ test("rebindRepoLocksIn commits atomically with the caller's write (a failure ro
     await rebindRepoLocksIn(q, "old", "o/r#77");
   });
   assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
+});
+
+test("tryRepoAdmission skips a repo whose admission is held by a hung admission (never blocks the poller)", async () => {
+  let release: () => void = () => {};
+  const hung = withRepoAdmission("o/hung", () => new Promise<void>((r) => { release = r; }));
+  let ran = false;
+  const out = await tryRepoAdmission("O/Hung", async () => { ran = true; return 1; });
+  assert.equal(out, undefined);
+  assert.equal(ran, false);
+  assert.equal(await tryRepoAdmission("o/free", async () => 2), 2, "a free repo runs");
+  release();
+  await hung;
+  await new Promise((r) => setImmediate(r)); // the chain retires on the settled tail
+  assert.equal(await tryRepoAdmission("o/hung", async () => 3), 3, "once released the repo runs again");
+});
+
+test("tryRepoAdmission is re-entrant within the holding async context", async () => {
+  assert.equal(await withRepoAdmission("o/re", () => tryRepoAdmission("o/re", async () => 7)), 7);
+});
+
+test("prLockLiveness: a reopened PR whose stale landing audit still derives `merged` keeps its lock", () => {
+  assert.equal(prLockLiveness({ derived_status: "merged", status: "converging" }, false), "live");
+  assert.equal(prLockLiveness({ derived_status: "merged", status: "merged" }, false), "ended");
+  assert.equal(prLockLiveness({ derived_status: "merged" }, false), "ended");
 });

@@ -219,3 +219,12 @@ export function withRepoAdmission<T>(repo: string, fn: () => Promise<T>): Promis
   });
   return run;
 }
+
+/** Run `fn` under the admission mutex of `repo` ONLY if it is free right now (or already held by this
+ *  async context); otherwise skip it and resolve `undefined`. The reconciler uses this so a busy repo is
+ *  retried on the next pass instead of blocking the poller behind an admission's unbounded I/O. */
+export function tryRepoAdmission<T>(repo: string, fn: () => Promise<T>): Promise<T | undefined> {
+  const key = repoLockKey(repo);
+  if (!admissionHeld.getStore()?.has(key) && admissionChains.has(key)) return Promise.resolve(undefined);
+  return withRepoAdmission(repo, fn);
+}
