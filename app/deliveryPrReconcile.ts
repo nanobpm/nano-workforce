@@ -14,9 +14,10 @@
 // Never worse than before: every unknown (lookup failure, ambiguity, missing inputs) passes the agent's
 // result through unchanged, so the producer gate escalates exactly as it did pre-#1201.
 import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
 import type { BranchLookup, ComparisonLookup, OpenPrLookup, PrCreator } from "./featureReconcile.ts";
+import { RECOVERED_DRAFT_MARKER } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { classifyAdoptablePrs } from "./implementReconcile.ts";
 
@@ -69,13 +70,16 @@ const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim
  *  genuine question or a reported non-completion (`blocked`, `failed`, …) is the agent's own decision. */
 export function shouldReconcileDeliveryPr(status: unknown, question: unknown, pr: unknown, supervisorPushed?: boolean): boolean {
   if (str(pr) !== undefined) return false;
+  // A `skipped` producer deliberately delivered nothing: it keeps its skip status and null facts, never
+  // adopting/opening a PR from the reused run-scoped branch (an earlier attempt's work).
+  if (str(status) === AGENT_SKIPPED_STATUS) return false;
   if (isFalseAuthEscalation({ question, supervisorPushed })) return true;
   if (hasAnswerableQuestion(typeof question === "string" ? question : null)) return false;
   // Only an absent/blank STRING status counts as "no status": a non-string (`false`, `0`) is a rejected
   // result, never reconciled into a success.
   if (status !== undefined && status !== null && typeof status !== "string") return false;
   const s = str(status);
-  return s === undefined || AGENT_TERMINAL_SUCCESS_STATUSES.includes(s) || isClaimedCompletion(s);
+  return s === undefined || (s !== AGENT_SKIPPED_STATUS && AGENT_TERMINAL_SUCCESS_STATUSES.includes(s)) || isClaimedCompletion(s);
 }
 
 export function deliveryPrTitle(nodeId: string): string {
@@ -87,6 +91,9 @@ export function deliveryPrBody(nodeId: string, branch: string): string {
     `The delivery-graph agent node \`${nodeId}\` completed without a pull request: the sandboxed agent`,
     `cannot push its branch, so the supervisor pushed \`${branch}\` after the round and the cell's`,
     "post-push reconcile opened this PR from it (nanobpm/nano-workforce#1201).",
+    "",
+    // Shared nwf provenance marker: a recovery draft opened by nwf is never a human hold.
+    RECOVERED_DRAFT_MARKER,
   ].join("\n");
 }
 

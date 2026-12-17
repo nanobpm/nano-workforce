@@ -2355,6 +2355,7 @@ function agentContractProceedCondition(
   guardFacts: ReadonlySet<string> = new Set(),
   requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
   skipExempt: ReadonlySet<string> = new Set(),
+  implicitPr = false,
 ): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
@@ -2373,7 +2374,10 @@ function agentContractProceedCondition(
     }
     return requiredNames.has(f.name) ? present : `(not${skipped} or ${present})`;
   });
-  return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
+  // A converge/merge enrollment binds the node-local `pr` whether or not `pr` is a declared/required
+  // emit, so it implicitly requires one (a skip is enrolled as a skipped fact instead).
+  const prClause = implicitPr && !requiredEmits.some((f) => f.name === "pr") ? [`(${skipped} or (is defined(pr) and pr != null))`] : [];
+  return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses, ...prClause].join(" and ")}`;
 }
 
 /** The adopt-guard clause of the producer gate (issue #1014). The idempotency preflight lets an agent
@@ -2583,7 +2587,7 @@ function serviceBodyLines(
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
-      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt))} target="${contractMetVar}" />`]
+      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null))} target="${contractMetVar}" />`]
       : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
@@ -2791,7 +2795,7 @@ function serviceBodyLines(
           "      </bpmn:exclusiveGateway>",
           `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
           flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
-          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt)),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null)),
           flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
         ]
       : []),

@@ -1,8 +1,8 @@
 // Unit coverage for the compiled delivery-graph cell's post-push PR create/adopt (issue #1201).
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { type DeliveryPrIo, reconcileDeliveryPr, shouldReconcileDeliveryPr } from "./deliveryPrReconcile.ts";
-import type { HeadPr } from "./github.ts";
+import { type DeliveryPrIo, deliveryPrBody, reconcileDeliveryPr, shouldReconcileDeliveryPr } from "./deliveryPrReconcile.ts";
+import { type HeadPr, isRecoveredDraftBody } from "./github.ts";
 
 const BASE = { repo: "owner/repo", base: "main", branch: "feat/open-abc", nodeId: "open", status: "opened", question: null, pr: null };
 
@@ -105,4 +105,19 @@ test("a rejected non-string status (false / 0) is preserved verbatim and never r
     assertEquals(r.reconciled, false);
     assertEquals(r.status, status);
   }
+});
+
+test("a skipped producer is never reconciled into an adopted/opened PR from the reused branch", async () => {
+  assertEquals(shouldReconcileDeliveryPr("skipped", null, null), false);
+  assertEquals(shouldReconcileDeliveryPr("skipped", "git push failed: could not read Username for 'https://github.com'", null, true), false);
+  const x = io({ prs: [{ number: 5, url: "u", state: "open", baseRef: "main" }] });
+  const r = await reconcileDeliveryPr({ ...BASE, status: "skipped" }, x, "t");
+  assertEquals(r.reconciled, false);
+  assertEquals(r.status, "skipped");
+  assertEquals(r.pr, null);
+  assertEquals(x.creates.length, 0);
+});
+
+test("the opened recovery PR body carries the shared recovered-draft marker (never classified as a human hold)", () => {
+  assert(isRecoveredDraftBody(deliveryPrBody("open", "feat/open-abc")), "the body is recognised as an nwf recovery draft");
 });

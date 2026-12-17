@@ -4901,3 +4901,19 @@ test("issue #1201: only an agent cell that hands a PR onward lowers the post-pus
   const plain = await compileOk({ name: "plain", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature" } }], edges: [] });
   assert(!plain.bpmn.includes("pr.reconcile-delivery-pr"), "a cell with no PR hand-off lowers no reconcile");
 });
+
+test("#1201 a converge/merge agent with NO declared emits still requires a non-null pr in its contract (enrollment's implicit requirement)", async () => {
+  const graph = {
+    name: "implicit pr contract",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true, repository: "o/r", baseBranch: "main" } },
+      { id: "plain", kind: "agent", agent: { jobType: "senior:chore", prompt: "Do it." } },
+    ],
+    edges: [],
+  };
+  const r = await compileOk(graph);
+  const impl = contractMetExpr(r.bpmn, elementForNode(r.bpmn, "impl"));
+  assert(impl.includes("(is defined(pr) and pr != null)"), "an enrolling agent's contract requires a non-null pr, so `opened` + null pr enters the reconcile");
+  assert(impl.includes('status = "skipped") or (is defined(pr) and pr != null)'), "a skipped enrolling agent stays exempt (enrollment binds a skipped fact)");
+  assert(!contractMetExpr(r.bpmn, elementForNode(r.bpmn, "plain")).includes("is defined(pr)"), "a non-enrolling agent gains no implicit pr requirement");
+});
