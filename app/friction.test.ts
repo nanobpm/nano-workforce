@@ -52,7 +52,7 @@ import {
 } from "./friction.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
-const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRuns: 2, digestMaxChars: 24000, leaseMs: 6 * 60 * 60 * 1000 };
+const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRuns: 2, digestMaxChars: 24000, leaseMs: 6 * 60 * 60 * 1000, verifyRuns: 3 };
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-friction-"));
@@ -238,6 +238,9 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
     },
     reopen: async (_repo, n) => {
       calls.push(`reopen:${n}`);
+    },
+    close: async (_repo, n) => {
+      calls.push(`close:${n}`);
     },
     updateIssueBody: async (_repo, n) => {
       calls.push(`update:${n}`);
@@ -1139,6 +1142,30 @@ test("an oversized oldest run never advances the watermark past later unread run
     await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 24 * 3600_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
     const ex = data.source().db.all<{ excerpt: string }>("SELECT excerpt FROM friction_signals WHERE kind = 'permission_block'").map((r) => r.excerpt);
     assert(ex.some((e) => e.includes("next")), `NEXT was dropped: ${JSON.stringify(ex)}`);
+  });
+});
+
+test("a byte-capped (truncated) run is ledgered but never counted as a clean run for fix verification (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const huge = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    const { engine } = engineStub({ runs: [{ key: "HUGE", at: new Date(t0.getTime() - 3600_000).toISOString(), records: huge }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all("SELECT run_key FROM friction_run_log"), [], "a truncated history cannot vouch for a clean run");
+  });
+});
+
+test("a truncated RE-READ revokes a run's earlier clean-run verification entry (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const run = { key: "GROWS", at: new Date(t0.getTime() - 3600_000).toISOString(), records: [rec("ASSISTANT", "small", [], 0)] };
+    const { engine } = engineStub({ runs: [run] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log").map((r) => r.run_key), ["GROWS"]);
+    run.records = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    run.at = new Date(t0.getTime() + 30 * 60_000).toISOString();
+    await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 60 * 60_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all("SELECT run_key FROM friction_run_log"), [], "a truncated re-read cannot keep vouching for the run");
   });
 });
 
