@@ -328,6 +328,18 @@ function launchGeneration(processKey: string | null | undefined): bigint | null 
   return typeof processKey === "string" && /^[0-9]+$/.test(processKey) ? BigInt(processKey) : null;
 }
 
+/** Lease precedence for a feature run (issue #1071 review): the child PR loop's lease wins when it
+ * HAS one (its agent is the active one); otherwise fall back to the poller-projected implement-cell
+ * lease on the feature row — e.g. the PR row exists but its loop agent hasn't activated yet while the
+ * implement agent still holds its job. Worker and deadline always come from the SAME source, never mixed. */
+export function featureLease(
+  child: { activeWorker: string | null; leaseUntil: string | null } | null | undefined,
+  feature: { active_worker?: string | null; lease_until?: string | null },
+): { activeWorker: string | null; leaseUntil: string | null } {
+  if (child?.activeWorker) return { activeWorker: child.activeWorker, leaseUntil: child.leaseUntil };
+  return { activeWorker: feature.active_worker ?? null, leaseUntil: feature.active_worker ? (feature.lease_until ?? null) : null };
+}
+
 function withChildKeys(view: RunView): RunView {
   const keys = [...view.processInstanceKeys];
   for (const c of view.children) for (const k of c.processInstanceKeys) if (!keys.includes(k)) keys.push(k);
@@ -386,8 +398,9 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
       // its loop, the loop's worker/lease is the active one.
-      activeWorker: child?.activeWorker ?? null,
-      leaseUntil: child?.leaseUntil ?? null,
+      // Before the PR exists, the implement-cell agent's lease is the poller-projected one on the
+      // feature row (issue #1071).
+      ...featureLease(child, feature),
       prUrl: child?.prUrl ?? (parsePr(feature.pr_key)?.url ?? null),
       openEscalation: openEsc ?? child?.openEscalation ?? null,
       // A delegating feature's blocking incident lives on its child PR's loop: propagate it (the
