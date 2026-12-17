@@ -1861,9 +1861,9 @@ async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGr
     if (useGhHere) {
       const args = ["api", "graphql", "-f", `query=${query}`];
       for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
-      return JSON.parse(await runGh(args, { timeoutMs }));
+      return JSON.parse(await runGh(args, { timeoutMs, site: "github.strict-graphql" }));
     }
-    const r = await githubFetch("https://api.github.com/graphql", {
+    const r = await githubFetch("https://api.github.com/graphql", { site: "github.strict-graphql",
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query, variables: vars }),
@@ -2213,7 +2213,7 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
   return async (query, _ctx) => {
     // `_ctx.site` is the call-site label for per-site quota instrumentation (issue #1345).
     if (await useGh()) {
-      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`]);
+      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`], { site: "github.pr-snapshot" });
       const parsed = parseGhIncludeOutput(r.stdout);
       const bag = { get: (k: string) => parsed.headers.get(k.toLowerCase()) ?? null };
       if (parsed.status !== null) recordGithubQuota(bag);
@@ -2230,7 +2230,7 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
       return { payload, headers: bag };
     }
     if (!token) throw new GithubReadError("no GitHub transport available for the PR snapshot");
-    const res = await githubFetch("https://api.github.com/graphql", {
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.pr-snapshot",
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query }),
@@ -4235,8 +4235,9 @@ export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelin
  * (gh killed / fetch aborted → `null`) so a stalled read can never wedge the poll loop (PR #1314 review). */
 export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
-  const query =
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}",
+  );
   const parse = (raw: unknown): boolean | null => {
     if (raw === null || typeof raw !== "object") return null;
     // A partial GraphQL response (errors present) is unreadable — fail closed (PR #1314 review).
@@ -4250,11 +4251,11 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   };
   try {
     if (await useGh()) {
-      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs });
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-hold" });
       return parse(JSON.parse(out));
     }
     if (!token) return null;
-    const res = await githubFetch("https://api.github.com/graphql", {
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-draft-hold",
       method: "POST",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
