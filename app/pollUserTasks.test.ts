@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
+import { issueStateCommand } from "./readiness.ts";
 import { pollUserTasks } from "./service.ts";
 import { readinessEscalationQuestion } from "./userTasks.ts";
 
@@ -327,6 +328,62 @@ test("pollUserTasks: a parked feature preflight names its blockers from the inst
   await pollUserTasks(data, engine);
   const row = (stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-pf-1350");
   assertEquals(String(row?.question).includes("capability o/up#7 in @o/up"), true);
+});
+
+test("pollUserTasks: a parked feature preflight names ONLY the probe that opened the task, read from its own scope (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1351", status: "running", process_key: "fp-1351", issue_url: "https://github.com/o/r/issues/1351", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({
+    "fp-1351": [
+      { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", formKey: "26" },
+      { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", formKey: "26" },
+    ],
+  });
+  const probe = (n: number) => ({ kind: "command", target: issueStateCommand("o/up", n), onTimeout: "escalate" });
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => [
+      { elementInstanceKey: "ei-a", processInstanceKey: "fp-1351", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-a" },
+      { elementInstanceKey: "ei-b", processInstanceKey: "fp-1351", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-b" },
+    ],
+    searchVariables: async (q: { name?: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-a") return [{ name: "escalatedProbe", value: JSON.stringify(probe(1)), isTruncated: false }];
+      // ut-b's probe row is clipped by the search: it must be re-read in full by key.
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-b") return [{ name: "escalatedProbe", value: "{", isTruncated: true, variableKey: "vk-b" }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify([probe(1), probe(2)]), isTruncated: false }];
+      return [];
+    },
+  });
+  const fetched: string[] = [];
+  await pollUserTasks(data, engine, undefined, {
+    fetchFullVariable: async (k) => {
+      fetched.push(k);
+      return k === "vk-b" ? JSON.stringify(probe(2)) : undefined;
+    },
+  });
+  const q = (k: string) => String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
+  assertEquals(q("ut-a").includes("waiting on o/up#1"), true);
+  assertEquals(q("ut-a").includes("o/up#2"), false);
+  assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
+  assertEquals(q("ut-b").includes("o/up#1"), false);
+  assertEquals(fetched, ["vk-b"]);
+});
+
+test("pollUserTasks: an unresolvable task probe falls back to the configured prerequisites, read in full when truncated (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1352", status: "running", process_key: "fp-1352", issue_url: "https://github.com/o/r/issues/1352", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({ "fp-1352": [{ userTaskKey: "ut-c", elementId: "readiness-escalation-pf", formKey: "26" }] });
+  const probes = [{ kind: "capability", target: "github-releases:o/up", match: { capabilityRef: "o/up#7", package: "@o/up" } }];
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => [],
+    searchVariables: async (q: { name?: string }) =>
+      q.name === "readinessProbes" ? [{ name: "readinessProbes", value: "[", isTruncated: true, variableKey: "vk-probes" }] : [],
+  });
+  await pollUserTasks(data, engine, undefined, { fetchFullVariable: async (k) => (k === "vk-probes" ? JSON.stringify(probes) : undefined) });
+  const q = String((stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-c")?.question);
+  assertEquals(q.includes("configured prerequisites:"), true);
+  assertEquals(q.includes("capability o/up#7 in @o/up"), true);
 });
 
 test("pollUserTasks: projects a readiness-escalation wait-gate task on a plan, with the wait-gate label as question (issue #674)", async () => {

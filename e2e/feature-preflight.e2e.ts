@@ -16,6 +16,7 @@
 // preflight e2e, so the whole flow runs offline. The implement agent (`senior:feature`) has no
 // worker registered here, so the instance simply parks on `implement-task` after the gate — we
 // assert on the cumulative taken sequence flows (the WASM engine folds completed variables away).
+import { advancePastTimer } from "./support/time.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -329,6 +330,58 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       for (let i = 0; i < 40; i++) await app.advanceTime(16_000);
       await app.settle();
       assert.equal((await escalations()).length, 0, "an acknowledged gate must not re-escalate within the next window");
+      // ...but acknowledging must not disable re-escalation: with the probe still failing, the gate
+      // stays quiet just before the P1D cap and escalates exactly once after it.
+      const DAY = 24 * 60 * 60 * 1000;
+      await advancePastTimer(app, DAY - 40 * 16_000 - 60_000);
+      assert.equal((await escalations()).length, 0, "no re-escalation just before the one-day cap");
+      await advancePastTimer(app, 120_000);
+      assert.equal((await escalations()).length, 1, "exactly one re-escalation once the one-day cap elapses");
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ACK ISOLATION (issue #1350): acknowledging one probe does not stretch a sibling probe's re-escalation window", async () => {
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ACK ISOLATION e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#14",
+          issue: "owner/repo#14",
+          readinessProbes: [
+            { kind: "command", target: "upstream-a", onTimeout: "escalate" },
+            { kind: "command", target: "upstream-b", onTimeout: "escalate" },
+          ],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#14",
+        }),
+      });
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const open = async () => (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "readiness-escalation-pf");
+      const first = await open();
+      assert.equal(first.length, 2, "both stalled probes escalate");
+      // Acknowledge only ONE probe. Its resolution must stay local to that probe's iteration: written to
+      // the process root it would drive the SIBLING's `be_pf_probe_timeout` (evaluated at timer creation)
+      // to the acknowledged P1D cap although nobody acknowledged it.
+      await app.engine.completeUserTask(first[0].userTaskKey, { resolution: "acknowledge" });
+      await app.settle();
+      const rootRes = (await app.engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessResolution" })).filter(
+        (r) => r.name === "readinessResolution" && r.value !== "null",
+      );
+      assert.deepEqual(rootRes, [], "an acknowledgement must not leak to the process root where a sibling probe's timer reads it");
+      const stillOpen = (await open()).filter((t) => t.userTaskKey !== first[0].userTaskKey);
+      assert.equal(stillOpen.length, 1, "the sibling's escalation stays open");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);

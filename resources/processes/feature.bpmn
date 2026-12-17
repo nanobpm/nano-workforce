@@ -164,6 +164,11 @@
       <bpmn:outgoing>f_readiness_skip</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:subProcess id="readiness-preflight" name="Await upstream readiness (preflight)">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="readinessResolution" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
       <bpmn:incoming>f_readiness_gate</bpmn:incoming>
       <bpmn:outgoing>f_readiness_done</bpmn:outgoing>
       <bpmn:multiInstanceLoopCharacteristics>
@@ -257,6 +262,7 @@
           <zeebe:userTask />
           <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
           <zeebe:ioMapping>
+            <zeebe:input source="=probe" target="escalatedProbe" />
             <zeebe:output source="=resolution" target="readinessResolution" />
             <zeebe:output source="=null" target="resolution" />
             <zeebe:output source="=null" target="answer" />

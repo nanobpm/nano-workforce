@@ -2,7 +2,7 @@
 // is "now-published", and spells out what acknowledge / abandon do.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readinessWaitLabel } from "./feature.ts";
+import { displaySafeCapabilityToken, readinessWaitLabel } from "./feature.ts";
 import { readFileSync } from "node:fs";
 import { issueStateCommand, parseProbe, type ReadinessProbe } from "./readiness.ts";
 import { READINESS_ACK_RECHECK_CAP, readinessEscalationQuestion } from "./userTasks.ts";
@@ -47,7 +47,8 @@ test("readinessEscalationQuestion: the fallback does not claim publication", () 
   for (const label of [null, undefined, "", "   "]) {
     const q = readinessEscalationQuestion(label);
     assert.doesNotMatch(q, /published/i);
-    assert.match(q, /not ready yet/);
+    assert.doesNotMatch(q, /not ready yet/);
+    assert.match(q, /timed out without confirming that the upstream is ready/);
     assert.match(q, /Abandon = end the run/);
   }
 });
@@ -73,4 +74,32 @@ test("readinessEscalationQuestion: a plan readiness-escalation promises neither 
 
 test("readinessEscalationQuestion: the feature preflight states the quiet window applies to current runs only", () => {
   assert.match(readinessEscalationQuestion(null), /runs started before this change re-escalate every probeTimeout/);
+});
+
+test("displaySafeCapabilityToken: only issue refs and npm package names are displayed (no credential-bearing URLs)", () => {
+  for (const ok of ["nanobpm/nano-ide#12", "#7", "@nanobpm/urban", "left-pad", "a.b_c"]) assert.equal(displaySafeCapabilityToken(ok), ok);
+  for (const bad of [
+    "https://user:secret@example.com/x",
+    "git+https://tok@example.com/o/r.git",
+    "user:token@example.com",
+    "@scope/pkg@https://x:y@example.com",
+    "o/r#1?token=abc",
+    "x y",
+    "",
+  ])
+    assert.equal(displaySafeCapabilityToken(bad), null, bad);
+});
+
+test("readinessWaitLabel: a credential-bearing capabilityRef or package is never echoed", () => {
+  const secret = "https://user:s3cret@example.com/o/r";
+  for (const match of [{ capabilityRef: secret, package: "@o/p" }, { capabilityRef: "o/r#1", package: secret }]) {
+    const label = readinessWaitLabel([{ kind: "capability", target: "github-releases:o/r", match }]);
+    assert.ok(label !== null && !label.includes("s3cret"), label ?? "");
+  }
+});
+
+test("readinessWaitLabel: configured mode names prerequisites, not current blockers", () => {
+  const label = readinessWaitLabel([blockedOn("o/r", 1), blockedOn("o/r", 2)], "configured");
+  assert.equal(label, "configured prerequisites: o/r#1, o/r#2");
+  assert.doesNotMatch(readinessEscalationQuestion(label), /waiting: configured/);
 });

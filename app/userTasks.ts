@@ -451,8 +451,8 @@ export function readinessEscalationQuestion(label?: string | null, gate: "featur
   // has NOT gone green. Name the blocker when the subject supplies it, but never assert its current
   // state (the label is configuration, not an observation), and spell out what each answer does.
   const what = t
-    ? `The readiness preflight timed out before it could confirm readiness (${/^waiting on /i.test(t) ? t : `waiting: ${t}`}); the blocker's current state is not verified here.`
-    : "The readiness preflight timed out before its ReadinessProbe went green — the upstream is not ready yet.";
+    ? `The readiness preflight timed out before it could confirm readiness (${/^(waiting on|configured prerequisites:) /i.test(t) ? t : `waiting: ${t}`}); the blocker's current state is not verified here.`
+    : "The readiness check timed out without confirming that the upstream is ready.";
   return `${what} ${gate === "feature-preflight" ? READINESS_ESCALATION_CHOICES : READINESS_GATE_ESCALATION_CHOICES}`;
 }
 

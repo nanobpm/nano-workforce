@@ -144,9 +144,17 @@ export interface FeatureRun {
   updated_at: string;
 }
 
-/** Display-safe token shape for a capability probe's `capabilityRef` / `package` (handles and npm
- *  package names). Anything else is dropped rather than echoed into the operator surface. */
-const SAFE_CAPABILITY_TOKEN = /^[A-Za-z0-9@._/#:-]{1,200}$/;
+/** Display-safe shapes for a capability probe's `capabilityRef` / `package`: an issue reference
+ *  (`owner/repo#N` or `#N`) or an npm package name (`name` / `@scope/name`). An ALLOWLIST of exact
+ *  shapes, not a character class: anything else (a URL, a `user:token@host` credential, free text) is
+ *  dropped rather than echoed into the persisted operator question (fail closed). */
+const SAFE_ISSUE_REF = /^(?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})?#\d{1,10}$/;
+const SAFE_NPM_PACKAGE = /^(?:@[a-z0-9-~][a-z0-9-._~]{0,100}\/)?[a-z0-9-~][a-z0-9-._~]{0,100}$/;
+export function displaySafeCapabilityToken(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return SAFE_ISSUE_REF.test(t) || SAFE_NPM_PACKAGE.test(t) ? t : null;
+}
 
 /** Pure: the "waiting on …" clause naming the real blockers a readiness-gated (`blockedOn`/`readiness`)
  *  preflight parks on (issue #1350), so the readiness escalation question names them instead of a generic
@@ -154,7 +162,12 @@ const SAFE_CAPABILITY_TOKEN = /^[A-Za-z0-9@._/#:-]{1,200}$/;
  *  claims a blocker is still open. A capability probe (`blockedOn` + `consumerPackage`) also names the
  *  awaited capability ref and package, so two blockers in one repository stay distinguishable.
  *  `null` for an ungated run. */
-export function readinessWaitLabel(probes: readonly unknown[] | null | undefined): string | null {
+export function readinessWaitLabel(
+  probes: readonly unknown[] | null | undefined,
+  /** `"configured"` when the probes are the run's whole configured list rather than the one probe that
+   *  timed out: the clause then names them as configured prerequisites, not as current blockers. */
+  mode: "blocker" | "configured" = "blocker",
+): string | null {
   if (!Array.isArray(probes) || probes.length === 0) return null;
   const parts: string[] = [];
   for (const p of probes) {
@@ -162,7 +175,8 @@ export function readinessWaitLabel(probes: readonly unknown[] | null | undefined
     if (base === undefined) continue;
     parts.push(base + capabilityDetail(p));
   }
-  return parts.length === 0 ? null : `waiting on ${parts.join(", ")}`;
+  if (parts.length === 0) return null;
+  return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
 }
 
 function capabilityDetail(p: unknown): string {
@@ -172,9 +186,8 @@ function capabilityDetail(p: unknown): string {
   if (typeof kind !== "string" || kind.trim() !== "capability" || typeof match !== "object" || match === null) return "";
   const ref: unknown = Reflect.get(match, "capabilityRef");
   const pkg: unknown = Reflect.get(match, "package");
-  const safe = (v: unknown): string | null => (typeof v === "string" && SAFE_CAPABILITY_TOKEN.test(v.trim()) ? v.trim() : null);
-  const r = safe(ref);
-  const k = safe(pkg);
+  const r = displaySafeCapabilityToken(ref);
+  const k = displaySafeCapabilityToken(pkg);
   if (!r && !k) return "";
   return ` (${[r ? `capability ${r}` : null, k ? `in ${k}` : null].filter((x) => x !== null).join(" ")})`;
 }
