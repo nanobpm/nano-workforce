@@ -181,8 +181,8 @@ test("loadStewardGrants: only a steward-claimed closer-look task with a live ste
 test("loadStewardGrants: win, revoke, then a stale predecessor steward row is rejected", async () => {
   const claims = [{ id: 1, user_task_key: "T1", subject_key: "o/r#5", subject_type: "pr", question: Q, outcome: "resolved", submitted_variables: JSON.stringify({ answer: "accept" }) }];
   const row = (id: number, reverted: number) => ({ id, user_task_key: "T1", actor_kind: "agent", actor_id: "escalation-steward:9", auto_applied: 0, reverted, variables_json: JSON.stringify({ answer: "accept" }) });
-  // id 1: a stale predecessor steward row left unreverted; id 2: the winning completion, later revoked.
-  let completions = [row(1, 0), row(2, 0)];
+  // A single unreverted first-hand steward accept row is unambiguous: it grants.
+  let completions = [row(2, 0)];
   // biome-ignore lint/suspicious/noExplicitAny: minimal DataLayer test double
   const data: any = {
     table: (name: string) => ({
@@ -190,9 +190,16 @@ test("loadStewardGrants: win, revoke, then a stale predecessor steward row is re
         name === "escalation_auto_resolutions" ? claims.filter((c) => c.subject_key === q.subject_key) : completions.filter((c) => c.user_task_key === q.user_task_key),
     }),
   };
-  assertEquals([...(await loadStewardGrants(data, "o/r#5")).keys()], ["T1"], "the live winning completion grants");
+  assertEquals([...(await loadStewardGrants(data, "o/r#5")).keys()], ["T1"], "the sole live completion grants");
+  // Stale predecessor (id 1) + revoked winner (id 2): never fall back to the stale row.
   completions = [row(1, 0), row(2, 1)];
   assertEquals((await loadStewardGrants(data, "o/r#5")).size, 0, "a revoked winner never falls back to the stale row");
+  // Overlapping deliveries: lower-ID winner (id 1) revoked, a newer failed attempt's row (id 2) left behind.
+  completions = [row(1, 1), row(2, 0)];
+  assertEquals((await loadStewardGrants(data, "o/r#5")).size, 0, "a stale newer row never authorises after the real winner is revoked");
+  // Both rows live: the winner cannot be identified, so fail closed.
+  completions = [row(1, 0), row(2, 0)];
+  assertEquals((await loadStewardGrants(data, "o/r#5")).size, 0, "an ambiguous multi-row ledger grants nothing");
 });
 
 test("gates: an agent-attributed acceptance WITHOUT the steward marker never counts", () => {
