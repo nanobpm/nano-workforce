@@ -280,3 +280,30 @@ test("summary: unattributed comes from range totals, clamped once", () => {
   assertEquals(s.totals.agent, 20);
   assertEquals(s.totals.unattributed, 1);
 });
+
+test("hour-boundary sample: its increase lands in the hour it opens, not lost from both", () => {
+  const db = githubUsageDb();
+  const reset = (T0 + 10 * H) / 1000;
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 100, reset } }), iso(T0 + 50 * 60_000));
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 130, reset } }), iso(T0 + H));
+  rollupGithubUsage(db, T0 + 2 * H + 60_000);
+  const rows = db.all<{ hour: string; used: number }>("SELECT hour, used FROM github_pool_hourly WHERE pool = 'graphql' ORDER BY hour");
+  assertEquals(rows.reduce((a, r) => a + r.used, 0), 30);
+});
+
+test("github-usage writes defer (store nothing, keep the buffer) while another transaction is open", () => {
+  resetGithubUsageForTests();
+  const db = githubUsageDb();
+  recordGithubCall({ ts: iso(T0), site: "github.a", pool: "graphql", transport: "gh", status: 0, rateLimited: false, cost: 1 });
+  db.run("BEGIN"); // a foreign unit's open transaction on the shared connection
+  assertEquals(flushGithubCalls(db), 0);
+  assertEquals(recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 1, reset: 9e9 } }), iso(T0)), 0);
+  const ing = ingestAgentCalls(db, [agent()]);
+  assertEquals(ing.deferred, true);
+  assertEquals(ing.accepted, 0);
+  db.run("ROLLBACK"); // the foreign unit rolls back: nothing of ours was in it
+  assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM github_calls")[0]?.n, 0);
+  assertEquals(flushGithubCalls(db), 1); // the buffered call survived the deferral
+  assertEquals(ingestAgentCalls(db, [agent()]).accepted, 1);
+  assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM github_calls")[0]?.n, 2);
+});

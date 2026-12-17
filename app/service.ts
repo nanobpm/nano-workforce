@@ -102,6 +102,7 @@ import {
   useGh,
 } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
+import { githubFetch } from "./githubTransient.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage, withGithubStage } from "./githubUsage.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
@@ -6215,9 +6216,9 @@ export async function lookupMissingPr(
     const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
     // ONE deadline bounds the whole token-mode lookup (both requests and the body read).
     const signal = AbortSignal.timeout(timeoutMs);
-    const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { headers, signal });
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "service.lookup-missing-pr", headers, signal });
     if (r.status === 404) {
-      const probe = await fetch(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=1`, { headers, signal });
+      const probe = await githubFetch(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=1`, { site: "service.lookup-missing-pr", headers, signal });
       return probe.ok ? "not_found" : null;
     }
     if (!r.ok) return null;

@@ -207,15 +207,36 @@ export function isRateLimited(status: number | null, text = ""): boolean {
   return status === 429 || /rate[ _]limit|abuse detection/i.test(text);
 }
 
-/** Persist the buffered nwf calls. Returns rows written. */
-export function flushGithubCalls(db: SqliteDb): number {
-  const calls = drainGithubCalls();
-  for (const c of calls) {
-    db.run(
-      "INSERT INTO github_calls (ts, source, key, pool, transport, status, rate_limited, cost, duration_ms) VALUES (?, 'nwf', ?, ?, ?, ?, ?, ?, ?)",
-      [c.ts, c.site, c.pool, c.transport, c.status, c.rateLimited ? 1 : 0, c.cost, c.durationMs ?? null],
-    );
+/** Run `fn` in a transaction this unit OWNS on the shared connection. While another unit (an async
+ * worker) holds one, writing would JOIN it and vanish on its rollback — so defer instead (`ran: false`,
+ * nothing written). Every github-usage write goes through here. */
+export function inOwnTransaction<T>(db: SqliteDb, fn: () => T): { ran: true; value: T } | { ran: false } {
+  if (!tryBegin(db)) return { ran: false };
+  try {
+    const value = fn();
+    db.run("COMMIT");
+    return { ran: true, value };
+  } catch (err) {
+    db.run("ROLLBACK");
+    throw err;
   }
+}
+
+/** Persist the buffered nwf calls in an owned transaction; the buffer is trimmed only AFTER the
+ * commit, so a deferral or a failed write keeps the calls for the next flush. Returns rows written
+ * (0 when deferred). */
+export function flushGithubCalls(db: SqliteDb): number {
+  const calls = buffer.slice();
+  const r = inOwnTransaction(db, () => {
+    for (const c of calls) {
+      db.run(
+        "INSERT INTO github_calls (ts, source, key, pool, transport, status, rate_limited, cost, duration_ms) VALUES (?, 'nwf', ?, ?, ?, ?, ?, ?, ?)",
+        [c.ts, c.site, c.pool, c.transport, c.status, c.rateLimited ? 1 : 0, c.cost, c.durationMs ?? null],
+      );
+    }
+  });
+  if (!r.ran) return 0;
+  buffer.splice(0, calls.length);
   if (dropped > 0) {
     console.warn(`[github-usage] ${dropped} nwf call record(s) dropped (buffer full between flushes)`);
     dropped = 0;
@@ -294,8 +315,18 @@ export function validateAgentCall(raw: unknown): { ok: true; call: AgentGithubCa
   return { ok: true, call };
 }
 
-/** Ingest a batch: valid records are stored, invalid ones are reported by index and skipped. */
-export function ingestAgentCalls(db: SqliteDb, records: readonly unknown[]): { accepted: number; rejected: { index: number; error: string }[] } {
+/** Ingest a batch in an owned transaction: valid records are stored, invalid ones are reported by index
+ * and skipped. `deferred: true` (nothing stored) while another unit holds a transaction on the shared
+ * connection — the caller must NOT report the batch accepted (it answers 503 so the broker retries). */
+export function ingestAgentCalls(
+  db: SqliteDb,
+  records: readonly unknown[],
+): { accepted: number; rejected: { index: number; error: string }[]; deferred: boolean } {
+  const r = inOwnTransaction(db, () => ingestAgentCallsUnsafe(db, records));
+  return r.ran ? { ...r.value, deferred: false } : { accepted: 0, rejected: [], deferred: true };
+}
+
+function ingestAgentCallsUnsafe(db: SqliteDb, records: readonly unknown[]): { accepted: number; rejected: { index: number; error: string }[] } {
   const rejected: { index: number; error: string }[] = [];
   let accepted = 0;
   records.forEach((raw, index) => {
@@ -329,8 +360,14 @@ interface RateSampleRow {
   reset_at: string;
 }
 
-/** Store a `GET /rate_limit` body change-only per sampled pool. Returns rows written. */
+/** Store a `GET /rate_limit` body change-only per sampled pool, in an owned transaction (deferred — 0
+ * rows — while another unit holds one; the next pass re-samples). Returns rows written. */
 export function recordRateLimitSamples(db: SqliteDb, body: unknown, nowIso: string): number {
+  const r = inOwnTransaction(db, () => recordRateLimitSamplesUnsafe(db, body, nowIso));
+  return r.ran ? r.value : 0;
+}
+
+function recordRateLimitSamplesUnsafe(db: SqliteDb, body: unknown, nowIso: string): number {
   const resources = body !== null && typeof body === "object" ? Reflect.get(body, "resources") : undefined;
   if (resources === null || typeof resources !== "object") return 0;
   let written = 0;
@@ -416,8 +453,8 @@ export function sampleCoverageMs(samples: readonly RateSampleRow[], fromMs: numb
 
 function poolSamplesFor(db: SqliteDb, pool: string, fromIso: string, toIso: string): RateSampleRow[] {
   return [
-    ...db.all<RateSampleRow>("SELECT * FROM github_rate_samples WHERE pool = ? AND sampled_at <= ? ORDER BY sampled_at DESC, id DESC LIMIT 1", [pool, fromIso]),
-    ...db.all<RateSampleRow>("SELECT * FROM github_rate_samples WHERE pool = ? AND sampled_at > ? AND sampled_at < ? ORDER BY sampled_at, id", [pool, fromIso, toIso]),
+    ...db.all<RateSampleRow>("SELECT * FROM github_rate_samples WHERE pool = ? AND sampled_at < ? ORDER BY sampled_at DESC, id DESC LIMIT 1", [pool, fromIso]),
+    ...db.all<RateSampleRow>("SELECT * FROM github_rate_samples WHERE pool = ? AND sampled_at >= ? AND sampled_at < ? ORDER BY sampled_at, id", [pool, fromIso, toIso]),
   ];
 }
 

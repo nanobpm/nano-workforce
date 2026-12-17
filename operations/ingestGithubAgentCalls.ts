@@ -24,7 +24,10 @@ export default defineOperation("ingestGithubAgentCalls", ({ req, body }, app) =>
   }
   const records: unknown = body && typeof body === "object" ? Reflect.get(body, "records") : undefined;
   if (!Array.isArray(records)) return { status: 400, body: { error: "records must be an array" } };
-  const result = ingestAgentCalls(app.data.source().db, records);
+  const { deferred, ...result } = ingestAgentCalls(app.data.source().db, records);
+  // Another unit holds a transaction on the shared connection: writing now would join it (and vanish on
+  // its rollback), so store nothing and ask the broker to retry rather than report a false accept.
+  if (deferred) return { status: 503, body: { error: "busy: retry the batch" } };
   if (result.rejected.length > 0) app.log.warn(`ingestGithubAgentCalls: ${result.rejected.length} record(s) rejected`);
   return { status: 200, body: result };
 });

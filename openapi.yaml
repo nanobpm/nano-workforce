@@ -1525,8 +1525,6 @@ components:
           type: array
           maxItems: 5000
           items:
-            type: object
-            additionalProperties: true
             description: "{ts, host, worker, jobType, jobKey?, repo?, command, pool, exitCode, rateLimited, durationMs, cost?} — command is a normalised class (pr view, api graphql, api rest), never raw args."
     GithubAgentCallRejection:
       type: object
@@ -6636,6 +6634,12 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: The store is busy (another transaction is open); nothing was stored — retry the batch.
           content:
             application/json:
               schema:

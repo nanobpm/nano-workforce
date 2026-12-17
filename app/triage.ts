@@ -25,6 +25,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { readEnv } from "./contracts.ts";
 import { fetchDefaultBranch, runGh, useGh } from "./github.ts";
+import { githubFetch } from "./githubTransient.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_IO_TIMEOUT_MS, type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -133,7 +134,8 @@ function str(v: unknown): string | null {
 export function triageGithub(token: string): TriageGithub {
   const rest = async (method: string, path: string, body?: unknown): Promise<unknown> => {
     if (!token) throw new Error("no GitHub transport: gh is unavailable and GITHUB_TOKEN is unset");
-    const r = await fetch(`https://api.github.com/${path}`, {
+    const r = await githubFetch(`https://api.github.com/${path}`, {
+      site: "triage.triage-github",
       method,
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),

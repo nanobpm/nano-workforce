@@ -73,3 +73,22 @@ test("ingest stores valid records and rejects bad ones by index without breaking
   assertEquals(rows.length, 2);
   assertEquals([rows[0]?.source, rows[0]?.key, rows[0]?.host, rows[0]?.job_type, rows[0]?.job_key, rows[0]?.transport], ["agent", "pr checks", "merlin", "senior:feature", "123", "broker"]);
 });
+
+test("ingest answers 503 and stores nothing while another transaction holds the connection", async () => {
+  const db = githubUsageDb();
+  db.run("BEGIN");
+  const res = (await handler(input({ records: [good] }) as never, app(db))) as Res;
+  db.run("ROLLBACK");
+  assertEquals(res.status, 503);
+  assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM github_calls")[0]?.n, 0);
+});
+
+test("openapi: batch items are unconstrained so non-object records reach per-record validation", async () => {
+  const { readFileSync } = await import("node:fs");
+  const spec = readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8");
+  const block = spec.slice(spec.indexOf("    GithubAgentCallBatch:"), spec.indexOf("    GithubAgentCallRejection:"));
+  assertEquals(/type: object\s+additionalProperties/.test(block.slice(block.indexOf("items:"))), false);
+  const res = (await handler(input({ records: [good, null] }) as never, app(githubUsageDb()))) as Res;
+  assertEquals(res.body.accepted, 1);
+  assertEquals(res.body.rejected?.map((r) => r.index), [1]);
+});
