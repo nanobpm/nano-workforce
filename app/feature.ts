@@ -144,15 +144,39 @@ export interface FeatureRun {
   updated_at: string;
 }
 
-/** Pure: the `delivery_label` a readiness-gated (`blockedOn`/`readiness`) dispatch starts with — the
- *  real blockers the preflight parks on (issue #1350), so the readiness escalation question names them
- *  instead of a generic fallback. A `blockedOn` handle only releases once its issue closes / PR merges,
- *  so its displayed state while parked is "still open". `null` for an ungated run. */
-export function readinessWaitLabel(probes: readonly ReadinessProbe[] | null | undefined): string | null {
-  const targets = blockedOnOf(probes);
-  if (!targets || targets.length === 0) return null;
-  const parts = targets.map((t) => (/^[^\s#]+\/[^\s#]+#\d+$/.test(t) ? `${t} (still open: not yet closed/merged)` : t));
-  return `waiting on ${parts.join(", ")}`;
+/** Display-safe token shape for a capability probe's `capabilityRef` / `package` (handles and npm
+ *  package names). Anything else is dropped rather than echoed into the operator surface. */
+const SAFE_CAPABILITY_TOKEN = /^[A-Za-z0-9@._/#:-]{1,200}$/;
+
+/** Pure: the "waiting on …" clause naming the real blockers a readiness-gated (`blockedOn`/`readiness`)
+ *  preflight parks on (issue #1350), so the readiness escalation question names them instead of a generic
+ *  fallback. STATE-NEUTRAL: it is derived from the configured probes, not from an observation, so it never
+ *  claims a blocker is still open. A capability probe (`blockedOn` + `consumerPackage`) also names the
+ *  awaited capability ref and package, so two blockers in one repository stay distinguishable.
+ *  `null` for an ungated run. */
+export function readinessWaitLabel(probes: readonly unknown[] | null | undefined): string | null {
+  if (!Array.isArray(probes) || probes.length === 0) return null;
+  const parts: string[] = [];
+  for (const p of probes) {
+    const [base] = blockedOnOf([p]) ?? [];
+    if (base === undefined) continue;
+    parts.push(base + capabilityDetail(p));
+  }
+  return parts.length === 0 ? null : `waiting on ${parts.join(", ")}`;
+}
+
+function capabilityDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "capability" || typeof match !== "object" || match === null) return "";
+  const ref: unknown = Reflect.get(match, "capabilityRef");
+  const pkg: unknown = Reflect.get(match, "package");
+  const safe = (v: unknown): string | null => (typeof v === "string" && SAFE_CAPABILITY_TOKEN.test(v.trim()) ? v.trim() : null);
+  const r = safe(ref);
+  const k = safe(pkg);
+  if (!r && !k) return "";
+  return ` (${[r ? `capability ${r}` : null, k ? `in ${k}` : null].filter((x) => x !== null).join(" ")})`;
 }
 
 export const FEATURE_RUN_STATUSES = [
@@ -869,7 +893,7 @@ async function startFeatureSerialized(
       // exists, so a poller-driven convergence (re-)enrollment recovers it with no job variables.
       custom_instructions: instructions,
       outcome: null,
-      delivery_label: readinessWaitLabel(readinessProbes),
+      delivery_label: null,
       // Clear the operator tick-off so a re-dispatched run is NOT silently dropped into History when
       // it next settles: a stale `acknowledged_at` from the prior terminal run would make
       // `deriveListBucket` flip the row to 'history' the moment it completes again, skipping the
@@ -899,7 +923,7 @@ async function startFeatureSerialized(
       // survives a worker/poller enrollment race or an interrupted handoff.
       custom_instructions: instructions,
       outcome: null,
-      delivery_label: readinessWaitLabel(readinessProbes),
+      delivery_label: null,
       created_at: ts,
       launched_at: ts,
       updated_at: ts,

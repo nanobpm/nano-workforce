@@ -67,7 +67,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
-import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
+import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, readinessWaitLabel, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import { defaultFollowUpGithub } from "./followUpGithub.ts";
 import { clearFollowUpPolicy, FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys, pollFollowUps } from "./followUps.ts";
@@ -9100,10 +9100,23 @@ async function reconcileEscalationInboxPass(
         // The leading readiness/capability gate stalled: surface WHAT it is waiting on. The wait-gate
         // projection already rendered that clause on the subject row (`plans.wait_gate_label`, or the
         // feature preflight's `delivery_label`), with a static readiness-stalled fallback (#674).
-        question = readinessEscalationQuestion(
-          subj?.waitGateLabel ?? null,
-          elementId === READINESS_ESCALATION_PF_ELEMENT ? "feature-preflight" : "wait-gate",
-        );
+        if (elementId === READINESS_ESCALATION_PF_ELEMENT) {
+          // Issue #1350 review: derive the feature preflight's blocker clause from the instance's OWN
+          // seeded `readinessProbes` at the moment it is parked, rather than persisting it on the run's
+          // `delivery_label` (which would go stale once the preflight exits). Fail-open to the subject.
+          let pfLabel: string | null = null;
+          try {
+            const [row] = (
+              await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" })
+            ).filter((r) => r.name === "readinessProbes");
+            if (row && !row.isTruncated) pfLabel = readinessWaitLabel(JSON.parse(row.value));
+          } catch (err) {
+            console.error(`[poller] readiness preflight probes (${processInstanceKey}): ${err}`);
+          }
+          question = readinessEscalationQuestion(pfLabel ?? subj?.waitGateLabel ?? null, "feature-preflight");
+        } else {
+          question = readinessEscalationQuestion(subj?.waitGateLabel ?? null, "readiness-gate");
+        }
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);

@@ -310,6 +310,25 @@ test("pollUserTasks: projects a readiness-escalation-pf preflight task on a feat
   assertEquals(byKey["ut-readiness-pf"].form_key, "26");
 });
 
+test("pollUserTasks: a parked feature preflight names its blockers from the instance's live readinessProbes (#1350)", async () => {
+  // The label is derived at park time from the instance's own seeded probes, never persisted on the
+  // run's delivery_label (which would go stale once the preflight exits).
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1350", status: "running", process_key: "fp-1350", issue_url: "https://github.com/o/r/issues/1350", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({ "fp-1350": [{ userTaskKey: "ut-pf-1350", elementId: "readiness-escalation-pf", formKey: "26" }] });
+  const probes = [{ kind: "capability", target: "github-releases:o/up", match: { capabilityRef: "o/up#7", package: "@o/up" } }];
+  const engine = Object.assign(base, {
+    searchVariables: async (q: { name?: string; processInstanceKey?: string }) =>
+      q.name === "readinessProbes" && q.processInstanceKey === "fp-1350"
+        ? [{ name: "readinessProbes", value: JSON.stringify(probes), isTruncated: false }]
+        : [],
+  });
+  await pollUserTasks(data, engine);
+  const row = (stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-pf-1350");
+  assertEquals(String(row?.question).includes("capability o/up#7 in @o/up"), true);
+});
+
 test("pollUserTasks: projects a readiness-escalation wait-gate task on a plan, with the wait-gate label as question (issue #674)", async () => {
   // The standalone inter-epic wait-gate cell (readiness-gate.bpmn / wait-gate.bpmn) parks a dependent
   // epic on `readiness-escalation` when its bounded capability wait elapses. It surfaces on the plan
@@ -339,9 +358,9 @@ test("pollUserTasks: projects a readiness-escalation wait-gate task on a plan, w
   assertEquals(byKey["ut-readiness"].subject_key, "o/r#700");
   assertEquals(
     byKey["ut-readiness"].question,
-    readinessEscalationQuestion("escalated · still waiting on @scope/producer@2.0.0 after 24h", "wait-gate"),
+    readinessEscalationQuestion("escalated · still waiting on @scope/producer@2.0.0 after 24h", "readiness-gate"),
   );
-  // A wait-gate acknowledge releases the gate — it must not promise a quiet re-check (issue #1350).
+  // A plan readiness-escalation may be a wait-gate or a capability readiness-gate: promise neither (#1350).
   assertEquals(String(byKey["ut-readiness"].question).includes("keep waiting"), false);
 });
 

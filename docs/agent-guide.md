@@ -201,7 +201,7 @@ agent identity for attribution.
 | Implementation task (`feature-escalation`) | `{ "resolution": "answer", "answer": "…" }` or `{ "resolution": "abandon" }` |
 | Plan review (`plan-review-decision`) | `{ "directive": "revise", "notes": "…" }` (fresh review budget) or `{ "directive": "proceed" }` |
 | Trial merge (`trial-merge-decision`) | `{ "action": "rebase", "notes": "…" }`; `action` is `proceed`, `rebase` or `abandon` (`notes` optional) |
-| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after `P1D` (not every `probeTimeout`); `{ "resolution": "abandon" }` ends the run |
+| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after `P1D` (not every `probeTimeout`; runs started on a pre-#1350 `feature` definition stay pinned and keep the old cadence); while acknowledged, the last-attempt capability verification also runs on that `P1D` cadence; `{ "resolution": "abandon" }` ends the run |
 
 ```bash
 # tool: completeUserTask

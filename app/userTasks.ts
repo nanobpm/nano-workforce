@@ -445,25 +445,29 @@ export function latestTrialMergeQuestion(audits: readonly TrialMergeAuditRow[]):
  *  (issue #1350) — mirrors the `be_pf_probe_timeout` FEEL in `resources/processes/feature.bpmn`. */
 export const READINESS_ACK_RECHECK_CAP = "P1D";
 
-export function readinessEscalationQuestion(label?: string | null, gate: "feature-preflight" | "wait-gate" = "feature-preflight"): string {
+export function readinessEscalationQuestion(label?: string | null, gate: "feature-preflight" | "readiness-gate" = "feature-preflight"): string {
   const t = typeof label === "string" ? label.trim().replace(/[.\s]+$/, "") : "";
   // Issue #1350: never claim the upstream is published — the gate only escalates because the probe
-  // has NOT gone green. Name the blocker when the subject supplies it, and spell out what each answer
-  // does, including the quiet re-check window an acknowledge buys.
+  // has NOT gone green. Name the blocker when the subject supplies it, but never assert its current
+  // state (the label is configuration, not an observation), and spell out what each answer does.
   const what = t
-    ? `The readiness preflight timed out while still ${/^waiting on /i.test(t) ? t : `waiting: ${t}`}.`
+    ? `The readiness preflight timed out before it could confirm readiness (${/^waiting on /i.test(t) ? t : `waiting: ${t}`}); the blocker's current state is not verified here.`
     : "The readiness preflight timed out before its ReadinessProbe went green — the upstream is not ready yet.";
-  // Only the feature preflight's acknowledge re-parks the probe loop (feature.bpmn `pf_escalationAcked`);
-  // a standalone wait-gate's acknowledge releases the gate, so proceeding means going on without it.
-  return `${what} ${gate === "feature-preflight" ? READINESS_ESCALATION_CHOICES : WAIT_GATE_ESCALATION_CHOICES}`;
+  return `${what} ${gate === "feature-preflight" ? READINESS_ESCALATION_CHOICES : READINESS_GATE_ESCALATION_CHOICES}`;
 }
 
-/** The answer semantics for a standalone wait-gate readiness escalation (acknowledge releases it). */
-export const WAIT_GATE_ESCALATION_CHOICES = "Acknowledge = proceed without the upstream. Abandon = fail the gate.";
+/** The answer semantics for a plan-level `readiness-escalation` task. That element id is shared by the
+ *  standalone wait-gate (acknowledge releases the gate) and the capability readiness-gate (acknowledge
+ *  closes the task while the plan keeps waiting for a matching release), and the inbox cannot tell them
+ *  apart, so the wording promises neither a bypass nor a re-check. */
+export const READINESS_GATE_ESCALATION_CHOICES =
+  "Acknowledge = record the decision: a standalone wait-gate proceeds without the upstream, while a capability readiness-gate keeps waiting for a matching release. Abandon = fail the gate.";
 
-/** The answer semantics appended to every feature-preflight readiness escalation question (issue #1350). */
+/** The answer semantics appended to every feature-preflight readiness escalation question (issue #1350).
+ *  Runs started on a pre-#1350 `feature` definition stay pinned to it and still re-escalate every
+ *  `probeTimeout`, so the quiet window is stated as applying to current runs only. */
 export const READINESS_ESCALATION_CHOICES =
-  `Acknowledge = keep waiting: the gate keeps re-checking silently and proceeds as soon as the upstream lands, re-escalating only if it is still not ready after ${READINESS_ACK_RECHECK_CAP}. Abandon = end the run.`;
+  `Acknowledge = keep waiting: the gate keeps re-checking and proceeds as soon as the upstream lands, re-escalating only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} (runs started before this change re-escalate every probeTimeout). Abandon = end the run.`;
 
 export interface PrEscalationRow {
   id: number;
