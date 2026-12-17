@@ -27,6 +27,8 @@ type Responder = Output | Output[] | ((job: { variables: Record<string, unknown>
 
 const ALL_JOB_TYPES = [
   "senior:pr-review",
+  "lock.acquire",
+  "lock.release",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
@@ -40,6 +42,8 @@ const ALL_JOB_TYPES = [
 
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "converged", summary: "done" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},

@@ -25,6 +25,8 @@ type Job = { variables: Record<string, unknown> };
 const RESPONSES: Record<string, Output> = {
   "senior:pr-review": { status: "addressed", summary: "replied to every thread" },
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "no findings" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},

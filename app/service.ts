@@ -163,6 +163,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { rebindRepoLock, releasePrRunLock } from "./repoLockStore.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1848,6 +1849,15 @@ export async function startMerge(
       merge_human_approval: 0,
       updated_at: now(),
     });
+    // The PR run's repo lock (issue #1316) follows it into the merge stage: bind it to the merge-loop
+    // instance so a cancel of THAT instance (which releases by process key) frees it.
+    // Best-effort: the merge loop is already started; a failed rebind leaves the lock on the converge
+    // instance, which mark-merged / abandon still release by run key (and the reconciler sweeps).
+    try {
+      await rebindRepoLock(data, { repo: pr.repo, runKey: pr.prKey, processKey: String(processInstanceKey) });
+    } catch (err) {
+      console.warn(`[startMerge] ${pr.prKey} repo-lock rebind failed:`, err);
+    }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
 }
@@ -2844,6 +2854,15 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
     await tasks.update(t.id, { status: ABANDONED_STATUS, updated_at: ts });
   }
   await prs(data).update(prKey, { status: ABANDONED_STATUS, updated_at: ts });
+  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
+  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
+  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
+  // reconciler releases a lock whose run has ended.
+  try {
+    await releasePrRunLock(data, null, prKey);
+  } catch (err) {
+    console.warn(`[abandonClosedPr] ${prKey} repo-lock release failed:`, err);
+  }
 }
 
 /** Classify a wave-merge target PR against GitHub ground truth for the wave gate (#352):

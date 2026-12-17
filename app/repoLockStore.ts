@@ -9,6 +9,7 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { withKeyLock } from "./autoAccept.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
+import { parsePr } from "./prParse.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 
 /** The message a grant publishes, correlated on the run key (feature.bpmn `wait-lock`). */
@@ -323,4 +324,56 @@ export async function releaseRepoLocksConfirmed(
     }
   }
   return { confirmed: false, ...(error !== undefined ? { error } : {}) };
+}
+
+/** The run a lock job acts for (issue #1316): a feature run locks under its `featureKey`; a PR run
+ *  (convergence-loop / merge-loop) under its `prKey`. `featureKey` wins when both are in scope. */
+export function lockRunKeyOf(vars: { featureKey?: string | null; prKey?: string | null }): string | null {
+  const key = vars.featureKey || vars.prKey;
+  return typeof key === "string" && key.trim() !== "" ? key : null;
+}
+
+/**
+ * The live lock that already covers PR run `prKey` on behalf of its owning feature run (issue #1316):
+ * a feature run with `converge` hands its PR to the convergence loop while it still HOLDS its repo lock
+ * (released only after its converge cell). The PR run is that feature run's own handoff — it must not
+ * queue a second request, or an exclusive feature run would deadlock waiting on its own child. Returns
+ * the owning run key, or null when the PR run must lock in its own right.
+ */
+export async function coveringRunFor(data: DataLayer, repo: string, prKey: string): Promise<string | null> {
+  const rows = await data
+    .open()
+    .query<{ run_key: string }>(
+      `SELECT l."run_key" FROM "repo_locks" l JOIN "feature_runs" f ON f."feature_key" = l."run_key"
+        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND f."pr_key" = ? AND l."run_key" != ?`,
+      [normaliseRepo(repo), prKey, prKey],
+    );
+  return rows[0]?.run_key ?? null;
+}
+
+/**
+ * Hand a PR run's live lock to the instance that now owns the run (issue #1316): `startMerge` moves the
+ * PR run from its convergence-loop instance to a merge-loop instance, so the lock row's incarnation
+ * binding follows it — otherwise `nwf cancel` of the merge-loop instance (which releases by process key)
+ * would never find the lock and it would leak. Idempotent; a released row is left released.
+ */
+export async function rebindRepoLock(data: DataLayer, input: { repo: string; runKey: string; processKey: string }): Promise<void> {
+  const repo = normaliseRepo(input.repo);
+  await withKeyLock(lockKey(repo), async () => {
+    await data
+      .open()
+      .exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+        input.processKey,
+        repo,
+        input.runKey,
+      ]);
+  });
+}
+
+/** Release PR run `prKey`'s lock on its terminal edge (merged / abandoned — issue #1316). Unfenced: a
+ *  terminal PR run releases whichever incarnation holds it. A malformed key is a no-op. */
+export async function releasePrRunLock(data: DataLayer, engine: EngineClient | null, prKey: string): Promise<boolean> {
+  const pr = parsePr(prKey);
+  if (!pr) return false;
+  return (await releaseRepoLock(data, engine, { repo: pr.repo, runKey: prKey })).released;
 }

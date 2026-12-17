@@ -25,6 +25,8 @@ type Responder = Output | Output[] | ((job: Job) => Output);
 const ALL_JOB_TYPES = [
   "senior:pr-review",
   "senior:adversarial-review",
+  "lock.acquire",
+  "lock.release",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
@@ -42,6 +44,8 @@ const CLEAN = { adversarialFindings: "", adversarialSummary: "no findings" };
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "addressed", summary: "fixed" },
   "senior:adversarial-review": CLEAN,
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},

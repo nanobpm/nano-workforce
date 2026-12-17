@@ -31,6 +31,8 @@ async function boot(vars: Record<string, unknown>, held: string[] = []) {
       answers.push(v.answer);
       return { status: "converged", summary: "done" };
     },
+    "lock.acquire": () => ({ lockGranted: true }),
+    "lock.release": () => ({}),
     "pr.capture-head": () => ({ roundEntryHead: "sha" }),
     "pr.liveness-check": () => ({ prGone: "" }),
     "pr.persist-round": () => ({}),
