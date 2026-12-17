@@ -1,3 +1,13 @@
+## [0.268.0](https://github.com/nanobpm/nano-workforce/compare/v0.267.0...v0.268.0) (2026-12-17)
+
+### Features
+
+* **lock:** wire repo lock into plan-fanout.bpmn ([#1405](https://github.com/nanobpm/nano-workforce/issues/1405)) ([e9cca95](https://github.com/nanobpm/nano-workforce/commit/e9cca950a635a2a7872d83d6347c5fb9098f3f05)), closes [#1317](https://github.com/nanobpm/nano-workforce/issues/1317)
+
+### Bug Fixes
+
+* **merge:** route a deterministic merge-group failure to a fix round instead of re-enqueueing forever ([#1395](https://github.com/nanobpm/nano-workforce/issues/1395)) ([228ea84](https://github.com/nanobpm/nano-workforce/commit/228ea8412c88c4485265735ffd021301e3c2fc22)), closes [#1391](https://github.com/nanobpm/nano-workforce/issues/1391)
+
 ## [0.267.0](https://github.com/nanobpm/nano-workforce/compare/v0.266.1...v0.267.0) (2026-12-17)
 
 ### Features
