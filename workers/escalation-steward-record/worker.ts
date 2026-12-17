@@ -339,6 +339,8 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
           assessment: readAssessment(d.assessment),
           priorRounds,
           maxRounds: deps.maxRounds ?? closerLookMaxRounds(),
+          // ALL decision prose reaches the sensitive-surface check (review r4961732964).
+          decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null],
         });
         if (decision.kind === "abstain") {
           outcome = "abstained";

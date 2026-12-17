@@ -209,3 +209,12 @@ test("closerLookAbstainCategory: identifier-spelled sensitive names are detected
   assertEquals(closerLookAbstainCategory(["runs drop_table on rollback"]), "data-loss");
   assertEquals(closerLookAbstainCategory(["rename user_name to userName"]), null);
 });
+
+test("decideCloserLook: a sensitive finding in evidence or rationale abstains (review r4961732964)", () => {
+  for (const text of ["Reproduced SQL injection using an unauthenticated request", "the client_secret is logged"]) {
+    for (const decisionTexts of [[text, "fine"], ["checked", text]]) {
+      const d = decideCloserLook({ head: HEAD, question: Q, assessment: accept, priorRounds: 0, maxRounds: 3, decisionTexts });
+      assertEquals(d.kind, "abstain");
+    }
+  }
+});
