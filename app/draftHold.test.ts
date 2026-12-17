@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { adoptedConvergenceWarning } from "./effectiveSettings.ts";
-import { classifyDraftHold, isRecoveredDraftBody, RECOVERED_DRAFT_MARKER } from "./github.ts";
+import { classifyDraftHold, FIRST_PUSH_DRAFT_MARKER, isRecoveredDraftBody, RECOVERED_DRAFT_MARKER, shouldPromoteFirstPushDraft } from "./github.ts";
 import { recoveredPrBody } from "./implementReconcile.ts";
 
 test("classifyDraftHold: the latest draft transition decides; unreadable stays unknown (#1140)", () => {
@@ -48,4 +48,21 @@ test("parseDraftTimelineNodes: null or unrecognised nodes are unreadable, never 
   assertEquals(parseDraftTimelineNodes([{ __typename: "ConvertToDraftEvent" }, {}]), null);
   assertEquals(classifyDraftHold(parseDraftTimelineNodes([null])), null);
   assertEquals(parseDraftTimelineNodes([{ __typename: "ReadyForReviewEvent" }]), [{ type: "ReadyForReviewEvent" }]);
+});
+
+test("first-push draft (#846): the marker is nwf provenance, so a born first-push draft is never a human hold", () => {
+  const body = `Implements X.\n\n${FIRST_PUSH_DRAFT_MARKER}`;
+  assertEquals(isRecoveredDraftBody(body), true);
+  assertEquals(classifyDraftHold([], isRecoveredDraftBody(body)), false);
+});
+
+test("shouldPromoteFirstPushDraft (#846): only an unheld first-push draft is promoted", () => {
+  const body = `Implements X.\n\n${FIRST_PUSH_DRAFT_MARKER}`;
+  assertEquals(shouldPromoteFirstPushDraft(true, body, []), true, "born first-push draft");
+  assertEquals(shouldPromoteFirstPushDraft(false, body, []), false, "already ready");
+  assertEquals(shouldPromoteFirstPushDraft(true, "WIP: my own draft", []), false, "a human draft");
+  assertEquals(shouldPromoteFirstPushDraft(true, `x ${RECOVERED_DRAFT_MARKER}`, []), false, "a recovered draft waits for merge-stage validation");
+  assertEquals(shouldPromoteFirstPushDraft(true, body, [{ type: "ReadyForReviewEvent" }, { type: "ConvertToDraftEvent" }]), false, "a person re-drafted it: a hold");
+  assertEquals(shouldPromoteFirstPushDraft(true, body, null), false, "unreadable timeline fails closed");
+  assertEquals(shouldPromoteFirstPushDraft(true, null, []), false);
 });

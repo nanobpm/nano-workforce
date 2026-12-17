@@ -4207,9 +4207,85 @@ const LEGACY_RECOVERED_DRAFT_TEXTS = [
   "reconciled with the remote and opened this PR from the pushed branch itself (issue #967)",
 ];
 
-/** Pure: does this PR body prove nwf opened the PR as a recovered draft? */
+/** Provenance marker the implement agent (`resources/prompts/feature.md`) stamps into the body of the
+ * PR it opens AS A DRAFT (issue #846). The PR stays a draft through the first-push local adversarial
+ * pass, so a repo whose Copilot ruleset auto-reviews non-draft PRs on open cannot review the unhardened
+ * head; `pr.progress-check` marks it ready when it first parks the PR on `waiting_review`
+ * ({@link promoteFirstPushDraft}). Like {@link RECOVERED_DRAFT_MARKER}, it proves nwf opened the draft,
+ * so a born draft carrying it is never a human merge hold. */
+export const FIRST_PUSH_DRAFT_MARKER = "<!-- nwf:first-push-draft -->";
+
+/** Pure: does this PR body prove nwf opened the PR as a draft (a recovered draft, or the implement
+ * agent's first-push draft, issue #846)? */
 export function isRecoveredDraftBody(body: string | null | undefined): boolean {
-  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)));
+  return (
+    typeof body === "string" &&
+    (body.includes(RECOVERED_DRAFT_MARKER) || body.includes(FIRST_PUSH_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)))
+  );
+}
+
+/** Pure (issue #846): should the review-wait park promote this PR from draft to ready? Only a draft
+ * whose body carries {@link FIRST_PUSH_DRAFT_MARKER} and that no person has pulled back to draft (no
+ * trailing `ConvertToDraftEvent`; an unreadable timeline is `null` → never promoted). A recovered draft
+ * (issue #967) stays a draft until the merge stage validates it; a human-opened draft is never touched. */
+export function shouldPromoteFirstPushDraft(
+  isDraft: boolean,
+  body: string | null | undefined,
+  events: readonly DraftTimelineEvent[] | null,
+): boolean {
+  if (!isDraft || typeof body !== "string" || !body.includes(FIRST_PUSH_DRAFT_MARKER)) return false;
+  return classifyDraftHold(events, true) === false;
+}
+
+/** Outcome of {@link promoteFirstPushDraft}. */
+export type FirstPushDraftPromotion = "promoted" | "not-applicable" | "failed";
+
+/** Mark the implement agent's first-push draft ready for review (issue #846). Reads the PR's draft
+ * flag, body and draft-state timeline; when {@link shouldPromoteFirstPushDraft} holds it un-drafts the
+ * PR via {@link markPullRequestReady}. Best-effort and never throws: `failed` on any read/transport
+ * failure (the poller's Copilot solicitation still runs, and the merge stage's validated-draft
+ * promotion remains the backstop). */
+export async function promoteFirstPushDraft(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<FirstPushDraftPromotion> {
+  const [owner, name] = repo.split("/");
+  const query =
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+  try {
+    let raw: unknown;
+    if (await useGh()) {
+      raw = JSON.parse(
+        await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs }),
+      );
+    } else {
+      if (!token) return "failed";
+      const res = await githubFetch("https://api.github.com/graphql", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+        body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return "failed";
+      raw = await res.json();
+    }
+    if (raw === null || typeof raw !== "object") return "failed";
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return "failed";
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest");
+    if (pull === null || typeof pull !== "object") return "failed";
+    const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
+    const events = Array.isArray(nodes) ? parseDraftTimelineNodes(nodes) : null;
+    const body = Reflect.get(pull, "body");
+    if (!shouldPromoteFirstPushDraft(Reflect.get(pull, "isDraft") === true, typeof body === "string" ? body : null, events)) {
+      return "not-applicable";
+    }
+    return (await markPullRequestReady(repo, number, token)) ? "promoted" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)

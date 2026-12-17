@@ -211,6 +211,8 @@ function fakeApp(
 // biome-ignore lint/suspicious/noExplicitAny: test-only PR-state double (#988).
 let readPrStateForTest: ((repo: string, n: number) => Promise<any>) | undefined;
 
+let promoteDraftForTest: ((repo: string, n: number) => Promise<"promoted" | "not-applicable" | "failed">) | undefined;
+
 async function makeUnderTest(
   readHead: (repo: string, n: number) => Promise<string | null>,
   readAgentWork?: (
@@ -252,6 +254,7 @@ async function makeUnderTest(
     // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
     readRounds: rounds as any,
     readPrState: readPrStateForTest ?? (async () => null),
+    promoteDraft: promoteDraftForTest ?? (async () => "not-applicable"),
   });
 }
 
@@ -1557,4 +1560,59 @@ test("convergence-loop BPMN: persist-round promotes the review-stale status to p
   const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
   const persist = /<bpmn:serviceTask id="persist-round"[\s\S]*?<\/bpmn:serviceTask>/.exec(xml)?.[0] ?? "";
   assertStringIncludes(persist, '<zeebe:output source="=status" target="status" />');
+});
+
+test("progress-check: parking on waiting_review promotes the first-push draft AFTER the park write (#846)", async () => {
+  const calls: { repo: string; n: number; updatesBefore: number }[] = [];
+  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  promoteDraftForTest = async (repo, n) => {
+    calls.push({ repo, n, updatesBefore: updates.length });
+    return "promoted";
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    assertEquals(updates[0]!.patch.status, "waiting_review");
+    assertEquals(calls, [{ repo: "o/r", n: 1, updatesBefore: 1 }], "promoted once, after the park was written");
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: a failing draft promotion never blocks the park (#846)", async () => {
+  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  promoteDraftForTest = async () => {
+    throw new Error("boom");
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    assertEquals(out.progressed, true);
+    assertEquals(updates[0]!.patch.status, "waiting_review");
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: a round that escalates (no park) never promotes the draft (#846)", async () => {
+  let called = 0;
+  promoteDraftForTest = async () => {
+    called++;
+    return "promoted";
+  };
+  try {
+    const handler = await makeUnderTest(async () => "sha-1", async () => null);
+    const { app } = fakeApp({ last_round_head: "sha-1" });
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, roundEntryHead: "sha-1" } } as any, app as any);
+    assertEquals(out.progressed, false);
+    assertEquals(called, 0);
+  } finally {
+    promoteDraftForTest = undefined;
+  }
 });
