@@ -1,5 +1,6 @@
 // Issue #1398: the closer-look assessor — accept files the follow-up and posts the acceptance; a
 // send-back hands the loop a narrow instruction; security escalates; the send-back cap escalates.
+import { rejects } from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,6 +19,7 @@ import {
   decideOutcome,
   listAssessments,
   normaliseAssessment,
+  readAssessment,
 } from "./closerLookAssessor.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
@@ -39,7 +41,7 @@ async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   }
 }
 
-function fakeGithub() {
+function fakeGithub(opts: { unreadable?: boolean } = {}) {
   const issues: Array<{ repo: string; title: string; body: string; labels: string[] }> = [];
   const comments: Array<{ repo: string; number: number; body: string }> = [];
   const gh: AssessorGithub = {
@@ -49,6 +51,15 @@ function fakeGithub() {
     },
     comment: async (repo, number, body) => {
       comments.push({ repo, number, body });
+    },
+    findIssueByMarker: async (repo, marker) => {
+      if (opts.unreadable) throw new Error("unreadable");
+      const i = issues.findIndex((x) => x.repo === repo && x.body.includes(marker));
+      return i < 0 ? null : { number: 101 + i, url: `https://github.com/${repo}/issues/${101 + i}` };
+    },
+    hasCommentWithMarker: async (repo, number, marker) => {
+      if (opts.unreadable) throw new Error("unreadable");
+      return comments.some((c) => c.repo === repo && c.number === number && c.body.includes(marker));
     },
   };
   return { gh, issues, comments };
@@ -148,4 +159,55 @@ test("gate step and the per-repo switch: off restores the human path; an assesse
   assertEquals(closerLookAssessorEnabled(parseMergeProtocol({})), true);
   assertEquals(closerLookAssessorEnabled(parseMergeProtocol({ closerLookAssessor: true })), true);
   assertEquals(closerLookAssessorEnabled(parseMergeProtocol({ closerLookAssessor: false })), false);
+});
+
+test("accept: a lost write response is reconciled from the remote markers, never repeated", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." };
+    // Both writes land on GitHub but their responses are lost (the job fails after each).
+    const lossy: AssessorGithub = {
+      ...gh,
+      createIssue: async (repo, issue) => {
+        await gh.createIssue(repo, issue);
+        throw new Error("response lost");
+      },
+    };
+    await rejects(applyAssessment(data, lossy, ctx(HEAD, raw)));
+    assertEquals(issues.length, 1);
+    const lossyComment: AssessorGithub = {
+      ...gh,
+      comment: async (repo, n, body) => {
+        await gh.comment(repo, n, body);
+        throw new Error("response lost");
+      },
+    };
+    await rejects(applyAssessment(data, lossyComment, ctx(HEAD, raw)));
+    assertEquals(comments.length, 1);
+    // Redelivery adopts the filed issue and the posted comment; nothing is written twice.
+    const out = await applyAssessment(data, gh, ctx(HEAD, raw));
+    assertEquals(out.followUpUrl, "https://github.com/o/r/issues/101");
+    assertEquals(issues.length, 1);
+    assertEquals(comments.length, 1);
+    assertEquals(readAssessment(data, PR, HEAD)?.commentPosted, true);
+  });
+});
+
+test("accept: an unreadable marker lookup fails closed (no write)", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub({ unreadable: true });
+    await rejects(applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "perf", reason: "ok" })));
+    assertEquals(issues.length, 0);
+    assertEquals(comments.length, 0);
+  });
+});
+
+test("accept: overlapping deliveries for one (PR, head) file one follow-up and one comment", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." };
+    await Promise.all([applyAssessment(data, gh, ctx(HEAD, raw)), applyAssessment(data, gh, ctx(HEAD, raw))]);
+    assertEquals(issues.length, 1);
+    assertEquals(comments.length, 1);
+  });
 });

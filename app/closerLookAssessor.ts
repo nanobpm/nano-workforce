@@ -22,6 +22,7 @@
 // `nwf show`. A repo turns the assessor off with `closerLookAssessor: false` in its merge-protocol
 // descriptor, which restores the #1176 human assessment.
 import type { DataLayer } from "@nanobpm/urban";
+import { markerScanSince, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
 import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
@@ -283,6 +284,16 @@ export function recordAssessment(
 export interface AssessorGithub {
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, number: number, body: string): Promise<void>;
+  /** A trusted-author issue filed at/after `since` whose body carries `marker`, else null. Must THROW
+   *  when absence cannot be established (read failure / page cap) — never risk a duplicate follow-up. */
+  findIssueByMarker(repo: string, marker: string, since: string): Promise<{ number: number; url: string } | null>;
+  /** Is a trusted-author PR comment carrying `marker` already on the PR? Must THROW when unreadable. */
+  hasCommentWithMarker(repo: string, number: number, marker: string): Promise<boolean>;
+}
+
+/** The ONE lock key overlapping applications of an assessment for (PR, head) serialize on. */
+export function assessorLockKey(prKey: string, head: string): string {
+  return `closer-look-assessor:${prKey}@${head}`;
 }
 
 /** The gate-shaped result the apply step returns (routes like a converge-gate result). */
@@ -301,6 +312,16 @@ export async function applyAssessment(
   data: DataLayer,
   gh: AssessorGithub,
   ctx: { prKey: string; repo: string; prNumber: number; head: string; verdict: string; raw: Parameters<typeof normaliseAssessment>[0] },
+): Promise<AssessorResult> {
+  // Overlapping deliveries for one (PR, head) must not both pass the marker lookups and double-post:
+  // serialize the whole read → decide → effects sequence (same pattern as applyAutoAccept).
+  return withKeyLock(assessorLockKey(ctx.prKey, ctx.head), () => applyAssessmentExclusive(data, gh, ctx));
+}
+
+async function applyAssessmentExclusive(
+  data: DataLayer,
+  gh: AssessorGithub,
+  ctx: Parameters<typeof applyAssessment>[2],
 ): Promise<AssessorResult> {
   const a = normaliseAssessment(ctx.raw);
   const prior = readAssessment(data, ctx.prKey, ctx.head);
@@ -329,16 +350,29 @@ export async function applyAssessment(
       assessorDecision: "send-back",
     };
   }
-  // accept: file the follow-up first (reused on redelivery), then post the acceptance comment.
+  // accept: file the follow-up first (reused on redelivery), then post the acceptance comment. A write
+  // whose response was lost leaves no local trace, so before EITHER write reconcile the remote marker
+  // (fail closed: an unreadable lookup throws and the job retries rather than double-posting).
+  const accepted = (followUpUrl: string | null, commentPosted: boolean) =>
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted });
   let followUpUrl = prior?.decision === "accept" ? prior.followUpUrl : null;
   if (!followUpUrl) {
-    const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
-    followUpUrl = (await gh.createIssue(ctx.repo, { ...issue, labels: [DEFERRED_FROM_REVIEW_LABEL] })).url;
-    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted: false });
+    // Anchor the marker scan: a pending accept row exists BEFORE the issue is created.
+    if (prior?.decision !== "accept") accepted(null, false);
+    const since = markerScanSince(readAssessment(data, ctx.prKey, ctx.head)?.createdAt);
+    const existing = await gh.findIssueByMarker(ctx.repo, assessorFollowUpMarker(ctx.prKey, ctx.head), since);
+    if (existing) followUpUrl = existing.url;
+    else {
+      const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
+      followUpUrl = (await gh.createIssue(ctx.repo, { ...issue, labels: [DEFERRED_FROM_REVIEW_LABEL] })).url;
+    }
+    accepted(followUpUrl, false);
   }
   if (!(prior?.decision === "accept" && prior.commentPosted)) {
-    await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
-    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted: true });
+    if (!(await gh.hasCommentWithMarker(ctx.repo, ctx.prNumber, assessorCommentMarker(ctx.prKey, ctx.head)))) {
+      await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
+    }
+    accepted(followUpUrl, true);
   }
   return { ...none, convergeBlocked: false, followUpUrl, assessorDecision: "accept" };
 }

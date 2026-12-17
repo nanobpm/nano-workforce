@@ -100,7 +100,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { closerLookAssessorEnabled, loadMergeProtocol, loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, loadMergeProtocolChecked, loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -795,7 +795,12 @@ export async function autoAcceptWithPolicy(
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   assessor: {
-    enabled: async (_app, repo) => closerLookAssessorEnabled(await loadMergeProtocol(repo, process.env.GITHUB_TOKEN ?? "")),
+    // Checked load: an unreadable descriptor (null) means DISABLED, so a transient failure never
+    // overrides a repo's explicit `closerLookAssessor: false` with the default-on protocol.
+    enabled: async (_app, repo) => {
+      const protocol = await loadMergeProtocolChecked(repo, process.env.GITHUB_TOKEN ?? "");
+      return protocol !== null && closerLookAssessorEnabled(protocol);
+    },
     assessed: (app, prKey, head) => readAssessment(app.data, prKey, head) !== null,
   },
   closerLook: (app) => dbCloserLookStore(app.data),

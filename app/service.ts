@@ -249,7 +249,9 @@ const ADVERSARIAL_JOB_TYPE = "senior:adversarial-review";
  * review-round ↔ adversarial-review handoff (same `converging` status, different job type) never
  * flashes a phantom "queued". Typed `readonly string[]` (not `as const`) so `.includes(aString)`
  * needs no `as` cast at the read site. */
-const CONVERGENCE_AGENT_JOB_TYPES: readonly string[] = [REVIEW_JOB_TYPE, ADVERSARIAL_JOB_TYPE];
+/** The closer-look assessor agent (issue #1398) parks the loop while the PR reads `converging`. */
+export const CLOSER_LOOK_ASSESS_JOB_TYPE = "senior:closer-look-assess";
+const CONVERGENCE_AGENT_JOB_TYPES: readonly string[] = [REVIEW_JOB_TYPE, ADVERSARIAL_JOB_TYPE, CLOSER_LOOK_ASSESS_JOB_TYPE];
 /** Every external-agent job type the merge loop (`merge-loop.bpmn`) parks on while the PR reads
  * `merging` — the CI-fix cell (`senior:fix-ci`) and the rebase cell (`senior:rebase`). Issue #971:
  * without these, a PR in `merging` reported `activeWorker: null` while an agent held the job. */
