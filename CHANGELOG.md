@@ -1,3 +1,17 @@
+## [0.264.0](https://github.com/nanobpm/nano-workforce/compare/v0.263.2...v0.264.0) (2026-12-17)
+
+### Features
+
+* **sla:** three-hour (PT3H) agent SLA for senior:feature (implement) jobs ([#1337](https://github.com/nanobpm/nano-workforce/issues/1337)) ([e1f55f5](https://github.com/nanobpm/nano-workforce/commit/e1f55f5e3fda253b00559e61b530bfeb461387ba)), closes [#1336](https://github.com/nanobpm/nano-workforce/issues/1336) [#1336](https://github.com/nanobpm/nano-workforce/issues/1336) [#1336](https://github.com/nanobpm/nano-workforce/issues/1336) [#1336](https://github.com/nanobpm/nano-workforce/issues/1336)
+
+### Bug Fixes
+
+* **friction:** fence sweep writes with the lease holder token ([#1296](https://github.com/nanobpm/nano-workforce/issues/1296)) ([37cd402](https://github.com/nanobpm/nano-workforce/commit/37cd402836f603d5c16554c7d8411e129d74077b)), closes [#1074](https://github.com/nanobpm/nano-workforce/issues/1074) [#1075](https://github.com/nanobpm/nano-workforce/issues/1075)
+
+### Performance Improvements
+
+* **github:** batch PR reads into one tick-scoped GraphQL snapshot ([#1352](https://github.com/nanobpm/nano-workforce/issues/1352)) ([1bf8889](https://github.com/nanobpm/nano-workforce/commit/1bf8889893b3b2f1047c3d33f124d2c993d50840)), closes [#1344](https://github.com/nanobpm/nano-workforce/issues/1344)
+
 ## [0.263.2](https://github.com/nanobpm/nano-workforce/compare/v0.263.1...v0.263.2) (2026-12-17)
 
 ### Bug Fixes
