@@ -94,6 +94,10 @@ const SECURITY_RE = new RegExp(
         "cross[- ]tenant|multi[- ]tenant\\w*|customers?'? (?:data|records?)",
       // crypto
       "encrypt\\w*|decrypt\\w*|crypt\\w*|tls|ssl|https? downgrade|signature\\w*",
+      // isolation / code execution on the host
+      "sandbox\\w*|jail\\w*|breakout|container escapes?|escap(?:e|es|ed|ing) (?:the |its )?(?:sandbox|container|jail|chroot|vm)|" +
+        "chroot|seccomp|arbitrary (?:code|commands?|shell)|(?:remote )?code execution|command execution|execut\\w* (?:arbitrary|untrusted)|" +
+        "shell commands? on the host|on the host|host (?:filesystem|commands?|shell)|setuid|suid|root shell|escalat\\w* privileges?",
     ].join("|") +
     ")\\b",
   "i",

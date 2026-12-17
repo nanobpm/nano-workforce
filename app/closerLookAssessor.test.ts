@@ -264,3 +264,19 @@ test("decideOutcome: a security-category variant (e.g. `auth`) on an accept esca
     assertEquals(decideOutcome(a, 0).action, "escalate", category);
   }
 });
+
+test("sandbox escape / host command execution is a security concern for accept and send-back", () => {
+  const ok = { decision: "accept", category: "correctness", reason: "a trade-off", followUpTitle: "t", followUpBody: "b" };
+  const verdicts = [
+    "The child process can escape the sandbox and execute arbitrary commands on the host",
+    "container escape via the mounted socket",
+    "allows remote code execution",
+    "a jailbreak of the worker isolation",
+  ];
+  for (const v of verdicts) {
+    assertEquals(decideOutcome(normaliseAssessment(ok), 0, CLOSER_LOOK_SEND_BACK_CAP, v), { action: "escalate", why: "security" }, v);
+    assertEquals(decideOutcome(normaliseAssessment({ ...ok, reason: v }), 0), { action: "escalate", why: "security" }, v);
+    const sb = normaliseAssessment({ decision: "send-back", category: "correctness", instruction: `fix: ${v}` });
+    assertEquals(decideOutcome(sb, 0), { action: "escalate", why: "security" }, v);
+  }
+});

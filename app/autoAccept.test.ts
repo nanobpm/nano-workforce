@@ -95,7 +95,7 @@ test("#1133 classifier: below the threshold still escalates", () => {
 });
 
 test("#1133 classifier: a security finding must still escalate", () => {
-  for (const f of ["possible credential leak in logs", "token exposure via the URL", "SQL injection risk", "auth bypass"]) {
+  for (const f of ["possible credential leak in logs", "token exposure via the URL", "SQL injection risk", "auth bypass", "the child can escape the sandbox", "arbitrary command execution on the host"]) {
     const c = classifyResidualFindings({ ...base, findings: `${BENIGN}\n${f}` });
     assertEquals([c.decision, c.category], ["escalate", "security"], f);
   }
