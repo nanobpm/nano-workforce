@@ -4098,16 +4098,20 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
   const rsc = prot.required_status_checks;
   if (typeof rsc !== "object" || rsc === null) return [];
   const out: GithubRequiredCheck[] = [];
-  if ("contexts" in rsc && Array.isArray(rsc.contexts)) {
-    for (const c of rsc.contexts) if (typeof c === "string" && c !== "") out.push({ name: c });
-  }
+  // Structured `checks` first: GitHub mirrors each into `contexts` by name, so a name-only entry for
+  // a name `checks` already covers would add an unpinned requirement that defeats app matching.
+  const structured = new Set<string>();
   if ("checks" in rsc && Array.isArray(rsc.checks)) {
     for (const c of rsc.checks) {
       if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") {
         const appId = "app_id" in c && typeof c.app_id === "number" ? c.app_id : undefined;
         out.push(appId !== undefined ? { name: c.context, appId } : { name: c.context });
+        structured.add(c.context);
       }
     }
+  }
+  if ("contexts" in rsc && Array.isArray(rsc.contexts)) {
+    for (const c of rsc.contexts) if (typeof c === "string" && c !== "" && !structured.has(c)) out.push({ name: c });
   }
   return out;
 }

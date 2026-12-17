@@ -52,9 +52,15 @@ test("rulesetRequiredCheckNames reads required_status_checks rules and tolerates
 });
 
 test("classicProtectionRequiredCheckNames reads contexts and checks", () => {
-  assertEquals(classicProtectionRequiredCheckNames(CLASSIC), [{ name: "build" }, { name: "lint" }]);
+  assertEquals(classicProtectionRequiredCheckNames(CLASSIC), [{ name: "lint" }, { name: "build" }]);
   assertEquals(classicProtectionRequiredCheckNames({ name: "main", protected: false }), []);
   assertEquals(classicProtectionRequiredCheckNames(null), []);
+});
+
+test("classicProtectionRequiredCheckNames: a context mirrored by an app-pinned check stays app-pinned", () => {
+  const branch = { protection: { required_status_checks: { contexts: ["build", "lint"], checks: [{ context: "build", app_id: 123 }, { context: "lint", app_id: null }] } } };
+  const req = classicProtectionRequiredCheckNames(branch);
+  assertEquals(req, [{ name: "build", appId: 123 }, { name: "lint" }]);
 });
 
 test("UNSTABLE with a red ruleset-required check (no declared protocol) classifies blocked", async () => {
