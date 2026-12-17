@@ -18,7 +18,7 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
-import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
@@ -136,7 +136,7 @@ export async function readStallProtocol(
   repo: string,
   token: string,
   load: (repo: string, token: string) => Promise<MergeProtocol | null> = loadMergeProtocolChecked,
-  fetchRequired?: (repo: string, token: string) => Promise<string[]>,
+  fetchRequired?: (repo: string, token: string) => Promise<GithubRequiredCheck[]>,
 ): Promise<MergeProtocol | null> {
   const protocol = await load(repo, token);
   if (protocol === null) return null;

@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchGithubRequiredChecks, fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
+import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
@@ -57,7 +57,7 @@ export interface MergeProtocol {
   /** Issue #901: the checks GitHub itself requires on the default branch (rulesets + classic
    * protection), filled by {@link withGithubRequiredChecks} ONLY when the repo declares no
    * `requiredChecks`. Consulted solely by `requiredChecksVerdict` to block on a settled red one. */
-  githubRequiredChecks?: string[];
+  githubRequiredChecks?: GithubRequiredCheck[];
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
@@ -264,7 +264,7 @@ export async function withGithubRequiredChecks(
   protocol: MergeProtocol | null,
   repo: string,
   token: string,
-  fetchRequired: (repo: string, token: string) => Promise<string[]> = fetchGithubRequiredChecks,
+  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[]> = fetchGithubRequiredChecks,
 ): Promise<MergeProtocol | null> {
   if (protocol && protocol.requiredChecks.length > 0) return protocol;
   const names = await fetchRequired(repo, token).catch(() => []);

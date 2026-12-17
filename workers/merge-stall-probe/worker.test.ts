@@ -221,12 +221,12 @@ test("an unreadable policy between pending probes keeps the original pending dea
   const read = (load: () => Promise<MergeProtocol | null>) =>
     readStallProtocol("o/r", "", load, async () => {
       fetched = true;
-      return ["rustfmt"];
+      return [{ name: "rustfmt" }];
     });
   assertEquals(await read(async () => null), null);
   assertEquals(fetched, false);
   const ok = await read(async () => DEFAULT_MERGE_PROTOCOL);
-  assertEquals(ok?.githubRequiredChecks, ["rustfmt"]);
+  assertEquals(ok?.githubRequiredChecks, [{ name: "rustfmt" }]);
 
   const since = "2026-01-01T00:00:00.000Z";
   const base = { rounds: 0, max: 3, prevHead: "h", head: "h", mergeState: "waiting", pendingNames: ["ci"], timeout: "PT30M" };

@@ -995,8 +995,11 @@ export function landTimeFailingChecks(
   st: Pick<PrState, "failingChecks" | "failingCheckNames" | "headRefOid"> | null,
   attemptedHead: string | null | undefined,
 ): Pick<Out, "blockedByChecks" | "attemptFailingChecks" | "attemptFailingChecksList"> {
-  // A snapshot of a different head (or an unknown one) says nothing about why THIS attempt was refused.
-  if (!st || !attemptedHead || st.headRefOid !== attemptedHead || st.failingChecks <= 0) return { blockedByChecks: false };
+  // The re-read IS the current head's checks. They are stale only when the snapshot's head SHA is
+  // known AND differs from the attempted head (PR #1396 review); an unknown attempted head is not a
+  // difference. A snapshot with no head SHA cannot be tied to any head, so it is unreadable.
+  if (!st?.headRefOid || st.failingChecks <= 0) return { blockedByChecks: false };
+  if (attemptedHead && st.headRefOid !== attemptedHead) return { blockedByChecks: false };
   return {
     blockedByChecks: true,
     attemptFailingChecks: st.failingChecks,
