@@ -138,6 +138,7 @@
         <nano:shape id="RecordResultsIn" name="Finalize plan — input">
           <nano:extend name="planKey" type="string" />
           <nano:extend name="trialAction" type="string" optional="true" />
+          <nano:extend name="repo" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="CapsResolved" name="caps-resolved message payload (issue #289)">
           <nano:extend name="resolvedDepsBrief" type="string" optional="true" />

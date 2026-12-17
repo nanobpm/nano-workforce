@@ -13,6 +13,7 @@ function world() {
   // The urban runtime provisions the ADR-0065 tracking VIEWs; model their pass-through branch.
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
   raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   const published: { name: string; correlationKey?: string }[] = [];
   // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
   const engine: any = { publishMessage: async (m: { name: string; correlationKey?: string }) => void published.push(m) };
@@ -295,4 +296,25 @@ test("nwf cancel of a plan-fanout instance frees its bound plan lock (issue #131
   assertEquals(await releaseRepoLocksForProcess(data, engine, "plan-p"), 1);
   assertEquals(await liveRepoLocksForProcess(data, "plan-p"), 0);
   assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(runKey) as { state: string }).state, "released");
+});
+
+test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnation (cancel before acquire, stale restart)", async () => {
+  const { data, raw, engine } = world();
+  const plan = (key: string, status: string, processKey: string | null) =>
+    raw
+      .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES (?, ?, 9, 'u', ?, ?, 't', 't')`)
+      .run(key, REPO, status, processKey);
+  const count = () => (raw.prepare(`SELECT COUNT(*) AS n FROM repo_locks WHERE state IN ('held','queued')`).get() as { n: number }).n;
+  // Cancelled before its delayed acquire ran: nothing is created.
+  plan("o/r#9", "abandoned", "p1");
+  const cancelled = lockRunKeyOf({ planKey: "o/r#9" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: cancelled, mode: "exclusive", processKey: "p1" })).granted, false);
+  assertEquals(count(), 0);
+  // Restarted plan: the old instance's stale acquire cannot bind or overwrite the new one's lock.
+  plan("o/r#8", "dispatched", "p-new");
+  const restarted = lockRunKeyOf({ planKey: "o/r#8" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: restarted, mode: "exclusive", processKey: "p-new" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: restarted, mode: "shared", processKey: "p-old" })).granted, false);
+  const row = raw.prepare(`SELECT state, mode, process_key FROM repo_locks WHERE run_key = ?`).get(restarted) as Record<string, string>;
+  assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
 });

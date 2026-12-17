@@ -40,13 +40,15 @@ interface RepoLockRow {
   process_key: string | null;
 }
 
+const PLAN_RUN_KEY_PREFIX = "plan:";
+
 /** The ONE lock run key of a lock.acquire/lock.release job (issue #1317): a feature run locks on its
  *  `featureKey`; a plan-fanout run on `plan:<planKey>` — prefixed so an epic's plan can never share a
  *  `repo_locks` row (or a `lock-granted` correlation) with a feature run of the same issue key. The
  *  plan-fanout.bpmn `Message_lockGranted` correlation (`="plan:" + planKey`) mirrors this. */
 export function lockRunKeyOf(vars: { featureKey?: string | null; planKey?: string | null }): string | null {
   if (vars.featureKey) return vars.featureKey;
-  if (vars.planKey) return `plan:${vars.planKey}`;
+  if (vars.planKey) return `${PLAN_RUN_KEY_PREFIX}${vars.planKey}`;
   return null;
 }
 
@@ -186,22 +188,36 @@ async function regrant(
   return { grants, rows: await rowsFor(data, repo) };
 }
 
-/** Whether `processKey` is still the live incarnation of feature run `runKey`. A run with no
- *  feature row is not fenced; a terminal run, one re-seeded to a different instance, or one whose
- *  key is not published yet (cleared mid-redispatch) is not live — an exact match is required, so a
- *  cancelled instance's delayed acquire can never bind the lock while the key is momentarily NULL.
- *  The new incarnation retries through its re-check timer once its key is published. */
+/** The tracked base table + key that own a lock run key: a `plan:<planKey>` run is fenced on its
+ *  `plans` row, every other run key on its `feature_runs` row (see {@link lockRunKeyOf}). */
+function incarnationOwnerOf(runKey: string): { table: "plans" | "feature_runs"; keyColumn: string; key: string } {
+  return runKey.startsWith(PLAN_RUN_KEY_PREFIX)
+    ? { table: "plans", keyColumn: "plan_key", key: runKey.slice(PLAN_RUN_KEY_PREFIX.length) }
+    : { table: "feature_runs", keyColumn: "feature_key", key: runKey };
+}
+
+/** Whether `processKey` is still the live incarnation of run `runKey` — a feature run (its
+ *  `feature_runs` row) or a plan-fanout run (its `plans` row). A run with no tracking row is not
+ *  fenced (nor is an active plan whose key is not published yet — see below); a terminal run, one re-seeded to a different instance, or one whose key is not published
+ *  yet (cleared mid-redispatch) is not live — an exact match is required, so a cancelled instance's
+ *  delayed acquire can never bind the lock while the key is momentarily NULL. The new incarnation
+ *  retries through its re-check timer once its key is published. */
 async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
-  const fv = trackingTargetFor("feature_runs");
+  const owner = incarnationOwnerOf(runKey);
+  const fv = trackingTargetFor(owner.table);
   const rows = await data
     .open()
     .query<{ process_key: string | null; derived_status: string }>(
-      `SELECT "process_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "feature_key" = ?`,
-      [runKey],
+      `SELECT "process_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "${owner.keyColumn}" = ?`,
+      [owner.key],
     );
   const row = rows[0];
   if (!row) return true;
-  if (!new Set(activeStatusesFor("feature_runs")).has(row.derived_status)) return false;
+  if (!new Set(activeStatusesFor(owner.table)).has(row.derived_status)) return false;
+  // A plan publishes its `process_key` only AFTER `createInstance` returns (startPlan), while its
+  // lock-acquire runs at the very start of the instance — so an ACTIVE plan whose key is not yet
+  // published is its first incarnation's acquire, not a stale one. A published key must match exactly.
+  if (owner.table === "plans" && row.process_key == null) return true;
   return row.process_key === processKey;
 }
 
