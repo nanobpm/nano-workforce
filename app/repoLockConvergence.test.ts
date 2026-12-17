@@ -126,6 +126,21 @@ test("a feature run's own PR handoff runs under the feature's lock — no second
   assertEquals(lockRow(raw, "o/r#50")?.state, "held");
 });
 
+test("a QUEUED parent lock does not cover its child PR: the child waits, unqueued, until the parent holds", async () => {
+  const { data, raw, engine, app } = world();
+  feature(raw, "o/r#2", "running", "f2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
+  feature(raw, "o/r#1", "running", "f1", "o/r#50");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "f1" });
+  assertEquals(lockRow(raw, "o/r#1")?.state, "queued");
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: false });
+  assertEquals(lockRow(raw, "o/r#50"), undefined, "no independent request queued behind its own parent");
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#2" });
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
+});
+
 test("merge handoff: the lock follows the PR run to its merge-loop instance, so cancelling THAT instance frees it", async () => {
   const { data, raw, engine } = world();
   pr(raw, "o/r#50", "converging", "c1");

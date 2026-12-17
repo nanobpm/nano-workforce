@@ -485,14 +485,22 @@ export function lockRunKeyOf(vars: { featureKey?: string | null; prKey?: string 
  * the owning run key, or null when the PR run must lock in its own right.
  */
 export async function coveringRunFor(data: DataLayer, repo: string, prKey: string): Promise<string | null> {
+  return (await coveringLockFor(data, repo, prKey))?.runKey ?? null;
+}
+
+/** {@link coveringRunFor} with the covering lock's state: a QUEUED parent protects nothing yet, so a
+ *  grant must wait until it is held (issue #1364 review). A held cover is preferred over a queued one. */
+async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Promise<{ runKey: string; held: boolean } | null> {
   const rows = await data
     .open()
-    .query<{ run_key: string }>(
-      `SELECT l."run_key" FROM "repo_locks" l JOIN "feature_runs" f ON f."feature_key" = l."run_key"
-        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND f."pr_key" = ? AND l."run_key" != ?`,
+    .query<{ run_key: string; state: string }>(
+      `SELECT l."run_key", l."state" FROM "repo_locks" l JOIN "feature_runs" f ON f."feature_key" = l."run_key"
+        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND f."pr_key" = ? AND l."run_key" != ?
+        ORDER BY CASE l."state" WHEN 'held' THEN 0 ELSE 1 END`,
       [normaliseRepo(repo), prKey, prKey],
     );
-  return rows[0]?.run_key ?? null;
+  const row = rows[0];
+  return row ? { runKey: row.run_key, held: row.state === "held" } : null;
 }
 
 /**
@@ -508,7 +516,10 @@ export async function grantCoveredPrRun(
 ): Promise<"granted" | "fenced" | "uncovered"> {
   const repo = normaliseRepo(input.repo);
   return withKeyLock(lockKey(repo), async () => {
-    if (!(await coveringRunFor(data, repo, input.prKey))) return "uncovered";
+    const cover = await coveringLockFor(data, repo, input.prKey);
+    if (!cover) return "uncovered";
+    // A queued parent protects nothing yet: keep the child waiting (no independent acquire either).
+    if (!cover.held) return "fenced";
     if (!input.processKey) return "fenced";
     const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
     if (exists.length === 0) return "fenced";
