@@ -70,18 +70,20 @@ interface TrackedPr {
   derived_status: string;
 }
 
-/**
- * Run keys of the runs in flight in `repo` that have NO lock row — the implicit shared ("legacy")
- * holders (issue #1290 scope addition): feature runs and PR runs started before the lock shipped. A PR
- * run whose PR belongs to a feature run that has a lock row is that feature run's own handoff, so it
- * is never counted a second time.
- */
-export async function implicitHolders(data: DataLayer, repo: string, rows?: readonly RepoLockRow[]): Promise<string[]> {
-  const all = rows ?? (await rowsFor(data, repo));
-  // Any row (live, released tombstone, or admitted) marks its run lock-aware — never a legacy holder.
-  const locked = new Set(all.map((r) => r.run_key));
-  // But only a LIVE lock covers its linked PR: once released, the PR run is unprotected and counts.
-  const liveLocked = new Set(all.filter((r) => isLive(r.state)).map((r) => r.run_key));
+/** The in-flight tracked runs of a repo — the ONE repository-history scan the lock needs (issue #1338).
+ *  It reads the tracking VIEWs (whose `derived_status` is a computed column, so no index can serve the
+ *  status filter), so it is taken BEFORE the repo mutex, never under it: a slow history scan never
+ *  serialises every other acquire/release of the repo behind it. Only active runs are returned. */
+export interface TrackedRuns {
+  /** Active feature runs, with the PR run each handed off to (if any). */
+  features: { feature_key: string; pr_key: string | null }[];
+  /** Active PR runs. */
+  prs: string[];
+  /** Every feature run (any status) that handed off to a PR, keyed by its PR — the ownership link. */
+  prOwners: { feature_key: string; pr_key: string }[];
+}
+
+export async function scanTrackedRuns(data: DataLayer, repo: string): Promise<TrackedRuns> {
   const db = data.open();
   const fv = trackingTargetFor("feature_runs");
   const pv = trackingTargetFor("pull_requests");
@@ -92,11 +94,35 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
   const prs = await db.query<TrackedPr>(`SELECT "pr_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
   const featureActive = new Set(activeStatusesFor("feature_runs"));
   const prActive = new Set(activeStatusesFor("pull_requests"));
-  const ownedPrs = new Set(features.filter((f) => liveLocked.has(f.feature_key) && f.pr_key).map((f) => String(f.pr_key)));
+  return {
+    features: features.filter((f) => featureActive.has(f.derived_status)).map((f) => ({ feature_key: f.feature_key, pr_key: f.pr_key })),
+    prs: prs.filter((p) => prActive.has(p.derived_status)).map((p) => p.pr_key),
+    prOwners: features.filter((f) => f.pr_key).map((f) => ({ feature_key: f.feature_key, pr_key: String(f.pr_key) })),
+  };
+}
+
+/**
+ * Run keys of the runs in flight that have NO lock row — the implicit shared ("legacy") holders
+ * (issue #1290 scope addition): feature runs and PR runs started before the lock shipped. A PR run
+ * whose PR belongs to a feature run that has a live lock row is that feature run's own handoff, so it
+ * is never counted a second time. Pure over a pre-taken {@link scanTrackedRuns} snapshot.
+ */
+export function implicitHoldersFrom(rows: readonly RepoLockRow[], tracked: TrackedRuns): string[] {
+  // Any row (live, released tombstone, or admitted) marks its run lock-aware — never a legacy holder.
+  const locked = new Set(rows.map((r) => r.run_key));
+  // But only a LIVE lock covers its linked PR: once released, the PR run is unprotected and counts.
+  const liveLocked = new Set(rows.filter((r) => isLive(r.state)).map((r) => r.run_key));
+  const ownedPrs = new Set(tracked.prOwners.filter((o) => liveLocked.has(o.feature_key)).map((o) => o.pr_key));
   const out: string[] = [];
-  for (const f of features) if (featureActive.has(f.derived_status) && !locked.has(f.feature_key)) out.push(f.feature_key);
-  for (const p of prs) if (prActive.has(p.derived_status) && !locked.has(p.pr_key) && !ownedPrs.has(p.pr_key)) out.push(p.pr_key);
+  for (const f of tracked.features) if (!locked.has(f.feature_key)) out.push(f.feature_key);
+  for (const p of tracked.prs) if (!locked.has(p) && !ownedPrs.has(p)) out.push(p);
   return out;
+}
+
+/** {@link implicitHoldersFrom} over a fresh scan (diagnostics/tests; the lock paths scan before the mutex). */
+export async function implicitHolders(data: DataLayer, repo: string, rows?: readonly RepoLockRow[]): Promise<string[]> {
+  const tracked = await scanTrackedRuns(data, repo);
+  return implicitHoldersFrom(rows ?? (await rowsFor(data, repo)), tracked);
 }
 
 /** Wake a feature run parked on `gw-wait-lock` so it re-enters `lock-acquire` now instead of on its
@@ -118,10 +144,17 @@ export async function wakeLockWaiter(engine: EngineClient | null, runKey: string
 
 /** Re-run the grant rule for `repo`, persist the grants, un-park the granted feature runs, and publish
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
-async function regrant(data: DataLayer, engine: EngineClient | null, repo: string, ts: string, self?: string): Promise<string[]> {
+async function regrant(
+  data: DataLayer,
+  engine: EngineClient | null,
+  repo: string,
+  ts: string,
+  tracked: TrackedRuns,
+  self?: string,
+): Promise<{ grants: string[]; rows: RepoLockRow[] }> {
   const rows = await rowsFor(data, repo);
   const live = rows.filter((r) => isLive(r.state));
-  const grants = planGrants(live.map(toEntry), await implicitHolders(data, repo, rows));
+  const grants = planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked));
   const db = data.open();
   for (const runKey of grants) {
     await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [ts, repo, runKey]);
@@ -139,7 +172,8 @@ async function regrant(data: DataLayer, engine: EngineClient | null, repo: strin
       }
     }
   }
-  return grants;
+  if (grants.length === 0) return { grants, rows };
+  return { grants, rows: await rowsFor(data, repo) };
 }
 
 /** Whether `processKey` is still the live incarnation of feature run `runKey`. A run with no
@@ -195,6 +229,10 @@ export async function acquireRepoLock(
 ): Promise<AcquireResult> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
+  // The repository-history scan runs OUTSIDE the mutex (issue #1338). A run that turns active between
+  // this snapshot and the grant is no worse off than one that starts just after it: PR runs never
+  // take the repo mutex to start, so the snapshot was never a fence against them.
+  const tracked = await scanTrackedRuns(data, input.repo);
   return withKeyLock(lockKey(input.repo), async () => {
     const db = data.open();
     const pk = input.processKey ?? null;
@@ -224,8 +262,8 @@ export async function acquireRepoLock(
         input.runKey,
       ]);
     }
-    await regrant(data, engine, input.repo, ts, input.runKey);
-    const mine = (await rowsFor(data, input.repo)).find((r) => r.run_key === input.runKey);
+    const { rows } = await regrant(data, engine, input.repo, ts, tracked, input.runKey);
+    const mine = rows.find((r) => r.run_key === input.runKey);
     const granted = mine?.state === "held";
     if (!granted) {
       const guard = input.processKey ? ` AND "process_key" = ?` : "";
@@ -246,6 +284,7 @@ export async function releaseRepoLock(
 ): Promise<{ released: boolean; granted: string[] }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
+  const tracked = await scanTrackedRuns(data, input.repo); // outside the mutex (issue #1338)
   return withKeyLock(lockKey(input.repo), async () => {
     // Incarnation fence: a release that names its process only clears a row it owns (or an unbound
     // one), so a superseded instance's late release never frees its replacement's lock.
@@ -255,7 +294,7 @@ export async function releaseRepoLock(
       `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
       [input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
-    const granted = await regrant(data, engine, input.repo, ts);
+    const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
     return { released: res.changed > 0, granted };
   });
 }
