@@ -35,6 +35,23 @@ function dur(s) {
   return `${Math.round((s / 3600) * 10) / 10} h`;
 }
 
+const RANGE_MIN = { "24h": 1440, "7d": 10080, "30d": 43200, "90d": 129600 };
+
+function minutes(m) {
+  if (m < 90) return `${Math.round(m)} min`;
+  if (m < 2880) return `${Math.round((m / 60) * 10) / 10} h`;
+  return `${Math.round((m / 1440) * 10) / 10} days`;
+}
+
+/** Every tile covers the same span (coveredFrom → now); say so when it is shorter than the range. */
+export function coverageNote(since, t) {
+  const covered = t.coveredMinutes;
+  if (typeof covered !== "number") return "";
+  const range = RANGE_MIN[since] ?? 1440;
+  if (covered >= range - 1) return "";
+  return `<p class="muted capacity-coverage">Tiles based on ${esc(minutes(covered))} of samples${t.coveredFrom ? ` (since ${esc(t.coveredFrom.slice(0, 16).replace("T", " "))} UTC)` : ""}, not the full ${esc(since)}; the p90 wait covers the same span.</p>`;
+}
+
 function hourLabel(t, since) {
   // 24h → HH:00; longer ranges → MM-DD.
   return since === "24h" ? `${t.slice(11, 13)}:00` : t.slice(5, 10);
@@ -56,13 +73,15 @@ export function renderCapacity(s) {
   const filters = `<div class="capacity-filters">${select("range", since, RANGES, null)}${select("jobType", s.jobType ?? "", s.jobTypes ?? [], "all job types")}${select("host", s.host ?? "", s.hosts ?? [], "all hosts")}</div>`;
   const t = s.tiles ?? {};
   const tile = (label, value, cls = "") => `<div class="tile${cls ? ` ${cls}` : ""}"><div class="tile-value">${esc(value)}</div><div class="tile-label">${esc(label)}</div></div>`;
+  // Headline: idle-while-queued and utilisation (issue #1343). "Any slot idle" stays, clearly labelled.
   const tiles = `<div class="capacity-tiles">${[
-    tile("time with idle capacity", pct(t.pctTimeIdle)),
-    tile("time with queued work", pct(t.pctTimeQueued)),
     tile("idle while queued", pct(t.pctTimeIdleWhileQueued), "highlight"),
-    tile("p90 queue wait", dur(t.waitP90S)),
-    tile("deepest queue", String(t.deepestQueue ?? 0)),
-  ].join("")}</div>`;
+    tile("utilisation", pct(t.utilisationPct), "highlight"),
+    tile("time with queued work", pct(t.pctTimeQueued)),
+    tile(t.waitP90Approx ? "p90 queue wait (approx.)" : "p90 queue wait", dur(t.waitP90S)),
+    tile(t.deepestQueueApprox ? "deepest queue (approx.)" : "deepest queue", `${t.deepestQueueApprox ? "≤ " : ""}${t.deepestQueue ?? 0}`),
+    tile("time with any slot idle", pct(t.pctTimeIdle)),
+  ].join("")}</div>${coverageNote(since, t)}`;
   const series = s.series ?? [];
   if (!series.length) {
     return `<div class="velocity capacity">${filters}${tiles}<p class="muted">No capacity samples recorded for this range yet.</p></div>`;
