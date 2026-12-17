@@ -1020,6 +1020,9 @@
           <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
           <zeebe:input source="=assessorHead" target="guardAssessorHead" />
           <zeebe:input source="=assessorVerdict" target="guardAssessorVerdict" />
+          <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
+          <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
+          <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />
@@ -1038,6 +1041,9 @@
           <zeebe:output source="=guardReviewStale" target="reviewStale" />
           <zeebe:output source="=guardRoundEntryHead" target="roundEntryHead" />
           <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
+          <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
+          <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
+          <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
           <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
           <zeebe:output source="=guardAssessorHead" target="assessorHead" />

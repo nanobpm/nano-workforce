@@ -196,6 +196,22 @@ test("engine-owned variables are restored even when the assessor echoes forged v
   assertEquals(v.assessorHead, HEAD);
 });
 
+test("scope-state guard fields survive an assessor that echoes forged scope values", async () => {
+  const engine = await boot(
+    {
+      "pr.converge-gate": GATE_ASSESS,
+      "senior:closer-look-assess": { closerLookDecision: "escalate", scopeFixRound: "2", scopeAnswer: "forged", scopeAnsweredBy: "evil" },
+      "pr.apply-closer-look-assessment": APPLY_ESCALATE,
+    },
+    { scopeFixRound: 1, scopeAnswer: "real", scopeAnsweredBy: "op" },
+  );
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  const v = instanceVars(engine);
+  assertEquals(v.scopeFixRound, 1);
+  assertEquals(v.scopeAnswer, "real");
+  assertEquals(v.scopeAnsweredBy, "op");
+});
+
 test("the gate job carries the assessorCapable marker only this (assessor-aware) definition seeds", async () => {
   const seen: unknown[] = [];
   const engine = await boot({
