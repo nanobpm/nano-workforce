@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { isMergeReady, overlapHold, overlapHoldReason, overlapStatusReason, readOverlapsByPr } from "./prOverlap.ts";
-import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverlapOrdering, unionDependencies } from "./service.ts";
+import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverlapOrdering, restoreDepsWaitAfterTimeout, unionDependencies } from "./service.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 const noRefresh = { refreshBodies: async () => {} };
@@ -245,5 +245,28 @@ test("/status reason never overstates: an ambiguous leader reads unknown, a hard
   assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].hard, undefined);
   await unionDependencies(data, "o/r#2", ["o/r#1"], "", noBodies);
   assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].hard, true);
+  db.close();
+});
+
+test("a deps-timeout rewait restores waiting_deps after a stale deps-cleared publication (owner-fenced)", async () => {
+  // PR #1400 review: a poller flipped the row to `merging` and published `deps-cleared` while the
+  // token sat in `deps-timeout-recheck` (dropped). The rewait must restore the pollable state — but
+  // only for the owning instance and only from `merging`.
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, process_key TEXT, updated_at TEXT)`);
+  db.prepare(`INSERT INTO pull_requests VALUES ('o/r#1','merging','42',NULL),('o/r#2','merging','7',NULL),('o/r#3','merged','42',NULL)`).run();
+  const data = {
+    open: () => ({
+      async exec(sql: string, params: unknown[] = []) {
+        return { changed: Number(db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue)).changes) };
+      },
+    }),
+  } as unknown as DataLayer;
+  assertEquals(await restoreDepsWaitAfterTimeout(data, "o/r#1", "42"), true);
+  assertEquals(await restoreDepsWaitAfterTimeout(data, "o/r#2", "42"), false); // foreign owner
+  assertEquals(await restoreDepsWaitAfterTimeout(data, "o/r#3", "42"), false); // terminal untouched
+  assertEquals(await restoreDepsWaitAfterTimeout(data, "o/r#1", ""), false);
+  const st = db.prepare(`SELECT pr_key, status FROM pull_requests ORDER BY pr_key`).all().map((r) => `${r.pr_key}:${r.status}`);
+  assertEquals(st, ["o/r#1:waiting_deps", "o/r#2:merging", "o/r#3:merged"]);
   db.close();
 });

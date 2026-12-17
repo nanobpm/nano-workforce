@@ -3978,6 +3978,26 @@ export async function releaseOverlapEdgesOnDepsTimeout(
   return hardPending ? "escalate" : "rewait";
 }
 
+/** Restore the pollable `waiting_deps` state after a dependency-wait timeout re-waits (PR #1400
+ * review). A poller pass that saw `wait-deps` open just before the timer fired can still flip the row
+ * to `merging` and publish `deps-cleared` while the token sits in `deps-timeout-recheck` (no
+ * subscription), so the message is dropped. Re-entering the wait with the row left at `merging` would
+ * wedge: no pass scans `merging`, and every later timeout just re-waits. This compare-and-set reverts
+ * ONLY that stale `merging`, and ONLY for the owning instance, so the next pass re-publishes into the
+ * re-opened subscription. Returns whether it restored the row. */
+export async function restoreDepsWaitAfterTimeout(data: DataLayer, prKey: string, owner: string): Promise<boolean> {
+  if (owner === "") return false;
+  const res = await data
+    .open()
+    .exec(
+      "UPDATE pull_requests SET status = 'waiting_deps', updated_at = ? WHERE pr_key = ? AND status = 'merging' AND CAST(process_key AS TEXT) = ?",
+      [now(), prKey, owner],
+    );
+  const restored = (res?.changed ?? 0) > 0;
+  if (restored) console.log(`[overlap] ${prKey}: restored waiting_deps after a stale deps-cleared publication`);
+  return restored;
+}
+
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
   const rest = engineRest
     ? {
