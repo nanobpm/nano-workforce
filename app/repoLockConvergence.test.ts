@@ -21,6 +21,7 @@ import {
   releaseRepoLock,
   releaseRepoLocksForProcess,
 } from "./repoLockStore.ts";
+import { withKeyLock } from "./autoAccept.ts";
 import { abandonClosedPr } from "./service.ts";
 
 const REPO = "o/r";
@@ -575,4 +576,59 @@ test("review #11: lane parking moves the stage atomically; a merge claim then re
   assertEquals(await commitMergeWork(full, engine, "o/r#1", async () => true), false, "a held lane refuses a merge claim");
   assertEquals(await commitMergeWork(full, engine, "o/r#1", async () => false), true);
   assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+});
+
+function crossRepoWorld() {
+  const w = world();
+  const ISSUE = "i/x";
+  w.raw
+    .prepare(
+      `INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at)
+       VALUES ('i/x#1', ?, 1, 'u', 'main', 'running', 'f1', 'o/r#50', 't', 't')`,
+    )
+    .run(ISSUE);
+  return { ...w, ISSUE };
+}
+
+test("review #12: a cancel fences the cross-repo parent release on the PR owner inside the issue repo's mutex", async () => {
+  const { raw, app, data, engine, ISSUE } = crossRepoWorld();
+  await acquire(job({ featureKey: "i/x#1", repo: ISSUE, lockMode: "shared" }, "f1"), app);
+  pr(raw, "o/r#50", "converging", "c6");
+  await release(job({ featureKey: "i/x#1", repo: ISSUE }, "f1"), app);
+  assertEquals(lockRow(raw, "i/x#1")?.state, "held");
+  // Hold the ISSUE repo's mutex; publish a successor owner while the cancel waits on it.
+  let cancel: Promise<number> | undefined;
+  await withKeyLock(`repo-lock:${ISSUE}`, async () => {
+    cancel = releaseRepoLocksForProcess(data, engine, "c6");
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    raw.exec(`UPDATE pull_requests SET process_key = 'c7' WHERE pr_key = 'o/r#50'`);
+  });
+  await cancel;
+  assertEquals(lockRow(raw, "i/x#1")?.state, "held", "the successor's retained cover survives");
+});
+
+test("review #12: parking a cross-repo PR's shared hold parks its parent in the ISSUE repo, and reacquire takes it back", async () => {
+  const { raw, app, data, engine, published, ISSUE } = crossRepoWorld();
+  await acquire(job({ featureKey: "i/x#1", repo: ISSUE, lockMode: "shared" }, "f1"), app);
+  pr(raw, "o/r#50", "waiting_deps", "c6");
+  await release(job({ featureKey: "i/x#1", repo: ISSUE }, "f1"), app);
+  feature(raw, "i/x#9", "running", "f9");
+  raw.exec(`UPDATE feature_runs SET repo = '${ISSUE}' WHERE feature_key = 'i/x#9'`);
+  assertEquals((await acquireRepoLock(data, engine, { repo: ISSUE, runKey: "i/x#9", mode: "exclusive", processKey: "f9" })).granted, false);
+  assertEquals(await parkPrRunSharedHold(data, engine, "o/r#50", { status: "waiting_deps", processKey: "c6" }), "parked");
+  assertEquals(lockRow(raw, "i/x#1")?.state, "parked");
+  assertEquals(published.includes("i/x#9"), true, "the issue repo's exclusive waiter is granted");
+  assertEquals(await reacquireParkedPrRunLock(data, engine, "o/r#50"), false, "waits behind the exclusive holder");
+  await releaseRepoLock(data, engine, { repo: ISSUE, runKey: "i/x#9" });
+  assertEquals(await reacquireParkedPrRunLock(data, engine, "o/r#50"), true);
+  assertEquals(lockRow(raw, "i/x#1")?.state, "held");
+});
+
+test("review #12: a stale owner never parks the cross-repo parent hold", async () => {
+  const { raw, app, data, engine, ISSUE } = crossRepoWorld();
+  await acquire(job({ featureKey: "i/x#1", repo: ISSUE, lockMode: "shared" }, "f1"), app);
+  pr(raw, "o/r#50", "waiting_deps", "c7");
+  await release(job({ featureKey: "i/x#1", repo: ISSUE }, "f1"), app);
+  assertEquals(await parkPrRunSharedHold(data, engine, "o/r#50", { status: "waiting_deps", processKey: "c6" }), "stale");
+  assertEquals(lockRow(raw, "i/x#1")?.state, "held");
 });

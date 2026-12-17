@@ -210,6 +210,12 @@ async function releaseRetainingParents(data: DataLayer, repo: string, prKey: str
   return res.changed;
 }
 
+/** The current owner (`pull_requests.process_key`) of PR run `prKey`, as a string ("" when none). */
+async function prOwnerOf(data: DataLayer, prKey: string): Promise<string> {
+  const cur = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]);
+  return cur[0]?.process_key == null ? "" : String(cur[0].process_key);
+}
+
 /** The OTHER repos (than `homeRepo`) on which a feature run retains a live parent hold for PR run
  *  `prKey` — a cross-repository feature PR (issue #1364 review): the parent locks the ISSUE's repo while
  *  its PR lives in another, so a release scoped to the PR's repo alone would leak that hold. */
@@ -231,11 +237,21 @@ async function crossRepoParentRepos(data: DataLayer, homeRepo: string, prKey: st
 /** Release the parent holds retained for PR run `prKey` on every repo OTHER than `homeRepo`, each under
  *  ITS repo's mutex (taken one at a time, never nested, so no lock-order deadlock), and grant whoever is
  *  next there. Same `force` semantics as {@link releaseRetainingParents}. Returns the rows released. */
-async function releaseCrossRepoParents(data: DataLayer, engine: EngineClient | null, homeRepo: string, prKey: string, force: boolean): Promise<number> {
+async function releaseCrossRepoParents(
+  data: DataLayer,
+  engine: EngineClient | null,
+  homeRepo: string,
+  prKey: string,
+  force: boolean,
+  expectedOwner?: string,
+): Promise<number> {
   if (!parsePr(prKey)) return 0;
   let n = 0;
   for (const repo of await crossRepoParentRepos(data, homeRepo, prKey)) {
     n += await withKeyLock(lockKey(repo), async () => {
+      // Fence a forced (cancel-door) release on the PR owner INSIDE this repo's critical section
+      // (issue #1364 review): a successor published while we waited for this mutex keeps its cover.
+      if (expectedOwner !== undefined && (await prOwnerOf(data, prKey)) !== expectedOwner) return 0;
       const released = await releaseRetainingParents(data, repo, prKey, force);
       if (released > 0) await regrant(data, engine, repo, new Date().toISOString());
       return released;
@@ -434,9 +450,8 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
     });
     released += n;
     // Cross-repository parent cover (issue #1364 review), under each repo's own mutex. Forced like the
-    // home-repo release, but only while this process still owns the PR run.
-    const cur = await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]);
-    if (String(cur[0]?.process_key ?? "") === processKey) released += await releaseCrossRepoParents(data, engine, r, prKey, true);
+    // home-repo release, but fenced on this process still owning the PR run inside EACH repo's mutex.
+    released += await releaseCrossRepoParents(data, engine, r, prKey, true, processKey);
   }
   return released;
 }
@@ -580,7 +595,7 @@ export async function parkPrRunSharedHold(
   const pr = parsePr(prKey);
   if (!pr) return "kept";
   const repo = normaliseRepo(pr.repo);
-  return withKeyLock(lockKey(repo), async () => {
+  const home: ParkOutcome = await withKeyLock(lockKey(repo), async () => {
     const db = data.open();
     const cur = (await db.query<{ status: string; process_key: string | number | null }>(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
     const ownerOf = (k: string | number | null | undefined): string => (k == null ? "" : String(k));
@@ -600,6 +615,53 @@ export async function parkPrRunSharedHold(
     if (res.changed > 0) await regrant(data, engine, repo, now ?? new Date().toISOString());
     return res.changed > 0 ? "parked" : "kept";
   });
+  if (home === "stale") return home;
+  // A cross-repository feature PR's parent hold lives in the ISSUE's repo (issue #1364 review): park it
+  // there too, under THAT repo's mutex, re-fenced on the (post-move) stage and the owner, so a waiter
+  // queued behind it there is granted instead of deadlocking on the PR's dependency/lane wait.
+  const stage = expect.moveTo ?? expect.status;
+  const owner = expect.processKey == null ? "" : String(expect.processKey);
+  let parked = home === "parked";
+  for (const other of await crossRepoParentRepos(data, repo, prKey)) {
+    const changed = await withKeyLock(lockKey(other), async () => {
+      const db = data.open();
+      const cur = (await db.query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
+      if (!cur || cur.status !== stage || (await prOwnerOf(data, prKey)) !== owner) return 0;
+      const res = await db.exec(
+        `UPDATE "repo_locks" SET "state" = '${PARKED}', "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
+        [other, prKey, prKey],
+      );
+      if (res.changed > 0) await regrant(data, engine, other, now ?? new Date().toISOString());
+      return res.changed;
+    });
+    if (changed > 0) parked = true;
+  }
+  return parked ? "parked" : "kept";
+}
+
+/** Take back the parent holds PR run `prKey` retains in repos OTHER than `homeRepo` (a cross-repository
+ *  feature PR — issue #1364 review), each under its own repo's mutex (never nested). Refused (false)
+ *  while the PR sits in a hold-parking stage when `refuseParking`. True once every such row holds. */
+async function reacquireCrossRepoParents(
+  data: DataLayer,
+  engine: EngineClient | null,
+  homeRepo: string,
+  prKey: string,
+  ts: string,
+  refuseParking: boolean,
+): Promise<boolean> {
+  let all = true;
+  for (const other of await crossRepoParentRepos(data, homeRepo, prKey)) {
+    const ok = await withKeyLock(lockKey(other), async () => {
+      if (refuseParking) {
+        const cur = (await data.open().query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
+        if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
+      }
+      return reacquireUnderMutex(data, engine, other, prKey, ts);
+    });
+    if (!ok) all = false;
+  }
+  return all;
 }
 
 /** Take back PR run `prKey`'s hold (its own row and any parked parent hold covering it) as it leaves a
@@ -613,7 +675,10 @@ export async function reacquireParkedPrRunLock(data: DataLayer, engine: EngineCl
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
-  return withKeyLock(lockKey(repo), () => reacquireUnderMutex(data, engine, repo, prKey, now ?? new Date().toISOString()));
+  const ts = now ?? new Date().toISOString();
+  const cross = await reacquireCrossRepoParents(data, engine, repo, prKey, ts, false);
+  const home = await withKeyLock(lockKey(repo), () => reacquireUnderMutex(data, engine, repo, prKey, ts));
+  return cross && home;
 }
 
 /** Claim the repo lock for merge-loop remediation work (`pr.merge-stall-probe` — issue #1316 review):
@@ -625,10 +690,12 @@ export async function claimMergeWorkLock(data: DataLayer, engine: EngineClient |
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
+  const ts = now ?? new Date().toISOString();
+  if (!(await reacquireCrossRepoParents(data, engine, repo, prKey, ts, true))) return false;
   return withKeyLock(lockKey(repo), async () => {
     const cur = (await data.open().query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
     if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
-    return reacquireUnderMutex(data, engine, repo, prKey, now ?? new Date().toISOString());
+    return reacquireUnderMutex(data, engine, repo, prKey, ts);
   });
 }
 
@@ -649,6 +716,7 @@ export async function commitMergeWork(
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
+  if (!(await reacquireCrossRepoParents(data, engine, repo, prKey, now ?? new Date().toISOString(), true))) return false;
   return withKeyLock(lockKey(repo), async () => {
     const ts = now ?? new Date().toISOString();
     const db = data.open();
