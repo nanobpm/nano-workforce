@@ -29,8 +29,10 @@ Before releasing a repo, start its gate — the **Deferred** page's *Check a rel
 It runs `resources/processes/release-gate.bpmn`:
 
 1. `release.deferred-collect` lists the repo's open `deferred-from-review` issues, refreshes the
-   Deferred view, and keeps those whose source PR **merged since the latest GitHub release**
-   (every merged one when the repo has never released). Unmerged sources have not shipped and don't
+   Deferred view, and keeps those whose source PR **merged and whose merge commit is not contained in the latest
+   release's tag** (decided by commit ancestry, not publication date; every merged one when the
+   repo has never released). The record step fails closed: a missing decision or blank triage
+   raises an incident rather than approving. Unmerged sources have not shipped and don't
    count; an issue without the backlink can't be attributed and only shows on the Deferred view.
 2. Nothing left → the gate is `clear`.
 3. Mode **`approval`** (default) → a **Release approval** task in Tasks lists them. Triage each as

@@ -86,21 +86,26 @@ export interface DeferredGateItem {
   createdAt: string;
 }
 
-/** Pure: the gate items — open deferred follow-ups whose source PR MERGED after `lastReleaseAt`
- *  (every merged one when the repo has no release yet). An unmerged source PR has not shipped, and a
- *  body with no backlink cannot be attributed, so neither blocks (the Deferred view still lists them). */
-export function releaseGateItems(
-  issues: DeferredIssue[],
-  mergedAtOf: (source: { repo: string; number: number }) => string | null,
-  lastReleaseAt: string | null,
-): DeferredGateItem[] {
-  const since = lastReleaseAt ? Date.parse(lastReleaseAt) : Number.NEGATIVE_INFINITY;
+/** A source PR's merge, resolved against the last release tag. `inLastRelease` is whether the merge
+ *  commit is reachable from the last release TAG's commit (never a publication time: a tag cut
+ *  before a merge but published after it must not hide that merge). */
+export interface SourceMerge {
+  mergedAt: string;
+  inLastRelease: boolean;
+}
+
+/** Pure: the gate items — open deferred follow-ups whose source PR merged and is NOT contained in
+ *  the last release tag (every merged one when the repo has no release yet). An unmerged source PR
+ *  has not shipped, and a body with no backlink cannot be attributed, so neither blocks (the
+ *  Deferred view still lists them). */
+export function releaseGateItems(issues: DeferredIssue[], mergeOf: (source: { repo: string; number: number }) => SourceMerge | null): DeferredGateItem[] {
   const out: DeferredGateItem[] = [];
   for (const issue of issues) {
     const src = parseDeferredSource(issue.body);
     if (!src) continue;
-    const mergedAt = mergedAtOf(src);
-    if (!mergedAt || !(Date.parse(mergedAt) > since)) continue;
+    const merge = mergeOf(src);
+    if (!merge || merge.inLastRelease) continue;
+    const mergedAt = merge.mergedAt;
     out.push({ number: issue.number, url: issue.url, title: issue.title, sourcePr: src.prUrl, sha7: src.sha7, mergedAt, createdAt: issue.createdAt });
   }
   return out.sort((a, b) => a.number - b.number);
@@ -118,16 +123,24 @@ export function releaseGateListing(items: DeferredGateItem[]): string {
   return items.map((i) => `#${i.number} ${i.title} — ${i.url} (from ${i.sourcePr} at ${i.sha7}, merged ${i.mergedAt})`).join("\n");
 }
 
+/** Pure: a compare `<tag>...<sha>` status meaning `sha` is already in the tag ("behind"/"identical").
+ *  Any other status ("ahead", "diverged", unknown) counts as NOT released — fail closed so the gate lists it. */
+export function isTagContainsStatus(status: string): boolean {
+  return status === "behind" || status === "identical";
+}
+
 // ── Production GitHub transport ──────────────────────────────────────────────────────────────────
 
 /** The GitHub reads the release gate needs (injectable for tests). */
 export interface ReleaseGateGithub {
   /** Open issues labelled `deferred-from-review` (all pages). */
   listOpenDeferred(repo: string): Promise<DeferredIssue[]>;
-  /** The latest published release's tag and date, or null when the repo has never released. */
-  latestRelease(repo: string): Promise<{ tag: string; publishedAt: string } | null>;
-  /** A PR's merge time, or null when it is not merged. */
-  prMergedAt(repo: string, number: number): Promise<string | null>;
+  /** The latest published release's tag, or null when the repo has never released. */
+  latestRelease(repo: string): Promise<{ tag: string } | null>;
+  /** A PR's merge time and merge commit, or null when it is not merged. */
+  prMerge(repo: string, number: number): Promise<{ mergedAt: string; mergeCommitSha: string } | null>;
+  /** Is `sha` contained in (reachable from) the commit `tag` points at? */
+  tagContains(repo: string, tag: string, sha: string): Promise<boolean>;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -167,20 +180,38 @@ async function ghApi(token: string, method: string, path: string, body?: Record<
   return r.status === 204 ? null : await r.json();
 }
 
-/** Pure: does a label-create failure mean "it already exists" (HTTP 422 already_exists)? */
-export function isLabelAlreadyExists(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /already_exists|already exists|→ 422/i.test(msg);
+/** Ensure a label exists without relying on the create-failure text (the gh transport reports a
+ *  duplicate only as `Validation Failed (HTTP 422)`): look it up first, create it when absent, and on
+ *  a failed create re-check — a concurrent caller may have created it in between. */
+export async function ensureLabelVia(
+  api: { exists(): Promise<boolean>; create(): Promise<void> },
+): Promise<void> {
+  if (await api.exists()) return;
+  try {
+    await api.create();
+  } catch (err) {
+    if (await api.exists()) return;
+    throw err;
+  }
 }
 
 export function defaultDeferredGithub(token: string): DeferredFilingGithub & ReleaseGateGithub {
   return {
     async ensureLabel(repo, label) {
-      try {
-        await ghApi(token, "POST", `repos/${repo}/labels`, { name: label.name, color: label.color, description: label.description });
-      } catch (err) {
-        if (!isLabelAlreadyExists(err)) throw err;
-      }
+      await ensureLabelVia({
+        async exists() {
+          try {
+            await ghApi(token, "GET", `repos/${repo}/labels/${encodeURIComponent(label.name)}`);
+            return true;
+          } catch (err) {
+            if (err instanceof GithubNotFoundError) return false;
+            throw err;
+          }
+        },
+        async create() {
+          await ghApi(token, "POST", `repos/${repo}/labels`, { name: label.name, color: label.color, description: label.description });
+        },
+      });
     },
     async createIssue(repo, issue) {
       const res = await ghApi(token, "POST", `repos/${repo}/issues`, { title: issue.title, body: issue.body, labels: issue.labels });
@@ -210,16 +241,24 @@ export function defaultDeferredGithub(token: string): DeferredFilingGithub & Rel
       try {
         const res = await ghApi(token, "GET", `repos/${repo}/releases/latest`);
         if (!isRecord(res) || typeof res.tag_name !== "string") return null;
-        const at = typeof res.published_at === "string" ? res.published_at : typeof res.created_at === "string" ? res.created_at : null;
-        return at ? { tag: res.tag_name, publishedAt: at } : null;
+        return { tag: res.tag_name };
       } catch (err) {
         if (err instanceof GithubNotFoundError) return null;
         throw err;
       }
     },
-    async prMergedAt(repo, number) {
+    async prMerge(repo, number) {
       const res = await ghApi(token, "GET", `repos/${repo}/pulls/${number}`);
-      return isRecord(res) && typeof res.merged_at === "string" ? res.merged_at : null;
+      if (!isRecord(res) || typeof res.merged_at !== "string") return null;
+      if (typeof res.merge_commit_sha !== "string" || res.merge_commit_sha === "") {
+        throw new Error(`GitHub PR ${repo}#${number} is merged but has no merge_commit_sha`);
+      }
+      return { mergedAt: res.merged_at, mergeCommitSha: res.merge_commit_sha };
+    },
+    async tagContains(repo, tag, sha) {
+      const res = await ghApi(token, "GET", `repos/${repo}/compare/${encodeURIComponent(tag)}...${encodeURIComponent(sha)}`);
+      if (!isRecord(res) || typeof res.status !== "string") throw new Error(`GitHub compare ${tag}...${sha} on ${repo} returned no status`);
+      return isTagContainsStatus(res.status);
     },
   };
 }
