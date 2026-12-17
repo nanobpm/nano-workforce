@@ -567,3 +567,29 @@ test("a blocked result without a reason says the agent gave no reason", async ()
     gh.restore();
   }
 });
+
+test("record-feature (#846 review): a raise-only delivery promotes the first-push draft; a converging one leaves it to the loop", async () => {
+  const { isRaiseOnlyDelivery, makeHandler } = await import("./worker.ts");
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", undefined), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", false), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", true), false, "the convergence loop's park promotes it");
+  assertEquals(isRaiseOnlyDelivery("opened", null, false), false, "keyless: nothing to promote");
+  assertEquals(isRaiseOnlyDelivery("blocked", "o/r#5", false), false);
+  for (const converge of [false, true]) {
+    const calls: string[] = [];
+    const h = makeHandler({
+      promoteDraft: async (repo, n) => {
+        calls.push(`${repo}#${n}`);
+        throw new Error("boom: a failed promotion never fails the run");
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    const out = await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge } } as any,
+      app,
+    );
+    assertEquals(out.featureStatus, "opened");
+    assertEquals(calls, converge ? [] : ["o/r#5"]);
+  }
+});

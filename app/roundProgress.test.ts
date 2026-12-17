@@ -211,7 +211,7 @@ function fakeApp(
 // biome-ignore lint/suspicious/noExplicitAny: test-only PR-state double (#988).
 let readPrStateForTest: ((repo: string, n: number) => Promise<any>) | undefined;
 
-let promoteDraftForTest: ((repo: string, n: number) => Promise<"promoted" | "not-applicable" | "failed">) | undefined;
+let promoteDraftForTest: ((repo: string, n: number, stillOwns: () => Promise<boolean>) => Promise<"promoted" | "not-applicable" | "failed">) | undefined;
 
 async function makeUnderTest(
   readHead: (repo: string, n: number) => Promise<string | null>,
@@ -1612,6 +1612,26 @@ test("progress-check: a round that escalates (no park) never promotes the draft 
     const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, roundEntryHead: "sha-1" } } as any, app as any);
     assertEquals(out.progressed, false);
     assertEquals(called, 0);
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: the promoter's stillOwns re-checks run ownership (#846 review)", async () => {
+  const owns: boolean[] = [];
+  const { app } = fakeApp({ last_round_head: "sha-1", process_key: "pik" });
+  promoteDraftForTest = async (_repo, _n, stillOwns) => {
+    owns.push(await stillOwns());
+    return "not-applicable";
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    await handler({ processInstanceKey: "other", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    assertEquals(owns, [true]);
   } finally {
     promoteDraftForTest = undefined;
   }

@@ -66,3 +66,36 @@ test("shouldPromoteFirstPushDraft (#846): only an unheld first-push draft is pro
   assertEquals(shouldPromoteFirstPushDraft(true, body, null), false, "unreadable timeline fails closed");
   assertEquals(shouldPromoteFirstPushDraft(true, null, []), false);
 });
+
+test("promoteFirstPushDraft (#846 review): ownership is re-checked before the mutation, and the ready request is deadline-bounded", async () => {
+  const { promoteFirstPushDraft } = await import("./github.ts");
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  const seen: string[] = [];
+  const body = `x\n${FIRST_PUSH_DRAFT_MARKER}`;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const q = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+    if (q.includes("isDraft body")) {
+      seen.push("read");
+      return new Response(JSON.stringify({ data: { repository: { pullRequest: { isDraft: true, body, timelineItems: { nodes: [] } } } } }));
+    }
+    seen.push(q.includes("mutation") ? "mutation" : "id");
+    // A stalled ready request: only the caller's abort signal can end it.
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  }) as typeof fetch;
+  try {
+    assertEquals(await promoteFirstPushDraft("o/r", 1, "t", 200, async () => false), "not-applicable", "lost ownership: never mutate");
+    assertEquals(seen, ["read"]);
+    seen.length = 0;
+    assertEquals(await promoteFirstPushDraft("o/r", 1, "t", 200, async () => true), "failed", "a stalled ready request times out");
+    assertEquals(seen[0], "read");
+    assertEquals(seen.includes("id"), true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+  }
+});

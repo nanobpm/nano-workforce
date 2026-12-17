@@ -307,9 +307,14 @@ function defaultReadRounds(app: AppApi): RoundsReader {
  * parks on `waiting_review` — i.e. AFTER the first-push local adversarial pass, so a repo whose Copilot
  * ruleset auto-reviews non-draft PRs on open only sees the hardened head. A no-op for any PR that is not
  * an nwf first-push draft. Injectable so tests never touch GitHub. */
-export type DraftPromoter = (repo: string, prNumber: number) => Promise<FirstPushDraftPromotion>;
+export type DraftPromoter = (
+  repo: string,
+  prNumber: number,
+  stillOwns: () => Promise<boolean>,
+) => Promise<FirstPushDraftPromotion>;
 
-const defaultPromoteDraft: DraftPromoter = (repo, prNumber) => promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+const defaultPromoteDraft: DraftPromoter = (repo, prNumber, stillOwns) =>
+  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns);
 
 /** Build the handler with injectable readers (see {@link HeadReader} / {@link AgentWorkReader}). The
  * default export binds the real GitHub reader; the agent-work reader defaults to the engine's
@@ -458,7 +463,7 @@ export function makeHandler(deps: {
         const pRepo = repo ?? target?.repo;
         const pNumber = typeof prNumber === "number" ? prNumber : target?.number;
         if (pRepo && typeof pNumber === "number") {
-          const promoted = await (deps.promoteDraft ?? defaultPromoteDraft)(pRepo, pNumber).catch((): FirstPushDraftPromotion => "failed");
+          const promoted = await (deps.promoteDraft ?? defaultPromoteDraft)(pRepo, pNumber, async () => !(await isSuperseded())).catch((): FirstPushDraftPromotion => "failed");
           if (promoted !== "not-applicable") app.log.info("progress-check first-push draft promotion", { prKey, promoted });
         }
       }

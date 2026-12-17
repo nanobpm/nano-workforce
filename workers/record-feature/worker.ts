@@ -33,7 +33,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim } from "../../app/deliveryPrecheck.ts";
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
-import { compareCommits, createPullRequest, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead } from "../../app/github.ts";
+import { compareCommits, createPullRequest, type FirstPushDraftPromotion, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead, promoteFirstPushDraft } from "../../app/github.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
@@ -55,7 +55,28 @@ const str = (v: unknown): string | undefined =>
 type AgentStatus = "opened" | "blocked" | "skipped";
 const isAgentStatus = (s: string): s is AgentStatus => s === "opened" || s === "blocked" || s === "skipped";
 
-const handler: AppJobHandler<In, Out> = async (job, app) => {
+/** Promotes the implement agent's first-push draft (issue #846). Injectable so tests never touch GitHub. */
+export type RaiseOnlyDraftPromoter = (repo: string, prNumber: number) => Promise<FirstPushDraftPromotion>;
+
+const defaultPromoteDraft: RaiseOnlyDraftPromoter = (repo, prNumber) =>
+  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+
+/** Pure (issue #846 review): does this delivered run end WITHOUT the convergence loop, so nothing else
+ * will un-draft the agent's first-push draft? Mirrors `gw-converge`'s `f_converge` condition in
+ * feature.bpmn (`converge = true and featureStatus = "opened" and prKey != null`). */
+export function isRaiseOnlyDelivery(status: string, prKey: string | null, converge: boolean | null | undefined): boolean {
+  return status === "opened" && prKey !== null && converge !== true;
+}
+
+export function makeHandler(deps: { promoteDraft?: RaiseOnlyDraftPromoter } = {}): AppJobHandler<In, Out> {
+  return (job, app) => handle(job, app, deps.promoteDraft ?? defaultPromoteDraft);
+}
+
+const handle = async (
+  job: Parameters<AppJobHandler<In, Out>>[0],
+  app: Parameters<AppJobHandler<In, Out>>[1],
+  promoteDraft: RaiseOnlyDraftPromoter,
+): Promise<Out> => {
   const featureKey = job.variables.featureKey;
   let rawStatus = str(job.variables.status);
   // Issue #1369: a MISSING status is not a business outcome. Engine var-spill once handed this
@@ -209,7 +230,17 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   );
   if (link !== "skipped") app.log.info("record-feature: issue PR link", { featureKey, prKey, link });
 
+  // Issue #846 review: the implement agent opens its PR as a first-push draft that the convergence
+  // loop's review-wait park un-drafts. A raise-only run (`converge` unset/false) never enters that
+  // loop, so promote the draft here — the run's last word on the PR. Best-effort: never fails the run.
+  if (parsed && isRaiseOnlyDelivery(status, prKey, job.variables.converge)) {
+    const promoted = await promoteDraft(parsed.repo, parsed.number).catch((): FirstPushDraftPromotion => "failed");
+    if (promoted !== "not-applicable") app.log.info("record-feature: raise-only draft promotion", { featureKey, prKey, promoted });
+  }
+
   return { featureStatus, prKey };
 };
+
+const handler: AppJobHandler<In, Out> = makeHandler();
 
 export default handler;

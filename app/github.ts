@@ -3333,19 +3333,24 @@ export async function markPullRequestReady(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs?: number,
 ): Promise<boolean> {
-  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token));
+  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token, timeoutMs));
 }
 
 async function markPullRequestReadyUnfenced(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs?: number,
 ): Promise<boolean> {
   const n = String(number);
+  // Optional deadline (issue #846 review): bounds BOTH transports so a caller on a job's critical path
+  // (pr.progress-check's draft promotion) can never hang on a stalled ready request.
+  const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   if (await useGh()) {
     try {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.mark-pull-request-ready" });
+      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.mark-pull-request-ready", timeoutMs });
       return true;
     } catch {
       return false;
@@ -3365,6 +3370,7 @@ async function markPullRequestReadyUnfenced(
       method: "POST",
       headers,
       body: JSON.stringify({ query: idQuery, variables: { o: owner, r: name, n: Number(number) } }),
+      signal,
     });
     if (!idRes.ok) return false;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -3377,6 +3383,7 @@ async function markPullRequestReadyUnfenced(
       method: "POST",
       headers,
       body: JSON.stringify({ query: mutation, variables: { id: nodeId } }),
+      signal,
     });
     if (!mRes.ok) return false;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -4244,13 +4251,17 @@ export type FirstPushDraftPromotion = "promoted" | "not-applicable" | "failed";
  * flag, body and draft-state timeline; when {@link shouldPromoteFirstPushDraft} holds it un-drafts the
  * PR via {@link markPullRequestReady}. Best-effort and never throws: `failed` on any read/transport
  * failure (the poller's Copilot solicitation still runs, and the merge stage's validated-draft
- * promotion remains the backstop). */
+ * promotion remains the backstop). `stillOwns` is re-checked immediately before the mutation, so a job
+ * whose run was cancelled/replaced during the read never promotes the replacement run's draft (it
+ * returns `not-applicable`). `timeoutMs` is ONE deadline shared by the read and the mutation. */
 export async function promoteFirstPushDraft(
   repo: string,
   number: number | string,
   token: string,
   timeoutMs = 15_000,
+  stillOwns: () => Promise<boolean> = async () => true,
 ): Promise<FirstPushDraftPromotion> {
+  const deadline = Date.now() + timeoutMs;
   const [owner, name] = repo.split("/");
   const query =
     "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
@@ -4282,7 +4293,10 @@ export async function promoteFirstPushDraft(
     if (!shouldPromoteFirstPushDraft(Reflect.get(pull, "isDraft") === true, typeof body === "string" ? body : null, events)) {
       return "not-applicable";
     }
-    return (await markPullRequestReady(repo, number, token)) ? "promoted" : "failed";
+    if (!(await stillOwns())) return "not-applicable";
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return "failed";
+    return (await markPullRequestReady(repo, number, token, remaining)) ? "promoted" : "failed";
   } catch {
     return "failed";
   }
