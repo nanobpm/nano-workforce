@@ -49,3 +49,15 @@ CREATE TABLE IF NOT EXISTS friction_run_log (
   first_seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_friction_run_log_seen ON friction_run_log (first_seen_at);
+
+-- One row per (fix revision, event) notification posted by the fix check: a retried check never
+-- comments twice for the same revision and event.
+CREATE TABLE IF NOT EXISTS friction_fix_notifications (
+  repo         TEXT NOT NULL,
+  issue_number INTEGER NOT NULL,
+  version      TEXT NOT NULL,
+  deployed_at  TEXT NOT NULL,
+  event        TEXT NOT NULL,       -- regressed | verified
+  notified_at  TEXT NOT NULL,
+  PRIMARY KEY (repo, issue_number, version, deployed_at, event)
+);

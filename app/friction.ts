@@ -708,6 +708,8 @@ export interface FrictionGithub {
    *  closed finding's fingerprint still dedupes. `more` is true when a further page may exist. */
   listIssuesPage(repo: string, label: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   reopen(repo: string, issueNumber: number): Promise<void>;
+  /** One issue's current state (null when it does not exist) — read before a fix-check state change. */
+  getIssue(repo: string, issueNumber: number): Promise<FrictionIssue | null>;
   /** Close an issue as completed (issue #1382 verified fix). */
   close(repo: string, issueNumber: number): Promise<void>;
   /** One page (100) of issues of any state/label created or updated at or after `since` — a complete,
@@ -801,6 +803,9 @@ export function frictionGithub(token: string): FrictionGithub {
     },
     async updateIssueBody(repo, issueNumber, body) {
       await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { body });
+    },
+    async getIssue(repo, issueNumber) {
+      return toIssue(await api("GET", `repos/${repo}/issues/${issueNumber}`));
     },
     async reopen(repo, issueNumber) {
       await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { state: "open" });
@@ -1542,7 +1547,7 @@ export function fixFor(data: DataLayer, repo: string, issueNumber: number): Fric
 
 export interface FixCheckDeps {
   data: DataLayer;
-  github: Pick<FrictionGithub, "comment" | "reopen" | "close">;
+  github: Pick<FrictionGithub, "comment" | "reopen" | "close" | "getIssue">;
   repo: string;
   /** Clean runs needed since the deploy before a fix counts as verified. */
   verifyRuns: number;
@@ -1587,20 +1592,56 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
       ]);
     return r.changed === 1;
   };
-  for (const fix of fixes) {
+  type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
+  // Eligibility is re-derived from the DB on every call — before notifying AND again right before the
+  // state change — never cached from a first read (a signal landing mid-check flips the verdict).
+  const evaluate = (fix: FrictionFix): Verdict => {
     const fps = db
       .all<{ fingerprint: string }>("SELECT fingerprint FROM friction_issue_signals WHERE repo = ? AND issue_number = ?", [repo, fix.issue_number])
       .map((r) => r.fingerprint);
-    if (fps.length === 0) {
-      out.pending.push(fix.issue_number);
-      continue;
-    }
+    if (fps.length === 0) return { kind: "pending" };
     const marks = fps.map(() => "?").join(", ");
     const hits = db.all<{ occurred_at: string; run_url: string | null; run_key: string }>(
       `SELECT occurred_at, run_url, run_key FROM friction_signals WHERE fingerprint IN (${marks}) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE} ORDER BY occurred_at`,
       [...fps, fix.deployed_at],
     );
-    if (hits.length > 0) {
+    if (hits.length > 0) return { kind: "regressed", hits };
+    // A verified fix is still watched for regressions, but never re-verified.
+    if (fix.status === "verified") return { kind: "pending" };
+    // Count DISTINCT agent runs first seen since the deploy: a re-read of one ongoing run must not
+    // consume the verification budget.
+    const swept = Number(
+      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE first_seen_at >= ?", [fix.deployed_at])[0]?.n ?? 0,
+    );
+    return swept < deps.verifyRuns ? { kind: "pending" } : { kind: "verified", swept };
+  };
+  // Notifications are deduped by (fix revision, event): a retried check never comments twice.
+  const notified = (fix: FrictionFix, event: string): boolean =>
+    db.all<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM friction_fix_notifications WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND event = ?",
+      [repo, fix.issue_number, fix.version, fix.deployed_at, event],
+    )[0]?.n === 1;
+  const notify = async (fix: FrictionFix, event: string, body: string): Promise<boolean> => {
+    if (notified(fix, event)) return true;
+    if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
+    if (!current(fix)) return false;
+    await deps.github.comment(repo, fix.issue_number, body);
+    await data
+      .open()
+      .exec("INSERT OR IGNORE INTO friction_fix_notifications (repo, issue_number, version, deployed_at, event, notified_at) VALUES (?, ?, ?, ?, ?, ?)", [
+        repo,
+        fix.issue_number,
+        fix.version,
+        fix.deployed_at,
+        event,
+        at,
+      ]);
+    return true;
+  };
+  for (const fix of fixes) {
+    const verdict = evaluate(fix);
+    if (verdict.kind === "regressed") {
+      const { hits } = verdict;
       const runs = new Set(hits.map((h) => h.run_key)).size;
       const range = formatOccurred({ first: hits[0]?.occurred_at ?? "", last: hits[hits.length - 1]?.occurred_at ?? "" });
       const body = redact(
@@ -1611,33 +1652,30 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
           "<!-- nano-friction-regression -->",
         ].join("\n"),
       );
-      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reporting a regression");
-      if (!current(fix)) continue;
-      await deps.github.comment(repo, fix.issue_number, body);
+      if (!(await notify(fix, "regressed", body))) continue;
       if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening a regressed fix");
-      if (!current(fix)) continue;
-      await deps.github.reopen(repo, fix.issue_number);
+      if (!current(fix) || evaluate(fix).kind !== "regressed") continue;
+      // Preserve the state found: reopen only an issue still closed as completed (the shipped fix),
+      // never one a human closed otherwise or already reopened.
+      const issue = await deps.github.getIssue(repo, fix.issue_number);
+      if (issue?.state === "closed" && issue.stateReason === "completed") await deps.github.reopen(repo, fix.issue_number);
       if (await write(fix, "regressed")) out.regressed.push(fix.issue_number);
       continue;
     }
-    // A verified fix is still watched for regressions, but never re-verified.
-    if (fix.status === "verified") continue;
-    // Count DISTINCT agent runs first seen since the deploy: a re-read of one ongoing run must not
-    // consume the verification budget.
-    const swept = Number(
-      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE first_seen_at >= ?", [fix.deployed_at])[0]?.n ?? 0,
-    );
-    if (swept < deps.verifyRuns) {
+    if (verdict.kind === "pending") {
+      if (fix.status === "verified") continue;
       await write(fix, fix.status);
       out.pending.push(fix.issue_number);
       continue;
     }
-    if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before verifying a fix");
-    if (!current(fix)) continue;
-    await deps.github.comment(repo, fix.issue_number, `verified: 0 occurrences across ${swept} runs since ${fix.version} deployed (${fix.deployed_at}).\n\n<!-- nano-friction-verified -->`);
+    const { swept } = verdict;
+    const body = `verified: 0 occurrences across ${swept} runs since ${fix.version} deployed (${fix.deployed_at}).\n\n<!-- nano-friction-verified -->`;
+    if (!(await notify(fix, "verified", body))) continue;
     if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before closing a verified fix");
-    if (!current(fix)) continue;
-    await deps.github.close(repo, fix.issue_number);
+    if (!current(fix) || evaluate(fix).kind !== "verified") continue;
+    // Preserve the state found: close only an issue that is still open.
+    const issue = await deps.github.getIssue(repo, fix.issue_number);
+    if (issue?.state === "open") await deps.github.close(repo, fix.issue_number);
     if (await write(fix, "verified")) out.verified.push(fix.issue_number);
   }
   return out;

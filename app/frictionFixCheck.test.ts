@@ -60,14 +60,19 @@ function rec(key: string, role: string, text: string, producedAt?: string, toolC
 function githubStub(issues: FrictionIssue[] = []) {
   const calls: string[] = [];
   const bodies: string[] = [];
+  // Issue state per number (default: open); reopen/close keep it current.
+  const states = new Map<number, { state: string; stateReason: string | null }>();
   const github: FrictionGithub = {
+    getIssue: async (_r, n) => ({ number: n, url: "", title: "", body: "", ...(states.get(n) ?? { state: "open", stateReason: null }) }),
     listOpenIssues: async () => issues,
     listIssuesPage: async () => ({ issues, more: false }),
     listIssuesSincePage: async () => ({ issues: [], more: false }),
     reopen: async (_r, n) => {
+      states.set(n, { state: "open", stateReason: "reopened" });
       calls.push(`reopen:${n}`);
     },
     close: async (_r, n) => {
+      states.set(n, { state: "closed", stateReason: "completed" });
       calls.push(`close:${n}`);
     },
     updateIssueBody: async () => {},
@@ -82,7 +87,7 @@ function githubStub(issues: FrictionIssue[] = []) {
       return { url: "" };
     },
   };
-  return { github, calls, bodies };
+  return { github, calls, bodies, states };
 }
 
 async function insertSignal(data: DataLayer, id: string, fp: string, occurredAt: string | null, sweepKey = "S1", runKey = `pi:${id}`): Promise<void> {
@@ -327,7 +332,8 @@ test("a covered signal after the deploy time reopens the issue with the occurren
     // A post-deploy signal inside an outage window does not count.
     await insertSignal(data, "outage", "fp", "2026-12-17T09:30:00.000Z");
     await addOutage(data, { start: "2026-12-17T09:00:00Z", end: "2026-12-17T10:00:00Z", reason: "engine outage" });
-    const { github, calls, bodies } = githubStub();
+    const { github, calls, bodies, states } = githubStub();
+    states.set(9, { state: "closed", stateReason: "completed" });
     const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
     assertEquals(res.regressed, [9]);
     assertEquals(calls, ["comment:9", "reopen:9"]);
@@ -486,4 +492,56 @@ test("normaliseMessage collapses absolute paths so one error doesn't split by wo
   // Temp and other absolute paths share ONE placeholder, so the same error groups together.
   assertEquals(normaliseMessage("cannot find /tmp/work/file"), normaliseMessage("cannot find /srv/work/file"));
   assert(normaliseMessage("see https://example.com/a/b").includes("https://example.com/a/b"));
+});
+
+test("a retried regression preserves the issue state it found (a human's not-planned close is never reopened)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertSignal(data, "new", "fp", "2026-12-17T08:00:00.000Z");
+    const { github, calls, states } = githubStub();
+    states.set(9, { state: "closed", stateReason: "not_planned" });
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T09:00:00Z") });
+    assertEquals(res.regressed, [9]);
+    assertEquals(calls, ["comment:9"]);
+    assertEquals(states.get(9), { state: "closed", stateReason: "not_planned" });
+  });
+});
+
+test("verification eligibility is re-read before closing: a signal landing mid-check blocks the close", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+    const { github, calls } = githubStub();
+    const comment = github.comment;
+    github.comment = async (...a) => {
+      const r = await comment(...a);
+      await insertSignal(data, "late", "fp", "2026-12-17T08:30:00.000Z");
+      return r;
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T09:00:00Z") });
+    assertEquals(res.verified, []);
+    assertEquals(calls, ["comment:9"]);
+  });
+});
+
+test("a retried check never notifies twice for the same fix revision and event", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+    const { github, calls } = githubStub();
+    // The first attempt dies after commenting, before the close.
+    github.close = async () => {
+      throw new Error("transient");
+    };
+    await assertRejects(() => checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") }));
+    github.close = async (_r, n) => {
+      calls.push(`close:${n}`);
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:05:00Z") });
+    assertEquals(res.verified, [9]);
+    assertEquals(calls, ["comment:9", "close:9"]);
+  });
 });

@@ -236,6 +236,7 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
       calls.push("list");
       return { issues: allPages[page - 1] ?? [], more: page < allPages.length };
     },
+    getIssue: async () => null,
     reopen: async (_repo, n) => {
       calls.push(`reopen:${n}`);
     },
