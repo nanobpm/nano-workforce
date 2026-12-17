@@ -307,3 +307,15 @@ test("#1379 converge: a release ingested racing the clear is cleared (older) or 
   await store.release("o/r#1", "task_completion:2", "op", "x", "2026-01-03T00:00:00Z");
   assert.deepEqual(await store.releasedPrKeys(), ["o/r#1"]);
 });
+
+test("#1379 PR identity is case-insensitive across release storage, matching, and clearing", async () => {
+  const { q } = releaseDb();
+  const store = sqlPrReleaseStore(q);
+  await store.release("Acme/App#42", "manual", "op", "x", "2026-01-01T00:00:00Z");
+  const released = new Set(await store.releasedPrKeys());
+  assert.deepEqual(classifyOrphans("acme/app", [pr(42)], [{ pr_key: "acme/app#42", derived_status: "abandoned" }], new Set(), released), []);
+  // Cancel matching is case-insensitive too.
+  assert.deepEqual(classifyOrphans("acme/app", [pr(42)], [{ pr_key: "Acme/App#42", derived_status: "abandoned", operator_cancelled: true }]), []);
+  await clearPrRelease(q, "acme/app#42", "2026-01-02T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), []);
+});

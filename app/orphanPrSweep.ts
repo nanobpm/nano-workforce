@@ -13,6 +13,7 @@ import type { EngineClient } from "@nanobpm/urban";
 import { listOpenPrs, type OpenPrSummary } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+import { identityOf } from "./unmanagedPrs.ts";
 
 /** The shared human-escalation cell (resources/processes/human-escalation.bpmn) the sweep raises. */
 export const ORPHAN_SWEEP_ESCALATION_PROCESS_ID = "human-escalation";
@@ -62,14 +63,16 @@ export function classifyOrphans(
   linkedPrKeys: ReadonlySet<string> = new Set(),
   releasedPrKeys: ReadonlySet<string> = new Set(),
 ): OrphanPr[] {
-  const cancelled = new Set(rows.filter((r) => r.operator_cancelled === true).map((r) => r.pr_key));
+  // PR identity is case-insensitive (GitHub owner/repo names are): match releases/cancels on identityOf.
+  const cancelled = new Set(rows.filter((r) => r.operator_cancelled === true).map((r) => identityOf(r.pr_key)));
+  const released = new Set([...releasedPrKeys].map(identityOf));
   const byKey = new Map(rows.map((r) => [r.pr_key, r.derived_status]));
   const out: OrphanPr[] = [];
   for (const pr of open) {
     const prKey = `${repo}#${pr.number}`;
     if (!hasNwfMarker(pr) && !linkedPrKeys.has(prKey)) continue;
     // Issue #1379: a deliberate removal (operator cancel, or a `leave:` answer) is released, not orphaned.
-    if (releasedPrKeys.has(prKey) || cancelled.has(prKey)) continue;
+    if (released.has(identityOf(prKey)) || cancelled.has(identityOf(prKey))) continue;
     const status = byKey.get(prKey);
     if (status !== undefined && NOT_ORPHAN_TERMINALS.has(status)) continue;
     if (status !== undefined && !ORPHAN_TERMINALS.has(status)) continue;
@@ -199,13 +202,15 @@ export function sqlPrReleaseStore(q: ReleaseQuerier): PrReleaseStore {
         }
         return { completionId: String(r.id), actor: String(r.actor_id ?? "operator"), answer, at: String(r.created_at ?? "") };
       }),
-    release: async (prKey, source, actor, reason, at) => {
+    release: async (rawKey, source, actor, reason, at) => {
+      // Stored in canonical identity form so matching and clearing agree on case variants.
+      const prKey = identityOf(rawKey);
       // A convergence cutoff (written by clearPrRelease) at or after this answer means the operator
       // re-entered the PR AFTER leaving it: an older, not-yet-ingested answer must never release it.
       await q.exec(
         `INSERT OR IGNORE INTO pr_releases (pr_key, source, released_by, reason, released_at)
          SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
-           (SELECT 1 FROM pr_releases WHERE pr_key = ? AND cleared_at IS NOT NULL AND cleared_at >= ?)`,
+           (SELECT 1 FROM pr_releases WHERE lower(pr_key) = ? AND cleared_at IS NOT NULL AND cleared_at >= ?)`,
         [prKey, source, actor, reason, at, prKey, at],
       );
     },
@@ -220,14 +225,13 @@ export function sqlPrReleaseStore(q: ReleaseQuerier): PrReleaseStore {
              (r.source NOT LIKE 'task_completion:%' OR EXISTS
                (SELECT 1 FROM task_completions c WHERE c.reverted = 0 AND r.source = 'task_completion:' || c.id))`,
         )
-      ).map((r) =>
-        String(r.pr_key),
-      ),
+      ).map((r) => identityOf(String(r.pr_key))),
   };
 }
 
 /** Clear every release mark on a PR — `nwf converge` re-enters it through the normal door (#1379). */
-export async function clearPrRelease(q: ReleaseQuerier, prKey: string, at = new Date().toISOString()): Promise<void> {
+export async function clearPrRelease(q: ReleaseQuerier, rawKey: string, at = new Date().toISOString()): Promise<void> {
+  const prKey = identityOf(rawKey);
   // Durable convergence cutoff FIRST: from here on release() refuses any `leave:` answer given at or
   // before `at` (one answered BEFORE this re-entry but not yet ingested — the sweep runs every few
   // hours). Then clear only releases at or before the cutoff, so an ingestion racing between the two
@@ -236,7 +240,7 @@ export async function clearPrRelease(q: ReleaseQuerier, prKey: string, at = new 
     `INSERT OR IGNORE INTO pr_releases (pr_key, source, released_by, reason, released_at, cleared_at) VALUES (?, ?, 'nwf', 'converge cutoff', ?, ?)`,
     [prKey, `converge:${at}`, at, at],
   );
-  await q.exec(`UPDATE pr_releases SET cleared_at = ? WHERE pr_key = ? AND cleared_at IS NULL AND released_at <= ?`, [at, prKey, at]);
+  await q.exec(`UPDATE pr_releases SET cleared_at = ? WHERE lower(pr_key) = ? AND cleared_at IS NULL AND released_at <= ?`, [at, prKey, at]);
 }
 
 /** Pure (#1379): whether a `submitPr` outcome re-enters the PR into nwf (clearing releases) — an

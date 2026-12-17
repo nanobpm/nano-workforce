@@ -8266,12 +8266,19 @@ export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Prom
   const managed = new Set<string>();
   const known = new Set<string>();
   const want = identityOf(repo);
+  // Issue #1379: deliberately removed PRs (a `leave:` release or a committed operator cancel) are
+  // never auto-adopted — only an explicit operator re-entry clears that decision.
+  const released = new Set((await sqlPrReleaseStore(data.open()).releasedPrKeys()).map(identityOf));
+  const cancelled = new Set(
+    (await data.open().query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)).map((r) => String(r.k)),
+  );
   for (const p of await prsTracking(data).find({})) {
     if (identityOf(p.repo) !== want) continue;
     known.add(identityOf(p.pr_key));
     if (isManagedPrRow(p)) managed.add(identityOf(p.pr_key));
+    else if (p.process_key != null && cancelled.has(String(p.process_key))) released.add(identityOf(p.pr_key));
   }
-  return { managed, known };
+  return { managed, known, released };
 }
 
 /** Whether a tracked row has a LIVE loop driving it (issue #1223). Defined POSITIVELY — the derived
