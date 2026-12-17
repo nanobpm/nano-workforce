@@ -48,6 +48,7 @@ import {
   ESCALATION_DECISION_VAR,
   ESCALATION_LOCAL_VARS,
   ESCALATION_NOTE_VAR,
+  exclusiveSplitNodes,
   HUMAN_RESULT_LOCAL_VARS,
   hasXmlInvalidChars,
   redactConnectorValue,
@@ -803,20 +804,7 @@ export async function compileDeliveryGraphSemantic(
   // NOT a split; and a node whose guarded + `default` edges all converge on ONE downstream target has
   // no real fan-out either — mirror the validator: key off a guarded `when` fanning to >=2 DISTINCT
   // downstream targets only.
-  const splitNodes = new Set<string>();
-  const guardedNodes = new Set<string>();
-  const branchTargetsByNode = new Map<string, Set<string>>();
-  for (const edge of resolvedEdges) {
-    const guarded = edge.when !== undefined && edge.default !== true;
-    if (!guarded && edge.default !== true) continue;
-    if (guarded) guardedNodes.add(edge.fromNode);
-    const targets = branchTargetsByNode.get(edge.fromNode) ?? new Set<string>();
-    targets.add(edge.to);
-    branchTargetsByNode.set(edge.fromNode, targets);
-  }
-  for (const node of guardedNodes) {
-    if ((branchTargetsByNode.get(node)?.size ?? 0) > 1) splitNodes.add(node);
-  }
+  const splitNodes = exclusiveSplitNodes(resolvedEdges);
   const forwardAdj = new Map<string, string[]>();
   for (const node of nodes) forwardAdj.set(node.id, [...(consumersById.get(node.id) ?? [])]);
   const topology = analyzeExclusiveTopology(

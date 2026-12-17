@@ -106,7 +106,7 @@ const NODE_KIND_DETAIL: Record<string, Omit<NodeKindEntry, "kind">> = {
   agent: {
     configKey: "agent",
     requiredFields: ["jobType"],
-    optionalFields: ["repository", "baseBranch", "prompt", "converge", "merge", "timeout"],
+    optionalFields: ["repository", "baseBranch", "prompt", "converge", "merge", "land", "timeout"],
     sideEffecting: true,
     mayEmit: true,
     summary:
@@ -129,6 +129,10 @@ const NODE_KIND_DETAIL: Record<string, Omit<NodeKindEntry, "kind">> = {
       "and enrolled, NOT when it lands — so every edge from a `merge: true` agent must target an explicit " +
       "`wait[pr, merged]` gate (binding `mergedSha`); a consumer wired straight to it is rejected " +
       "(`merge-edge-unguarded`, #1031). " +
+      "A completion policy is REQUIRED on every agent node (it opens a PR; #553): `converge: true` (review " +
+      "only), `converge: true` + `merge: true` (converge then merge), `land: \"none\"` (the PR is intentionally " +
+      "left for a human; mutually exclusive with `converge`/`merge`), or a downstream `connector` with a converge " +
+      "target consuming its `pr` — otherwise compile/stage/preview rejects it (`missing-completion-policy`). " +
       "An optional per-node ISO-8601 `timeout` (#505) overrides the run-level `nodeTimeout` (and the " +
       "`PT1H` default) for THIS node's bounded-timeout → escalate boundary, so a legitimately-long node " +
       "(e.g. a full `senior:feature`) outlasts a quick gate without a spurious escalation; absent → the " +

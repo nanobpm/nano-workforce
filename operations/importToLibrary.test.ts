@@ -38,7 +38,7 @@ async function call(app: AppApi, body: unknown) {
 const GOOD = JSON.stringify({
   name: "imported-runbook",
   nodes: [
-    { id: "a", kind: "agent", agent: { jobType: "senior:feature" } },
+    { id: "a", kind: "agent", agent: { land: "none", jobType: "senior:feature" } },
     { id: "b", kind: "human", human: { prompt: "do X" } },
   ],
   edges: [{ from: "a", to: "b" }],
@@ -140,7 +140,7 @@ test("import-to-library: a valid-JSON but UNCOMPILABLE graph → 400 with path-q
     // A structurally-invalid graph (edge references a node that does not exist) fails compilation.
     const uncompilable = JSON.stringify({
       name: "broken",
-      nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature" } }],
+      nodes: [{ id: "a", kind: "agent", agent: { land: "none", jobType: "senior:feature" } }],
       edges: [{ from: "a", to: "missing" }],
     });
     const res = await call(app, { graphJson: uncompilable });

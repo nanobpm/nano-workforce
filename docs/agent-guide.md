@@ -488,7 +488,7 @@ qualified `<nodeId>.<fact>` naming one of that node's `emits`.
 
 | kind | config | does |
 |---|---|---|
-| `agent` | `agent: { jobType, repository?, baseBranch?, prompt?, converge?, merge?, timeout? }` | runs an agent job in a fresh checkout of `repository`. Side-effecting. `converge`/`merge` (merge requires converge) declare land intent; a raw `senior:converge`/`senior:merge` job is rejected. `timeout` is an ISO-8601 per-node SLA overriding the run's `nodeTimeout` (default `PT1H`). |
+| `agent` | `agent: { jobType, repository?, baseBranch?, prompt?, converge?, merge?, land?, timeout? }` | runs an agent job in a fresh checkout of `repository`. Side-effecting. A completion policy is **required** (see below): `converge`/`merge` (merge requires converge) declare land intent, `land: "none"` opts out; a raw `senior:converge`/`senior:merge` job is rejected. `timeout` is an ISO-8601 per-node SLA overriding the run's `nodeTimeout` (default `PT1H`). |
 | `wait` | `wait: <ReadinessProbe>` | a durable, bounded, read-only readiness probe `{ kind, target, match?, poll?, onTimeout? }`. Kinds: `http`, `command`, `npm`, `github-check`, `capability`, `pr`, `epic`, `issue`. |
 | `human` | `human?: { formKey?, prompt? }` | a user task on the Tasks inbox (§3), answerable by a human or an agent. |
 | `connector` | `connector: { target, dedupeKey?, payload?, timeout? }` | an at-least-once, deduped outbound action. Real targets: `converge`, `converge-merge`, `merge-main` (§9.4). |
@@ -500,6 +500,15 @@ qualified `<nodeId>.<fact>` naming one of that node's `emits`.
 > unless the operator supplies a run-level fallback. So set `repository` on **every** agent node.
 > If you leave one unset, tell the operator. `repoless` is a run-wide mode for graphs where
 > **no** node needs a checkout.
+
+> **Every `agent` node needs an explicit completion policy — compile/stage/preview reject it
+> otherwise (issue #553).** Each agent node opens a PR, so say what happens to it: `"converge":
+> true, "merge": true` (converge, then merge), `"converge": true` (review only, stop at green), or
+> `"land": "none"` (the PR is intentionally left for a human; mutually exclusive with
+> `converge`/`merge`). A downstream `connector` with a converge target (`converge`,
+> `converge-merge`, `merge-main`) fed by the node's `pr` also counts. A node with none of these
+> fails with `agent node `<id>` opens a PR but declares no completion policy: …`. Graphs staged
+> before this rule keep dispatching and running unchanged.
 
 > **Set `poll.timeoutMs` on every merge or epic gate.** If `poll` is omitted, a `wait` inherits
 > **30 minutes** (re-probing every 15 s). That suits "is the package published?", but a
@@ -616,7 +625,7 @@ into the next agent:
       "human": { "prompt": "Run the manual OTP-authenticated `npm publish` for @acme/widget. Record the exact published version." },
       "emits": [ { "name": "publishedVersion", "type": "version" } ] },
     { "id": "open-pr-c", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo-3", "prompt": "Bump @acme/widget to the published version in acme/repo-3 and open a PR." },
+      "agent": { "jobType": "senior:feature", "repository": "acme/repo-3", "converge": true, "merge": true, "prompt": "Bump @acme/widget to the published version in acme/repo-3 and open a PR." },
       "emits": [ { "name": "pr", "type": "pr" } ] },
     { "id": "merge-c", "kind": "wait",
       "wait": { "kind": "pr", "target": "open-pr-c.pr", "match": { "prState": "merged" },
@@ -724,7 +733,7 @@ failed/garbled `gh` read is "not ready" (the bounded wait routes via `onTimeout`
       "wait": { "kind": "issue", "target": "acme/repo#102",
                 "poll": { "everyMs": 300000, "timeoutMs": 259200000 } } },
     { "id": "integrate", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo",
+      "agent": { "jobType": "senior:feature", "repository": "acme/repo", "converge": true, "merge": true,
                  "prompt": "Integrate the landed work from wait-a.pr." } }
   ],
   "edges": [
