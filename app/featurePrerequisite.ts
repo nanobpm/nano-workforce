@@ -47,21 +47,24 @@ const str = (v: unknown): string | null => (typeof v === "string" && v.trim().le
 /** Every distinct PR named in free text: a canonical PR URL or an `owner/repo#N` shorthand, plus a bare
  *  `#N` / `PR N` resolved against `repo` when given. Pure. */
 export function prRefsIn(text: string, repo?: string | null): string[] {
+  // Tokenise and hand every token to the ONE PR grammar (`parsePr`) — never a second shorthand regex.
+  const tokens = text
+    .split(/[\s()[\]{}<>,;"'`*]+/)
+    .map((t) => t.replace(/[.:!?]+$/, ""))
+    .filter((t) => t.length > 0);
   const keys = new Set<string>();
-  for (const m of text.matchAll(/(?:https?:\/\/)?(?:www\.)?github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/gi)) {
-    const p = parsePr(m[0]);
-    if (p) keys.add(p.prKey);
-  }
-  for (const m of text.matchAll(/(?<![\w/.-])([\w.-]+\/[\w.-]+)#(\d+)\b/g)) {
-    const p = parsePr(`${m[1]}#${m[2]}`);
+  for (const t of tokens) {
+    const p = parsePr(t);
     if (p) keys.add(p.prKey);
   }
   const r = str(repo);
   if (r && keys.size === 0) {
-    for (const m of text.matchAll(/\b(?:PR|pull request)\s*#?(\d+)\b|(?<![\w/])#(\d+)\b/gi)) {
-      const p = parsePr(`${r}#${m[1] ?? m[2]}`);
+    tokens.forEach((t, i) => {
+      const prev = i > 0 ? tokens[i - 1].toLowerCase() : "";
+      const num = /^#\d+$/.test(t) ? t.slice(1) : /^\d+$/.test(t) && (prev === "pr" || prev === "request") ? t : null;
+      const p = num ? parsePr(`${r}#${num}`) : null;
       if (p) keys.add(p.prKey);
-    }
+    });
   }
   return [...keys];
 }

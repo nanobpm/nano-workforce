@@ -7,6 +7,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { detectPrerequisite, recordPrerequisite } from "../../app/featurePrerequisite.ts";
 import { fetchPrState } from "../../app/github.ts";
+import { classifyGithubError } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 
 interface In {
@@ -32,7 +33,7 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Out> {
     const explicit = parsePr(typeof v.blockedOnPr === "string" ? v.blockedOnPr : "")?.prKey === found;
     if (!explicit) {
       const p = parsePr(found);
-      const st = p ? await read(p.repo, p.number).catch(() => null) : null;
+      const st = p ? await read(p.repo, p.number).catch((err: unknown) => unreadable(err, app.log)) : null;
       if (st === null) {
         app.log.info("detect-prerequisite: named PR unreadable — not parking", { prerequisitePr: found });
         return { prerequisitePr: null };
@@ -49,6 +50,15 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Out> {
     app.log.info("detect-prerequisite: parking behind unmerged parent", { subjectKey, prerequisitePr: found, explicit });
     return { prerequisitePr: found };
   };
+}
+
+/** A failed parent read is classified through the ONE GitHub failure classifier (#1252) and logged;
+ *  either way it reads as "unknown" (null) — the caller does not park on it (detect) or keeps waiting
+ *  inside the bounded loop (probe), so a quota window never burns into an incident. */
+function unreadable(err: unknown, log: { warn: (m: string, d?: Record<string, unknown>) => void }): null {
+  const f = classifyGithubError(err);
+  log.warn("prerequisite: parent PR read failed", { cause: f.cause, transient: f.transient });
+  return null;
 }
 
 export default makeHandler((repo, n) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? ""));

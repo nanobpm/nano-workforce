@@ -215,7 +215,7 @@ test("#972: the Camunda items/page list (one list over both kinds, discriminated
   const res = (await handler(input(), app)) as any;
   assertEquals(res.status, 200);
   // The legacy prs/deliveries/count and processKey are gone (#972 step 4).
-  assertEquals(Object.keys(res.body).sort(), ["items", "page", "version"]);
+  assertEquals(Object.keys(res.body).sort(), ["items", "page", "parked", "version"]);
   assertEquals(prsOf(res.body)[0].processInstanceKey, "9");
   assert(!("processKey" in prsOf(res.body)[0]));
   assertEquals(deliveriesOf(res.body)[0].processInstanceKey, "pk-live");
