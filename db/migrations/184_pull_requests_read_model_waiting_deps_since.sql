@@ -1,7 +1,8 @@
 -- Re-create the `pull_requests_read_model` VIEW so it re-exports the new base column
--- `waiting_deps_since` (182, issue #1279) — the VIEW must pass through EVERY base `pull_requests`
--- column (app/pullRequestReadModel.test.ts DRIFT GUARD). A mechanical re-emission of 155; the derived
--- columns are unchanged. No BEGIN/COMMIT (the runner wraps each file). Numbered after 182.
+-- `waiting_deps_since` (183, issue #1279) — the VIEW must pass through EVERY base `pull_requests`
+-- column (app/pullRequestReadModel.test.ts DRIFT GUARD). A mechanical re-emission of 182's
+-- pull_requests_read_model (operator-cancel fold); the derived columns are unchanged.
+-- No BEGIN/COMMIT (the runner wraps each file). Numbered after 183.
 
 DROP VIEW IF EXISTS pull_requests_read_model;
 
@@ -12,7 +13,6 @@ SELECT
   pr.number AS number,
   pr.url AS url,
   pr.title AS title,
-  COALESCE(pr.derived_status, pr.status) AS status,
   pr.current_round AS current_round,
   pr.process_key AS process_key,
   pr.waiting_since AS waiting_since,
@@ -51,5 +51,10 @@ SELECT
   pr.max_rounds AS max_rounds,
   pr.waiting_deps_since AS waiting_deps_since,
   CASE WHEN ((("pr"."derived_status" = 'merged') OR ("pr"."derived_status" = 'converged') OR ("pr"."derived_status" = 'abandoned') OR ("pr"."derived_status" = 'closed') OR ("pr"."derived_status" = 'failed')) AND ("pr"."acknowledged_at" = "pr"."acknowledged_at")) THEN 'history' ELSE 'active' END AS list_bucket,
-  CASE WHEN ((("pr"."derived_status" = 'merged') OR ("pr"."derived_status" = 'converged') OR ("pr"."derived_status" = 'abandoned') OR ("pr"."derived_status" = 'closed') OR ("pr"."derived_status" = 'failed')) AND (NOT COALESCE(COALESCE(("pr"."acknowledged_at" = "pr"."acknowledged_at"), 0), 0))) THEN 1 ELSE 0 END AS ack_open
-FROM pull_requests__tracking pr;
+  CASE WHEN ((("pr"."derived_status" = 'merged') OR ("pr"."derived_status" = 'converged') OR ("pr"."derived_status" = 'abandoned') OR ("pr"."derived_status" = 'closed') OR ("pr"."derived_status" = 'failed')) AND (NOT COALESCE(COALESCE(("pr"."acknowledged_at" = "pr"."acknowledged_at"), 0), 0))) THEN 1 ELSE 0 END AS ack_open,
+  CASE WHEN ((CASE WHEN (NOT COALESCE(("pr"."derived_status" IS NULL), 0)) THEN "pr"."derived_status" ELSE "pr"."status" END = 'abandoned') AND (NOT COALESCE(("cx"."cancelled_at" IS NULL), 0))) THEN 'cancelled' ELSE CASE WHEN (NOT COALESCE(("pr"."derived_status" IS NULL), 0)) THEN "pr"."derived_status" ELSE "pr"."status" END END AS status,
+  "cx"."cancelled_by" AS cancelled_by,
+  "cx"."cancelled_at" AS cancelled_at,
+  "cx"."cancel_reason" AS cancel_reason
+FROM pull_requests__tracking pr
+LEFT JOIN delivery_graph_cancellations cx ON pr.process_key = cx.process_key;

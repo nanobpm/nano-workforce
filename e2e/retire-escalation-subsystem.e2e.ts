@@ -211,7 +211,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true },
     });
-    assertThatResponse(started).hasStatus(202);
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
 
     const prs = app.db.table<{ pr_key: string; status: string; process_key: string | null }>(
       "pull_requests",

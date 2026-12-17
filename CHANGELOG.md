@@ -1,3 +1,9 @@
+## [0.272.0](https://github.com/nanobpm/nano-workforce/compare/v0.271.1...v0.272.0) (2026-12-17)
+
+### Features
+
+* **read-models:** render operator-cancel cancelled status on feature, epic and PR read models ([#1288](https://github.com/nanobpm/nano-workforce/issues/1288)) ([8001a54](https://github.com/nanobpm/nano-workforce/commit/8001a54f1dfbf77fbb0f26261f6b6c84441e6ff9)), closes [#995](https://github.com/nanobpm/nano-workforce/issues/995)
+
 ## [0.271.1](https://github.com/nanobpm/nano-workforce/compare/v0.271.0...v0.271.1) (2026-12-17)
 
 ### Bug Fixes

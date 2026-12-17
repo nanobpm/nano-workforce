@@ -195,7 +195,7 @@ function realDb(prs: [string, string, number][]) {
     PRIMARY KEY (pr_key, depends_on_key))`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT, process_key TEXT)`);
-  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/182_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/183_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests (pr_key, status, current_round, updated_at) VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
   const q = {
