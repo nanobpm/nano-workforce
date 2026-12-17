@@ -291,7 +291,7 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   (`repo` defaults to `NANO_FRICTION_REPO`; re-marking resets the check.) On every sweep after that:
   - a covered signal with `occurred_at` after the deploy time, outside any outage window, is a
     regression: the issue gets a comment with those occurrences and is reopened;
-  - otherwise, once `NANO_FRICTION_VERIFY_RUNS` (default 20) distinct agent runs have been swept since the deploy
+  - otherwise, once `NANO_FRICTION_VERIFY_RUNS` (default 20) distinct agent runs that started after the deploy have been swept
     with zero hits, the issue gets a `verified: 0 occurrences across N runs since <version> deployed`
     comment and is closed as completed.
 

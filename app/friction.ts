@@ -717,6 +717,10 @@ export interface FrictionGithub {
   listIssuesSincePage(repo: string, since: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<{ url: string }>;
+  /** Every comment on an issue (id + body), paginated — used to find a marked comment before posting. */
+  listComments(repo: string, issueNumber: number): Promise<{ id: number; body: string }[]>;
+  /** Replace an existing issue comment's body. */
+  updateComment(repo: string, commentId: number, body: string): Promise<void>;
   /** Replace an issue's body. */
   updateIssueBody(repo: string, issueNumber: number, body: string): Promise<void>;
 }
@@ -823,7 +827,31 @@ export function frictionGithub(token: string): FrictionGithub {
       const res = await api("POST", `repos/${repo}/issues/${issueNumber}/comments`, { body });
       return { url: isRecord(res) && typeof res.html_url === "string" ? res.html_url : `https://github.com/${repo}/issues/${issueNumber}` };
     },
+    async listComments(repo, issueNumber) {
+      const out: { id: number; body: string }[] = [];
+      for (let page = 1; page <= 50; page++) {
+        const res = await api("GET", `repos/${repo}/issues/${issueNumber}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(res)) throw new Error(`GitHub comments list for ${repo}#${issueNumber} returned a non-array`);
+        for (const r of res) {
+          if (isRecord(r) && typeof r.id === "number") out.push({ id: r.id, body: typeof r.body === "string" ? r.body : "" });
+        }
+        if (res.length < 100) return out;
+      }
+      // Fail closed: an unread page may hold the marked comment, and posting anyway could duplicate it.
+      throw new Error(`GitHub comments list for ${repo}#${issueNumber} exceeds the page cap`);
+    },
+    async updateComment(repo, commentId, body) {
+      await api("PATCH", `repos/${repo}/issues/comments/${commentId}`, { body });
+    },
   };
+}
+
+/** The hidden marker identifying one fix-check notification (fix revision + event), so a retried or
+ *  recovered check updates its earlier comment instead of posting a duplicate (issue #1382). The
+ *  revision is hashed so operator-supplied version text can never break out of the HTML comment. */
+export function fixNotificationMarker(fix: { issue_number: number; version: string; deployed_at: string }, event: string): string {
+  const rev = createHash("sha256").update(`${fix.issue_number}\n${fix.version}\n${fix.deployed_at}`).digest("hex").slice(0, 16);
+  return `<!-- nano-friction-fix: ${event} ${rev} -->`;
 }
 
 /** The hidden marker a filed finding carries, so a later sweep dedupes by fingerprint, not by title. */
@@ -1045,6 +1073,8 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const swept = sweptRunKeys(data, allRuns.map((r) => r.agentInstanceKey));
   const byInstant = (a: AgentInstanceSummary, b: AgentInstanceSummary) =>
     Date.parse(runInstant(a) ?? "") - Date.parse(runInstant(b) ?? "");
+  // Issue #1382: each run's own START instant (engine creationDate), canonicalised for SQL ordering.
+  const startedAt = new Map(allRuns.map((r) => [r.agentInstanceKey, isoOrNull(r.creationDate ?? null)]));
   const candidates = allRuns
     // Skip a ledgered run only while its instant is unchanged: an active run that gained history
     // since it was swept is re-read (earlier signals are deduped by id below) — #1098 review.
@@ -1272,7 +1302,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
         t.exec("DELETE FROM friction_run_log WHERE run_key = ?", [key]);
         continue;
       }
-      t.exec("INSERT OR IGNORE INTO friction_run_log (run_key, first_seen_at) VALUES (?, ?)", [key, at]);
+      t.exec("INSERT OR IGNORE INTO friction_run_log (run_key, first_seen_at, started_at) VALUES (?, ?, ?)", [key, at, startedAt.get(key) ?? null]);
     }
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
@@ -1552,7 +1582,7 @@ export function fixFor(data: DataLayer, repo: string, issueNumber: number): Fric
 
 export interface FixCheckDeps {
   data: DataLayer;
-  github: Pick<FrictionGithub, "comment" | "reopen" | "close" | "getIssue">;
+  github: Pick<FrictionGithub, "comment" | "listComments" | "updateComment" | "reopen" | "close" | "getIssue">;
   repo: string;
   /** Clean runs needed since the deploy before a fix counts as verified. */
   verifyRuns: number;
@@ -1619,10 +1649,11 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (hits.length > 0) return { kind: "regressed", hits };
     // A verified fix is still watched for regressions, but never re-verified.
     if (fix.status === "verified") return { kind: "pending" };
-    // Count DISTINCT agent runs first seen since the deploy: a re-read of one ongoing run must not
-    // consume the verification budget.
+    // Count DISTINCT agent runs that STARTED after the deploy: a re-read of one ongoing run must not
+    // consume the verification budget, and a run started before the deploy (even if first swept
+    // after it) ran the old code, so it never vouches for the fix. An unknown start never counts.
     const swept = Number(
-      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE first_seen_at >= ?", [fix.deployed_at])[0]?.n ?? 0,
+      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE started_at IS NOT NULL AND started_at > ?", [fix.deployed_at])[0]?.n ?? 0,
     );
     return swept < deps.verifyRuns ? { kind: "pending" } : { kind: "verified", swept };
   };
@@ -1636,7 +1667,15 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (notified(fix, event)) return true;
     if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
     if (!current(fix)) return false;
-    await deps.github.comment(repo, fix.issue_number, body);
+    // Idempotent on GitHub too: a crash between the POST and the ledger insert must not duplicate the
+    // comment on recovery, so a comment already carrying this revision's marker is updated instead.
+    const marker = fixNotificationMarker(fix, event);
+    const marked = `${body}\n${marker}`;
+    const existing = (await deps.github.listComments(repo, fix.issue_number)).find((c) => c.body.includes(marker));
+    if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
+    if (!current(fix)) return false;
+    if (existing) await deps.github.updateComment(repo, existing.id, marked);
+    else await deps.github.comment(repo, fix.issue_number, marked);
     await data
       .open()
       .exec("INSERT OR IGNORE INTO friction_fix_notifications (repo, issue_number, version, deployed_at, event, notified_at) VALUES (?, ?, ?, ?, ?, ?)", [

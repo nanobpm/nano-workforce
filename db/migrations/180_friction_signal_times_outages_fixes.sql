@@ -46,9 +46,11 @@ CREATE TABLE IF NOT EXISTS friction_fixes (
 -- distinct runs since the deploy, so re-reading one ongoing run never inflates the count.
 CREATE TABLE IF NOT EXISTS friction_run_log (
   run_key       TEXT PRIMARY KEY,
-  first_seen_at TEXT NOT NULL
+  first_seen_at TEXT NOT NULL,
+  started_at    TEXT              -- the run's own start (engine creationDate); NULL when unknown
 );
 CREATE INDEX IF NOT EXISTS ix_friction_run_log_seen ON friction_run_log (first_seen_at);
+CREATE INDEX IF NOT EXISTS ix_friction_run_log_started ON friction_run_log (started_at);
 
 -- One row per (fix revision, event) notification posted by the fix check: a retried check never
 -- comments twice for the same revision and event.

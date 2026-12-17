@@ -147,13 +147,13 @@ test("buildDigest stays within its character bound", () => {
 
 // ── Collect: watermark ────────────────────────────────────────────────────────────────────────
 
-function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; records: AgentHistoryRecord[] }[] } = {}) {
+function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; startedAt?: string; records: AgentHistoryRecord[] }[] } = {}) {
   let reads = 0;
   const engine = {
     searchAgentInstances: async () => {
       reads += 1;
       if (opts.fail) throw new Error("engine down");
-      return (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" }));
+      return (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, creationDate: r.startedAt, elementId: "implement-task" }));
     },
     searchAgentInstanceHistoryPage: async (key: string) => ({ items: (opts.runs ?? []).find((r) => r.key === key)?.records ?? [], page: {} }),
     searchJobs: async () => [],
@@ -255,6 +255,8 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
       calls.push(`comment:${n}`);
       return { url: `https://github.com/acme/friction/issues/${n}#c` };
     },
+    listComments: async () => [],
+    updateComment: async () => {},
   };
   return { github, calls, created };
 }
@@ -1489,6 +1491,25 @@ test("a takeover racing the fenced commit cannot interleave writes after the fen
     assertEquals(res.status, "collected");
     assertEquals(committedBeforeTakeover, true, "the fenced commit must finish before any other task can run");
     assertEquals(leaseHolder(data), "P2");
+  });
+});
+
+test("collect records each run's own start time (creationDate) for fix verification (#1382)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const at = new Date(t0.getTime() - 3600_000).toISOString();
+    const { engine } = engineStub({
+      runs: [
+        { key: "S", at, startedAt: "2026-01-01T20:00:00Z", records: [rec("ASSISTANT", "x", [], 0)] },
+        { key: "U", at, records: [rec("ASSISTANT", "y", [], 0)] },
+      ],
+    });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h" });
+    const rows = data.source().db.all<{ run_key: string; started_at: string | null }>("SELECT run_key, started_at FROM friction_run_log ORDER BY run_key").map((r) => ({ ...r }));
+    assertEquals(rows, [
+      { run_key: "S", started_at: "2026-01-01T20:00:00.000Z" },
+      { run_key: "U", started_at: null },
+    ]);
   });
 });
 

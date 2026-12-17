@@ -62,6 +62,7 @@ function githubStub(issues: FrictionIssue[] = []) {
   const bodies: string[] = [];
   // Issue state per number (default: open); reopen/close keep it current.
   const states = new Map<number, { state: string; stateReason: string | null }>();
+  const comments: { id: number; issue: number; body: string }[] = [];
   const github: FrictionGithub = {
     getIssue: async (_r, n) => ({ number: n, url: "", title: "", body: "", ...(states.get(n) ?? { state: "open", stateReason: null }) }),
     listOpenIssues: async () => issues,
@@ -84,10 +85,17 @@ function githubStub(issues: FrictionIssue[] = []) {
     comment: async (_r, n, body) => {
       calls.push(`comment:${n}`);
       bodies.push(body);
+      comments.push({ id: comments.length + 1, issue: n, body });
       return { url: "" };
     },
+    listComments: async (_r, n) => comments.filter((c) => c.issue === n).map(({ id, body }) => ({ id, body })),
+    updateComment: async (_r, id, body) => {
+      calls.push(`update-comment:${id}`);
+      const c = comments.find((x) => x.id === id);
+      if (c) c.body = body;
+    },
   };
-  return { github, calls, bodies, states };
+  return { github, calls, bodies, states, comments };
 }
 
 async function insertSignal(data: DataLayer, id: string, fp: string, occurredAt: string | null, sweepKey = "S1", runKey = `pi:${id}`): Promise<void> {
@@ -103,10 +111,11 @@ async function insertSignal(data: DataLayer, id: string, fp: string, occurredAt:
     ]);
 }
 
-/** Record `runs` distinct agent runs first seen at `at` (re-recording a key is a no-op, as in collect). */
-async function insertRuns(data: DataLayer, key: string, at: string, runs: number): Promise<void> {
+/** Record `runs` distinct agent runs first seen at `at` and started at `startedAt` (default: `at`);
+ *  re-recording a key is a no-op, as in collect. */
+async function insertRuns(data: DataLayer, key: string, at: string, runs: number, startedAt: string | null = at): Promise<void> {
   for (let i = 0; i < runs; i++) {
-    await data.open().exec("INSERT OR IGNORE INTO friction_run_log (run_key, first_seen_at) VALUES (?, ?)", [`${key}-${i}`, at]);
+    await data.open().exec("INSERT OR IGNORE INTO friction_run_log (run_key, first_seen_at, started_at) VALUES (?, ?, ?)", [`${key}-${i}`, at, startedAt]);
   }
 }
 
@@ -351,7 +360,11 @@ test("after N clean runs since the deploy the issue gets a verified comment and 
     await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
     await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
     await insertRuns(data, "before", "2026-12-17T00:00:00.000Z", 10);
-    await insertRuns(data, "after1", "2026-12-17T06:00:00.000Z", 2);
+    await insertRuns(data, "after1", "2026-12-17T06:05:00.000Z", 2);
+    // Runs swept AFTER the deploy but STARTED before it ran the old code: they never count.
+    await insertRuns(data, "straddle", "2026-12-17T06:10:00.000Z", 5, "2026-12-17T05:59:00.000Z");
+    // A run with an unknown start never counts either.
+    await insertRuns(data, "nostart", "2026-12-17T06:10:00.000Z", 5, null);
     // Re-reading the same ongoing runs never adds to the budget.
     await insertRuns(data, "after1", "2026-12-17T06:30:00.000Z", 2);
     const { github, calls, bodies } = githubStub();
@@ -594,6 +607,35 @@ test("checkFixes skips a deleted issue (404/410) and keeps checking later fixes"
     await markFixed(data, { repo: CONFIG.repo, issue: 7, version: "v2", deployedAt: "2026-12-17T06:30:00Z" });
     await assertRejects(() => checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date() }));
   });
+});
+
+test("a recovered fix check updates its marked comment instead of posting a duplicate", async () => {
+  for (const kind of ["regressed", "verified"] as const) {
+    await withData(async (data) => {
+      await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+      if (kind === "regressed") await insertSignal(data, "new", "fp", "2026-12-17T08:00:00.000Z");
+      else await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+      const { github, calls, comments, states } = githubStub();
+      if (kind === "regressed") states.set(9, { state: "closed", stateReason: "completed" });
+      // Simulate a crash after the POST but before the ledger insert: the comment is on GitHub, the
+      // notification ledger is empty.
+      await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date() });
+      await data.open().exec("DELETE FROM friction_fix_notifications");
+      await data.open().exec("UPDATE friction_fixes SET status = 'pending'");
+      if (kind === "regressed") states.set(9, { state: "closed", stateReason: "completed" });
+      else states.set(9, { state: "open", stateReason: null });
+      calls.length = 0;
+      await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date() });
+      assertEquals(comments.length, 1, "never a second comment for the same fix revision and event");
+      assertEquals(calls[0], "update-comment:1");
+      // A re-marked fix (new revision) is a new notification, not an edit of the old one.
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v2", deployedAt: "2026-12-17T06:30:00Z" });
+      if (kind === "regressed") states.set(9, { state: "closed", stateReason: "completed" });
+      await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date() });
+      assertEquals(comments.length, 2);
+    });
+  }
 });
 
 test("normaliseMessage treats quoted temp and non-temp paths identically", () => {

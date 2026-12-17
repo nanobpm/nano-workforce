@@ -1485,8 +1485,8 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
   overlap. Operator-declared outage windows (`POST /actions/friction/outage`) exclude the signals
   inside them from thresholds, recurrence, reopening and regressions. `POST /actions/friction/fixed`
   records "fixed in <version>, deployed at T"; every successful collect step (including a clean no-op sweep) then runs `checkFixes`: a covered signal
-  after T reopens the issue with evidence, and `NANO_FRICTION_VERIFY_RUNS` distinct clean agent runs first swept since T
-  close it as verified; a verified fix is still watched and reopens on a later covered signal. Signals at or before T never reopen a fixed issue.
+  after T reopens the issue with evidence, and `NANO_FRICTION_VERIFY_RUNS` distinct clean agent runs that STARTED after T (engine `creationDate`; a run started before T or with an unknown start never counts)
+  close it as verified; each fix-check comment carries a revision marker, so a retried/recovered check updates it rather than duplicating it; a verified fix is still watched and reopens on a later covered signal. Signals at or before T never reopen a fixed issue.
 
 ## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
 
