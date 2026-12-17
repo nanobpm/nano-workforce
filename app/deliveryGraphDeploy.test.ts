@@ -1467,3 +1467,49 @@ test("issue #1201: after a failed PR reconcile, an escalation Continue re-resolv
     await engine.close();
   }
 });
+
+// Issue #1201 review: Continue on an enrolling cell's producer-contract escalation is the operator's
+// explicit resolution of a STATUS or GOAL failure (SPEC §13.3). Re-entering the reconcile must not
+// re-open the same escalation forever when the PR is valid: the cell enrolls that PR.
+for (const [label, result] of [
+  ["a rejected status", { status: "blocked", pr: "owner/repo#7", summary: "blocked" }],
+  ["goalMet=false", { status: "opened", goalMet: false, pr: "owner/repo#7", summary: "goal not met" }],
+] as const) {
+  test(`issue #1201: Continue resolves ${label} on an enrolling cell and enrolls its valid PR`, async () => {
+    const engine = await engineWithFrictionCapture();
+    try {
+      const graph: DeliveryGraph = {
+        name: "enroll override",
+        nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true } }],
+        edges: [],
+      };
+      const connectorVars: Record<string, unknown>[] = [];
+      await engine.registerWorker("senior:feature", async () => ({ ...result }));
+      await engine.registerWorker("pr.reconcile-delivery-pr", async () => ({}));
+      await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+        connectorVars.push({ ...job.variables });
+        return {};
+      });
+      const run = await runDeliveryGraph(engine, graph, { repository: "owner/repo", baseBranch: "main" });
+      assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+      const key = run.handle.processInstanceKey;
+      const openTasks = async (): Promise<{ userTaskKey: string }[]> => {
+        for (let round = 0; round < MAX_ROUNDS; round++) {
+          await engine.drain();
+          const tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+          if (tasks.length > 0 || connectorVars.length > 0) return tasks;
+        }
+        return [];
+      };
+      const tasks = await openTasks();
+      assertEquals(tasks.length, 1, `${label} parks on the producer-contract escalation`);
+      assertEquals(connectorVars.length, 0);
+      await engine.completeUserTask(tasks[0].userTaskKey, { note: "continue" });
+      await openTasks();
+      assertEquals(connectorVars.length, 1, "Continue enrolls the valid PR instead of re-escalating");
+      assert(JSON.stringify(connectorVars[0]).includes("owner/repo#7"), `enrollment binds the PR, got ${JSON.stringify(connectorVars[0])}`);
+    } finally {
+      await engine.close();
+    }
+  });
+}

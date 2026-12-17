@@ -2612,6 +2612,12 @@ function serviceBodyLines(
   // reach it with a null `pr`: it re-enters the post-push PR reconcile (re-resolving the PR from the
   // cell's branch) and the producer gate, which re-escalates when the PR still cannot be found.
   const contractRecheck = hasEnrollment && !contractEmits.some((f) => f.name === "pr");
+  // A Continue on that escalation is the operator's explicit resolution of the STATUS/GOAL failure (SPEC
+  // §13.3) — only the PR (and any required emit) is still re-checked. The contract escalation publishes
+  // this node-unique flag (true on Continue, false on Retry; cleared by the retry reset), and the gate's
+  // override disjunct honours it, so a `blocked`/`goalMet=false` result with a valid PR enrolls instead of
+  // re-opening the same escalation on every Continue.
+  const continuedVar = nodeControlVar(el, "contractContinued", reservedFlagTargets);
   const enrollment = hasEnrollment && enrollmentTarget !== null
     ? enrollmentLines(el, nodeId, enrollmentTarget, [
         `${el}_g0`,
@@ -2739,6 +2745,7 @@ function serviceBodyLines(
   const resetFlagVars: string[] = [];
   if (timeoutResumable) resetFlagVars.push(escalationResumeFlagVar(esc, { kind, emits: resumeEmits }, reservedFlagTargets));
   if (contractResumable) resetFlagVars.push(escalationResumeFlagVar(contractEsc, { kind: "agent", emits: contractEmits }, reservedFlagTargets));
+  if (contractRecheck) resetFlagVars.push(continuedVar);
   const retryIncoming = [`${esc}Rr`, ...(isAgent ? [`${contractEsc}Rr`] : [])];
   const reset = retryResetLines(el, kind, allEmits, resetFlagVars, retryIncoming, isAgent ? `${el}_slaArm` : `${el}_task`);
 
@@ -2765,7 +2772,15 @@ function serviceBodyLines(
   const reconcileProceed = needsPrReconcile(contractEmits, hasEnrollment)
     ? ` or (${agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null).replace(/^=/, "")})`
     : "";
-  const proceedCondition = escapeXmlText(`=${contractMetVar} = true${reconcileProceed}`);
+  // Operator-Continue override (contractRecheck only): status/goal are resolved by the human, but the PR
+  // and every required emit must still be present before the enrollment runs.
+  const continueOverride = contractRecheck
+    ? ` or (is defined(${continuedVar}) and ${continuedVar} = true and ${[
+        "(is defined(pr) and pr != null)",
+        ...contractEmits.map((f) => `(is defined(${f.name}) and ${f.name} != null)`),
+      ].join(" and ")})`
+    : "";
+  const proceedCondition = escapeXmlText(`=${contractMetVar} = true${reconcileProceed}${continueOverride}`);
   // Issue #962: the first-class `converge`/`merge` completion policy (ADR 0006 §3) lowers to a REAL
   // enrollment INSIDE this agent node's body — after the producer contract is met, the node's opened
   // PR is enrolled into the shared convergence (+ merge) loop through the SAME `pr.delivery-connector`
@@ -2788,7 +2803,7 @@ function serviceBodyLines(
     // instead of threading null downstream (PR #876 review), and routed through the retry gate
     // (`retryElement`) so Retry resets+reruns the node (#863). With a converge/merge policy the valid
     // branch targets the ENROLLMENT (not the bare end), so a resumed producer's PR is enrolled too.
-    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: contractRecheck ? `${el}_prg` : enrollTarget } : {}), ...(contractRecheck ? { continueTarget: `${el}_prg` } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
+    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: contractRecheck ? `${el}_prg` : enrollTarget } : {}), ...(contractRecheck ? { continueTarget: `${el}_prg`, continueFlagVar: continuedVar } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
   );
   // Issue #1201: a PR-handing cell reconciles its PR from the supervisor-pushed branch before the gate.
   const prReconcile = needsPrReconcile(contractEmits, hasEnrollment);
@@ -3634,6 +3649,9 @@ function escalationTaskLines(
     /** Where a non-resumable Continue flows instead of the node end (issue #1201 review: a PR-enrolling
      * cell re-enters its PR reconcile so a Continue never bypasses the enrollment). */
     continueTarget?: string;
+    /** A node-unique boolean the escalation publishes as `true` on Continue (`false` on Retry), so a
+     * producer gate re-entered by that Continue can honour the operator's status/goal resolution. */
+    continueFlagVar?: string;
     /** The emit-source var ({@link factSourceVar}) of EVERY declared emit of this node — required AND
      * non-required (a routing-only `when`-guard emit, or a declared-but-unconsumed one) — that shares
      * this escalation's flat subprocess scope. The resumed required emits are reserved regardless; this
@@ -3725,6 +3743,11 @@ function escalationTaskLines(
       // one DECLARED emit so the single value field is inert per SPEC 13.3) yet a required emit is owed,
       // so the resume is never valid and the validation gate always re-parks (see the comment above).
       `            <zeebe:output ${attr("source", "=false")} target="${flagVar}" />`,
+    );
+  }
+  if (opts?.continueFlagVar !== undefined) {
+    outputs.push(
+      `            <zeebe:output ${attr("source", `=not(is defined(${ESCALATION_DECISION_VAR}) and ${ESCALATION_DECISION_VAR} = ${feelStr(ESCALATION_DECISION_RETRY)})`)} target="${opts.continueFlagVar}" />`,
     );
   }
   if (opts?.retryElement !== undefined) {
