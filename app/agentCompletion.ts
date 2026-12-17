@@ -673,6 +673,16 @@ export async function isEscalationTaskOpen(data: DataLayer, engine: EngineClient
   return (await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, processInstanceKey ?? undefined)).ok;
 }
 
+/** Positive proof that the engine COMPLETED a user task (not canceled/failed, not merely gone): the task
+ *  is reported in the `COMPLETED` lifecycle state. A canceled run's task is `CANCELED` (or absent), so a
+ *  recovery path that must prove its own completion landed can never mistake a cancel for success.
+ *  Read failures propagate (fail closed: the caller retries). */
+export async function isEscalationTaskCompleted(engine: EngineClient, userTaskKey: string, processInstanceKey?: string | null): Promise<boolean> {
+  const pik = processInstanceKey?.trim();
+  const tasks = await engine.searchUserTasks({ ...(pik ? { processInstanceKey: pik } : {}), state: "COMPLETED" });
+  return tasks.some((t) => t.userTaskKey === userTaskKey);
+}
+
 async function resolveEscalationTask(
   data: DataLayer,
   engine: EngineClient,

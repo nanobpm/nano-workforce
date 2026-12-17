@@ -69,7 +69,11 @@ const ABSTAIN_RULES: readonly { category: CloserLookAbstainCategory; re: RegExp 
 export function closerLookAbstainCategory(texts: readonly (string | null | undefined)[]): CloserLookAbstainCategory | null {
   const joined = texts.filter((t): t is string => typeof t === "string" && t.trim() !== "").join("\n");
   if (joined === "") return null;
-  for (const r of ABSTAIN_RULES) if (r.re.test(joined)) return r.category;
+  // Identifier spellings (`client_secret`, `access.token`, `apiKey`, `drop_table`) must not slip past the
+  // word-boundary rules: `_` is a word character and camelCase has no boundary. Test the raw text AND a
+  // copy with identifier separators/camelCase humps split into spaces (review r4961018283).
+  const split = joined.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_.$/:-]+/g, " ");
+  for (const r of ABSTAIN_RULES) if (r.re.test(joined) || r.re.test(split)) return r.category;
   return null;
 }
 

@@ -201,3 +201,11 @@ test("verifiedAssessmentAnswer: the steward's answer counts; any other agent's d
   assertEquals(verifiedAssessmentAnswer(row("escalation-steward:7"), expect), "accept");
   assertEquals(verifiedAssessmentAnswer(row("implementer"), expect), null);
 });
+
+test("closerLookAbstainCategory: identifier-spelled sensitive names are detected (review r4961018283)", () => {
+  for (const t of ["the client_secret is printed in the console", "api_key leaks", "an access_token in the URL", "the accessToken is logged", "apiKey reaches the log", "config.password is echoed", "the PRIVATE_KEY env var", "session_id reuse"]) {
+    assertEquals(closerLookAbstainCategory([t]), "security", t);
+  }
+  assertEquals(closerLookAbstainCategory(["runs drop_table on rollback"]), "data-loss");
+  assertEquals(closerLookAbstainCategory(["rename user_name to userName"]), null);
+});

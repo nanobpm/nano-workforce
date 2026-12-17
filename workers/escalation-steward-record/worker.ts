@@ -22,7 +22,7 @@
 //     ever written for a submission that never happened.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { getAgentJobActivation } from "../../app/agentActivationLedger.ts";
-import { completeEscalationAsAgent, escalationFormSelectKeys, isEscalationTaskOpen, priorAgentCompletion, snapshotEscalationFormOptions, taskCompletions } from "../../app/agentCompletion.ts";
+import { completeEscalationAsAgent, escalationFormSelectKeys, isEscalationTaskCompleted, isEscalationTaskOpen, priorAgentCompletion, snapshotEscalationFormOptions, taskCompletions } from "../../app/agentCompletion.ts";
 import {
   type CloserLookAssessment,
   closerLookMaxRounds,
@@ -445,6 +445,14 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         app.log.warn("escalation-steward record: a prior steward completion row exists but the task is still open — retrying the completion", { userTaskKey: key, completionId: priorDone.id });
         priorDone = undefined;
         retryWithoutPost = true;
+      } else if (!(await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null))) {
+        // Closed but NOT completed (e.g. the run was canceled after a crash between the ledger write and
+        // the engine completion): the acceptance was never applied, so it must never become a grant.
+        // Require positive proof of completion; drop the stale row and abstain (review r4961018364).
+        await taskCompletions(app.data).delete(priorDone.id);
+        priorDone = undefined;
+        outcome = "abstained";
+        rationale = "abstained: the task closed without the steward's completion being applied (canceled or missing) — no acceptance recorded";
       } else {
         // The task is closed, but our row only proves the steward TRIED. If any other actor's live
         // completion row exists for this task (e.g. a human answered after a crash), the steward's

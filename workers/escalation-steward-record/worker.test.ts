@@ -50,7 +50,7 @@ async function run(
   assertAfter: (data: DataLayer, completed: { userTaskKey: string; variables: Record<string, unknown> }[]) => Promise<void>,
   h: typeof handler = handler,
   closed: readonly string[] = [],
-  opts: { openFails?: boolean; expectError?: RegExp } = {},
+  opts: { openFails?: boolean; expectError?: RegExp; canceled?: readonly string[] } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
   const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
@@ -77,6 +77,12 @@ async function run(
           // task's real form contract (a trial-merge-decision validates `action`, not `answer`).
           .map((c) => ({ userTaskKey: c.user_task_key, elementId: c.element_id ?? "wait-answer", processInstanceKey: "PI-1" }));
       },
+      // A closed task is COMPLETED unless the test marks it canceled (the run was torn down).
+      searchUserTasks: async (filter?: { state?: string }) =>
+        closed
+          .filter((k) => !(opts.canceled ?? []).includes(k))
+          .filter(() => filter?.state === undefined || filter.state === "COMPLETED")
+          .map((k) => ({ userTaskKey: k, elementId: "wait-answer", processInstanceKey: "PI-1" })),
       completeUserTask: (userTaskKey: string, variables: Record<string, unknown>) => {
         completed.push({ userTaskKey, variables });
         return Promise.resolve();
@@ -1122,5 +1128,42 @@ test("record worker: a failed stale-row deletion propagates instead of submittin
     closerLookHandler(posted),
     [],
     { expectError: /delete failed/ },
+  );
+});
+
+test("record worker: a prior steward ledger row for a CANCELED task never becomes an acceptance grant (review r4961018364)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the never-applied row is dropped");
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "no grant for a canceled task");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { canceled: ["UT-1"] },
   );
 });
