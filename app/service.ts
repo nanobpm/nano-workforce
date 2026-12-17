@@ -913,6 +913,9 @@ export async function retireOverlapPairEdges(data: DataLayer, a: string, b: stri
           `DELETE FROM "pr_dependencies" WHERE "source" = 'overlap' AND (("pr_key" = ? AND "depends_on_key" = ?) OR ("pr_key" = ? AND "depends_on_key" = ?))`,
           [a, b, b, a],
         );
+        // Replace the pair's overlap rows: a pair with no remaining overlap (rows = []) must not keep
+        // rendering a stale `waits-on` (#1279 review).
+        await q.exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? AND "other_key" = ?) OR ("pr_key" = ? AND "other_key" = ?)`, [a, b, b, a]);
         await recordOverlaps(q, rows);
       }),
     [b],

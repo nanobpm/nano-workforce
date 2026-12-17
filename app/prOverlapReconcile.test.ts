@@ -506,3 +506,46 @@ test("detectPrOverlaps routes a clean pair through retirePairEdges (once per pai
   assertEquals(retired, ["o/r#2|o/r#1:2"]);
   assertEquals(info, []);
 });
+
+test("detectPrOverlaps retires a stale automatic edge when the pair no longer shares a significant file (#1279 review)", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const retired: string[] = [];
+  const io: OverlapIo = {
+    ...detectIo(false, [], []),
+    fetchFiles: async () => ["package-lock.json"],
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, ignore: ["package-lock.json"] }),
+    retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`),
+  };
+  await detectPrOverlaps(data, A, [B], new Set([`${B.prKey}->${A.prKey}`]), "", io);
+  assertEquals(retired, [`${A.prKey}|${B.prKey}:0`]);
+  const none: string[] = [];
+  await detectPrOverlaps(data, A, [B], new Set(), "", { ...io, retirePairEdges: async (a, b) => void none.push(`${a}|${b}`) });
+  assertEquals(none, [], "no edge → nothing to retire");
+});
+
+test("retireOverlapPairEdges with no rows clears the pair's stale overlap rows (#1279 review)", async () => {
+  const { data, db, edge, edges } = realDb([
+    ["o/r#1", "converging", 1],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  await retireOverlapPairEdges(data, "o/r#1", "o/r#2", []);
+  assertEquals(edges(), []);
+  assertEquals((await readOverlapsByPr(data)).get("o/r#2") ?? [], []);
+  db.close();
+});
+
+test("detectPrOverlaps aborts the merge-tree check's signal when its budget expires (#1279 review)", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  let seen: AbortSignal | undefined;
+  const io: OverlapIo = {
+    ...detectIo(null, [], []),
+    mergesCleanly: (_r, _a, _b, _t, _ms, signal) => {
+      seen = signal;
+      return new Promise<never>(() => {});
+    },
+    mergeTreeBudgetMs: 50,
+  };
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(seen?.aborted, true);
+});

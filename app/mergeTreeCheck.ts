@@ -20,9 +20,12 @@ function git(
   cwd: string | undefined,
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
+  // A cancelled check never starts a later stage (#1279 review): the caller's lock is gone.
+  if (signal?.aborted) return Promise.resolve({ code: -1, stdout: "", stderr: "aborted" });
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile("git", args, { cwd, env, signal, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === "number" ? err.code : -1) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
     });
@@ -66,13 +69,40 @@ export async function prHeadsMergeCleanly(
   b: number,
   token: string,
   timeoutMs = 60_000,
+  signal?: AbortSignal,
 ): Promise<boolean | null> {
+  // ONE deadline for the whole fetch + merge sequence (#1279 review), not a fresh timeout per stage,
+  // and a shared signal that kills the active git child and skips every later stage on expiry — so a
+  // timed-out check can't outlive the caller's repo-wide overlap lock and race a later fetch.
+  const deadlineAt = Date.now() + timeoutMs;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const onAbort = () => ctl.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) ctl.abort();
+  try {
+    return await runMergeCheck(repo, a, b, token, deadlineAt, ctl.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function runMergeCheck(
+  repo: string,
+  a: number,
+  b: number,
+  token: string,
+  deadlineAt: number,
+  signal: AbortSignal,
+): Promise<boolean | null> {
+  const left = () => Math.max(1, deadlineAt - Date.now());
   if (!safeRepo(repo) || !Number.isInteger(a) || !Number.isInteger(b)) return null;
   try {
     const dir = join(tmpdir(), "nwf-merge-tree", repo.replace("/", "__"));
     await mkdir(dir, { recursive: true });
-    if (!(await isBare(dir, timeoutMs))) {
-      if ((await git(["init", "--bare", "--quiet", dir], undefined, timeoutMs)).code !== 0) return null;
+    if (!(await isBare(dir, left(), signal))) {
+      if ((await git(["init", "--bare", "--quiet", dir], undefined, left(), undefined, signal)).code !== 0) return null;
     }
     const fetched = await git(
       [
@@ -85,8 +115,9 @@ export async function prHeadsMergeCleanly(
         `+refs/pull/${b}/head:refs/nwf/pr/${b}`,
       ],
       dir,
-      timeoutMs,
+      left(),
       authEnv(token),
+      signal,
     );
     if (fetched.code !== 0) {
       // Fail closed (#1279 review): an auth failure (e.g. a private repo the token can't read) is
@@ -97,7 +128,7 @@ export async function prHeadsMergeCleanly(
       }
       return null;
     }
-    return await mergeTreeClean(dir, `refs/nwf/pr/${a}`, `refs/nwf/pr/${b}`, timeoutMs);
+    return await mergeTreeClean(dir, `refs/nwf/pr/${a}`, `refs/nwf/pr/${b}`, left, signal);
   } catch {
     return null;
   }
@@ -105,16 +136,25 @@ export async function prHeadsMergeCleanly(
 
 /** Whether commits `a` and `b` of the repository at `dir` merge cleanly against their merge base
  * (`git merge-tree --write-tree`): true clean, false conflict, null unknown. */
-export async function mergeTreeClean(dir: string, a: string, b: string, timeoutMs = 60_000): Promise<boolean | null> {
+export async function mergeTreeClean(
+  dir: string,
+  a: string,
+  b: string,
+  timeoutMs: number | (() => number) = 60_000,
+  signal?: AbortSignal,
+): Promise<boolean | null> {
+  const t = typeof timeoutMs === "function" ? timeoutMs : () => timeoutMs;
+  // No `--quiet`: it only exists in newer git (2.44+); on older git it is a usage error (exit 129)
+  // and every check would read as unknown. `--name-only --no-messages` keeps the output small.
   // A missing commit must read as unknown, not as a conflict (merge-tree exits 1 for both).
   for (const ref of [a, b]) {
-    if ((await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], dir, timeoutMs)).code !== 0) return null;
+    if ((await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], dir, t(), undefined, signal)).code !== 0) return null;
   }
-  const res = await git(["merge-tree", "--write-tree", "--quiet", a, b], dir, timeoutMs);
+  const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b], dir, t(), undefined, signal);
   return mergeTreeVerdict(res.code);
 }
 
-async function isBare(dir: string, timeoutMs: number): Promise<boolean> {
-  const r = await git(["rev-parse", "--is-bare-repository"], dir, timeoutMs);
+async function isBare(dir: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  const r = await git(["rev-parse", "--is-bare-repository"], dir, timeoutMs, undefined, signal);
   return r.code === 0 && r.stdout.trim() === "true";
 }

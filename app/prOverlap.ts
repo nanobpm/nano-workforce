@@ -607,7 +607,7 @@ export interface OverlapIo {
   addDependency: (prKey: string, depKey: string, rows: readonly PrOverlap[]) => Promise<boolean>;
   /** Whether two PR heads merge cleanly together (#1279): true clean, false conflict, null unknown
    * (fall back to the file rule). Absent → the file rule only. */
-  mergesCleanly?: (repo: string, a: number, b: number, token: string) => Promise<boolean | null>;
+  mergesCleanly?: (repo: string, a: number, b: number, token: string, budgetMs?: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Total wall-clock budget for ALL merge-tree checks of one detection. Default
    * max(deadlineMs, {@link MERGE_TREE_TIMEOUT_MS}). */
   mergeTreeBudgetMs?: number;
@@ -642,7 +642,8 @@ export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string)
 }
 
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
-  mergesCleanly: (repo, a, b, token) => prHeadsMergeCleanly(repo, a, b, token, MERGE_TREE_TIMEOUT_MS),
+  mergesCleanly: (repo, a, b, token, budgetMs, signal) =>
+    prHeadsMergeCleanly(repo, a, b, token, Math.min(budgetMs ?? MERGE_TREE_TIMEOUT_MS, MERGE_TREE_TIMEOUT_MS), signal),
   policy: async (repo, token) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY,
   fetchFiles: (repo, number, token) => fetchPrFiles(repo, number, token, OVERLAP_IO_TIMEOUT_MS),
   fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token, OVERLAP_IO_TIMEOUT_MS))?.body ?? null,
@@ -695,6 +696,9 @@ export async function detectPrOverlaps(
   // two heads merge cleanly. A clean pair is informational; a conflict or an unknown result keeps the
   // file rule (an edge). A pair already joined by an edge is left to that edge.
   const cleanPairs = new Set<string>();
+  // Peers whose file lists were read and share NO significant file with self (e.g. the shared paths
+  // are now ignored by policy): any automatic edge between them is stale (#1279 review).
+  const disjointPeers: string[] = [];
   const mineSig = significantFiles(selfFiles, policy.ignore);
   // ONE budget for the whole loop (not per peer): this runs under the repo-wide overlap lock, so N
   // slow peers must not hold it for N × the timeout. Out of budget → remaining pairs keep the file rule.
@@ -702,7 +706,12 @@ export async function detectPrOverlaps(
   const mergeTreeDeadlineAt = Date.now() + mergeTreeBudget;
   for (const o of peers) {
     const theirs = filesByPr.get(o.prKey);
-    if (!theirs || !io.mergesCleanly) continue;
+    if (!theirs) continue;
+    if (!significantFiles(theirs, policy.ignore).some((f) => mineSig.includes(f))) {
+      if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) disjointPeers.push(o.prKey);
+      continue;
+    }
+    if (!io.mergesCleanly) continue;
     if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
     const shared = significantFiles(theirs, policy.ignore).filter((f) => mineSig.includes(f));
     if (shared.length === 0) continue;
@@ -711,15 +720,20 @@ export async function detectPrOverlaps(
       console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);
       continue;
     }
+    // Cancel the check on expiry (#1279 review), not just stop awaiting it: the git child is killed
+    // and later stages never start, so nothing outlives the overlap lock on the shared bare cache.
+    const ctl = new AbortController();
     try {
       const clean = await withOverlapDeadline(
-        io.mergesCleanly(self.repo, self.number, o.number, token),
+        io.mergesCleanly(self.repo, self.number, o.number, token, remaining, ctl.signal),
         remaining,
         `${self.prKey}+${o.prKey} merge-tree`,
       );
       if (clean === true) cleanPairs.add(overlapPairKey(self.prKey, o.prKey));
     } catch (err) {
       console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: ${err} — falling back to the file rule`);
+    } finally {
+      ctl.abort();
     }
   }
   const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, { ignore: policy.ignore, cleanPairs });
@@ -761,8 +775,21 @@ export async function detectPrOverlaps(
     }
   }
   overlaps.push(...informational);
-  if (overlaps.length === 0) return [];
-  await refreshOverlapBodies(data, overlaps.map((o) => o.prKey), token, io, deadlineMs);
+  // A pair with no significant shared file keeps no automatic edge (#1279 review): retire it (and its
+  // stale overlap rows) exactly like a clean merge-tree result; explicit edges are preserved.
+  const retiredDisjoint: string[] = [];
+  if (io.retirePairEdges) {
+    for (const other of disjointPeers) {
+      try {
+        await io.retirePairEdges(self.prKey, other, []);
+        retiredDisjoint.push(self.prKey, other);
+      } catch (err) {
+        console.warn(`[overlap] ${self.prKey}+${other}: stale automatic edge not retired (${err})`);
+      }
+    }
+  }
+  if (overlaps.length === 0 && retiredDisjoint.length === 0) return [];
+  await refreshOverlapBodies(data, [...overlaps.map((o) => o.prKey), ...retiredDisjoint], token, io, deadlineMs);
   return overlaps;
 }
 
