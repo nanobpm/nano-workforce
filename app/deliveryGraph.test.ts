@@ -3719,7 +3719,7 @@ test("#1083 still rejected: mixed leaves (a nested-arm tail beside an always-fir
 });
 
 test("the #1201 PR-reconcile inputs are reserved agent fact names", () => {
-  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode"]) {
+  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"]) {
     assert(reservedDeliveryFactNames("agent").includes(n), `${n} is reserved`);
   }
 });

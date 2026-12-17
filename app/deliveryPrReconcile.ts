@@ -114,9 +114,10 @@ export async function reconcileDeliveryPr(
     question: str(input.question) ?? null,
     evidence: null,
   };
-  const full = shouldReconcileDeliveryPr(input.status, input.question, input.pr, input.supervisorPushed);
   // Operator Continue: adopt an existing remote PR (never open one) instead of re-opening the escalation.
-  const adoptOnly = !full && input.continued === true && str(input.pr) === undefined && str(input.status) !== AGENT_SKIPPED_STATUS;
+  // Continue ALWAYS forces adopt-only — even when the status alone would qualify for full reconciliation.
+  const adoptOnly = input.continued === true && str(input.pr) === undefined && str(input.status) !== AGENT_SKIPPED_STATUS;
+  const full = !adoptOnly && input.continued !== true && shouldReconcileDeliveryPr(input.status, input.question, input.pr, input.supervisorPushed);
   if (!full && !adoptOnly) return pass;
   const repo = str(input.repo);
   let base = str(input.base);

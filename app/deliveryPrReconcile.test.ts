@@ -146,3 +146,10 @@ test("issue #1201 review: an operator Continue on a blocked result adopts the ex
   assertEquals(none.creates.length, 0, "a Continue never opens a PR");
   assertEquals((await reconcileDeliveryPr({ ...BASE, status: "skipped", continued: true }, adopt, "t")).reconciled, false);
 });
+
+test("issue #1201 review: a Continue on a SUCCESS status with no existing PR stays adopt-only (never opens one)", async () => {
+  const none = io({});
+  const r = await reconcileDeliveryPr({ ...BASE, status: "opened", continued: true }, none, "t");
+  assertEquals(r.reconciled, false);
+  assertEquals(none.creates.length, 0, "a Continue never opens a PR, whatever the status");
+});

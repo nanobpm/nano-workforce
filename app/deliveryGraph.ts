@@ -446,7 +446,7 @@ export const HUMAN_CONFIG_VARS = [
 ] as const;
 
 /** The `<el>_prr` reconcile task's node-local inputs (issue #1201; seeded by `prReconcileLines`). */
-export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode"] as const;
+export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"] as const;
 
 /** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
  * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
