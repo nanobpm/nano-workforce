@@ -26,7 +26,7 @@ import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSync, serialTx } from "./serialTx.ts";
 
 /** The friction-sweep BPMN process id (resources/processes/friction-sweep.bpmn). */
 export const FRICTION_PROCESS_ID = "friction-sweep";
@@ -1112,7 +1112,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   // landing at any `await` after the fence check would join this very transaction and the stale sweep
   // would keep writing. With no `await` between BEGIN and COMMIT, nothing can interleave — the fence
   // check and every guarded write are one uninterruptible critical section.
-  const superseded = syncTx(data.source().db, (t) => {
+  const superseded = await syncTx(data.source().db, (t) => {
     if (deps.fence !== undefined && !leaseFenceHolds(t, deps.fence, (deps.clock ?? (() => new Date()))().toISOString())) return true; // lease lost — persist nothing
     const cas =
       priorWatermark === null
@@ -1284,7 +1284,13 @@ interface SyncTx {
 
 /** Run `fn` in one SQLite transaction with NO await between BEGIN and COMMIT, so no other task on the
  *  shared connection (e.g. a lease takeover) can interleave its statements into it. */
-function syncTx<R>(db: ReturnType<DataLayer["source"]>["db"], fn: (t: SyncTx) => R): R {
+function syncTx<R>(db: ReturnType<DataLayer["source"]>["db"], fn: (t: SyncTx) => R): Promise<R> {
+  // Queued on the shared `serialTx` coordinator so it never BEGINs inside another handler's open,
+  // awaiting transaction; the body still runs with no await between BEGIN and COMMIT.
+  return serialSync(() => syncTxNow(db, fn));
+}
+
+function syncTxNow<R>(db: ReturnType<DataLayer["source"]>["db"], fn: (t: SyncTx) => R): R {
   const t: SyncTx = {
     exec: (sql, params) => ({ changed: db.run(sql, params).changes }),
     query: <T extends object>(sql: string, params?: unknown[]) => db.all<T>(sql, params),
