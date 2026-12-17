@@ -81,6 +81,9 @@ export function closerLookAbstainCategory(texts: readonly (string | null | undef
   return null;
 }
 
+/** Self-reported uncertainty in the agent's own decision texts. */
+const UNDECIDED_RE = /\b(?:undecided|uncertain(?:ty)?|unsure|not (?:sure|certain|confident)|can ?not (?:decide|determine|tell|judge|assess)|can't (?:decide|determine|tell|judge|assess)|unable to (?:decide|determine|tell|judge|assess)|no confidence)\b/i;
+
 /** The agent's assessment of one closer-look escalation. */
 export interface CloserLookAssessment {
   action: "accept" | "fix";
@@ -124,6 +127,12 @@ export function decideCloserLook(input: {
   // No (or an unrecognised) assessment is an UNDECIDED agent: abstain, even at the round cap — the cap
   // default only overrides a decision the agent actually made, never the absence of one.
   if (assessment === null) return { kind: "abstain", reason: "abstained: no closer-look assessment supplied — left for a human" };
+  // An agent that EXPLICITLY reports it is undecided is undecided too, whatever action it names: the
+  // action (or the round cap) must never override its own abstention (review r4964586839). Only the
+  // agent's own words are scanned — not the question or the quoted reviewer findings, which may describe uncertainty.
+  if (UNDECIDED_RE.test([assessment.reason, assessment.instructions, ...(input.decisionTexts ?? [])].filter((t): t is string => typeof t === "string").join("\n").replace(/\s+/g, " "))) {
+    return { kind: "abstain", reason: "abstained: the agent reported it is undecided — left for a human" };
+  }
   const capReached = priorRounds >= maxRounds;
   const followUps = (assessment.followUps ?? []).map(sanitizeFollowUp).filter((f): f is string => f !== null);
   // Every acceptance — including the cap's default — defers the residual finding to at least one

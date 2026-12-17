@@ -256,3 +256,19 @@ test("decideCloserLook: a sensitive finding in evidence or rationale abstains (r
     }
   }
 });
+
+test("decideCloserLook: an explicitly undecided agent abstains even with a recognised action, at and below the cap (review r4964586839)", () => {
+  const undecided = [
+    "I am undecided and cannot decide whether this change is correct",
+    "Not sure this is right",
+    "I'm uncertain about the fix",
+    "unable to determine correctness",
+  ];
+  for (const reason of undecided) {
+    for (const priorRounds of [0, 3]) {
+      assertEquals(decideCloserLook({ head: HEAD, question: Q, assessment: { ...accept, reason }, priorRounds, maxRounds: 3 }).kind, "abstain", reason);
+      assertEquals(decideCloserLook({ head: HEAD, question: Q, assessment: accept, priorRounds, maxRounds: 3, decisionTexts: [reason] }).kind, "abstain", reason);
+    }
+  }
+  assertEquals(decideCloserLook({ head: HEAD, question: Q, assessment: accept, priorRounds: 0, maxRounds: 3 }).kind, "accept");
+});
