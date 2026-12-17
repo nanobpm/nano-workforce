@@ -1265,8 +1265,9 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
     // so they must not steer the planner's cycle check (a stale B -> A would flip A back ahead of B).
     const ownOverlap = (d: PrDependency) =>
       d.source === "overlap" && (d.pr_key === parsed.prKey || d.depends_on_key === parsed.prKey);
+    const allDeps = await deps(data).all();
     const existingDeps = new Set([
-      ...(await deps(data).all()).filter((d) => !ownOverlap(d)).map((d) => `${d.pr_key}->${d.depends_on_key}`),
+      ...allDeps.filter((d) => !ownOverlap(d)).map((d) => `${d.pr_key}->${d.depends_on_key}`),
       ...lane.edges.map((e) => `${e.pr_key}->${e.depends_on_key}`),
     ]);
     const found = await detectPrOverlaps(
@@ -1278,6 +1279,9 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
       {
         ...defaultOverlapIo((prKey, depKey, rows) => addOverlapDependency(data, prKey, depKey, lane.edges, rows)),
         retirePairEdges: (a, b, rows) => retireOverlapPairEdges(data, a, b, rows),
+        // Retirement eligibility uses the UNFILTERED stored automatic edges (#1279 review): the
+        // cycle-check graph above drops this PR's own overlap edges, which are the ones to retire.
+        storedAutomaticEdges: new Set(allDeps.filter((d) => d.source === "overlap").map((d) => `${d.pr_key}->${d.depends_on_key}`)),
       },
       lane.pairs,
     );

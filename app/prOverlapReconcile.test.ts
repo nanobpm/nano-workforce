@@ -523,6 +523,21 @@ test("detectPrOverlaps retires a stale automatic edge when the pair no longer sh
   assertEquals(none, [], "no edge → nothing to retire");
 });
 
+test("detectPrOverlaps retires a stale edge the cycle-check graph filtered out (submit path, #1279 review)", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const retired: string[] = [];
+  const io: OverlapIo = {
+    ...detectIo(false, [], []),
+    fetchFiles: async () => ["package-lock.json"],
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, ignore: ["package-lock.json"] }),
+    retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`),
+    // The submit path drops self's own automatic edges from `existingDeps`; the stored set keeps them.
+    storedAutomaticEdges: new Set([`${B.prKey}->${A.prKey}`]),
+  };
+  await detectPrOverlaps(data, A, [B], new Set(), "", io);
+  assertEquals(retired, [`${A.prKey}|${B.prKey}:0`]);
+});
+
 test("retireOverlapPairEdges with no rows clears the pair's stale overlap rows (#1279 review)", async () => {
   const { data, db, edge, edges } = realDb([
     ["o/r#1", "converging", 1],

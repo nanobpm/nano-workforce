@@ -618,6 +618,11 @@ export interface OverlapIo {
    * leader's incoming automatic edge must not keep peers waiting after a clean merge-tree result.
    * Explicit edges are preserved. Absent → {@link OverlapIo.recordInformational} only. */
   retirePairEdges?: (a: string, b: string, rows: readonly PrOverlap[]) => Promise<void>;
+  /** Every STORED automatic overlap edge (`a->b`), unfiltered — the retirement-eligibility set. The
+   * caller may drop self's own automatic edges from `existingDeps` for the cycle check (they are
+   * re-derived), but those are exactly the edges a now-disjoint pair must retire (#1279 review).
+   * Absent → `existingDeps`. */
+  storedAutomaticEdges?: ReadonlySet<string>;
   /** The repo's overlap policy (ignored globs). Absent → the defaults. */
   policy?: (repo: string, token: string) => Promise<OverlapPolicy>;
 }
@@ -708,7 +713,8 @@ export async function detectPrOverlaps(
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
     if (!significantFiles(theirs, policy.ignore).some((f) => mineSig.includes(f))) {
-      if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) disjointPeers.push(o.prKey);
+      const stored = io.storedAutomaticEdges ?? existingDeps;
+      if (stored.has(`${self.prKey}->${o.prKey}`) || stored.has(`${o.prKey}->${self.prKey}`)) disjointPeers.push(o.prKey);
       continue;
     }
     if (!io.mergesCleanly) continue;
