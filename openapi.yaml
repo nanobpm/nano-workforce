@@ -10237,6 +10237,10 @@ paths:
       x-cli:
         command: [release, gate]
         positional: [repo]
+      # x-mcp exclusion (ADR 0067 §2): operator-only release door — the release decision is a human
+      # approval, so agents never start a release gate; keeps the MCP tool count within budget.
+      x-mcp:
+        exclude: true
       summary: Start the release gate over open deferred-from-review follow-ups (issue 1359).
       description: >-
         Starts `release-gate` for a repo before releasing it: lists the open `deferred-from-review`

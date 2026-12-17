@@ -68,6 +68,8 @@ const EXPECTED_EXCLUDED = [
   "getComputeDeliveries",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
+  // #1359: the release gate is a human release decision — operator-only, kept off MCP (tool budget).
+  "startReleaseGate",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors
