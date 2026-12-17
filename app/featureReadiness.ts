@@ -220,8 +220,10 @@ export function parseFeatureReadiness(
   });
   probes.splice(0, probes.length, ...stamped);
 
-  // One bound governs the whole preflight's escalation timers — the LONGEST of the probes' effective
-  // timeouts, so no probe is cut short. Kept as the authored ISO string (e.g. `P3D`), not the ms stamp.
+  // Each preflight child's escalation timer reads its OWN stamped `poll.timeoutMs` (feature.bpmn
+  // `be_pf_probe_timeout`). The run-level `probeTimeout` is the LONGEST effective bound — the aggregate
+  // reported in effective settings and the timer's fallback for an unstamped probe. Kept as the authored
+  // ISO string (e.g. `P3D`), not the ms stamp.
   const probeTimeout = bounds.reduce((a, b) =>
     isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) > isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a,
   );
