@@ -21,7 +21,7 @@ import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
-import { reacquireParkedPrRunLock } from "../../app/repoLockStore.ts";
+import { claimMergeWorkLock } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -138,7 +138,7 @@ const realDeps: StallProbeDeps = {
   readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
-  reacquireLock: reacquireParkedPrRunLock,
+  reacquireLock: claimMergeWorkLock,
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {

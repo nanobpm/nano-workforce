@@ -504,22 +504,47 @@ export async function releasePrRunLock(data: DataLayer, engine: EngineClient | n
  *  covers it (a feature-owned PR acquires through its parent's retained hold and has no row of its own). */
 const PR_HOLD_KEYS = `("run_key" = ? OR "run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?))`;
 
+/** PR stages whose wait parks a shared hold (see {@link PARKED}): the dependency wait and the merge-lane wait. */
+export const HOLD_PARKING_STAGES: ReadonlySet<string> = new Set(["waiting_deps", "waiting_lane"]);
+
+/** What the parking caller observed when it decided to park (issue #1316 review): the PR stage it read
+ *  and the run owner (`pull_requests.process_key`) at that moment. */
+export interface ParkExpectation {
+  status: string;
+  processKey: string | number | null;
+}
+
+/** Outcome of {@link parkPrRunSharedHold}: `parked` — a shared hold was set aside; `kept` — nothing to
+ *  park (exclusive, legacy, already parked); `stale` — the PR moved on (new stage or a successor owner)
+ *  since the caller read it, so nothing was touched and the caller must not act on its stale read. */
+export type ParkOutcome = "parked" | "kept" | "stale";
+
 /** Set aside PR run `prKey`'s SHARED hold — its own row and any parent feature hold covering it — while
- *  it waits on dependencies (see {@link PARKED}) and grant whoever is next. An exclusive hold is kept (an
- *  exclusive run must keep its protection). Idempotent; returns whether a hold was parked. */
-export async function parkPrRunSharedHold(data: DataLayer, engine: EngineClient | null, prKey: string, now?: string): Promise<boolean> {
+ *  it waits on dependencies or a merge lane (see {@link PARKED}) and grant whoever is next. An exclusive
+ *  hold is kept (an exclusive run must keep its protection). FENCED (issue #1316 review): under the repo
+ *  mutex the PR's current stage and owner are re-read and must still match `expect`, so a delayed poller
+ *  pass can never park a successor owner's (or resumed work's) active hold. Idempotent. */
+export async function parkPrRunSharedHold(
+  data: DataLayer,
+  engine: EngineClient | null,
+  prKey: string,
+  expect: ParkExpectation,
+  now?: string,
+): Promise<ParkOutcome> {
   const pr = parsePr(prKey);
-  if (!pr) return false;
+  if (!pr) return "kept";
   const repo = normaliseRepo(pr.repo);
   return withKeyLock(lockKey(repo), async () => {
-    const res = await data
-      .open()
-      .exec(
-        `UPDATE "repo_locks" SET "state" = '${PARKED}', "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
-        [repo, prKey, prKey],
-      );
+    const db = data.open();
+    const cur = (await db.query<{ status: string; process_key: string | number | null }>(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
+    const ownerOf = (k: string | number | null | undefined): string => (k == null ? "" : String(k));
+    if (!cur || cur.status !== expect.status || ownerOf(cur.process_key) !== ownerOf(expect.processKey)) return "stale";
+    const res = await db.exec(
+      `UPDATE "repo_locks" SET "state" = '${PARKED}', "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
+      [repo, prKey, prKey],
+    );
     if (res.changed > 0) await regrant(data, engine, repo, now ?? new Date().toISOString());
-    return res.changed > 0;
+    return res.changed > 0 ? "parked" : "kept";
   });
 }
 
@@ -534,20 +559,37 @@ export async function reacquireParkedPrRunLock(data: DataLayer, engine: EngineCl
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
-  const ts = now ?? new Date().toISOString();
+  return withKeyLock(lockKey(repo), () => reacquireUnderMutex(data, engine, repo, prKey, now ?? new Date().toISOString()));
+}
+
+/** Claim the repo lock for merge-loop remediation work (`pr.merge-stall-probe` — issue #1316 review):
+ *  like {@link reacquireParkedPrRunLock}, but refused while the PR sits in a hold-parking stage
+ *  ({@link HOLD_PARKING_STAGES}), checked under the same mutex the poller parks under. Otherwise the
+ *  probe could take the hold back and dispatch CI-fix / rebase work that the poller's next parking pass
+ *  strips of its lock. False → keep waiting (the poller leaves the stage once the lock is back). */
+export async function claimMergeWorkLock(data: DataLayer, engine: EngineClient | null, prKey: string, now?: string): Promise<boolean> {
+  const pr = parsePr(prKey);
+  if (!pr) return true;
+  const repo = normaliseRepo(pr.repo);
   return withKeyLock(lockKey(repo), async () => {
-    const db = data.open();
-    await db.exec(`UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ? WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "state" = '${PARKED}'`, [
-      ts,
-      repo,
-      prKey,
-      prKey,
-    ]);
-    const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
-    keys.add(prKey);
-    const mine = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
-    if (mine.length === 0) return true;
-    if (mine.some((r) => r.state === "queued")) await regrant(data, engine, repo, ts, prKey);
-    return (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state)).every((r) => r.state === "held");
+    const cur = (await data.open().query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
+    if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
+    return reacquireUnderMutex(data, engine, repo, prKey, now ?? new Date().toISOString());
   });
+}
+
+async function reacquireUnderMutex(data: DataLayer, engine: EngineClient | null, repo: string, prKey: string, ts: string): Promise<boolean> {
+  const db = data.open();
+  await db.exec(`UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ? WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "state" = '${PARKED}'`, [
+    ts,
+    repo,
+    prKey,
+    prKey,
+  ]);
+  const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
+  keys.add(prKey);
+  const mine = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
+  if (mine.length === 0) return true;
+  if (mine.some((r) => r.state === "queued")) await regrant(data, engine, repo, ts, prKey);
+  return (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state)).every((r) => r.state === "held");
 }

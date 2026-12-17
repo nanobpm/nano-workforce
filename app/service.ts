@@ -3661,7 +3661,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           // Waiting on another PR must not keep a SHARED repo-lock hold (issue #1316 review): A holding
           // while it waits on B, with an exclusive run X queued behind A and B queued behind X, is a
           // cycle no re-check breaks. Park it; it is taken back below once the deps clear.
-          await parkPrRunSharedHold(data, engine, prKey);
+          await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_deps", processKey: pr.process_key });
           return false;
         }
         // Leave `waiting_deps` only once the hold is back; otherwise stay parked (the request keeps its place).
@@ -3853,7 +3853,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           // deadlock (A waits on lane predecessor B, B's acquire queues behind exclusive X, X waits on A —
           // issue #1316 review). Park it like `waiting_deps`; the lock gate above takes it back before
           // any merge work resumes.
-          await parkPrRunSharedHold(data, engine, prKey);
+          // Fenced on the stage + owner this pass read: a successor owner or a stage change since is left alone.
+          if ((await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_merge", processKey: pr.process_key })) === "stale") continue;
           await prs(data).update(prKey, { status: "waiting_lane", updated_at: now() });
           await mirrorTaskStatusForPr(data, prKey, "waiting-for-lane");
           console.log(`[poller] merge lane held by ${lane.laneHeadOf ?? "unknown"} -> ${prKey}`);
@@ -3899,7 +3900,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       const lane = await mergeLaneDecisionForPr(data, prKey);
       if (lane?.isHeld) {
         // Idempotent: also covers a row that entered `waiting_lane` before holds were parked here.
-        await parkPrRunSharedHold(data, engine, prKey);
+        await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_lane", processKey: pr.process_key });
         continue;
       }
       // Leave the lane wait only once the parked hold is back (the request keeps its place otherwise);

@@ -11,6 +11,7 @@ import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts"
 import {
   acquireRepoLock,
   coveringRunFor,
+  claimMergeWorkLock,
   parkPrRunSharedHold,
   reacquireParkedPrRunLock,
   lockRunKeyOf,
@@ -387,7 +388,7 @@ test("review #6: a shared PR hold is parked in waiting_deps, so A→B→X→A ca
   const b = await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#2", mode: "shared", processKey: "cB", now: "2026-01-01T00:00:03Z" });
   assertEquals(b.granted, false, "B queues behind the exclusive X: the deadlock cycle without parking");
   // A enters waiting_deps: its shared hold is set aside, so X runs, then B.
-  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", "2026-01-01T00:00:04Z"), true);
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" }, "2026-01-01T00:00:04Z"), "parked");
   assertEquals(lockRow(raw, "o/r#900")?.state, "held");
   assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1", "2026-01-01T00:00:05Z"), false); // still waits behind X
   await releaseRepoLock(full, engine, { repo: REPO, runKey: "o/r#900", now: "2026-01-01T00:00:06Z" });
@@ -400,7 +401,7 @@ test("review #6: an exclusive PR hold is kept in waiting_deps; a run with no row
   const { full, raw, engine } = world();
   pr(raw, "o/r#1", "waiting_deps", "mA");
   await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "mA" });
-  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1"), false);
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" }), "kept");
   assertEquals(lockRow(raw, "o/r#1")?.state, "held");
   assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#5"), true);
 });
@@ -409,7 +410,7 @@ test("review #6: a parked hold is finalised by the PR's terminal release", async
   const { full, raw, engine } = world();
   pr(raw, "o/r#1", "waiting_deps", "mA");
   await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
-  await parkPrRunSharedHold(full, engine, "o/r#1");
+  await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" });
   await releasePrRunLock(full, engine, "o/r#1");
   assertEquals(lockRow(raw, "o/r#1")?.state, "released");
   assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
@@ -426,7 +427,7 @@ test("review #7: a feature-owned PR parks its parent's shared hold in waiting_de
   assertEquals(await coveringRunFor(full, REPO, "o/r#1"), "o/r#800"); // PR A has no row of its own
   assertEquals((await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#900", mode: "exclusive", processKey: "fX", now: "2026-01-01T00:00:02Z" })).granted, false);
   assertEquals((await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#2", mode: "shared", processKey: "cB", now: "2026-01-01T00:00:03Z" })).granted, false);
-  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", "2026-01-01T00:00:04Z"), true);
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" }, "2026-01-01T00:00:04Z"), "parked");
   assertEquals(lockRow(raw, "o/r#800")?.state, "parked");
   assertEquals(lockRow(raw, "o/r#900")?.state, "held", "X runs: the parked parent is not live and PR A is not an implicit holder");
   assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1", "2026-01-01T00:00:05Z"), false);
@@ -440,7 +441,7 @@ test("review #7: a parked parent hold is freed when its PR settles", async () =>
   feature(raw, "o/r#800", "running", "fA", "o/r#1");
   pr(raw, "o/r#1", "waiting_deps", "mA");
   await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#800", mode: "shared", processKey: "fA" });
-  await parkPrRunSharedHold(full, engine, "o/r#1");
+  await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" });
   raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#1'`);
   await releasePrRunLock(full, engine, "o/r#1");
   assertEquals(lockRow(raw, "o/r#800")?.state, "released");
@@ -481,4 +482,33 @@ test("review #8: cancelling a feature whose PR is live in its own instance keeps
   raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
   await releasePrRunLock(data, engine, "o/r#50");
   assertEquals(lockRow(raw, "o/r#1")?.state, "released");
+});
+
+test("review #10: a delayed park is fenced on the owner — a successor owner's active hold is never parked", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "converging", "c2"); // successor c2 owns the PR now; the stale pass read waiting_deps under mA
+  feature(raw, "o/r#900", "running", "fX");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "c2", now: "2026-01-01T00:00:01Z" });
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#900", mode: "exclusive", processKey: "fX", now: "2026-01-01T00:00:02Z" });
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" }), "stale");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  assertEquals(lockRow(raw, "o/r#900")?.state, "queued", "the exclusive run is not admitted alongside the successor");
+  // Same owner, but the stage moved on (resumed): also stale.
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_merge', process_key = 'mA' WHERE pr_key = 'o/r#1'`);
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_lane", processKey: "mA" }), "stale");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+});
+
+test("review #10: merge-stall remediation cannot claim the lock while the PR is lane- or deps-parked", async () => {
+  for (const stage of ["waiting_lane", "waiting_deps"]) {
+    const { full, raw, engine } = world();
+    pr(raw, "o/r#1", stage, "mA");
+    await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+    assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: stage, processKey: "mA" }), "parked");
+    assertEquals(await claimMergeWorkLock(full, engine, "o/r#1"), false, `${stage}: probe keeps waiting`);
+    assertEquals(lockRow(raw, "o/r#1")?.state, "parked", `${stage}: the probe did not take the hold back`);
+    raw.exec(`UPDATE pull_requests SET status = 'waiting_merge' WHERE pr_key = 'o/r#1'`);
+    assertEquals(await claimMergeWorkLock(full, engine, "o/r#1"), true);
+    assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  }
 });
