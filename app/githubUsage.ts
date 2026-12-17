@@ -671,7 +671,9 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       const pw = pools.map((p) => poolWindow(p, poolSamplesFor(db, p, aIso, bIso), a, b));
       const groups = usageGroups(db, aIso, bIso);
       const covered = Math.max(0, ...pw.map((w) => w.coveredMinutes));
-      if (covered === 0 && groups.length === 0) continue;
+      // Skip only LEADING empty hours (before any data): an interior/trailing unsampled hour stays as a
+      // null-`used` point so the chart keeps its time scale and shows the downtime gap.
+      if (covered === 0 && groups.length === 0 && hoursData.length === 0) continue;
       hoursData.push({ t: new Date(h).toISOString(), coveredMinutes: covered, pools: pw, groups });
     }
   } else {

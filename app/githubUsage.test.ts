@@ -326,3 +326,22 @@ test("github-usage writes defer (store nothing, keep the buffer) while another t
   assertEquals(ingestAgentCalls(db, [agent()]).accepted, 1);
   assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM github_calls")[0]?.n, 2);
 });
+
+test("24h summary keeps unsampled interior hours as null points so the chart shows the gap", () => {
+  const db = githubUsageDb();
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 10, reset: (T0 + H) / 1000 } }), iso(T0));
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 5, reset: (T0 + 4 * H) / 1000 } }), iso(T0 + 3 * H));
+  const s = githubUsageSummary(db, { since: "24h", nowMs: T0 + 4 * H });
+  assertEquals(s.series.map((p) => p.t), [iso(T0), iso(T0 + H), iso(T0 + 2 * H), iso(T0 + 3 * H)]);
+  assertEquals(s.series[1]?.used, null);
+  assertEquals(s.series[2]?.used, null);
+});
+
+test("snapshotGraphqlPost forwards the caller's site label on both transports (no hard-coded label)", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("./github.ts", import.meta.url), "utf8");
+  const at = src.indexOf("export function snapshotGraphqlPost(");
+  const body = src.slice(at, src.indexOf("\n}\n", at));
+  assert(/const site = ctx\?\.site \|\| "github\.pr-snapshot";/.test(body), "site not derived from ctx");
+  assert(!/site: "github\.pr-snapshot"/.test(body), "a transport branch hard-codes the snapshot label");
+  assertEquals((body.match(/\{ site[,\s}]/g) ?? []).length, 2);
+});

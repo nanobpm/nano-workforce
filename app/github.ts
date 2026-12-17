@@ -2219,12 +2219,13 @@ function snapshotMaxAgeMs(): number {
  * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
  * carrying `errors` is RETURNED (the batch reader decides what is fatal); a transport failure throws. */
 export function snapshotGraphqlPost(token: string): GraphqlPost {
-  return async (rawQuery, _ctx) => {
+  return async (rawQuery, ctx) => {
     // Cost every snapshot read (fingerprint/full/single) before either transport branch (issue #1345).
     const query = withRateLimitCost(rawQuery);
-    // `_ctx.site` is the call-site label for per-site quota instrumentation (issue #1345).
+    // `ctx.site` is the caller's call-site label for per-site quota instrumentation (issue #1345).
+    const site = ctx?.site || "github.pr-snapshot";
     if (await useGh()) {
-      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`], { site: "github.pr-snapshot" });
+      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`], { site });
       const parsed = parseGhIncludeOutput(r.stdout);
       const bag = { get: (k: string) => parsed.headers.get(k.toLowerCase()) ?? null };
       if (parsed.status !== null) recordGithubQuota(bag);
@@ -2241,7 +2242,7 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
       return { payload, headers: bag };
     }
     if (!token) throw new GithubReadError("no GitHub transport available for the PR snapshot");
-    const res = await githubFetch("https://api.github.com/graphql", { site: "github.pr-snapshot",
+    const res = await githubFetch("https://api.github.com/graphql", { site,
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query }),
