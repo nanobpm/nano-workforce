@@ -163,6 +163,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1734,6 +1735,16 @@ export async function startMerge(
   engine: EngineClient,
   pr: { repo: string; number: number; url: string; prKey: string; round: number },
 ) {
+  // Issue #1369: check `prKey` when the merge loop starts — every merge-loop wait correlates on it,
+  // so a null/blank key would only surface later as a persist NOT NULL or a correlation incident.
+  // Fail fast here with an error that names the run, before any persist or correlation.
+  if (isMissing(pr.prKey)) {
+    throw new MissingRequiredVariableError(
+      `startMerge(${pr.repo}#${pr.number}, round ${pr.round})`,
+      "prKey",
+      pr.prKey,
+    );
+  }
   // Cooperative abandon check (#76): reuse the token minted at submit so the merge agents
   // (fix-ci, rebase) share the PR's abandon URL; mint one if an older row predates the column.
   const existing = await prs(data).get(pr.prKey);
