@@ -231,7 +231,36 @@ test("live readiness is memoised per pass: a leader shared by many followers is 
   await addOverlapDependency(data, "o/r#3", "o/r#1", [], rows("o/r#3", "o/r#1"));
   const calls: string[] = [];
   await reevaluateOverlapOrdering(data, "", { ...noIo, liveLandable: async (k) => (calls.push(k), true) });
-  assertEquals(calls, ["o/r#1"]);
+  assertEquals(calls.filter((k) => k === "o/r#1"), ["o/r#1"]);
+  db.close();
+});
+
+test("never reverses toward a follower whose readiness probe FAILED (failed is not ready)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "converging", "o/r#2": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, liveLandable: async (k) => (k === "o/r#2" ? false : null) });
+  assertEquals(changed, []);
+  assertEquals(edges(), ["o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("an edge on an already-MERGED leader is dropped, never reversed toward it", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "merged", "o/r#2": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  const changed = await reevaluateOverlapOrdering(data, "", noIo);
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "dropped" }]);
+  assertEquals(edges(), []);
+  db.close();
+});
+
+test("the repo-wide lane lookup runs once per evaluation pass, not once per pair", async () => {
+  const { data, db } = realDb({ "o/r#1": "converging", "o/r#2": "waiting_deps", "o/r#3": "escalated", "o/r#4": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await addOverlapDependency(data, "o/r#4", "o/r#3", [], rows("o/r#4", "o/r#3"));
+  let laneCalls = 0;
+  const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, laneEdges: async () => (laneCalls++, []) });
+  assertEquals(changed.length, 2);
+  assertEquals(laneCalls, 1);
   db.close();
 });
 

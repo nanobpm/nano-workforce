@@ -3839,30 +3839,49 @@ export async function reevaluateOverlapOrdering(
     }
     return p;
   };
-  const laneEdgesOf = io.laneEdges ?? ((k: string) => laneEdgesBestEffort(data, k));
+  const laneRaw = io.laneEdges ?? ((k: string) => laneEdgesBestEffort(data, k));
+  // The lane lookup is repo-wide (it walks every live PR's lane), so it is computed ONCE per repo per
+  // pass (PR #1400 review), not once per candidate pair.
+  const laneMemo = new Map<string, Promise<{ pr_key: string; depends_on_key: string }[]>>();
+  const laneEdgesOf = (k: string) => {
+    const repoKey = parsePr(k)?.repo ?? k;
+    let p = laneMemo.get(repoKey);
+    if (!p) {
+      p = laneRaw(k);
+      laneMemo.set(repoKey, p);
+    }
+    return p;
+  };
   const out: { pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[] = [];
   const edges = (await deps(data).all()).filter((d) => d.source === "overlap");
   if (edges.length === 0) return out;
-  const statusOf = async (k: string): Promise<string | null> => {
+  const rowOf = async (k: string): Promise<{ status: string | null; merged: boolean }> => {
     const row = await prsTracking(data).get(k);
-    if (!row || TERMINAL_STATUSES.includes(row.derived_status)) return null;
-    return row.status;
+    if (!row) return { status: null, merged: false };
+    const merged = row.status === "merged" || row.derived_status === "merged";
+    return { status: TERMINAL_STATUSES.includes(row.derived_status) ? null : row.status, merged };
   };
   for (const e of edges) {
     try {
       // A PR mid-(re)enrollment reads a stale status until its atomic reopen: leave its edges alone.
       if (isEnrolling(e.pr_key) || isEnrolling(e.depends_on_key)) continue;
-      const fStatus = await statusOf(e.pr_key);
-      const lStatus = await statusOf(e.depends_on_key);
+      const { status: fStatus } = await rowOf(e.pr_key);
+      const { status: lStatus, merged: leaderMerged } = await rowOf(e.depends_on_key);
       // Cheap status-only pre-check first; read GitHub only for an ambiguous side of a candidate swap.
       if (overlapHold(fStatus, lStatus, { follower: true, leader: false }) !== "swap") continue;
-      const live = {
-        leader: needsLiveReadiness(lStatus) ? await liveLandable(e.depends_on_key) : null,
-        follower: needsLiveReadiness(fStatus) ? await liveLandable(e.pr_key) : null,
-      };
-      if (overlapHold(fStatus, lStatus, live) !== "swap") continue;
+      const dropOnly = leaderMerged;
+      if (!leaderMerged) {
+        const live = {
+          leader: needsLiveReadiness(lStatus) ? await liveLandable(e.depends_on_key) : null,
+          // The follower becomes the new leader: its readiness probe is ALWAYS consulted, and a FAILED
+          // probe (false) never receives the reversed edge — failed is not ready (PR #1400 review).
+          follower: await liveLandable(e.pr_key),
+        };
+        if (live.follower === false) continue;
+        if (overlapHold(fStatus, lStatus, needsLiveReadiness(fStatus) ? live : { ...live, follower: true }) !== "swap") continue;
+      }
       // Lane waits are real waits: the reversal must not close a cycle through them either.
-      const lane = [...(await laneEdgesOf(e.pr_key)), ...(await laneEdgesOf(e.depends_on_key))];
+      const lane = dropOnly ? [] : [...(await laneEdgesOf(e.pr_key)), ...(await laneEdgesOf(e.depends_on_key))];
       const action = await withRewriteLocks(
         e.pr_key,
         async () => {
@@ -3878,7 +3897,8 @@ export async function reevaluateOverlapOrdering(
               e.depends_on_key,
             ]);
             const rest = all.filter((d) => !self(d));
-            if (wouldCloseCycle([...rest, ...lane], e.depends_on_key, e.pr_key)) {
+            // A merged leader waits on nothing: the edge is dropped, never reversed toward it.
+            if (dropOnly || wouldCloseCycle([...rest, ...lane], e.depends_on_key, e.pr_key)) {
               done = "dropped";
               return;
             }
