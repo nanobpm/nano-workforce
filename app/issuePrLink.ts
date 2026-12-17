@@ -137,9 +137,9 @@ export async function listIssueComments(
     const path = `repos/${repo}/issues/${issueNumber}/comments?per_page=${PAGE_SIZE}&page=${page}`;
     let arr: unknown;
     if (ghMode) {
-      arr = JSON.parse(await runGh(["api", path], { timeoutMs }));
+      arr = JSON.parse(await runGh(["api", path], { site: "issue-pr-link.list-issue-comments", timeoutMs }));
     } else {
-      const r = await githubFetch(`https://api.github.com/${path}`, {
+      const r = await githubFetch(`https://api.github.com/${path}`, { site: "issue-pr-link.list-issue-comments",
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -175,11 +175,11 @@ async function postIssueComment(
 ): Promise<boolean> {
   try {
     if (await useGh()) {
-      await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { timeoutMs });
+      await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { site: "issue-pr-link.post-issue-comment", timeoutMs });
       return true;
     }
     if (!token) return false;
-    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, { site: "issue-pr-link.post-issue-comment",
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,

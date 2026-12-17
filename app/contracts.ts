@@ -394,7 +394,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_AGENTIC_SECRET",
     owner: "main.ts",
     semantics:
-      "Secret authenticating the agentic supply endpoint; falls back to NANO_PR_WEBHOOK_SECRET when unset.",
+      "Secret authenticating the agentic supply endpoint and the agent GitHub-call ingest (ingestGithubAgentCalls, issue #1345); falls back to NANO_PR_WEBHOOK_SECRET when unset.",
     secret: true,
   },
   NANO_AGENTIC: {
@@ -699,6 +699,15 @@ export const WIRE_CONTRACTS = {
     semantics:
       "The mind/world checkpoint JOIN shape (issue #324, ADR 0062 Slice 4/5, the WORLD half). At each push the app derives ONE `{commitSha, effectLedger}` and records it in the durable world store (`world_checkpoints`/`world_effects`) AND passes the SAME object to the mind's `session.checkpoint(commitSha, effectLedger)` (Slice 1, `@nanobpm/agentic/session`), so mind + world commit at the SAME per-PR monotonic offset — closing the divergence failure (harness thinks it hasn't pushed but the push landed, or vice-versa). `effectLedger` entries carry a fence idempotency key (push→commit SHA, PR comment→comment id, `gh merge`→merge key); on a re-lease `restoreWorld` inverts the push (`git fetch && git checkout <commitSha>`) then fence-replays the tail so an already-applied effect is skipped, not repeated. Consume this ONE shape from app/world — do not re-declare a synonym.",
     shape: '{ commitSha: string, effectLedger: Array<{ kind: "push"|"pr-comment"|"merge", idempotencyKey: string, description?: string }> }',
+  },
+  "githubUsage.agentCalls": {
+    category: "wire",
+    name: "githubUsage.agentCalls",
+    owner: "app/githubUsage.ts (validateAgentCall, consumer); jwulf/c8ctl-plugin-nano gh broker (producer)",
+    semantics:
+      "Batch of agent GitHub-call records the supervisor's `gh` broker POSTs to `/app/api/agentic/github-usage` (operation `ingestGithubAgentCalls`, issue #1345) so the Velocity \"GitHub quota\" panel can attribute the shared user quota to agents by command, job type and host. Authenticated like the other agentic routes: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. `command` is a NORMALISED class (`pr view`, `pr checks`, `issue comment`, `api graphql`, `api rest` — `ghCommandClass` in app/githubUsage.ts is the reference normaliser), never raw args. `pool` is the GitHub rate-limit pool spent (`core` for `api rest`, `graphql` otherwise). `cost` is the points spent when the broker knows it (e.g. a GraphQL `rateLimit { cost }` or an `x-ratelimit-used` delta), omitted otherwise (counted, not costed). Each record is validated on its own: a bad record is rejected by index in the response `{accepted, rejected:[{index, error}]}` without breaking the batch. At most 5000 records per batch. Consume this ONE shape — do not re-declare a synonym.",
+    shape:
+      "{ records: Array<{ ts: string /* ISO */, host: string, worker: string, jobType: string, jobKey?: string, repo?: string, command: string /* normalised class */, pool: string, exitCode: number, rateLimited: boolean, durationMs: number, cost?: number }> } → { accepted: number, rejected: Array<{ index: number, error: string }> }",
   },
   DeliveryGraph: {
     category: "wire",
