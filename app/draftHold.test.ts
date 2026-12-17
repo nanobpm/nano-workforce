@@ -93,6 +93,28 @@ test("promoteFirstPushDraft (#846 review): ownership is re-checked before the mu
     assertEquals(await promoteFirstPushDraft("o/r", 1, "t", 200, async () => true), "failed", "a stalled ready request times out");
     assertEquals(seen[0], "read");
     assertEquals(seen.includes("id"), true);
+    seen.length = 0;
+    // Ownership lost DURING the id lookup (second check) → never mutate.
+    let calls = 0;
+    const flip = async () => ++calls === 1;
+    const prev = globalThis.fetch;
+    globalThis.fetch = (async (u: string | URL | Request, init?: RequestInit) => {
+      const q = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+      if (q.includes("pullRequest(number:$n){id}")) {
+        seen.push("id");
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { id: "N1" } } } }));
+      }
+      return await prev(u, init);
+    }) as typeof fetch;
+    assertEquals(await promoteFirstPushDraft("o/r", 1, "t", 500, flip), "not-applicable", "cancelled during id lookup: never mutate");
+    assertEquals(seen, ["read", "id"]);
+    globalThis.fetch = prev;
+    seen.length = 0;
+    // A stalled ownership check is bounded by the shared deadline and fails closed (no mutation).
+    const t0 = Date.now();
+    assertEquals(await promoteFirstPushDraft("o/r", 1, "t", 200, () => new Promise<boolean>(() => {})), "failed", "stalled stillOwns times out");
+    assertEquals(Date.now() - t0 < 2000, true);
+    assertEquals(seen, ["read"]);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;

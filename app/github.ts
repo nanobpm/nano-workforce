@@ -3334,8 +3334,9 @@ export async function markPullRequestReady(
   number: number | string,
   token: string,
   timeoutMs?: number,
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<boolean> {
-  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token, timeoutMs));
+  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token, timeoutMs, beforeMutate));
 }
 
 async function markPullRequestReadyUnfenced(
@@ -3343,6 +3344,9 @@ async function markPullRequestReadyUnfenced(
   number: number | string,
   token: string,
   timeoutMs?: number,
+  // Re-checked immediately before the un-draft mutation (after any awaited id lookup), so an
+  // ownership verdict can never go stale across the lookup (issue #846 review). `false` → no mutation.
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<boolean> {
   const n = String(number);
   // Optional deadline (issue #846 review): bounds BOTH transports so a caller on a job's critical path
@@ -3350,6 +3354,7 @@ async function markPullRequestReadyUnfenced(
   const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   if (await useGh()) {
     try {
+      if (beforeMutate && !(await beforeMutate())) return false;
       await runGh(["pr", "ready", n, "--repo", repo], { site: "github.mark-pull-request-ready", timeoutMs });
       return true;
     } catch {
@@ -3377,6 +3382,7 @@ async function markPullRequestReadyUnfenced(
     const idPayload = (await idRes.json()) as { data?: { repository?: { pullRequest?: { id?: string } | null } | null } | null };
     const nodeId = idPayload.data?.repository?.pullRequest?.id;
     if (!nodeId) return false;
+    if (beforeMutate && !(await beforeMutate())) return false;
     const mutation =
       "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
     const mRes = await githubFetch("https://api.github.com/graphql", { site: "github.mark-pull-request-ready",
@@ -4293,10 +4299,36 @@ export async function promoteFirstPushDraft(
     if (!shouldPromoteFirstPushDraft(Reflect.get(pull, "isDraft") === true, typeof body === "string" ? body : null, events)) {
       return "not-applicable";
     }
-    if (!(await stillOwns())) return "not-applicable";
+    // Ownership is bounded by the SAME deadline (a stalled engine liveness read must never hold the
+    // job past it) and fails closed; it is re-checked after the ready helper's id lookup too.
+    let lostOwnership = false;
+    let expired = false;
+    const ownsInTime = async (): Promise<boolean> => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        expired = true;
+        return false;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const verdict = await Promise.race([
+        stillOwns().catch(() => false),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), remaining);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (verdict === "timeout") {
+        expired = true;
+        return false;
+      }
+      if (!verdict) lostOwnership = true;
+      return verdict;
+    };
+    if (!(await ownsInTime())) return lostOwnership ? "not-applicable" : "failed";
     const remaining = deadline - Date.now();
     if (remaining <= 0) return "failed";
-    return (await markPullRequestReady(repo, number, token, remaining)) ? "promoted" : "failed";
+    const ok = await markPullRequestReady(repo, number, token, remaining, ownsInTime);
+    if (ok) return "promoted";
+    return lostOwnership && !expired ? "not-applicable" : "failed";
   } catch {
     return "failed";
   }
