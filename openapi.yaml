@@ -6453,7 +6453,7 @@ paths:
         - name: host
           in: query
           required: false
-          example: "agents-vm"
+          example: "worker-1"
           schema:
             type: string
           description: "Slot figures for this worker host only."
@@ -8570,7 +8570,7 @@ paths:
       parameters:
         - name: runKey
           in: path
-          example: "owner/repo#123"
+          example: "3f2a9c1e7b4d8a6f0e5c2b1d9a8f7e6c5b4a3d2e1f0a9b8c7d6e5f4a3b2c1d0e"
           required: true
           schema:
             type: string

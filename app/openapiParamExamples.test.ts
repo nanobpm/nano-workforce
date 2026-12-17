@@ -19,9 +19,16 @@ export function missingExamples(spec: unknown): string[] {
   const paths = isRecord(spec) && isRecord(spec.paths) ? spec.paths : {};
   for (const [path, ops] of Object.entries(paths)) {
     if (!isRecord(ops)) continue;
+    // Path-item parameters are inherited by every operation; an operation-level parameter with the
+    // same name + location overrides the inherited one (OpenAPI 3 semantics).
+    const inherited = Array.isArray(ops.parameters) ? ops.parameters.filter(isRecord) : [];
+    const key = (p: Record<string, unknown>): string => `${String(p.in)}:${String(p.name)}`;
     for (const [method, op] of Object.entries(ops)) {
-      if (!isRecord(op) || !Array.isArray(op.parameters)) continue;
-      for (const p of op.parameters) {
+      if (method === "parameters" || !isRecord(op)) continue;
+      const own = Array.isArray(op.parameters) ? op.parameters.filter(isRecord) : [];
+      const ownKeys = new Set(own.map(key));
+      const params = [...inherited.filter((p) => !ownKeys.has(key(p))), ...own];
+      for (const p of params) {
         if (!isRecord(p) || (p.in !== "query" && p.in !== "path")) continue;
         const name = String(p.name);
         if (EXEMPT_NAMES.has(name)) continue;
@@ -74,6 +81,29 @@ test("missingExamples flags a bare string param and accepts example/enum", () =>
     "GET /x d (example shape mismatch)",
     "GET /x g (example shape mismatch)",
   ]);
+});
+
+test("missingExamples includes inherited path-level params and honours operation overrides", () => {
+  const spec = {
+    paths: {
+      "/x": {
+        parameters: [
+          { name: "subject", in: "path", schema: { type: "string" } },
+          { name: "q", in: "query", schema: { type: "string" } },
+        ],
+        get: {},
+        post: { parameters: [{ name: "q", in: "query", example: "v", schema: { type: "string" } }] },
+      },
+    },
+  };
+  assertEquals(missingExamples(spec), ["GET /x subject", "GET /x q", "POST /x subject"]);
+});
+
+test("openapi.yaml examples leak no internal host names", () => {
+  const text = readFileSync(join(ROOT, "openapi.yaml"), "utf8");
+  for (const leak of ["agents-vm", "omarchy", "merlin", "tail685e11", ".ts.net"]) {
+    assertEquals(text.includes(leak), false, `openapi.yaml contains ${leak}`);
+  }
 });
 
 test("every free-form string parameter in openapi.yaml has an example or enum (#1053)", () => {
