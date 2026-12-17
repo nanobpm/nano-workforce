@@ -137,7 +137,7 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
-import { adoptUnlessReleased, clearPrRelease, featureEscalationsOrphanStore, ingestLeaveAnswers, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { clearPrRelease, featureEscalationsOrphanStore, ingestLeaveAnswers, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
   admitPlan,
@@ -1440,6 +1440,9 @@ export async function submitPr(
    *  releases a durable merge hold. Automated callers (delivery connector, slice converge, adopt…)
    *  pass their INHERITED intent, which must never restore `merge_requested = 1`. */
   releaseHold = false,
+  /** Issue #1379: `false` ONLY for automatic orphan adoption — an unattended enrollment must never write
+   *  a convergence cutoff that would void an operator's `leave:` answer recorded around it. */
+  clearRelease = true,
 ) {
   return withPrSubmitLock(parsed.prKey, async () => {
     try {
@@ -1451,7 +1454,7 @@ export async function submitPr(
       // that no-ops (`alreadyRunning`, e.g. a stale `pr.reconverge` against a settled row) must not
       // erase an operator's `leave:` decision.
       try {
-        if (shouldClearReleaseOnSubmit(handoffFrom, result)) await clearPrRelease(data.open(), parsed.prKey);
+        if (clearRelease && shouldClearReleaseOnSubmit(handoffFrom, result)) await clearPrRelease(data.open(), parsed.prKey);
       } catch (err) {
         console.error(`[submit] ${parsed.prKey} clear released mark: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -8367,6 +8370,9 @@ export async function adoptUnmanagedPr(
   autoMerge: boolean | undefined,
   readHead: AdoptHeadReader = defaultAdoptHeadReader,
   readMerged: AdoptMergedReader = defaultAdoptMergedReader,
+  /** Issue #1379: `true` for the poller's unattended auto-adoption — it re-checks operator releases
+   *  under the enrollment lock (after the head preflight) and never clears a release. */
+  automatic = false,
 ) {
   // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
   await assertAdoptableHead(requested.repo, requested.number, readHead);
@@ -8378,12 +8384,17 @@ export async function adoptUnmanagedPr(
   const result = await withKeyLock(autoAcceptPolicyLockKey(requested.prKey), async () => {
     const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
     parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
+    // Issue #1379: a `leave:` answer recorded during the preflight/lock waits still wins (fail the
+    // adoption so the caller keeps the unmanaged row listed for a manual Adopt).
+    if (automatic && (await ingestLeaveAnswers(sqlPrReleaseStore(data.open()))).has(identityOf(parsed.prKey))) {
+      throw new Error(`${parsed.prKey} was released by an operator leave answer; not auto-adopting`);
+    }
     const confirm = () => readMerged(parsed.repo, parsed.number);
     const row = await prsTracking(data).get(parsed.prKey);
     if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
-    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
+    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge, null, null, null, null, false, !automatic);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
     return r;
   });
@@ -8407,14 +8418,9 @@ export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, op
       adopt: async (prKey, autoMerge) => {
         const parsed = parsePr(prKey);
         if (!parsed) throw new Error(`unparseable PR key ${prKey}`);
-        // Issue #1379: re-check releases immediately before adopting — a `leave:` answer that landed
-        // after the tracked index was read must still win over this adoption.
-        let result: unknown;
-        const adopted = await adoptUnlessReleased(sqlPrReleaseStore(data.open()), parsed.prKey, async () => {
-          result = await adoptUnmanagedPr(data, engine, parsed, autoMerge);
-        });
-        if (!adopted) console.log(`[poller] unmanaged-prs: ${parsed.prKey} released by an operator leave answer; not adopting`);
-        return result;
+        // Issue #1379: automatic — re-checks releases under the enrollment lock and THROWS when a
+        // `leave:` answer won, so scanUnmanagedPrs keeps the row listed instead of treating it as adopted.
+        return adoptUnmanagedPr(data, engine, parsed, autoMerge, defaultAdoptHeadReader, defaultAdoptMergedReader, true);
       },
     });
   } catch (err) {

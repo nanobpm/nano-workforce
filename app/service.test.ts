@@ -3957,6 +3957,49 @@ test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, 
   });
 });
 
+test("#1379 automatic adoptUnmanagedPr re-checks releases under the lock, throws, and never clears a release", async () => {
+  await withGithubOff(async () => {
+    const releaseSql: string[] = [];
+    const withReleases = (f: ReturnType<typeof adoptFixture>, released: string[]) => {
+      const base = f.data.open;
+      f.data.open = () => {
+        const o = base();
+        return {
+          ...o,
+          query: async (sql: string, params: any[] = []) => {
+            if (/pr_releases/.test(sql)) return released.map((pr_key) => ({ pr_key }));
+            if (/task_completions|feature_escalations/.test(sql)) return [];
+            return o.query(sql, params);
+          },
+          exec: async (sql: string, params: any[] = []) => {
+            if (/pr_releases/.test(sql)) {
+              releaseSql.push(sql);
+              return { changed: 0 };
+            }
+            return o.exec(sql, params);
+          },
+        };
+      };
+      return f;
+    };
+    // Released (a leave answer won during the preflight): no loop, a THROW so the scan keeps the row.
+    const rel = withReleases(adoptFixture(null), ["owner/repo#43"]);
+    await assertRejects(() => adoptUnmanagedPr(rel.data, rel.engine, rel.parsed, undefined, async () => null, async () => false, true), Error, "leave answer");
+    assertEquals(rel.calls(), 0);
+    assertEquals(rel.stores.unmanaged_prs.rows.length, 1, "the unmanaged row stays listed for a manual Adopt");
+    // Not released: automatic enrollment starts the loop but writes NO convergence cutoff.
+    const ok = withReleases(adoptFixture(null), []);
+    await adoptUnmanagedPr(ok.data, ok.engine, ok.parsed, undefined, async () => null, async () => false, true);
+    assertEquals(ok.calls(), 1);
+    assertEquals(releaseSql.length, 0, "automatic adoption never clears a release");
+    // The explicit (operator) door still re-enters the PR and clears releases.
+    const manual = withReleases(adoptFixture(null), ["owner/repo#43"]);
+    await adoptUnmanagedPr(manual.data, manual.engine, manual.parsed, undefined, async () => null, async () => false);
+    assertEquals(manual.calls(), 1);
+    assert(releaseSql.length > 0, "an explicit adopt clears the release");
+  });
+});
+
 test("adoptUnmanagedPr via an alternate-case reference drops the scan's row (#1223 review)", async () => {
   await withGithubOff(async () => {
     const f = adoptFixture(null);
