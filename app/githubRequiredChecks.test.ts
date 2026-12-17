@@ -173,3 +173,24 @@ test("#1396: collectGithubPages fails closed (null) on an unreadable page or run
   assertEquals(await collectGithubPages(async (p) => (p === 1 ? full : null)), null);
   assertEquals(await collectGithubPages(async () => full, 100, 3), null);
 });
+
+// PR #1396 review (3rd): a failing run of an app-pinned required check must count as failing.
+test("an app-pinned required check: a red run whose app is unknown still blocks (fail closed)", () => {
+  const required = [{ name: "rustfmt", appId: 15368 }];
+  const unknownApp = prState({ failingChecks: 1, checkGateConclusions: { rustfmt: ["FAILURE"] }, checkGateApps: { rustfmt: [null] } });
+  assertEquals(githubRequiredChecksVerdict(unknownApp, required), "blocked");
+  const noApps = prState({ failingChecks: 1, checkGateConclusions: { rustfmt: ["FAILURE"] } });
+  assertEquals(githubRequiredChecksVerdict(noApps, required), "blocked");
+});
+
+test("an app-pinned required check: every failing run of the pinned app counts; another app's green never satisfies it", () => {
+  const required = [{ name: "rustfmt", appId: 15368 }];
+  const st = prState({
+    failingChecks: 1,
+    checkGateConclusions: { rustfmt: ["SUCCESS", "SUCCESS", "FAILURE"] },
+    checkGateApps: { rustfmt: [999, 15368, 15368] },
+  });
+  assertEquals(githubRequiredChecksVerdict(st, required), "blocked");
+  const ownGreenOtherGreen = prState({ checkGateConclusions: { rustfmt: ["SUCCESS", "SUCCESS"] }, checkGateApps: { rustfmt: [999, 15368] } });
+  assertEquals(githubRequiredChecksVerdict(ownGreenOtherGreen, required), "pass");
+});

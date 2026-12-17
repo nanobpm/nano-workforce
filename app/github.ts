@@ -2708,9 +2708,11 @@ export function githubRequiredChecksVerdict(
       continue;
     }
     for (let i = 0; i < gates.length; i++) {
-      // An app-pinned requirement is matched by name AND app (PR #1396): another app's same-named
-      // run (or one whose app is unknown) neither satisfies nor blocks it.
-      if (appId !== undefined && apps[i] !== appId) continue;
+      // An app-pinned requirement is matched by name AND app (PR #1396): a run KNOWN to be another
+      // app's neither satisfies nor blocks it. A run whose app is unknown may be the pinned app's, so a
+      // red one still blocks (fail closed). Every run is checked — no green run ever satisfies it.
+      const app = apps[i];
+      if (appId !== undefined && typeof app === "number" && app !== appId) continue;
       const conclusion = gates[i].toUpperCase();
       if (conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion)) return "blocked";
     }
