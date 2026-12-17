@@ -436,7 +436,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-empty-plan-answer->EndTasklessDone"),
+          flows.includes("gw-empty-plan-answer->lock-release-taskless"),
           `accept routed to the taskless-done end (flows: ${flows.join(", ")})`,
         );
         assert.ok(
