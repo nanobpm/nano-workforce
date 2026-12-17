@@ -110,6 +110,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       blockedOn: optList("string"),
       consumerPackage: opt("string"),
       agentSlaTimeout: opt("string"),
+      exclusive: opt("boolean"),
     },
   },
   {

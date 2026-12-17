@@ -11,7 +11,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
@@ -87,6 +87,17 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         for (const r of stores.pull_requests?.rows ?? []) {
           if (r.pr_key === params[0] && r.process_key === params[1] && r.converged_at == null) {
             r.merge_requested = 0;
+            changed++;
+          }
+        }
+        return { changed };
+      }
+      // Merge-stage intent withdraw/restore (issue #1140): compare-and-set on the CURRENT owner.
+      if (/^UPDATE "pull_requests" SET "merge_requested" = \? WHERE "pr_key" = \? AND "process_key" IS \? AND "converged_at" IS NOT NULL$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.pull_requests?.rows ?? []) {
+          if (r.pr_key === params[1] && (r.process_key ?? null) === params[2] && r.converged_at != null) {
+            r.merge_requested = params[0];
             changed++;
           }
         }
@@ -1695,6 +1706,98 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
   });
 });
 
+// Issue #1140: `--autoMerge=false` against a loop already in its MERGE stage (converged, `process_key`
+// re-pointed at the merge-loop, which reads no merge-intent variable) must withdraw merge intent on the
+// durable projection that /status, the merge poller and the land-time worker read — camunda-schema-
+// bundler#67 answered "reconciled" yet kept `merge.effective=true` and merged.
+test("a review-only adopter withdraws merge intent from a loop in its merge stage (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    assertEquals(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "merge intent withdrawn on the merge stage");
+    assertEquals(merging.narrowed, [], "the merge-loop instance itself is not written to");
+    assertEquals((await rows.get(pr.prKey))?.auto_resolve_escalations ?? 0, 0, "the steward opt-in is untouched");
+
+    // A plain resubmit (no explicit autoMerge) does NOT release the hold; an explicit autoMerge=true does.
+    await submitPr(merging.data, merging.engine, pr);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "an implicit default never releases the hold");
+    // An INHERITED autoMerge=true from an automated caller (e.g. a resumed delivery connector) must not.
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "inherited autoMerge=true never releases the hold");
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true, null, null, null, null, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "an operator's explicit autoMerge=true releases the hold");
+  });
+});
+
+// PR #1314 review: adopting with a dependency waits on the PR's dependency lock (`unionDependencies`),
+// which the land-time `pr.merge` worker holds through landing. The hold must be applied BEFORE that
+// wait, so a worker still holding the lock re-reads `merge_requested = 0` at its late intent checks.
+test("a review-only adopter applies the merge-stage hold before waiting on the dependency lock (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let release: () => void = () => {};
+    let seenByWorker: unknown;
+    const worker = withDependencyLock(pr.prKey, async () => {
+      await new Promise<void>((r) => (release = r));
+      seenByWorker = (await rows.get(pr.prKey))?.merge_requested;
+    });
+    const adopting = submitPr(merging.data, merging.engine, pr, ["owner/repo#15"], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied while the merge worker holds the lock");
+    release();
+    await worker;
+    assertEquals(await adopting, { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(seenByWorker, 0, "the lock-holding worker's late intent check sees the withdrawal");
+  });
+});
+
+// PR #1314 review: adoption racing the finalize handoff (`startMerge` re-pointed `process_key` to the
+// merge loop but `converged_at` is not stamped yet) must retry and still apply the hold, never answer
+// "reconciled" with the hold silently skipped.
+test("a review-only adopter mid-finalize-handoff retries until the merge-stage hold lands (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let searches = 0;
+    loop.engine.searchProcessInstances = async () => {
+      searches++;
+      // The handoff completes while the adopter is reading: the owner is the merge loop.
+      await rows.update(pr.prKey, { converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: "PI-LOOP", state: "ACTIVE", processDefinitionId: "merge-loop" }];
+    };
+    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(searches >= 1, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied on the merge stage after the handoff");
+  });
+});
+
+// PR #1314 review: the handoff can complete BETWEEN the row read and the engine lookup, so the captured
+// convergence instance reads COMPLETED while the row already belongs to a live merge loop. A terminal
+// owner must only settle when ownership is unchanged; otherwise re-read and apply the merge-stage hold.
+test("a terminal convergence owner after a completed handoff re-reads and applies the merge-stage hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    const oldKey = (await rows.get(pr.prKey)).process_key;
+    loop.engine.searchProcessInstances = async () => {
+      await rows.update(pr.prKey, { process_key: "PI-MERGE", converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: oldKey, state: "COMPLETED", processDefinitionId: "convergence-loop" }];
+    };
+    assertEquals(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied to the new merge-loop owner");
+  });
+});
+
 // Steward opt-in is monotonic too (issue #889 review): an opted-in caller adopting a live loop widens
 // the durable subject row to opted-in (the steward reads `auto_resolve_escalations` off the row, not a
 // process variable), and a non-opted-in retry must never downgrade an already-opted-in row. This is
@@ -3275,6 +3378,46 @@ test("pollCapabilityGatesImpl: two needs sharing a capabilityRef across packages
   assertEquals(published.length, 0, "barrier NOT released while either need is unresolved");
 });
 
+test("pollCapabilityGatesImpl: a permanent probe failure on one need still reconciles the remaining needs (#1141)", async () => {
+  const PLAN_KEY = "owner/repo#13";
+  const PI = "PI-1141";
+  const TASK = "gap-g";
+  const barrierKey = `${PLAN_KEY}:${TASK}`;
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, process_key: PI }], key: "plan_key" },
+    plan_task_needs: {
+      rows: [
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban-testkit", verify_command: null },
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban", verify_command: null },
+      ],
+      key: "plan_key",
+    },
+    capability_gates: { rows: [], key: "gate_key" },
+  };
+  const data = capsDataLayer(stores);
+  const { engine, created, published } = capsEngine();
+  const ok = capsProbeExec(true).exec;
+  let n = 0;
+  const exec = {
+    httpGet: ok.httpGet,
+    run: (command: string) =>
+      n++ === 0 ? Promise.resolve({ code: 1, stdout: "", stderr: "HTTP 404: Not Found" }) : ok.run(command),
+  };
+  const headers = { "content-type": "application/json" };
+  const open = new Set<string>([`${PI}|${barrierKey}`]);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = capsSubscriptionFetch(open) as typeof fetch;
+  try {
+    await pollCapabilityGatesImpl(data, engine, "http://engine/v2", headers, exec, {});
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(created.length, 2, "the second need's readiness-gate is still started");
+  const second = stores.capability_gates.rows.find((r) => r.gate_key.endsWith(":@nanobpm/urban"));
+  assertEquals(second?.status, "resolved", "the second need is still probed");
+  assertEquals(published.length, 0, "barrier NOT released while the first need is unobservable");
+});
+
 test("pollCapabilityGatesImpl: scopes the barrier subscription search server-side by correlationKey (#290)", async () => {
   // Regression for the page-limit false negative: the capability barrier opens ONE subscription per
   // task, so a plan with many parked siblings can overflow a process+message-only search page and omit
@@ -3732,5 +3875,29 @@ test("concurrent case-variant adopts start exactly one loop (#1223 review)", asy
     assertEquals(f.calls(), 1, "one loop across case variants");
     assertEquals(f.stores.pull_requests.rows.length, 1);
     assertEquals(results.filter((r) => r.alreadyRunning === true).length, 1);
+  });
+});
+
+// PR #1314 review: a KEYLESS internal handoff retry (the first attempt wrote `process_key = null`) is
+// no longer owner-matched, but it is still the internal handoff carrying the stale `autoMerge=true` —
+// it must preserve the operator's durable merge hold, never reset `merge_requested` to 1.
+test("submitPr handoffFrom: a keyless handoff retry preserves the operator merge hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#80";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "waiting_review", current_round: 4, process_key: null, merge_requested: 0, merge_human_approval: 0 }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    const engine = { createInstance: async () => ({ processInstanceKey: "PI-CONV-9" }), cancelInstance: async () => {} } as any;
+    const parsed = { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY };
+    await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
+    assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-9");
+    assertEquals(stores.pull_requests.rows[0].merge_requested, 0, "the hold survives the keyless retry");
   });
 });

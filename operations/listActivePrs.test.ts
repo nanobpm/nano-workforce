@@ -535,7 +535,7 @@ test("PR #937 r3: a failed BATCH read still degrades every row to the default (n
 
 // ── Issue #947: /status serves the merge policy from the app's OWN projection — ZERO engine reads ─
 // The #936/#937 batching left /status at 3 engine-wide `searchVariables` pages plus a per-(instance,
-// name) probe for any name cut from its page. On the loaded merlin host (v0.208.1, 9 PRs) the
+// name) probe for any name cut from its page. On the loaded engine host (v0.208.1, 9 PRs) the
 // variables search itself takes ~1.4 s and the engine-wide pages silently truncate, so every active
 // row paid probes — ~30 s per serve and a 502 behind the console proxy. The fix for the CLASS: the
 // merge policy is written onto the `pull_requests` row by the writers that already know it
@@ -572,7 +572,7 @@ function countingEngine(rows: { name: string; value: string; processInstanceKey:
 test("issue #947: N policy-stamped rows cost ZERO engine reads — /status serves its own projection", async () => {
   // Red against the pre-fix shape: `activePrs` consulted the engine for every row, so this fails
   // with 3N+ calls. Green when the merge policy is served from the `pull_requests` projection.
-  const N = 9; // the merlin fleet size that took 29.6 s
+  const N = 9; // the production fleet size that took 29.6 s
   const rows = Array.from({ length: N }, (_, i) => prRow947(i + 1));
   const engine = countingEngine();
   const started = Date.now();

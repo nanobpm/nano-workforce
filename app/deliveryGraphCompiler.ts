@@ -186,6 +186,13 @@ const DELEGATE_TASK_TYPE: Record<Exclude<DeliveryNode["kind"], "agent" | "human"
   connector: DELIVERY_CONNECTOR_TASK_TYPE,
 };
 
+/** True when a compiled `<el>_task` job type is a HOST delegate (a `wait`/`connector` node) rather
+ * than an `agent` node — derived from {@link DELEGATE_TASK_TYPE}, so any agent job type (with or
+ * without a colon) is classified as an agent (issue #1262). */
+export function isDeliveryHostDelegateJobType(jobType: string): boolean {
+  return Object.values(DELEGATE_TASK_TYPE).includes(jobType);
+}
+
 /** The BPMN `bpmn:process` id of the compiled one-shot definition (S1). Stable across compiles of the
  * same graph — the pure S1 preview always emits this base id. The S4 runner (`deliveryRunner.ts`)
  * derives a CONTENT-ADDRESSED deploy id from it (`delivery-graph-<sha>`), so re-deploying the same
@@ -2232,7 +2239,7 @@ function serviceBodyLines(
     // issue #745) INSIDE its extensionElements, as a sibling of the dispatch verb. Without it the
     // engine refuses to attach an AgentInstance to the element (`createAgentInstance failed — … has
     // no agentDefinition`), so every delivery-graph agent run persisted NO durable agentic
-    // transcript (269 failed creates on omarchy). The hand-authored `senior:*` tasks all declare it
+    // transcript (269 failed creates on a worker host). The hand-authored `senior:*` tasks all declare it
     // (guarded by `agent-marker.test.ts`); the compiler emits it on EVERY agent cell it generates —
     // the defect class is "every agent service task the app generates". A `connector` delegates to a
     // HOST worker (`pr.delivery-connector`), not an external agent, so it is NOT marked.
@@ -2275,7 +2282,7 @@ function serviceBodyLines(
     // semantics a task that declares ANY output mapping (the contract gate below) keeps its job
     // variables TASK-LOCAL and propagates only the mapped outputs — so on the production engine the
     // agent's `pr` stayed on the task scope, the node-local `pr` the lowered enrollment binds stayed
-    // null, and EVERY converge/merge enroll step incidented (merlin graph ea02c3162926). Map every
+    // null, and EVERY converge/merge enroll step incidented (graph ea02c3162926). Map every
     // node-local result var + declared emit source out of the task (guarded → null when omitted),
     // so the result reaches the node scope regardless of the engine's propagation default. `pr` is
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
@@ -2451,7 +2458,7 @@ function serviceBodyLines(
   // PR is enrolled into the shared convergence (+ merge) loop through the SAME `pr.delivery-connector`
   // worker an authored `connector[converge*]` node drives (no duplicated machinery). Without this the
   // flags validated but never acted — the PR was never enrolled and a downstream `wait[pr merged]`
-  // polled out its full SLA (the merlin `staged-dfc122d107e9f86e` wedge). BOTH contract-met paths
+  // polled out its full SLA (the production `staged-dfc122d107e9f86e` wedge). BOTH contract-met paths
   // route through it: the gate's success flow AND a contract-escalation resume that supplied the
   // missing `pr` out of band (the resume validation gate's valid branch targets the enrollment, so a
   // resumed producer's PR is enrolled exactly like a first-pass one).
@@ -2774,9 +2781,25 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   // Only a SINGLE-emit wait is genuinely value-resumable: the single escalation-form `value` field
   // cannot supply >1 distinct fact, and a wait gate has no Retry escape, so a MULTI-emit wait grows NO
   // validation gate (building one would wedge the token in an unresolvable loop — issue #863 review
-  // r4198123619). A multi-emit (or no-emit) wait escalation therefore flows `_i5` straight to the node
-  // end — an acknowledged, value-less continue — the same path as a no-emit wait.
+  // r4198123619). A no-emit wait escalation flows `_i5` straight to the node end (an acknowledged,
+  // value-less continue); a multi-emit one re-arms the gate instead (issue #878, below).
   const waitResumed = !continueOnTimeout && emits.length === 1;
+  // Issue #878: a MULTI-emit wait escalation must FAIL CLOSED. Proceeding to the node end would release
+  // every fact-qualified consumer with null facts (the #872 class). It cannot be value-resumed (one value
+  // field, several facts) and has no Retry gate, so its Continue RE-ARMS the gate: `_i5` loops back into
+  // the probe loop (fresh `probeTimeout` bound), and the node stays parked until a probe goes ready and
+  // binds every fact. The loop always has an exit (the world becoming ready), so it never wedges.
+  const waitRearm = !continueOnTimeout && emits.length > 1;
+  // Issue #878 review (r4941368194): `ready = true` alone does not prove every fact was BOUND — a probe
+  // can report ready without e.g. a `mergedSha`. For a re-arming multi-emit wait both ready exits
+  // (`_li2` in-loop, `_i7` at the boundary) therefore also require every emitted fact's source var to be
+  // non-null: an in-loop ready-without-facts keeps polling, a boundary one escalates (and re-arms), so a
+  // consumer is never released with a null fact.
+  const readyCond = escapeXml(
+    waitRearm
+      ? `=ready = true${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => ` and ${v} != null`).join("")}`
+      : "=ready = true",
+  );
   // Defect A: read-only probe diagnostics seeded onto the escalation task so the operator/agent can
   // tell a genuine "not published yet" from a transient false-negative — the probe's last detail, the
   // resolved target/match, and a compact summary of the candidate releases the probe observed.
@@ -2816,6 +2839,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
+    ...(waitRearm ? [`        <bpmn:incoming>${el}_i5</bpmn:incoming>`] : []),
     `        <bpmn:outgoing>${el}_i1</bpmn:outgoing>`,
     `        <bpmn:startEvent id="${el}_loopStart"><bpmn:outgoing>${el}_li0</bpmn:outgoing></bpmn:startEvent>`,
     `        <bpmn:serviceTask id="${el}_task" name="Probe readiness: ${name}">`,
@@ -2843,7 +2867,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     `        <bpmn:endEvent id="${el}_loopEnd"><bpmn:incoming>${el}_li2</bpmn:incoming></bpmn:endEvent>`,
     flow(`${el}_li0`, `${el}_loopStart`, `${el}_task`),
     flow(`${el}_li1`, `${el}_task`, `${el}_gw`),
-    `      <bpmn:sequenceFlow id="${el}_li2" name="ready" sourceRef="${el}_gw" targetRef="${el}_loopEnd"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_li2" name="ready" sourceRef="${el}_gw" targetRef="${el}_loopEnd"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${readyCond}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `        <bpmn:sequenceFlow id="${el}_li3" name="not ready" sourceRef="${el}_gw" targetRef="${el}_waitPoll" />`,
     flow(`${el}_li4`, `${el}_waitPoll`, `${el}_task`),
     "      </bpmn:subProcess>",
@@ -2877,7 +2901,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
           nodeId,
           [`${el}_i4`],
           `${el}_i5`,
-          waitEscalationContextFeel(nodeId),
+          waitEscalationContextFeel(nodeId, waitRearm ? emits : []),
           // A resumed wait-gate escalation is VALIDATED by the post-escalation gate (`validTarget`) so
           // an omitted/malformed operator value re-parks instead of threading null onto the emit the
           // downstream consumer binds (PR #876 review). Only a SINGLE-emit wait is value-resumable, so
@@ -2889,14 +2913,14 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     // human stop, no `_i5` escalation-return flow); on `escalate` it parks on the escalation task,
     // which returns via `_i5`. A RESUMABLE escalation routes `_i5` to its validation gate (not straight
     // to the end), so a value-less/invalid resume can never bypass the gate (PR #876 review).
-    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_i1</bpmn:incoming>${continueOnTimeout ? `<bpmn:incoming>${el}_i4</bpmn:incoming>` : waitResumed ? `<bpmn:incoming>${esc}Vok</bpmn:incoming>` : `<bpmn:incoming>${el}_i5</bpmn:incoming>`}<bpmn:incoming>${el}_i7</bpmn:incoming></bpmn:endEvent>`,
+    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_i1</bpmn:incoming>${continueOnTimeout ? `<bpmn:incoming>${el}_i4</bpmn:incoming>` : waitResumed ? `<bpmn:incoming>${esc}Vok</bpmn:incoming>` : waitRearm ? "" : `<bpmn:incoming>${el}_i5</bpmn:incoming>`}<bpmn:incoming>${el}_i7</bpmn:incoming></bpmn:endEvent>`,
     flow(`${el}_i0`, `${el}_start`, `${el}_probeLoop`),
     flow(`${el}_i1`, `${el}_probeLoop`, `${el}_end`),
     flow(`${el}_i2`, `${el}_be`, `${el}_lastAttempt`),
     flow(`${el}_i6`, `${el}_lastAttempt`, `${el}_lastGw`),
-    `      <bpmn:sequenceFlow id="${el}_i7" name="ready" sourceRef="${el}_lastGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_i7" name="ready" sourceRef="${el}_lastGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${readyCond}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_i4" name="not ready" sourceRef="${el}_lastGw" targetRef="${continueOnTimeout ? `${el}_end` : esc}" />`,
-    ...(continueOnTimeout ? [] : [flow(`${el}_i5`, esc, waitResumed ? `${esc}Vg` : `${el}_end`)]),
+    ...(continueOnTimeout ? [] : [flow(`${el}_i5`, esc, waitResumed ? `${esc}Vg` : waitRearm ? `${el}_probeLoop` : `${el}_end`)]),
   ];
 }
 
@@ -3356,8 +3380,8 @@ function escalationTaskLines(
   // carries no `retryElement`, so there is no Retry escape. Building the gate there wedges the timed-out
   // token in an unresolvable loop (issue #863 review, thread r4198123619 — "Prevent unresolvable loops
   // for multi-emit wait nodes"). So the gate is grown ONLY when there is an escape; otherwise the
-  // escalation flows straight to the node end, exactly like a no-emit wait escalation (an acknowledged,
-  // value-less continue). Service nodes KEEP the fail-closed re-park — their Retry gate is the escape.
+  // caller routes the escalation's return flow itself (a no-emit wait → node end; a multi-emit wait →
+  // back into its probe loop, re-arming the gate so consumers are never released without facts, #878). Service nodes KEEP the fail-closed re-park — their Retry gate is the escape.
   const resumable = resume !== undefined && emits.length > 0 && (resumableEmit !== undefined || retryEl !== undefined);
   // A wait-gate escalation with no escapable resume (no `retryElement`, not resumable) has no tail — the
   // caller flows `outgoing` straight to the node end.
@@ -3513,7 +3537,7 @@ function escalationContextFeel(nodeId: string, descriptor: string, timeoutVar: s
  * reading the (read-only) prompt can immediately tell a genuine "not published yet" from a transient
  * false-negative — without hunting for the internal variables. Both are folded in defensively (an
  * as-yet-unset var renders "—", never a FEEL error). */
-function waitEscalationContextFeel(nodeId: string): string {
+function waitEscalationContextFeel(nodeId: string, rearmEmits: readonly DeliveryFact[] = []): string {
   const base = escalationContextFeel(
     nodeId,
     "readiness gate",
@@ -3522,7 +3546,15 @@ function waitEscalationContextFeel(nodeId: string): string {
   );
   const lastProbe = `(if (is defined(detail)) then string(detail) else "—")`;
   const observed = `(if (is defined(observed)) then string(observed) else "—")`;
-  return `${base} + " Last probe: " + ${lastProbe} + ". Observed: " + ${observed} + "."`;
+  // Issue #878: a multi-emit wait's Continue re-arms the gate (fail closed) — say so, so the operator
+  // is never promised an advance the topology cannot take.
+  const rearm =
+    rearmEmits.length > 1
+      ? ` + " To resolve: Continue RE-ARMS this gate (re-probes for a fresh timeout) and does NOT advance — its ${rearmEmits
+          .map((e) => `'${e.name}'`)
+          .join("/")} facts can only be captured by a ready probe. To give up, cancel the run."`
+      : "";
+  return `${base} + " Last probe: " + ${lastProbe} + ". Observed: " + ${observed} + "."${rearm}`;
 }
 
 /** A plain `<bpmn:sequenceFlow>` (6-space indented). */

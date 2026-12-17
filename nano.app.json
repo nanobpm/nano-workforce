@@ -58,7 +58,8 @@
       "activeStatuses": [
         "running",
         "escalated",
-        "awaiting_operator"
+        "awaiting_operator",
+        "waiting_lock"
       ],
       "onTerminated": {
         "set": {
@@ -254,6 +255,10 @@
       "handler": "workers/capture-friction/worker.ts"
     },
     {
+      "taskType": "pr.retro-promote-pr",
+      "handler": "workers/retro-promote-pr/worker.ts"
+    },
+    {
       "taskType": "pr.retro-record",
       "handler": "workers/retro-record/worker.ts"
     },
@@ -284,6 +289,22 @@
     {
       "taskType": "pr.delivery-connector",
       "handler": "workers/delivery-connector/worker.ts"
+    },
+    {
+      "taskType": "pr.delivery-precheck",
+      "handler": "workers/delivery-precheck/worker.ts"
+      },
+      {
+      "taskType": "pr.record-feature-abandoned",
+      "handler": "workers/record-feature-abandoned/worker.ts"
+    },
+    {
+      "taskType": "lock.acquire",
+      "handler": "workers/lock-acquire/worker.ts"
+    },
+    {
+      "taskType": "lock.release",
+      "handler": "workers/lock-release/worker.ts"
     },
     {
       "taskType": "pr.record-feature-implementing",

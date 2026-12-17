@@ -4,7 +4,10 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
-import handler from "./worker.ts";
+import { strict as assert } from "node:assert";
+import { makeHandler, PROBE_ATTEMPTS, PROBE_TIMEOUT_MS, probeSliceBranchAbsent, SLICE_BRANCH_ABSENT_VAR } from "./worker.ts";
+
+const handler = makeHandler(async () => null);
 
 async function run(task: unknown): Promise<Record<string, unknown>> {
   return (await handler({ variables: { task } } as any, {} as any)) ?? {};
@@ -28,4 +31,57 @@ test("slice-branch: a missing/blank/implausible/non-string id emits nothing (#94
     const out = await run(task);
     assertEquals(AGENT_TASK_BRANCH_CREATE_VAR in out, false, `no branch.create for ${JSON.stringify(task)}`);
   }
+});
+
+// Issue #1198: the slice-start absence marker — the "this run created the branch" ownership proof.
+async function runWith(probe: (r: string, b: string, t: string, o: { timeoutMs?: number }) => Promise<string | null>, subjectKey: unknown) {
+  return (await makeHandler(probe)({ variables: { task: { id: "t1" }, subjectKey } } as any, {} as any)) ?? {};
+}
+
+test("slice-branch (#1198): records the branch confirmed absent at slice start", async () => {
+  const seen: string[] = [];
+  const out = await runWith(async (r, b) => (seen.push(`${r} ${b}`), null), "owner/repo#7");
+  assertEquals(out[SLICE_BRANCH_ABSENT_VAR], true);
+  assertEquals(seen, ["owner/repo feat/t1"]);
+});
+
+for (const [name, probe, subjectKey] of [
+  ["a leftover branch that already exists", async () => "abc123", "owner/repo#7"],
+  ["a lookup failure", async () => { throw new Error("boom"); }, "owner/repo#7"],
+  ["an unparseable subjectKey", async () => null, undefined],
+] as const) {
+  test(`slice-branch (#1198): ${name} records NOT absent (fail closed)`, async () => {
+    const out = await runWith(probe, subjectKey);
+    assertEquals(out[SLICE_BRANCH_ABSENT_VAR], false);
+  });
+}
+
+test("slice-branch (#1198 review): a hanging probe is bounded, retried, and fails closed", async () => {
+  let calls = 0;
+  const seenTimeouts: Array<number | undefined> = [];
+  const hang = (_r: string, _b: string, _t: string, o: { timeoutMs?: number }) => {
+    calls++;
+    seenTimeouts.push(o.timeoutMs);
+    return new Promise<string | null>(() => {});
+  };
+  const started = Date.now();
+  const absent = await probeSliceBranchAbsent("owner/repo#7", "feat/t1", hang, "", undefined, { timeoutMs: 20, attempts: 2 });
+  assert.equal(absent, false);
+  assert.equal(calls, 2);
+  assert.deepEqual(seenTimeouts, [20, 20]);
+  assert.ok(Date.now() - started < 5_000);
+});
+
+test("slice-branch (#1198 review): a retry after a timed-out attempt can still prove absence", async () => {
+  let calls = 0;
+  const flaky = () => (++calls === 1 ? new Promise<string | null>(() => {}) : Promise.resolve(null));
+  assert.equal(await probeSliceBranchAbsent("owner/repo#7", "feat/t1", flaky, "", undefined, { timeoutMs: 20, attempts: 2 }), true);
+  assert.equal(calls, 2);
+});
+
+test("slice-branch (#1198 review): the default probe budget is bounded", () => {
+  assert.ok(PROBE_TIMEOUT_MS > 0 && PROBE_TIMEOUT_MS <= 60_000);
+  // The total retry budget must fit well inside the default 60s job lock (no redelivery mid-probe).
+  assert.ok(PROBE_TIMEOUT_MS * PROBE_ATTEMPTS < 60_000);
+  assert.ok(PROBE_ATTEMPTS >= 2);
 });

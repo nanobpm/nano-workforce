@@ -107,7 +107,8 @@ test("instanceTracking: feature_runs activeStatuses excludes every terminal stat
 // Notably includes `awaiting_operator`: without it a run that terminates while blocked strands at
 // `awaiting_operator` forever and blocks re-dispatch (the drift Copilot flagged on #238).
 test("instanceTracking: feature_runs activeStatuses covers every in-flight status", async () => {
-  const inFlight = ["running", "escalated", "awaiting_operator"];
+  // `waiting_lock` (issue #1315): a run parked on the repo lock is alive on its `gw-wait-lock` race.
+  const inFlight = ["running", "escalated", "awaiting_operator", "waiting_lock"];
   const b = bindingFor(await bindings(), "feature_runs");
   assertEquals([...(b.activeStatuses ?? [])].sort(), [...inFlight].sort());
 });
