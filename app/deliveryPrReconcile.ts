@@ -36,6 +36,11 @@ export interface DeliveryPrReconcileInput {
    *  supervisor-owned harness envelope). An auth-only escalation is overridden ONLY when this is a literal
    *  `true` — otherwise a failed current push could adopt an earlier attempt's PR on the reused branch. */
   supervisorPushed?: boolean;
+  /** `true` when an operator Continue on the cell's producer-contract escalation re-entered this
+   *  reconcile (the node-unique `contractContinued` flag). The operator resolved the status/goal, so an
+   *  EXISTING open PR from the cell's branch is adopted even for a `blocked`-style result — adopt-only:
+   *  no PR is ever opened on a Continue (issue #1201 review). */
+  continued?: boolean;
 }
 
 export interface DeliveryPrReconcileResult {
@@ -109,7 +114,10 @@ export async function reconcileDeliveryPr(
     question: str(input.question) ?? null,
     evidence: null,
   };
-  if (!shouldReconcileDeliveryPr(input.status, input.question, input.pr, input.supervisorPushed)) return pass;
+  const full = shouldReconcileDeliveryPr(input.status, input.question, input.pr, input.supervisorPushed);
+  // Operator Continue: adopt an existing remote PR (never open one) instead of re-opening the escalation.
+  const adoptOnly = !full && input.continued === true && str(input.pr) === undefined && str(input.status) !== AGENT_SKIPPED_STATUS;
+  if (!full && !adoptOnly) return pass;
   const repo = str(input.repo);
   let base = str(input.base);
   const branch = str(input.branch);
@@ -130,6 +138,7 @@ export async function reconcileDeliveryPr(
     if (verdict.kind === "ambiguous") {
       return { ...pass, evidence: `ambiguous: ${verdict.prs.length} open PRs from ${branch} into ${base}` };
     }
+    if (adoptOnly) return { ...pass, evidence: `no open PR from ${branch} to adopt on Continue` };
     const head = await io.branch(repo, branch, token);
     if (!head) return { ...pass, evidence: `no PR and no pushed branch ${branch}` };
     // The branch is run-scoped (`runScopedBranch`), so it is owned by this cell — no commit-ref proof needed.

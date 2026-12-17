@@ -132,3 +132,17 @@ test("#1201 review: changedReconcileFields returns only the fields the reconcile
   // An auth-fault escalation that reconciles clears its question and adopts a success status.
   assertEquals(changedReconcileFields({ status: "needs_input", pr: null, question: "fix auth" }, { status: "opened", pr: "o/r#9", question: null }), { pr: "o/r#9", status: "opened", question: null });
 });
+
+test("issue #1201 review: an operator Continue on a blocked result adopts the existing remote PR, but never opens one", async () => {
+  const blocked = { ...BASE, status: "blocked" };
+  const adopt = io({ prs: [{ number: 7, url: "u", state: "open", baseRef: "main" }] });
+  const r = await reconcileDeliveryPr({ ...blocked, continued: true }, adopt, "t");
+  assertEquals(r.reconciled, true);
+  assertEquals(r.pr, "owner/repo#7");
+  assertEquals((await reconcileDeliveryPr(blocked, adopt, "t")).reconciled, false, "without Continue a blocked result passes through");
+  const none = io({});
+  const n = await reconcileDeliveryPr({ ...blocked, continued: true }, none, "t");
+  assertEquals(n.reconciled, false);
+  assertEquals(none.creates.length, 0, "a Continue never opens a PR");
+  assertEquals((await reconcileDeliveryPr({ ...BASE, status: "skipped", continued: true }, adopt, "t")).reconciled, false);
+});

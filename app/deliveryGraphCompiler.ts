@@ -2465,7 +2465,7 @@ export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnro
  * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
  * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
  * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
-function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string): string[] {
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, continuedVar?: string): string[] {
   const inputs = PR_RECONCILE_FIELDS.map((f) => {
     const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
     return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
@@ -2482,6 +2482,10 @@ function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing
     "          <zeebe:ioMapping>",
     ...inputs,
     `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
+    // An operator Continue re-entering the reconcile adopts an existing remote PR (issue #1201 review).
+    ...(continuedVar !== undefined
+      ? [`            <zeebe:input ${attr("source", `=is defined(${continuedVar}) and ${continuedVar} = true`)} target="prReconcileContinued" />`]
+      : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${incoming}</bpmn:incoming>`,
@@ -2824,7 +2828,7 @@ function serviceBodyLines(
           "      </bpmn:exclusiveGateway>",
           `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
           flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
-          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractRecheck ? continuedVar : undefined),
           flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
         ]
       : []),

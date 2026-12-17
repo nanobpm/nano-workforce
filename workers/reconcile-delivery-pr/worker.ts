@@ -26,6 +26,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
       question: v.question,
       pr: v.pr,
       supervisorPushed: supervisorPush(v).pushed,
+      continued: v.prReconcileContinued === true,
     },
     {
       listPrs: listPrsForHead,
