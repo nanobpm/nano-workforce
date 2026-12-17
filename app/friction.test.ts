@@ -1715,3 +1715,65 @@ test("issue #1078 review: markFailed is queued behind an open shared-connection 
     assertEquals(replayableSweeps(data).length, 1, "the kept findings survive the unrelated rollback");
   });
 });
+
+test("issue #1078: release-time replay re-files a failed sweep exactly once, with its marker and evidence links; a second replay does not duplicate", async () => {
+  await withData(async (data) => {
+    const blocked = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
+    const { engine } = engineStub({
+      runs: [
+        { key: "R1", at: "2026-01-01T12:00:00.000Z", records: blocked },
+        { key: "R2", at: "2026-01-01T12:30:00.000Z", records: blocked },
+      ],
+    });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    const signals = data.source().db.all<{ fingerprint: string; run_url: string }>("SELECT fingerprint, run_url FROM friction_signals WHERE sweep_key = 'S1' ORDER BY run_url");
+    const fp = signals[0]?.fingerprint ?? "";
+    const links = signals.map((s) => s.run_url);
+    assertEquals(links.length, 2, "two runs back the finding");
+    await markFailed(data, "S1", "GitHub 502", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding({ occurrences: 2, runs: 2, signalFingerprints: [fp] })]).findings);
+    // A stateful GitHub: an issue the replay creates is visible to the next listing.
+    const issues: FrictionIssue[] = [];
+    const created: { title: string; body: string }[] = [];
+    const calls: string[] = [];
+    const github: FrictionGithub = {
+      ...githubStub().github,
+      listIssuesPage: async () => {
+        calls.push("list");
+        return { issues: [...issues], more: false };
+      },
+      createIssue: async (_repo, issue) => {
+        calls.push("create");
+        created.push(issue);
+        const n = 100 + created.length;
+        const url = `https://github.com/acme/friction/issues/${n}`;
+        issues.push({ number: n, url, title: issue.title, body: issue.body });
+        return { number: n, url };
+      },
+      comment: async (_repo, n) => {
+        calls.push(`comment:${n}`);
+        return { url: `https://github.com/acme/friction/issues/${n}#c` };
+      },
+    };
+    const replayOnce = async (holder: string, at: string) => {
+      const now = new Date(at);
+      assert((await acquireLease(data, liveEngine(new Set()), holder, now, LEASE)).acquired);
+      const seen: unknown[] = [];
+      assert(await replayAndRelease(data, holder, { github, config: CONFIG }, () => now, (r) => seen.push(r)));
+      return seen;
+    };
+    assertEquals(await replayOnce("S2", "2026-01-03T00:00:00.000Z"), [{ replayed: ["S1"], failed: [] }]);
+    assertEquals(created.length, 1, "re-filed exactly once");
+    const body = created[0]?.body ?? "";
+    assert(body.includes(sweepMarker("S1")), "carries the FAILED sweep's marker");
+    assert(!body.includes(sweepMarker("S2")), "not the replaying sweep's marker");
+    assert(body.includes(fingerprintMarker("redirect-blocked")));
+    for (const l of links) assert(body.includes(l), `evidence link ${l}`);
+    const row = await frictionSweeps(data).get("S1");
+    assertEquals(row?.status, "filed");
+    assertEquals(row?.created_issues, "https://github.com/acme/friction/issues/101");
+    // Replaying again (next sweep's release) neither re-files nor comments.
+    assertEquals(await replayOnce("S3", "2026-01-04T00:00:00.000Z"), []);
+    assertEquals(calls.filter((c) => c === "create").length, 1);
+    assertEquals(calls.filter((c) => c.startsWith("comment")).length, 0);
+  });
+});
