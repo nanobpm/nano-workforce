@@ -2268,7 +2268,12 @@ test("#731 producer status gate: an agent node inserts a post-completion contrac
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="${el}_work" targetRef="${el}_cf" />`), "the task's work subProcess (#1016) flows into friction capture (#1104) outside the SLA scope");
   // Issue #1201: `open` hands its `pr` onward, so capture flows through the post-push PR reconcile
   // (`_prr`) before the gate, never straight to end.
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_prr" />`), "capture flows into the PR reconcile, not straight to end");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_prg" />`), "capture flows into the PR reconcile decision, not straight to end");
+  // Only an unmet contract on a repo-resolved cell enters the reconcile; otherwise it bypasses to the gate,
+  // so an unchanged result var is never re-written (a re-write would leak past the node-local seed to root).
+  const wp = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_wp"[^>]*targetRef="${el}_prr"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(wp && wp[1].includes(`${el}_contractMet != true`) && wp[1].includes(`__prReconcile.repo:`), "the reconcile is entered only for an unmet contract with a resolved repo");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wn" sourceRef="${el}_prg" targetRef="${el}_gate" />`), "the default bypasses the reconcile");
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wr" sourceRef="${el}_prr" targetRef="${el}_gate" />`), "the PR reconcile flows into the gate");
   assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wr<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares the reconcile's _wr as its incoming, not the retargeted _i1");
   assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_cf" name="Capture friction notes">`) && new RegExp(`id="${el}_cf"[\\s\\S]*?<bpmn:incoming>${el}_i1</bpmn:incoming>`).test(r.bpmn), "capture declares _i1 as its incoming");

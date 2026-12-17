@@ -2775,17 +2775,28 @@ function serviceBodyLines(
   );
   // Issue #1201: a PR-handing cell reconciles its PR from the supervisor-pushed branch before the gate.
   const prReconcile = needsPrReconcile(contractEmits, hasEnrollment);
-  const gateIn = prReconcile ? `${el}_wr` : `${el}_wc`;
+  // Only a cell that resolved a repository AND whose result did not already meet its contract enters the
+  // reconcile: re-writing an unchanged result var would not be captured by the node-local seed and would
+  // leak to the shared root (Zeebe mergeDocument), and a met contract has nothing to reconcile.
+  const prReconcileWhen = `=${feelStr(`${PR_RECONCILE_PLACEHOLDER}.repo:${nodeId}`)} != "" and ${contractMetVar} != true`;
+  const gateIn = prReconcile ? [`${el}_wr`, `${el}_wn`] : [`${el}_wc`];
   return [
     ...head,
     ...(prReconcile
       ? [
-          ...prReconcileLines(el, nodeId, `${el}_wc`, `${el}_wr`, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits)),
+          `      <bpmn:exclusiveGateway id="${el}_prg" name="reconcile PR?" default="${el}_wn">`,
+          `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+          `        <bpmn:outgoing>${el}_wp</bpmn:outgoing>`,
+          `        <bpmn:outgoing>${el}_wn</bpmn:outgoing>`,
+          "      </bpmn:exclusiveGateway>",
+          `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+          flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt)),
           flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
         ]
       : []),
     `      <bpmn:exclusiveGateway id="${el}_gate" name="producer contract met?" default="${el}_g1">`,
-    `        <bpmn:incoming>${gateIn}</bpmn:incoming>`,
+    ...gateIn.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_g0</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_g1</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
@@ -2801,7 +2812,7 @@ function serviceBodyLines(
       .join("")}</bpmn:endEvent>`,
     flow(`${el}_i0`, `${el}_start`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
-    flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prr` : `${el}_gate`),
+    flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prg` : `${el}_gate`),
     `      <bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${enrollTarget}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${proceedCondition}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_g1" name="contract broken" sourceRef="${el}_gate" targetRef="${contractEsc}" />`,
     flow(`${el}_g2`, contractEsc, `${contractEsc}Rg`),
