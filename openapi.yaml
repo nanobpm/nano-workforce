@@ -6446,12 +6446,14 @@ paths:
         - name: jobType
           in: query
           required: false
+          example: "senior:feature"
           schema:
             type: string
           description: "Only this agent job type (e.g. senior:feature)."
         - name: host
           in: query
           required: false
+          example: "agents-vm"
           schema:
             type: string
           description: "Slot figures for this worker host only."
