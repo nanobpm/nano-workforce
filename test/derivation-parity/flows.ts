@@ -172,6 +172,7 @@ export const retroFlow: DeclarativeFlow = defineFlow(
       jobType: "senior:retro",
       prompt: { resourceId: "prompts/retro.md", bindingType: "latest", append: "=retroDigest" },
     });
+    w.task("promote-pr", { jobType: "pr.retro-promote-pr" });
     w.task("record", { jobType: "pr.retro-record" });
   },
 );
