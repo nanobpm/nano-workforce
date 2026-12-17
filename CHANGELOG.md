@@ -1,3 +1,9 @@
+## [0.263.1](https://github.com/nanobpm/nano-workforce/compare/v0.263.0...v0.263.1) (2026-12-17)
+
+### Bug Fixes
+
+* **velocity:** capacity tiles report coverage, idle-while-queued and the true deepest queue ([#1354](https://github.com/nanobpm/nano-workforce/issues/1354)) ([626169f](https://github.com/nanobpm/nano-workforce/commit/626169f37dcb61bd73c78fc60589ae3800eda869)), closes [#1343](https://github.com/nanobpm/nano-workforce/issues/1343)
+
 ## [0.263.0](https://github.com/nanobpm/nano-workforce/compare/v0.262.0...v0.263.0) (2026-12-17)
 
 ### Features
