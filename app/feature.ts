@@ -145,10 +145,10 @@ export interface FeatureRun {
 }
 
 /** Display-safe shapes for a capability probe's `capabilityRef` / `package`: an issue reference
- *  (`owner/repo#N` or `#N`) or an npm package name (`name` / `@scope/name`). An ALLOWLIST of exact
+ *  (`owner/repo#N`, `repo#N` or `#N`) or an npm package name (`name` / `@scope/name`). An ALLOWLIST of exact
  *  shapes, not a character class: anything else (a URL, a `user:token@host` credential, free text) is
  *  dropped rather than echoed into the persisted operator question (fail closed). */
-const SAFE_ISSUE_REF = /^(?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})?#\d{1,10}$/;
+const SAFE_ISSUE_REF = /^(?:(?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/)?[A-Za-z0-9._-]{1,100})?#\d{1,10}$/;
 const SAFE_NPM_PACKAGE = /^(?:@[a-z0-9-~][a-z0-9-._~]{0,100}\/)?[a-z0-9-~][a-z0-9-._~]{0,100}$/;
 export function displaySafeCapabilityToken(v: unknown): string | null {
   if (typeof v !== "string") return null;

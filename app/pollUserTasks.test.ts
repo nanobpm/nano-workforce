@@ -630,7 +630,7 @@ test("pollUserTasks: an instance whose only task is COMPLETED surfaces no row", 
 
 /** A single task as the raw Camunda-8 `/v2/user-tasks/search` reports it — carries `processInstanceKey`
  *  (the typed seam omits it) so the sweep can map a task back to its subject for enrichment. */
-type RawTask = { userTaskKey: string; elementId?: string; processInstanceKey?: string; rootProcessInstanceKey?: string | number | null; state?: string; formKey?: string | number | null };
+type RawTask = { userTaskKey: string; elementId?: string; processInstanceKey?: string; rootProcessInstanceKey?: string | number | null; state?: string; formKey?: string | number | null; elementInstanceKey?: string | number | null };
 
 /** Stub `globalThis.fetch` so `pollUserTasks`' engine-first sweep reads its open tasks from `tasks`.
  *  Honours the `page.from`/`page.limit` pagination the sweep drives, and 404s any other path so a stray
@@ -1927,4 +1927,72 @@ test("pollUserTasks (engine-first): a recovered task whose escalationId is unkno
   }
   const rows = stores.user_tasks ?? [];
   assertEquals(rows.map((r) => [r.subject_key, r.question]), [["o/r#1452", ESCALATION_CONTEXT_UNAVAILABLE_QUESTION]]);
+});
+
+test("pollUserTasks (engine-first): sibling readiness escalations get distinct labels from the sweep's elementInstanceKey even when the gateway rejects the USER_TASK wait-state filter (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1353", status: "running", process_key: "fp-1353", issue_url: "https://github.com/o/r/issues/1353", title: "t", delivery_label: null }],
+  });
+  const probe = (n: number) => ({ kind: "command", target: issueStateCommand("o/up", n), onTimeout: "escalate" });
+  let waitStateCalls = 0;
+  const engine = Object.assign(fakeEngine({}), {
+    searchElementInstanceWaitStates: async () => {
+      waitStateCalls++;
+      throw new Error("HTTP 422 — filter.waitStateType did not match");
+    },
+    searchVariables: async (q: { name?: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-a") return [{ name: "escalatedProbe", value: JSON.stringify(probe(1)), isTruncated: false }];
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-b") return [{ name: "escalatedProbe", value: JSON.stringify(probe(2)), isTruncated: false }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify([probe(1), probe(2)]), isTruncated: false }];
+      return [];
+    },
+  });
+  const restore = stubUserTaskSearch([
+    { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", processInstanceKey: "fp-1353", state: "CREATED", elementInstanceKey: "ei-a" },
+    { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", processInstanceKey: "fp-1353", state: "CREATED", elementInstanceKey: "ei-b" },
+  ]);
+  try {
+    await pollUserTasks(data, engine, REST);
+  } finally {
+    restore();
+  }
+  const q = (k: string) => String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
+  assertEquals(q("ut-a").includes("waiting on o/up#1"), true);
+  assertEquals(q("ut-a").includes("o/up#2"), false);
+  assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
+  assertEquals(q("ut-b").includes("o/up#1"), false);
+  assertEquals(waitStateCalls, 0);
+});
+
+test("pollUserTasks: sibling readiness escalations without an elementInstanceKey share ONE wait-state lookup per instance (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1354", status: "running", process_key: "fp-1354", issue_url: "https://github.com/o/r/issues/1354", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({
+    "fp-1354": [
+      { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", formKey: "26" },
+      { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", formKey: "26" },
+    ],
+  });
+  const probe = (n: number) => ({ kind: "command", target: issueStateCommand("o/up", n), onTimeout: "escalate" });
+  let waitStateCalls = 0;
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => {
+      waitStateCalls++;
+      return [
+        { elementInstanceKey: "ei-a", processInstanceKey: "fp-1354", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-a" },
+        { elementInstanceKey: "ei-b", processInstanceKey: "fp-1354", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-b" },
+      ];
+    },
+    searchVariables: async (q: { name?: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-a") return [{ name: "escalatedProbe", value: JSON.stringify(probe(1)), isTruncated: false }];
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-b") return [{ name: "escalatedProbe", value: JSON.stringify(probe(2)), isTruncated: false }];
+      return [];
+    },
+  });
+  await pollUserTasks(data, engine);
+  const q = (k: string) => String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
+  assertEquals(q("ut-a").includes("waiting on o/up#1"), true);
+  assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
+  assertEquals(waitStateCalls, 1);
 });

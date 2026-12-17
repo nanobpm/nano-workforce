@@ -103,3 +103,21 @@ test("readinessWaitLabel: configured mode names prerequisites, not current block
   assert.equal(label, "configured prerequisites: o/r#1, o/r#2");
   assert.doesNotMatch(readinessEscalationQuestion(label), /waiting: configured/);
 });
+
+test("readinessWaitLabel: a repo-only capability ref (repo#N) is kept, so same-repo siblings stay distinct", () => {
+  assert.equal(displaySafeCapabilityToken("nano-ide#274"), "nano-ide#274");
+  assert.equal(displaySafeCapabilityToken("https://x.example/nano-ide#274"), null);
+  assert.equal(displaySafeCapabilityToken("user:tok@host/repo#1"), null);
+  const label = readinessWaitLabel([
+    { kind: "capability", target: "t", match: { capabilityRef: "nano-ide#1", package: "@nanobpm/urban" } },
+    { kind: "capability", target: "t", match: { capabilityRef: "nano-ide#2", package: "@nanobpm/urban" } },
+  ]);
+  assert.match(String(label), /capability nano-ide#1 in @nanobpm\/urban/);
+  assert.match(String(label), /capability nano-ide#2 in @nanobpm\/urban/);
+});
+
+test("READINESS_ESCALATION_CHOICES: acknowledge is scoped to one prerequisite and the run waits for all", () => {
+  const q = readinessEscalationQuestion("waiting on o/r#1", "feature-preflight");
+  assert.match(q, /THIS prerequisite only/);
+  assert.match(q, /proceeds only once ALL prerequisites are ready/);
+});

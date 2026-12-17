@@ -8269,6 +8269,9 @@ interface UserTaskSearchItem {
    *  tracked feature/plan subject (issue #633). Absent (`null`) on a pre-#977 engine or a top-level
    *  task. The wire may send a JSON number or string. */
   rootProcessInstanceKey?: string | number | null;
+  /** The element instance the task parks on (the scope its task-local variables live in). The wire may
+   *  send a JSON number or string; absent on surfaces that omit it. */
+  elementInstanceKey?: string | number | null;
   state?: string;
   /** The engine's resolution of the task's `.form` linkage (its `formId="X"`) to the deployed form's
    *  key, attached to the open task. Denormalised onto the row so the collapsed Tasks grid can render
@@ -8288,6 +8291,8 @@ interface OpenUserTask {
   /** The engine-reported `formKey`, or "" when the search omitted it (the poller then falls back to the
    *  kind's static `.form` linkage). */
   formKey: string;
+  /** The element instance the task parks on, or "" when the search omitted it. */
+  elementInstanceKey: string;
 }
 
 /** Engine-first sweep (issue #358): read EVERY open (`CREATED`) native user task from the engine over
@@ -8336,7 +8341,7 @@ async function sweepOpenEscalationTasks(
       const userTaskKey = it.userTaskKey == null ? "" : String(it.userTaskKey);
       if (!userTaskKey || seen.has(userTaskKey)) continue;
       seen.add(userTaskKey);
-      out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey) });
+      out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey), elementInstanceKey: it.elementInstanceKey == null ? "" : String(it.elementInstanceKey) });
     }
     // Only an EMPTY page proves the end (issue #940): an engine that clamps `page.limit` below the
     // requested size returns a full-but-short page, and treating that as the last page silently
@@ -8807,6 +8812,13 @@ export async function readinessPreflightLabel(
   processInstanceKey: string,
   userTaskKey: string,
   fetchFull: (variableKey: string) => Promise<string | undefined>,
+  opts: {
+    /** The task's element instance when the discovery surface already reported it: skips the wait-state
+     *  lookup entirely (some gateways reject its `USER_TASK` filter). */
+    elementInstanceKey?: string;
+    /** Per-poll memo of the instance's USER_TASK wait states, so sibling escalations share ONE lookup. */
+    waitStates?: Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>;
+  } = {},
 ): Promise<string | null> {
   const decodeRow = async (row: { value: string; isTruncated?: boolean; variableKey?: string } | undefined): Promise<unknown> => {
     if (!row) return undefined;
@@ -8820,10 +8832,19 @@ export async function readinessPreflightLabel(
     }
   };
   try {
-    const parks = await engine.searchElementInstanceWaitStates({ processInstanceKey, waitStateType: "USER_TASK" });
-    const park = parks.find((p) => p.waitStateType === "USER_TASK" && p.userTaskKey === userTaskKey);
-    if (park?.elementInstanceKey) {
-      const rows = await engine.searchVariables({ processInstanceKey, scopeKey: String(park.elementInstanceKey), name: "escalatedProbe" });
+    let scopeKey = opts.elementInstanceKey?.trim() ?? "";
+    if (!scopeKey) {
+      let pending = opts.waitStates?.get(processInstanceKey);
+      if (!pending) {
+        pending = engine.searchElementInstanceWaitStates({ processInstanceKey, waitStateType: "USER_TASK" });
+        opts.waitStates?.set(processInstanceKey, pending);
+      }
+      const parks = await pending;
+      const park = parks.find((p) => p.waitStateType === "USER_TASK" && String(p.userTaskKey ?? "") === userTaskKey);
+      scopeKey = park?.elementInstanceKey == null ? "" : String(park.elementInstanceKey);
+    }
+    if (scopeKey) {
+      const rows = await engine.searchVariables({ processInstanceKey, scopeKey, name: "escalatedProbe" });
       const probe = await decodeRow(rows.find((r) => r.name === "escalatedProbe"));
       const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe]);
       if (label) return label;
@@ -9071,7 +9092,9 @@ async function reconcileEscalationInboxPass(
   // the engine reports (Magikcraft/nano-bpm#977). So the subject resolves off the DIRECT instance first
   // and falls back to the ROOT (top-level ancestor) instance, correlating the child-instance escalation
   // back to the parent run rather than stranding it as an orphan.
-  const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string): Promise<UserTaskContext | null> => {
+  // One wait-state lookup per instance per poll, shared by sibling readiness escalations (#1350 review).
+  const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
+  const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
     const subj =
@@ -9153,7 +9176,10 @@ async function reconcileEscalationInboxPass(
           // prerequisites (not current blockers). Fail-open to the subject's label.
           let pfLabel: string | null = null;
           try {
-            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? fetchFullVariableValue);
+            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? fetchFullVariableValue, {
+              elementInstanceKey,
+              waitStates: waitStatesByInstance,
+            });
           } catch (err) {
             console.error(`[poller] readiness preflight probes (${processInstanceKey}): ${err}`);
           }
@@ -9212,11 +9238,11 @@ async function reconcileEscalationInboxPass(
   // `live()` turns false once the per-task enrichment bound fires: a timed-out enrichment that later
   // resumes must not apply late mutations (project a row, record a resume, queue an assessment, or
   // auto-complete a task) on top of the fallback decision already taken for it.
-  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, live: () => boolean) => {
+  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, live: () => boolean, elementInstanceKey = "") => {
     if (!elementId) return;
     const rowKey = userTaskKey.trim();
     if (!rowKey || desiredByKey.has(rowKey) || resumedByKey.has(rowKey)) return;
-    const ctx = await contextFor(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey);
+    const ctx = await contextFor(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, elementInstanceKey);
     if (!ctx || !live()) return;
     // Durable adjudication auto-resume (issue #806): before surfacing a NEW convergence `wait-answer`
     // to a human, check whether THIS PR already has a settled adjudication for the SAME question
@@ -9303,7 +9329,7 @@ async function reconcileEscalationInboxPass(
   // GitHub assessment read, an auto-resume throw) must never abort the reconcile and leave EVERY other
   // open escalation un-ingested. Fall back to the bare engine-derived row (kind + instance) so the task
   // is still listed and answerable, and treat the pass as incomplete so no delete is decided on it.
-  const projectIsolated = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string) => {
+  const projectIsolated = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = "") => {
     // Bounded per task (issue #1479 review): a stalled enrichment read (engine variable/element search,
     // read-model query) must not hold the shared single flight and starve every later healthy task.
     let alive = true;
@@ -9315,7 +9341,7 @@ async function reconcileEscalationInboxPass(
       }, escalationEnrichmentTimeout.ms);
     });
     try {
-      await Promise.race([project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, () => alive), bound]);
+      await Promise.race([project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, () => alive, elementInstanceKey), bound]);
     } catch (err) {
       alive = false;
       console.error(`[poller] user task ${userTaskKey}: enrichment failed, projecting the bare engine row: ${err}`);
@@ -9347,7 +9373,7 @@ async function reconcileEscalationInboxPass(
     const sweep = await sweepOpenEscalationTasks(rest.base, rest.headers, controller.signal).finally(() => clearTimeout(timer));
     if (!sweep.complete || controller.signal.aborted) sweepComplete = false;
     for (const t of sweep.tasks) {
-      await projectIsolated(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey);
+      await projectIsolated(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey, t.elementInstanceKey);
     }
   } else {
     // Reduced-capability fallback (no raw-REST surface): typed-seam per-active-subject scan. The typed

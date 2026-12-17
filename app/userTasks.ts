@@ -467,7 +467,7 @@ export const READINESS_GATE_ESCALATION_CHOICES =
  *  Runs started on a pre-#1350 `feature` definition stay pinned to it and still re-escalate every
  *  `probeTimeout`, so the quiet window is stated as applying to current runs only. */
 export const READINESS_ESCALATION_CHOICES =
-  `Acknowledge = keep waiting: the gate keeps re-checking and proceeds as soon as the upstream lands, re-escalating only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} (runs started before this change re-escalate every probeTimeout). Abandon = end the run.`;
+  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} (runs started before this change re-escalate every probeTimeout). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. Abandon = end the run.`;
 
 export interface PrEscalationRow {
   id: number;
