@@ -479,3 +479,8 @@ test("read model: projects `delivery_run_key` for a delivery subject (link to it
     assertEquals(rows[1].subject_url, "https://github.com/o/r/pull/1", "PR subjects keep linking via subject_url");
   });
 });
+
+test("#1359 release approval is human-only: the steward never resolves it", () => {
+  assertEquals(STEWARD_NEVER_RESOLVE_ELEMENTS.has("release-approval"), true);
+  assertEquals(isStewardAnswerableElement("release-approval"), false);
+});

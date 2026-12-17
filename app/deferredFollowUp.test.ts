@@ -6,6 +6,7 @@ import { followUpIssue } from "./autoAccept.ts";
 import {
   DEFERRED_LABEL,
   type DeferredIssue,
+  defaultDeferredGithub,
   deferredFollowUpBody,
   fileDeferredFollowUp,
   ensureLabelVia,
@@ -16,6 +17,7 @@ import {
   releaseGateListing,
   releaseGateMode,
 } from "./deferredFollowUp.ts";
+import { classifyGithubError, GithubReadError } from "./githubTransient.ts";
 
 const HEAD = "68de21cabcdef0123456789abcdef0123456789a";
 
@@ -119,4 +121,33 @@ test("#1359 gate items: only follow-ups whose source PR merged and is not in the
   assert.ok(knownLimitationsSection(items).startsWith("## Known limitations\n\n- f10 (https://github.com/o/r/issues/10"));
   assert.equal(knownLimitationsSection([]), "");
   assert.ok(releaseGateListing(items).startsWith("#10 f10"));
+});
+
+test("#1359 token transport: a non-OK response keeps its HTTP status + retry headers (a 503 is transient, not permanent)", async () => {
+  const prevMode = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ message: "Service Unavailable" }), { status: 503, statusText: "Service Unavailable", headers: { "retry-after": "30" } });
+  try {
+    const gh = defaultDeferredGithub("t");
+    for (const call of [
+      () => gh.ensureLabel("o/r", { name: DEFERRED_LABEL, color: "ededed", description: "d" }),
+      () => gh.addLabels("o/r", 9, [DEFERRED_LABEL]),
+      () => gh.listOpenDeferred("o/r"),
+    ]) {
+      const err = await call().then(
+        () => null,
+        (e: unknown) => e,
+      );
+      assert(err instanceof GithubReadError, "structured GithubReadError");
+      assert.equal(err.status, 503);
+      assert(err.retryAt !== null, "Retry-After preserved");
+      assert.equal(classifyGithubError(err).transient, true);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
+  }
 });

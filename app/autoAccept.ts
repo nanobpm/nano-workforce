@@ -358,6 +358,9 @@ export interface AutoAcceptGithub {
   hasCommentWithMarker(repo: string, number: number, marker: string): Promise<boolean>;
   /** Rewrite a reused follow-up's body so it quotes the findings actually being accepted. */
   updateIssueBody(repo: string, number: number, body: string): Promise<void>;
+  /** Ensure an adopted/reused follow-up carries the `deferred-from-review` label (idempotent). A
+   *  follow-up filed before the label existed would otherwise stay invisible to the release gate. */
+  labelFollowUp(repo: string, number: number): Promise<void>;
 }
 
 /** Pure: may a listed issue be adopted as this (PR, head)'s follow-up? It must carry the marker, be
@@ -414,6 +417,10 @@ export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
       await gh.comment(repo, number, body);
     },
     updateIssueBody: (repo, number, body) => gh.updateIssueBody(repo, number, body),
+    labelFollowUp: async (repo, number) => {
+      await deferred.ensureLabel(repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
+      await deferred.addLabels(repo, number, [DEFERRED_LABEL]);
+    },
     async hasCommentWithMarker(repo, number, marker) {
       const comments = await listIssueComments(repo, number, token);
       if (comments === null) throw new Error(`auto-accept comment dedupe: cannot read comments on ${repo}#${number}`);
@@ -514,6 +521,8 @@ async function applyAutoAcceptExclusive(
     const found = await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head), markerScanSince(row?.created_at));
     // A reused issue may quote an earlier delivery's findings — bring it up to date (below).
     const made = found ?? (await github.createIssue(ctx.repo, issue));
+    // An adopted issue may predate the label (or a crashed create) — reconcile it before recording.
+    if (found !== null) await github.labelFollowUp(ctx.repo, found.number);
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
     data
       .source()
@@ -537,7 +546,10 @@ async function applyAutoAcceptExclusive(
     // A PENDING acceptance re-classified on redelivery may be accepting a DIFFERENT review body on the
     // same head: reconcile the reused follow-up's quoted findings before the acceptance is posted.
     const n = followUpNumber(row.followup_issue);
-    if (n !== null) await github.updateIssueBody(ctx.repo, n, issue.body);
+    if (n !== null) {
+      await github.updateIssueBody(ctx.repo, n, issue.body);
+      await github.labelFollowUp(ctx.repo, n);
+    }
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
     // Comment-side dedupe: an earlier delivery's comment may have landed with its response lost (or
