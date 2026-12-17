@@ -197,7 +197,7 @@ test("#884 agentDefinition: every compiled agent cell carries the engine-native 
 
 test("#884 agentDefinition: EVERY agent cell in a multi-agent graph is marked (not just the first)", async () => {
   // A marker emitted once (or only on a specific shape) would leave sibling agent cells transcript-less
-  // — the 269 failed creates on omarchy came from several processes. Compile a graph whose agent nodes
+  // — the 269 failed creates on a worker host came from several processes. Compile a graph whose agent nodes
   // differ (distinct job types, one with a repo spec + emits, one bare) and assert EVERY compiled
   // `<el>_task` service task carries the marker inside its own extensionElements.
   const r = await compileOk({
@@ -4286,7 +4286,7 @@ test("contract escalation context: carries the agent's own report, question, err
 });
 
 // ── Issue #962: the first-class `agent.converge`/`agent.merge` completion policy LOWERING ──────────
-// The flags validated but never acted (the merlin `staged-dfc122d107e9f86e` wedge: a `converge: true,
+// The flags validated but never acted (the production `staged-dfc122d107e9f86e` wedge: a `converge: true,
 // merge: true` node completed, bound its `pr`, and NOTHING enrolled it — the downstream `wait[pr
 // merged]` would have polled out its 3-day SLA). The compiler now lowers the policy to a real
 // enrollment INSIDE the agent node's body: a `pr.delivery-connector` service task seated between the
@@ -4296,7 +4296,7 @@ test("contract escalation context: carries the agent's own report, question, err
 test("#1029 every agent task maps EVERY result var (and declared emit source) out to the node scope explicitly", async () => {
   // Class guard: an agent task carrying ANY output mapping keeps its job result task-local under
   // Zeebe-parity semantics, so a result var with no explicit output never reaches the node scope the
-  // enrollment / contract escalation / `<el>_<fact>` publication read (merlin graph ea02c3162926).
+  // enrollment / contract escalation / `<el>_<fact>` publication read (graph ea02c3162926).
   const graph = {
     name: "result propagation",
     nodes: [

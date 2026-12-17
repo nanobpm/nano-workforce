@@ -39,6 +39,12 @@ test("dispatchDeliveryGraph is an operator-audience command", () => {
   assert(op?.cli?.command.join(" ") === "graph dispatch", "dispatchDeliveryGraph command");
 });
 
+test("compileAndDispatchDeliveryGraph is an operator-audience command (issue #1061)", () => {
+  const op = ops().find((o) => o.operationId === "compileAndDispatchDeliveryGraph");
+  assert(op?.cli?.audience === "operator", "compileAndDispatchDeliveryGraph must be audience: operator");
+  assert(op?.cli?.command.join(" ") === "graph compile-and-dispatch", "compileAndDispatchDeliveryGraph command");
+});
+
 // Issue #970: an unquoted plain YAML scalar containing ` #` is truncated at the `#` (YAML comment),
 // silently cutting summaries/descriptions in the served spec. Reject the pattern at the source.
 test("openapi.yaml has no unquoted summary/description scalar containing ' #' (issue #970)", () => {

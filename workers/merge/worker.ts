@@ -34,6 +34,7 @@ import {
   confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
+  fetchDraftHold,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -57,7 +58,7 @@ import {
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
+import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
 import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
@@ -129,11 +130,20 @@ const BLOCK_NO_HEAD_CURRENT_REVIEW =
 
 /** Build the handler with injectable GitHub readers. The default export binds the real readers;
  * tests inject stubs for the backstop matrix. */
+/** Real-time budget for each operator-hold GitHub read (draft state / draft-hold timeline). */
+export const HOLD_READ_BUDGET_MS = 30_000;
+
 export function makeHandler(deps: {
   readReview: MergeReviewReader;
   readHeadSha: HeadReader;
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
+  /** Human draft-hold reader (issue #1140); tests stub it. */
+  readDraftHold?: (repo: string, number: number) => Promise<boolean | null>;
+  /** Live draft flag for the late hold re-check before each landing side effect (issue #1140); tests stub it. */
+  readIsDraft?: (repo: string, number: number) => Promise<boolean | null>;
+  /** Budget for each operator-hold GitHub read (default {@link HOLD_READ_BUDGET_MS}); a timeout holds. */
+  holdReadBudgetMs?: number;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -152,6 +162,11 @@ export function makeHandler(deps: {
   };
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
+  const readDraftHold = deps.readDraftHold ?? ((r: string, n: number) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""));
+  const readIsDraft =
+    deps.readIsDraft ??
+    (async (r: string, n: number) => (await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""))?.isDraft ?? null);
+  const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
@@ -217,6 +232,56 @@ export function makeHandler(deps: {
       "PR was closed on GitHub without merging (e.g. superseded) — abandoning the merge loop",
     );
     return { mergeStatus: "abandoned" };
+  }
+
+  // OPERATOR HOLD (issue #1140): the land-time choke point every path to `attempt-merge` crosses (the
+  // poller's `merge-ready`, the stall probe, a retry reply). Two holds refuse the landing outright:
+  //   • merge intent withdrawn — the row's `merge_requested` projection is 0 (an adopted
+  //     `--autoMerge=false` resubmit narrowed the merge stage);
+  //   • a HUMAN draft hold — the PR is a draft that a person converted back to draft (or whose
+  //     timeline is unreadable: fail CLOSED). A draft is never landed, and the worker never un-drafts.
+  // Both escalate (blocked) so the human who placed the hold decides; nothing is queued or merged.
+  // A row read failure THROWS (fails the job, which the engine retries): an unreadable intent must never
+  // be indistinguishable from "no hold" and let the landing proceed (fail closed).
+  const readIntentWithdrawn = async (): Promise<boolean> => {
+    const row = await app.data.table("pull_requests", "pr_key").get(prKey);
+    return row != null && Reflect.get(row, "merge_requested") === 0;
+  };
+  const intentWithdrawn = await readIntentWithdrawn();
+  const draftHeld = pre?.isDraft === true && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false;
+  // LATE re-check before EVERY landing side effect (enqueue post, each enqueue retry, the direct merge):
+  // the operator can withdraw intent or re-draft the PR after the snapshot above, and an enqueue retry
+  // can wait minutes. Returns the hold reason, or null when still clear. Any unreadable input is a hold
+  // (fail closed) — the landing is deferred, never forced.
+  // Split so callers can ORDER them around the final head read (PR #1314 review): the REMOTE draft
+  // reads run BEFORE the last head re-read (a push during them is then caught by that head check), and
+  // the cheap LOCAL intent read runs immediately before the side effect.
+  // Each remote read is BOUNDED (PR #1314 review): the worker holds the dependency lock, so a stalled
+  // GitHub read must not wedge it (and the withdrawal pass waiting on that lock). Timeout = unknown = hold.
+  const remoteHold = async (): Promise<string | null> => {
+    const draft = await boundedRead(() => readIsDraft(repo, prNumber), holdBudgetMs);
+    if (draft === null) return "draft state could not be re-read before landing";
+    if (draft && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
+    return null;
+  };
+  const intentHold = async (): Promise<string | null> => {
+    const withdrawn = await readIntentWithdrawn().catch(() => null);
+    if (withdrawn !== false) return withdrawn === null ? "merge intent could not be re-read before landing" : "merge intent was withdrawn (autoMerge=false) before landing";
+    return null;
+  };
+  const lateHold = async (): Promise<string | null> => (await remoteHold()) ?? (await intentHold());
+  if (intentWithdrawn || draftHeld) {
+    const detail = intentWithdrawn
+      ? "merge intent was withdrawn for this run (autoMerge=false) — the merge stage is on hold"
+      : "the PR is a draft placed on hold by a person (converted to draft) — a draft hold is never overridden";
+    await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail, at: now });
+    return {
+      mergeStatus: "blocked",
+      status: "blocked",
+      question: intentWithdrawn
+        ? `Merge refused: ${detail}. Re-run converge with autoMerge=true to release the hold and reply to retry, or cancel the run.`
+        : `Merge refused: ${detail}. Mark the PR ready for review (gh pr ready ${prNumber} --repo ${repo}) to release the hold and reply to retry, or cancel the run.`,
+    };
   }
 
   // MERGE-LOOP BACKSTOP (issue #923 §3): refuse to land without a HEAD-CURRENT Copilot review. The
@@ -629,6 +694,9 @@ export function makeHandler(deps: {
           // fails or the worker dies, a retry still finds this row and reconciles Mergify's reply
           // (text-anchored from `postedAt`) instead of posting a duplicate queue command.
           const enqueueRowId = await app.data.table("merges", "id").insert(enqueueRow(""));
+          // Remote hold reads FIRST (PR #1314 review), so the head re-read below is the last remote read
+          // before the post: a push landing during the draft reads is still caught by the head check.
+          const remoteHoldBeforePost = await remoteHold();
           // The reservation write can be slow: re-read the head AFTER it and immediately before the
           // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
           // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
@@ -636,7 +704,16 @@ export function makeHandler(deps: {
             () => readHeadSha(repo, prNumber),
             Math.min(confirmBoundMs, postPhaseDeadline - clock()),
           ).catch(() => null);
-          if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
+          const holdBeforePost =
+            remoteHoldBeforePost ?? (headBeforePost === null || headBeforePost.trim() !== verifiedHead ? null : await intentHold());
+          if (holdBeforePost !== null) {
+            await app.data
+              .table("merges", "id")
+              .update(Number(enqueueRowId), { outcome: "enqueue-abandoned", detail: `not posted: ${holdBeforePost}` })
+              .catch(() => undefined);
+            outcome = "blocked";
+            detail = `operator hold: ${holdBeforePost}`;
+          } else if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
             await app.data
               .table("merges", "id")
               .update(Number(enqueueRowId), {
@@ -669,9 +746,12 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
+                const hold = await remoteHold();
+                if (hold !== null) return hold;
                 const h = await readHeadSha(repo, prNumber).catch(() => null);
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
-                return h.trim() === verifiedHead ? null : `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+                if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
+                return await intentHold();
               },
               ...deps.enqueueRetry,
             });
@@ -760,14 +840,63 @@ export function makeHandler(deps: {
       }
       auditMethod = "queue-comment";
     } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {
-      // The repo requires a human to click Merge (`land.method=ui`); Merlin can't. This is the
+      // The repo requires a human to click Merge (`land.method=ui`); the app can't. This is the
       // only decision-required land method — escalate rather than pretend.
       outcome = "blocked";
       detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
       auditMethod = "ui";
     } else {
       const admin = method === "admin" || MERGE_ADMIN;
-      const res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+      const holdBeforeMerge = await lateHold();
+      // Write-ahead reservation BEFORE the external call (PR #1314 review): `mergePr` can arm GitHub
+      // auto-merge / enqueue natively, so a crash or failed audit insert after it must still leave an
+      // OUTSTANDING ledger entry the held-PR withdrawal pass can see and cancel. Cleared below unless
+      // the attempt ended queued (the entry stays outstanding).
+      const reservationId =
+        holdBeforeMerge !== null
+          ? null
+          : await app.data.table("merges", "id").insert({
+              pr_key: prKey,
+              outcome: "enqueue-posted",
+              method: "queue",
+              detail: `${NATIVE_RESERVATION_PREFIX} ${reviewHeadToken(verifiedHead ?? "")}`,
+              at: now,
+            });
+      // Re-check the hold AFTER the awaited reservation write, immediately before the external call
+      // (PR #1314 review): an operator withdrawal landing while the insert was pending must still win.
+      // The reservation is ALWAYS released in `finally` (a refusal, a throw, any non-queued answer)
+      // unless the attempt ended queued, uncertain or threw mid-call; a crashed holder is bounded by the lease
+      // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts), which never reclaims it while GitHub reports an armed merge.
+      let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean } | undefined;
+      // Whether the external call was issued: a THROW from `mergePr` (a reset/timeout after GitHub
+      // accepted the request) is as uncertain as an `uncertain` answer, so it must keep the entry.
+      let attempted = false;
+      try {
+        const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
+        if (holdAfterReserve !== null) {
+          res = { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false };
+        } else {
+          attempted = true;
+          res = await mergePr(repo, prNumber, token, { method: MERGE_METHOD, admin, expectedHeadSha: verifiedHead });
+        }
+      } finally {
+        if (reservationId !== null) {
+          const keep = !res ? attempted : res.outcome === "queued" || res.uncertain === true;
+          // A KEPT reservation is rewritten to the non-expiring marker so the lease only reclaims a
+          // crashed holder's untouched row — never a possibly-armed attempt (PR #1314 review).
+          // A released one is closed explicitly: for `merged` we must NOT rely on recordMergedOnce's
+          // fresh row to clear it (a no-op when a `merged` row already exists).
+          const why = res ? `${res.outcome}: ${res.detail}` : "attempt threw";
+          await app.data
+            .table("merges", "id")
+            .update(
+              Number(reservationId),
+              keep
+                ? { detail: `${NATIVE_RESERVATION_KEPT_PREFIX} ${why}` }
+                : { outcome: "enqueue-abandoned", detail: `${NATIVE_RESERVATION_PREFIX} released: ${why}` },
+            );
+        }
+      }
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";

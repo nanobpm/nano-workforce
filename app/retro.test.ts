@@ -324,6 +324,12 @@ test("maybeStartRetro: starts the retro exactly once when the last PR lands with
   // (not just the e2e, which supplies agentSlaTimeout manually) — else the two external agent
   // tasks (`conformance` / `synthesize`) would run unbounded (Previously-missed advisory, PR #864).
   assertEquals(started[0].variables.agentSlaTimeout, AGENT_SLA_TIMEOUT);
+  // The production seed carries the canonical repository envelope (issue #1199) so the harness
+  // provisions a checkout on a deterministic promotion branch the supervisor pushes.
+  const env = started[0].variables["io.nanobpm.agentTask"];
+  assertEquals(env.repository.url, "https://github.com/acme/widgets.git");
+  assertEquals(env.branch.create.startsWith("retro/"), true);
+  assertEquals(env.task.allowPr, true);
   assert(stores["plans"][0].retro_started_at, "retro_started_at must be stamped");
   assertEquals(stores["plan_retro_starts"].length, 1);
 

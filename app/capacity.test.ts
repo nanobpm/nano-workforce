@@ -11,6 +11,7 @@ import {
   pruneCapacity,
   deriveCapacityState,
   isAgentJobType,
+  maxConcurrentQueued,
   parseCapacityRange,
   recordCapacitySamples,
   rollupCapacity,
@@ -19,6 +20,7 @@ import {
 function memDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/173_capacity_samples.sql", import.meta.url)), "utf8"));
+  raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/177_capacity_hourly_fleet_max_queued.sql", import.meta.url)), "utf8"));
   return {
     exec: (sql: string) => raw.exec(sql),
     // biome-ignore lint/suspicious/noExplicitAny: test shim over node:sqlite
@@ -278,4 +280,123 @@ test("deriveCapacityState keeps a colonless job the poller classified as agent (
     s.types.map((t) => [t.jobType, t.queued, t.running]),
     [["researcher", 1, 1]],
   );
+});
+
+// ── Issue #1343: coverage, idle-while-queued and the fleet-wide deepest queue ─────────────────────
+
+function twoTypes(db: SqliteDb) {
+  // senior:feature peaks at 3 for 10:00–10:20; senior:rebase peaks at 4 for 10:30–10:50. Never together.
+  const at = (ms: number, f: number, r: number) =>
+    recordCapacitySamples(
+      db,
+      {
+        types: [
+          { jobType: "senior:feature", queued: f, oldestQueuedAgeS: 0, running: 0, capableSlots: 2, idleSlots: 0 },
+          { jobType: "senior:rebase", queued: r, oldestQueuedAgeS: 0, running: 0, capableSlots: 2, idleSlots: 0 },
+        ],
+        hosts: [{ host: "mac", slots: 2, idleSlots: 0 }],
+      },
+      iso(ms),
+    );
+  at(T0, 3, 0);
+  at(T0 + 20 * 60_000, 0, 0);
+  at(T0 + 30 * 60_000, 0, 4);
+  at(T0 + 50 * 60_000, 0, 1);
+}
+
+test("#1343 deepest queue: two types peaking at different times are not added together (raw and hourly)", () => {
+  const db = memDb();
+  twoTypes(db);
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + H });
+  assertEquals(day.tiles.deepestQueue, 4);
+  assertEquals(day.tiles.deepestQueueApprox, false);
+  rollupCapacity(db, T0 + H + 1);
+  const week = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1 });
+  assertEquals(week.tiles.deepestQueue, 4);
+  assertEquals(week.tiles.deepestQueueApprox, false);
+  // An hour rolled up before migration 177 has no fleet max → summed per-type peaks, flagged.
+  db.run("UPDATE capacity_hourly SET fleet_max_queued = NULL");
+  const legacy = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1 });
+  assertEquals(legacy.tiles.deepestQueue, 7);
+  assertEquals(legacy.tiles.deepestQueueApprox, true);
+});
+
+test("#1343 coverage: a range longer than the sampled history reports its real coverage; waits are clamped", () => {
+  const db = memDb();
+  seedHour(db);
+  // An activation long before sampling started must not leak into the p90 of the covered span.
+  db.run("INSERT INTO agent_job_attempts VALUES ('k0','p','senior:feature',?,?,'w','x')", [iso(T0 - 10 * H), iso(T0 - 6 * H)]);
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + 32 * 60_000 });
+  assertEquals(day.tiles.coveredFrom, iso(T0));
+  assertEquals(day.tiles.coveredMinutes, 32);
+  assertEquals(day.tiles.waitP90S, 660);
+  const empty = capacitySummary(memDb(), { since: "24h", nowMs: T0 });
+  assertEquals([empty.tiles.coveredFrom, empty.tiles.coveredMinutes, empty.tiles.utilisationPct], [null, 0, null]);
+});
+
+test("#1343 idle-while-queued is 0 when nothing was queued; utilisation is reported", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(0, 1, 4, 3), iso(T0));
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + H });
+  assertEquals(day.tiles.pctTimeIdleWhileQueued, 0);
+  assertEquals(day.tiles.pctTimeIdle, 100);
+  assertEquals(day.tiles.utilisationPct, 25);
+});
+
+test("#1343 acceptance: 16 busy slots and 50 queued → high utilisation and the queue at that moment", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(50, 16, 16, 0), iso(T0));
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + 30 * 60_000 });
+  assertEquals(day.tiles.utilisationPct, 100);
+  assertEquals(day.tiles.deepestQueue, 50);
+  assertEquals(day.tiles.pctTimeIdleWhileQueued, 0);
+  assertEquals(day.tiles.coveredMinutes, 30);
+});
+
+test("#1343 hourly coverage starts at the first sample and stops at the last rolled hour; waits clamp to it", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(1, 1, 2, 1), iso(T0 + 30 * 60_000));
+  // Before sampling started, inside the first (partial) hour, and after the last rolled hour.
+  db.run("INSERT INTO agent_job_attempts VALUES ('pre','p','senior:feature',?,?,'w','x')", [iso(T0), iso(T0 + 10 * 60_000)]);
+  db.run("INSERT INTO agent_job_attempts VALUES ('in','p','senior:feature',?,?,'w','x')", [iso(T0 + 40 * 60_000), iso(T0 + 41 * 60_000)]);
+  db.run("INSERT INTO agent_job_attempts VALUES ('post','p','senior:feature',?,?,'w','x')", [iso(T0 + 2 * H), iso(T0 + 2 * H + 5 * 60_000 + 3_000)]);
+  rollupCapacity(db, T0 + 2 * H);
+  const week = capacitySummary(db, { since: "7d", nowMs: T0 + 2 * H + 15 * 60_000 });
+  assertEquals(week.tiles.coveredFrom, iso(T0 + 30 * 60_000));
+  assertEquals(week.tiles.coveredMinutes, 90);
+  assertEquals(week.tiles.waitP90S, 60);
+  assertEquals(week.tiles.waitP90Approx, false);
+});
+
+test("#1343 90d waits: hours older than the activation ledger keep their hourly p90, flagged approximate", () => {
+  const db = memDb();
+  seedHour(db);
+  rollupCapacity(db, T0 + H + 1);
+  db.run("DELETE FROM agent_job_attempts"); // pruned by the 30-day ledger retention
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 40 * 24 * H });
+  assertEquals(later.tiles.waitP90S, 660);
+  assertEquals(later.tiles.waitP90Approx, true);
+});
+
+test("#1343 90d waits: the hour straddling the ledger cutoff keeps its hourly p90 (approximate)", () => {
+  const db = memDb();
+  seedHour(db);
+  rollupCapacity(db, T0 + H + 1);
+  db.run("DELETE FROM agent_job_attempts"); // the straddling hour's activations were pruned
+  // Cutoff lands 15 min into the seeded hour [T0, T0+H).
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 30 * 24 * H + 15 * 60_000 });
+  assertEquals(later.tiles.waitP90S, 660);
+  assertEquals(later.tiles.waitP90Approx, true);
+});
+
+test("maxConcurrentQueued applies simultaneous changes together and scales to many samples", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  // Type A drops 5→0 at the same instant type B rises 0→5: the true peak stays 5, never 10 or 0-mid-step.
+  const a = [{ sampled_at: iso(0), queued: 5 }, { sampled_at: iso(1000), queued: 0 }];
+  const b = [{ sampled_at: iso(0), queued: 0 }, { sampled_at: iso(1000), queued: 5 }];
+  assertEquals(maxConcurrentQueued([a, b], 0, 2000), 5);
+  const many = Array.from({ length: 20_000 }, (_, i) => ({ sampled_at: iso(i * 1000), queued: i % 7 }));
+  const started = Date.now();
+  assertEquals(maxConcurrentQueued([many, many], 0, 20_000_000), 12);
+  assert(Date.now() - started < 2000, "peak sweep must be sub-quadratic");
 });

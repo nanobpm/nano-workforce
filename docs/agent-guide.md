@@ -15,6 +15,10 @@ recipe. Without MCP, use the curl door in the §10 crosswalk. If the deployment 
 read endpoints (`/version`, `/status`, `/escalations`, `/agent`, `/agent/guide`, …) are
 guarded too, not only the POSTs.
 
+**CLI.** The same operations are generated as `c8ctl nwf …` commands from this instance's
+OpenAPI spec. The bootstrap skill at `__BASE__/agent/skill` sets that up, and the driver skill
+at `__BASE__/agent/skill?variant=driver` is the playbook for it.
+
 ---
 
 ## 0. Orient yourself first
@@ -135,6 +139,13 @@ curl -sS -X POST __BASE__/actions/start/feature \
 
 A started run's 202 echoes the **effective** `converge`, `autoMerge`, `humanApproval`, so the
 caller sees the implied value. A non-boolean flag (e.g. `"true"`) is a `400`.
+
+**`start/feature` repo lock (`exclusive`).** Every feature run takes a per-repo lock before it
+implements. The default is **shared**: shared runs work side by side and only wait behind an
+exclusive one. `exclusive: true` (`nwf start feature --exclusive=true`) waits until every other run
+in the repo has finished — including runs started before the lock shipped, which count as implicit
+shared holders — and no other run starts while it holds the repo. A waiting run shows status
+`waiting_lock`. The lock is released when the run ends, and on `nwf cancel`.
 
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
@@ -540,6 +551,16 @@ replaces the staged proposal. The operator previews it on the **Delivery Graphs*
 clicks **Dispatch**. That click is the approval, bound to the previewed digest. Dispatch also
 accepts `autoResolveEscalations` (§3). The running graph shows in **Active Delivery Graphs**,
 and `human` nodes are answered like escalations (§3), emitting their declared facts.
+
+**Operator one-call path (issue #1061).** An operator who has already approved a graph can skip
+the digest copy: `compileAndDispatchDeliveryGraph` (`POST /actions/delivery-graph/compile-and-dispatch`,
+`d8ctl nwf graph compile-and-dispatch`) takes `{ graph, dispatch? }` — `dispatch` carries the same
+fields as Dispatch minus `digest` (`repository` + `baseBranch`, or `repoless: true`, timeouts,
+`idempotencyKey`, `autoResolveEscalations`). It compiles and stages exactly like `compileDeliveryGraph`,
+then dispatches the staged digest exactly like Dispatch, returning
+`{ dispatched, compile (preview incl. sideEffects/humanNodes), dispatch }`. If the compile is not
+`ready` (`400`), nothing is staged or dispatched. It is **operator-only**, like Dispatch: not an MCP
+tool and an operator-audience CLI command — agents still stop at stage.
 
 **Re-dispatching a finished graph (issue #1111).** Dispatch never trusts a `running` run record:
 before it short-circuits a re-dispatch as `alreadyRunning`, it reads the record's engine instance. If

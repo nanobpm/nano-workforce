@@ -355,7 +355,7 @@ test("the migration 080 VIEW IGNORES any stale STORED projection columns — it 
 test("RED/GREEN GUARD #422: an ANSWERED escalation (status sticky 'escalated', no open user task) shows NO ⚠; the badge tracks the OPEN task, not status", () => {
   // The `feature` process answer-loop returns the token to `implement-task` without resetting the
   // `status` variable, so a run whose escalation was already answered still reads `status="escalated"`
-  // until its next agent job completes (observed live on merlin: feature instance 31779). The badge
+  // until its next agent job completes (observed live on the engine host: feature instance 31779). The badge
   // now derives from engine truth — the presence of an OPEN `feature-escalation` user task
   // (`pollUserTasks` deletes the row the moment it is answered) — so it clears immediately regardless
   // of the stale status.

@@ -30,6 +30,7 @@ import { assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
+import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
 import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
@@ -936,7 +937,7 @@ export async function revertAgentCompletion(
   const src = data.open();
   const alreadyReverted = Symbol("already-reverted");
   try {
-    await src.tx(async (t: GatewayDataSource) => {
+    await serialTx(src, async (t: GatewayDataSource) => {
       if (row.auto_applied && row.source_adjudication_id != null) {
         await invalidateAdjudication(data, row.source_adjudication_id, t);
       }

@@ -25,6 +25,7 @@
 // Advisory only (ADR 0056): nothing here gates a flow or touches the engine.
 import type { SqliteDb } from "@nanobpm/agentic/presence";
 import type { CapacityPoint, CapacitySummary } from "../nano-generated/api-io.d.ts";
+import { ACTIVATION_LEDGER_RETENTION_MS } from "./agentActivationLedger.ts";
 import { jobTypeToRoutingToken } from "./agentic/vocab/job-types.ts";
 
 /** Raw samples are kept this long. */
@@ -316,6 +317,60 @@ function samplesFor(db: SqliteDb, jobType: string, fromIso: string, toIso: strin
   return [...before, ...inside];
 }
 
+/** The fleet-wide deepest queue over [from, to): the maximum, over sample instants, of the total
+ * queued across `types`. Per-type peaks are NOT added together: two types peaking at different
+ * instants never coexist in the queue (issue #1343). */
+export function fleetMaxQueued(db: SqliteDb, types: readonly string[], fromMs: number, toMs: number): number {
+  if (toMs <= fromMs) return 0;
+  const fromIso = new Date(fromMs).toISOString();
+  const toIso = new Date(toMs).toISOString();
+  const series = types.map((t) => samplesFor(db, t, fromIso, toIso));
+  return maxConcurrentQueued(series, fromMs, toMs);
+}
+
+/** Pure: per-type step series (each sorted, first in effect at `from` or later) → max Σ queued at any
+ * instant in [from, to). */
+export function maxConcurrentQueued(
+  series: readonly (readonly Pick<SampleRow, "sampled_at" | "queued">[])[],
+  fromMs: number,
+  toMs: number,
+): number {
+  // One sweep over time-ordered changes (timestamps parsed once): simultaneous changes are applied
+  // together before the total is measured, so the work is O(n log n), not O(points × samples).
+  const events = stepEvents(series, (r) => r.queued);
+  const cur = series.map(() => 0);
+  let total = 0;
+  let i = 0;
+  const apply = (limit: number) => {
+    while (i < events.length && events[i].t <= limit) {
+      const e = events[i++];
+      total += e.v - cur[e.s];
+      cur[e.s] = e.v;
+    }
+  };
+  apply(fromMs);
+  let max = total;
+  while (i < events.length && events[i].t < toMs) {
+    apply(events[i].t);
+    max = Math.max(max, total);
+  }
+  return max;
+}
+
+/** Per-series step changes, timestamps parsed once, sorted by time (stable within a series). */
+function stepEvents<R extends { sampled_at: string }>(
+  series: readonly (readonly R[])[],
+  value: (r: R) => number,
+): { t: number; s: number; v: number }[] {
+  const events: { t: number; s: number; v: number; k: number }[] = [];
+  let k = 0;
+  series.forEach((rows, s) => {
+    for (const r of rows) events.push({ t: Date.parse(r.sampled_at), s, v: value(r), k: k++ });
+  });
+  events.sort((a, b) => a.t - b.t || a.k - b.k);
+  return events;
+}
+
 /** Time segments in [from, to) during which the fleet (all hosts, optionally one) had an idle slot. */
 export function fleetIdleSegments(db: SqliteDb, fromMs: number, toMs: number, host?: string): { from: number; to: number }[] {
   const fromIso = new Date(fromMs).toISOString();
@@ -335,17 +390,24 @@ export function fleetIdleSegments(db: SqliteDb, fromMs: number, toMs: number, ho
     return [...before, ...inside];
   });
   const points = new Set<number>([fromMs, toMs]);
-  for (const s of series) for (const r of s) points.add(Math.max(fromMs, Math.min(toMs, Date.parse(r.sampled_at))));
+  const events = stepEvents(series, (r) => r.idle_slots);
+  for (const e of events) points.add(Math.max(fromMs, Math.min(toMs, e.t)));
   const sorted = [...points].sort((a, b) => a - b);
-  const idleAt = (t: number) =>
-    series.some((s) => {
-      let v = 0;
-      for (const r of s) if (Date.parse(r.sampled_at) <= t) v = r.idle_slots;
-      return v > 0;
-    });
+  // Sweep: count of series currently idle, updated as changes at or before each point are applied.
+  const cur = series.map(() => 0);
+  let idleCount = 0;
+  let ei = 0;
+  const idleFlags = sorted.map((t) => {
+    while (ei < events.length && events[ei].t <= t) {
+      const e = events[ei++];
+      idleCount += (e.v > 0 ? 1 : 0) - (cur[e.s] > 0 ? 1 : 0);
+      cur[e.s] = e.v;
+    }
+    return idleCount > 0;
+  });
   const out: { from: number; to: number }[] = [];
   for (let i = 0; i + 1 < sorted.length; i++) {
-    if (!idleAt(sorted[i])) continue;
+    if (!idleFlags[i]) continue;
     const last = out[out.length - 1];
     if (last && last.to === sorted[i]) last.to = sorted[i + 1];
     else out.push({ from: sorted[i], to: sorted[i + 1] });
@@ -398,20 +460,26 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
     // async unit can interleave before COMMIT).
     if (!tryBegin(db)) return { hours: 0, rows: 0, pruned: 0, deferred: true };
     try {
+    // The first rolled hour can start mid-hour (sampling began at 10:30): every metric and the stored
+    // coverage start at the first sample, so the summary never counts unobserved minutes (#1343).
+    const a = earliest ? Math.max(h, Date.parse(earliest)) : h;
+    const fleetMax = fleetMaxQueued(db, types, a, h + HOUR_MS);
     for (const jobType of types) {
-      const m = computeWindow(db, jobType, h, h + HOUR_MS);
+      const m = computeWindow(db, jobType, a, h + HOUR_MS);
       db.run(
         `INSERT INTO capacity_hourly (id, job_type, hour, avg_queued, max_queued, max_oldest_queued_age_s,
            idle_slot_minutes, busy_slot_minutes, capable_slot_minutes, queued_minutes, idle_minutes,
-           idle_while_queued_minutes, wait_p50_s, wait_p90_s, wait_max_s, jobs_started, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           idle_while_queued_minutes, wait_p50_s, wait_p90_s, wait_max_s, jobs_started, updated_at, fleet_max_queued,
+           covered_from)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET avg_queued = excluded.avg_queued, max_queued = excluded.max_queued,
            max_oldest_queued_age_s = excluded.max_oldest_queued_age_s, idle_slot_minutes = excluded.idle_slot_minutes,
            busy_slot_minutes = excluded.busy_slot_minutes, capable_slot_minutes = excluded.capable_slot_minutes,
            queued_minutes = excluded.queued_minutes, idle_minutes = excluded.idle_minutes,
            idle_while_queued_minutes = excluded.idle_while_queued_minutes, wait_p50_s = excluded.wait_p50_s,
            wait_p90_s = excluded.wait_p90_s, wait_max_s = excluded.wait_max_s, jobs_started = excluded.jobs_started,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at, fleet_max_queued = excluded.fleet_max_queued,
+           covered_from = excluded.covered_from`,
         [
           `${jobType}|${hourIso}`,
           jobType,
@@ -430,6 +498,8 @@ export function rollupCapacity(db: SqliteDb, nowMs: number): { hours: number; ro
           m.waitMaxS,
           m.jobsStarted,
           stamp,
+          fleetMax,
+          new Date(a).toISOString(),
         ],
       );
       rows++;
@@ -509,6 +579,10 @@ interface HourlyRow {
   idle_while_queued_minutes: number;
   wait_p50_s: number | null;
   wait_p90_s: number | null;
+  /** Fleet-wide max Σ queued for the hour; NULL on hours rolled up before migration 177. */
+  fleet_max_queued?: number | null;
+  /** First sampled instant within the hour; NULL on hours rolled before 177 (→ the whole hour). */
+  covered_from?: string | null;
 }
 
 /** Fold several types' metrics for one hour into one point. Queue depth sums across types; slot and
@@ -519,10 +593,16 @@ function foldHour(
   rows: readonly Omit<HourlyRow, "job_type" | "hour">[],
   bucketMinutes: number,
   host?: HostSlotMinutes,
+  /** The exact fleet-wide deepest queue for the bucket, when known; otherwise per-type peaks are summed
+   * (an upper bound) and the point is flagged approximate. */
+  exactMaxQueued?: number | null,
 ): CapacityPoint & {
   queuedMinutes: number;
   idleMinutes: number;
   coveredMinutes: number;
+  idleSlotMinutes: number;
+  busySlotMinutes: number;
+  maxQueuedApprox: boolean;
 } {
   let queued = 0;
   let maxQueued = 0;
@@ -556,10 +636,11 @@ function foldHour(
   const idleSlots = idle / div;
   const busySlots = busy / div;
   const total = idleSlots + busySlots;
+  const exact = exactMaxQueued !== undefined && exactMaxQueued !== null;
   return {
     t,
     queued: round2(queued),
-    maxQueued,
+    maxQueued: exact ? exactMaxQueued : maxQueued,
     oldestQueuedAgeS: oldest,
     idleSlots: round2(idleSlots),
     busySlots: round2(busySlots),
@@ -570,6 +651,9 @@ function foldHour(
     queuedMinutes: qm,
     idleMinutes: im,
     coveredMinutes: bucketMinutes,
+    idleSlotMinutes: idle,
+    busySlotMinutes: busy,
+    maxQueuedApprox: !exact && rows.length > 1,
   };
 }
 
@@ -631,6 +715,10 @@ export function capacitySummary(
   const hosts = db.all<{ host: string }>("SELECT DISTINCT host FROM capacity_host_samples ORDER BY host").map((r) => r.host);
   const types = jobType ? [jobType] : [...knownTypes].sort();
   const points: ReturnType<typeof foldHour>[] = [];
+  let firstCoveredMs: number | null = null;
+  // End of the last bucket: hourly ranges hold only completed hours, so the span stops at the last
+  // rolled hour, not at `now` (#1343).
+  let coveredToMs = toMs;
   if (source === "raw") {
     // Hours before the first sample are unknown, not idle: the series starts where data starts.
     const first = db.all<{ ts: string | null }>("SELECT MIN(sampled_at) AS ts FROM capacity_samples")[0]?.ts ?? null;
@@ -639,6 +727,7 @@ export function capacitySummary(
     for (let h = startMs; h < toMs; h += HOUR_MS) {
       // Every metric AND the coverage start at the first sample: unobserved time is unknown, not zero.
       const a = Math.max(h, fromMs, firstMs);
+      firstCoveredMs ??= a;
       const b = Math.min(h + HOUR_MS, toMs);
       const rows = types.map((t) => {
         const m = computeWindow(db, t, a, b, host ?? undefined);
@@ -655,7 +744,15 @@ export function capacitySummary(
           wait_p90_s: m.waitP90S,
         };
       });
-      points.push(foldHour(new Date(h).toISOString(), rows, Math.max(0, b - a) / 60_000, host ? hostSlotMinutes(db, host, a, b) : undefined));
+      points.push(
+        foldHour(
+          new Date(h).toISOString(),
+          rows,
+          Math.max(0, b - a) / 60_000,
+          host ? hostSlotMinutes(db, host, a, b) : undefined,
+          fleetMaxQueued(db, types, a, b),
+        ),
+      );
     }
   } else {
     const rows = db.all<HourlyRow>(
@@ -667,14 +764,43 @@ export function capacitySummary(
     for (const [t, rs] of byHour) {
       const h = Date.parse(t);
       const hostMin = host && h >= toMs - RAW_RETENTION_MS ? hostSlotMinutes(db, host, h, h + HOUR_MS) : undefined;
-      points.push(foldHour(t, rs, Math.max(0, Math.min(h + HOUR_MS, toMs) - h) / 60_000, hostMin));
+      // A single type's own peak is exact; across types use the stored fleet-wide max (NULL on hours
+      // rolled up before migration 177 → summed per-type peaks, flagged approximate).
+      const fleet = rs.map((r) => r.fleet_max_queued);
+      const exactMax = jobType ? undefined : fleet.every((v) => typeof v === "number") ? Math.max(0, ...fleet.map(Number)) : null;
+      const startIso = rs.find((r) => typeof r.covered_from === "string")?.covered_from;
+      const start = startIso ? Math.max(h, Date.parse(startIso)) : h;
+      firstCoveredMs ??= start;
+      const end = Math.min(h + HOUR_MS, toMs);
+      points.push(foldHour(t, rs, Math.max(0, end - start) / 60_000, hostMin, exactMax));
     }
+    coveredToMs = points.length === 0 ? toMs : Math.min(toMs, Date.parse(points[points.length - 1].t) + HOUR_MS);
   }
   // The denominator is the time actually covered by buckets, matching the numerators' bounds.
   const totalMin = points.reduce((n, p) => n + p.coveredMinutes, 0);
   const sum = (f: (p: (typeof points)[number]) => number) => points.reduce((s, p) => s + f(p), 0);
   const pct = (v: number) => (totalMin > 0 ? round2(Math.min(100, (v / totalMin) * 100)) : null);
-  const waits = activationWaits(db, jobType, new Date(fromMs).toISOString(), new Date(toMs).toISOString());
+  // Coverage: every tile describes the SAME span — from the first sampled instant to the end of the
+  // last bucket. The p90 wait is read from the activation ledger, which may reach further back than
+  // the samples, so it is CLAMPED to that span rather than reported over the full range (issue #1343).
+  const coveredFromMs = points.length === 0 ? null : Math.max(fromMs, firstCoveredMs ?? Date.parse(points[0].t));
+  // The ledger keeps attempts for 30 days; hours older than that only survive as hourly p90s. Read
+  // exact waits where the ledger reaches, and fold in the older hours' p90s flagged approximate.
+  const ledgerFromMs = coveredFromMs === null ? null : Math.max(coveredFromMs, toMs - ACTIVATION_LEDGER_RETENTION_MS);
+  const waits =
+    ledgerFromMs === null || ledgerFromMs >= coveredToMs
+      ? []
+      : activationWaits(db, jobType, new Date(ledgerFromMs).toISOString(), new Date(coveredToMs).toISOString());
+  // Only when the ledger cutoff actually truncates coverage: every hour STARTING before it (including
+  // the hour straddling the cutoff, whose earlier activations were pruned) contributes its hourly p90.
+  const ledgerTruncated = ledgerFromMs !== null && coveredFromMs !== null && ledgerFromMs > coveredFromMs;
+  const olderP90s = !ledgerTruncated
+    ? []
+    : points.filter((p) => Date.parse(p.t) < ledgerFromMs && p.waitP90S !== null).map((p) => Number(p.waitP90S));
+  const exactP90 = waits.length ? percentile(waits, 90) : null;
+  const waitP90S = olderP90s.length ? Math.max(exactP90 ?? 0, ...olderP90s) : exactP90;
+  const idleSlotMin = sum((p) => p.idleSlotMinutes);
+  const busySlotMin = sum((p) => p.busySlotMinutes);
   return {
     since: opts.since,
     from: new Date(fromMs).toISOString(),
@@ -688,9 +814,16 @@ export function capacitySummary(
       pctTimeIdle: pct(sum((p) => p.idleMinutes)),
       pctTimeQueued: pct(sum((p) => p.queuedMinutes)),
       pctTimeIdleWhileQueued: pct(sum((p) => p.idleWhileQueuedMinutes)),
-      waitP90S: waits.length ? percentile(waits, 90) : Math.max(0, ...points.map((p) => p.waitP90S ?? 0)) || null,
+      utilisationPct: idleSlotMin + busySlotMin > 0 ? round2((busySlotMin / (idleSlotMin + busySlotMin)) * 100) : null,
+      waitP90S,
+      waitP90Approx: olderP90s.length > 0,
       deepestQueue: Math.max(0, ...points.map((p) => p.maxQueued)),
+      deepestQueueApprox: points.some((p) => p.maxQueuedApprox),
+      coveredFrom: coveredFromMs === null ? null : new Date(coveredFromMs).toISOString(),
+      coveredMinutes: round2(totalMin),
     },
-    series: points.map(({ queuedMinutes: _q, idleMinutes: _i, coveredMinutes: _c, ...p }) => p),
+    series: points.map(
+      ({ queuedMinutes: _q, idleMinutes: _i, coveredMinutes: _c, idleSlotMinutes: _is, busySlotMinutes: _bs, maxQueuedApprox: _a, ...p }) => p,
+    ),
   };
 }
