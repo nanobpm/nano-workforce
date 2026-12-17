@@ -50,6 +50,7 @@ async function run(
   assertAfter: (data: DataLayer, completed: { userTaskKey: string; variables: Record<string, unknown> }[]) => Promise<void>,
   h: typeof handler = handler,
   closed: readonly string[] = [],
+  opts: { openFails?: boolean; expectError?: RegExp } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
   const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
@@ -68,6 +69,7 @@ async function run(
     // open `wait-answer` escalation so the door resolves it (a key with no open task is a no-op).
     const engine = {
       openUserTasks: async () => {
+        if (opts.openFails) throw new Error("engine unreachable");
         const claims = await escalationAutoResolutions(app.db).all();
         return claims
           .filter((c) => c.outcome === "claimed" && !closed.includes(c.user_task_key))
@@ -85,7 +87,14 @@ async function run(
       processInstanceKey: "PI-STEWARD",
       variables: { resolutions: JSON.stringify(decisions) },
     };
-    await h(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never);
+    const call = h(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never);
+    if (opts.expectError) {
+      const err = await call.then(
+        () => null,
+        (e: unknown) => e,
+      );
+      assert(err instanceof Error && opts.expectError.test(err.message), `expected rejection matching ${String(opts.expectError)}`);
+    } else await call;
     await assertAfter(app.db, completed);
   } finally {
     await app.stop?.();
@@ -983,5 +992,84 @@ test("record worker: a prior ledger row for a STILL-OPEN task retries the comple
       assertEquals(ledger.length, 1, "the stale row is replaced, not duplicated");
     },
     closerLookHandler(posted),
+  );
+});
+
+test("record worker: an unreadable engine during prior-completion recovery propagates and keeps the ledger row (review r4960106882)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0, "nothing re-posted");
+      assertEquals(completed.length, 0, "no replacement completion");
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(ledger.length, 1, "the valid completion row survives a transient read failure");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "the applied decision is not abstained");
+    },
+    closerLookHandler(posted),
+    [],
+    { openFails: true, expectError: /engine unreachable/ },
+  );
+});
+
+test("record worker: a failed stale-row deletion propagates instead of submitting a second completion (review r4960106995)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+      const store = taskCompletions(data);
+      const proto = Object.getPrototypeOf(store);
+      const original = proto.delete;
+      proto.delete = function () {
+        proto.delete = original;
+        return Promise.reject(new Error("delete failed"));
+      };
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0, "nothing re-posted");
+      assertEquals(completed.length, 0, "no replacement completion before cleanup succeeds");
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(ledger.length, 1, "no second accept row");
+    },
+    closerLookHandler(posted),
+    [],
+    { expectError: /delete failed/ },
   );
 });

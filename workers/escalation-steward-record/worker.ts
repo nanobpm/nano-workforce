@@ -432,12 +432,14 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     // between the two leaves a row for a STILL-OPEN task. Trust the row only once the engine confirms
     // the task is no longer open; otherwise drop the stale row and retry the completion — without
     // re-posting the acceptance comment the earlier attempt already posted (review r4959332433).
-    // An unreadable engine fails closed: treat the task as open (the completion door re-resolves it).
+    // An unreadable engine or a failed row deletion PROPAGATES (the job retries): treating a read
+    // failure as "open" would delete a valid completion row, and a failed delete followed by a fresh
+    // completion would leave two unreverted accept grants (review r4960106882 / r4960106995).
     let retryWithoutPost = false;
     if (priorDone) {
-      const stillOpen = await isEscalationTaskOpen(app.data, app.engine, key, claim.process_instance_key ?? null).catch(() => true);
+      const stillOpen = await isEscalationTaskOpen(app.data, app.engine, key, claim.process_instance_key ?? null);
       if (stillOpen) {
-        await taskCompletions(app.data).delete(priorDone.id).catch(() => undefined);
+        await taskCompletions(app.data).delete(priorDone.id);
         app.log.warn("escalation-steward record: a prior steward completion row exists but the task is still open — retrying the completion", { userTaskKey: key, completionId: priorDone.id });
         priorDone = undefined;
         retryWithoutPost = true;
