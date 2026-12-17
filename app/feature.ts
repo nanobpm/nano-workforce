@@ -545,9 +545,10 @@ export function startFeature(
   humanApproval = false,
   autoResolveEscalations = false,
   agentSlaOverride: string | null = null,
+  exclusive = false,
 ): Promise<StartFeatureResult> {
   return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
-    startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride),
+    startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive),
   );
 }
 
