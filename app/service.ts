@@ -151,7 +151,7 @@ import {
   needsLiveReadiness,
   overlapEdgesClosingCycle,
   overlapHold,
-  overlapHoldReason,
+  overlapStatusReason,
   type PrOverlap,
   queueEntryLiveness,
   readOverlapsByPr,
@@ -2229,8 +2229,8 @@ export async function projectPrRows(
       waitReason: waitReasonByPr.get(p.pr_key) ?? null,
       overlaps: (overlapsByPr.get(p.pr_key) ?? []).map((o) => {
         const [follower, leader] = o.relation === "waits-on" ? [p.pr_key, o.other] : [o.other, p.pr_key];
-        const hold = overlapHold(statusByPr.get(follower), statusByPr.get(leader));
-        return { prKey: o.other, relation: o.relation, files: o.files, reason: overlapHoldReason(hold) };
+        const reason = overlapStatusReason(statusByPr.get(follower), statusByPr.get(leader), o.hard === true);
+        return { prKey: o.other, relation: o.relation, files: o.files, reason };
       }),
     };
   });
@@ -3828,7 +3828,17 @@ export async function reevaluateOverlapOrdering(
     laneEdges?: (prKey: string) => Promise<{ pr_key: string; depends_on_key: string }[]>;
   } = {},
 ): Promise<{ pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[]> {
-  const liveLandable = io.liveLandable ?? ((k: string) => liveLandableFromGithub(data, k, token));
+  const liveRaw = io.liveLandable ?? ((k: string) => liveLandableFromGithub(data, k, token));
+  // Memoised per pass (PR #1400 review): a leader shared by many followers is read from GitHub once.
+  const liveMemo = new Map<string, Promise<boolean | null>>();
+  const liveLandable = (k: string): Promise<boolean | null> => {
+    let p = liveMemo.get(k);
+    if (!p) {
+      p = liveRaw(k);
+      liveMemo.set(k, p);
+    }
+    return p;
+  };
   const laneEdgesOf = io.laneEdges ?? ((k: string) => laneEdgesBestEffort(data, k));
   const out: { pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[] = [];
   const edges = (await deps(data).all()).filter((d) => d.source === "overlap");
@@ -3935,9 +3945,18 @@ export async function releaseOverlapEdgesOnDepsTimeout(
   await withDependencyLock(prKey, async () => {
     const rows = await deps(data).find({ pr_key: prKey });
     for (const d of rows) {
-      if (await isMerged(d.depends_on_key)) continue;
-      if (d.source === "overlap") released.push(d.depends_on_key);
-      else hardPending = true;
+      // An overlap edge is released whether or not its leader merged (deleting a satisfied edge is
+      // harmless), so no GitHub read gates it; a hard edge whose merged state cannot be read counts
+      // as still pending (PR #1400 review) — a transient failure never aborts the release.
+      if (d.source === "overlap") {
+        released.push(d.depends_on_key);
+        continue;
+      }
+      const merged = await isMerged(d.depends_on_key).catch((err) => {
+        console.warn(`[overlap] ${prKey}: merged-state read for ${d.depends_on_key} failed: ${err}`);
+        return false;
+      });
+      if (!merged) hardPending = true;
     }
     for (const k of released) {
       await data

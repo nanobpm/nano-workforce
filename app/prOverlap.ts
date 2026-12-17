@@ -141,6 +141,21 @@ export function overlapHoldReason(hold: OverlapHold): string {
   }
 }
 
+/** The `/status` reason for an overlap edge from STATUSES ONLY (PR #1400 review). It never presents
+ * a conservative guess as confirmed: a leader whose status needs the live mergeability gate reads as
+ * "readiness unknown", and an edge that is a HARD dependency (an explicit/agent-discovered edge over
+ * the same pair, which the re-evaluator never reverses) never promises a swap. */
+export function overlapStatusReason(
+  followerStatus: string | null | undefined,
+  leaderStatus: string | null | undefined,
+  hard = false,
+): string {
+  if (hard) return "hard dependency (declared; never swapped)";
+  const hold = overlapHold(followerStatus, leaderStatus);
+  if (hold === "leader-ready" && needsLiveReadiness(leaderStatus)) return "leader readiness unknown (decided live by the poller)";
+  return overlapHoldReason(hold);
+}
+
 /** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
  * waits on this PR. */
 export interface PrOverlap {
@@ -148,6 +163,8 @@ export interface PrOverlap {
   other: string;
   relation: "waits-on" | "leads";
   files: string[];
+  /** True when the ordering edge is a HARD dependency (`source` is not `overlap`): never swapped. */
+  hard?: boolean;
 }
 
 /** Pure planner: the overlaps between `self` and `others` given each PR's changed files. Each
@@ -267,11 +284,13 @@ function decodeFiles(raw: string): string[] {
 export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
   const out = new Map<string, PrOverlap[]>();
   let rows: OverlapRow[] = [];
-  let edges = new Set<string>();
+  let edges = new Map<string, boolean>();
   try {
     rows = await overlapTable(data).all();
-    const depRows = await data.table<{ pr_key: string; depends_on_key: string }>("pr_dependencies", "pr_key").all();
-    edges = new Set(depRows.map((d) => `${d.pr_key}->${d.depends_on_key}`));
+    const depRows = await data
+      .table<{ pr_key: string; depends_on_key: string; source?: string | null }>("pr_dependencies", "pr_key")
+      .all();
+    edges = new Map(depRows.map((d) => [`${d.pr_key}->${d.depends_on_key}`, d.source !== "overlap"]));
   } catch {
     return out;
   }
@@ -284,6 +303,7 @@ export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrO
       other: r.other_key,
       relation: r.relation === "leads" ? "leads" : "waits-on",
       files: decodeFiles(r.files),
+      ...(edges.get(edge) ? { hard: true } : {}),
     });
     out.set(r.pr_key, list);
   }
