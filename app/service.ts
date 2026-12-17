@@ -163,7 +163,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
+import { releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks } from "./repoLockStore.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -6116,6 +6116,13 @@ export async function pollDeliveryGraphPhase(
     const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey, 3, processKey);
     if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
   };
+  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
+  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
+  try {
+    await sweepStrandedGraphLocks(data, engine);
+  } catch (err) {
+    console.error(`[poller] delivery graph lock sweep: ${err}`);
+  }
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
       // #852: a launch claim that never got an instance key within the TTL died mid-launch (the dispatch

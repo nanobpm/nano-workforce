@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -288,4 +288,45 @@ test("graph cleanup: scoped to the observed process key, a replacement incarnati
   assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "g", 3, "p-old")).confirmed, true);
   assertEquals(lockState(raw, "g:n0:lock"), "released");
   assertEquals(lockState(raw, "g:n1:lock"), "held");
+});
+
+function graphWorld() {
+  const w = world();
+  w.raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
+  return w;
+}
+const graphRun = (raw: DatabaseSync, runKey: string, status: string, processKey: string | null) =>
+  raw.prepare(`INSERT INTO delivery_graph_runs (run_key, process_key, digest, status, created_at, updated_at) VALUES (?, ?, 'd', ?, 't', 't')`).run(runKey, processKey, status);
+
+test("graph lock sweep: an ORPHANED graph run's held and queued step locks are released", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "orphaned", "p1");
+  lockRow(raw, "g:n0:lock", "p1");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'g:n1:lock', 'exclusive', 'queued', 't', NULL, 'p1')`).run(REPO);
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+  assertEquals(lockState(raw, "g:n1:lock"), "released");
+});
+
+test("graph lock sweep: a delayed acquire that INSERTed after terminal cleanup is reclaimed", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p1");
+  // The acquire passed its fence while the run was live; the run then went terminal (cleanup saw no rows)…
+  raw.prepare(`UPDATE delivery_graph_runs SET status = 'cancelled' WHERE run_key = 'g'`).run();
+  // …and the paused INSERT landed afterwards.
+  lockRow(raw, "g:n0:lock", "p1");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+});
+
+test("graph lock sweep: an active run's locks, a superseded incarnation's lock, and unclaimed keys", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-new");
+  lockRow(raw, "g:n0:lock", "p-new");
+  lockRow(raw, "g:n1:lock", "p-old");
+  lockRow(raw, "other:n0:lock", "p9");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "g:n0:lock"), "held");
+  assertEquals(lockState(raw, "g:n1:lock"), "released");
+  assertEquals(lockState(raw, "other:n0:lock"), "held");
 });

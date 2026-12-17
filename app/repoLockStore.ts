@@ -397,3 +397,38 @@ export async function releaseRepoLocksConfirmed(
   }
   return { confirmed: false, ...(error !== undefined ? { error } : {}) };
 }
+
+/**
+ * Release every live graph-step lock whose owning delivery-graph run is no longer an ACTIVE incarnation
+ * (PR #1363 review). A sweep over the LOCK rows, not over `running` graph runs, so two classes of
+ * stranded lock are reclaimed on the next poll pass regardless of how the run left `running`:
+ *  - a run retired outside the graph poller (e.g. the instance reconciler's `orphaned` transition), and
+ *  - a delayed acquire that passed its liveness fence but INSERTed only after terminal cleanup had read
+ *    an empty lock set (the fence and the cleanup do not share a mutex across repos).
+ * A row bound to a process key other than its run's current one (a superseded instance) is released too;
+ * an unbound row of a still-active run, and a key no graph run claims, are left alone.
+ * Returns the number of rows released.
+ */
+export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
+  const db = data.open();
+  const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
+    `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND "run_key" LIKE '%:lock'`,
+    [],
+  );
+  if (rows.length === 0) return 0;
+  const gv = trackingTargetFor("delivery_graph_runs");
+  const active = new Set(activeStatusesFor("delivery_graph_runs"));
+  const runs = await db.query<{ run_key: string; process_key: string | null; status: string }>(
+    `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}"`,
+    [],
+  );
+  let released = 0;
+  for (const row of rows) {
+    const owner = runs.find((r) => isGraphNodeLockKey(r.run_key, row.run_key));
+    if (!owner) continue;
+    const live = active.has(owner.status) && (row.process_key === null || row.process_key === owner.process_key);
+    if (live) continue;
+    if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;
+  }
+  return released;
+}
