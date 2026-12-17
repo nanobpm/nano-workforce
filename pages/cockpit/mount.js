@@ -1374,11 +1374,15 @@ export function mountCockpit(host, opts = {}) {
       }
     } finally {
       pastRefreshing = false;
-      if (pastRefreshPending && !disposed) {
+      if (pastRefreshPending && !disposed && !isHidden()) {
         pastRefreshPending = false;
         void refreshPast(routeInstance());
       }
     }
+  }
+
+  function isHidden() {
+    return doc.visibilityState === "hidden";
   }
 
   async function refresh() {
@@ -1393,6 +1397,9 @@ export function mountCockpit(host, opts = {}) {
       return;
     }
     if (disposed) return;
+    // The tab was hidden while the supply fetch was in flight (#1368): render nothing further and
+    // launch no follow-up requests — the visibility resume refreshes everything once on return.
+    if (isHidden()) return;
     try {
       lastReport = report;
       view = supplyView(report, staleAfterMs);
@@ -1494,7 +1501,7 @@ export function mountCockpit(host, opts = {}) {
       // leaves `shown` unset and a later poll retries it — while `autoHistoryKey` still stops a second
       // request stacking on the one already outstanding (#834).
       const newest = sessions.sessions[0];
-      if (key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
+      if (!isHidden() && key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
         autoHistoryKey = newest.agentInstanceKey;
         void viewAgentHistory(newest.agentInstanceKey);
       }
@@ -1509,7 +1516,10 @@ export function mountCockpit(host, opts = {}) {
         failed,
       });
       agentHistoryDueAt = now + agentHistoryDelayMs;
-      if (agentRefreshPending && !disposed) {
+      // A refresh queued while this one was in flight. Deferred while hidden (#1368): the pending flag
+      // survives, and the visibility resume forces the refresh due immediately.
+      if (agentRefreshPending) agentHistoryDueAt = 0;
+      if (agentRefreshPending && !disposed && !isHidden()) {
         agentRefreshPending = false;
         void refreshAgentHistory();
       }
@@ -1597,6 +1607,9 @@ export function mountCockpit(host, opts = {}) {
     if (!pausedHidden) return;
     pausedHidden = false;
     agentHistoryDueAt = 0;
+    // A history refresh still in flight would otherwise overwrite the reset deadline on settle and
+    // delay the visibility-triggered refresh by a full backoff period: queue it instead (#1368).
+    if (agentRefreshing) agentRefreshPending = true;
     start();
   }
   doc.addEventListener("visibilitychange", onVisibilityChange);

@@ -21,6 +21,7 @@ const MAX_MS = 120_000;
 interface Env {
   readonly calls: { supply: number; agents: number };
   setAgentLatency(ms: number): void;
+  setSupplyLatency(ms: number): void;
   setHidden(hidden: boolean): void;
   restore(): void;
 }
@@ -33,6 +34,7 @@ function installEnv(): Env {
   const saved = { window: g.window, document: g.document, location: g.location, WebSocket: g.WebSocket, fetch: g.fetch };
   const calls = { supply: 0, agents: 0 };
   let agentLatency = 0;
+  let supplyLatency = 0;
   const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
   g.window = window;
   g.document = document;
@@ -42,7 +44,9 @@ function installEnv(): Env {
     const url = String(raw);
     if (url.includes("/supply")) {
       calls.supply++;
-      return Promise.resolve(ok({ leaves: [], correlations: [] }));
+      const body = ok({ leaves: [], correlations: [] });
+      if (supplyLatency === 0) return Promise.resolve(body);
+      return new Promise((resolve) => setTimeout(() => resolve(body), supplyLatency));
     }
     if (url.includes("/agent-instances")) {
       calls.agents++;
@@ -57,6 +61,9 @@ function installEnv(): Env {
     calls,
     setAgentLatency: (ms) => {
       agentLatency = ms;
+    },
+    setSupplyLatency: (ms) => {
+      supplyLatency = ms;
     },
     setHidden: (h) => {
       hidden = h;
@@ -130,6 +137,33 @@ test("polling stops while hidden and resumes with one immediate refresh when vis
     assertEquals(env.calls.agents, before.agents + 1, "one immediate agent-history refresh on visible");
     await advance(SUPPLY_MS);
     assertEquals(env.calls.agents, before.agents + 1, "then back on the slow agent-history cadence");
+  });
+});
+
+test("a supply response that settles after the tab is hidden launches no follow-up request", async () => {
+  await withCockpit(async (env) => {
+    env.setSupplyLatency(1_000);
+    await advance(AGENT_MS); // a supply fetch whose agent-history follow-up is due is now in flight
+    const before = { ...env.calls };
+    env.setHidden(true);
+    await advance(5 * 60_000); // the in-flight supply response settles while hidden
+    assertEquals(env.calls.agents, before.agents, "no agent-history search launched while hidden");
+    assertEquals(env.calls.supply, before.supply, "no further supply fetch while hidden");
+  });
+});
+
+test("an agent-history read in flight on visible cannot swallow the visibility-triggered refresh", async () => {
+  await withCockpit(async (env) => {
+    env.setAgentLatency(3_000);
+    await advance(AGENT_MS + SUPPLY_MS); // the 2nd search is in flight
+    assertEquals(env.calls.agents, 2);
+    env.setHidden(true);
+    await flush();
+    env.setHidden(false); // resumes while that search is still outstanding
+    await flush();
+    env.setAgentLatency(0);
+    await advance(4_000); // the in-flight read settles; the queued refresh must still fire promptly
+    assertEquals(env.calls.agents, 3, "visibility refresh preserved, not deferred by a full interval");
   });
 });
 
