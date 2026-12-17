@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { OpenPrSummary } from "./github.ts";
-import { classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { adoptUnlessReleased, classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 
 /** In-memory feature_escalations double (findOne/insert with exact-match where). */
 function memTable() {
@@ -318,4 +318,19 @@ test("#1379 PR identity is case-insensitive across release storage, matching, an
   assert.deepEqual(classifyOrphans("acme/app", [pr(42)], [{ pr_key: "Acme/App#42", derived_status: "abandoned", operator_cancelled: true }]), []);
   await clearPrRelease(q, "acme/app#42", "2026-01-02T00:00:00Z");
   assert.deepEqual(await store.releasedPrKeys(), []);
+});
+
+test("#1379 a leave answer landing just before an adoption pass wins over auto-adoption", async () => {
+  const { db, q } = releaseDb();
+  const store = sqlPrReleaseStore(q);
+  db.prepare("INSERT INTO feature_escalations (feature_key, question, job_key, created_at) VALUES (?, 'PI-9', 'fp', 'now')").run(ORPHAN_SWEEP_LEDGER_KEY);
+  // The answer is recorded but NOT yet ingested by the (hours-apart) orphan sweep.
+  db.prepare("INSERT INTO task_completions (process_instance_key, actor_id, variables_json, created_at) VALUES ('PI-9', 'op', ?, '2026-01-01T00:00:00Z')").run(
+    JSON.stringify({ answer: "leave: O/R#1" }),
+  );
+  assert.deepEqual(await store.releasedPrKeys(), []);
+  const adopted: string[] = [];
+  assert.equal(await adoptUnlessReleased(store, "o/r#1", async () => adopted.push("o/r#1")), false);
+  assert.equal(await adoptUnlessReleased(store, "o/r#2", async () => adopted.push("o/r#2")), true);
+  assert.deepEqual(adopted, ["o/r#2"]);
 });

@@ -137,7 +137,7 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
-import { clearPrRelease, featureEscalationsOrphanStore, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { adoptUnlessReleased, clearPrRelease, featureEscalationsOrphanStore, ingestLeaveAnswers, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
   admitPlan,
@@ -8268,7 +8268,8 @@ export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Prom
   const want = identityOf(repo);
   // Issue #1379: deliberately removed PRs (a `leave:` release or a committed operator cancel) are
   // never auto-adopted — only an explicit operator re-entry clears that decision.
-  const released = new Set((await sqlPrReleaseStore(data.open()).releasedPrKeys()).map(identityOf));
+  // Fold any not-yet-ingested `leave:` answer first, so a pending answer is honoured here too.
+  const released = new Set([...(await ingestLeaveAnswers(sqlPrReleaseStore(data.open())))].map(identityOf));
   const cancelled = new Set(
     (await data.open().query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)).map((r) => String(r.k)),
   );
@@ -8406,7 +8407,14 @@ export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, op
       adopt: async (prKey, autoMerge) => {
         const parsed = parsePr(prKey);
         if (!parsed) throw new Error(`unparseable PR key ${prKey}`);
-        return adoptUnmanagedPr(data, engine, parsed, autoMerge);
+        // Issue #1379: re-check releases immediately before adopting — a `leave:` answer that landed
+        // after the tracked index was read must still win over this adoption.
+        let result: unknown;
+        const adopted = await adoptUnlessReleased(sqlPrReleaseStore(data.open()), parsed.prKey, async () => {
+          result = await adoptUnmanagedPr(data, engine, parsed, autoMerge);
+        });
+        if (!adopted) console.log(`[poller] unmanaged-prs: ${parsed.prKey} released by an operator leave answer; not adopting`);
+        return result;
       },
     });
   } catch (err) {

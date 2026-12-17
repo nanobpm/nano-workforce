@@ -260,6 +260,15 @@ export async function ingestLeaveAnswers(store: PrReleaseStore): Promise<Set<str
   return new Set(await store.releasedPrKeys());
 }
 
+/** Issue #1379: auto-adopt `prKey` only if no operator `leave:` answer releases it. The release set is
+ * re-derived (folding any answer not yet ingested by the orphan sweep) immediately before adopting,
+ * so a pending leave answer always wins over a racing auto-adoption pass. Returns whether it adopted. */
+export async function adoptUnlessReleased(store: PrReleaseStore, prKey: string, adopt: () => Promise<unknown>): Promise<boolean> {
+  if ((await ingestLeaveAnswers(store)).has(identityOf(prKey))) return false;
+  await adopt();
+  return true;
+}
+
 export interface OrphanSweepDeps {
   /** Issue #1379: durable released marks; released PRs are never orphans. */
   releases?: PrReleaseStore;
