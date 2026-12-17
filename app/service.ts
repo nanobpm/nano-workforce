@@ -137,7 +137,7 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
-import { clearPrRelease, featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { clearPrRelease, featureEscalationsOrphanStore, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
   admitPlan,
@@ -1447,8 +1447,11 @@ export async function submitPr(
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
       // Best-effort: the loop is already live (a live loop is never an orphan), so a failed clear only
       // risks hiding a LATER accidental loss of this PR — log it rather than fail a started loop.
+      // Only an actual enrollment or a deliberate public submission re-enters it: an internal hand-off
+      // that no-ops (`alreadyRunning`, e.g. a stale `pr.reconverge` against a settled row) must not
+      // erase an operator's `leave:` decision.
       try {
-        await clearPrRelease(data.open(), parsed.prKey);
+        if (shouldClearReleaseOnSubmit(handoffFrom, result)) await clearPrRelease(data.open(), parsed.prKey);
       } catch (err) {
         console.error(`[submit] ${parsed.prKey} clear released mark: ${err instanceof Error ? err.message : String(err)}`);
       }

@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { OpenPrSummary } from "./github.ts";
-import { classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 
 /** In-memory feature_escalations double (findOne/insert with exact-match where). */
 function memTable() {
@@ -236,4 +236,32 @@ test("#1379 a leave answer suppresses that PR in later windows; converge clears 
   await clearPrRelease(q, "o/r#1");
   t += 3 * day;
   assert.deepEqual((await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps))?.map((o) => o.prKey), ["o/r#1", "o/r#2"]);
+});
+
+test("#1379 a reverted leave completion stops releasing the PR (audit row kept)", async () => {
+  const { db, q } = releaseDb();
+  const store = sqlPrReleaseStore(q);
+  db.prepare("INSERT INTO task_completions (id, process_instance_key, actor_id, variables_json, created_at) VALUES (7, 'PI', 'agent', '{}', '2026-01-01T00:00:00Z')").run();
+  await store.release("o/r#1", "task_completion:7", "agent", "x", "2026-01-01T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), ["o/r#1"]);
+  db.prepare("UPDATE task_completions SET reverted = 1 WHERE id = 7").run();
+  assert.deepEqual(await store.releasedPrKeys(), []);
+  assert.ok(db.prepare("SELECT 1 FROM pr_releases WHERE pr_key = 'o/r#1' AND source = 'task_completion:7'").get());
+});
+
+test("#1379 leave -> converge -> first ingestion: the older answer never creates an active release", async () => {
+  const { q } = releaseDb();
+  const store = sqlPrReleaseStore(q);
+  await clearPrRelease(q, "o/r#1", "2026-01-02T00:00:00Z");
+  await store.release("o/r#1", "task_completion:1", "op", "x", "2026-01-01T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), []);
+  // A leave answered AFTER the re-entry still releases it.
+  await store.release("o/r#1", "task_completion:2", "op", "x", "2026-01-03T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), ["o/r#1"]);
+});
+
+test("#1379 shouldClearReleaseOnSubmit: internal no-op handoffs preserve releases", () => {
+  assert.equal(shouldClearReleaseOnSubmit("PI-1", { prKey: "o/r#1", alreadyRunning: true }), false);
+  assert.equal(shouldClearReleaseOnSubmit("PI-1", { prKey: "o/r#1", processInstanceKey: "PI-2" }), true);
+  assert.equal(shouldClearReleaseOnSubmit(null, { prKey: "o/r#1", alreadyRunning: true }), true);
 });

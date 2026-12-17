@@ -198,13 +198,24 @@ export function sqlPrReleaseStore(q: ReleaseQuerier): PrReleaseStore {
         return { completionId: String(r.id), actor: String(r.actor_id ?? "operator"), answer, at: String(r.created_at ?? "") };
       }),
     release: async (prKey, source, actor, reason, at) => {
+      // A convergence cutoff (written by clearPrRelease) at or after this answer means the operator
+      // re-entered the PR AFTER leaving it: an older, not-yet-ingested answer must never release it.
       await q.exec(
-        `INSERT OR IGNORE INTO pr_releases (pr_key, source, released_by, reason, released_at) VALUES (?, ?, ?, ?, ?)`,
-        [prKey, source, actor, reason, at],
+        `INSERT OR IGNORE INTO pr_releases (pr_key, source, released_by, reason, released_at)
+         SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
+           (SELECT 1 FROM pr_releases WHERE pr_key = ? AND cleared_at IS NOT NULL AND cleared_at >= ?)`,
+        [prKey, source, actor, reason, at, prKey, at],
       );
     },
     releasedPrKeys: async () =>
-      (await q.query<{ pr_key: unknown }>(`SELECT DISTINCT pr_key FROM pr_releases WHERE cleared_at IS NULL`)).map((r) =>
+      (
+        // A release whose source completion was since reverted (revertAgentCompletion) is no longer
+        // effective; the audit row is kept, it just stops hiding the PR.
+        await q.query<{ pr_key: unknown }>(
+          `SELECT DISTINCT r.pr_key FROM pr_releases r WHERE r.cleared_at IS NULL AND NOT EXISTS
+             (SELECT 1 FROM task_completions c WHERE c.reverted <> 0 AND r.source = 'task_completion:' || c.id)`,
+        )
+      ).map((r) =>
         String(r.pr_key),
       ),
   };
@@ -213,6 +224,19 @@ export function sqlPrReleaseStore(q: ReleaseQuerier): PrReleaseStore {
 /** Clear every release mark on a PR — `nwf converge` re-enters it through the normal door (#1379). */
 export async function clearPrRelease(q: ReleaseQuerier, prKey: string, at = new Date().toISOString()): Promise<void> {
   await q.exec(`UPDATE pr_releases SET cleared_at = ? WHERE pr_key = ? AND cleared_at IS NULL`, [at, prKey]);
+  // Durable convergence cutoff: a `leave:` answer given BEFORE this re-entry but not yet ingested
+  // (the sweep runs every few hours) must not later create an active release.
+  await q.exec(
+    `INSERT OR IGNORE INTO pr_releases (pr_key, source, released_by, reason, released_at, cleared_at) VALUES (?, ?, 'nwf', 'converge cutoff', ?, ?)`,
+    [prKey, `converge:${at}`, at, at],
+  );
+}
+
+/** Pure (#1379): whether a `submitPr` outcome re-enters the PR into nwf (clearing releases) — an
+ * actual enrollment, or any deliberate public submission; never an internal hand-off that no-ops. */
+export function shouldClearReleaseOnSubmit(handoffFrom: string | null, result: object): boolean {
+  if (handoffFrom == null) return true;
+  return !("alreadyRunning" in result && result.alreadyRunning === true);
 }
 
 /** Fold every `leave:` answer into durable release marks; returns the uncleared released set. */
