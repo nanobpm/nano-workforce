@@ -365,6 +365,10 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
   for (const { k: prKey, repo } of prOwners) {
     const r = normaliseRepo(repo);
     const n = await withKeyLock(lockKey(r), async () => {
+      // Re-fence ownership UNDER the mutex: a successor may have been published (and adopted the row)
+      // between the owner read above and here — its live hold and parent cover must survive.
+      const cur = await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]);
+      if (String(cur[0]?.process_key ?? "") !== processKey) return 0;
       const own = await db.exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'`, [r, prKey]);
       const parents = await releaseRetainingParents(data, r, prKey, true);
       await regrant(data, engine, r, new Date().toISOString());

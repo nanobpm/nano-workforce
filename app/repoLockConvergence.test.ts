@@ -348,3 +348,28 @@ test("review #5: retireTerminalReviewWait's merged branch frees the PR run's loc
   await releasePrRunLockBestEffort(app.data, engine, "o/r#50", "test");
   assertEquals(lockRow(raw, "o/r#50")?.state, "released");
 });
+
+test("cancel: a successor that adopts the PR lock during cancellation cleanup keeps it (ownership fenced under the mutex)", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  // Hand the PR to successor c2 right AFTER cancel reads the PR owners, before it takes the repo mutex.
+  const db = data.open();
+  const racing = {
+    ...data,
+    open: () => ({
+      ...db,
+      exec: db.exec.bind(db),
+      query: async <T>(sql: string, params?: unknown[]): Promise<T[]> => {
+        const rows = await db.query<T>(sql, params as never);
+        if (sql.includes(`AS k, "repo" FROM "pull_requests"`)) {
+          raw.exec(`UPDATE pull_requests SET process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+          raw.exec(`UPDATE repo_locks SET process_key = 'c2' WHERE run_key = 'o/r#50'`);
+        }
+        return rows;
+      },
+    }),
+  } as typeof data;
+  await releaseRepoLocksForProcess(racing, engine, "c1");
+  assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
+});
