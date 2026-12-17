@@ -1,3 +1,10 @@
+## [0.266.1](https://github.com/nanobpm/nano-workforce/compare/v0.266.0...v0.266.1) (2026-12-17)
+
+### Bug Fixes
+
+* **convergence:** reconcile GitHub review state before escalating on review-wait timeout ([#1385](https://github.com/nanobpm/nano-workforce/issues/1385)) ([d44a49f](https://github.com/nanobpm/nano-workforce/commit/d44a49f8e58c73798a21a6e170aefe68383b005a)), closes [#791](https://github.com/nanobpm/nano-workforce/issues/791)
+* **friction:** make friction filing idempotent on job replay ([#1404](https://github.com/nanobpm/nano-workforce/issues/1404)) ([f99a1e4](https://github.com/nanobpm/nano-workforce/commit/f99a1e47305a8c2afd74c40b0fa24ffd1b56b9b4)), closes [#1077](https://github.com/nanobpm/nano-workforce/issues/1077)
+
 ## [0.266.0](https://github.com/nanobpm/nano-workforce/compare/v0.265.0...v0.266.0) (2026-12-17)
 
 ### Features
