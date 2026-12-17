@@ -93,6 +93,25 @@ test("nwf's own GraphQL queries select rateLimit{cost}", async () => {
   }
 });
 
+test("shared GraphQL transports wrap every query with withRateLimitCost before branching", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("./github.ts", import.meta.url), "utf8");
+  for (const entry of ["export function snapshotGraphqlPost(", "async function strictGraphql("]) {
+    const at = src.indexOf(entry);
+    assert(at !== -1, entry);
+    const body = src.slice(at, at + 1200);
+    assert(/const query = withRateLimitCost\(rawQuery\);/.test(body), `${entry} does not cost its queries`);
+  }
+});
+
+test("ghGraphqlCost strips `gh api -i` headers before reading rateLimit.cost", async () => {
+  const { ghGraphqlCost } = await import("./github.ts");
+  const body = '{"data":{"rateLimit":{"cost":4}}}';
+  const included = `HTTP/2.0 200 OK\r\nX-Ratelimit-Used: 9\r\n\r\n${body}`;
+  assertEquals(ghGraphqlCost(["api", "graphql", "-i", "-f", "query=q"], included), 4);
+  assertEquals(ghGraphqlCost(["api", "graphql", "--include"], included), 4);
+  assertEquals(ghGraphqlCost(["api", "graphql", "-f", "query=q"], body), 4);
+});
+
 test("graphqlCostOf reads data.rateLimit.cost (one object or a slurped page array)", () => {
   assertEquals(graphqlCostOf({ data: { rateLimit: { cost: 3 } } }), 3);
   assertEquals(graphqlCostOf([{ data: { rateLimit: { cost: 1 } } }, { data: { rateLimit: { cost: 2 } } }]), 3);

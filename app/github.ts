@@ -94,9 +94,16 @@ function recordGhCall(site: string, args: readonly string[], exitCode: number, s
     status: exitCode,
     rateLimited: exitCode !== 0 && isRateLimited(null, stderr),
     // `GET /rate_limit` is free.
-    cost: restPath === "rate_limit" ? 0 : command === "api graphql" ? graphqlCostOfText(stdout) : null,
+    cost: restPath === "rate_limit" ? 0 : command === "api graphql" ? ghGraphqlCost(args, stdout) : null,
     durationMs: Date.now() - started,
   });
+}
+
+/** The GraphQL cost in a `gh api graphql` stdout. An `-i`/`--include` call prefixes the body with the
+ * HTTP status line + headers, which are stripped first so the body's `rateLimit.cost` still parses. */
+export function ghGraphqlCost(args: readonly string[], stdout: string): number | null {
+  const included = args.some((a) => a === "-i" || a === "--include");
+  return graphqlCostOfText(included ? parseGhIncludeOutput(stdout).body : stdout);
 }
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
@@ -1857,7 +1864,9 @@ async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGr
   const mode = githubTransport();
   const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
   if (!useGhHere && !token) return null;
-  const rawCall = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
+  const rawCall = async (rawQuery: string, vars: Record<string, string | number>): Promise<unknown> => {
+    // Cost every read on this shared entry, before either transport branch (mutations pass through).
+    const query = withRateLimitCost(rawQuery);
     if (useGhHere) {
       const args = ["api", "graphql", "-f", `query=${query}`];
       for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
@@ -2210,7 +2219,9 @@ function snapshotMaxAgeMs(): number {
  * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
  * carrying `errors` is RETURNED (the batch reader decides what is fatal); a transport failure throws. */
 export function snapshotGraphqlPost(token: string): GraphqlPost {
-  return async (query, _ctx) => {
+  return async (rawQuery, _ctx) => {
+    // Cost every snapshot read (fingerprint/full/single) before either transport branch (issue #1345).
+    const query = withRateLimitCost(rawQuery);
     // `_ctx.site` is the call-site label for per-site quota instrumentation (issue #1345).
     if (await useGh()) {
       const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`], { site: "github.pr-snapshot" });
