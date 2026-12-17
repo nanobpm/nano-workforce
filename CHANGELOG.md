@@ -1,3 +1,9 @@
+## [0.271.0](https://github.com/nanobpm/nano-workforce/compare/v0.270.0...v0.271.0) (2026-12-17)
+
+### Features
+
+* **converge:** closer-look assessor agent for thread-less verdicts ([#1401](https://github.com/nanobpm/nano-workforce/issues/1401)) ([20419cf](https://github.com/nanobpm/nano-workforce/commit/20419cf6cc37983ec7983607162a54f876b3dd59)), closes [#1398](https://github.com/nanobpm/nano-workforce/issues/1398)
+
 ## [0.270.0](https://github.com/nanobpm/nano-workforce/compare/v0.269.0...v0.270.0) (2026-12-17)
 
 ### Features
