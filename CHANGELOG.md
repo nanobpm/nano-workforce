@@ -1,3 +1,9 @@
+## [0.260.2](https://github.com/nanobpm/nano-workforce/compare/v0.260.1...v0.260.2) (2026-12-17)
+
+### Documentation
+
+* keep internal infrastructure details out of public artefacts ([#1355](https://github.com/nanobpm/nano-workforce/issues/1355)) ([dc645da](https://github.com/nanobpm/nano-workforce/commit/dc645da2dcb64ab6ad8fec51f3451e0739f03c66)), closes [#1347](https://github.com/nanobpm/nano-workforce/issues/1347) [#1347](https://github.com/nanobpm/nano-workforce/issues/1347)
+
 ## [0.260.1](https://github.com/nanobpm/nano-workforce/compare/v0.260.0...v0.260.1) (2026-12-17)
 
 ### Performance Improvements
