@@ -613,6 +613,11 @@ export interface OverlapIo {
   mergeTreeBudgetMs?: number;
   /** Persist informational (clean-merge) overlap rows. Default: {@link recordOverlaps} on `data`. */
   recordInformational?: (rows: readonly PrOverlap[]) => Promise<void>;
+  /** Retire every AUTOMATIC (`source='overlap'`) edge between a clean pair and record its
+   * informational rows in ONE transaction under the dependency/graph locks (#1279 review): a former
+   * leader's incoming automatic edge must not keep peers waiting after a clean merge-tree result.
+   * Explicit edges are preserved. Absent → {@link OverlapIo.recordInformational} only. */
+  retirePairEdges?: (a: string, b: string, rows: readonly PrOverlap[]) => Promise<void>;
   /** The repo's overlap policy (ignored globs). Absent → the defaults. */
   policy?: (repo: string, token: string) => Promise<OverlapPolicy>;
 }
@@ -720,10 +725,23 @@ export async function detectPrOverlaps(
   const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, { ignore: policy.ignore, cleanPairs });
   const informational = planned.filter((o) => o.relation === "informational");
   if (informational.length > 0) {
-    try {
-      await (io.recordInformational ?? ((rows) => recordOverlaps(data.open(), rows)))(informational);
-    } catch (err) {
-      console.warn(`[overlap] ${self.prKey}: informational overlaps not recorded (${err})`);
+    if (io.retirePairEdges) {
+      // Per clean pair: retire its stale automatic edges atomically with recording the clean result.
+      for (const o of informational) {
+        if (o.prKey !== self.prKey) continue;
+        const rows = informational.filter((p) => overlapPairKey(p.prKey, p.other) === overlapPairKey(o.prKey, o.other));
+        try {
+          await io.retirePairEdges(o.prKey, o.other, rows);
+        } catch (err) {
+          console.warn(`[overlap] ${o.prKey}+${o.other}: clean result not recorded (${err})`);
+        }
+      }
+    } else {
+      try {
+        await (io.recordInformational ?? ((rows) => recordOverlaps(data.open(), rows)))(informational);
+      } catch (err) {
+        console.warn(`[overlap] ${self.prKey}: informational overlaps not recorded (${err})`);
+      }
     }
   }
   // Commit each edge TOGETHER with both of its overlap rows (re-checked against the live graph, one
@@ -809,6 +827,22 @@ const staleBodies = new Map<string, string>();
  * failure); cleared by the next successful refresh. */
 export function staleOverlapBodies(): ReadonlyMap<string, string> {
   return staleBodies;
+}
+
+/** Retry every PR body marked stale by {@link refreshOverlapBodies} (#1279 review). Called from the
+ * poller on every GitHub pass, INDEPENDENTLY of remaining dependency edges or the PR's wait status:
+ * a follower whose last automatic edge was released (and that left `waiting_deps`) must not keep
+ * advertising the removed wait. Returns the keys refreshed. */
+export async function retryStaleOverlapBodies(
+  data: DataLayer,
+  token: string,
+  io?: Pick<OverlapIo, "fetchBody" | "updateBody">,
+  deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
+  retry: { attempts: number; baseDelayMs: number } = OVERLAP_BODY_RETRY,
+): Promise<string[]> {
+  const keys = [...staleBodies.keys()];
+  if (keys.length === 0) return [];
+  return refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
 }
 
 /** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the

@@ -166,6 +166,7 @@ import {
   readOverlapsByPr,
   recordOverlaps,
   refreshOverlapBodies,
+  retryStaleOverlapBodies,
   reverseRetiredOverlapEdges,
   withOverlapDeadline,
   wouldCloseCycle,
@@ -898,6 +899,26 @@ export async function addOverlapDependency(
   );
 }
 
+/** Record a CLEAN merge-tree result for the pair `a`/`b` (#1279 review): in ONE transaction under
+ * both endpoints' dependency locks and the graph lock, drop every AUTOMATIC (`source='overlap'`) edge
+ * between them — in either direction — and write the pair's informational rows. A former leader's
+ * surviving incoming automatic edge would otherwise keep its peer waiting despite the clean result.
+ * Explicit edges are never touched. */
+export async function retireOverlapPairEdges(data: DataLayer, a: string, b: string, rows: readonly PrOverlap[]): Promise<void> {
+  await withRewriteLocks(
+    a,
+    () =>
+      serialTx(data.open(), async (q) => {
+        await q.exec(
+          `DELETE FROM "pr_dependencies" WHERE "source" = 'overlap' AND (("pr_key" = ? AND "depends_on_key" = ?) OR ("pr_key" = ? AND "depends_on_key" = ?))`,
+          [a, b, b, a],
+        );
+        await recordOverlaps(q, rows);
+      }),
+    [b],
+  );
+}
+
 /** Seams for {@link reconcileOverlapLeaders} (tests). */
 export interface OverlapReconcileIo {
   policy?: (repo: string) => Promise<OverlapPolicy>;
@@ -1251,7 +1272,10 @@ async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, created
       others,
       existingDeps,
       token,
-      defaultOverlapIo((prKey, depKey, rows) => addOverlapDependency(data, prKey, depKey, lane.edges, rows)),
+      {
+        ...defaultOverlapIo((prKey, depKey, rows) => addOverlapDependency(data, prKey, depKey, lane.edges, rows)),
+        retirePairEdges: (a, b, rows) => retireOverlapPairEdges(data, a, b, rows),
+      },
       lane.pairs,
     );
     if (found.length > 0) console.log(`[overlap] ${parsed.prKey}: ${found.length / 2} overlapping PR(s)`);
@@ -8398,6 +8422,9 @@ async function pollOncePass(
       console.error(`[poller] false-merge heal: ${err instanceof Error ? err.message : String(err)}`);
     }
     await pollPromotion(data, engine, token);
+    // #1279 review: a body refresh that exhausted its retries is retried here, independently of
+    // whether any dependency edge remains or the PR still waits on one.
+    await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
   }
   await pollFeatureDelivery(data, engine, { github });
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.

@@ -20,7 +20,7 @@ import {
   renderOverlapSection,
   significantFiles,
 } from "./prOverlap.ts";
-import { reconcileOverlapLeaders } from "./service.ts";
+import { reconcileOverlapLeaders, retireOverlapPairEdges } from "./service.ts";
 
 const policy = DEFAULT_OVERLAP_POLICY;
 const NOW = Date.parse("2026-12-16T05:00:00Z");
@@ -475,4 +475,34 @@ test("isAuthFailure: a git fetch auth/permission failure is recognised (fails cl
     "fatal: unable to access '...': The requested URL returned error: 403",
   ]) assertEquals(isAuthFailure(e), true, e);
   assertEquals(isAuthFailure("fatal: couldn't find remote ref refs/pull/9/head"), false);
+});
+
+test("a clean merge-tree result retires the pair's automatic edges (either direction), keeping explicit ones (#1279 review)", async () => {
+  const { data, db, edge, edges } = realDb([
+    ["o/r#1", "converging", 1],
+    ["o/r#2", "waiting_deps", 1],
+    ["o/r#3", "waiting_deps", 1],
+  ]);
+  // A former leader (#1) re-enrolls: its peer's incoming automatic edge #2 -> #1 must not survive a clean result.
+  edge("o/r#2", "o/r#1");
+  db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#1','o/r#2','t','overlap')`);
+  db.exec(`INSERT INTO pr_dependencies VALUES ('o/r#3','o/r#1','t',NULL)`);
+  const rows = [
+    { prKey: "o/r#1", other: "o/r#2", relation: "informational" as const, files: ["src/x.ts"] },
+    { prKey: "o/r#2", other: "o/r#1", relation: "informational" as const, files: ["src/x.ts"] },
+  ];
+  await retireOverlapPairEdges(data, "o/r#1", "o/r#2", rows);
+  assertEquals(edges(), ["o/r#3->o/r#1"]);
+  assertEquals((await readOverlapsByPr(data)).get("o/r#2")?.[0].relation, "informational");
+  db.close();
+});
+
+test("detectPrOverlaps routes a clean pair through retirePairEdges (once per pair), never the bare informational write", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const retired: string[] = [];
+  const info: string[] = [];
+  const io: OverlapIo = { ...detectIo(true, [], info), retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`) };
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(retired, ["o/r#2|o/r#1:2"]);
+  assertEquals(info, []);
 });

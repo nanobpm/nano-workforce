@@ -16,6 +16,7 @@ import {
   readOverlapsByPr,
   recordOverlaps,
   refreshOverlapBodies,
+  retryStaleOverlapBodies,
   staleOverlapBodies,
   renderOverlapSection,
   significantFiles,
@@ -490,4 +491,20 @@ test("refreshOverlapBodies: exhausted retries mark the PR stale; a later success
   assertEquals(await refreshOverlapBodies(data, [B.prKey], "", good, 50, { attempts: 2, baseDelayMs: 1 }), [B.prKey]);
   assertEquals(written, ["hello"]);
   assertEquals(staleOverlapBodies().has(B.prKey), false);
+});
+
+test("retryStaleOverlapBodies: the poller retries a stale body with no remaining edge (#1279 review)", async () => {
+  const { data, edges } = memData();
+  await recordOverlaps(data.open(), [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  edges.splice(0);
+  const shown = renderOverlapSection("hello", [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  const failing = { fetchBody: async () => { throw new Error("boom"); }, updateBody: async () => "x" };
+  await refreshOverlapBodies(data, [B.prKey], "", failing, 50, { attempts: 1, baseDelayMs: 1 });
+  assertEquals(staleOverlapBodies().has(B.prKey), true);
+  const written: string[] = [];
+  const good = { fetchBody: async () => shown, updateBody: async (_r: string, _n: number | string, b: string) => written.push(b) };
+  assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), [B.prKey]);
+  assertEquals(written, ["hello"]);
+  assertEquals(staleOverlapBodies().has(B.prKey), false);
+  assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), []);
 });
