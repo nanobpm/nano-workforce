@@ -1,3 +1,17 @@
+## [0.261.0](https://github.com/nanobpm/nano-workforce/compare/v0.260.2...v0.261.0) (2026-12-17)
+
+### Features
+
+* **delivery-graph:** compile-and-dispatch in one operator call ([#1286](https://github.com/nanobpm/nano-workforce/issues/1286)) ([c55d55c](https://github.com/nanobpm/nano-workforce/commit/c55d55cbe90922cd5af9c0e9fb33672ac9845eb4)), closes [#1061](https://github.com/nanobpm/nano-workforce/issues/1061)
+* **delivery-graph:** mark pre-timeout lastProbe and report default poll cadence ([#1276](https://github.com/nanobpm/nano-workforce/issues/1276)) ([0511e16](https://github.com/nanobpm/nano-workforce/commit/0511e164bb7ffcef65429e80d52ec523e60b426d)), closes [#1080](https://github.com/nanobpm/nano-workforce/issues/1080)
+
+### Bug Fixes
+
+* never merge a PR the operator put on hold (autoMerge=false, human draft) ([#1314](https://github.com/nanobpm/nano-workforce/issues/1314)) ([b0cc565](https://github.com/nanobpm/nano-workforce/commit/b0cc565897bfe7c25b9cdabd35c814254cbec0d0)), closes [#1140](https://github.com/nanobpm/nano-workforce/issues/1140)
+* **poller:** correlate head-current reviews submitted before waiting_since ([#1294](https://github.com/nanobpm/nano-workforce/issues/1294)) ([a22d872](https://github.com/nanobpm/nano-workforce/commit/a22d872b1fd3890b8d633edcb31de0ce4923d614)), closes [#799](https://github.com/nanobpm/nano-workforce/issues/799) [#920](https://github.com/nanobpm/nano-workforce/issues/920) [#920](https://github.com/nanobpm/nano-workforce/issues/920) [#920](https://github.com/nanobpm/nano-workforce/issues/920)
+* **readiness:** raise unobservable capability/epic probes instead of reporting not-ready ([#1284](https://github.com/nanobpm/nano-workforce/issues/1284)) ([43a56a3](https://github.com/nanobpm/nano-workforce/commit/43a56a30f2a3ba89f9a86c32b42a723769c51d63)), closes [#1141](https://github.com/nanobpm/nano-workforce/issues/1141) [#1141](https://github.com/nanobpm/nano-workforce/issues/1141) [#1141](https://github.com/nanobpm/nano-workforce/issues/1141)
+* serialise SQLite write transactions so record-answer never nests BEGIN ([#1313](https://github.com/nanobpm/nano-workforce/issues/1313)) ([c46d88b](https://github.com/nanobpm/nano-workforce/commit/c46d88bb635bcecb768b2eb8a6cac5e6f6d1b550)), closes [#1210](https://github.com/nanobpm/nano-workforce/issues/1210)
+
 ## [0.260.2](https://github.com/nanobpm/nano-workforce/compare/v0.260.1...v0.260.2) (2026-12-17)
 
 ### Documentation
