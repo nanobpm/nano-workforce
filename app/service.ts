@@ -137,7 +137,7 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
-import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
+import { clearPrRelease, featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
   admitPlan,
@@ -1443,7 +1443,16 @@ export async function submitPr(
 ) {
   return withPrSubmitLock(parsed.prKey, async () => {
     try {
-      return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
+      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
+      // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
+      // Best-effort: the loop is already live (a live loop is never an orphan), so a failed clear only
+      // risks hiding a LATER accidental loss of this PR — log it rather than fail a started loop.
+      try {
+        await clearPrRelease(data.open(), parsed.prKey);
+      } catch (err) {
+        console.error(`[submit] ${parsed.prKey} clear released mark: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return result;
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
@@ -8421,17 +8430,28 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
   // Issue #1221: the orphan-PR sweep — open nwf PRs no live loop owns raise ONE escalation (throttled).
   try {
     await pollOrphanPrSweep(
-      async () =>
-        (await prsTracking(data).all()).map((r) => ({
+      async () => {
+        // Issue #1379: a loop ended by a COMMITTED operator cancel is a deliberate removal.
+        const cancelled = new Set(
+          (
+            await data
+              .open()
+              .query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)
+          ).map((r) => String(r.k)),
+        );
+        return (await prsTracking(data).all()).map((r) => ({
           pr_key: String(r.pr_key),
           derived_status: String(r.derived_status ?? ""),
           repo: String(r.repo ?? ""),
-        })),
+          operator_cancelled: r.process_key != null && cancelled.has(String(r.process_key)),
+        }));
+      },
       engine,
       featureEscalationsOrphanStore(featureEscalations(data)),
       token,
       ESCALATION_SLA_TIMEOUT,
       {
+        releases: sqlPrReleaseStore(data.open()),
         readLinkedPrKeys: async () =>
           (
             await data

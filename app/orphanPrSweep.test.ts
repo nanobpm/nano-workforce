@@ -1,8 +1,10 @@
 // Issue #1221: the orphan-PR sweep surfaces open nwf PRs that no live loop owns.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import type { OpenPrSummary } from "./github.ts";
-import { classifyOrphans, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, pollOrphanPrSweep, resetOrphanSweepState } from "./orphanPrSweep.ts";
+import { classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 
 /** In-memory feature_escalations double (findOne/insert with exact-match where). */
 function memTable() {
@@ -164,4 +166,74 @@ test("#1224 review: listOpenPrs (token) pages through ALL open PRs and passes on
     if (old === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
     else process.env.NANO_PR_GITHUB_TRANSPORT = old;
   }
+});
+
+// ---- Issue #1379: deliberate removals are released, not orphaned ----
+
+function releaseDb(): { db: DatabaseSync; q: ReleaseQuerier } {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE task_completions (id INTEGER PRIMARY KEY AUTOINCREMENT, process_instance_key TEXT, actor_id TEXT NOT NULL,
+    variables_json TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+    CREATE TABLE feature_escalations (feature_key TEXT, question TEXT, job_key TEXT, created_at TEXT);`);
+  db.exec(readFileSync(new URL("../db/migrations/177_pr_releases.sql", import.meta.url), "utf8"));
+  const q: ReleaseQuerier = {
+    query: async <T extends object = object>(sql: string, params: unknown[] = []) =>
+      // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params
+      db.prepare(sql).all(...(params as any[])) as unknown as T[],
+    // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params
+    exec: async (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as any[])),
+  };
+  return { db, q };
+}
+
+test("#1379 parseLeaveAnswer: leave lines by prKey or URL, ignoring other text", () => {
+  assert.deepEqual(parseLeaveAnswer("leave: o/r#1\nLeave: https://github.com/o/r/pull/2, o/r#3\nresubmit o/r#4\nleave o/r#5"), ["o/r#1", "o/r#2", "o/r#3"]);
+});
+
+test("#1379 classifyOrphans: an operator-cancelled PR is not an orphan; a bare abandoned one still is", () => {
+  const rows = [
+    { pr_key: "o/r#1", derived_status: "abandoned", operator_cancelled: true },
+    { pr_key: "o/r#2", derived_status: "abandoned" },
+  ];
+  assert.deepEqual(classifyOrphans("o/r", [pr(1), pr(2)], rows).map((o) => o.prKey), ["o/r#2"]);
+});
+
+test("#1379 a leave answer suppresses that PR in later windows; converge clears it", async () => {
+  resetOrphanSweepState();
+  const { db, q } = releaseDb();
+  const created: { variables: Record<string, unknown> }[] = [];
+  let n = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = { createInstance: async (a: any) => (created.push(a), { processInstanceKey: `PI-${++n}` }) };
+  const rows = async () => [
+    { pr_key: "o/r#1", derived_status: "abandoned", repo: "o/r" },
+    { pr_key: "o/r#2", derived_status: "abandoned", repo: "o/r" },
+  ];
+  const ledger = memTable();
+  const store = {
+    hasFingerprint: featureEscalationsOrphanStore(ledger).hasFingerprint,
+    record: async (fp: string, pik: string, question: string) => {
+      await featureEscalationsOrphanStore(ledger).record(fp, pik, question);
+      db.prepare("INSERT INTO feature_escalations (feature_key, question, job_key, created_at) VALUES (?, ?, ?, 'now')").run(ORPHAN_SWEEP_LEDGER_KEY, pik, fp);
+    },
+  };
+  const day = 24 * 60 * 60 * 1000;
+  let t = 10 * day;
+  const deps = { listOpen: async () => [pr(1), pr(2)], now: () => t, releases: sqlPrReleaseStore(q) };
+  assert.deepEqual((await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps))?.map((o) => o.prKey), ["o/r#1", "o/r#2"]);
+  assert.match(String(created[0].variables.question), /leave: <prKey>/);
+  // The operator answers: leave o/r#1 (another tool owns it).
+  db.prepare("INSERT INTO task_completions (process_instance_key, actor_id, variables_json, created_at) VALUES ('PI-1', 'op', ?, 't')").run(
+    JSON.stringify({ answer: "leave: o/r#1" }),
+  );
+  t += 3 * day;
+  assert.deepEqual((await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps))?.map((o) => o.prKey), ["o/r#2"]);
+  t += 3 * day;
+  assert.deepEqual((await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps))?.map((o) => o.prKey), ["o/r#2"]);
+  const rel = db.prepare("SELECT released_by, reason FROM pr_releases WHERE pr_key = 'o/r#1'").get() as Record<string, unknown>;
+  assert.equal(rel.released_by, "op");
+  // `nwf converge` re-enters it: the mark clears, and re-reading the same old answer never re-releases it.
+  await clearPrRelease(q, "o/r#1");
+  t += 3 * day;
+  assert.deepEqual((await pollOrphanPrSweep(rows, engine, store, "", "PT24H", deps))?.map((o) => o.prKey), ["o/r#1", "o/r#2"]);
 });
