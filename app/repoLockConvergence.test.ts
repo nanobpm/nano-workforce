@@ -123,8 +123,9 @@ test("a feature run's own PR handoff runs under the feature's lock — no second
 
 test("merge handoff: the lock follows the PR run to its merge-loop instance, so cancelling THAT instance frees it", async () => {
   const { data, raw, engine } = world();
-  pr(raw, "o/r#50", "waiting_deps", "m1");
+  pr(raw, "o/r#50", "converging", "c1");
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_deps', process_key = 'm1' WHERE pr_key = 'o/r#50'`);
   await rebindRepoLock(data, { repo: REPO, runKey: "o/r#50", processKey: "m1" });
   assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "m1" });
   assertEquals(await releaseRepoLocksForProcess(data, engine, "m1"), 1);
@@ -170,4 +171,180 @@ test("releasePrRunLock is idempotent and ignores a malformed key", async () => {
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
   assertEquals(await releasePrRunLock(data, engine, "o/r#50"), true);
   assertEquals(await releasePrRunLock(data, engine, "o/r#50"), false);
+});
+
+// ── PR #1364 review: lock-lifecycle findings (one regression per finding) ─────────────────────────
+
+test("review #1: a merge→convergence continuation adopts the held lock — no requeue behind an exclusive waiter", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  feature(raw, "o/r#2", "running", "f2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" })).granted, false);
+  // Forward to merge (rebind), then BACK to a fresh convergence instance (pr.reconverge / handoff).
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_merge', process_key = 'm1' WHERE pr_key = 'o/r#50'`);
+  await rebindRepoLock(data, { repo: REPO, runKey: "o/r#50", processKey: "m1" });
+  raw.exec(`UPDATE pull_requests SET status = 'converging', process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  const r = await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2" });
+  assertEquals(r.granted, true, "the continuation keeps the run's hold");
+  assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
+  assertEquals(lockRow(raw, "o/r#2")?.state, "queued", "the exclusive waiter does not overtake the in-flight PR");
+});
+
+test("review #1: a continuation adopts a QUEUED row in place, keeping its FIFO position", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#2", "running", "f2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2", now: "2026-01-01T00:00:00Z" });
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1", now: "2026-01-01T00:00:01Z" });
+  raw.exec(`UPDATE pull_requests SET process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2", now: "2026-01-01T00:09:00Z" });
+  const r = raw.prepare(`SELECT state, process_key, requested_at FROM repo_locks WHERE run_key = 'o/r#50'`).get() as Record<string, unknown>;
+  assertEquals({ ...r }, { state: "queued", process_key: "c2", requested_at: "2026-01-01T00:00:01Z" });
+});
+
+test("review #2: cancelling the merge instance in the publish→rebind gap still frees the PR run's lock", async () => {
+  const { data, raw, engine, published } = world();
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  feature(raw, "o/r#2", "running", "f2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
+  // startMerge published m1 as owner, but the rebind has not run (or failed): the row is still bound to c1.
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_deps', process_key = 'm1' WHERE pr_key = 'o/r#50'`);
+  const { releaseRepoLocksConfirmed } = await import("./repoLockStore.ts");
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "m1")).confirmed, true);
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+  assertEquals(published, ["o/r#2"]);
+  // A delayed rebind can never re-attach the released lock to the terminated merge instance.
+  await rebindRepoLock(data, { repo: REPO, runKey: "o/r#50", processKey: "m1" });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+});
+
+test("review #2: cancelling a RETIRED predecessor instance does not free the lock its successor now owns", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "waiting_merge", "m1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "m1" });
+  raw.exec(`UPDATE pull_requests SET status = 'converging', process_key = 'c2' WHERE pr_key = 'o/r#50'`); // handoff
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "m1"), 0);
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held");
+});
+
+test("review #3: an exclusive feature RETAINS its hold until its PR settles (merge), then frees it", async () => {
+  const { raw, engine, published, app, data } = world();
+  feature(raw, "o/r#1", "running", "f1", "o/r#50");
+  assertEquals((await acquire(job({ featureKey: "o/r#1", repo: REPO, lockMode: "exclusive" }, "f1"), app)).lockGranted, true);
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals((await acquire(job({ prKey: "o/r#50", repo: REPO }, "c1"), app)).lockGranted, true, "covered by the parent");
+  // The feature's converge cell ends: its lock-release RETAINS the hold while the PR is in flight.
+  await release(job({ featureKey: "o/r#1", repo: REPO }, "f1"), app);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  feature(raw, "o/r#3", "running", "f3");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#3", mode: "shared", processKey: "f3" })).granted, false, "a shared run cannot proceed before the PR merges");
+  // A stale convergence instance's release while the PR is still live leaves the parent's hold.
+  await release(job({ prKey: "o/r#50", repo: REPO }, "c0"), app);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_deps', process_key = 'm1' WHERE pr_key = 'o/r#50'`);
+  await makeMarkMerged(async () => true)(job({ prKey: "o/r#50" }, "m1"), app);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "released");
+  assertEquals(published.includes("o/r#3"), true);
+});
+
+test("review #3: the PR's own terminal lock-release (converged, not merging) frees the retained parent hold", async () => {
+  const { raw, app } = world();
+  feature(raw, "o/r#1", "running", "f1", "o/r#50");
+  await acquire(job({ featureKey: "o/r#1", repo: REPO, lockMode: "exclusive" }, "f1"), app);
+  pr(raw, "o/r#50", "converging", "c1");
+  await release(job({ featureKey: "o/r#1", repo: REPO }, "f1"), app);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+  raw.exec(`UPDATE pull_requests SET status = 'converged' WHERE pr_key = 'o/r#50'`);
+  await release(job({ prKey: "o/r#50", repo: REPO }, "c1"), app);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "released");
+});
+
+test("review #3: a feature whose PR already settled releases normally; abandon and cancel free a retained hold", async () => {
+  const { raw, app, data, engine } = world();
+  feature(raw, "o/r#1", "running", "f1", "o/r#50");
+  await acquire(job({ featureKey: "o/r#1", repo: REPO, lockMode: "exclusive" }, "f1"), app);
+  pr(raw, "o/r#50", "merged", "m1");
+  await release(job({ featureKey: "o/r#1", repo: REPO }, "f1"), app);
+  assertEquals(lockRow(raw, "o/r#1")?.state, "released");
+
+  feature(raw, "o/r#3", "running", "f3", "o/r#60");
+  await acquire(job({ featureKey: "o/r#3", repo: REPO, lockMode: "exclusive" }, "f3"), app);
+  pr(raw, "o/r#60", "converging", "c6");
+  await release(job({ featureKey: "o/r#3", repo: REPO }, "f3"), app);
+  assertEquals(lockRow(raw, "o/r#3")?.state, "held");
+  await abandonClosedPr(app.data, "o/r#60", "closed");
+  assertEquals(lockRow(raw, "o/r#3")?.state, "released");
+
+  feature(raw, "o/r#4", "running", "f4", "o/r#70");
+  await acquire(job({ featureKey: "o/r#4", repo: REPO, lockMode: "exclusive" }, "f4"), app);
+  pr(raw, "o/r#70", "converging", "c7");
+  await release(job({ featureKey: "o/r#4", repo: REPO }, "f4"), app);
+  const { releaseRepoLocksConfirmed } = await import("./repoLockStore.ts");
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "c7")).confirmed, true, "cancelling the PR run frees its parent's cover");
+  assertEquals(lockRow(raw, "o/r#4")?.state, "released");
+});
+
+test("review #4: a cancelled PR instance's delayed acquire creates no lock row", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "abandoned", "c1");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" })).granted, false);
+  assertEquals(lockRow(raw, "o/r#50"), undefined);
+});
+
+test("review #4: a superseded PR instance's delayed acquire neither overwrites nor requeues its successor's hold", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "converging", "c2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2" });
+  feature(raw, "o/r#2", "running", "f2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" })).granted, false);
+  assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
+  assertEquals(lockRow(raw, "o/r#2")?.state, "queued");
+});
+
+test("review #4: a released PR row is not revived by a stale instance after the PR settled", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
+  await releasePrRunLock(data, engine, "o/r#50");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+});
+
+test("review #5: pr.reconverge's already-merged branch frees the PR run's lock", async () => {
+  const { raw, app, published } = world();
+  pr(raw, "o/r#50", "waiting_merge", "m1");
+  await acquire(job({ prKey: "o/r#50", repo: REPO }, "m1"), app);
+  feature(raw, "o/r#2", "running", "f2");
+  await acquire(job({ featureKey: "o/r#2", repo: REPO, lockMode: "exclusive" }, "f2"), app);
+  const { makeHandler: makeReconverge } = await import("../workers/reconverge/worker.ts");
+  const submit = (async () => {
+    throw new Error("must not reconverge a merged PR");
+  }) as never;
+  app.data.source = () => ({ on: () => {}, off: () => {}, emit: () => {} });
+  await makeReconverge(submit, (async () => null) as never, async () => "merged")(job({ prKey: "o/r#50" }, "m1"), app);
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+  assertEquals(published.includes("o/r#2"), true);
+});
+
+test("review #5: the liveness-check merged branch frees the PR run's lock", async () => {
+  const { raw, app } = world();
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquire(job({ prKey: "o/r#50", repo: REPO }, "c1"), app);
+  const { makeHandler: makeLiveness } = await import("../workers/liveness-check/worker.ts");
+  await makeLiveness({ readPrState: async () => ({ merged: true, state: "closed" }) as never })(job({ prKey: "o/r#50", repo: REPO, prNumber: 50 }, "c1"), app);
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+});
+
+test("review #5: retireTerminalReviewWait's merged branch frees the PR run's lock (the shared terminal helper)", async () => {
+  const { raw, app, data, engine } = world();
+  pr(raw, "o/r#50", "waiting_review", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  const { releasePrRunLockBestEffort } = await import("./service.ts");
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
+  await releasePrRunLockBestEffort(app.data, engine, "o/r#50", "test");
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
 });

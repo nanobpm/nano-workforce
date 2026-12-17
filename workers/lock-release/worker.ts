@@ -14,8 +14,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
     throw new Error("lock.release: featureKey (or prKey) and repo are required — the lock-release dataEnvelope has regressed");
   }
   const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
-  const { released, granted } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey });
-  app.log.info("lock.release", { runKey, repo, released, granted });
+  // A feature run whose PR run is still in flight RETAINS its hold until the PR settles (issue #1316
+  // review) — the PR's terminal release frees it — so an exclusive feature's PR keeps its protection.
+  const retainWhileChildPrLive = !!job.variables.featureKey;
+  const { released, granted, retained } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey, retainWhileChildPrLive });
+  app.log.info("lock.release", { runKey, repo, released, granted, retained: retained === true });
   return {};
 };
 

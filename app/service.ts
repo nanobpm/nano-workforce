@@ -163,7 +163,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { rebindRepoLock, releasePrRunLock } from "./repoLockStore.ts";
+import { rebindRepoLock, releasePrRunLock, wakeLockWaiter } from "./repoLockStore.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
   clampNudgeMinutes,
@@ -1684,6 +1684,10 @@ async function submitPrCritical(
       // #704/#497); publish its `process_key` now that the instance exists.
       await table.update(parsed.prKey, { process_key: processKey });
     }
+    // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
+    // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead
+    // of on its re-check timer. Purely a wake-up (the acquire re-runs the fence); a lost publish only delays.
+    if (processKey != null) await wakeLockWaiter(engine, parsed.prKey);
     // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
     // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
     retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
@@ -2713,6 +2717,9 @@ export async function retireTerminalReviewWait(
   if (liveness === "merged") {
     const ts = now();
     await prs(data).update(pr.pr_key, { status: "merged", merged_at: ts, updated_at: ts });
+    // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
+    // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
+    await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");
     // Reuse the merged-completion side effect `pr.mark-merged`/`pr.finalize` run: an externally
     // merged PR may be its plan's last to settle, so its automatic retrospective must still start.
     // `maybeStartRetro` is best-effort and never throws.
@@ -2858,10 +2865,18 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
   // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
   // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
   // reconciler releases a lock whose run has ended.
+  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr");
+}
+
+/** The ONE out-of-band terminal lock release for a PR run (issue #1316): every terminal path that
+ *  does not run a BPMN `lock-release` (abandon, out-of-band merge, a retired/cancelled loop) frees the
+ *  run's repo lock — plus any parent hold retained for it — through here. Best-effort AFTER the terminal
+ *  row write has settled: a failed release must not un-settle it. */
+export async function releasePrRunLockBestEffort(data: DataLayer, engine: EngineClient | null, prKey: string, site: string): Promise<void> {
   try {
-    await releasePrRunLock(data, null, prKey);
+    await releasePrRunLock(data, engine, prKey);
   } catch (err) {
-    console.warn(`[abandonClosedPr] ${prKey} repo-lock release failed:`, err);
+    console.warn(`[${site}] ${prKey} repo-lock release failed:`, err);
   }
 }
 

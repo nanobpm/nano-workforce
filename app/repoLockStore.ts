@@ -143,23 +143,62 @@ async function regrant(data: DataLayer, engine: EngineClient | null, repo: strin
   return grants;
 }
 
-/** Whether `processKey` is still the live incarnation of feature run `runKey`. A run with no
- *  feature row is not fenced; a terminal run, one re-seeded to a different instance, or one whose
- *  key is not published yet (cleared mid-redispatch) is not live — an exact match is required, so a
- *  cancelled instance's delayed acquire can never bind the lock while the key is momentarily NULL.
- *  The new incarnation retries through its re-check timer once its key is published. */
-async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
-  const fv = trackingTargetFor("feature_runs");
+/** Whether `processKey` is still the live incarnation of run `runKey` — a feature run (its
+ *  `feature_runs` row) or a PR run (its `pull_requests` row, issue #1316). A run with neither row is
+ *  not fenced; a terminal run, one re-seeded/handed to a different instance, or one whose key is not
+ *  published yet (cleared mid-redispatch) is not live — an exact match is required, so a cancelled or
+ *  superseded instance's delayed acquire can never create, requeue, or bind the lock. The new
+ *  incarnation retries through its re-check timer (or the wake published once its key is bound). */
+async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<{ live: boolean; prRun: boolean }> {
+  for (const table of ["feature_runs", "pull_requests"] as const) {
+    const v = trackingTargetFor(table);
+    const keyCol = table === "feature_runs" ? "feature_key" : "pr_key";
+    const rows = await data
+      .open()
+      .query<{ process_key: string | null; derived_status: string }>(
+        `SELECT "process_key", "${v.statusColumn}" AS "derived_status" FROM "${v.view}" WHERE "${keyCol}" = ?`,
+        [runKey],
+      );
+    const row = rows[0];
+    if (!row) continue;
+    const prRun = table === "pull_requests";
+    if (!new Set(activeStatusesFor(table)).has(row.derived_status)) return { live: false, prRun };
+    return { live: row.process_key != null && String(row.process_key) === processKey, prRun };
+  }
+  return { live: true, prRun: false };
+}
+
+/** Whether PR run `prKey` is still in flight (its tracked status is active). */
+async function isPrRunLive(data: DataLayer, prKey: string): Promise<boolean> {
+  const pv = trackingTargetFor("pull_requests");
   const rows = await data
     .open()
-    .query<{ process_key: string | null; derived_status: string }>(
-      `SELECT "process_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "feature_key" = ?`,
-      [runKey],
-    );
+    .query<{ derived_status: string }>(`SELECT "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" = ?`, [prKey]);
   const row = rows[0];
-  if (!row) return true;
-  if (!new Set(activeStatusesFor("feature_runs")).has(row.derived_status)) return false;
-  return row.process_key === processKey;
+  return !!row && new Set(activeStatusesFor("pull_requests")).has(row.derived_status);
+}
+
+/** The PR run a feature run handed its work to (`feature_runs.pr_key`), if any. */
+async function childPrOf(data: DataLayer, featureKey: string): Promise<string | null> {
+  const rows = await data.open().query<{ pr_key: string | null }>(`SELECT "pr_key" FROM "feature_runs" WHERE "feature_key" = ?`, [featureKey]);
+  const k = rows[0]?.pr_key;
+  return typeof k === "string" && k !== "" ? k : null;
+}
+
+/** Release the live locks of the feature runs that RETAIN their hold for PR run `prKey` (issue #1316
+ *  review: the parent keeps its hold — and its mode — until its PR settles). Caller holds the repo
+ *  mutex. `force` releases even while the PR still reads active (the cancel door, which has just
+ *  terminated the PR's owning instance); otherwise only a settled (non-active) PR frees its parents, so a
+ *  stale/superseded PR instance's release can never strip a live successor's cover. */
+async function releaseRetainingParents(data: DataLayer, repo: string, prKey: string, force: boolean): Promise<number> {
+  if (!parsePr(prKey)) return 0;
+  if (!force && (await isPrRunLive(data, prKey))) return 0;
+  const res = await data.open().exec(
+    `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "state" IN ('held','queued') AND "run_key" != ?
+       AND "run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?)`,
+    [repo, prKey, prKey],
+  );
+  return res.changed;
 }
 
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
@@ -202,9 +241,12 @@ export async function acquireRepoLock(
     // Cancellation/supersession fence, UNDER the repo mutex: a cancel records the terminal state
     // before it releases (operations/cancelInstance.ts), so an acquire that was waiting on the mutex
     // sees the terminated (or replaced) incarnation here and creates/requeues nothing for it.
-    if (pk && !(await isLiveIncarnation(data, input.runKey, pk))) {
+    const incarnation = pk ? await isLiveIncarnation(data, input.runKey, pk) : { live: true, prRun: false };
+    if (!incarnation.live) {
       return { granted: false, mode: input.mode };
     }
+    // Only a run with a `pull_requests` row is a PR run (feature keys share the `owner/repo#N` shape).
+    const isPrRun = incarnation.prRun;
     await db.exec(
       `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'queued',?,NULL,?)
        ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'queued',
@@ -214,9 +256,22 @@ export async function acquireRepoLock(
           -- process must not revive it (e.g. while that run waits on an operator after lock-release-blocked).
           -- Only an unbound (pre-173) row, an unfenced acquire, or a NEW incarnation (below) may requeue it.
           OR ("repo_locks"."state" = '${RELEASED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL))
-          OR (excluded."process_key" IS NOT NULL AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key")`,
-      [input.repo, input.runKey, input.mode, ts, pk],
+          OR (excluded."process_key" IS NOT NULL AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key"
+              AND NOT (? AND "repo_locks"."state" IN ('held','queued')))`,
+      [input.repo, input.runKey, input.mode, ts, pk, isPrRun ? 1 : 0],
     );
+    // A PR run's live hold FOLLOWS the run across its instances (issue #1316 review): the
+    // merge→convergence continuations (`pr.reconverge`, `handoffWaitingMergeToConvergence`) start a new
+    // convergence instance for the SAME run. The fence above proved this instance is the PR's current
+    // owner, so it adopts the held/queued row in place — keeping its state and FIFO position — instead
+    // of requeueing behind (and being overtaken by) an exclusive waiter.
+    if (pk && isPrRun) {
+      await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+        pk,
+        input.repo,
+        input.runKey,
+      ]);
+    }
     // A pre-173 row (no owner yet) is adopted by its first fenced acquire.
     if (pk) {
       await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "process_key" IS NULL`, [
@@ -239,15 +294,25 @@ export async function acquireRepoLock(
   });
 }
 
-/** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted. */
+/** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted.
+ *
+ *  `retainWhileChildPrLive` (the feature run's own `lock-release`, issue #1316 review): a feature run
+ *  whose PR run is still in flight RETAINS its hold — and its mode — until that PR settles, so an
+ *  exclusive feature's PR never loses exclusive protection. The PR's terminal release (below) frees it.
+ *  Releasing a PR run (`runKey` a PR key) also frees any parent hold retained for it once the PR has
+ *  settled. */
 export async function releaseRepoLock(
   data: DataLayer,
   engine: EngineClient | null,
-  input: { repo: string; runKey: string; processKey?: string | null; now?: string },
-): Promise<{ released: boolean; granted: string[] }> {
+  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean },
+): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
   return withKeyLock(lockKey(input.repo), async () => {
+    if (input.retainWhileChildPrLive) {
+      const child = await childPrOf(data, input.runKey);
+      if (child && child !== input.runKey && (await isPrRunLive(data, child))) return { released: false, granted: [], retained: true };
+    }
     // Incarnation fence: a release that names its process only clears a row it owns (or an unbound
     // one), so a superseded instance's late release never frees its replacement's lock.
     const pk = input.processKey ?? null;
@@ -256,8 +321,9 @@ export async function releaseRepoLock(
       `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
       [input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
+    const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);
     const granted = await regrant(data, engine, input.repo, ts);
-    return { released: res.changed > 0, granted };
+    return { released: res.changed + parents > 0, granted };
   });
 }
 
@@ -267,41 +333,63 @@ export async function releaseRepoLock(
  */
 export async function releaseRepoLocksForProcess(data: DataLayer, engine: EngineClient | null, processKey: string): Promise<number> {
   const db = data.open();
-  const owners = [
-    ...(await db.query<{ k: string }>(`SELECT "feature_key" AS k FROM "feature_runs" WHERE "process_key" = ?`, [processKey])),
-    ...(await db.query<{ k: string }>(`SELECT "pr_key" AS k FROM "pull_requests" WHERE "process_key" = ?`, [processKey])),
-  ].map((r) => r.k);
+  const featureOwners = (await db.query<{ k: string }>(`SELECT "feature_key" AS k FROM "feature_runs" WHERE "process_key" = ?`, [processKey])).map((r) => r.k);
+  const prOwners = (await db.query<{ k: string; repo: string }>(`SELECT "pr_key" AS k, "repo" FROM "pull_requests" WHERE "process_key" = ?`, [processKey])).map((r) => r);
   let released = 0;
   // A bound lock is found directly by its owning incarnation, so a redispatch that cleared/replaced
   // the run's `process_key` before this cancel ran can never strand the cancelled process's lock.
-  const bound = await db.query<{ repo: string; run_key: string }>(
-    `SELECT "repo", "run_key" FROM "repo_locks" WHERE "process_key" = ? AND "state" != '${RELEASED}'`,
+  // EXCEPT a PR run's lock, which follows the RUN across its instances (issue #1316 review): a row still
+  // bound to a predecessor instance whose PR is now owned by a DIFFERENT instance belongs to that
+  // successor — cancelling the retired predecessor must not free it.
+  const bound = await db.query<{ repo: string; run_key: string; owner: string | null; is_pr: number }>(
+    `SELECT l."repo", l."run_key", p."process_key" AS owner, (p."pr_key" IS NOT NULL) AS is_pr FROM "repo_locks" l
+       LEFT JOIN "pull_requests" p ON p."pr_key" = l."run_key"
+      WHERE l."process_key" = ? AND l."state" != '${RELEASED}'`,
     [processKey],
   );
-  for (const { repo, run_key } of bound) {
+  for (const { repo, run_key, owner, is_pr } of bound) {
+    if (Number(is_pr) === 1 && owner != null && String(owner) !== processKey) continue;
     if ((await releaseRepoLock(data, engine, { repo, runKey: run_key, processKey })).released) released++;
   }
-  // The aggregate owner lookup now only covers unbound (legacy/admitted) rows.
-  for (const runKey of owners) {
+  // The aggregate owner lookup covers unbound (legacy/admitted) rows of a feature run.
+  for (const runKey of featureOwners) {
     const held = await db.query<{ repo: string }>(`SELECT "repo" FROM "repo_locks" WHERE "run_key" = ? AND "state" != '${RELEASED}' AND "process_key" IS NULL`, [runKey]);
     for (const { repo } of held) {
       if ((await releaseRepoLock(data, engine, { repo, runKey, processKey })).released) released++;
     }
   }
+  // The instance that OWNS a PR run owns that run's lock whatever instance the row is still bound to
+  // (issue #1316 review): `startMerge` publishes the merge instance as owner BEFORE rebinding, so a
+  // cancel in that gap (or after a failed rebind) must still find the row. Plus any parent hold a
+  // feature run retains for this PR — the PR run is being terminated, so its cover goes too.
+  for (const { k: prKey, repo } of prOwners) {
+    const r = normaliseRepo(repo);
+    const n = await withKeyLock(lockKey(r), async () => {
+      const own = await db.exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'`, [r, prKey]);
+      const parents = await releaseRetainingParents(data, r, prKey, true);
+      await regrant(data, engine, r, new Date().toISOString());
+      return own.changed + parents;
+    });
+    released += n;
+  }
   return released;
 }
 
 /**
- * The locks still live (not released) for the run behind `processKey`: rows bound to the incarnation,
- * plus unbound (legacy/admitted) rows of its owning feature/PR run. The cancel door reads this AFTER
+ * The locks still live (not released) for the run behind `processKey`: rows bound to the incarnation
+ * (bar a PR row that followed its run to a successor instance), unbound rows of its owning feature run,
+ * every row of a PR run it owns, and parent holds retained for that PR. The cancel door reads this AFTER
  * releasing so it reports success only once the release is confirmed (PR #1330 review).
  */
 export async function liveRepoLocksForProcess(data: DataLayer, processKey: string): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM "repo_locks" WHERE "state" != '${RELEASED}' AND ("process_key" = ? OR ("process_key" IS NULL AND "run_key" IN (
-       SELECT "feature_key" FROM "feature_runs" WHERE "process_key" = ? UNION SELECT "pr_key" FROM "pull_requests" WHERE "process_key" = ?)))`,
-    [processKey, processKey, processKey],
+    `SELECT COUNT(*) AS n FROM "repo_locks" l WHERE l."state" != '${RELEASED}' AND (
+        (l."process_key" = ? AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = l."run_key" AND p."process_key" IS NOT NULL AND p."process_key" != ?))
+     OR (l."process_key" IS NULL AND l."run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "process_key" = ?))
+     OR l."run_key" IN (SELECT "pr_key" FROM "pull_requests" WHERE "process_key" = ?)
+     OR l."run_key" IN (SELECT f."feature_key" FROM "feature_runs" f JOIN "pull_requests" p ON p."pr_key" = f."pr_key" WHERE p."process_key" = ?))`,
+    [processKey, processKey, processKey, processKey, processKey],
   );
   return Number(rows[0]?.n ?? 0);
 }

@@ -18,7 +18,7 @@ import { classifyPrLiveness, fetchPrHead, fetchPrState } from "../../app/github.
 import { recordMergedOnce } from "../../app/mergeAudit.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
-import { abandonClosedPr, PERSISTED_MAX_ROUNDS, submitPr } from "../../app/service.ts";
+import { abandonClosedPr, PERSISTED_MAX_ROUNDS, releasePrRunLockBestEffort, submitPr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`ReconvergeIn` in merge-loop.bpmn) — ADR 0040.
@@ -102,6 +102,9 @@ export function makeHandler(
       // The merged-completion side effect `pr.mark-merged` runs: an externally merged PR may be its
       // plan's last to settle, so its automatic retrospective must still start. Best-effort, never throws.
       await maybeStartRetro(app.data, app.engine, prKey);
+      // The merge loop ends at `MergeReconverged` without `pr.mark-merged`: free the PR run's repo lock
+      // here (issue #1316 review), or an exclusive waiter blocks behind a landed PR forever.
+      await releasePrRunLockBestEffort(app.data, app.engine, prKey, "reconverge");
       return {};
     }
     // A PR verified CLOSED without merging (it closed between the merge worker's findings and this
