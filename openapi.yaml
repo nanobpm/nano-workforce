@@ -7720,7 +7720,7 @@ paths:
                                 type: string
                                 enum:
                                   - none
-                                description: "Opt-out completion policy (#553): `none` leaves the PR for a human. Exclusive with `converge`/`merge`. A PR-producing agent node must declare `converge`, `converge`+`merge`, `land: none`, or feed a converge connector."
+                                description: 'Opt-out completion policy (#553): `none` leaves the PR for a human. Exclusive with `converge`/`merge`. A PR-producing agent node must declare `converge`, `converge`+`merge`, `land: none`, or feed a converge connector.'
                               timeout:
                                 type: string
                                 pattern: ^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$
