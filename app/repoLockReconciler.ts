@@ -23,6 +23,7 @@ import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { resolveTrackedInstance } from "./instanceTracking.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
+import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import { type LockEntry, type LockMode, type LockState, planGrants } from "./repoLock.ts";
 import { isLockFenced, isRepoLockFenced, lockFenceSeq, repoFencedSince, repoLockKey, tryRepoAdmission } from "./repoLockRows.ts";
@@ -204,12 +205,24 @@ export function featureRunLiveness(
  *  active OR while its external landing-queue entry is still outstanding per the `merges` ledger
  *  ({@link hasOutstandingQueueEntry}) — a cancelled/escalated PR can derive a terminal status while it
  *  still sits in the merge queue and can land, so its exclusive hold must survive until withdrawal. */
-export function prLockLiveness(pr: Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">>, queued: boolean): RunLiveness {
+export function prLockLiveness(
+  pr: Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">> & { [OWNER_TERMINATED_COLUMN]?: unknown },
+  queued: boolean,
+): RunLiveness {
   if (PR_ACTIVE_STATUSES.includes(pr.derived_status) || queued) return "live";
   // A reopened PR whose landing audit could not be retracted (unreadable GitHub state at reopen) derives
   // `merged` from the stale `merges` row while its base row is a fresh, active loop: the current
   // incarnation is unresolved, so it keeps its lock until the poller repairs the landing evidence.
-  if (pr.derived_status === "merged" && pr.status != null && PR_ACTIVE_STATUSES.includes(String(pr.status))) return "live";
+  // A TERMINATED owner is no fresh loop: a PR that landed and whose loop was cancelled before
+  // `pr.mark-merged` also keeps an active base status (`merging`), and with no queue entry outstanding
+  // its hold would otherwise never be released, blocking every exclusive waiter on the repo.
+  if (
+    pr.derived_status === "merged" &&
+    !pr[OWNER_TERMINATED_COLUMN] &&
+    pr.status != null &&
+    PR_ACTIVE_STATUSES.includes(String(pr.status))
+  )
+    return "live";
   return "ended";
 }
 

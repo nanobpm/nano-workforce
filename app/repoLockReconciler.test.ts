@@ -969,3 +969,11 @@ test("prLockLiveness: a reopened PR whose stale landing audit still derives `mer
   assert.equal(prLockLiveness({ derived_status: "merged", status: "merged" }, false), "ended");
   assert.equal(prLockLiveness({ derived_status: "merged" }, false), "ended");
 });
+
+test("prLockLiveness: a landed PR whose loop was terminated before mark-merged releases its lock", () => {
+  // Base status stays `merging` (mark-merged never ran), the audit derives `merged`, owner terminated.
+  assert.equal(prLockLiveness({ derived_status: "merged", status: "merging", owner_terminated: 1 }, false), "ended");
+  // An outstanding merge-queue entry still keeps it live: it can land again.
+  assert.equal(prLockLiveness({ derived_status: "merged", status: "merging", owner_terminated: 1 }, true), "live");
+});
+
