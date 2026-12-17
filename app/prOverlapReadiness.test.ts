@@ -1,0 +1,150 @@
+// Issue #1397: overlap ordering is SOFT — readiness decides which overlapping PR lands first, on every
+// poll. Real SQLite (same harness shape as prOverlapProvenance.test.ts).
+import { readFileSync } from "node:fs";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { DataLayer } from "@nanobpm/urban";
+import { assertEquals } from "#test-assert";
+import { isMergeReady, overlapHold, overlapHoldReason } from "./prOverlap.ts";
+import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverlapOrdering, unionDependencies } from "./service.ts";
+
+const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
+const noRefresh = { refreshBodies: async () => {} };
+
+function realDb(statuses: Record<string, string>) {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE IF NOT EXISTS pr_dependencies (
+    pr_key TEXT NOT NULL, depends_on_key TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY (pr_key, depends_on_key))`);
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  for (const [k, s] of Object.entries(statuses)) db.prepare(`INSERT INTO pull_requests VALUES (?, ?)`).run(k, s);
+  const q = {
+    async exec(sql: string, params: unknown[] = []) {
+      db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
+    async query(sql: string, params: unknown[] = []) {
+      return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));
+    },
+  };
+  const data = {
+    open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }),
+    table: (name: string) => ({
+      all: () => q.query(`SELECT * FROM "${name}"`),
+      find: (where: Record<string, unknown>) => {
+        const cols = Object.keys(where);
+        const sql = `SELECT * FROM "${name}"${cols.length ? ` WHERE ${cols.map((c) => `"${c}" = ?`).join(" AND ")}` : ""}`;
+        return q.query(sql, Object.values(where));
+      },
+      get: async (key: string) => (await q.query(`SELECT * FROM "${name}" WHERE "pr_key" = ?`, [key]))[0],
+    }),
+  } as unknown as DataLayer;
+  const edges = () =>
+    (db.prepare(`SELECT pr_key, depends_on_key, source FROM pr_dependencies ORDER BY pr_key`).all() as {
+      pr_key: string;
+      depends_on_key: string;
+      source: string | null;
+    }[]).map((e) => `${e.pr_key}->${e.depends_on_key}${e.source === "overlap" ? "" : " (hard)"}`);
+  const relation = (pr: string, other: string) =>
+    (db.prepare(`SELECT relation FROM pr_overlaps WHERE pr_key = ? AND other_key = ?`).get(pr, other) as { relation: string } | undefined)
+      ?.relation;
+  return { data, db, edges, relation };
+}
+
+const rows = (follower: string, leader: string) => [
+  { prKey: follower, other: leader, relation: "waits-on" as const, files: ["a.ts"] },
+  { prKey: leader, other: follower, relation: "leads" as const, files: ["a.ts"] },
+];
+
+test("readiness predicate: merge-stage statuses are ready, converging/escalated/converged are not", () => {
+  for (const s of ["waiting_deps", "waiting_lane", "waiting_merge", "queued", "merging"]) assertEquals(isMergeReady(s), true, s);
+  for (const s of ["converging", "waiting_review", "escalated", "converged", "merged", "abandoned", null]) assertEquals(isMergeReady(s), false, String(s));
+  assertEquals(overlapHold("waiting_deps", "queued"), "leader-ready");
+  assertEquals(overlapHold("converging", "escalated"), "follower-not-ready");
+  assertEquals(overlapHold("waiting_deps", "converging"), "swap");
+  assertEquals(overlapHoldReason("leader-ready"), "leader ready");
+  assertEquals(overlapHoldReason("follower-not-ready"), "follower not ready");
+});
+
+test("a green follower behind a red (not ready) leader is released: the edge swaps so the follower lands first", async () => {
+  const { data, db, edges, relation } = realDb({ "o/r#1": "converging", "o/r#2": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  const changed = await reevaluateOverlapOrdering(data, "", noRefresh);
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2"]);
+  assertEquals(relation("o/r#2", "o/r#1"), "leads");
+  assertEquals(relation("o/r#1", "o/r#2"), "waits-on");
+  // Stable: the new order holds (the new leader is ready) — no ping-pong on the next poll.
+  assertEquals(await reevaluateOverlapOrdering(data, "", noRefresh), []);
+  db.close();
+});
+
+test("a READY leader keeps holding its follower (the overlap order is honoured)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "queued", "o/r#2": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  assertEquals(await reevaluateOverlapOrdering(data, "", noRefresh), []);
+  assertEquals(edges(), ["o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("a not-ready follower stays behind a not-ready leader (nothing to land yet)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "escalated", "o/r#2": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  assertEquals(await reevaluateOverlapOrdering(data, "", noRefresh), []);
+  assertEquals(edges(), ["o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("a declared (hard) dependency is never swapped, even behind a not-ready prerequisite", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "converging", "o/r#2": "waiting_deps" });
+  await unionDependencies(data, "o/r#2", ["o/r#1"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noRefresh), []);
+  assertEquals(edges(), ["o/r#2->o/r#1 (hard)"]);
+  db.close();
+});
+
+test("a swap that would close a cycle drops the overlap edge instead", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "converging", "o/r#2": "waiting_deps", "o/r#3": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#2", ["o/r#3"], "", noBodies);
+  await unionDependencies(data, "o/r#3", ["o/r#1"], "", noBodies);
+  // Reversing to #1 -> #2 would close #1 -> #2 -> #3 -> #1: drop it instead.
+  const changed = await reevaluateOverlapOrdering(data, "", noRefresh);
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "dropped" }]);
+  assertEquals(edges(), ["o/r#2->o/r#3 (hard)", "o/r#3->o/r#1 (hard)"]);
+  db.close();
+});
+
+test("a resubmitted leader does not re-create an edge that blocks a ready follower", async () => {
+  // #1 led #2; the operator (or a swap) left #2 ready at waiting_deps. #1 resubmits (converging) and
+  // its overlap pass re-derives the pair: the ready #2 must lead — the stale #2 -> #1 edge is replaced,
+  // never flipped back by it.
+  const { data, db, edges, relation } = realDb({ "o/r#1": "converging", "o/r#2": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  const added = await addOverlapDependency(data, "o/r#1", "o/r#2", [], rows("o/r#1", "o/r#2"));
+  assertEquals(added, true);
+  assertEquals(edges(), ["o/r#1->o/r#2"]);
+  assertEquals(relation("o/r#2", "o/r#1"), "leads");
+  db.close();
+});
+
+test("the dependency-wait timeout never fires an escalation for an overlap-only edge", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "queued", "o/r#2": "waiting_deps" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  const verdict = await releaseOverlapEdgesOnDepsTimeout(data, "o/r#2", "", { isMerged: async () => false, ...noRefresh });
+  assertEquals(verdict, "rewait");
+  assertEquals(edges(), []);
+  db.close();
+});
+
+test("the dependency-wait timeout still escalates a pending HARD dependency (overlap edges are released)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "queued", "o/r#2": "waiting_deps", "o/r#3": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#2", ["o/r#3"], "", noBodies);
+  const verdict = await releaseOverlapEdgesOnDepsTimeout(data, "o/r#2", "", { isMerged: async () => false, ...noRefresh });
+  assertEquals(verdict, "escalate");
+  assertEquals(edges(), ["o/r#2->o/r#3 (hard)"]);
+  db.close();
+});

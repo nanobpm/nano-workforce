@@ -63,6 +63,7 @@ const ALL_JOB_TYPES = [
   "pr.persist-escalation",
   "pr.answer-escalation",
   "pr.record-dependency",
+  "pr.deps-timeout",
   "pr.request-review",
   "pr.reconverge",
 ] as const;
@@ -71,6 +72,7 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.arm-merge": {},
   "pr.mark-merged": {},
   "pr.record-dependency": {},
+  "pr.deps-timeout": { depsTimeoutVerdict: "escalate" },
   "pr.answer-escalation": {},
   "pr.persist-escalation": { escalated: true },
   "pr.landed-probe": { landedVerdict: "waiting" },
@@ -1713,6 +1715,20 @@ test("wait-deps races a timer: a dependency that never merges escalates instead 
     .hasNoIncident()
     .hasCompletedElements("merge-esc-deps")
     .hasActiveElement("wait-merge-answer");
+});
+
+test("a dependency-wait timeout held only by overlap ordering re-waits instead of escalating (#1397)", async () => {
+  const engine = await boot({ vars: { depsWaitTimeout: "PT1H" }, responses: { "pr.deps-timeout": { depsTimeoutVerdict: "rewait" } } });
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasNoIncident()
+    .hasCompletedElements("deps-timeout-recheck")
+    .hasActiveElement("gw-deps-wait");
+  assertEquals((await engine.searchUserTasks({})).length, 0, "an overlap-only wait never escalates");
+  // The released wait then clears normally.
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("arm-merge");
 });
 
 test("a land-time deps-pending result re-parks at the bounded dependency wait (#1134)", async () => {

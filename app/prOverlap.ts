@@ -79,6 +79,43 @@ export function overlapLeader(a: OverlapCandidate, b: OverlapCandidate): Overlap
   return a.prKey < b.prKey ? a : b;
 }
 
+/** Statuses at which a PR is MERGE-READY now (issue #1397): it converged (green, review-gated, not
+ * draft) and is in the merge stage — waiting on its dependencies, its lane, the merge, or already in
+ * the landing queue. A PR still converging, escalated, or merely `converged` is not ready. */
+const MERGE_READY = new Set(["waiting_deps", "waiting_lane", "waiting_merge", "queued", "merging"]);
+
+/** Whether a PR at `status` is ready to land now (issue #1397). The ONE readiness predicate the
+ * overlap re-evaluation, the enrollment planner and `/status` share. */
+export function isMergeReady(status: string | null | undefined): boolean {
+  return MERGE_READY.has(String(status ?? ""));
+}
+
+/** Why an overlap edge `follower -> leader` currently holds (or should not), from the two PRs'
+ * statuses (issue #1397). Overlap ordering is SOFT: readiness decides it on every poll.
+ *  • `leader-ready`        — the leader can land now, so the follower waits behind it;
+ *  • `follower-not-ready`  — neither can land yet; the order is moot until the follower is ready;
+ *  • `swap`                — the follower is ready and the leader is not: the edge must be reversed
+ *                            (the ready PR lands first, the other rebases on it). */
+export type OverlapHold = "leader-ready" | "follower-not-ready" | "swap";
+
+export function overlapHold(followerStatus: string | null | undefined, leaderStatus: string | null | undefined): OverlapHold {
+  if (isMergeReady(leaderStatus)) return "leader-ready";
+  if (!isMergeReady(followerStatus)) return "follower-not-ready";
+  return "swap";
+}
+
+/** Human-readable reason for an overlap edge's current hold, for `/status` (`nwf status`). */
+export function overlapHoldReason(hold: OverlapHold): string {
+  switch (hold) {
+    case "leader-ready":
+      return "leader ready";
+    case "follower-not-ready":
+      return "follower not ready";
+    default:
+      return "leader not ready (follower ready: order swaps on the next poll)";
+  }
+}
+
 /** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
  * waits on this PR. */
 export interface PrOverlap {
@@ -170,7 +207,7 @@ export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[
     const url = parsePr(o.other)?.url ?? o.other;
     lines.push(
       o.relation === "waits-on"
-        ? `- Waits on ${url}: it is closer to merging. This PR merges after it. Shared files: ${shown}${more}`
+        ? `- Waits on ${url}: it is closer to merging (re-evaluated by readiness on every poll). This PR merges after it. Shared files: ${shown}${more}`
         : `- Leads ${url}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
     );
   }

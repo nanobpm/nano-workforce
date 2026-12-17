@@ -187,6 +187,10 @@
       "handler": "workers/merge-stall-probe/worker.ts"
     },
     {
+      "taskType": "pr.deps-timeout",
+      "handler": "workers/deps-timeout/worker.ts"
+    },
+    {
       "taskType": "pr.record-dependency",
       "handler": "workers/record-dependency/worker.ts"
     },
