@@ -449,6 +449,9 @@ export const HUMAN_CONFIG_VARS = [
   "emitLabel",
 ] as const;
 
+/** The `<el>_prr` reconcile task's node-local inputs (issue #1201; seeded by `prReconcileLines`). */
+export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"] as const;
+
 /** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
  * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
  * kinds. */
@@ -499,7 +502,10 @@ export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly stri
   // as are the #1014 adopt-guard controls `adopted`/`goalMet`/`pushed`: the gate reads those same node-local
   // fields, so a routing emit of either name (`goalMet:false` to pick a branch, `adopted:true`, `pushed:true` faking an update) would
   // escalate instead of routing.
-  const completionControl = kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, ...AGENT_QUEUE_WAIT_RESULT_VARS] : [];
+  // The #1201 post-push PR-reconcile task's inputs (`prReconcile*`) are node-local too: an emit of one
+  // would be satisfied by the compiler-seeded input while the published fact stays null.
+  const completionControl =
+    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS] : [];
   return [...new Set<string>([...ESCALATION_LOCAL_VARS, ...DELIVERY_SCAFFOLDING_VARS, ...config, ...completionControl])];
 }
 

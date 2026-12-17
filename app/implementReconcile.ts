@@ -502,6 +502,7 @@ export async function openPrFromAheadBranch(
   title: string,
   body: string,
   requireIssueRef?: number,
+  draft = true,
 ): Promise<AheadBranchOutcome> {
   try {
     const cmp = await io.compare(repo, base, branch, token);
@@ -515,7 +516,7 @@ export async function openPrFromAheadBranch(
   }
   if (!io.createPr) return { kind: "unknown" };
   try {
-    const created = await io.createPr(repo, branch, base, title, body, true, token);
+    const created = await io.createPr(repo, branch, base, title, body, draft, token);
     if (!created || !Number.isFinite(created.number) || created.number <= 0) return { kind: "unknown" };
     return { kind: "created", number: created.number };
   } catch {
