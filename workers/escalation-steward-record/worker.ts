@@ -315,10 +315,12 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     // CLOSER-LOOK ASSESSMENT (issue #1358): a "Needs a closer look" gate on opted-in work. The host
     // owns the variables (never the agent's) and enforces the ONE closer-look policy — loop guard,
     // abstain categories, round cap (default accept) — before anything is posted or completed. An
-    // accept posts the agent-attributed `nano-assessment: accept` comment FIRST (a failed post ⇒
-    // abstain), so the gate the resumed token re-checks sees the steward's acceptance.
+    // accept posts the agent-attributed `nano-assessment: accept` comment after every other guard and
+    // just before the completion (a failed post ⇒ abstain), so the gate the resumed token re-checks sees
+    // it; the gate honours it only against this completion's ledger row (`loadStewardGrants`).
     const closerLook = isCloserLookRow(claim);
     let stewardAssessment = false;
+    let pendingAccept: { repo: string; number: number; body: string } | null = null;
     if (closerLook && outcome === "resolved") {
       const head = assessmentHeadFromQuestion(claim.question) ?? "";
       const pr = claim.subject_type === "pr" ? parsePr(claim.subject_key) : null;
@@ -346,15 +348,13 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
           rationale = rationale?.trim() ? rationale : decision.answer;
           stewardAssessment = true;
         } else {
-          try {
-            await deps.postPrComment(pr.repo, pr.number, stewardAssessmentComment({ head, reason: decision.reason, followUps: decision.followUps }));
-            d.variables = claim.element_id === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" };
-            rationale = decision.capDefault ? decision.reason : rationale?.trim() ? rationale : decision.reason;
-            stewardAssessment = true;
-          } catch (err) {
-            outcome = "abstained";
-            rationale = `abstained: could not post the steward acceptance comment (${err instanceof Error ? err.message : String(err)}) — left for a human`;
-          }
+          // Do NOT post yet: every remaining host guard runs first, and the comment is posted only just
+          // before the completion (below). Even then it grants nothing on its own — the gates honour it
+          // only against the steward's completed, unreverted ledger row (`loadStewardGrants`).
+          d.variables = claim.element_id === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" };
+          rationale = decision.capDefault ? decision.reason : rationale?.trim() ? rationale : decision.reason;
+          stewardAssessment = true;
+          pendingAccept = { repo: pr.repo, number: pr.number, body: stewardAssessmentComment({ head, reason: decision.reason, followUps: decision.followUps, taskKey: key }) };
         }
         sel = selectedOption(d, claim.element_id ?? null);
       }
@@ -422,7 +422,28 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     }
 
     let submitted: Record<string, unknown> | null = null;
-    if (outcome === "resolved" && vars !== null) {
+    // A retried record job whose completion already landed (the finalise failed) must recover THAT
+    // decision BEFORE any further GitHub write: re-posting could fail and wrongly abstain an applied one.
+    const priorDone = outcome === "resolved" && vars !== null && pendingAccept !== null ? await priorAgentCompletion(app.data, key, agentId).catch(() => undefined) : undefined;
+    if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone) {
+      try {
+        await deps.postPrComment(pendingAccept.repo, pendingAccept.number, pendingAccept.body);
+      } catch (err) {
+        outcome = "abstained";
+        rationale = `abstained: could not post the steward acceptance comment (${err instanceof Error ? err.message : String(err)}) — left for a human`;
+      }
+    }
+    if (outcome === "resolved" && vars !== null && priorDone) {
+      let recovered: Record<string, unknown> | null = null;
+      try {
+        const parsedVars: unknown = JSON.parse(priorDone.variables_json);
+        if (isPlainObject(parsedVars)) recovered = parsedVars;
+      } catch {
+        // Malformed stored variables_json — fall back to this attempt's variables.
+      }
+      submitted = recovered ?? vars;
+      app.log.info("escalation-steward record: recovered a prior steward completion on retry — finalising it without re-posting", { userTaskKey: key, completionId: priorDone.id });
+    } else if (outcome === "resolved" && vars !== null) {
       try {
         // The ONE canonical attributed door: resolves the open task against ESCALATION_TASK_ELEMENTS,
         // validates its real form contract, and completes with AGENT attribution (ADR 0046). Pass the

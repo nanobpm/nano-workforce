@@ -17,7 +17,8 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
 import { claimEscalations, escalationAutoResolutions, LOOP_GUARD_MAX_RESOLUTIONS, recordResolution } from "../../app/escalationSteward.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
-import { assessmentQuestion } from "../../app/humanAssessment.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
+import { assessmentAcceptor, assessmentQuestion, STEWARD_ACCEPTOR } from "../../app/humanAssessment.ts";
 import handler, { createRecordHandler, FREE_TEXT_VALUE_KEYS, SELECTED_VALUE_KEYS } from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
@@ -858,5 +859,77 @@ test("record worker: past the cap the closer-look loop guard abstains (#1358)", 
       assert(/loop guard/.test(rows[0].rationale ?? ""));
     },
     closerLookHandler(posted),
+  );
+});
+
+test("record worker: at the round cap a MISSING assessment abstains, nothing posted (review r4957907931)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 3 }),
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: the posted acceptance names its task and is granted only by the completed steward accept (review r4957907998)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit" }, rationale: "nit", evidence: "read diff" }],
+    (data) => seedCloserLook(data),
+    async (data) => {
+      assertEquals(posted.length, 1);
+      assert(posted[0].body.includes("<!-- nano-steward-assessment task=UT-1 -->"));
+      const grants = await loadStewardGrants(data, "o/r#1");
+      assertEquals(grants.get("UT-1"), CL_HEAD);
+      const c = { id: 1, login: "jwulf", association: "OWNER", body: posted[0].body, createdAt: "t" };
+      assertEquals(assessmentAcceptor([c], CL_HEAD, grants), STEWARD_ACCEPTOR);
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: a retry after an applied completion recovers it WITHOUT re-posting (review r4957908093)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  const failing = createRecordHandler({
+    maxRounds: 3,
+    postPrComment: async () => {
+      throw new Error("github down");
+    },
+  });
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit" }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      // A prior attempt already completed the task as THIS steward run (the finalise then failed).
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0, "no second completion");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved", "the applied decision is finalised, not abstained");
+    },
+    failing,
   );
 });

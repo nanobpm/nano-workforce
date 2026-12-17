@@ -14,7 +14,7 @@
 //     an abstain category applies). One further re-escalation after that trips the loop guard.
 //   • The agent-attributed ACCEPT comment — `nano-assessment: accept <sha7> — reason`, carrying the
 //     `<!-- nano-agent -->` attribution AND the steward marker. An agent-attributed acceptance counts
-//     ONLY when it carries the steward marker (`isStewardAcceptanceComment`); every other agent-posted
+//     ONLY when the task its steward marker names is host-granted (`loadStewardGrants`); every other agent-posted
 //     acceptance is ignored, so no other agent can launder a merge through the marker.
 import type { DataLayer } from "@nanobpm/urban";
 import { readEnv } from "./contracts.ts";
@@ -25,6 +25,8 @@ import {
   STEWARD_ACCEPTOR,
   STEWARD_AGENT_ID_PREFIX,
   STEWARD_ASSESSMENT_MARKER,
+  type StewardGrants,
+  stewardAssessmentMarker,
 } from "./humanAssessment.ts";
 import { NANO_AGENT_COMMENT_MARKER } from "./operatorFeedback.ts";
 
@@ -38,7 +40,7 @@ export function closerLookMaxRounds(env: Record<string, string | undefined> = pr
   return Number.isInteger(n) && n > 0 ? n : DEFAULT_CLOSER_LOOK_MAX_ROUNDS;
 }
 
-export { isStewardAcceptanceComment, isStewardAgentId, STEWARD_ACCEPTOR, STEWARD_AGENT_ID_PREFIX, STEWARD_ASSESSMENT_MARKER };
+export { isStewardAcceptanceComment, isStewardAgentId, STEWARD_ACCEPTOR, STEWARD_AGENT_ID_PREFIX, STEWARD_ASSESSMENT_MARKER, stewardAssessmentMarker };
 
 export type CloserLookAbstainCategory = "security" | "data-loss" | "breaking-change" | "design";
 
@@ -108,17 +110,19 @@ export function decideCloserLook(input: {
   if (category !== null) {
     return { kind: "abstain", reason: `abstained: the closer-look finding touches ${category} — human-only` };
   }
+  // No (or an unrecognised) assessment is an UNDECIDED agent: abstain, even at the round cap — the cap
+  // default only overrides a decision the agent actually made, never the absence of one.
+  if (assessment === null) return { kind: "abstain", reason: "abstained: no closer-look assessment supplied — left for a human" };
   const capReached = priorRounds >= maxRounds;
-  const followUps = (assessment?.followUps ?? []).filter((f) => typeof f === "string" && f.trim() !== "").map((f) => f.trim());
+  const followUps = (assessment.followUps ?? []).map(sanitizeFollowUp).filter((f): f is string => f !== null);
   if (capReached) {
     return {
       kind: "accept",
-      reason: `round cap reached (${priorRounds}/${maxRounds} steward closer-look rounds) — accepting with deferred follow-ups${assessment?.reason ? `: ${assessment.reason}` : ""}`,
+      reason: `round cap reached (${priorRounds}/${maxRounds} steward closer-look rounds) — accepting with deferred follow-ups${assessment.reason ? `: ${assessment.reason}` : ""}`,
       followUps,
       capDefault: true,
     };
   }
-  if (assessment === null) return { kind: "abstain", reason: "abstained: no closer-look assessment supplied — left for a human" };
   const reason = (assessment.reason ?? "").trim();
   if (assessment.action === "accept") {
     if (reason === "") return { kind: "abstain", reason: "abstained: accept carried no reason — left for a human" };
@@ -132,18 +136,34 @@ export function decideCloserLook(input: {
   return { kind: "abstain", reason: "abstained: unknown closer-look action — left for a human" };
 }
 
+// A follow-up reference the steward may cite: an http(s) issue/PR URL or an `owner/repo#N` / `#N` ref.
+const FOLLOW_UP_RE = /^(?:https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+|(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+)$/;
+
+/** Pure: a follow-up as ONE validated reference, or null. Agent-supplied text is rendered into a
+ *  host-posted comment, so anything that is not a single issue URL/ref (a newline, a second command,
+ *  markdown) is dropped — it can never smuggle another `nano-assessment:` line into the body. */
+export function sanitizeFollowUp(f: unknown): string | null {
+  if (typeof f !== "string") return null;
+  const t = f.trim();
+  return FOLLOW_UP_RE.test(t) ? t : null;
+}
+
 /** Pure: the agent-attributed acceptance comment. Line 1 is the canonical marker
- *  `nano-assessment: accept <sha7> — reason`; it carries both the agent and the steward markers. */
-export function stewardAssessmentComment(args: { head: string; reason: string; followUps: readonly string[] }): string {
+ *  `nano-assessment: accept <sha7> — reason`; it carries the agent marker and the steward marker naming
+ *  the user task whose completion grants it (`taskKey`). Every agent-supplied value is single-lined. */
+export function stewardAssessmentComment(args: { head: string; reason: string; followUps: readonly string[]; taskKey: string }): string {
   const sha7 = args.head.slice(0, 7);
   const reason = args.reason.replace(/\s+/g, " ").trim();
   const lines = [`nano-assessment: accept ${sha7} — ${reason}`, ""];
   lines.push("Assessed by the escalation steward (agent) on opted-in work — not a human decision.");
   if (args.followUps.length > 0) {
     lines.push("", "Residual findings deferred to:");
-    for (const f of args.followUps) lines.push(`- ${f}`);
+    for (const f of args.followUps) {
+      const safe = sanitizeFollowUp(f);
+      if (safe !== null) lines.push(`- ${safe}`);
+    }
   }
-  lines.push("", STEWARD_ASSESSMENT_MARKER, NANO_AGENT_COMMENT_MARKER);
+  lines.push("", stewardAssessmentMarker(args.taskKey), NANO_AGENT_COMMENT_MARKER);
   return lines.join("\n");
 }
 
@@ -159,4 +179,50 @@ export async function countCloserLookRounds(data: DataLayer, prKey: string): Pro
     .table<{ id: number; subject_key: string | null; subject_type: string | null; question: string | null; outcome: string }>("escalation_auto_resolutions", "id")
     .find({ subject_key: prKey, outcome: "resolved" });
   return rows.filter((r) => r.subject_type === "pr" && isCloserLookRow(r)).length;
+}
+
+/** The HOST-VERIFIED steward acceptance grants for a PR (issue #1358 review). A steward acceptance
+ *  comment's marker is public text any agent could copy, so it counts only when the user task it names
+ *  (a) was claimed by the steward for THIS PR as a closer-look gate on a named head, and (b) carries a
+ *  first-hand (not auto-applied), unreverted steward-agent completion in the `task_completions` ledger
+ *  whose answer is `accept`. The ledger row is written immediately before the engine completion and
+ *  rolled back if it fails, so a posted comment whose completion was refused, failed or never ran
+ *  authorises nothing. Any read failure yields no grants (fail closed). */
+export async function loadStewardGrants(data: DataLayer, prKey: string): Promise<StewardGrants> {
+  const grants = new Map<string, string>();
+  try {
+    const claims = await data
+      .table<{ id: number; user_task_key: string; subject_key: string | null; subject_type: string | null; question: string | null }>("escalation_auto_resolutions", "id")
+      .find({ subject_key: prKey });
+    const completions = data.table<{
+      id: number;
+      user_task_key: string;
+      actor_kind: string;
+      actor_id: string;
+      auto_applied: number | null;
+      reverted: number;
+      variables_json: string;
+    }>("task_completions", "id");
+    for (const c of claims) {
+      if (c.subject_type !== "pr") continue;
+      const head = assessmentHeadFromQuestion(c.question);
+      const key = String(c.user_task_key ?? "").trim();
+      if (head === null || key === "" || grants.has(key)) continue;
+      const rows = await completions.find({ user_task_key: key });
+      const ok = rows.some((r) => {
+        if (r.actor_kind !== "agent" || !isStewardAgentId(r.actor_id)) return false;
+        if (Number(r.auto_applied ?? 0) !== 0 || Number(r.reverted) !== 0) return false;
+        try {
+          const v: unknown = JSON.parse(r.variables_json);
+          return v !== null && typeof v === "object" && "answer" in v && v.answer === "accept";
+        } catch {
+          return false;
+        }
+      });
+      if (ok) grants.set(key, head);
+    }
+  } catch {
+    return new Map();
+  }
+  return grants;
 }

@@ -30,8 +30,11 @@ closer-look gates. `app/closerLookSteward.ts` holds the single policy:
 4. Every assessment is a row in `escalation_auto_resolutions` (the Auto-resolutions view).
 5. Attribution, amending ADR 0046's "agent answers are never human decisions" for this gate:
    - The accept comment `nano-assessment: accept <sha7> — reason` is posted by the host with the
-     `<!-- nano-agent -->` attribution and the `<!-- nano-steward-assessment -->` marker.
-   - An agent-attributed acceptance counts only when it carries the steward marker. It is reported
+     `<!-- nano-agent -->` attribution and the `<!-- nano-steward-assessment task=<key> -->` marker,
+     only after every host guard passed and immediately before the completion.
+   - The marker is agent-controlled text, so it is never proof on its own. An agent-attributed
+     acceptance counts only when the task it names is a steward-claimed closer-look gate of that PR
+     and head with an unreverted steward `accept` completion in `task_completions`. It is reported
      as `escalation-steward` and is never resumed by the poller as a human decision.
    - The completer (`completeEscalationAsAgent`) refuses an automated closer-look answer unless the
      steward record step asserts it (`stewardAssessment` with an `escalation-steward:` agent id). The

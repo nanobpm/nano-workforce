@@ -1492,10 +1492,13 @@ the subject row) is ever touched; everything else is fail-closed out.
   (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3) after which it **accepts with deferred follow-ups by
   default**; and a loop guard that abstains when the PR escalates again after that. An accept posts
   `nano-assessment: accept <sha7> — reason` with AGENT attribution (`<!-- nano-agent -->` plus
-  `<!-- nano-steward-assessment -->`) and completes the task as the steward. Gates count an
-  agent-attributed acceptance ONLY with the steward marker, report it as `escalation-steward` (never
+  `<!-- nano-steward-assessment task=<key> -->`, naming the user task) after every host guard has
+  passed, then completes the task as the steward. The marker is public text and grants nothing alone:
+  gates count it ONLY when the named task is a steward-claimed closer-look gate of THIS PR/head with an
+  unreverted steward `accept` completion in the ledger (`loadStewardGrants`), report it as
+  `escalation-steward` (never
   resumed as a human decision), and the completer admits an automated closer-look answer only from
-  the steward record step.
+  the steward record step. Merge audit rows for a steward decision use method `steward-assessment`.
 - **The reviewable record.** Every final decision (`resolved`/`abstained`) is listed in
   Auto-resolutions, attributed to the steward agent, where an operator can **Dismiss** (reviewed, no
   action) or **Intervene** (stepped in) with a note — a record is never a hidden machine decision.
