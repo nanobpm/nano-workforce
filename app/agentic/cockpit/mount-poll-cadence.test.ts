@@ -23,6 +23,7 @@ interface Env {
   setTranscriptLatency(ms: number): void;
   setAgentLatency(ms: number): void;
   setSupplyLatency(ms: number): void;
+  setSupplyResponder(fn: (call: number) => { latency: number; body: unknown }): void;
   setHidden(hidden: boolean): void;
   restore(): void;
 }
@@ -37,6 +38,7 @@ function installEnv(): Env {
   let transcriptLatency = 0;
   let agentLatency = 0;
   let supplyLatency = 0;
+  let supplyResponder: ((call: number) => { latency: number; body: unknown }) | undefined;
   const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
   g.window = window;
   g.document = document;
@@ -46,6 +48,10 @@ function installEnv(): Env {
     const url = String(raw);
     if (url.includes("/supply")) {
       calls.supply++;
+      if (supplyResponder !== undefined) {
+        const r = supplyResponder(calls.supply);
+        return new Promise((resolve) => setTimeout(() => resolve(ok(r.body)), r.latency));
+      }
       const body = ok({ leaves: [], correlations: [] });
       if (supplyLatency === 0) return Promise.resolve(body);
       return new Promise((resolve) => setTimeout(() => resolve(body), supplyLatency));
@@ -71,6 +77,9 @@ function installEnv(): Env {
     },
     setTranscriptLatency: (ms) => {
       transcriptLatency = ms;
+    },
+    setSupplyResponder: (fn) => {
+      supplyResponder = fn;
     },
     setSupplyLatency: (ms) => {
       supplyLatency = ms;
@@ -236,4 +245,29 @@ test("nextAgentHistoryDelay: base floor, slow stretch, failure doubling, cap", a
   assertEquals(nextAgentHistoryDelay({ ...p, durationMs: 60_000, failed: false }), MAX_MS);
   assertEquals(nextAgentHistoryDelay({ ...p, durationMs: 1, failed: true }), 40_000);
   assertEquals(nextAgentHistoryDelay({ ...p, prevDelayMs: 100_000, durationMs: 1, failed: true }), MAX_MS);
+});
+
+test("overlapping supply fetches resolving out of order: the stale response never overwrites newer state", async () => {
+  await withCockpit(async (env) => {
+    const workers = (n: number) => Array.from({ length: n }, (_, i) => ({ instance: `w${i}`, live: true, staleMs: 0 }));
+    // The next fetch (old) is slow and reports 2 workers; the one started on resume (new) is fast with 1.
+    const first = env.calls.supply + 1;
+    env.setSupplyResponder((call) =>
+      call === first
+        ? { latency: 5_000, body: { workers: workers(2), correlations: [] } }
+        : // later polls never settle within the test, so only the old/new pair can render
+          { latency: call === first + 1 ? 100 : 600_000, body: { workers: workers(1), correlations: [] } },
+    );
+    await advance(SUPPLY_MS);
+    assertEquals(env.calls.supply, first, "the slow (old) fetch is in flight");
+    env.setHidden(true);
+    await flush();
+    env.setHidden(false);
+    await flush();
+    await advance(500);
+    const summary = () => document.querySelector("[data-summary='supply']")?.textContent;
+    assertEquals(summary(), "1/1 live", "the newer fetch applied");
+    await advance(5_000);
+    assertEquals(summary(), "1/1 live", "the older fetch resolving late is dropped");
+  });
 });

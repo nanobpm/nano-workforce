@@ -1388,18 +1388,25 @@ export function mountCockpit(host, opts = {}) {
     return doc.visibilityState === "hidden";
   }
 
+  // Monotonic supply-fetch sequence (#1368): a visibility resume can start a refresh while an older
+  // one is still in flight, so overlapping fetches may resolve out of order. Only the LATEST-started
+  // fetch may apply its response; an older one resolving late is dropped so it can't overwrite the
+  // newer view / terminal-follow state.
+  let supplySeq = 0;
+
   async function refresh() {
     if (disposed) return;
+    const seq = ++supplySeq;
     let report;
     try {
       const res = await fetch(reportUrl, { headers: jsonHeaders() });
       if (!res.ok) throw new Error(`supply fetch failed: ${res.status}`);
       report = await res.json();
     } catch (err) {
-      onError(err);
+      if (seq === supplySeq) onError(err);
       return;
     }
-    if (disposed) return;
+    if (disposed || seq !== supplySeq) return;
     // The tab was hidden while the supply fetch was in flight (#1368): render nothing further and
     // launch no follow-up requests — the visibility resume refreshes everything once on return.
     if (isHidden()) return;
