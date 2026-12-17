@@ -283,8 +283,11 @@ test("#1379 a release whose source completion was rolled back (deleted) stops re
 });
 
 test("#1379 converge: a release ingested racing the clear is cleared (older) or kept (newer)", async () => {
-  const { q } = releaseDb();
+  const { db, q } = releaseDb();
   const store = sqlPrReleaseStore(q);
+  // Seed the matching non-reverted completions: without them releasedPrKeys() ignores the raced
+  // release whether or not it was cleared, so the assertion could not catch a broken clear order.
+  for (const id of [1, 2]) db.prepare("INSERT INTO task_completions (id, process_instance_key, actor_id, variables_json, created_at) VALUES (?, 'PI', 'op', '{}', 't')").run(id);
   const realExec = q.exec.bind(q);
   let raced = false;
   const racing: ReleaseQuerier = {
@@ -300,4 +303,7 @@ test("#1379 converge: a release ingested racing the clear is cleared (older) or 
   };
   await clearPrRelease(racing, "o/r#1", "2026-01-02T00:00:00Z");
   assert.deepEqual(await store.releasedPrKeys(), []);
+  // A leave answered after the converge still releases it.
+  await store.release("o/r#1", "task_completion:2", "op", "x", "2026-01-03T00:00:00Z");
+  assert.deepEqual(await store.releasedPrKeys(), ["o/r#1"]);
 });
