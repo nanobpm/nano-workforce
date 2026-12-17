@@ -275,6 +275,18 @@ give up. Instead:
    waits for a human; you will be re-dispatched (with `variables.answer` set) once
    they respond, and you continue on the same branch.
 
+## Your subject exists only on an unmerged PR — report `waiting`, don't ask "wait or stack?"
+
+If the code this issue builds on exists only on another **open, unmerged** pull request
+(the follow-up's parent), do **not** escalate "wait or stack?". Complete immediately with
+`status: "waiting"` and `blockedOnPr: "owner/repo#N"` (the parent PR), plus a one-line `summary`.
+The app records the edge, parks this run (visible in `nwf status`), and re-dispatches you
+automatically from the latest base branch once the parent **merges**; if the parent is closed
+unmerged, it escalates to a human once. Do not commit speculative work for a parked run.
+
+**Stacking is an explicit operator override, not the default.** Build on the parent's branch only
+when `variables.answer` or the operator custom instructions tell you to stack.
+
 ## Output contract
 
 Write a JSON object of **result variables** to the file named by the
@@ -290,7 +302,7 @@ Write a JSON object of **result variables** to the file named by the
 
 Rules:
 
-- `status` — one of EXACTLY these four tokens (any other value — e.g.
+- `status` — one of EXACTLY these five tokens (any other value — e.g.
   `completed`, `done`, `success` — is **off-vocabulary**: the app cannot route on
   it and will treat your slice as **not delivered**, so never invent one):
   - `opened` — a PR was created (as a draft with the first-push marker; the app marks it
@@ -302,6 +314,8 @@ Rules:
   - `blocked` — you could not proceed and are **giving up** (no human can help);
     explain in `summary`. Prefer `escalated` whenever a human answer would unblock
     you.
+  - `waiting` — your subject code exists only on an unmerged parent PR; set `blockedOnPr`
+    (see above). Never use it for anything else.
   - `skipped` — nothing to do. If you skip because the scope is **already delivered**, put the
     merged PR's URL in `summary` (e.g. `already delivered by https://github.com/o/r/pull/123`): the
     app verifies it (merged, and closes/references this issue) and closes the issue with that
@@ -310,6 +324,7 @@ Rules:
   PR the app enrolls into the review-convergence loop automatically; for
   `escalated` it is the draft PR preserving your work. Omit / null it for
   `blocked` / `skipped`.
+- `blockedOnPr` — required when `status` is `waiting`: the unmerged parent PR as `owner/repo#N`.
 - `question` — required when `status` is `escalated`: the specific decision you
   need from a human.
 - `summary` — a short human-readable result.

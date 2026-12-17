@@ -183,6 +183,14 @@
       "handler": "workers/mark-merged/worker.ts"
     },
     {
+      "taskType": "pr.detect-prerequisite",
+      "handler": "workers/detect-prerequisite/worker.ts"
+    },
+    {
+      "taskType": "pr.prerequisite-probe",
+      "handler": "workers/prerequisite-probe/worker.ts"
+    },
+    {
       "taskType": "pr.landed-probe",
       "handler": "workers/landed-probe/worker.ts"
     },

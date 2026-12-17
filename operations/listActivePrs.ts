@@ -8,6 +8,7 @@
 // callers must present it via the x-hook-secret header. Unset → open (unchanged default).
 
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
+import { readParkedPrerequisites } from "../app/featurePrerequisite.ts";
 import { applyStatusFilter, parseStatusFilter, type StatusFilter } from "../app/listFilters.ts";
 import { activeDeliveries, activePrs } from "../app/service.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
@@ -47,7 +48,7 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (readMs > STATUS_SLOW_MS) {
     app.log.warn("listActivePrs slow", { ms: readMs, prRows: prs.length, deliveryRows: deliveries.length });
   }
-  return { status: 200, body: activePrsBody(prs, deliveries, { version, gitSha }, parsed.filter) };
+  return { status: 200, body: { ...activePrsBody(prs, deliveries, { version, gitSha }, parsed.filter), parked: readParkedPrerequisites(app.data) } };
 });
 
 /** The wall-clock budget over which a /status serve is logged as slow (issue #947: raised from the

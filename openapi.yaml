@@ -358,6 +358,29 @@ components:
             description: "One row per in-flight PR (`kind: pr`) then per in-flight delivery-graph run (`kind: delivery`)."
         page:
           $ref: "#/components/schemas/ListPage"
+        parked:
+          type: array
+          description: >-
+            Follow-ups parked behind an unmerged parent PR (issue 1384), oldest first. Each resumes
+            automatically when its parent merges, and escalates once if the parent closes unmerged.
+          items:
+            type: object
+            additionalProperties: false
+            required: [subjectKey, waitsOnPr, processInstanceKey, since]
+            properties:
+              subjectKey:
+                type: string
+                description: The parked feature run or epic slice subject (owner/repo#N or a plan key).
+              waitsOnPr:
+                type: string
+                description: The unmerged parent PR (owner/repo#N) it waits on.
+              processInstanceKey:
+                type: string
+                nullable: true
+                description: The implement-cell instance parked on the parent.
+              since:
+                type: string
+                description: When it parked (ISO-8601).
         version:
           type: object
           additionalProperties: false

@@ -1,0 +1,45 @@
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { classifyParent, detectPrerequisite, prerequisiteQuestion, prRefsIn } from "./featurePrerequisite.ts";
+
+test("structured waiting + blockedOnPr is the prerequisite", () => {
+  assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "o/r#7" }), "o/r#7");
+  assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "https://github.com/o/r/pull/7" }), "o/r#7");
+});
+
+test("an escalation naming exactly one unmerged PR is detected", () => {
+  assertEquals(
+    detectPrerequisite({ status: "escalated", question: "The parser only exists on the unmerged PR o/r#3357. Wait or stack?" }),
+    "o/r#3357",
+  );
+  assertEquals(
+    detectPrerequisite({ status: "escalated", repo: "o/r", question: "This needs PR #12 which is not yet merged. Wait or stack?" }),
+    "o/r#12",
+  );
+});
+
+test("ambiguous or unrelated escalations are not parked", () => {
+  assertEquals(detectPrerequisite({ status: "escalated", question: "Which API should I use?" }), null);
+  assertEquals(detectPrerequisite({ status: "escalated", question: "Both o/r#1 and o/r#2 are unmerged." }), null);
+  assertEquals(detectPrerequisite({ status: "escalated", question: "See o/r#1 for context." }), null);
+  assertEquals(detectPrerequisite({ status: "opened", blockedOnPr: "o/r#1" }), null);
+  assertEquals(detectPrerequisite({ status: "blocked", question: "o/r#1 is unmerged" }), null);
+});
+
+test("prRefsIn dedupes URL and shorthand forms", () => {
+  assertEquals(prRefsIn("https://github.com/o/r/pull/5 and o/r#5"), ["o/r#5"]);
+});
+
+test("classifyParent maps GitHub state to the probe verdict", () => {
+  assertEquals(classifyParent({ merged: true, state: "closed" }, false), "merged");
+  assertEquals(classifyParent({ merged: false, state: "CLOSED" }, false), "closed");
+  assertEquals(classifyParent({ merged: false, state: "open" }, false), "open");
+  assertEquals(classifyParent(null, false), "open");
+  assertEquals(classifyParent({ merged: false, state: "open" }, true), "timed_out");
+  assertEquals(classifyParent({ merged: true, state: "merged" }, true), "merged");
+});
+
+test("the closed-parent question names the closed PR", () => {
+  const q = prerequisiteQuestion("closed", "o/r#7", "o/r#100");
+  assertEquals(q.includes("https://github.com/o/r/pull/7") && q.includes("CLOSED"), true);
+});

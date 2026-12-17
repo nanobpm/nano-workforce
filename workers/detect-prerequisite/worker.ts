@@ -1,0 +1,54 @@
+// pr.detect-prerequisite — issue #1384. Runs on the implement cell's non-clean arm (before reconcile):
+// is this attempt blocked on an UNMERGED parent PR? If so, record the `feature_prerequisites` edge and
+// emit `prerequisitePr` so the cell parks on its prerequisite probe loop instead of escalating
+// "wait or stack?". A PR inferred only from escalation TEXT must read back as a real PR on GitHub — a
+// mis-detected issue number falls through to the normal reconcile/escalation path. The structured
+// `blockedOnPr` channel is trusted (an unreadable PR is retried by the bounded probe loop).
+import type { AppJobHandler } from "@nanobpm/urban";
+import { detectPrerequisite, recordPrerequisite } from "../../app/featurePrerequisite.ts";
+import { fetchPrState } from "../../app/github.ts";
+import { parsePr } from "../../app/prParse.ts";
+
+interface In {
+  status?: unknown;
+  blockedOnPr?: unknown;
+  question?: unknown;
+  summary?: unknown;
+  repo?: unknown;
+  subjectKey?: unknown;
+}
+
+interface Out extends Record<string, unknown> {
+  prerequisitePr: string | null;
+}
+
+type PrReader = (repo: string, n: number) => Promise<{ merged: boolean; state: string } | null>;
+
+export function makeHandler(read: PrReader): AppJobHandler<In, Out> {
+  return async (job, app) => {
+    const v = job.variables;
+    const found = detectPrerequisite(v);
+    if (!found) return { prerequisitePr: null };
+    const explicit = parsePr(typeof v.blockedOnPr === "string" ? v.blockedOnPr : "")?.prKey === found;
+    if (!explicit) {
+      const p = parsePr(found);
+      const st = p ? await read(p.repo, p.number).catch(() => null) : null;
+      if (st === null) {
+        app.log.info("detect-prerequisite: named PR unreadable — not parking", { prerequisitePr: found });
+        return { prerequisitePr: null };
+      }
+    }
+    const subjectKey = typeof v.subjectKey === "string" && v.subjectKey ? v.subjectKey : null;
+    if (subjectKey) {
+      recordPrerequisite(app.data, {
+        subjectKey,
+        dependsOnKey: found,
+        processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+      });
+    }
+    app.log.info("detect-prerequisite: parking behind unmerged parent", { subjectKey, prerequisitePr: found, explicit });
+    return { prerequisitePr: found };
+  };
+}
+
+export default makeHandler((repo, n) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? ""));
