@@ -1319,7 +1319,7 @@ export function fingerprintSha(fingerprint: string): string {
 
 /** Coerce the analyst's `findings` (an array, or a JSON-encoded array) into typed findings; malformed
  *  entries are dropped (and counted as skipped by the filer). */
-export function parseFindings(raw: unknown): { findings: FrictionFinding[]; malformed: number } {
+export function parseFindings(raw: unknown, opts: { trusted?: boolean } = {}): { findings: FrictionFinding[]; malformed: number } {
   let list: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -1360,7 +1360,9 @@ export function parseFindings(raw: unknown): { findings: FrictionFinding[]; malf
       signalFingerprints: Array.isArray(item.signalFingerprints)
         ? item.signalFingerprints.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim())
         : [],
-      ...(/^[0-9a-f]{64}$/.test(str("filedFingerprintSha")) ? { filedFingerprintSha: str("filedFingerprintSha") } : {}),
+      // Host-computed by markFailed; honoured ONLY from trusted replay records — an analyst-supplied
+      // value could otherwise redirect a finding onto an unrelated existing issue.
+      ...(opts.trusted && /^[0-9a-f]{64}$/.test(str("filedFingerprintSha")) ? { filedFingerprintSha: str("filedFingerprintSha") } : {}),
     });
   }
   return { findings, malformed };
@@ -1856,7 +1858,7 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
   const out: ReplayResult = { replayed: [], failed: [] };
   for (const row of replayableSweeps(data, excludeKey)) {
     if (!deps.leaseHeld()) break;
-    const { findings, malformed } = parseFindings(row.findings ?? "");
+    const { findings, malformed } = parseFindings(row.findings ?? "", { trusted: true });
     const key = row.sweep_key;
     try {
       const res = await fileFindings(

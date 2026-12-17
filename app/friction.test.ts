@@ -47,6 +47,7 @@ import {
   replayAndRelease,
   replayFailedFilings,
   parseFindings,
+  fingerprintSha,
   parseFrictionNotes,
   parseFingerprintMarker,
   readWatermark,
@@ -1559,6 +1560,22 @@ test("issue #1078: a failed filing keeps its findings and the next sweep's repla
   });
 });
 
+test("issue #1078: parseFindings ignores an analyst-supplied filedFingerprintSha unless the input is a trusted replay record", () => {
+  const sha = fingerprintSha("someone-elses-fingerprint");
+  const untrusted = parseFindings([{ ...finding(), filedFingerprintSha: sha }]).findings;
+  assertEquals(untrusted[0]?.filedFingerprintSha, undefined);
+  const trusted = parseFindings([{ ...finding(), filedFingerprintSha: sha }], { trusted: true }).findings;
+  assertEquals(trusted[0]?.filedFingerprintSha, sha);
+});
+
+test("issue #1078: an analyst-supplied filedFingerprintSha cannot redirect a finding onto an unrelated open issue", async () => {
+  const other = "unrelated-fp";
+  const open = [{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: fingerprintMarker(other) }];
+  const { github, created } = githubStub(open);
+  await fileFindings({ github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS }, parseFindings([{ ...finding(), filedFingerprintSha: fingerprintSha(other) }]).findings);
+  assertEquals(created.length, 1, "filed as a new finding, not redirected to #9");
+});
+
 test("issue #1078: a replay finds the issue filed under the ORIGINAL fingerprint even when redaction changes it — no duplicate", async () => {
   await withData(async (data) => {
     // A token-shaped slug the redactor rewrites, so the kept (redacted) finding's fingerprint differs.
@@ -1568,7 +1585,7 @@ test("issue #1078: a replay finds the issue filed under the ORIGINAL fingerprint
     const { findings } = parseFindings([finding({ fingerprint: original })]);
     assertEquals(findings[0]?.fingerprint, original);
     await markFailed(data, "S1", "GitHub 502", new Date("2026-01-02T00:01:00.000Z"), findings);
-    const kept = parseFindings((await frictionSweeps(data).get("S1"))?.findings ?? "").findings;
+    const kept = parseFindings((await frictionSweeps(data).get("S1"))?.findings ?? "", { trusted: true }).findings;
     assert(kept[0] !== undefined && kept[0].fingerprint !== original, "redaction normalised the fingerprint");
     // The failed attempt had already filed the issue under the ORIGINAL fingerprint.
     const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: `${fingerprintMarker(original)}\n${sweepMarker("S1")}` }];
