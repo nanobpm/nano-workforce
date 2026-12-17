@@ -1377,54 +1377,18 @@ async function submitPrCritical(
     // it). Idempotent; a retry against our own opted-in loop is a no-op write.
     // Issue #1125: snapshot the live run's settings BEFORE reconciliation so the door can report an
     // accurate applied/unchanged/ignored split (never a fixed string).
-    // A legacy row (`merge_requested` NULL) resolves its merge intent through the SAME engine reader
-    // `/status` uses (and hydrates it), so the adoption report agrees with `/status` and finalize.
-    let legacyIntent: boolean | null = null;
-    if (existing.merge_requested == null && existing.process_key) {
-      const vars = (await readMergePolicyVars(engine, [existing.process_key]))?.get(existing.process_key);
-      legacyIntent = vars?.autoMerge ?? (vars?.convergeOnly === undefined ? null : !vars.convergeOnly);
-      await hydrateLegacyMergePolicy(data, existing, vars);
-    }
+    // Start the reporting-only legacy reads, but do NOT await them before a withdrawal (PR #1311
+    // review): an awaited read here would delay an `autoMerge:false` hold while `merge_requested`
+    // is still 1, letting the land-time `pr.merge` worker merge in the gap. The reads are ISSUED
+    // first (so they observe the pre-withdrawal engine state) and awaited only after the hold lands.
+    const legacyIntentRead =
+      existing.merge_requested == null && existing.process_key
+        ? readMergePolicyVars(engine, [existing.process_key]).then((m) => m?.get(existing.process_key ?? ""))
+        : null;
     // A legacy row with no `max_rounds` reports the budget the LIVE instance was seeded with (its
     // `maxRounds` variable), falling back to the default only when the engine has none — and says so.
-    const legacyMaxRounds =
-      typeof existing.max_rounds === "number" && existing.max_rounds > 0 ? null : await readLegacyMaxRounds(engine, existing.process_key);
-    const withLegacy = (snap: AdoptionSnapshot): AdoptionSnapshot => {
-      let out = snap.autoMerge == null && legacyIntent != null ? { ...snap, autoMerge: legacyIntent } : snap;
-      if (out.maxRoundsSource === "legacy-default" && legacyMaxRounds != null) {
-        out =
-          "error" in legacyMaxRounds
-            ? { ...out, maxRounds: null, maxRoundsSource: "unknown", maxRoundsError: legacyMaxRounds.error }
-            : { ...out, maxRounds: legacyMaxRounds.value, maxRoundsSource: "legacy-engine" };
-      }
-      return out;
-    };
-    const adoptBefore = withLegacy(adoptionSnapshotOf(existing));
-    const depsBefore = new Set(
-      (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
-    );
-    if (autoResolveEscalations && existing.auto_resolve_escalations !== 1) {
-      await table.update(parsed.prKey, { auto_resolve_escalations: 1 });
-    }
-    // Adoption reconciliation (issue #1007 review, F2): an adopted live loop must take on THIS caller's
-    // merge policy, lineage root, and dependencies — not silently keep whatever an earlier submit set.
-    //   • Dependencies: UNION this caller's set (plus any `Depends-on:` refs the PR body declares —
-    //     the same canonical body resolution a fresh submit does) INTO the recorded set, never
-    //     deleting an edge another channel recorded (a prior submit's deps, a `pr.record-dependency`
-    //     edge a merge-stage agent discovered). A repeated adoption whose `dependsOn` omits a
-    //     prerequisite must not clear it and let the PR merge early (issue #1007 review, round 3).
-    //   • Lineage: coalesce onto this caller's root when the loop has no OTHER root — a NULL root,
-    //     or a SELF-root (`root_request_key = pr_key`, which every operator-started loop stamps at
-    //     `effectiveRoot` below) both mean "not part of another request", so the adopted loop joins
-    //     the epic. A root naming a DIFFERENT request is kept (a loop already under an epic is not
-    //     silently re-parented).
-    //   • Merge policy: a review-only caller (`mergeIntent` false) NARROWS an auto-merging live loop to
-    //     converge-only — the operator's opt-out must win over an adopted loop's stale auto-merge. The
-    //     widening direction (a review-only live loop adopted by an auto-merge caller) is deliberately
-    //     NOT done here: that loop's `pr.finalize` already read converge-only, so flipping its variable
-    //     could force a merge the operator never approved. (A review-only loop that already CONVERGED
-    //     is terminal, so it never reaches this branch — it reopens below with the fresh run's intent.)
-    {
+    const legacyMaxRoundsRead =
+      typeof existing.max_rounds === "number" && existing.max_rounds > 0 ? null : readLegacyMaxRounds(engine, existing.process_key);
       const reconcileMergeIntent = async () => {
       // Merge stage (issue #1140): a loop that already converged is owned by its merge-loop instance
       // (`startMerge` re-pointed `process_key` and stamped `merge_requested = 1`). The merge-loop reads
@@ -1466,6 +1430,10 @@ async function submitPrCritical(
           const state = match ? String(match.state ?? "").trim().toUpperCase() : null;
           const isConvergenceLoop = match?.processDefinitionId == null || match.processDefinitionId === PROCESS_ID;
           if (state !== null && !ENGINE_TERMINAL_STATES.has(state) && isConvergenceLoop) {
+            // The legacy merge-intent read must observe the PRE-withdrawal variables, so let it settle
+            // before overwriting them. Safe to wait here (unlike the merge stage): a convergence-stage
+            // row has no land-time merge in flight, and this branch already paid an engine read.
+            if (legacyIntentRead) await legacyIntentRead;
             // Serialized with merge-approval completion on this loop (same lock the gated-adopt uses), so
             // the variable write and the projection stamp land as one pair.
             await withMergePolicyLock(loopKey, async () => {
@@ -1500,13 +1468,60 @@ async function submitPrCritical(
         throw new Error(`[submit] ${parsed.prKey}: could not apply autoMerge=false to the adopted run (ownership kept changing); retry`);
       }
       };
+    // Synchronous pre-withdrawal snapshot (no await): the report's `before` must not observe the hold.
+    const rawBefore = adoptionSnapshotOf(existing);
+    const withdrawing = !mergeIntent;
+    if (withdrawing) await reconcileMergeIntent();
+    // A legacy row (`merge_requested` NULL) resolves its merge intent through the SAME engine reader
+    // `/status` uses (and hydrates it), so the adoption report agrees with `/status` and finalize.
+    let legacyIntent: boolean | null = null;
+    if (legacyIntentRead) {
+      const legacyVars = await legacyIntentRead;
+      legacyIntent = legacyVars?.autoMerge ?? (legacyVars?.convergeOnly === undefined ? null : !legacyVars.convergeOnly);
+      await hydrateLegacyMergePolicy(data, existing, legacyVars);
+    }
+    const legacyMaxRounds = legacyMaxRoundsRead ? await legacyMaxRoundsRead : null;
+    const withLegacy = (snap: AdoptionSnapshot): AdoptionSnapshot => {
+      let out = snap.autoMerge == null && legacyIntent != null ? { ...snap, autoMerge: legacyIntent } : snap;
+      if (out.maxRoundsSource === "legacy-default" && legacyMaxRounds != null) {
+        out =
+          "error" in legacyMaxRounds
+            ? { ...out, maxRounds: null, maxRoundsSource: "unknown", maxRoundsError: legacyMaxRounds.error }
+            : { ...out, maxRounds: legacyMaxRounds.value, maxRoundsSource: "legacy-engine" };
+      }
+      return out;
+    };
+    const adoptBefore = withLegacy(rawBefore);
+    const depsBefore = new Set(
+      (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
+    );
+    if (autoResolveEscalations && existing.auto_resolve_escalations !== 1) {
+      await table.update(parsed.prKey, { auto_resolve_escalations: 1 });
+    }
+    // Adoption reconciliation (issue #1007 review, F2): an adopted live loop must take on THIS caller's
+    // merge policy, lineage root, and dependencies — not silently keep whatever an earlier submit set.
+    //   • Dependencies: UNION this caller's set (plus any `Depends-on:` refs the PR body declares —
+    //     the same canonical body resolution a fresh submit does) INTO the recorded set, never
+    //     deleting an edge another channel recorded (a prior submit's deps, a `pr.record-dependency`
+    //     edge a merge-stage agent discovered). A repeated adoption whose `dependsOn` omits a
+    //     prerequisite must not clear it and let the PR merge early (issue #1007 review, round 3).
+    //   • Lineage: coalesce onto this caller's root when the loop has no OTHER root — a NULL root,
+    //     or a SELF-root (`root_request_key = pr_key`, which every operator-started loop stamps at
+    //     `effectiveRoot` below) both mean "not part of another request", so the adopted loop joins
+    //     the epic. A root naming a DIFFERENT request is kept (a loop already under an epic is not
+    //     silently re-parented).
+    //   • Merge policy: a review-only caller (`mergeIntent` false) NARROWS an auto-merging live loop to
+    //     converge-only — the operator's opt-out must win over an adopted loop's stale auto-merge. The
+    //     widening direction (a review-only live loop adopted by an auto-merge caller) is deliberately
+    //     NOT done here: that loop's `pr.finalize` already read converge-only, so flipping its variable
+    //     could force a merge the operator never approved. (A review-only loop that already CONVERGED
+    //     is terminal, so it never reaches this branch — it reopens below with the fresh run's intent.)
+    {
       // A WITHDRAWAL lands before any lock wait or network read below (PR #1314 review):
       // `unionDependencies` takes the PR's dependency lock, which the land-time `pr.merge` worker holds
       // through landing, so a hold applied after it would only arrive once the worker had already
       // re-read `merge_requested = 1` and merged. A RELEASE stays after the dependency union, so the
       // restored intent never races ahead of a newly recorded prerequisite.
-      const withdrawing = !mergeIntent;
-      if (withdrawing) await reconcileMergeIntent();
       const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
       try {
         const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "", SUBMIT_META_TIMEOUT_MS);

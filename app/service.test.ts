@@ -1838,6 +1838,34 @@ test("a review-only adopter applies the merge-stage hold before waiting on the d
   });
 });
 
+// PR #1311 review: a legacy merge-stage row (`max_rounds` NULL) pays a reporting-only engine read of
+// `maxRounds`. That read must never delay the withdrawal: the land-time intent check runs while it is
+// still pending and must already see `merge_requested = 0`.
+test("a review-only adopter withdraws merge intent before awaiting deferred legacy reporting reads (issue #1125)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1, max_rounds: null });
+    let release: () => void = () => {};
+    let reads = 0;
+    (merging.engine as any).searchVariables = async (q: any) => {
+      reads++;
+      await new Promise<void>((r) => (release = r));
+      return q.name === "maxRounds" ? [{ name: "maxRounds", processInstanceKey: q.processInstanceKey, scopeKey: q.processInstanceKey, value: "7" }] : [];
+    };
+    const adopting = submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(reads > 0, true, "the reporting read is in flight");
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "land-time intent check sees the withdrawal while the read is pending");
+    release();
+    const res: any = await adopting;
+    assertEquals(adoptHead(res), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(res.adoption.before.maxRoundsSource, "legacy-engine", "the report still carries the pre-withdrawal engine budget");
+    assertEquals(res.adoption.before.maxRounds, 7);
+  });
+});
+
 // PR #1314 review: adoption racing the finalize handoff (`startMerge` re-pointed `process_key` to the
 // merge loop but `converged_at` is not stamped yet) must retry and still apply the hold, never answer
 // "reconciled" with the hold silently skipped.
