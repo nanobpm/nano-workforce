@@ -1815,3 +1815,28 @@ test("issue #1078: release-time replay re-files a failed sweep exactly once, wit
     assertEquals(calls.filter((c) => c.startsWith("comment")).length, 0);
   });
 });
+
+test("issue #1078: creation succeeds but its response fails — the replay finds the REAL filed issue by its redaction-proof marker, no duplicate", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    // A token-shaped fingerprint: redaction rewrites it in the kept findings AND in the issue body.
+    const original = ["xoxb", "1234567890", "abcdefghij"].join("-");
+    const { findings } = parseFindings([finding({ fingerprint: original })]);
+    // The first attempt's createIssue lands on GitHub, then the response is lost.
+    const filed: FrictionIssue[] = [];
+    const failing = githubStub(filed).github;
+    failing.createIssue = async (_repo, issue) => {
+      filed.push({ number: 42, url: "https://github.com/acme/friction/issues/42", title: issue.title, body: issue.body });
+      throw new Error("GitHub 502 after create");
+    };
+    await assertRejects(() => fileFindings({ github: failing, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS, sweepKey: "S1" }, findings));
+    await markFailed(data, "S1", "GitHub 502", new Date("2026-01-02T00:01:00.000Z"), findings);
+    // The replay sees exactly what GitHub stored (the redacted body) and must match it.
+    const { github, created } = githubStub(filed);
+    const res = await replayFailedFilings(data, { github, config: CONFIG, leaseHeld: HELD }, new Date("2026-01-02T12:00:00.000Z"), "S2");
+    assertEquals(res, { replayed: ["S1"], failed: [] });
+    assertEquals(created.length, 0, "no duplicate issue");
+    assertEquals((await frictionSweeps(data).get("S1"))?.created_issues, "https://github.com/acme/friction/issues/42");
+  });
+});

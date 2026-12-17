@@ -824,6 +824,18 @@ export function sweepMarker(sweepKey: string): string {
   return `<!-- nano-friction-sweep: ${sweepKey.replace(/[^A-Za-z0-9_.:-]/g, "")} -->`;
 }
 
+/** The redaction-proof dedupe marker: the sha256 of the UNREDACTED fingerprint, written outside the
+ *  redacted body so a replay (whose kept findings were redacted) still finds the issue (issue #1078). */
+export function fingerprintShaMarker(sha: string): string {
+  return `<!-- nano-friction-fingerprint-sha: ${sha} -->`;
+}
+
+/** Parse the {@link fingerprintShaMarker} digest out of an issue body (`null` when absent). */
+export function parseFingerprintShaMarker(body: string): string | null {
+  const m = /<!-- nano-friction-fingerprint-sha: ([0-9a-f]{64}) -->/.exec(body);
+  return m ? (m[1] ?? null) : null;
+}
+
 /** Parse the fingerprint marker out of a filed finding's body (`null` when absent). */
 export function parseFingerprintMarker(body: string): string | null {
   const m = /<!-- nano-friction-fingerprint: ([a-z0-9][a-z0-9-]*) -->/.exec(body);
@@ -1475,10 +1487,13 @@ export interface FileResult {
 }
 
 function issueBody(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
-  return redact(
+  // The dedupe markers are appended AFTER redaction: they are computed from the stable, unredacted
+  // fingerprint (as a digest, so no raw text leaks) and the sweep key, so redaction can never alter
+  // or strip them — a replay must always find the issue it already filed (issue #1078).
+  const markers = [fingerprintShaMarker(f.filedFingerprintSha ?? fingerprintSha(f.fingerprint)), ...(marker ? [marker] : [])];
+  return `${markers.join("\n")}\n${redact(
     [
       fingerprintMarker(f.fingerprint),
-      ...(marker ? [marker] : []),
       `**Fix surface:** ${f.fixSurface}  `,
       `**Target repo:** ${f.targetRepo}  `,
       `**Observed:** ${f.occurrences} occurrence(s) across ${f.runs} run(s), window ${window.start} → ${window.end}`,
@@ -1492,19 +1507,18 @@ function issueBody(f: FrictionFinding, window: { start: string; end: string }, l
       "",
       "_Filed by the nano-workforce friction sweep (nanobpm/nano-workforce#1073)._",
     ].join("\n"),
-  );
+  )}`;
 }
 
 function recurrenceComment(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
-  return redact(
+  return `${marker ? `${marker}\n` : ""}${redact(
     [
-      ...(marker ? [marker] : []),
       `Seen again: ${f.occurrences} occurrence(s) across ${f.runs} run(s) in ${window.start} → ${window.end}.`,
       "",
       f.evidence || "_(no new evidence supplied)_",
       ...evidenceSection(links),
     ].join("\n"),
-  );
+  )}`;
 }
 
 /** File the analyst's findings. Dedupes by fingerprint against the open `friction` issues (a match
@@ -1538,11 +1552,14 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     const { issues, more } = await deps.github.listIssuesPage(deps.config.repo, FRICTION_LABEL, page);
     for (const issue of issues) {
       const fp = parseFingerprintMarker(issue.body);
-      if (!fp) continue;
-      const prev = openByFp.get(fp);
-      // Prefer an open issue carrying the marker over a closed one.
-      if (!prev || (prev.state === "closed" && issue.state !== "closed")) openByFp.set(fp, issue);
-      const sha = fingerprintSha(fp);
+      // The redaction-proof digest marker wins; a legacy issue without one falls back to its slug.
+      const sha = parseFingerprintShaMarker(issue.body) ?? (fp ? fingerprintSha(fp) : null);
+      if (fp) {
+        const prev = openByFp.get(fp);
+        // Prefer an open issue carrying the marker over a closed one.
+        if (!prev || (prev.state === "closed" && issue.state !== "closed")) openByFp.set(fp, issue);
+      }
+      if (!sha) continue;
       const prevSha = openBySha.get(sha);
       if (!prevSha || (prevSha.state === "closed" && issue.state !== "closed")) openBySha.set(sha, issue);
     }
@@ -1560,7 +1577,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     // number would attach evidence to an unrelated finding and bypass the new-finding thresholds.
     // A replay also matches the ORIGINAL filing's fingerprint (by digest) — redaction of the kept
     // findings may have changed it, and a missed match would open a duplicate issue (issue #1078).
-    const match = openByFp.get(f.fingerprint) ?? (f.filedFingerprintSha ? openBySha.get(f.filedFingerprintSha) : undefined);
+    const match = openBySha.get(f.filedFingerprintSha ?? fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint);
     // Never trust the analyst's counts alone: take the smaller of its figure and the host recount —
     // for recurrences too, and skip one the persisted signals do not support at all.
     const seen = deps.observed(f.signalFingerprints ?? []);
