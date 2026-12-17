@@ -77,7 +77,7 @@ export interface StallProbeDeps {
   /** Commit to merge work for a work verdict (issue #1364 review): re-checks stage, lane and lock under
    *  the repo mutex and records the claim (`waiting_merge` → `merging`). False → keep waiting. Optional
    *  so GitHub-only tests need not stub it. */
-  commitWork?: (data: DataLayer, engine: EngineClient | null, prKey: string, mergeState: string) => Promise<boolean>;
+  commitWork?: (data: DataLayer, engine: EngineClient | null, prKey: string, mergeState: string, processKey?: string | null) => Promise<boolean>;
 }
 
 /** Verdicts whose `gw-mergeable` arm runs merge work under the repo lock (merge, CI-fix, rebase). */
@@ -156,8 +156,15 @@ const realDeps: StallProbeDeps = {
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
   reacquireLock: claimMergeWorkLock,
-  commitWork: (data, engine, prKey, mergeState) =>
-    commitMergeWork(data, engine, prKey, mergeState === "ready" ? async () => (await mergeLaneDecisionForPr(data, prKey))?.isHeld === true : undefined),
+  commitWork: (data, engine, prKey, mergeState, processKey) =>
+    commitMergeWork(
+      data,
+      engine,
+      prKey,
+      mergeState === "ready" ? async () => (await mergeLaneDecisionForPr(data, prKey))?.isHeld === true : undefined,
+      undefined,
+      processKey,
+    ),
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
@@ -258,7 +265,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // WORK CLAIM (issue #1364 review): a work verdict records its claim atomically with a final stage /
   // lane / lock check, so the poller's lane parking can neither strip the hold from in-flight CI-fix /
   // rebase nor be bypassed by a merge. A refused claim is a bounded lock/lane wait like the gate above.
-  if (WORK_VERDICTS.has(mergeState) && deps.commitWork && !(await deps.commitWork(app.data, app.engine ?? null, job.variables.prKey, mergeState))) {
+  if (WORK_VERDICTS.has(mergeState) && deps.commitWork && !(await deps.commitWork(app.data, app.engine ?? null, job.variables.prKey, mergeState, job.processInstanceKey == null ? null : String(job.processInstanceKey)))) {
     app.log.info("merge-stall-probe: merge work not claimable (lane or lock wait) — deferring", { prKey: job.variables.prKey, mergeState });
     return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", [], false, true) };
   }

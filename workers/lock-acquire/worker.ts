@@ -4,7 +4,7 @@
 // re-entering this task — feature.bpmn (a feature run, parked as status `waiting_lock`, run key
 // `featureKey`) and convergence-loop.bpmn (a PR run, run key `prKey`, issue #1316).
 import type { AppJobHandler } from "@nanobpm/urban";
-import { acquireRepoLock, coveringRunFor, lockModeOf, lockRunKeyOf } from "../../app/repoLockStore.ts";
+import { acquireRepoLock, grantCoveredPrRun, lockModeOf, lockRunKeyOf } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["lock.acquire"];
@@ -17,15 +17,17 @@ const handler: AppJobHandler<In> = async (job, app) => {
   }
   // A PR run handed off by a feature run that still holds its lock runs UNDER that lock (issue #1316):
   // queueing its own request would deadlock an exclusive feature run against its own child.
+  const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+  // The cover is fenced on the PR's published owner, under the repo mutex (issue #1364 review): an
+  // unpublished or superseded instance is granted nothing and re-checks, like an independent acquire.
   if (!featureKey) {
-    const coveredBy = await coveringRunFor(app.data, repo, runKey);
-    if (coveredBy) {
-      app.log.info("lock.acquire", { runKey, repo, coveredBy, granted: true });
-      return { lockGranted: true };
+    const covered = await grantCoveredPrRun(app.data, { repo, prKey: runKey, processKey });
+    if (covered !== "uncovered") {
+      app.log.info("lock.acquire", { runKey, repo, covered: true, granted: covered === "granted" });
+      return { lockGranted: covered === "granted" };
     }
   }
   const mode = lockModeOf(job.variables.lockMode);
-  const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
   const { granted } = await acquireRepoLock(app.data, app.engine, { repo, runKey, mode, processKey });
   app.log.info("lock.acquire", { runKey, repo, mode, granted });
   return { lockGranted: granted };

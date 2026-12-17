@@ -632,3 +632,35 @@ test("review #12: a stale owner never parks the cross-repo parent hold", async (
   assertEquals(await parkPrRunSharedHold(data, engine, "o/r#50", { status: "waiting_deps", processKey: "c6" }), "stale");
   assertEquals(lockRow(raw, "i/x#1")?.state, "held");
 });
+
+test("review #13: a parent-covered PR run is granted only once this instance is the PR's published owner", async () => {
+  const { data, raw, engine, app } = world();
+  feature(raw, "o/r#1", "running", "f1", "o/r#50");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "f1" });
+  // Before submitPr publishes ownership: no PR row yet.
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c1"), app), { lockGranted: false }, "unpublished: no grant");
+  pr(raw, "o/r#50", "converging", null);
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c1"), app), { lockGranted: false }, "null owner: no grant");
+  raw.exec(`UPDATE pull_requests SET process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c1"), app), { lockGranted: false }, "another owner: no grant");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c2"), app), { lockGranted: true }, "the published owner is covered");
+  assertEquals(lockRow(raw, "o/r#50"), undefined, "no second lock row behind its own parent");
+});
+
+test("review #13: a merge-work claim is fenced on the PR owner and stage; a zero-row update is not a claim", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_merge", "mA");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+  const status = () => (raw.prepare(`SELECT status FROM pull_requests WHERE pr_key = 'o/r#1'`).get() as { status: string }).status;
+  // A successor took ownership at `converging`: the retired loop's probe must not claim.
+  raw.exec(`UPDATE pull_requests SET status = 'converging', process_key = 'cB' WHERE pr_key = 'o/r#1'`);
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", undefined, undefined, "mA"), false, "retired owner refused");
+  raw.exec(`UPDATE pull_requests SET process_key = 'mA' WHERE pr_key = 'o/r#1'`);
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", undefined, undefined, "mA"), false, "converging stage refused");
+  assertEquals(status(), "converging");
+  raw.exec(`UPDATE pull_requests SET status = 'waiting_merge' WHERE pr_key = 'o/r#1'`);
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", undefined, undefined, "mB"), false, "a non-owner refused");
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", undefined, undefined, "mA"), true, "the owner claims");
+  assertEquals(status(), "merging");
+  assertEquals(await commitMergeWork(full, engine, "o/r#1", undefined, undefined, "mA"), true, "an idempotent re-claim by the owner");
+});

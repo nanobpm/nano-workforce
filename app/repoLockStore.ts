@@ -532,6 +532,27 @@ export async function coveringRunFor(data: DataLayer, repo: string, prKey: strin
 }
 
 /**
+ * Grant PR run `prKey` under its parent's covering lock (issue #1364 review) — the same incarnation
+ * fence {@link acquireRepoLock} applies, checked UNDER the repo mutex, without creating a second lock
+ * row: the cover is honoured only while `processKey` is the PR's published, live owner. Returns
+ * `"granted"` (covered and owned), `"fenced"` (covered, but this instance is not — or not yet — the
+ * owner: grant nothing; the run re-checks), or `"uncovered"` (lock in its own right).
+ */
+export async function grantCoveredPrRun(
+  data: DataLayer,
+  input: { repo: string; prKey: string; processKey: string | null },
+): Promise<"granted" | "fenced" | "uncovered"> {
+  const repo = normaliseRepo(input.repo);
+  return withKeyLock(lockKey(repo), async () => {
+    if (!(await coveringRunFor(data, repo, input.prKey))) return "uncovered";
+    if (!input.processKey) return "fenced";
+    const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
+    if (exists.length === 0) return "fenced";
+    return (await isLiveIncarnation(data, input.prKey, input.processKey)).live ? "granted" : "fenced";
+  });
+}
+
+/**
  * Hand a PR run's live lock to the instance that now owns the run (issue #1316): `startMerge` moves the
  * PR run from its convergence-loop instance to a merge-loop instance, so the lock row's incarnation
  * binding follows it — otherwise `nwf cancel` of the merge-loop instance (which releases by process key)
@@ -712,20 +733,35 @@ export async function commitMergeWork(
   prKey: string,
   laneHeld?: () => Promise<boolean>,
   now?: string,
+  processKey?: string | null,
 ): Promise<boolean> {
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
+  // Ownership/stage fence (issue #1364 review): only the PR's CURRENT owner may claim, and only from
+  // `waiting_merge` (or an idempotent re-claim of its own `merging`). A retired merge loop's timer probe
+  // must never dispatch fix-ci/rebase alongside a successor without a recorded claim.
+  const owner = processKey == null ? null : String(processKey);
+  const fenced = async (): Promise<boolean> => {
+    const cur = (await data.open().query<{ status: string; process_key: string | number | null }>(
+      `SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`,
+      [prKey],
+    ))[0];
+    if (!cur) return false;
+    if (owner !== null && (cur.process_key == null ? "" : String(cur.process_key)) !== owner) return false;
+    return cur.status === "waiting_merge" || cur.status === "merging";
+  };
+  if (!(await fenced())) return false;
   if (!(await reacquireCrossRepoParents(data, engine, repo, prKey, now ?? new Date().toISOString(), true))) return false;
   return withKeyLock(lockKey(repo), async () => {
     const ts = now ?? new Date().toISOString();
     const db = data.open();
-    const cur = (await db.query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
-    if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
+    if (!(await fenced())) return false;
     if (laneHeld && (await laneHeld())) return false;
     if (!(await reacquireUnderMutex(data, engine, repo, prKey, ts))) return false;
-    await db.exec(`UPDATE "pull_requests" SET "status" = 'merging', "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'waiting_merge'`, [ts, prKey]);
-    return true;
+    const res = await db.exec(`UPDATE "pull_requests" SET "status" = 'merging', "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'waiting_merge'`, [ts, prKey]);
+    // A zero-row update is only a success when it is this owner's own (verified) idempotent claim.
+    return res.changed > 0 || (await fenced());
   });
 }
 
