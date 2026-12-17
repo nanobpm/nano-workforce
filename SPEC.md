@@ -917,10 +917,22 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   broken by PR age (older leads). **Enrollment never strands:** a failed overlap read or
   edge commit is logged and the run proceeds without that edge. **Bounded wait:**
   *wait: deps merged* races a `depsWaitTimeout` timer (`NANO_PR_DEPS_WAIT_TIMEOUT`,
-  default `PT24H`) that escalates to a human. **Land-time re-check:** `pr.merge`
+  default `PT24H`) that escalates to a human when a hard dependency is pending. **Land-time re-check:** `pr.merge`
   re-reads every recorded dependency under the PR's dependency lock (the lock every edge
   writer takes) and, if one is still pending, returns `deps-pending` and re-parks at the
   bounded dependency wait instead of landing.
+  **Overlap ordering is soft; readiness decides it on every poll** (issue
+  https://github.com/nanobpm/nano-workforce/issues/1397). Each poll pass
+  (`reevaluateOverlapOrdering`) checks every `overlap` edge: when the follower is
+  merge-ready (`waiting_deps`/`waiting_lane`/`waiting_merge`/`queued`/`merging`) and the
+  leader is not, the edge is reversed — or dropped if reversing would close a cycle — so
+  the ready PR lands first and the other rebases on it. A resubmitted PR's overlap pass
+  re-derives its own overlap edges from current readiness (a stale reverse edge is
+  replaced, not honoured). When the dependency-wait timer fires, `pr.deps-timeout`
+  releases every pending overlap edge and re-enters the wait; only a pending declared or
+  agent-discovered dependency escalates. `/status` gives each overlap a `reason`
+  (`leader ready` / `follower not ready`). Declared and agent-discovered edges are hard
+  and never swapped.
 - **Mergeability** — the poller classifies GitHub's `mergeStateStatus`, but a
   first-class `isDraft` guard runs *first* (`classifyMergeability`, `app/github.ts`):
   a draft PR is `draft` regardless of `mergeStateStatus`. Otherwise, by status:

@@ -148,13 +148,18 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [prKey, relation, files]
+            required: [prKey, relation, files, reason]
             properties:
               prKey:
                 type: string
               relation:
                 type: string
                 enum: [waits-on, leads]
+              reason:
+                type: string
+                description: >-
+                  Why the overlap edge currently holds (issue #1397): `leader ready`, `follower not
+                  ready`, or a pending swap.
               files:
                 type: array
                 items:
