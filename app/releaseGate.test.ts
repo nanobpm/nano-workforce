@@ -7,8 +7,15 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
-import { DEFERRED_LABEL, type DeferredIssue, deferredFollowUpBody } from "./deferredFollowUp.ts";
-import { RELEASE_APPROVAL_ELEMENT, type ReleaseGateGithub, releaseApprovalQuestion, releaseGates, setReleaseGateGithubFactory } from "./releaseGate.ts";
+import { DEFERRED_LABEL, type DeferredIssue, deferredFollowUpBody, type ReleaseGateGithub } from "./deferredFollowUp.ts";
+import {
+  RELEASE_APPROVAL_ELEMENT,
+  ReleaseGateInputError,
+  releaseApprovalQuestion,
+  releaseGates,
+  setReleaseGateGithubFactory,
+  validateReleaseDecision,
+} from "./releaseGate.ts";
 import { userTaskKindLabel } from "./userTasks.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -26,9 +33,10 @@ const issue = (n: number, pr: number): DeferredIssue => ({
 function stub(open: DeferredIssue[]): ReleaseGateGithub {
   return {
     listOpenDeferred: async () => open,
-    latestRelease: async () => ({ tag: "v1.0.0", publishedAt: "2026-12-05T00:00:00Z" }),
-    // PR 1 merged after the release, PR 2 before it.
-    prMergedAt: async (_repo, n) => (n === 1 ? "2026-12-10T00:00:00Z" : n === 2 ? "2026-11-01T00:00:00Z" : null),
+    latestRelease: async () => ({ tag: "v1.0.0" }),
+    // PR 1 is not in the v1.0.0 tag, PR 2 is.
+    prMerge: async (_repo, n) => (n === 1 || n === 2 ? { mergedAt: "2026-12-01T00:00:00Z", mergeCommitSha: `sha${n}` } : null),
+    tagContains: async (_repo, tag, sha) => tag === "v1.0.0" && sha === "sha2",
   };
 }
 
@@ -105,4 +113,24 @@ test("#1359 nothing merged since the last release: the gate clears; a closed fol
   assertEquals(db.all<{ issue_key: string }>("SELECT issue_key FROM deferred_followups_open").map((r) => r.issue_key), [`${REPO}#11`]);
   assertEquals(DEFERRED_LABEL, "deferred-from-review");
   assertEquals((await app.api?.call("startReleaseGate", { body: { repo: "nope" } }))?.status, 400);
+});
+
+test("#1359 the record step fails closed on a missing/unknown decision or blank triage", () => {
+  assertEquals(validateReleaseDecision("approve", " #10 fixed "), { decision: "approve", triage: "#10 fixed" });
+  assertEquals(validateReleaseDecision("block", "#10 carried forward").decision, "block");
+  for (const [d, t] of [
+    [null, "x"],
+    ["", "x"],
+    ["yes", "x"],
+    ["approve", null],
+    ["approve", "   "],
+  ] as const) {
+    let threw = false;
+    try {
+      validateReleaseDecision(d, t);
+    } catch (err) {
+      threw = err instanceof ReleaseGateInputError;
+    }
+    assert(threw, `rejects decision=${String(d)} triage=${String(t)}`);
+  }
 });

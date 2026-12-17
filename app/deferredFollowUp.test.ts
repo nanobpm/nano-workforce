@@ -8,7 +8,8 @@ import {
   type DeferredIssue,
   deferredFollowUpBody,
   fileDeferredFollowUp,
-  isLabelAlreadyExists,
+  ensureLabelVia,
+  isTagContainsStatus,
   knownLimitationsSection,
   parseDeferredSource,
   releaseGateItems,
@@ -51,8 +52,44 @@ test("#1359 fileDeferredFollowUp ensures the label on demand, then files the lab
   );
   assert.deepEqual(calls, [`label o/r ${DEFERRED_LABEL}`, `issue o/r ${DEFERRED_LABEL} Deferred from https://github.com/o/r/pull/7 at 68de21c`]);
   assert.equal(made.url, "https://github.com/o/r/issues/9");
-  assert.ok(isLabelAlreadyExists(new Error("GitHub POST repos/o/r/labels → 422 already_exists")));
-  assert.ok(!isLabelAlreadyExists(new Error("→ 500")));
+});
+
+test("#1359 ensureLabelVia: checks first, creates when absent, tolerates a concurrent create, rethrows a real failure", async () => {
+  const run = async (existsSeq: boolean[], createFails: boolean) => {
+    const log: string[] = [];
+    let i = 0;
+    const p = ensureLabelVia({
+      exists: async () => {
+        log.push("exists");
+        return existsSeq[i++] ?? false;
+      },
+      create: async () => {
+        log.push("create");
+        // The gh transport's duplicate-label error carries no "already_exists" text.
+        if (createFails) throw new Error("gh: Validation Failed (HTTP 422)");
+      },
+    });
+    return { p, log };
+  };
+  const present = await run([true], false);
+  await present.p;
+  assert.deepEqual(present.log, ["exists"]);
+  const absent = await run([false], false);
+  await absent.p;
+  assert.deepEqual(absent.log, ["exists", "create"]);
+  const raced = await run([false, true], true);
+  await raced.p;
+  assert.deepEqual(raced.log, ["exists", "create", "exists"]);
+  const broken = await run([false, false], true);
+  await assert.rejects(broken.p, /Validation Failed/);
+});
+
+test("#1359 tag containment: only behind/identical mean already released (fail closed otherwise)", () => {
+  assert.ok(isTagContainsStatus("behind"));
+  assert.ok(isTagContainsStatus("identical"));
+  assert.ok(!isTagContainsStatus("ahead"));
+  assert.ok(!isTagContainsStatus("diverged"));
+  assert.ok(!isTagContainsStatus(""));
 });
 
 test("#1359 release-gate mode is per repo and defaults to approval", () => {
@@ -61,7 +98,7 @@ test("#1359 release-gate mode is per repo and defaults to approval", () => {
   assert.equal(releaseGateMode("o/r", "o/r=bogus"), "approval");
 });
 
-test("#1359 gate items: only follow-ups whose source PR merged since the last release", () => {
+test("#1359 gate items: only follow-ups whose source PR merged and is not in the last release tag", () => {
   const issue = (n: number, pr: number): DeferredIssue => ({
     number: n,
     url: `https://github.com/o/r/issues/${n}`,
@@ -69,12 +106,16 @@ test("#1359 gate items: only follow-ups whose source PR merged since the last re
     body: deferredFollowUpBody({ prUrl: `https://github.com/o/r/pull/${pr}`, head: HEAD, summary: "s", reason: "r" }),
     createdAt: "2026-12-01T00:00:00Z",
   });
-  const merged: Record<number, string | null> = { 1: "2026-12-10T00:00:00Z", 2: "2026-11-01T00:00:00Z", 3: null };
+  // PR 1 is not in the last tag, PR 2 is, PR 3 is unmerged. Inclusion is by tag, not by date: PR 1's
+  // merge time predates PR 2's, yet only PR 2 is in the tag (a late-published release).
+  const merged: Record<number, { mergedAt: string; inLastRelease: boolean } | null> = {
+    1: { mergedAt: "2026-11-01T00:00:00Z", inLastRelease: false },
+    2: { mergedAt: "2026-12-10T00:00:00Z", inLastRelease: true },
+    3: null,
+  };
   const issues = [issue(12, 3), issue(11, 2), issue(10, 1), { ...issue(13, 1), body: "hand-filed, no backlink" }];
-  const items = releaseGateItems(issues, (s) => merged[s.number] ?? null, "2026-12-01T00:00:00Z");
+  const items = releaseGateItems(issues, (s) => merged[s.number] ?? null);
   assert.deepEqual(items.map((i) => i.number), [10]);
-  // No release yet: every merged source counts.
-  assert.deepEqual(releaseGateItems(issues, (s) => merged[s.number] ?? null, null).map((i) => i.number), [10, 11]);
   assert.ok(knownLimitationsSection(items).startsWith("## Known limitations\n\n- f10 (https://github.com/o/r/issues/10"));
   assert.equal(knownLimitationsSection([]), "");
   assert.ok(releaseGateListing(items).startsWith("#10 f10"));

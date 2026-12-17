@@ -19,6 +19,7 @@ import {
   releaseGateItems,
   releaseGateListing,
   releaseGateMode,
+  type SourceMerge,
   syncDeferredFollowUps,
 } from "./deferredFollowUp.ts";
 
@@ -96,14 +97,23 @@ export async function collectReleaseGate(
   const open = await deps.github.listOpenDeferred(gate.repo);
   syncDeferredFollowUps(deps.data.source().db, gate.repo, open);
   const release = await deps.github.latestRelease(gate.repo);
-  const merged = new Map<string, string | null>();
+  const merged = new Map<string, SourceMerge | null>();
   for (const issue of open) {
     const src = parseDeferredSource(issue.body);
     if (!src) continue;
     const key = `${src.repo}#${src.number}`;
-    if (!merged.has(key)) merged.set(key, await deps.github.prMergedAt(src.repo, src.number));
+    if (merged.has(key)) continue;
+    const pr = await deps.github.prMerge(src.repo, src.number);
+    // Inclusion is decided against the last release TAG's commit (in the source PR's repo), never a
+    // publication date — a late-published release must not hide a merge its tag does not contain.
+    // A source PR in another repo is not part of this repo's tag, so it counts as unreleased.
+    const inLastRelease =
+      pr !== null && release !== null && src.repo.toLowerCase() === gate.repo.toLowerCase()
+        ? await deps.github.tagContains(gate.repo, release.tag, pr.mergeCommitSha)
+        : false;
+    merged.set(key, pr ? { mergedAt: pr.mergedAt, inLastRelease } : null);
   }
-  const items = releaseGateItems(open, (s) => merged.get(`${s.repo}#${s.number}`) ?? null, release?.publishedAt ?? null);
+  const items = releaseGateItems(open, (s) => merged.get(`${s.repo}#${s.number}`) ?? null);
   const deferredListing = releaseGateListing(items);
   const knownLimitations = knownLimitationsSection(items);
   const status = items.length === 0 ? "clear" : gate.mode === "notes" ? "noted" : "awaiting_approval";
@@ -142,13 +152,26 @@ export function releaseApprovalQuestion(row: Pick<ReleaseGateRow, "repo" | "last
   );
 }
 
-/** The record step: stamp the human decision (or the automatic outcome) on the gate row. */
+/** Pure: validate the release-approval completion. Fails closed: a missing/unknown decision or a
+ *  blank triage is never inferred as approval (the record step only follows the human task, so
+ *  incomplete variables — e.g. a direct engine completion — must raise an incident instead). */
+export function validateReleaseDecision(decision: string | null | undefined, triage: string | null | undefined): { decision: "approve" | "block"; triage: string } {
+  const d = (decision ?? "").trim();
+  if (d !== "approve" && d !== "block") {
+    throw new ReleaseGateInputError(`release decision must be approve or block (got ${JSON.stringify(decision ?? null)})`);
+  }
+  const t = (triage ?? "").trim();
+  if (t === "") throw new ReleaseGateInputError("release triage is required: triage each item as fixed, waived (with a reason) or carried forward");
+  return { decision: d, triage: t };
+}
+
+/** The record step: stamp the validated human decision and triage on the gate row. */
 export async function recordReleaseGateDecision(
   data: DataLayer,
   gate: { gateKey: string; decision: string | null; triage: string | null },
 ): Promise<string> {
-  const decision = gate.decision === "block" ? "block" : "approve";
+  const { decision, triage } = validateReleaseDecision(gate.decision, gate.triage);
   const status = decision === "block" ? "blocked" : "approved";
-  await releaseGates(data).update(gate.gateKey, { status, decision, triage: gate.triage, updated_at: new Date().toISOString() });
+  await releaseGates(data).update(gate.gateKey, { status, decision, triage, updated_at: new Date().toISOString() });
   return status;
 }
