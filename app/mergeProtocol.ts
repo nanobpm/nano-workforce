@@ -17,6 +17,7 @@
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
 import { fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
+import { type OverlapPolicy, parseOverlapPolicy } from "./overlapPolicy.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -59,6 +60,8 @@ export interface MergeProtocol {
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
    * rounds (issue #1133, app/autoAccept.ts). Absent/0 = off; a per-run setting overrides it. */
   autoAcceptAfterRounds?: number;
+  /** Overlap-serialisation knobs (issue #1279, app/overlapPolicy.ts). Absent = the defaults. */
+  overlap?: OverlapPolicy;
   /** Per-repo switch for the closer-look assessor agent (issue #1398, app/closerLookAssessor.ts).
    * Absent/true = on; `false` = every thread-less "Needs a closer look" verdict goes to a human. */
   closerLookAssessor?: boolean;
@@ -148,6 +151,7 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
+    ...(raw.overlap !== undefined ? { overlap: parseOverlapPolicy(raw.overlap) } : {}),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
   };
 }

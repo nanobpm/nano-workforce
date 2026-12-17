@@ -144,17 +144,19 @@ components:
           type: array
           description: >-
             Other in-flight PRs in the same repo that change the same files (issue #1134). `waits-on`:
-            this PR merges after that one; `leads`: that PR waits on this one.
+            this PR merges after that one; `leads`: that PR waits on this one; `informational`: the two
+            merge cleanly together, so neither waits; `released`: the head-of-line cap dropped the wait
+            (issue #1279).
           items:
             type: object
             additionalProperties: false
-            required: [prKey, relation, files, reason]
+            required: [prKey, relation, files, reason, otherStatus, otherRound, waitingSince]
             properties:
               prKey:
                 type: string
               relation:
                 type: string
-                enum: [waits-on, leads]
+                enum: [waits-on, leads, informational, released]
               reason:
                 type: string
                 description: >-
@@ -164,6 +166,18 @@ components:
                 type: array
                 items:
                   type: string
+              otherStatus:
+                type: string
+                nullable: true
+                description: "The other PR's status, when tracked (issue #1279)."
+              otherRound:
+                type: integer
+                nullable: true
+                description: "The other PR's convergence round, when tracked (issue #1279)."
+              waitingSince:
+                type: string
+                nullable: true
+                description: "`waits-on` only: since when this PR has waited in `waiting_deps` (issue #1279)."
         waitReason:
           type: string
           nullable: true

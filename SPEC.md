@@ -933,6 +933,25 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   agent-discovered dependency escalates. `/status` gives each overlap a `reason`
   (`leader ready` / `follower not ready`). Declared and agent-discovered edges are hard
   and never swapped.
+  **Overlap, part 3 (issue #1279):**
+  - *Only real collisions count.* Files matching the repo's ignored globs never count.
+    The defaults are `tests/**`, `test/**`, `**/__tests__/**`, `**/*.test.*`, `**/*.spec.*`,
+    `**/*.md` and `docs/**`. Before an edge is added, `git merge-tree --write-tree` checks
+    the two PR heads (`app/mergeTreeCheck.ts`). If they merge cleanly, the pair is recorded
+    as `informational`: no edge. A conflict adds the edge. If the check can't run, the
+    file rule applies.
+  - *Head-of-line cap.* Readiness ordering is `reevaluateOverlapOrdering`'s (issue #1397,
+    above). For a follower waiting in `waiting_deps`, `reconcileOverlapLeaders` drops an
+    automatic edge and the pair is recorded as `released` if the leader
+    has had more than N rounds (default 4) — unless it is already `queued`/`merging` — or
+    has been `escalated` for more than M minutes (default 30).
+  - N, M and the ignored globs are per-repo settings, set in the merge-protocol
+    descriptor's `overlap` block: `{ "ignore": [...], "maxLeaderRounds": N,
+    "maxLeaderEscalatedMinutes": M }`.
+  - `/status` overlaps and the PR body show the other PR's status and round, and how long
+    the follower has waited (`pull_requests.waiting_deps_since`, stamped by a trigger on
+    entry to `waiting_deps`). The poller refreshes a body whenever these displayed values
+    change, not only when the order flips.
 - **Mergeability** — the poller classifies GitHub's `mergeStateStatus`, but a
   first-class `isDraft` guard runs *first* (`classifyMergeability`, `app/github.ts`):
   a draft PR is `draft` regardless of `mergeStateStatus`. Otherwise, by status:
