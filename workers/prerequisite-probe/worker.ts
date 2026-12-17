@@ -17,15 +17,18 @@ interface In {
   lastAttempt?: unknown;
 }
 
-type PrReader = (repo: string, n: number) => Promise<{ merged: boolean; state: string } | null>;
+/** `fresh` bypasses the gh snapshot cache — set on the last-attempt probe, where a stale `open`
+ *  snapshot of an already-merged parent would mis-settle the wait as `timed_out` and escalate. */
+type PrReader = (repo: string, n: number, fresh: boolean) => Promise<{ merged: boolean; state: string } | null>;
 
 export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, unknown>> {
   return async (job, app) => {
     const parent = parsePr(job.variables.prerequisitePr);
     if (!parent) throw new Error("prerequisite-probe: prerequisitePr absent — the implement-cell park arm has regressed");
     const subjectKey = typeof job.variables.subjectKey === "string" && job.variables.subjectKey ? job.variables.subjectKey : parent.prKey;
-    const st = await read(parent.repo, parent.number).catch((err: unknown) => unreadable(err, app.log));
-    const verdict: ProbeVerdict = classifyParent(st, job.variables.lastAttempt === true);
+    const lastAttempt = job.variables.lastAttempt === true;
+    const st = await read(parent.repo, parent.number, lastAttempt).catch((err: unknown) => unreadable(err, app.log));
+    const verdict: ProbeVerdict = classifyParent(st, lastAttempt);
     app.log.info("prerequisite-probe", { subjectKey, prerequisitePr: parent.prKey, verdict });
     // The edge is owned by the `prerequisite-wait` instance this probe runs in — the ONE place a run
     // parks (implement-cell for epic slices, feature.bpmn after releasing its repo lock). Upserting it
@@ -48,4 +51,4 @@ function unreadable(err: unknown, log: { warn: (m: string, d?: Record<string, un
   return null;
 }
 
-export default makeHandler((repo, n) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? ""));
+export default makeHandler((repo, n, fresh) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? "", { fresh }));

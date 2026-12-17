@@ -68,6 +68,23 @@ test("a closed parent escalates with a question; the last attempt on an open par
   });
 });
 
+test("only the last-attempt probe forces a fresh (uncached) parent read, so a stale open snapshot cannot time out a merged parent", async () => {
+  await withApp(async (data) => {
+    const app = { data, log } as never;
+    const seen: boolean[] = [];
+    // A reader that, like the gh snapshot cache, returns a stale `open` unless asked for a fresh read.
+    const probe = makeProbe(async (_r, _n, fresh) => {
+      seen.push(fresh);
+      return fresh ? { merged: true, state: "merged" } : { merged: false, state: "open" };
+    });
+    const early = await probe(job({ prerequisitePr: "o/r#7", subjectKey: "s" }), app);
+    assertEquals(early.prerequisiteState, "open");
+    const last = await probe(job({ prerequisitePr: "o/r#7", subjectKey: "s", lastAttempt: true }), app);
+    assertEquals(last.prerequisiteState, "merged");
+    assertEquals(seen, [false, true]);
+  });
+});
+
 test("a PR inferred from escalation text must be readable on GitHub to park", async () => {
   await withApp(async (data) => {
     const app = { data, log } as never;
