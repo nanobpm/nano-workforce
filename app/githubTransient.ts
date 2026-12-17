@@ -14,6 +14,8 @@
 // PR head re-read every tick is free), and derives how far to space the poll loop from the remaining
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
+import { attributedSite, graphqlCostOfText, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
+
 export type GithubFailureCause =
   | "rate-limit"
   | "secondary-rate-limit"
@@ -438,10 +440,45 @@ export function resetGithubBudgetForTests(): void {
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** `RequestInit` plus the REQUIRED call-site label (issue #1345 — no default, so a new reader cannot go
+ * unattributed). */
+export type GithubFetchInit = RequestInit & { readonly site: string };
+
+/** Record one token-transport call for quota attribution (issue #1345). Cost: a GraphQL response's
+ * `rateLimit { cost }` when nwf selected it; else the pool's `x-ratelimit-used` delta; a 304 replay is
+ * free. Never consumes the caller's body (reads a clone) and never throws. */
+async function recordFetchCall(site: string, url: string, r: Response, replayed: boolean, started: number): Promise<void> {
+  const pool = urlPool(url, r.headers.get("x-ratelimit-resource"));
+  const delta = usedDelta(pool, r.headers.get("x-ratelimit-used"), r.headers.get("x-ratelimit-reset"));
+  let cost: number | null = replayed ? 0 : delta;
+  if (pool === "graphql" && r.ok) {
+    try {
+      const c = graphqlCostOfText(await r.clone().text());
+      if (c !== null) cost = c;
+    } catch {
+      // keep the header-derived cost
+    }
+  }
+  const remaining = r.headers.get("x-ratelimit-remaining");
+  recordGithubCall({
+    ts: new Date(started).toISOString(),
+    site: attributedSite(site),
+    pool,
+    transport: "token",
+    status: r.status,
+    rateLimited: r.status === 429 || (r.status === 403 && remaining !== null && Number(remaining) === 0),
+    cost,
+    durationMs: Date.now() - started,
+  });
+}
+
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves
  * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
  * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
-export async function githubFetch(url: string, init: RequestInit = {}, fetchImpl: FetchFn = fetch): Promise<Response> {
+export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
+  const { site: rawSite, ...init } = opts ?? { site: "" };
+  const site = requireSite(rawSite);
+  const started = Date.now();
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
   const cacheable = method === "GET";
@@ -452,11 +489,13 @@ export async function githubFetch(url: string, init: RequestInit = {}, fetchImpl
   try {
     r = await fetchImpl(url, { ...init, headers });
   } catch (err) {
+    recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
     throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
       timedOut: err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
     });
   }
   recordGithubQuota(r.headers);
+  await recordFetchCall(site, url, r, cached !== undefined && r.status === 304, started);
   if (cached && r.status === 304) {
     // A 304 may carry CURRENT pagination metadata (a new page appeared): prefer its Link over the
     // cached one and retain it, so a reader never stops paging early on a stale `rel="next"`.

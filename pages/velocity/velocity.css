@@ -150,3 +150,27 @@
   border-radius: 4px;
   padding: 2px 6px;
 }
+
+/* GitHub quota section (issue #1345). */
+.velocity-chart .line.alt2 {
+  stroke: #7ee787;
+}
+
+.velocity-chart .pt.alt2 {
+  fill: #7ee787;
+}
+
+.velocity-chart .legend.alt2 {
+  fill: #7ee787;
+}
+
+.quota-table table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.quota-table th,
+.quota-table td {
+  padding: 2px 12px 2px 0;
+  text-align: left;
+}

@@ -124,7 +124,7 @@ const MAX_PAGES = 20;
 export async function fetchOpenIntermittentIssues(repo: string): Promise<RawIssue[]> {
   const path = `repos/${repo}/issues?state=open&labels=${INTERMITTENT_TEST_LABEL}&per_page=100`;
   if (await useGh()) {
-    const out = await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], {
+    const out = await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "intermittent-tests.fetch-open-intermittent-issues",
       timeoutMs: 60_000,
     });
     return parseIssuesPayload(JSON.parse(out));

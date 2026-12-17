@@ -730,7 +730,7 @@ export function frictionGithub(token: string): FrictionGithub {
         if (Array.isArray(v)) for (const item of v) args.push("-f", `${k}[]=${String(item)}`);
         else args.push("-f", `${k}=${String(v)}`);
       }
-      const out = await runGh(args, { timeoutMs: 60_000 });
+      const out = await runGh(args, { site: "friction.friction-github", timeoutMs: 60_000 });
       return out.trim() === "" ? null : JSON.parse(out);
     }
     if (!token) throw new Error("friction sweep: no GitHub transport (no gh CLI and no GITHUB_TOKEN)");

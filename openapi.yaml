@@ -1440,6 +1440,106 @@ components:
         hosts: { type: array, items: { type: string } }
         tiles: { $ref: "#/components/schemas/CapacityTiles" }
         series: { type: array, items: { $ref: "#/components/schemas/CapacityPoint" } }
+    GithubUsageKeyTotal:
+      type: object
+      description: Attributed GitHub spend for one key (nwf site, agent command, job type or host) over the range (issue 1345).
+      required: [key, calls, uncostedCalls, cost, rateLimitedCalls]
+      properties:
+        key: { type: string }
+        calls: { type: integer }
+        uncostedCalls: { type: integer, description: "Calls counted but not costed (the transport hid the cost)." }
+        cost: { type: number, description: "Points spent by the costed calls." }
+        rateLimitedCalls: { type: integer }
+    GithubUsagePoint:
+      type: object
+      description: One hour of one pool's GitHub spend (issue 1345). `used` is the whole pool's burn (every client) from GET /rate_limit samples; null when the hour has no samples.
+      required: [t, coveredMinutes, used, limit, nwf, agent, unattributed, calls, uncostedCalls]
+      properties:
+        t: { type: string, description: "Hour start (ISO, UTC)." }
+        coveredMinutes: { type: number, description: "Minutes of the hour the pool samples cover." }
+        used: { type: [number, "null"] }
+        limit: { type: [integer, "null"] }
+        nwf: { type: number, description: "Points attributed to nwf's own calls." }
+        agent: { type: number, description: "Points attributed to agent calls reported by the broker." }
+        unattributed: { type: [number, "null"], description: "used minus attributed (the operator's own gh, other tools, uncosted calls)." }
+        calls: { type: integer }
+        uncostedCalls: { type: integer }
+    GithubUsageAlert:
+      type: object
+      description: An hour in which a pool hit 0 remaining or rate-limited calls occurred (issue 1345).
+      required: [t, pool, exhausted, rateLimitedCalls]
+      properties:
+        t: { type: string }
+        pool: { type: string }
+        exhausted: { type: boolean }
+        rateLimitedCalls: { type: integer }
+    GithubUsageTotals:
+      type: object
+      required: [used, nwf, agent, unattributed, calls, uncostedCalls]
+      properties:
+        used: { type: [number, "null"] }
+        nwf: { type: number }
+        agent: { type: number }
+        unattributed: { type: [number, "null"] }
+        calls: { type: integer }
+        uncostedCalls: { type: integer }
+    GithubUsageCoverage:
+      type: object
+      description: The time the figures cover — sampled minutes against the range, and the first pool sample.
+      required: [sampledMinutes, rangeMinutes, firstSampleAt]
+      properties:
+        sampledMinutes: { type: number }
+        rangeMinutes: { type: number }
+        firstSampleAt: { type: [string, "null"] }
+    GithubUsageBreakdown:
+      type: object
+      required: [nwfBySite, agentByCommand, agentByJobType, agentByHost]
+      properties:
+        nwfBySite: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        agentByCommand: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        agentByJobType: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        agentByHost: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+    GithubUsageSummary:
+      type: object
+      description: GitHub quota spend for one pool over a range (issue 1345) — pool burn against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; exhausted / rate-limited hours.
+      required: [since, from, to, source, pool, pools, totals, coverage, series, breakdown, topSpenders, alerts]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        source: { type: string, enum: [raw, hourly] }
+        pool: { type: string }
+        pools: { type: array, items: { type: string } }
+        totals: { $ref: "#/components/schemas/GithubUsageTotals" }
+        coverage: { $ref: "#/components/schemas/GithubUsageCoverage" }
+        series: { type: array, items: { $ref: "#/components/schemas/GithubUsagePoint" } }
+        breakdown: { $ref: "#/components/schemas/GithubUsageBreakdown" }
+        topSpenders: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        alerts: { type: array, items: { $ref: "#/components/schemas/GithubUsageAlert" } }
+    GithubAgentCallBatch:
+      type: object
+      description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
+      required: [records]
+      properties:
+        records:
+          type: array
+          maxItems: 5000
+          items:
+            type: object
+            additionalProperties: true
+            description: "{ts, host, worker, jobType, jobKey?, repo?, command, pool, exitCode, rateLimited, durationMs, cost?} — command is a normalised class (pr view, api graphql, api rest), never raw args."
+    GithubAgentCallRejection:
+      type: object
+      required: [index, error]
+      properties:
+        index: { type: integer }
+        error: { type: string }
+    GithubAgentCallIngestResult:
+      type: object
+      required: [accepted, rejected]
+      properties:
+        accepted: { type: integer }
+        rejected: { type: array, items: { $ref: "#/components/schemas/GithubAgentCallRejection" } }
     AgenticSupplyReport:
       type: object
       description: The SUPPLY-ONLY visibility report — the live worker list grouped by leaf. No demand-side
@@ -6457,6 +6557,85 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /github-usage:
+    get:
+      operationId: getGithubUsage
+      x-cli:
+        command: [github-usage]
+      summary: GitHub quota spend for a pool over a range (issue 1345) — the pool's used/hour against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; hours a pool hit 0 or calls were rate limited; the time covered. 24h reads raw rows; 7d/30d/90d read the hourly rollup.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: pool
+          in: query
+          required: false
+          schema:
+            type: string
+          description: "The quota pool (default graphql; e.g. core)."
+      responses:
+        "200":
+          description: The GitHub usage summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GithubUsageSummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /agentic/github-usage:
+    post:
+      operationId: ingestGithubAgentCalls
+      x-cli:
+        exclude: true
+      # x-mcp exclusion: a machine ingest door for the supervisor's gh broker, not an agent tool.
+      x-mcp:
+        exclude: true
+      summary: Ingest a batch of agent GitHub-call records from the supervisor's gh broker (issue 1345). Authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. Bad records are rejected by index without breaking the batch.
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GithubAgentCallBatch"
+      responses:
+        "200":
+          description: The batch was processed; `rejected` lists the records that failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GithubAgentCallIngestResult"
+        "400":
+          description: The body is not a batch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret.
           content:
             application/json:
               schema:

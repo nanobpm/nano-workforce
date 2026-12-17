@@ -147,7 +147,7 @@ export function triageGithub(token: string): TriageGithub {
     // every detail and trigger a public request for information the issue already has.
     async issue(repo, issueNumber) {
         const j: unknown = (await useGh())
-          ? JSON.parse(await runGh(["api", `repos/${repo}/issues/${issueNumber}`], { timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS }))
+          ? JSON.parse(await runGh(["api", `repos/${repo}/issues/${issueNumber}`], { site: "triage.triage-github", timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS }))
           : await rest("GET", `repos/${repo}/issues/${issueNumber}`);
         if (j === null || typeof j !== "object") return { author: null, title: null, body: null };
         const user = "user" in j && j.user !== null && typeof j.user === "object" && "login" in j.user ? str(j.user.login) : null;
@@ -157,7 +157,7 @@ export function triageGithub(token: string): TriageGithub {
     },
     async comment(repo, issueNumber, body) {
       if (await useGh()) {
-        const out = await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS });
+        const out = await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { site: "triage.triage-github", timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS });
         return out.trim() || `https://github.com/${repo}/issues/${issueNumber}`;
       }
       const j = await rest("POST", `repos/${repo}/issues/${issueNumber}/comments`, { body });
