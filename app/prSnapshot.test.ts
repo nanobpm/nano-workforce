@@ -1,0 +1,184 @@
+// Issue #1344: one canonical, batched, tick-scoped PR snapshot. A fake GraphQL transport counts the
+// queries and answers each aliased `p<N>` / `mq<i>` from a fixture, so these pin the query count,
+// the decision equivalence of the `fetchPrState` view, no duplicate reads within a tick, and the
+// rate-limit classification of a batched response.
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { fetchPrState, prefetchPrSnapshots, prSnapshots } from "./github.ts";
+import { classifyGithubError } from "./githubTransient.ts";
+import { buildBatchQuery, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
+
+type Pr = Record<string, unknown>;
+
+function prNode(n: number, over: { head?: string; rollup?: unknown[]; mqEntry?: boolean; checkCounts?: number; contextsHasNext?: boolean; unresolved?: number } = {}): Pr {
+  const rollup = over.rollup ?? [];
+  return {
+    number: n,
+    state: "OPEN",
+    mergedAt: null,
+    isDraft: false,
+    headRefOid: over.head ?? `h${n}`,
+    updatedAt: "2026-12-17T00:00:00Z",
+    baseRefName: "main",
+    mergeStateStatus: "BLOCKED",
+    reviewDecision: null,
+    mergeQueueEntry: over.mqEntry ? { id: "MQE" } : null,
+    fpThreads: { totalCount: over.unresolved ?? 0 },
+    reviewThreads: { pageInfo: { hasNextPage: false }, nodes: Array.from({ length: over.unresolved ?? 0 }, () => ({ isResolved: false })) },
+    commits: {
+      nodes: [
+        {
+          commit: {
+            oid: over.head ?? `h${n}`,
+            statusCheckRollup: {
+              state: "PENDING",
+              fpContexts: { checkRunCount: over.checkCounts ?? rollup.length, checkRunCountsByState: [], statusContextCount: 0, statusContextCountsByState: [] },
+              contexts: { pageInfo: { hasNextPage: over.contextsHasNext === true }, nodes: rollup },
+            },
+          },
+        },
+      ],
+    },
+  };
+}
+
+/** A fake transport: answers every `pN:` alias from `prs` and every `mqI:` alias with a queue. */
+function fakeTransport(prs: Map<number, Pr>, opts: { rateLimited?: boolean } = {}) {
+  const calls: string[] = [];
+  const post: GraphqlPost = async (query) => {
+    calls.push(query);
+    if (opts.rateLimited) return { payload: { data: null, errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] } };
+    const repository: Record<string, unknown> = {};
+    for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) repository[`p${m[1]}`] = prs.get(Number(m[1])) ?? null;
+    for (const m of query.matchAll(/\b(mq\d+):mergeQueue/g)) repository[m[1]] = { id: "MQ" };
+    return { payload: { data: { repository } } };
+  };
+  return { calls, post };
+}
+
+test("#1344 query count: ⌈N/chunk⌉ fingerprint queries, full reads only for changed PRs", async () => {
+  const prs = new Map<number, Pr>();
+  for (let n = 1; n <= 60; n++) prs.set(n, prNode(n));
+  const refs = [...prs.keys()].map((number) => ({ repo: "o/r", number }));
+  const store = new PrSnapshotStore();
+  const t = fakeTransport(prs);
+
+  const first = await refreshPrSnapshots(store, t.post, refs, { chunk: 25 });
+  assert.deepEqual(first, { fingerprintQueries: 3, fullQueries: 3, refreshed: 60 }, "cold pass: everything is new");
+
+  const second = await refreshPrSnapshots(store, t.post, refs, { chunk: 25 });
+  assert.deepEqual(second, { fingerprintQueries: 3, fullQueries: 0, refreshed: 0 }, "unchanged pass: fingerprints only");
+
+  // A CI status change (check counts move) and a new head each change the fingerprint.
+  prs.set(7, prNode(7, { checkCounts: 3 }));
+  prs.set(42, prNode(42, { head: "new" }));
+  const third = await refreshPrSnapshots(store, t.post, refs, { chunk: 25 });
+  assert.deepEqual(third, { fingerprintQueries: 3, fullQueries: 1, refreshed: 2 });
+  assert.equal(store.get("o/r", 42)?.headRefOid, "new");
+  assert.equal(t.calls.length, 3 + 3 + 3 + 3 + 1);
+});
+
+test("#1344 an unchanged fingerprint past maxReuseMs is re-read in full", async () => {
+  let now = 0;
+  const prs = new Map<number, Pr>([[1, prNode(1)]]);
+  const store = new PrSnapshotStore({ now: () => now, maxReuseMs: 1000 });
+  const t = fakeTransport(prs);
+  await refreshPrSnapshots(store, t.post, [{ repo: "o/r", number: 1 }]);
+  now = 2000;
+  const s = await refreshPrSnapshots(store, t.post, [{ repo: "o/r", number: 1 }]);
+  assert.equal(s.fullQueries, 1);
+});
+
+test("#1344 equivalence: a check-run event and a merge-queue entry survive the batched path", async () => {
+  prSnapshots.clear();
+  const rollup = [
+    { __typename: "CheckRun", databaseId: 1, name: "build", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-11-12T00:30:00Z", completedAt: "2026-11-12T00:41:34Z", checkSuite: { workflowRun: { event: "pull_request", workflow: { name: "CI" } } } },
+    { __typename: "CheckRun", databaseId: 2, name: "build", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-11-12T00:41:30Z", completedAt: "2026-11-12T00:41:38Z", checkSuite: { workflowRun: { event: "push", workflow: { name: "CI" } } } },
+    { __typename: "StatusContext", context: "ci/legacy", state: "PENDING", createdAt: "2026-11-12T00:41:00Z" },
+  ];
+  const prs = new Map<number, Pr>([[5, prNode(5, { rollup, mqEntry: true, unresolved: 2 })]]);
+  const t = fakeTransport(prs);
+  await prefetchPrSnapshots([{ repo: "o/r", number: 5 }], "", { post: t.post });
+  const before = t.calls.length;
+  const st = await fetchPrState("o/r", 5, "", { withMergeQueue: true, withReviewThreads: true, post: t.post });
+  assert.equal(t.calls.length, before, "served from the tick snapshot");
+  assert.ok(st);
+  assert.deepEqual(st.failingCheckNames, ["build"], "the red pull_request run is not collapsed by the green push run (#955)");
+  assert.equal(st.mergeQueueEntry, true);
+  assert.equal(st.unresolvedThreads, 2);
+  assert.deepEqual(st.pendingCheckNames, ["ci/legacy"]);
+  assert.equal(st.totalChecks, 3);
+  assert.equal(st.state, "open");
+  assert.equal(st.headRefOid, "h5");
+  // Not opted in → the same unprobed sentinels as before.
+  const plain = await fetchPrState("o/r", 5, "", { post: t.post });
+  assert.equal(plain?.mergeQueueEntry, null);
+  assert.equal(plain?.unresolvedThreads, -1);
+  prSnapshots.clear();
+});
+
+test("#1344 no duplicate reads: a second stage reading the same PR in a tick makes no network call; fresh bypasses", async () => {
+  prSnapshots.clear();
+  const prs = new Map<number, Pr>([[9, prNode(9)]]);
+  const t = fakeTransport(prs);
+  await fetchPrState("o/r", 9, "", { post: t.post });
+  assert.equal(t.calls.length, 1, "cache miss → ONE single-PR read through the same fragment");
+  await fetchPrState("o/r", 9, "", { post: t.post });
+  await fetchPrState("o/r", 9, "", { post: t.post });
+  assert.equal(t.calls.length, 1, "later stages reuse the snapshot");
+  await fetchPrState("o/r", 9, "", { post: t.post, fresh: true });
+  assert.equal(t.calls.length, 2, "a correctness-critical read stays fresh");
+  prSnapshots.clear();
+});
+
+test("#1344 a truncated rollup is never served from the snapshot", async () => {
+  const store = new PrSnapshotStore();
+  const prs = new Map<number, Pr>([[3, prNode(3, { contextsHasNext: true })]]);
+  await refreshPrSnapshots(store, fakeTransport(prs).post, [{ repo: "o/r", number: 3 }]);
+  assert.equal(store.get("o/r", 3)?.rollupComplete, false);
+});
+
+test("#1344 rate limits: a RATE_LIMITED batched response throws and classifies transient", async () => {
+  const store = new PrSnapshotStore();
+  const t = fakeTransport(new Map(), { rateLimited: true });
+  await assert.rejects(
+    () => refreshPrSnapshots(store, t.post, [{ repo: "o/r", number: 1 }]),
+    (err: unknown) => {
+      const c = classifyGithubError(err);
+      assert.equal(c.transient, true);
+      assert.equal(c.cause, "rate-limit");
+      return true;
+    },
+  );
+  // …and the poller's prefetch swallows it, leaving stages on single reads.
+  assert.equal(await prefetchPrSnapshots([{ repo: "o/r", number: 1 }], "", { post: t.post }), null);
+});
+
+test("#1344 a per-PR error (e.g. a deleted PR) leaves the rest of the batch usable", async () => {
+  const store = new PrSnapshotStore();
+  const post: GraphqlPost = async (query) => {
+    const repository: Record<string, unknown> = {};
+    for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) repository[`p${m[1]}`] = m[1] === "2" ? null : prNode(Number(m[1]));
+    return { payload: { data: { repository }, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a PullRequest" }] } };
+  };
+  await refreshPrSnapshots(store, post, [1, 2, 3].map((number) => ({ repo: "o/r", number })));
+  assert.ok(store.get("o/r", 1));
+  assert.equal(store.get("o/r", 2), null);
+  assert.ok(store.get("o/r", 3));
+});
+
+test("#1344 the batch query is well-formed and JSON-escapes repo/base literals", () => {
+  for (const fields of [PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS]) {
+    const q = buildBatchQuery('o/r"x', [1, 2], fields, ['ma"in']);
+    let depth = 0;
+    for (const ch of q) {
+      if (ch === "{") depth++;
+      if (ch === "}") depth--;
+      assert.ok(depth >= 0);
+    }
+    assert.equal(depth, 0, "balanced braces");
+    assert.ok(q.includes('name:"r\\"x"'));
+    assert.ok(q.includes('mq0:mergeQueue(branch:"ma\\"in")'));
+    assert.ok(q.includes("p1:pullRequest(number:1)") && q.includes("p2:pullRequest(number:2)"));
+  }
+});

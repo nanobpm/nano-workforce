@@ -13,7 +13,7 @@
 
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
 export { isConfirmedMerged };
@@ -23,6 +23,7 @@ export { isConfirmedMerged };
 // a merge independently of GitHub branch protection.
 import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
+import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -1726,6 +1727,7 @@ export async function dequeuePr(
   token: string,
   timeoutMs = 15_000,
 ): Promise<boolean | null> {
+  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
   const [owner, name] = repo.split("/");
   const lookup = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id}}}";
   const mutation = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}";
@@ -1996,13 +1998,134 @@ export async function enrichRollupEvents(
   applyRollupEvents(rollup, nodes);
 }
 
+// ── Tick-scoped PR snapshot (issue #1344) ─────────────────────────────────────────────────────
+// The ONE process-wide snapshot cache. The poller refreshes it once per pass
+// ({@link prefetchPrSnapshots}); every `fetchPrState` caller — poller stages and in-process workers
+// alike — reads through it, so a second stage reading the same PR in one tick makes no network call.
+
+/** The process-wide snapshot store (exported for tests / diagnostics). */
+export const prSnapshots = new PrSnapshotStore();
+
+/** The real GraphQL transport for snapshot reads, on the gh CLI (`gh api graphql -i`, so the
+ * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
+ * carrying `errors` is RETURNED (the batch reader decides what is fatal); a transport failure throws. */
+export function snapshotGraphqlPost(token: string): GraphqlPost {
+  return async (query, _ctx) => {
+    // `_ctx.site` is the call-site label for per-site quota instrumentation (issue #1345).
+    if (await useGh()) {
+      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`]);
+      const parsed = parseGhIncludeOutput(r.stdout);
+      const bag = { get: (k: string) => parsed.headers.get(k.toLowerCase()) ?? null };
+      if (parsed.status !== null) recordGithubQuota(bag);
+      let payload: unknown;
+      try {
+        payload = JSON.parse(parsed.body);
+      } catch {
+        throw r.ok ? new GithubReadError("gh api graphql: unparseable response") : ghIncludeError(r.stdout, r.stderr);
+      }
+      return { payload, headers: bag };
+    }
+    if (!token) throw new GithubReadError("no GitHub transport available for the PR snapshot");
+    const res = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    if (!res.ok) throw await githubHttpErrorFrom(res);
+    return { payload: await res.json(), headers: res.headers };
+  };
+}
+
+/** Build this pass's snapshot set for the tracked PRs (one fingerprint query per repo chunk, full
+ * reads only for changed PRs). Runs on the gh transport only — the token transport keeps its REST
+ * single-PR read. Never throws: a failed prefetch (e.g. RATE_LIMITED, classified transient by the
+ * shared classifier) leaves stages on their single-PR reads. `post` is injectable for tests. */
+export async function prefetchPrSnapshots(
+  refs: PrRef[],
+  token: string,
+  opts: { post?: GraphqlPost; site?: string } = {},
+): Promise<RefreshStats | null> {
+  prSnapshots.retain(refs);
+  if (!opts.post && !(await useGh())) return null;
+  try {
+    return await refreshPrSnapshots(prSnapshots, opts.post ?? snapshotGraphqlPost(token), refs, { site: opts.site ?? "poller" });
+  } catch (err) {
+    console.warn(`[poller] PR snapshot prefetch failed (stages fall back to single reads): ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/** Derive the canonical {@link PrState} view from a snapshot. `null` = an ambiguous merge signal
+ * (UNKNOWN, never a liveness verdict). Exported for the equivalence tests. */
+export async function prStateFromSnapshot(
+  snap: PrSnapshot,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+): Promise<PrState | null> {
+  const rollup: RollupEntry[] = snap.rollup;
+  if (isAmbiguousMergeSignal({ state: snap.state, mergedAt: snap.mergedAt })) return null;
+  const merged = isConfirmedMerged({ state: snap.state, mergedAt: snap.mergedAt });
+  const names = failingCheckNames(rollup);
+  const mergeQueueEntry = !opts?.withMergeQueue
+    ? null
+    : snap.mergeQueueProbed
+      ? snap.mergeQueueEntry
+      : await fetchMergeQueueMembership(snap.repo, snap.number, snap.baseRefName ?? "", token);
+  const unresolvedThreads = !opts?.withReviewThreads
+    ? -1
+    : snap.unresolvedThreads !== null
+      ? snap.unresolvedThreads
+      : await countUnresolvedThreads(snap.repo, snap.number, token, opts); // > one capped page → full paged read
+  return {
+    merged,
+    state: merged ? "merged" : (snap.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
+    mergeStateStatus: snap.mergeStateStatus,
+    failingChecks: names.length,
+    failingCheckNames: names,
+    totalChecks: rollup.length,
+    presentCheckNames: allCheckNames(rollup),
+    pendingCheckNames: pendingCheckNames(rollup),
+    checkGateConclusions: checkGateConclusions(rollup),
+    isDraft: snap.isDraft,
+    headRefOid: snap.headRefOid,
+    mergeQueueEntry,
+    unresolvedThreads,
+  };
+}
+
+/**
+ * Read a PR's live state. On the gh transport this is a thin VIEW over the tick-scoped
+ * {@link prSnapshots} (issue #1344): a snapshot confirmed within the freshness bound is reused with
+ * no network call; otherwise ONE single-PR read through the same fragment. `fresh: true` bypasses
+ * the cache (a correctness-critical read, e.g. right before a merge). A head with more contexts
+ * than one capped page falls back to the paged legacy read so no check is ever hidden.
+ */
 export async function fetchPrState(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost },
+): Promise<PrState | null> {
+  if (opts?.post || (await useGh())) {
+    const n = Number(number);
+    let snap = opts?.fresh ? null : prSnapshots.get(repo, n);
+    if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token), repo, n);
+    if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts);
+    if (opts?.post) return null;
+    return fetchPrStateGhPaged(repo, number, token, opts);
+  }
+  return fetchPrStateToken(repo, number, token, opts);
+}
+
+/** The paged gh read (`gh pr view` + paged event enrichment) — only for a head whose contexts
+ * exceed one snapshot page. */
+async function fetchPrStateGhPaged(
   repo: string,
   number: number | string,
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
 ): Promise<PrState | null> {
-  if (await useGh()) {
+  {
     const out = await runGh([
       "pr",
       "view",
@@ -2056,6 +2179,15 @@ export async function fetchPrState(
       unresolvedThreads,
     };
   }
+}
+
+/** The token-transport (REST) single-PR read. */
+async function fetchPrStateToken(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+): Promise<PrState | null> {
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
@@ -2795,6 +2927,7 @@ export async function mergePr(
   token: string,
   opts: MergeOptions,
 ): Promise<MergeResult | null> {
+  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
   const methodFlag = `--${opts.method}`;
   if (await useGh()) {
     const args = ["pr", "merge", String(number), "--repo", repo, methodFlag];
@@ -2922,6 +3055,7 @@ export async function ensureFreshHeadRun(
   number: number | string,
   action: "ready" | "reopen",
 ): Promise<boolean> {
+  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
   if (!(await useGh())) return false;
   const n = String(number);
   try {
@@ -2950,6 +3084,7 @@ export async function markPullRequestReady(
   number: number | string,
   token: string,
 ): Promise<boolean> {
+  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
   const n = String(number);
   if (await useGh()) {
     try {
@@ -3009,6 +3144,7 @@ export async function enqueueViaComment(
   token: string,
   comment: string,
 ): Promise<EnqueuePostAttempt> {
+  prSnapshots.invalidate(repo, number); // a PR write: never serve a pre-write snapshot (#1344)
   // Returns the posted comment's id (null when the transport answered without a readable one), or
   // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
   // it). The id anchors Mergify-reply classification to THIS command (#1165).
