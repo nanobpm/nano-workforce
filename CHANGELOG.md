@@ -1,3 +1,14 @@
+## [0.265.0](https://github.com/nanobpm/nano-workforce/compare/v0.264.0...v0.265.0) (2026-12-17)
+
+### Features
+
+* **friction:** fallback high-entropy-string redaction rule ([#1273](https://github.com/nanobpm/nano-workforce/issues/1273)) ([af90e5c](https://github.com/nanobpm/nano-workforce/commit/af90e5c8a370ce07a0e076f94af9e9064414b4f7)), closes [#1082](https://github.com/nanobpm/nano-workforce/issues/1082)
+* **velocity:** configurable window for the merged-per-day chart ([#1285](https://github.com/nanobpm/nano-workforce/issues/1285)) ([935287b](https://github.com/nanobpm/nano-workforce/commit/935287b5b522ecc2ae5f9c935907970c5c565506)), closes [#347](https://github.com/nanobpm/nano-workforce/issues/347)
+
+### Performance Improvements
+
+* **cockpit:** slow, back off and pause agent-history polling; bound the engine search ([#1373](https://github.com/nanobpm/nano-workforce/issues/1373)) ([063ccdd](https://github.com/nanobpm/nano-workforce/commit/063ccdd71a62a6b9f66b52afec5531d37e31adbf)), closes [#1368](https://github.com/nanobpm/nano-workforce/issues/1368)
+
 ## [0.264.0](https://github.com/nanobpm/nano-workforce/compare/v0.263.2...v0.264.0) (2026-12-17)
 
 ### Features
