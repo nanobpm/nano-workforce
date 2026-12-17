@@ -320,7 +320,7 @@ export const AGENT_RESULT_LOCAL_VARS = [
   // would write at the shared ROOT, where a parallel node overwrites it and a retry retains a stale
   // value:
   //   • `dependsOn` — fix-ci.md / rebase.md: the PR(s) that must merge first (`waiting-on-pr`).
-  //   • `adversarialFindings` / `adversarialSummary` — adversarial-review.md.
+  //   • `adversarialFindings` / `adversarialSummary` / `adversarialMinor` — adversarial-review.md.
   //   • `scopeBlocked` / `scopeBlockReason` — scope-classify.md.
   //   • `tasks` — plan.md (the decomposed task list).
   //   • `result` / `conflicts` / `failing` — trial-merge.md.
@@ -332,6 +332,7 @@ export const AGENT_RESULT_LOCAL_VARS = [
   "dependsOn",
   "adversarialFindings",
   "adversarialSummary",
+  "adversarialMinor",
   "scopeBlocked",
   "scopeBlockReason",
   "tasks",
