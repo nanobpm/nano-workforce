@@ -427,7 +427,9 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     let submitted: Record<string, unknown> | null = null;
     // A retried record job whose completion already landed (the finalise failed) must recover THAT
     // decision BEFORE any further GitHub write: re-posting could fail and wrongly abstain an applied one.
-    let priorDone = outcome === "resolved" && vars !== null && pendingAccept !== null ? await priorAgentCompletion(app.data, key, agentId) : undefined;
+    // Both closer-look outcomes (accept AND fix) get the same engine-completion + competing-actor proof:
+    // a crashed `fix` attempt on a since-canceled run must not be recorded `resolved` (review r4961413914).
+    let priorDone = outcome === "resolved" && vars !== null && stewardAssessment ? await priorAgentCompletion(app.data, key, agentId) : undefined;
     // A ledger read failure PROPAGATES (the job retries): treating it as "no prior completion" would
     // bypass the stale-row cleanup below and leave a second unreverted accept row (review r4960667352).
     // The ledger row is written BEFORE the engine completion (completeUserTaskAttributed), so a crash
@@ -452,7 +454,7 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         await taskCompletions(app.data).delete(priorDone.id);
         priorDone = undefined;
         outcome = "abstained";
-        rationale = "abstained: the task closed without the steward's completion being applied (canceled or missing) — no acceptance recorded";
+        rationale = "abstained: the task closed without the steward's completion being applied (canceled or missing) — no closer-look decision recorded";
       } else {
         // The task is closed, but our row only proves the steward TRIED. If any other actor's live
         // completion row exists for this task (e.g. a human answered after a crash), the steward's

@@ -1167,3 +1167,40 @@ test("record worker: a prior steward ledger row for a CANCELED task never become
     { canceled: ["UT-1"] },
   );
 });
+
+test("record worker: a prior steward ledger row for a CANCELED task closer-look FIX is never recorded resolved (review r4961413914)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", reason: "needs a test", instructions: "add a test" }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "fix it" }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the never-applied row is dropped");
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "no grant for a canceled task");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { canceled: ["UT-1"] },
+  );
+});
