@@ -1,3 +1,9 @@
+## [0.269.0](https://github.com/nanobpm/nano-workforce/compare/v0.268.0...v0.269.0) (2026-12-17)
+
+### Features
+
+* **delivery-graph:** require an explicit completion policy on PR-producing agent nodes ([#1301](https://github.com/nanobpm/nano-workforce/issues/1301)) ([32233dd](https://github.com/nanobpm/nano-workforce/commit/32233dd3ee186aea641b0c923fbbee2d7362b181)), closes [#553](https://github.com/nanobpm/nano-workforce/issues/553)
+
 ## [0.268.0](https://github.com/nanobpm/nano-workforce/compare/v0.267.0...v0.268.0) (2026-12-17)
 
 ### Features
