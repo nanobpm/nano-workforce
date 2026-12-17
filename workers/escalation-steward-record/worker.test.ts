@@ -959,6 +959,57 @@ test("record worker: a retry after an applied completion recovers it WITHOUT re-
   );
 });
 
+test("record worker: a closed task a HUMAN answered after a crashed steward attempt is not recovered as a steward accept (review r4960667234)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "human",
+        actor_id: "jwulf",
+        variables_json: JSON.stringify({ answer: "fix: x" }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "no grant from the stale steward row");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+  );
+});
+
 test("record worker: a prior ledger row for a STILL-OPEN task retries the completion without re-posting (review r4959332433)", async () => {
   const posted: { repo: string; number: number; body: string }[] = [];
   await run(

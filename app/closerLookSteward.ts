@@ -187,6 +187,16 @@ export async function countCloserLookRounds(data: DataLayer, prKey: string): Pro
   return rows.filter((r) => r.subject_type === "pr" && isCloserLookRow(r)).length;
 }
 
+function isAcceptJson(json: string | null | undefined): boolean {
+  if (typeof json !== "string") return false;
+  try {
+    const v: unknown = JSON.parse(json);
+    return v !== null && typeof v === "object" && "answer" in v && v.answer === "accept";
+  } catch {
+    return false;
+  }
+}
+
 /** The HOST-VERIFIED steward acceptance grants for a PR (issue #1358 review). A steward acceptance
  *  comment's marker is public text any agent could copy, so it counts only when the user task it names
  *  (a) was claimed by the steward for THIS PR as a closer-look gate on a named head, and (b) carries a
@@ -198,7 +208,15 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
   const grants = new Map<string, string>();
   try {
     const claims = await data
-      .table<{ id: number; user_task_key: string; subject_key: string | null; subject_type: string | null; question: string | null }>("escalation_auto_resolutions", "id")
+      .table<{
+        id: number;
+        user_task_key: string;
+        subject_key: string | null;
+        subject_type: string | null;
+        question: string | null;
+        outcome?: string | null;
+        submitted_variables?: string | null;
+      }>("escalation_auto_resolutions", "id")
       .find({ subject_key: prKey });
     const completions = data.table<{
       id: number;
@@ -214,7 +232,15 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
       const head = assessmentHeadFromQuestion(c.question);
       const key = String(c.user_task_key ?? "").trim();
       if (head === null || key === "" || grants.has(key)) continue;
+      // Durable proof the steward's completion WON: the claim row is finalised `resolved` with an
+      // `accept` submission only AFTER the engine completion succeeded (or was verified on retry). A
+      // prewritten ledger row whose completion failed, or whose rollback failed, leaves the claim
+      // `abstained`/pending and so grants nothing (review r4960667234).
+      if (c.outcome !== "resolved" || !isAcceptJson(c.submitted_variables)) continue;
       const rows = await completions.find({ user_task_key: key });
+      // Any non-steward completion of the same task (e.g. a human `fix:` answer that won the race)
+      // means the steward's row is not the winning completion: grant nothing.
+      if (rows.some((r) => Number(r.reverted) === 0 && !(r.actor_kind === "agent" && isStewardAgentId(r.actor_id)))) continue;
       const ok = rows.some((r) => {
         if (r.actor_kind !== "agent" || !isStewardAgentId(r.actor_id)) return false;
         if (Number(r.auto_applied ?? 0) !== 0 || Number(r.reverted) !== 0) return false;

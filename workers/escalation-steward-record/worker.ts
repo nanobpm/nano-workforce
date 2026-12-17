@@ -427,7 +427,9 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     let submitted: Record<string, unknown> | null = null;
     // A retried record job whose completion already landed (the finalise failed) must recover THAT
     // decision BEFORE any further GitHub write: re-posting could fail and wrongly abstain an applied one.
-    let priorDone = outcome === "resolved" && vars !== null && pendingAccept !== null ? await priorAgentCompletion(app.data, key, agentId).catch(() => undefined) : undefined;
+    let priorDone = outcome === "resolved" && vars !== null && pendingAccept !== null ? await priorAgentCompletion(app.data, key, agentId) : undefined;
+    // A ledger read failure PROPAGATES (the job retries): treating it as "no prior completion" would
+    // bypass the stale-row cleanup below and leave a second unreverted accept row (review r4960667352).
     // The ledger row is written BEFORE the engine completion (completeUserTaskAttributed), so a crash
     // between the two leaves a row for a STILL-OPEN task. Trust the row only once the engine confirms
     // the task is no longer open; otherwise drop the stale row and retry the completion — without
@@ -443,6 +445,17 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         app.log.warn("escalation-steward record: a prior steward completion row exists but the task is still open — retrying the completion", { userTaskKey: key, completionId: priorDone.id });
         priorDone = undefined;
         retryWithoutPost = true;
+      } else {
+        // The task is closed, but our row only proves the steward TRIED. If any other actor's live
+        // completion row exists for this task (e.g. a human answered after a crash), the steward's
+        // completion did not win: revert our stale row and abstain (review r4960667234).
+        const rows = await taskCompletions(app.data).find({ user_task_key: key });
+        if (rows.some((r) => r.id !== priorDone?.id && r.reverted !== 1 && !(r.actor_kind === "agent" && r.actor_id === agentId))) {
+          await taskCompletions(app.data).delete(priorDone.id);
+          priorDone = undefined;
+          outcome = "abstained";
+          rationale = "abstained: the task was completed by another actor after an interrupted steward attempt — the steward's completion did not win";
+        }
       }
     }
     if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone && !retryWithoutPost) {

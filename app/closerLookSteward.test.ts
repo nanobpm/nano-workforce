@@ -146,7 +146,11 @@ test("loadStewardGrants: only a steward-claimed closer-look task with a live ste
     { id: 1, user_task_key: "T1", subject_key: "o/r#5", subject_type: "pr", question: Q },
     { id: 2, user_task_key: "T2", subject_key: "o/r#5", subject_type: "pr", question: Q },
     { id: 3, user_task_key: "T3", subject_key: "o/r#5", subject_type: "pr", question: Q },
-  ];
+    // T4: a prewritten steward accept row whose completion failed (claim finalised abstained).
+    { id: 4, user_task_key: "T4", subject_key: "o/r#5", subject_type: "pr", question: Q, outcome: "abstained", submitted_variables: null },
+    // T5: a steward row exists but a human's completion also landed (the human won the race).
+    { id: 5, user_task_key: "T5", subject_key: "o/r#5", subject_type: "pr", question: Q },
+  ].map((c) => ({ outcome: "resolved", submitted_variables: JSON.stringify({ answer: "accept" }), ...c }));
   const done = (k: string, actor_id: string, extra: Record<string, unknown> = {}) => ({
     id: 0,
     user_task_key: k,
@@ -157,7 +161,11 @@ test("loadStewardGrants: only a steward-claimed closer-look task with a live ste
     variables_json: JSON.stringify({ answer: "accept" }),
     ...extra,
   });
-  const completions = [done("T1", "escalation-steward:9"), done("T2", "implementer"), done("T3", "escalation-steward:9", { reverted: 1 })];
+  const completions = [done("T1", "escalation-steward:9"), done("T2", "implementer"), done("T3", "escalation-steward:9", { reverted: 1 }),
+    done("T4", "escalation-steward:9"),
+    done("T5", "escalation-steward:9"),
+    done("T5", "jwulf", { actor_kind: "human", variables_json: JSON.stringify({ answer: "fix: x" }) }),
+  ];
   // biome-ignore lint/suspicious/noExplicitAny: minimal DataLayer test double
   const data: any = {
     table: (name: string) => ({
