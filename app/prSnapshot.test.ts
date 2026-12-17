@@ -443,3 +443,15 @@ test("#1352 two contexts swapping SUCCESS/FAILURE change the fingerprint (counts
   assert.notEqual(fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")), fingerprintOf(pr("SUCCESS", "FAILURE", "FAILURE", "SUCCESS")), "check run swap");
   assert.equal(fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")), fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")));
 });
+
+test("#1344 a read started after the last write cannot repopulate a pruned PR with stale state", () => {
+  const store = new PrSnapshotStore();
+  store.beginWrite("o/r", 1)();
+  const staleEpoch = store.epoch("o/r", 1);
+  const staleTicket = store.ticket();
+  const freshEpoch = store.epoch("o/r", 1);
+  assert.equal(store.put(snapOf({ state: "MERGED" }), freshEpoch, store.ticket()), true);
+  store.retain([]);
+  assert.equal(store.put(snapOf({ state: "OPEN" }), staleEpoch, staleTicket), false);
+  assert.equal(store.get("o/r", 1), null);
+});

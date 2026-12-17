@@ -352,7 +352,9 @@ export class PrSnapshotStore {
       }
     }
     // A pruned key now reports the floor, which is past every generation it ever held.
-    if (pruned) this.epochFloor = this.generation;
+    // Advance to a STRICTLY new generation: a read captured before the prune (whose epoch may equal
+    // the old generation) must not repopulate the pruned key with stale state.
+    if (pruned) this.epochFloor = ++this.generation;
   }
 
   clear(): void {
