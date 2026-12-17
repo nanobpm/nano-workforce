@@ -847,6 +847,29 @@ test("record worker: a closer-look finding in an abstain category is abstained, 
   );
 });
 
+for (const [label, bad] of [
+  ["findings array", { findings: ["the client_secret is printed to the console"] }],
+  ["reason object", { reason: { text: "fine" } }],
+  ["instructions number", { instructions: 7 }],
+  ["followUps non-array", { followUps: "o/r#9" }],
+  ["followUps non-string entry", { followUps: ["o/r#9", 3] }],
+] as const) {
+  test(`record worker: a closer-look ACCEPT with a malformed ${label} is abstained, never accepted (#1358 review)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "fine", ...bad }, rationale: "x", evidence: "y" }],
+      (data) => seedCloserLook(data),
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0);
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assertEquals(rows[0].outcome, "abstained");
+      },
+      closerLookHandler(posted),
+    );
+  });
+}
+
 test("record worker: at the round cap a send-back becomes the default ACCEPT (#1358)", async () => {
   const posted: { repo: string; number: number; body: string }[] = [];
   await run(

@@ -87,8 +87,14 @@ function readAssessment(v: unknown): CloserLookAssessment | null {
   if (!isPlainObject(v)) return null;
   const action = v.action;
   if (action !== "accept" && action !== "fix") return null;
+  // Fail closed (review): a supplied prose/follow-up field of the wrong type is REJECTED (⇒ abstain),
+  // never silently dropped — dropping `findings: ["<secret leak>"]` would bypass the abstain categories.
+  const optStr = (x: unknown) => x === undefined || x === null || typeof x === "string";
+  if (!optStr(v.reason) || !optStr(v.instructions) || !optStr(v.findings)) return null;
+  const fu = v.followUps;
+  if (fu !== undefined && fu !== null && !(Array.isArray(fu) && fu.every((f) => typeof f === "string"))) return null;
   const str = (x: unknown) => (typeof x === "string" ? x : undefined);
-  const followUps = Array.isArray(v.followUps) ? v.followUps.filter((f): f is string => typeof f === "string") : undefined;
+  const followUps = Array.isArray(fu) ? fu.filter((f): f is string => typeof f === "string") : undefined;
   return { action, reason: str(v.reason), instructions: str(v.instructions), findings: str(v.findings), followUps };
 }
 
