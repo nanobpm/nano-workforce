@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2065,4 +2065,9 @@ test("fetchDraftHold (token): the read carries an abort signal and an aborted re
   const got = await withTokenFetch(fetchImpl as typeof fetch, () => fetchDraftHold("o/r", 1, "t", 20));
   assertEquals(sawSignal instanceof AbortSignal, true);
   assertEquals(got, null);
+});
+
+test("logExcerpt keeps the error-bearing tail of a job log without timestamps (issue #1391)", () => {
+  const log = "2026-12-17T08:56:01.1234567Z ##[group]Run x\n2026-12-17T08:56:02.1Z ok line\n2026-12-17T08:56:03.1Z error: duplicate migration prefix 175\n";
+  assertEquals(logExcerpt(log), "error: duplicate migration prefix 175");
 });

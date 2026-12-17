@@ -1,0 +1,127 @@
+// Issue #1391: a deterministic merge-group failure (skew vs main) must route to a fix round instead
+// of re-enqueueing forever; a transient one still re-enqueues; an innocent batch-mate is never counted.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import {
+  attributeFailure,
+  decideEviction,
+  EVICTION_CYCLE_CAP,
+  evictionRecord,
+  MERGE_GROUP_FAILED_OUTCOME,
+  MERGE_GROUP_ROUTED_OUTCOME,
+  mergeGroupWaitReason,
+  pendingSkewRoute,
+  recordMergeGroupEviction,
+  skewFixBrief,
+  type EvictionDecision,
+  type MergeGroupFailure,
+} from "./mergeGroupSkew.ts";
+
+const HEAD = "a".repeat(40);
+const mig: MergeGroupFailure = { name: "check-migrations", excerpt: "duplicate prefix 175: db/migrations/175_foo.sql" };
+const lint: MergeGroupFailure = { name: "lint", excerpt: "" };
+
+function row(id: number, failures: MergeGroupFailure[], decision: EvictionDecision, head = HEAD) {
+  return {
+    id,
+    outcome: MERGE_GROUP_FAILED_OUTCOME,
+    detail: JSON.stringify(evictionRecord(head, failures, decision === "innocent" ? "innocent" : "unattributed", decision)),
+  };
+}
+
+test("first deterministic eviction re-enqueues; the second with the same check on a green, unchanged head is skew", () => {
+  const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "culprit" as const };
+  assertEquals(decideEviction([], cur), "transient");
+  assertEquals(decideEviction([row(1, [mig], "transient")], cur), "skew");
+});
+
+test("transient: a different failure, a red head, or a changed head still re-enqueues", () => {
+  assertEquals(decideEviction([row(1, [lint], "transient")], { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "transient");
+  assertEquals(decideEviction([row(1, [mig], "transient")], { head: HEAD, headGreen: false, failures: [mig], attribution: "unattributed" }), "transient");
+  assertEquals(decideEviction([row(1, [mig], "transient", "b".repeat(40))], { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "transient");
+  // Not a check failure at all (conflict / manual dequeue).
+  assertEquals(decideEviction([row(1, [mig], "transient")], { head: HEAD, headGreen: true, failures: [], attribution: "unattributed" }), "transient");
+});
+
+test("the evict→re-enqueue cycle is capped without a head change", () => {
+  const rows = [row(1, [lint], "transient"), row(2, [{ name: "test", excerpt: "" }], "transient")];
+  assertEquals(EVICTION_CYCLE_CAP, 3);
+  assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
+});
+
+test("innocent batch-mates are neither counted nor routed; a routing marker resets the count", () => {
+  const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "innocent" as const };
+  assertEquals(decideEviction([row(1, [mig], "transient")], cur), "innocent");
+  // Innocent rows don't count towards a later skew.
+  const counted = { ...cur, attribution: "unattributed" as const };
+  assertEquals(decideEviction([row(1, [mig], "innocent"), row(2, [mig], "innocent")], counted), "transient");
+  assertEquals(decideEviction([row(1, [mig], "transient"), { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], counted), "transient");
+});
+
+test("attribution: the log naming our file is culprit; naming a batch-mate's, or another PR's group, is innocent", () => {
+  const failures = [mig];
+  assertEquals(attributeFailure({ failures, prFiles: ["db/migrations/175_foo.sql"], otherPrFiles: [], groupOwnedByThisPr: false }), "culprit");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]], groupOwnedByThisPr: true }), "innocent");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [], groupOwnedByThisPr: false }), "innocent");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [], groupOwnedByThisPr: true }), "unattributed");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [], groupOwnedByThisPr: null }), "unattributed");
+});
+
+test("pendingSkewRoute: routes a skew decision once per head, never after a head change", () => {
+  const rows = [row(1, [mig], "transient"), row(2, [mig], "skew")];
+  const rec = pendingSkewRoute(rows, HEAD);
+  assertEquals(rec?.decision, "skew");
+  assertEquals(pendingSkewRoute(rows, "c".repeat(40)), null);
+  assertEquals(pendingSkewRoute([...rows, { id: 3, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], HEAD), null);
+  assertEquals(pendingSkewRoute([row(1, [mig], "transient")], HEAD), null);
+  const brief = skewFixBrief(rec ?? evictionRecord(HEAD, [], "unattributed", "skew"), "main");
+  assertEquals(brief.startsWith("check-migrations — "), true);
+  assertEquals(brief.includes("latest `main`"), true);
+  assertEquals(brief.includes("175_foo.sql"), true);
+});
+
+test("waitReason names the merge-group state", () => {
+  assertEquals(mergeGroupWaitReason([]), null);
+  assertEquals(mergeGroupWaitReason([row(1, [mig], "transient")]), "merge_group_failed(check-migrations)");
+  assertEquals(mergeGroupWaitReason([row(1, [mig], "skew")]), "merge_group_skew(check-migrations)");
+  assertEquals(mergeGroupWaitReason([row(1, [mig], "cap")]), "merge_group_evicted_cap(check-migrations)");
+  assertEquals(mergeGroupWaitReason([row(1, [mig], "innocent")]), "merge_group_batchmate_failed(check-migrations)");
+  assertEquals(mergeGroupWaitReason([row(1, [mig], "skew"), { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME }]), null);
+});
+
+test("recordMergeGroupEviction: two deterministic evictions of a green head record skew, which the merge pass then routes", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], groupOwnedByThisPr: true }),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "transient");
+  assertEquals(pendingSkewRoute(rows, HEAD), null);
+  assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "skew");
+  assertEquals(pendingSkewRoute(rows, HEAD)?.checks, ["check-migrations"]);
+  // No readable merge-group failure → nothing recorded; the eviction re-arms as before.
+  assertEquals(await recordMergeGroupEviction({ ...ports, fetchFailures: async () => null }, st, null), null);
+  assertEquals(rows.length, 2);
+});
+
+test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and never routes", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], groupOwnedByThisPr: true }),
+    prFiles: async () => ["app/other.ts"],
+    otherPrFiles: async () => [["db/migrations/175_foo.sql"]],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  for (let i = 0; i < 4; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "innocent");
+  assertEquals(pendingSkewRoute(rows, HEAD), null);
+});

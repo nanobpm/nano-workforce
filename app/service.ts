@@ -79,6 +79,8 @@ import {
   fetchDraftHold,
   fetchIssueState,
   fetchLatestCopilotReview,
+  fetchMergeGroupFailures,
+  fetchPrFiles,
   fetchPrHead,
   fetchPrMeta,
   fetchPrReviews,
@@ -106,6 +108,7 @@ import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatu
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { MERGE_GROUP_ROUTED_OUTCOME, mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, skewFixBrief } from "./mergeGroupSkew.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
  * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
@@ -2136,6 +2139,12 @@ export async function projectPrRows(
   const waitReasonByPr = new Map<string, string | null>();
   const mergeAudit = data.table("merges", "id");
   for (const p of active) {
+    if (p.status === "queued") {
+      // Issue #1391: a queued PR re-enqueued after a merge-group failure names it.
+      const rows = await mergeAudit.find({ pr_key: p.pr_key }).catch(() => []);
+      waitReasonByPr.set(p.pr_key, mergeGroupWaitReason(rows));
+      continue;
+    }
     if (!REVIEW_WAIT_STATUSES.includes(p.status)) continue;
     if (p.status === "escalated") {
       // An escalation's wait reason comes from its CURRENT open user task, not merge-audit history.
@@ -2161,7 +2170,7 @@ export async function projectPrRows(
           outcome: String(r.outcome ?? ""),
           detail: typeof r.detail === "string" ? r.detail : null,
         })),
-      ),
+      ) ?? mergeGroupWaitReason(rows),
     );
   }
   // Issue #1134: the PR's recorded overlaps with other in-flight PRs (one local read).
@@ -4002,6 +4011,30 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // instead of dispatching fix-ci / escalating "failing required checks". Once per head.
         continue;
       }
+      // Issue #1391: a CLEAN head whose merge group failed deterministically (skew vs base) or hit the
+      // eviction cycle cap must not be re-enqueued again — route it to the `blocked` → fix-ci arm
+      // (merge base + fix), which escalates with the same evidence once fix rounds are exhausted.
+      if (verdict === "ready") {
+        const auditRows = await data.table("merges", "id").find({ pr_key: prKey });
+        const route = pendingSkewRoute(auditRows, st.headRefOid);
+        if (route !== null) {
+          const base = (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? "main";
+          await data.table("merges", "id").insert({ pr_key: prKey, outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `[head ${st.headRefOid}] ${route.decision}: ${route.checks.join(", ")}`, at: now() });
+          await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
+            name: "merge-ready",
+            correlationKey: prKey,
+            variables: {
+              mergeState: "blocked",
+              failingChecks: Math.max(1, route.checks.length),
+              failingChecksList: skewFixBrief(route, base),
+              reviewThreads: st.unresolvedThreads,
+              pendingChecks: st.pendingCheckNames.length,
+            },
+          });
+          console.log(`[poller] merge group ${route.decision} (${route.checks.join(", ")}) -> fix round -> ${prKey}`);
+          continue;
+        }
+      }
       if (verdict === "ready") {
         const lane = await mergeLaneDecisionForPr(data, prKey);
         if (lane?.isHeld) {
@@ -4226,7 +4259,17 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
       // canonical classifier for both.
       if (queuedVerdict(st) === "evicted") {
-        const reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+        // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
+        // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
+        // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
+        if (st.mergeStateStatus !== "DIRTY") {
+          const skew = await classifyMergeGroupEviction(data, pr, st, token).catch((err) => {
+            console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
+            return null;
+          });
+          if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+        }
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
         // of withdrawal, so the ledger entry stays outstanding and overlap barriers keep holding until
@@ -4250,6 +4293,38 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       console.error(`[poller] queued ${prKey}: ${err}`);
     }
   }
+}
+
+/** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
+ * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
+async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: string; number: number | string; pr_key: string }, st: PrState, token: string) {
+  const { repo, number, pr_key: prKey } = pr;
+  const merges = data.table("merges", "id");
+  const rows = await merges.find({ pr_key: prKey });
+  const since = outstandingQueueEntry(rows)?.since ?? null;
+  return await recordMergeGroupEviction(
+    {
+      readRows: async () => rows,
+      fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
+      prFiles: () => fetchPrFiles(repo, number, token, 30_000),
+      otherPrFiles: async () => {
+        const out: string[][] = [];
+        for (const status of ["queued", "merging", "waiting_merge"]) {
+          for (const o of await prs(data).find({ status, repo })) {
+            if (o.pr_key === prKey || out.length >= 8) continue;
+            const files = await fetchPrFiles(o.repo, o.number, token, 30_000).catch(() => null);
+            if (files) out.push(files);
+          }
+        }
+        return out;
+      },
+      insert: async (row) => {
+        await merges.insert({ pr_key: prKey, ...row, at: now() });
+      },
+    },
+    st,
+    since,
+  );
 }
 
 /** Decide what to do with a PR the process enqueued (parked at `wait-landed`), from its current
