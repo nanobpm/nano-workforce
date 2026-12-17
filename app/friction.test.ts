@@ -1865,3 +1865,29 @@ test("issue #1078: creation succeeds but its response fails — the replay finds
     assertEquals((await frictionSweeps(data).get("S1"))?.created_issues, "https://github.com/acme/friction/issues/42");
   });
 });
+
+test("issue #1078 review: a replay pass drains the issue listing ONCE and dedupes later replays against issues it just created", async () => {
+  const { github, calls, created } = githubStub();
+  const issueIndex = {};
+  const deps = { github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS, issueIndex };
+  const first = await fileFindings({ ...deps, sweepKey: "S1" }, parseFindings([finding()]).findings);
+  const second = await fileFindings({ ...deps, sweepKey: "S0" }, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+  assertEquals(first.created, ["https://github.com/acme/friction/issues/101"]);
+  assertEquals(second.updated, ["https://github.com/acme/friction/issues/101"], "matched the just-created issue, no duplicate");
+  assertEquals(created.length, 1);
+  assertEquals(calls.filter((c) => c === "list").length, 1, "one listing scan for the whole pass");
+});
+
+test("issue #1078 review: replayFailedFilings scans the friction listing once for several failed sweeps", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    for (const key of ["S1", "S0"]) {
+      await collectFriction({ data, engine, sweepKey: key, now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+      await markFailed(data, key, "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    }
+    const { github, calls } = githubStub([{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: fingerprintMarker("redirect-blocked") }]);
+    const res = await replayFailedFilings(data, { github, config: CONFIG, leaseHeld: HELD }, new Date("2026-01-02T12:00:00.000Z"), "S2");
+    assertEquals(res.replayed.length, 2);
+    assertEquals(calls.filter((c) => c === "list").length, 1);
+  });
+});
