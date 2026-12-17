@@ -1306,6 +1306,15 @@ export interface FrictionFinding {
   existingIssue?: number | null;
   /** The digest signal-group fingerprints this finding covers; the filer recounts them host-side. */
   signalFingerprints?: string[];
+  /** sha256 of the fingerprint the ORIGINAL (failed) filing used (issue #1078). Kept findings are
+   *  stored redacted, which can change the fingerprint; replay matches filed issues by this digest
+   *  too (hex survives redaction), so a partial failure never yields a duplicate issue. */
+  filedFingerprintSha?: string;
+}
+
+/** The digest replay uses to recognise a fingerprint across redaction/normalisation (issue #1078). */
+export function fingerprintSha(fingerprint: string): string {
+  return createHash("sha256").update(fingerprint).digest("hex");
 }
 
 /** Coerce the analyst's `findings` (an array, or a JSON-encoded array) into typed findings; malformed
@@ -1351,6 +1360,7 @@ export function parseFindings(raw: unknown): { findings: FrictionFinding[]; malf
       signalFingerprints: Array.isArray(item.signalFingerprints)
         ? item.signalFingerprints.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim())
         : [],
+      ...(/^[0-9a-f]{64}$/.test(str("filedFingerprintSha")) ? { filedFingerprintSha: str("filedFingerprintSha") } : {}),
     });
   }
   return { findings, malformed };
@@ -1513,12 +1523,14 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       prev.runs += f.runs;
       prev.evidence = [prev.evidence, f.evidence].filter(Boolean).join("\n");
       prev.existingIssue = prev.existingIssue ?? f.existingIssue;
+      prev.filedFingerprintSha = prev.filedFingerprintSha ?? f.filedFingerprintSha;
       prev.signalFingerprints = [...new Set([...(prev.signalFingerprints ?? []), ...(f.signalFingerprints ?? [])])];
     } else byFp.set(f.fingerprint, { ...f });
   }
   // Dedupe against EVERY friction issue, open or closed: a closed finding that recurs must get a
   // recurrence comment (and a reopen when it was closed as completed), never a duplicate issue.
   const openByFp = new Map<string, FrictionIssue>();
+  const openBySha = new Map<string, FrictionIssue>();
   let complete = false;
   for (let page = 1; page <= ISSUE_PAGE_CAP; page++) {
     const { issues, more } = await deps.github.listIssuesPage(deps.config.repo, FRICTION_LABEL, page);
@@ -1528,6 +1540,9 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       const prev = openByFp.get(fp);
       // Prefer an open issue carrying the marker over a closed one.
       if (!prev || (prev.state === "closed" && issue.state !== "closed")) openByFp.set(fp, issue);
+      const sha = fingerprintSha(fp);
+      const prevSha = openBySha.get(sha);
+      if (!prevSha || (prevSha.state === "closed" && issue.state !== "closed")) openBySha.set(sha, issue);
     }
     if (!more) {
       complete = true;
@@ -1541,7 +1556,9 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   for (const f of byFp.values()) {
     // Match by fingerprint only: an agent-supplied `existingIssue` is untrusted — a stale or wrong
     // number would attach evidence to an unrelated finding and bypass the new-finding thresholds.
-    const match = openByFp.get(f.fingerprint);
+    // A replay also matches the ORIGINAL filing's fingerprint (by digest) — redaction of the kept
+    // findings may have changed it, and a missed match would open a duplicate issue (issue #1078).
+    const match = openByFp.get(f.fingerprint) ?? (f.filedFingerprintSha ? openBySha.get(f.filedFingerprintSha) : undefined);
     // Never trust the analyst's counts alone: take the smaller of its figure and the host recount —
     // for recurrences too, and skip one the persisted signals do not support at all.
     const seen = deps.observed(f.signalFingerprints ?? []);
@@ -1755,7 +1772,11 @@ export async function markFailed(data: DataLayer, sweepKey: string, error: strin
   // Queued via syncTx (never joining another handler's open, awaiting transaction on the shared
   // connection, whose rollback would discard the failed status and the kept findings).
   const err = redact(`failed: ${error}`).slice(0, 2000);
-  const kept = findings && findings.length > 0 ? serialiseRedacted(findings) : null;
+  // Record each finding's ORIGINAL fingerprint digest before redaction can alter it (issue #1078).
+  const kept =
+    findings && findings.length > 0
+      ? serialiseRedacted(findings.map((f) => ({ ...f, filedFingerprintSha: f.filedFingerprintSha ?? fingerprintSha(f.fingerprint) })))
+      : null;
   await syncTx(data.source().db, (t) =>
     t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ?", [
       err,

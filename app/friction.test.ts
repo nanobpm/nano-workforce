@@ -1559,6 +1559,27 @@ test("issue #1078: a failed filing keeps its findings and the next sweep's repla
   });
 });
 
+test("issue #1078: a replay finds the issue filed under the ORIGINAL fingerprint even when redaction changes it — no duplicate", async () => {
+  await withData(async (data) => {
+    // A token-shaped slug the redactor rewrites, so the kept (redacted) finding's fingerprint differs.
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    const original = ["xoxb", "1234567890", "abcdefghij"].join("-");
+    const { findings } = parseFindings([finding({ fingerprint: original })]);
+    assertEquals(findings[0]?.fingerprint, original);
+    await markFailed(data, "S1", "GitHub 502", new Date("2026-01-02T00:01:00.000Z"), findings);
+    const kept = parseFindings((await frictionSweeps(data).get("S1"))?.findings ?? "").findings;
+    assert(kept[0] !== undefined && kept[0].fingerprint !== original, "redaction normalised the fingerprint");
+    // The failed attempt had already filed the issue under the ORIGINAL fingerprint.
+    const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: `${fingerprintMarker(original)}\n${sweepMarker("S1")}` }];
+    const { github, created } = githubStub(open);
+    const res = await replayFailedFilings(data, { github, config: CONFIG, leaseHeld: HELD }, new Date("2026-01-02T12:00:00.000Z"), "S2");
+    assertEquals(res, { replayed: ["S1"], failed: [] });
+    assertEquals(created.length, 0, "no duplicate issue");
+    assertEquals((await frictionSweeps(data).get("S1"))?.created_issues, "https://github.com/acme/friction/issues/7");
+  });
+});
+
 test("issue #1078: a replay carries the FAILED sweep's marker, so a partial earlier write is reconciled, not duplicated", async () => {
   await withData(async (data) => {
     const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
