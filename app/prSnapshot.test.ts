@@ -6,7 +6,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { fetchPrState, POLL_PASS_SNAPSHOT_MAX_MS, prefetchPrSnapshots, prSnapshots, runInPollPass, withPrWrite } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
-import { buildBatchQuery, fetchPrSnapshot, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
+import { buildBatchQuery, fetchPrSnapshot, fingerprintOf, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
 
 type Pr = Record<string, unknown>;
 
@@ -315,7 +315,7 @@ test("#1344 a changed PR whose full re-read fails drops its outdated snapshot", 
   await refreshPrSnapshots(store, fakeTransport(prs).post, [{ repo: "o/r", number: 1 }]);
   assert.ok(store.get("o/r", 1));
   const post: GraphqlPost = async (query) => {
-    const full = query.includes("pageInfo");
+    const full = query.includes("reviewThreads(first:");
     const repository = { p1: full ? null : prNode(1, { head: "moved" }) };
     return { payload: { data: { repository }, ...(full ? { errors: [{ type: "NOT_FOUND", path: ["repository", "p1"], message: "x" }] } : {}) } };
   };
@@ -379,7 +379,7 @@ test("#1344 read ordering: an older read settling last cannot overwrite a newer 
   });
   const slow: GraphqlPost = async (q) => {
     await gate;
-    return { payload: { data: { repository: { p1: q.includes("pageInfo") ? prNode(1, { head: "old" }) : null } } } };
+    return { payload: { data: { repository: { p1: q.includes("reviewThreads(first:") ? prNode(1, { head: "old" }) : null } } } };
   };
   const older = fetchPrSnapshot(store, slow, "o/r", 1);
   const fast: GraphqlPost = async () => ({ payload: { data: { repository: { p1: prNode(1, { head: "new" }) } } } });
@@ -395,7 +395,7 @@ test("#1344 a changed PR whose full re-read fails at the TRANSPORT / rate limit 
     await refreshPrSnapshots(store, fakeTransport(new Map([[1, prNode(1)]])).post, [{ repo: "o/r", number: 1 }]);
     assert.ok(store.get("o/r", 1));
     const post: GraphqlPost = async (query) => {
-      if (!query.includes("pageInfo")) return { payload: { data: { repository: { p1: prNode(1, { head: "moved" }) } } } };
+      if (!query.includes("reviewThreads(first:")) return { payload: { data: { repository: { p1: prNode(1, { head: "moved" }) } } } };
       if (mode === "transport") throw new Error("socket hang up");
       return { payload: { data: null, errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] } };
     };
@@ -427,4 +427,19 @@ test("#1344 a PR retargeted between fingerprint and full reads does not inherit 
   const snap = store.get("o/r", 1);
   assert.equal(snap?.baseRefName, "dev");
   assert.equal(snap?.mergeQueueProbed, false, "the 'main' probe must not be attributed to base 'dev'");
+});
+
+test("#1352 two contexts swapping SUCCESS/FAILURE change the fingerprint (counts alone do not)", () => {
+  const pr = (a: string, b: string, runA: string, runB: string) => ({
+    headRefOid: "h",
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", fpContexts: { statusContextCount: 2 }, fpStates: { pageInfo: { hasNextPage: false }, nodes: [
+      { __typename: "StatusContext", context: "ci/a", state: a },
+      { __typename: "StatusContext", context: "ci/b", state: b },
+      { __typename: "CheckRun", databaseId: 1, status: "COMPLETED", conclusion: runA },
+      { __typename: "CheckRun", databaseId: 2, status: "COMPLETED", conclusion: runB },
+    ] } } } }] },
+  });
+  assert.notEqual(fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")), fingerprintOf(pr("FAILURE", "SUCCESS", "SUCCESS", "FAILURE")), "status context swap");
+  assert.notEqual(fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")), fingerprintOf(pr("SUCCESS", "FAILURE", "FAILURE", "SUCCESS")), "check run swap");
+  assert.equal(fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")), fingerprintOf(pr("SUCCESS", "FAILURE", "SUCCESS", "FAILURE")));
 });

@@ -80,7 +80,9 @@ export const SNAPSHOT_CHUNK = 25;
 export const PR_FINGERPRINT_FIELDS =
   "headRefOid updatedAt baseRefName mergeStateStatus reviewDecision mergeQueueEntry{id} fpThreads:reviewThreads{totalCount} " +
   "commits(last:1){nodes{commit{oid statusCheckRollup{state fpContexts:contexts(first:1){checkRunCount " +
-  "checkRunCountsByState{state count} statusContextCount statusContextCountsByState{state count}}}}}}";
+  "checkRunCountsByState{state count} statusContextCount statusContextCountsByState{state count}} " +
+  `fpStates:contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId status conclusion} ` +
+  "... on StatusContext{context state}}}}}}}";
 
 /** The full snapshot fragment (a superset of the fingerprint, so one full read also yields it). */
 export const PR_SNAPSHOT_FIELDS =
@@ -145,7 +147,23 @@ export function fingerprintOf(pr: Record<string, unknown>): string {
     ctx?.checkRunCountsByState ?? null,
     ctx?.statusContextCount ?? null,
     ctx?.statusContextCountsByState ?? null,
+    contextStates(obj(rollup?.fpStates)),
   ]);
+}
+
+/** Per-context identity + state, sorted: two contexts swapping SUCCESS/FAILURE leave every aggregate
+ * count unchanged, so the counts alone would revalidate a stale required-check verdict (#1352 review). */
+function contextStates(states: Record<string, unknown> | null): unknown {
+  if (states === null) return null;
+  const nodes = Array.isArray(states.nodes) ? states.nodes : [];
+  const ids = nodes.map((node) => {
+    const n = obj(node);
+    if (n?.__typename === "CheckRun") return `C:${String(n.databaseId)}:${str(n.status)}:${str(n.conclusion)}`;
+    if (n?.__typename === "StatusContext") return `S:${str(n.context)}:${str(n.state)}`;
+    return "?";
+  });
+  ids.sort();
+  return [obj(states.pageInfo)?.hasNextPage === true, ids];
 }
 
 /** Map a fragment context node onto the `gh pr view` rollup export shape. */
