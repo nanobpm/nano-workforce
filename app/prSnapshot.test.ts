@@ -413,3 +413,18 @@ test("#1344 a single read failing at the transport drops the cached snapshot", a
   await assert.rejects(fetchPrSnapshot(store, post, "o/r", 1));
   assert.equal(store.get("o/r", 1), null);
 });
+
+test("#1344 a PR retargeted between fingerprint and full reads does not inherit the old base's queue probe", async () => {
+  const store = new PrSnapshotStore();
+  const post: GraphqlPost = async (query) => {
+    const repository: Record<string, unknown> = {};
+    const full = /:mergeQueue\(/.test(query);
+    for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) repository[`p${m[1]}`] = { ...prNode(Number(m[1]), { mqEntry: true }), baseRefName: full ? "dev" : "main" };
+    for (const m of query.matchAll(/\b(mq\d+):mergeQueue/g)) repository[m[1]] = { id: "MQ" };
+    return { payload: { data: { repository } } };
+  };
+  await refreshPrSnapshots(store, post, [{ repo: "o/r", number: 1 }]);
+  const snap = store.get("o/r", 1);
+  assert.equal(snap?.baseRefName, "dev");
+  assert.equal(snap?.mergeQueueProbed, false, "the 'main' probe must not be attributed to base 'dev'");
+});

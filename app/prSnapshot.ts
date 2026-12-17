@@ -438,7 +438,10 @@ export async function refreshPrSnapshots(
           store.invalidate(repo, c.number);
           continue;
         }
-        const i = c.base === null ? -1 : bases.indexOf(c.base);
+        // Key the probe on the FULL response's base: a PR retargeted between the fingerprint and full
+        // reads must not inherit the old branch's probe. An unqueried base stays unprobed.
+        const fullBase = str(node.baseRefName);
+        const i = fullBase === null ? -1 : bases.indexOf(fullBase);
         // `mq<i>` absent or errored = an unusable probe → treat as unprobed (indeterminate).
         const mq = i < 0 || failed.has(`mq${i}`) || !(`mq${i}` in data) ? undefined : data[`mq${i}`];
         if (store.put(parseSnapshot(repo, c.number, node, now, mq), epochs.get(c.number), ticket)) stats.refreshed++;
