@@ -3326,6 +3326,30 @@ function joinContexts(
   return { kind: "exclusive", context: covered ? base : [...base, { split, arms: union }] };
 }
 
+/** The ONE interpretation of guarded/default convergence topology (issue #553), shared by the compiler's
+ * gateway selection and the completion-policy gate: a node is an exclusive split only when a guarded
+ * (`when`, non-`default`) out-edge exists AND its guarded + `default` edges fan out to >=2 DISTINCT
+ * targets. A lone `default` edge, or guarded + `default` edges all converging on one target, always
+ * fires — no real branch. `fromNode` is the RESOLVED producer node id. */
+export function exclusiveSplitNodes(
+  edges: Iterable<{ fromNode: string; to: string; when?: unknown; default?: unknown }>,
+): Set<string> {
+  const guardedNodes = new Set<string>();
+  const targetsByNode = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    const isDefault = edge.default === true;
+    const guarded = edge.when !== undefined && !isDefault;
+    if (!guarded && !isDefault) continue;
+    if (guarded) guardedNodes.add(edge.fromNode);
+    const targets = targetsByNode.get(edge.fromNode) ?? new Set<string>();
+    targets.add(edge.to);
+    targetsByNode.set(edge.fromNode, targets);
+  }
+  const splits = new Set<string>();
+  for (const node of guardedNodes) if ((targetsByNode.get(node)?.size ?? 0) > 1) splits.add(node);
+  return splits;
+}
+
 export function analyzeExclusiveTopology(
   nodeIds: readonly string[],
   forwardAdj: ReadonlyMap<string, readonly string[]>,
@@ -3492,14 +3516,16 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
     }
   }
   const edges: unknown[] = Array.isArray(graph.edges) ? graph.edges : [];
-  // A `default: true` edge is only a conditional branch when its source ALSO has a guarded (`when`)
-  // sibling — a lone default always fires (mirrors the compiler's split detection), so it is decided
-  // from the source's effective fan-out, not the edge marker alone.
-  const guardedSources = new Set<string>();
-  for (const edge of edges) {
-    if (!isRecord(edge) || typeof edge.from !== "string" || edge.when === undefined || edge.default === true) continue;
-    guardedSources.add(resolveDeliveryFrom(edge.from, nodeFacts).nodeId);
-  }
+  // An edge is a conditional branch only when it leaves a REAL exclusive split — the ONE
+  // `exclusiveSplitNodes` interpretation the compiler also wires gateways from (a lone `default`, or
+  // guarded + `default` edges converging on one target, always fire).
+  const splitNodes = exclusiveSplitNodes(
+    edges.flatMap((edge) =>
+      isRecord(edge) && typeof edge.from === "string" && typeof edge.to === "string"
+        ? [{ fromNode: resolveDeliveryFrom(edge.from, nodeFacts).nodeId, to: edge.to, when: edge.when, default: edge.default }]
+        : [],
+    ),
+  );
   const bound = new Map<string, BoundFact[]>();
   for (const edge of edges) {
     if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
@@ -3510,7 +3536,7 @@ export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
     // toward the binding (at runtime its fact reaches the connector when its branch fires, making an
     // auto-bind ambiguous), so it is recorded but tagged and never itself exempts.
     const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
-    const conditional = edge.when !== undefined || (edge.default === true && guardedSources.has(nodeId));
+    const conditional = (edge.when !== undefined || edge.default === true) && splitNodes.has(nodeId);
     if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
     const list = bound.get(edge.to) ?? [];
     list.push({ from: nodeId, name: fact, value: { producer: nodeId, conditional } });

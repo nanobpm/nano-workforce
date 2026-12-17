@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
-import { completionPolicyErrors, validateDeliveryGraph } from "./deliveryGraph.ts";
+import { completionPolicyErrors, exclusiveSplitNodes, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraph, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
 import { parseAndCompileText } from "./deliveryGraphTextIngress.ts";
@@ -66,6 +66,41 @@ describe("completion policy — authoring-time gate (#553)", () => {
     assert.equal(completionPolicyErrors(other).length, 1);
   });
 
+  test("guarded + default edges converging on ONE target: gate and compiler share one topology reading", async () => {
+    // Both arms of the guard land on the same converge connector, so enrollment always happens. The
+    // shared `exclusiveSplitNodes` says "no split": the compiler wires no exclusive gateway and the
+    // completion-policy gate treats the edges as unconditional (the producer is exempt).
+    const g = {
+      name: "conv",
+      nodes: [
+        { id: "a", kind: "agent", agent: { jobType: "senior:feature" }, emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] },
+        { id: "land", kind: "connector", connector: { target: "converge-merge" } },
+      ],
+      edges: [
+        { from: "a.pr", to: "land", when: "a.drive", equals: true },
+        { from: "a", to: "land", default: true },
+      ],
+    };
+    assert.deepEqual(validateDeliveryGraph(g), []);
+    assert.equal(exclusiveSplitNodes([{ fromNode: "a", to: "land", when: "a.drive" }, { fromNode: "a", to: "land", default: true }]).size, 0);
+    assert.deepEqual(completionPolicyErrors(g), []);
+    const out = await compileDeliveryGraphSemantic(g);
+    assert.ok(out.ok, JSON.stringify(out));
+    assert.doesNotMatch(out.ok ? out.semanticBpmn : "", /gwx\d/);
+    // Diverging arms ARE a split, through both paths: a gateway is wired and the producer is flagged.
+    const split = {
+      ...g,
+      nodes: [...g.nodes, { id: "other", kind: "agent", agent: { jobType: "senior:feature", land: "none" } }],
+      edges: [{ from: "a.pr", to: "land", when: "a.drive", equals: true }, { from: "a", to: "other", default: true }],
+    };
+    assert.deepEqual(validateDeliveryGraph(split), []);
+    assert.deepEqual(exclusiveSplitNodes([{ fromNode: "a", to: "land", when: "a.drive" }, { fromNode: "a", to: "other", default: true }]), new Set(["a"]));
+    assert.deepEqual(completionPolicyErrors(split).map((e) => e.path), ["nodes[0].agent"]);
+    const splitOut = await compileDeliveryGraphSemantic(split);
+    assert.ok(splitOut.ok, JSON.stringify(splitOut));
+    assert.match(splitOut.ok ? splitOut.semanticBpmn : "", /gwx\d/);
+  });
+
   test("only the producer selected by the connector's effective PR binding is exempt", () => {
     const agent = (id: string) => ({ id, kind: "agent", agent: { jobType: "senior:feature" }, emits: [{ name: "pr", type: "pr" }] });
     const conn = (payload?: Record<string, unknown>) => ({ id: "land", kind: "connector", connector: { target: "converge-merge", ...(payload ? { payload } : {}) } });
@@ -77,9 +112,9 @@ describe("completion policy — authoring-time gate (#553)", () => {
     // Two producers, explicit reference selects b: only a is flagged.
     // A conditional (guarded or default) edge does not guarantee enrollment: the producer is NOT exempt.
     const guarded = { ...agent("a"), emits: [{ name: "pr", type: "pr" }, { name: "drive", type: "boolean" }] };
-    assert.deepEqual(ids({ name: "when", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", when: "a.drive", equals: true }] }), ["nodes[0].agent"]);
-    // A default edge with a guarded sibling is a real branch: the guarded arm bypasses enrollment.
     const other = { id: "other", kind: "agent", agent: { jobType: "senior:feature", land: "none" } };
+    assert.deepEqual(ids({ name: "when", nodes: [guarded, conn(), other], edges: [{ from: "a.pr", to: "land", when: "a.drive", equals: true }, { from: "a", to: "other", default: true }] }), ["nodes[0].agent"]);
+    // A default edge with a guarded sibling is a real branch: the guarded arm bypasses enrollment.
     assert.deepEqual(ids({ name: "dflt", nodes: [guarded, conn(), other], edges: [{ from: "a.pr", to: "land", default: true }, { from: "a", to: "other", when: "a.drive", equals: true }] }), ["nodes[0].agent"]);
     // …but a LONE default edge always fires: enrollment stays guaranteed, so the producer is exempt.
     const lone = { name: "lone", nodes: [guarded, conn()], edges: [{ from: "a.pr", to: "land", default: true }] };
