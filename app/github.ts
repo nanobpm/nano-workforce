@@ -4134,18 +4134,25 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
   return out;
 }
 
-/** GET a GitHub REST path as JSON via the configured transport; `null` when unreadable. */
-async function readGithubJson(apiPath: string, token: string): Promise<unknown> {
+/** Deadline for one policy read (PR #1396): `pollMerges` awaits these, so an unbounded `gh`/fetch
+ * would stall the self-scheduling poll loop. A timeout reads as `null` (unreadable). */
+export const GITHUB_POLICY_READ_TIMEOUT_MS = 15_000;
+
+/** GET a GitHub REST path as JSON via the configured transport; `null` when unreadable or when the
+ * read (including the response body) exceeds `timeoutMs`. Exported for tests. */
+export async function readGithubJson(apiPath: string, token: string, timeoutMs = GITHUB_POLICY_READ_TIMEOUT_MS): Promise<unknown> {
   if (await useGh()) {
     try {
-      return JSON.parse(await runGh(["api", apiPath]));
+      return JSON.parse(await runGh(["api", apiPath], { timeoutMs }));
     } catch {
       return null;
     }
   }
   if (!token) return null;
   try {
+    // One signal aborts both the request and the body read.
     const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+      signal: AbortSignal.timeout(timeoutMs),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) return null;

@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2082,4 +2082,30 @@ test("PR #1396: a newer green same-named run from another app does not hide the 
   ];
   const s2 = { failingChecks: 0, checkGateConclusions: checkGateConclusions(rerun), checkGateApps: checkGateApps(rerun) };
   assertEquals(githubRequiredChecksVerdict(s2, [{ name: "build", appId: 123 }]), "pass");
+});
+
+// PR #1396: policy reads are awaited by the poll loop, so a hung request OR a stalled body must
+// time out to `null` rather than block the pass forever.
+function abortable(init: RequestInit | undefined, settle: () => Promise<Response>): Promise<Response> {
+  const signal = init?.signal;
+  return new Promise((resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    settle().then(resolve, reject);
+  });
+}
+test("readGithubJson: a hung request times out to null", async () => {
+  const hung = ((_u: string | URL | Request, init?: RequestInit) => abortable(init, () => new Promise<Response>(() => {}))) as typeof fetch;
+  assertEquals(await withTokenFetch(hung, () => readGithubJson("repos/o/r/hang-req", "t", 50)), null);
+});
+test("readGithubJson: a stalled response body times out to null", async () => {
+  const stalled = ((_u: string | URL | Request, init?: RequestInit) => {
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("["));
+        init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason), { once: true });
+      },
+    });
+    return Promise.resolve(new Response(body, { status: 200 }));
+  }) as typeof fetch;
+  assertEquals(await withTokenFetch(stalled, () => readGithubJson("repos/o/r/hang-body", "t", 50)), null);
 });
