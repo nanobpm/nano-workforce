@@ -666,6 +666,13 @@ export interface AgentCompleteResult {
  *  (1) an explicit `processInstanceKey` scopes the scan, and a miss there is final (no fallback);
  *  (2) a bare-key caller is scoped via the projected `user_tasks.process_key`; (3) only when the task
  *  is not projected does it fall back to the last-resort engine-wide scan. */
+/** Is `userTaskKey` still an OPEN completable escalation task in the engine? Used to verify that a
+ *  ledger row really means the engine completion landed (the ledger row is written BEFORE
+ *  `engine.completeUserTask`, so a crash in between leaves a row for a still-open task). */
+export async function isEscalationTaskOpen(data: DataLayer, engine: EngineClient, userTaskKey: string, processInstanceKey?: string | null): Promise<boolean> {
+  return (await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, processInstanceKey ?? undefined)).ok;
+}
+
 async function resolveEscalationTask(
   data: DataLayer,
   engine: EngineClient,

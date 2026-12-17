@@ -22,7 +22,7 @@
 //     ever written for a submission that never happened.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { getAgentJobActivation } from "../../app/agentActivationLedger.ts";
-import { completeEscalationAsAgent, escalationFormSelectKeys, priorAgentCompletion, snapshotEscalationFormOptions } from "../../app/agentCompletion.ts";
+import { completeEscalationAsAgent, escalationFormSelectKeys, isEscalationTaskOpen, priorAgentCompletion, snapshotEscalationFormOptions, taskCompletions } from "../../app/agentCompletion.ts";
 import {
   type CloserLookAssessment,
   closerLookMaxRounds,
@@ -427,8 +427,23 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     let submitted: Record<string, unknown> | null = null;
     // A retried record job whose completion already landed (the finalise failed) must recover THAT
     // decision BEFORE any further GitHub write: re-posting could fail and wrongly abstain an applied one.
-    const priorDone = outcome === "resolved" && vars !== null && pendingAccept !== null ? await priorAgentCompletion(app.data, key, agentId).catch(() => undefined) : undefined;
-    if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone) {
+    let priorDone = outcome === "resolved" && vars !== null && pendingAccept !== null ? await priorAgentCompletion(app.data, key, agentId).catch(() => undefined) : undefined;
+    // The ledger row is written BEFORE the engine completion (completeUserTaskAttributed), so a crash
+    // between the two leaves a row for a STILL-OPEN task. Trust the row only once the engine confirms
+    // the task is no longer open; otherwise drop the stale row and retry the completion — without
+    // re-posting the acceptance comment the earlier attempt already posted (review r4959332433).
+    // An unreadable engine fails closed: treat the task as open (the completion door re-resolves it).
+    let retryWithoutPost = false;
+    if (priorDone) {
+      const stillOpen = await isEscalationTaskOpen(app.data, app.engine, key, claim.process_instance_key ?? null).catch(() => true);
+      if (stillOpen) {
+        await taskCompletions(app.data).delete(priorDone.id).catch(() => undefined);
+        app.log.warn("escalation-steward record: a prior steward completion row exists but the task is still open — retrying the completion", { userTaskKey: key, completionId: priorDone.id });
+        priorDone = undefined;
+        retryWithoutPost = true;
+      }
+    }
+    if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone && !retryWithoutPost) {
       try {
         await deps.postPrComment(pendingAccept.repo, pendingAccept.number, pendingAccept.body);
       } catch (err) {

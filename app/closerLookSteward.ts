@@ -49,7 +49,7 @@ export type CloserLookAbstainCategory = "security" | "data-loss" | "breaking-cha
 const ABSTAIN_RULES: readonly { category: CloserLookAbstainCategory; re: RegExp }[] = [
   {
     category: "security",
-    re: /\b(?:secur\w*|vulnerab\w*|exploit\w*|inject\w*|xss|csrf|ssrf|credential\w*|secrets?|passwords?|tokens?|api[- ]?keys?|private[- ]?keys?|(?:un)?auth(?:n|z|enticat\w*|ori[sz]\w*)?|permission\w*|privilege\w*|access[- ]control|sandbox\w*|encrypt\w*|crypto\w*|leak\w*|sensitive)\b/i,
+    re: /\b(?:secur\w*|vulnerab\w*|exploit\w*|inject\w*|xss|csrf|ssrf|credential\w*|secrets?|passwords?|tokens?|api[- ]?keys?|private[- ]?keys?|(?:un)?auth(?:n|z|enticat\w*|ori[sz]\w*)?|oauth\w*|oidc|openid\w*|jwts?|saml|sso|login\w*|sign[- ]?in\w*|sessions?|redirect[- ]?uris?|permission\w*|privilege\w*|access[- ]control|sandbox\w*|encrypt\w*|crypto\w*|leak\w*|sensitive)\b/i,
   },
   {
     category: "data-loss",

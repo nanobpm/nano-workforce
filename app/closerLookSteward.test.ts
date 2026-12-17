@@ -32,6 +32,10 @@ test("closerLookAbstainCategory: each abstain surface is detected; a benign nit 
   assertEquals(closerLookAbstainCategory(["a breaking change for clients"]), "breaking-change");
   assertEquals(closerLookAbstainCategory(["this is really a design question"]), "design");
   assertEquals(closerLookAbstainCategory(["the author could rename this variable"]), null);
+  // Authentication protocols are human-only too (review r4959332222).
+  for (const t of ["OAuth callback accepts arbitrary redirect URIs", "the OIDC nonce is not checked", "JWT signature is not verified", "OAuth2 flow", "SAML assertion", "SSO bypass", "session fixation", "login form"]) {
+    assertEquals(closerLookAbstainCategory([t]), "security", t);
+  }
   assertEquals(closerLookAbstainCategory([null, ""]), null);
 });
 
@@ -123,8 +127,15 @@ test("gates: a carried steward acceptance counts only when its FROM head is host
   assertEquals(assessmentAcceptor([comment(carry)], NEW), null);
   assertEquals(latestAcceptance([comment(carry)]), null);
   assertEquals(assessmentAcceptor([comment(carry)], NEW, new Map([["T1", "1234567890"]])), null);
-  // A live grant for the from-head honours the carry.
-  assertEquals(assessmentAcceptor([comment(carry)], NEW, new Map([["T1", HEAD]])), STEWARD_ACCEPTOR);
+  // Even a LIVE grant for the from-head does not honour the posted carry: B may carry new changes, so
+  // the A→B carry is re-verified by acceptanceFor from the granted first-hand accept (review r4959332296).
+  assertEquals(assessmentAcceptor([comment(carry)], NEW, new Map([["T1", HEAD]])), null);
+  assertEquals(latestAcceptance([comment(carry)], new Map([["T1", HEAD]])), null);
+  // A case variant of the reserved steward login is canonicalised, never treated as a human (r4959332361).
+  const variant = `nano-assessment: carried ${NEW.slice(0, 7)} from ${HEAD.slice(0, 7)} by @Escalation-Steward\n<!-- nano-agent -->`;
+  assertEquals(assessmentAcceptor([comment(variant)], NEW), null);
+  assertEquals(latestAcceptance([comment(variant)]), null);
+  assertEquals(assessmentAcceptor([comment(variant)], NEW, new Map([["T1", HEAD]])), null);
   // Human carries are unchanged: no grant needed.
   const human = `nano-assessment: carried ${NEW.slice(0, 7)} from ${HEAD.slice(0, 7)} by @alice (merge-only head; PR diff unchanged)\n<!-- nano-agent -->`;
   assertEquals(assessmentAcceptor([comment(human)], NEW), "alice");

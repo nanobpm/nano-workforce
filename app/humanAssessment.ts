@@ -94,17 +94,15 @@ function acceptanceAuthor(c: IssueComment, grants: StewardGrants): { author: str
 }
 
 /** Pure: the accepted sha + acceptor of one line under `who`, enforcing a steward grant's head. */
-function lineAcceptance(line: string, who: { author: string | null; grantHead?: string }, grants: StewardGrants): { sha: string; login: string } | null {
+function lineAcceptance(line: string, who: { author: string | null; grantHead?: string }): { sha: string; login: string } | null {
   const m = markedAcceptance(line, who.author);
   if (m === null) return null;
-  // A CARRIED line naming the steward as acceptor is plain text anyone could post: it counts only when
-  // its `from` head is one a host-verified (completed, unreverted) steward grant covers. A forged carry,
-  // or one whose original steward completion was reverted, authorises nothing (review r4958641174).
-  // Human carries keep their behaviour — their acceptor is the trusted human named in the line.
-  if (m.from !== undefined && m.login === STEWARD_ACCEPTOR) {
-    const from = m.from;
-    if (![...grants.values()].some((h) => shaCompatible(h, from))) return null;
-  }
+  // A CARRIED line naming the steward is plain text any agent could post, and it names a NEW head the
+  // grant never covered — trusting it would let a forged `carried B from A` clear an unassessed B
+  // (reviews r4958641174 / r4959332296). Steward carries therefore never count: the steward's granted
+  // first-hand accept of A stays the prior acceptance, and `acceptanceFor` re-verifies A→head (diff +
+  // ancestry) every time. Human carries keep their behaviour — their acceptor is the trusted human.
+  if (m.from !== undefined && m.login === STEWARD_ACCEPTOR) return null;
   // A granted steward comment authorises ONLY the head its completed task assessed — never a carried
   // line or an accept for another head smuggled into the same body.
   if (who.grantHead !== undefined && (m.login !== STEWARD_ACCEPTOR || !shaCompatible(m.sha, who.grantHead))) return null;
@@ -210,7 +208,7 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
     const who = acceptanceAuthor(c, grants);
     if (who === undefined) continue;
     for (const line of markdownProseLines(c.body ?? "")) {
-      const m = lineAcceptance(line, who, grants);
+      const m = lineAcceptance(line, who);
       if (m === null) continue;
       const marked = m.sha;
       // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
@@ -316,7 +314,9 @@ function markedAcceptance(line: string, author: string | null): { sha: string; l
   const a = ASSESSMENT_ACCEPT_LINE_RE.exec(line);
   if (a) return author === null ? null : { sha: a[1].toLowerCase(), login: author };
   const c = ASSESSMENT_CARRIED_LINE_RE.exec(line);
-  if (c && !isBotLogin(c[3])) return { sha: c[1].toLowerCase(), login: c[3], from: c[2].toLowerCase() };
+  // GitHub logins are case-insensitive: canonicalise the reserved steward identity so a case variant
+  // (`@Escalation-Steward`) can never dodge the steward checks (review r4959332361).
+  if (c && !isBotLogin(c[3])) return { sha: c[1].toLowerCase(), login: c[3].toLowerCase() === STEWARD_ACCEPTOR ? STEWARD_ACCEPTOR : c[3], from: c[2].toLowerCase() };
   return null;
 }
 
@@ -329,7 +329,7 @@ export function latestAcceptance(comments: readonly IssueComment[], grants: Stew
     if (who === undefined) continue;
     const at = String(c.createdAt ?? "");
     for (const line of markdownProseLines(c.body ?? "")) {
-      const m = lineAcceptance(line, who, grants);
+      const m = lineAcceptance(line, who);
       if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
     }
   }
