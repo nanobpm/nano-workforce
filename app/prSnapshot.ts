@@ -227,6 +227,10 @@ export class PrSnapshotStore {
   private epochFloor = 0;
   /** Per-PR count of writes in flight: no snapshot is stored while one is running. */
   private readonly writing = new Map<string, number>();
+  /** Store-wide monotonic read ticket, and per-PR the ticket of the read currently cached: an older
+   * in-flight read that settles last can never replace a newer read's snapshot (#1344 review). */
+  private readSeq = 0;
+  private readonly tickets = new Map<string, number>();
 
   constructor(opts: { maxAgeMs?: number; maxReuseMs?: number; now?: () => number } = {}) {
     this.maxAgeMs = opts.maxAgeMs ?? 30_000;
@@ -246,6 +250,11 @@ export class PrSnapshotStore {
     return this.epochs.get(key(repo, number)) ?? this.epochFloor;
   }
 
+  /** A fresh read-ordering ticket — capture it BEFORE a network read and pass it to `put`. */
+  ticket(): number {
+    return ++this.readSeq;
+  }
+
   private bumpEpoch(k: string): void {
     this.generation++;
     this.epochs.set(k, this.generation);
@@ -253,10 +262,13 @@ export class PrSnapshotStore {
 
   /** Store a snapshot, unless a write is in flight or one started/finished since `epoch` was
    * captured (the read may then reflect pre-write state). Returns whether it was stored. */
-  put(s: PrSnapshot, epoch?: number): boolean {
+  put(s: PrSnapshot, epoch?: number, ticket?: number): boolean {
     const k = key(s.repo, s.number);
     if ((this.writing.get(k) ?? 0) > 0) return false;
     if (epoch !== undefined && epoch !== (this.epochs.get(k) ?? this.epochFloor)) return false;
+    const t = ticket ?? this.ticket();
+    if (t < (this.tickets.get(k) ?? 0)) return false;
+    this.tickets.set(k, t);
     this.byKey.set(k, s);
     return true;
   }
@@ -317,6 +329,7 @@ export class PrSnapshotStore {
     for (const k of this.epochs.keys()) {
       if (!keep.has(k) && !this.writing.has(k)) {
         this.epochs.delete(k);
+        this.tickets.delete(k);
         pruned = true;
       }
     }
@@ -399,13 +412,19 @@ export async function refreshPrSnapshots(
           store.invalidate(repo, n);
           continue;
         }
-        if (!store.revalidate(repo, n, fingerprintOf(node))) changed.push({ number: n, base: str(node.baseRefName) });
+        if (!store.revalidate(repo, n, fingerprintOf(node))) {
+          // Known-outdated from here on: drop it NOW, so a failed full read (transport error, rate
+          // limit) can never leave it cached for stages to reuse.
+          store.invalidate(repo, n);
+          changed.push({ number: n, base: str(node.baseRefName) });
+        }
       }
     }
     for (const batch of chunks(changed, size)) {
       const bases = [...new Set(batch.map((c) => c.base).filter((b): b is string => b !== null && b !== ""))];
       stats.fullQueries++;
       const epochs = new Map(batch.map((c) => [c.number, store.epoch(repo, c.number)]));
+      const ticket = store.ticket();
       const { payload, headers } = await post(
         buildBatchQuery(repo, batch.map((c) => c.number), PR_SNAPSHOT_FIELDS, bases),
         { site: opts.site ? `${opts.site}:full` : "pr-snapshot:full" },
@@ -422,7 +441,7 @@ export async function refreshPrSnapshots(
         const i = c.base === null ? -1 : bases.indexOf(c.base);
         // `mq<i>` absent or errored = an unusable probe → treat as unprobed (indeterminate).
         const mq = i < 0 || failed.has(`mq${i}`) || !(`mq${i}` in data) ? undefined : data[`mq${i}`];
-        if (store.put(parseSnapshot(repo, c.number, node, now, mq), epochs.get(c.number))) stats.refreshed++;
+        if (store.put(parseSnapshot(repo, c.number, node, now, mq), epochs.get(c.number), ticket)) stats.refreshed++;
       }
     }
   }
@@ -433,9 +452,14 @@ export async function refreshPrSnapshots(
  * Throws on any GraphQL error — the same contract as the single-PR read it replaces. */
 export async function fetchPrSnapshot(store: PrSnapshotStore, post: GraphqlPost, repo: string, number: number, opts: { site?: string } = {}): Promise<PrSnapshot | null> {
   const epoch = store.epoch(repo, number);
-  const { payload, headers } = await post(buildBatchQuery(repo, [number], PR_SNAPSHOT_FIELDS), { site: opts.site ?? "pr-snapshot:single" });
+  const ticket = store.ticket();
+  let payload: unknown;
   try {
-    throwOnGraphqlErrors(payload, headers ?? null);
+    // The transport await sits inside the invalidating catch: a network/HTTP failure on a refresh
+    // must drop the previous snapshot exactly like a GraphQL error does.
+    const res = await post(buildBatchQuery(repo, [number], PR_SNAPSHOT_FIELDS), { site: opts.site ?? "pr-snapshot:single" });
+    payload = res.payload;
+    throwOnGraphqlErrors(payload, res.headers ?? null);
   } catch (err) {
     store.invalidate(repo, number);
     throw err;
@@ -446,6 +470,6 @@ export async function fetchPrSnapshot(store: PrSnapshotStore, post: GraphqlPost,
     return null;
   }
   const snap = parseSnapshot(repo, number, node, store.now());
-  store.put(snap, epoch); // a read overlapping a write is returned to its caller but never cached
+  store.put(snap, epoch, ticket); // a read overlapping a write is returned to its caller but never cached
   return snap;
 }

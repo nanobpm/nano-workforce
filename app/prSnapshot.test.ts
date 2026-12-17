@@ -370,3 +370,46 @@ test("#1344 the poller pass reuses its prefetched snapshots past the worker fres
     prSnapshots.clear();
   }
 });
+
+test("#1344 read ordering: an older read settling last cannot overwrite a newer cached snapshot", async () => {
+  const store = new PrSnapshotStore();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const slow: GraphqlPost = async (q) => {
+    await gate;
+    return { payload: { data: { repository: { p1: q.includes("pageInfo") ? prNode(1, { head: "old" }) : null } } } };
+  };
+  const older = fetchPrSnapshot(store, slow, "o/r", 1);
+  const fast: GraphqlPost = async () => ({ payload: { data: { repository: { p1: prNode(1, { head: "new" }) } } } });
+  await fetchPrSnapshot(store, fast, "o/r", 1);
+  release();
+  await older;
+  assert.equal(store.get("o/r", 1)?.headRefOid, "new");
+});
+
+test("#1344 a changed PR whose full re-read fails at the TRANSPORT / rate limit drops its outdated snapshot", async () => {
+  for (const mode of ["transport", "rate"] as const) {
+    const store = new PrSnapshotStore();
+    await refreshPrSnapshots(store, fakeTransport(new Map([[1, prNode(1)]])).post, [{ repo: "o/r", number: 1 }]);
+    assert.ok(store.get("o/r", 1));
+    const post: GraphqlPost = async (query) => {
+      if (!query.includes("pageInfo")) return { payload: { data: { repository: { p1: prNode(1, { head: "moved" }) } } } };
+      if (mode === "transport") throw new Error("socket hang up");
+      return { payload: { data: null, errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] } };
+    };
+    await assert.rejects(refreshPrSnapshots(store, post, [{ repo: "o/r", number: 1 }]));
+    assert.equal(store.get("o/r", 1), null, mode);
+  }
+});
+
+test("#1344 a single read failing at the transport drops the cached snapshot", async () => {
+  const store = new PrSnapshotStore();
+  assert.ok(store.put(snapOf({})));
+  const post: GraphqlPost = async () => {
+    throw new Error("HTTP 502");
+  };
+  await assert.rejects(fetchPrSnapshot(store, post, "o/r", 1));
+  assert.equal(store.get("o/r", 1), null);
+});
