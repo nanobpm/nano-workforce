@@ -4275,11 +4275,11 @@ export async function promoteFirstPushDraft(
     let raw: unknown;
     if (await useGh()) {
       raw = JSON.parse(
-        await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs }),
+        await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { site: "github.promote-first-push-draft", timeoutMs }),
       );
     } else {
       if (!token) return "failed";
-      const res = await githubFetch("https://api.github.com/graphql", {
+      const res = await githubFetch("https://api.github.com/graphql", { site: "github.promote-first-push-draft",
         method: "POST",
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
         body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
