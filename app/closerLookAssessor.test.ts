@@ -9,6 +9,7 @@ import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootTestApp } from "@nanobpm/urban-testkit";
 import { readCloserLook } from "./closerLook.ts";
+import { parseReviewHead } from "./reviewWait.ts";
 import {
   type AssessorGithub,
   applyAssessment,
@@ -34,6 +35,8 @@ async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-closer-look-assessor-"));
   const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
+    // The merge audit (`merges`) references the PR row, as in production.
+    await app.db.table("pull_requests", "pr_key").insert({ pr_key: PR, repo: "o/r", number: 7, url: "https://github.com/o/r/pull/7", status: "waiting_merge", merge_requested: 1, created_at: "t", updated_at: "t" });
     await fn(app.db);
   } finally {
     await app.stop?.();
@@ -94,6 +97,20 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation." }));
     assertEquals(issues.length, 1);
     assertEquals(comments.length, 1);
+  });
+});
+
+test("accept: records an assessor-attributed assessment-accepted merge-audit row, once per head", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." } as const;
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    const rows = (await data.table("merges", "id").find({ pr_key: PR })).filter((r) => r.outcome === "assessment-accepted");
+    assertEquals(rows.length, 1);
+    assertEquals(rows[0].method, "closer-look-assessor");
+    assertEquals(parseReviewHead(String(rows[0].detail)), HEAD);
+    assert(!String(rows[0].detail).includes("human"));
   });
 });
 

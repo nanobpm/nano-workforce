@@ -26,6 +26,7 @@ import { markerScanSince, securityTermIn, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
 import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
+import { reviewHeadToken } from "./reviewWait.ts";
 
 /** A PR may be sent back by the assessor at most this many times; the next send-back escalates. */
 export const CLOSER_LOOK_SEND_BACK_CAP = 2;
@@ -388,6 +389,21 @@ async function applyAssessmentExclusive(
       await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
     }
     accepted(followUpUrl, true);
+  }
+  // Attribute the acceptance to the assessor in the merge audit (same as applyAutoAccept): the merge
+  // backstop honours a head-matched `assessment-accepted` row before reading PR comments, so it never
+  // consumes the posted acceptance marker as a human decision. Idempotent per (PR, head).
+  const merges = data.table("merges", "id");
+  const priorMerges = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
+  const token = reviewHeadToken(ctx.head);
+  if (!priorMerges.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token))) {
+    await merges.insert({
+      pr_key: ctx.prKey,
+      outcome: "assessment-accepted",
+      method: "closer-look-assessor",
+      detail: `the closer-look assessor accepted the "Needs a closer look" verdict (${a.category}); follow-up ${followUpUrl} ${token}`,
+      at: new Date().toISOString(),
+    });
   }
   return { ...none, convergeBlocked: false, followUpUrl, assessorDecision: "accept" };
 }
