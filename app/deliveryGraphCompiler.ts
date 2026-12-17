@@ -2343,6 +2343,7 @@ function agentContractProceedCondition(
   guardFacts: ReadonlySet<string> = new Set(),
   requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
   skipExempt: ReadonlySet<string> = new Set(),
+  implicitPr = false,
 ): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
@@ -2361,7 +2362,10 @@ function agentContractProceedCondition(
     }
     return requiredNames.has(f.name) ? present : `(not${skipped} or ${present})`;
   });
-  return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
+  // A converge/merge enrollment binds the node-local `pr` whether or not `pr` is a declared/required
+  // emit, so it implicitly requires one (a skip is enrolled as a skipped fact instead).
+  const prClause = implicitPr && !requiredEmits.some((f) => f.name === "pr") ? [`(${skipped} or (is defined(pr) and pr != null))`] : [];
+  return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses, ...prClause].join(" and ")}`;
 }
 
 /** The adopt-guard clause of the producer gate (issue #1014). The idempotency preflight lets an agent
@@ -2429,6 +2433,54 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
 /** The host worker that captures an agent's self-reported friction notes (issue #1101) — the SAME
  * task type implement-cell.bpmn's `capture-friction` step runs; compiled agent cells get one too (#1104). */
 export const CAPTURE_FRICTION_JOB_TYPE = "pr.capture-friction";
+
+/** Issue #1201: the post-push PR create/adopt step lowered ahead of the producer gate of every agent
+ * cell that must hand a PR onward (see {@link prReconcileLines}). */
+export const PR_RECONCILE_JOB_TYPE = "pr.reconcile-delivery-pr";
+/** The digest-stable placeholder the runner rewrites into the cell's EFFECTIVE repo/base/run-scoped
+ * branch (`__prReconcile.<field>:<nodeId>`), mirroring the `__repoSpec` header marker. */
+export const PR_RECONCILE_PLACEHOLDER = "__prReconcile";
+export const PR_RECONCILE_FIELDS = ["repo", "base", "branch"] as const;
+
+/** Whether an agent cell needs the post-push PR reconcile (issue #1201): it carries a converge/merge
+ * enrollment (which binds the node-local `pr`) or a downstream consumer requires its `pr` emit. */
+export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnrollment: boolean): boolean {
+  return hasEnrollment || requiredEmits.some((f) => f.name === "pr");
+}
+
+/** The `<el>_prr` service task (issue #1201): after the friction capture and BEFORE the producer gate,
+ * a sandboxed agent that could not push (so returned `pr: null`) gets its supervisor-pushed branch's PR
+ * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
+ * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
+ * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, continuedVar?: string): string[] {
+  const inputs = PR_RECONCILE_FIELDS.map((f) => {
+    const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
+    return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
+  });
+  // NO output mappings: an output re-writes its target even when the value is unchanged, and an
+  // equal-value write escapes the node-local seed toward the shared root (engine default-branch
+  // propagation), breaking node isolation. The worker returns ONLY the result fields it changed
+  // ({@link changedReconcileFields}), which propagate verbatim onto the node-local seeds; the producer
+  // gate re-evaluates the contract over them (see the `_g0` condition).
+  return [
+    `      <bpmn:serviceTask id="${el}_prr" name="Create/adopt PR after supervisor push">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${PR_RECONCILE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...inputs,
+    `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
+    // An operator Continue re-entering the reconcile adopts an existing remote PR (issue #1201 review).
+    ...(continuedVar !== undefined
+      ? [`            <zeebe:input ${attr("source", `=is defined(${continuedVar}) and ${continuedVar} = true`)} target="prReconcileContinued" />`]
+      : []),
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${incoming}</bpmn:incoming>`,
+    `        <bpmn:outgoing>${outgoing}</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+  ];
+}
 
 function serviceBodyLines(
   el: string,
@@ -2528,7 +2580,7 @@ function serviceBodyLines(
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
-      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt))} target="${contractMetVar}" />`]
+      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null))} target="${contractMetVar}" />`]
       : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
@@ -2547,11 +2599,22 @@ function serviceBodyLines(
   const enrollTarget = hasEnrollment ? `${el}_enroll` : `${el}_end`;
   const timeoutResumable = resumeEmits.length > 0;
   const contractResumable = isAgent && contractEmits.length > 0;
+  // Issue #1201 review: a converge/merge enrollment binds `pr` even when `pr` is no required emit, so a
+  // contract-escalation Continue cannot supply it. Such a Continue must neither skip the enrollment nor
+  // reach it with a null `pr`: it re-enters the post-push PR reconcile (re-resolving the PR from the
+  // cell's branch) and the producer gate, which re-escalates when the PR still cannot be found.
+  const contractRecheck = hasEnrollment && !contractEmits.some((f) => f.name === "pr");
+  // A Continue on that escalation is the operator's explicit resolution of the STATUS/GOAL failure (SPEC
+  // §13.3) — only the PR (and any required emit) is still re-checked. The contract escalation publishes
+  // this node-unique flag (true on Continue, false on Retry; cleared by the retry reset), and the gate's
+  // override disjunct honours it, so a `blocked`/`goalMet=false` result with a valid PR enrolls instead of
+  // re-opening the same escalation on every Continue.
+  const continuedVar = nodeControlVar(el, "contractContinued", reservedFlagTargets);
   const enrollment = hasEnrollment && enrollmentTarget !== null
     ? enrollmentLines(el, nodeId, enrollmentTarget, [
         `${el}_g0`,
         ...(timeoutResumable ? [`${esc}Vok`] : []),
-        ...(contractResumable ? [`${contractEsc}Vok`] : []),
+        ...(contractResumable && !contractRecheck ? [`${contractEsc}Vok`] : []),
       ])
     : [];
   // Issue #1016: an AGENT node's timeout escalation fires only once the work SLA has elapsed since job
@@ -2674,6 +2737,7 @@ function serviceBodyLines(
   const resetFlagVars: string[] = [];
   if (timeoutResumable) resetFlagVars.push(escalationResumeFlagVar(esc, { kind, emits: resumeEmits }, reservedFlagTargets));
   if (contractResumable) resetFlagVars.push(escalationResumeFlagVar(contractEsc, { kind: "agent", emits: contractEmits }, reservedFlagTargets));
+  if (contractRecheck) resetFlagVars.push(continuedVar);
   const retryIncoming = [`${esc}Rr`, ...(isAgent ? [`${contractEsc}Rr`] : [])];
   const reset = retryResetLines(el, kind, allEmits, resetFlagVars, retryIncoming, isAgent ? `${el}_slaArm` : `${el}_task`);
 
@@ -2693,7 +2757,22 @@ function serviceBodyLines(
   // contract escalation is RESUMABLE (it grew a validation gate), its return flow `${el}_g2` routes to
   // the GATE (not straight to the end), and the gate's valid branch flows to the end (PR #876 review).
   const emits = contractEmits;
-  const proceedCondition = `=${contractMetVar} = true`;
+  // Issue #1201: a PR-handing cell's reconcile writes back only CHANGED result fields (no outputs, so
+  // nothing unchanged leaks to the shared root), so the gate re-evaluates the contract over the current
+  // node-local result as well as honouring the task's flag. On every non-reconciled path the result is
+  // exactly what the task's flag was computed over, so the disjunct changes nothing there.
+  const reconcileProceed = needsPrReconcile(contractEmits, hasEnrollment)
+    ? ` or (${agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null).replace(/^=/, "")})`
+    : "";
+  // Operator-Continue override (contractRecheck only): status/goal are resolved by the human, but the PR
+  // and every required emit must still be present before the enrollment runs.
+  const continueOverride = contractRecheck
+    ? ` or (is defined(${continuedVar}) and ${continuedVar} = true and ${[
+        "(is defined(pr) and pr != null)",
+        ...contractEmits.map((f) => `(is defined(${f.name}) and ${f.name} != null)`),
+      ].join(" and ")})`
+    : "";
+  const proceedCondition = escapeXmlText(`=${contractMetVar} = true${reconcileProceed}${continueOverride}`);
   // Issue #962: the first-class `converge`/`merge` completion policy (ADR 0006 §3) lowers to a REAL
   // enrollment INSIDE this agent node's body — after the producer contract is met, the node's opened
   // PR is enrolled into the shared convergence (+ merge) loop through the SAME `pr.delivery-connector`
@@ -2716,12 +2795,33 @@ function serviceBodyLines(
     // instead of threading null downstream (PR #876 review), and routed through the retry gate
     // (`retryElement`) so Retry resets+reruns the node (#863). With a converge/merge policy the valid
     // branch targets the ENROLLMENT (not the bare end), so a resumed producer's PR is enrolled too.
-    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
+    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: contractRecheck ? `${el}_prg` : enrollTarget } : {}), ...(contractRecheck ? { continueTarget: `${el}_prg`, continueFlagVar: continuedVar } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
   );
+  // Issue #1201: a PR-handing cell reconciles its PR from the supervisor-pushed branch before the gate.
+  const prReconcile = needsPrReconcile(contractEmits, hasEnrollment);
+  // Only a cell that resolved a repository AND whose result did not already meet its contract enters the
+  // reconcile: re-writing an unchanged result var would not be captured by the node-local seed and would
+  // leak to the shared root (Zeebe mergeDocument), and a met contract has nothing to reconcile.
+  const prReconcileWhen = `=${feelStr(`${PR_RECONCILE_PLACEHOLDER}.repo:${nodeId}`)} != "" and ${contractMetVar} != true`;
+  const gateIn = prReconcile ? [`${el}_wr`, `${el}_wn`] : [`${el}_wc`];
   return [
     ...head,
+    ...(prReconcile
+      ? [
+          `      <bpmn:exclusiveGateway id="${el}_prg" name="reconcile PR?" default="${el}_wn">`,
+          `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+          ...(contractRecheck ? [`        <bpmn:incoming>${contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`}</bpmn:incoming>`] : []),
+          `        <bpmn:outgoing>${el}_wp</bpmn:outgoing>`,
+          `        <bpmn:outgoing>${el}_wn</bpmn:outgoing>`,
+          "      </bpmn:exclusiveGateway>",
+          `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+          flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractRecheck ? continuedVar : undefined),
+          flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
+        ]
+      : []),
     `      <bpmn:exclusiveGateway id="${el}_gate" name="producer contract met?" default="${el}_g1">`,
-    `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+    ...gateIn.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_g0</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_g1</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
@@ -2731,13 +2831,13 @@ function serviceBodyLines(
     `      <bpmn:endEvent id="${el}_end">${[
       hasEnrollment ? `${el}_e1` : `${el}_g0`,
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
-      ...(hasEnrollment && contractResumable ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
+      ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]
       .map((f) => `<bpmn:incoming>${f}</bpmn:incoming>`)
       .join("")}</bpmn:endEvent>`,
     flow(`${el}_i0`, `${el}_start`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
-    flow(`${el}_wc`, `${el}_cf`, `${el}_gate`),
+    flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prg` : `${el}_gate`),
     `      <bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${enrollTarget}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${proceedCondition}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_g1" name="contract broken" sourceRef="${el}_gate" targetRef="${contractEsc}" />`,
     flow(`${el}_g2`, contractEsc, `${contractEsc}Rg`),
@@ -3538,6 +3638,12 @@ function escalationTaskLines(
     /** The element the resume-validation gate's VALID branch flows to (the node end). Required iff
      * `resume` carries emits — a resumable escalation's Continue never routes straight to its end. */
     validTarget?: string;
+    /** Where a non-resumable Continue flows instead of the node end (issue #1201 review: a PR-enrolling
+     * cell re-enters its PR reconcile so a Continue never bypasses the enrollment). */
+    continueTarget?: string;
+    /** A node-unique boolean the escalation publishes as `true` on Continue (`false` on Retry), so a
+     * producer gate re-entered by that Continue can honour the operator's status/goal resolution. */
+    continueFlagVar?: string;
     /** The emit-source var ({@link factSourceVar}) of EVERY declared emit of this node — required AND
      * non-required (a routing-only `when`-guard emit, or a declared-but-unconsumed one) — that shares
      * this escalation's flat subprocess scope. The resumed required emits are reserved regardless; this
@@ -3631,6 +3737,11 @@ function escalationTaskLines(
       `            <zeebe:output ${attr("source", "=false")} target="${flagVar}" />`,
     );
   }
+  if (opts?.continueFlagVar !== undefined) {
+    outputs.push(
+      `            <zeebe:output ${attr("source", `=not(is defined(${ESCALATION_DECISION_VAR}) and ${ESCALATION_DECISION_VAR} = ${feelStr(ESCALATION_DECISION_RETRY)})`)} target="${opts.continueFlagVar}" />`,
+    );
+  }
   if (opts?.retryElement !== undefined) {
     outputs.push(
       // The node-unique `<el>_retryRequested` boolean the per-escalation retry gate routes on (#863),
@@ -3695,7 +3806,7 @@ function escalationTaskLines(
     const rg = `${esc}Rg`;
     const rr = `${esc}Rr`;
     const rc = `${esc}Rc`;
-    const continueTarget = resumable ? `${esc}Vg` : `${retryEl}_end`;
+    const continueTarget = resumable ? `${esc}Vg` : (opts?.continueTarget ?? `${retryEl}_end`);
     tail.push(
       `      <bpmn:exclusiveGateway id="${rg}" name="retry node?" default="${rc}">`,
       `        <bpmn:incoming>${outgoing}</bpmn:incoming>`,

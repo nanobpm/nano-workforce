@@ -22,6 +22,7 @@ import { assert, assertEquals } from "#test-assert";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import { runDeliveryGraph } from "./deliveryRunner.ts";
+import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
 import { jobStream } from "./agentic/correlation.ts";
 import {
   TRANSCRIPT_URL_BASE_VAR,
@@ -1338,6 +1339,239 @@ test("#878 deploy+route: a multi-emit wait escalation Continue re-arms (fresh bo
     assertEquals(pi?.state, "COMPLETED", "a fully bound ready probe completes the run");
     assert(consumerInput !== null, "the consumer ran");
     assertEquals(JSON.stringify(consumerInput).includes("deadbeefcafe"), true, `the consumer sees the bound mergedSha, saw ${JSON.stringify(consumerInput)}`);
+  } finally {
+    await engine.close();
+  }
+});
+
+// Issue #1201: a compiled agent cell that hands its `pr` onward reconciles the PR from the
+// supervisor-pushed branch BEFORE the producer gate. The sandboxed agent cannot push, so it reports
+// `opened` with `pr: null`; the `pr.reconcile-delivery-pr` step adopts/opens the PR and the gate
+// re-evaluates over the reconciled result — the cell proceeds instead of escalating.
+const PR_HANDOFF_GRAPH: DeliveryGraph = {
+  name: "pr handoff",
+  nodes: [
+    { id: "open", kind: "agent", agent: { jobType: "senior:feature" }, emits: [{ name: "pr", type: "pr" }] },
+    { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open.pr" }, dedupeKey: "land-1" } },
+  ],
+  edges: [{ from: "open.pr", to: "land" }],
+};
+
+async function runPrHandoff(reconciledPr: string | null): Promise<{ state: string; openTasks: number; reconcileVars: Record<string, unknown>[]; connectorVars: Record<string, unknown>[] }> {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const reconcileVars: Record<string, unknown>[] = [];
+    const connectorVars: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async () => ({ status: "opened", pr: null, summary: "built it; could not push" }));
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      reconcileVars.push({ ...job.variables });
+      // The real worker returns only CHANGED fields (changedReconcileFields): nothing when unreconciled.
+      return reconciledPr === null ? {} : { pr: reconciledPr };
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorVars.push({ ...job.variables });
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    let state = "?";
+    let openTasks = 0;
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      await engine.drain();
+      const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+      state = pi?.state ?? "?";
+      if (state === "COMPLETED" || state === "TERMINATED") break;
+      openTasks = (await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length;
+      if (openTasks > 0) break;
+    }
+    return { state, openTasks, reconcileVars, connectorVars };
+  } finally {
+    await engine.close();
+  }
+}
+
+test("issue #1201: a pr-less agent completion reconciles its PR after the supervisor push and proceeds — no producer-contract escalation", async () => {
+  const r = await runPrHandoff("owner/repo#7");
+  assertEquals(r.openTasks, 0, "the cell must not escalate once the PR is reconciled");
+  assertEquals(r.state, "COMPLETED", "the run completes through the reconciled PR");
+  assertEquals(r.reconcileVars.length, 1, "the reconcile step runs exactly once");
+  const v = r.reconcileVars[0];
+  assertEquals(v.prReconcileRepo, "owner/repo", "the runner resolves the cell's effective repo");
+  assertEquals(v.prReconcileBase, "main", "the runner resolves the cell's effective base");
+  assert(typeof v.prReconcileBranch === "string" && v.prReconcileBranch.startsWith("feat/open-"), `the runner resolves the run-scoped feat/<node.id> branch, got ${String(v.prReconcileBranch)}`);
+  assertEquals(v.prReconcileNode, "open");
+  assert(r.connectorVars.length === 1, "the downstream consumer runs");
+  assert(JSON.stringify(r.connectorVars[0]).includes("owner/repo#7"), `the consumer binds the reconciled PR, got ${JSON.stringify(r.connectorVars[0])}`);
+});
+
+test("issue #1201: when nothing is reconcilable the producer gate still escalates the pr-less cell", async () => {
+  const r = await runPrHandoff(null);
+  assert(r.openTasks > 0, "an unreconciled pr-less completion parks on its producer-contract escalation");
+  assertEquals(r.connectorVars.length, 0, "the consumer never runs with a null PR");
+});
+
+// Issue #1201 review: an ENROLLING cell (converge, no declared `pr` emit) whose post-push reconcile
+// FAILED parks on its producer-contract escalation. A Continue there cannot supply a `pr`, so it must
+// neither skip the enrollment nor reach it with a null PR: it re-enters the reconcile (re-resolving the
+// PR) and re-escalates while the PR still cannot be found.
+test("issue #1201: after a failed PR reconcile, an escalation Continue re-resolves the PR and never enrolls (or completes) without one", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "enroll recovery",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true } }],
+      edges: [],
+    };
+    const reconcileResults: (string | null)[] = [null, null, "owner/repo#9"];
+    let reconciles = 0;
+    const connectorVars: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async () => ({ status: "opened", pr: null, summary: "could not push" }));
+    await engine.registerWorker("pr.reconcile-delivery-pr", async () => {
+      const pr = reconcileResults[Math.min(reconciles++, reconcileResults.length - 1)];
+      return pr === null ? {} : { pr };
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorVars.push({ ...job.variables });
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, graph, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    const settle = async (): Promise<{ state: string; tasks: { userTaskKey: string }[] }> => {
+      let state = "?";
+      let tasks: { userTaskKey: string }[] = [];
+      for (let round = 0; round < MAX_ROUNDS; round++) {
+        await engine.drain();
+        const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+        state = pi?.state ?? "?";
+        if (state === "COMPLETED" || state === "TERMINATED") break;
+        tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+        if (tasks.length > 0) break;
+      }
+      return { state, tasks };
+    };
+    let s = await settle();
+    assertEquals(s.tasks.length, 1, "the failed reconcile parks on the producer-contract escalation");
+    assertEquals(reconciles, 1);
+    await engine.completeUserTask(s.tasks[0].userTaskKey, { note: "continue" });
+    s = await settle();
+    assertEquals(reconciles, 2, "Continue re-enters the PR reconcile");
+    assertEquals(connectorVars.length, 0, "enrollment never runs with a null PR");
+    assert(s.state !== "COMPLETED" && s.tasks.length === 1, "a still-unresolvable PR re-escalates instead of completing the cell");
+    await engine.completeUserTask(s.tasks[0].userTaskKey, { note: "continue" });
+    s = await settle();
+    assertEquals(reconciles, 3);
+    assertEquals(connectorVars.length, 1, "the re-resolved PR is enrolled");
+    assert(JSON.stringify(connectorVars[0]).includes("owner/repo#9"), `enrollment binds the re-resolved PR, got ${JSON.stringify(connectorVars[0])}`);
+  } finally {
+    await engine.close();
+  }
+});
+
+// Issue #1201 review: Continue on an enrolling cell's producer-contract escalation is the operator's
+// explicit resolution of a STATUS or GOAL failure (SPEC §13.3). Re-entering the reconcile must not
+// re-open the same escalation forever when the PR is valid: the cell enrolls that PR.
+for (const [label, result] of [
+  ["a rejected status", { status: "blocked", pr: "owner/repo#7", summary: "blocked" }],
+  ["goalMet=false", { status: "opened", goalMet: false, pr: "owner/repo#7", summary: "goal not met" }],
+] as const) {
+  test(`issue #1201: Continue resolves ${label} on an enrolling cell and enrolls its valid PR`, async () => {
+    const engine = await engineWithFrictionCapture();
+    try {
+      const graph: DeliveryGraph = {
+        name: "enroll override",
+        nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true } }],
+        edges: [],
+      };
+      const connectorVars: Record<string, unknown>[] = [];
+      await engine.registerWorker("senior:feature", async () => ({ ...result }));
+      await engine.registerWorker("pr.reconcile-delivery-pr", async () => ({}));
+      await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+        connectorVars.push({ ...job.variables });
+        return {};
+      });
+      const run = await runDeliveryGraph(engine, graph, { repository: "owner/repo", baseBranch: "main" });
+      assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+      const key = run.handle.processInstanceKey;
+      const openTasks = async (): Promise<{ userTaskKey: string }[]> => {
+        for (let round = 0; round < MAX_ROUNDS; round++) {
+          await engine.drain();
+          const tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+          if (tasks.length > 0 || connectorVars.length > 0) return tasks;
+        }
+        return [];
+      };
+      const tasks = await openTasks();
+      assertEquals(tasks.length, 1, `${label} parks on the producer-contract escalation`);
+      assertEquals(connectorVars.length, 0);
+      await engine.completeUserTask(tasks[0].userTaskKey, { note: "continue" });
+      await openTasks();
+      assertEquals(connectorVars.length, 1, "Continue enrolls the valid PR instead of re-escalating");
+      assert(JSON.stringify(connectorVars[0]).includes("owner/repo#7"), `enrollment binds the PR, got ${JSON.stringify(connectorVars[0])}`);
+    } finally {
+      await engine.close();
+    }
+  });
+}
+
+// Issue #1201 review: a BLOCKED enrolling cell whose branch already has an open remote PR. The blocked
+// status is not reconciled on its own (the agent's decision), so it escalates; the operator's Continue
+// re-enters the reconcile, which ADOPTS the existing PR and enrolls it — no re-escalation.
+test("issue #1201: blocked enrollment + existing remote PR + Continue adopts the PR without re-escalating", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "blocked adopt",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true } }],
+      edges: [],
+    };
+    const continuedSeen: unknown[] = [];
+    const connectorVars: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async () => ({ status: "blocked", pr: null, summary: "stuck" }));
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      const v = job.variables;
+      continuedSeen.push(v.prReconcileContinued);
+      const res = await reconcileDeliveryPr(
+        { repo: "owner/repo", base: "main", branch: "feat/impl", nodeId: "impl", status: v.status, question: v.question, pr: v.pr, continued: v.prReconcileContinued === true },
+        {
+          listPrs: async () => [{ number: 11, url: "u", state: "open", baseRef: "main" }],
+          branch: async () => "sha",
+          compare: async () => ({ status: "ahead", aheadBy: 1, behindBy: 0, commitMessages: [] }),
+        },
+        "t",
+      );
+      return changedReconcileFields({ pr: v.pr, status: v.status, question: v.question }, res);
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorVars.push({ ...job.variables });
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, graph, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    const settle = async (): Promise<{ state: string; tasks: { userTaskKey: string }[] }> => {
+      let state = "?";
+      let tasks: { userTaskKey: string }[] = [];
+      for (let round = 0; round < MAX_ROUNDS; round++) {
+        await engine.drain();
+        const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+        state = pi?.state ?? "?";
+        if (state === "COMPLETED" || state === "TERMINATED") break;
+        tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+        if (tasks.length > 0 || connectorVars.length > 0) break;
+      }
+      return { state, tasks };
+    };
+    let s = await settle();
+    assertEquals(s.tasks.length, 1, "the blocked result escalates");
+    assertEquals(connectorVars.length, 0);
+    await engine.completeUserTask(s.tasks[0].userTaskKey, { note: "continue" });
+    s = await settle();
+    assertEquals(continuedSeen.at(-1), true, "the Continue re-enters the reconcile flagged as continued");
+    assertEquals(connectorVars.length, 1, "the existing PR is adopted and enrolled");
+    assert(JSON.stringify(connectorVars[0]).includes("owner/repo#11"), `enrollment binds the adopted PR, got ${JSON.stringify(connectorVars[0])}`);
+    assertEquals(s.tasks.length, 0, "no re-escalation");
   } finally {
     await engine.close();
   }

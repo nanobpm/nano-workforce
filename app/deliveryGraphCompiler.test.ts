@@ -2266,8 +2266,16 @@ test("#731 producer status gate: an agent node inserts a post-completion contrac
     "the agent task feeds a producer-contract exclusive gate",
   );
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="${el}_work" targetRef="${el}_cf" />`), "the task's work subProcess (#1016) flows into friction capture (#1104) outside the SLA scope");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_gate" />`), "capture flows into the gate, not straight to end");
-  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wc<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares capture's _wc as its incoming, not the retargeted _i1");
+  // Issue #1201: `open` hands its `pr` onward, so capture flows through the post-push PR reconcile
+  // (`_prr`) before the gate, never straight to end.
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_prg" />`), "capture flows into the PR reconcile decision, not straight to end");
+  // Only an unmet contract on a repo-resolved cell enters the reconcile; otherwise it bypasses to the gate,
+  // so an unchanged result var is never re-written (a re-write would leak past the node-local seed to root).
+  const wp = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_wp"[^>]*targetRef="${el}_prr"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(wp && wp[1].includes(`${el}_contractMet != true`) && wp[1].includes(`__prReconcile.repo:`), "the reconcile is entered only for an unmet contract with a resolved repo");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wn" sourceRef="${el}_prg" targetRef="${el}_gate" />`), "the default bypasses the reconcile");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wr" sourceRef="${el}_prr" targetRef="${el}_gate" />`), "the PR reconcile flows into the gate");
+  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wr<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares the reconcile's _wr as its incoming, not the retargeted _i1");
   assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_cf" name="Capture friction notes">`) && new RegExp(`id="${el}_cf"[\\s\\S]*?<bpmn:incoming>${el}_i1</bpmn:incoming>`).test(r.bpmn), "capture declares _i1 as its incoming");
   assert(r.bpmn.includes(`<bpmn:userTask id="delivery-human-task__${el}__contract"`), "a producer-contract escalation task exists, distinct from the __esc timeout twin");
   assert(
@@ -4882,4 +4890,35 @@ test("#1028 a skipped connector publishes null for its emits (no diagnostic leak
       `the skipped connector's ${f} emit publishes null`,
     );
   }
+});
+
+test("issue #1201: only an agent cell that hands a PR onward lowers the post-push PR reconcile", async () => {
+  const withPr = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(withPr.bpmn, "open");
+  assert(withPr.bpmn.includes(`<bpmn:serviceTask id="${el}_prr"`) && withPr.bpmn.includes('type="pr.reconcile-delivery-pr"'), "the pr-producing cell lowers the reconcile");
+  assert(withPr.bpmn.includes(`__prReconcile.branch:open`), "the reconcile carries the runner-resolved branch placeholder");
+  const prr = withPr.bpmn.match(new RegExp(`<bpmn:serviceTask id="${el}_prr"[\\s\\S]*?</bpmn:serviceTask>`));
+  assert(prr && !prr[0].includes("zeebe:output"), "the reconcile maps NO outputs: an unchanged result write would leak out of the node scope");
+  const g0 = withPr.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_g0"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(g0 && g0[1].includes(`${el}_contractMet = true or (`), "the producer gate re-evaluates the contract over the reconciled result");
+  const plain = await compileOk({ name: "plain", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature" } }], edges: [] });
+  assert(!plain.bpmn.includes("pr.reconcile-delivery-pr"), "a cell with no PR hand-off lowers no reconcile");
+  const plainG0 = plain.bpmn.match(/<bpmn:sequenceFlow id="[^"]*_g0"[^>]*>(.*?)<\/bpmn:sequenceFlow>/s);
+  assert(!plainG0 || !plainG0[1].includes(" or ("), "a cell without a reconcile keeps the bare contract-met gate");
+});
+
+test("#1201 a converge/merge agent with NO declared emits still requires a non-null pr in its contract (enrollment's implicit requirement)", async () => {
+  const graph = {
+    name: "implicit pr contract",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true, repository: "o/r", baseBranch: "main" } },
+      { id: "plain", kind: "agent", agent: { jobType: "senior:chore", prompt: "Do it." } },
+    ],
+    edges: [],
+  };
+  const r = await compileOk(graph);
+  const impl = contractMetExpr(r.bpmn, elementForNode(r.bpmn, "impl"));
+  assert(impl.includes("(is defined(pr) and pr != null)"), "an enrolling agent's contract requires a non-null pr, so `opened` + null pr enters the reconcile");
+  assert(impl.includes('status = "skipped") or (is defined(pr) and pr != null)'), "a skipped enrolling agent stays exempt (enrollment binds a skipped fact)");
+  assert(!contractMetExpr(r.bpmn, elementForNode(r.bpmn, "plain")).includes("is defined(pr)"), "a non-enrolling agent gains no implicit pr requirement");
 });
