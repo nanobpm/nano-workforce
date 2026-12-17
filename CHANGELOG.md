@@ -1,3 +1,9 @@
+## [0.273.0](https://github.com/nanobpm/nano-workforce/compare/v0.272.1...v0.273.0) (2026-12-17)
+
+### Features
+
+* **overlap:** readiness-first leaders, real-conflict check, head-of-line cap ([#1324](https://github.com/nanobpm/nano-workforce/issues/1324)) ([45c3117](https://github.com/nanobpm/nano-workforce/commit/45c31171070a06e25d58bce77ff5a611501ed74a)), closes [#1279](https://github.com/nanobpm/nano-workforce/issues/1279) [#1210](https://github.com/nanobpm/nano-workforce/issues/1210)
+
 ## [0.272.1](https://github.com/nanobpm/nano-workforce/compare/v0.272.0...v0.272.1) (2026-12-17)
 
 ### Bug Fixes
