@@ -2675,6 +2675,10 @@ export function requiredChecksVerdict(
 export interface GithubRequiredCheck {
   name: string;
   appId?: number;
+  /** PR #1396: the policy source exposed only the context NAME, so whether it is app-pinned is
+   * unknown (distinct from an explicitly unpinned requirement). Such a requirement blocks only when
+   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate. */
+  appUnknown?: boolean;
 }
 
 /** Conclusions GitHub itself treats as satisfying a required status check. */
@@ -2691,9 +2695,14 @@ export function githubRequiredChecksVerdict(
   githubRequired: readonly GithubRequiredCheck[],
 ): "blocked" | "pass" {
   if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
-  for (const { name, appId } of githubRequired) {
+  for (const { name, appId, appUnknown } of githubRequired) {
     const apps = s.checkGateApps?.[name] ?? [];
     const gates = s.checkGateConclusions[name] ?? [];
+    if (appUnknown && appId === undefined) {
+      const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
+      if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
+      continue;
+    }
     for (let i = 0; i < gates.length; i++) {
       // An app-pinned requirement is matched by name AND app (PR #1396): another app's same-named
       // run (or one whose app is unknown) neither satisfies nor blocks it.
@@ -4101,6 +4110,9 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
   // Structured `checks` first: GitHub mirrors each into `contexts` by name, so a name-only entry for
   // a name `checks` already covers would add an unpinned requirement that defeats app matching.
   const structured = new Set<string>();
+  // Without a `checks` list the source carries no app identity at all: mark name-only contexts
+  // app-unknown rather than explicitly unpinned (PR #1396).
+  const appAware = "checks" in rsc && Array.isArray(rsc.checks);
   if ("checks" in rsc && Array.isArray(rsc.checks)) {
     for (const c of rsc.checks) {
       if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") {
@@ -4111,7 +4123,7 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
     }
   }
   if ("contexts" in rsc && Array.isArray(rsc.contexts)) {
-    for (const c of rsc.contexts) if (typeof c === "string" && c !== "" && !structured.has(c)) out.push({ name: c });
+    for (const c of rsc.contexts) if (typeof c === "string" && c !== "" && !structured.has(c)) out.push(appAware ? { name: c } : { name: c, appUnknown: true });
   }
   return out;
 }
@@ -4151,14 +4163,21 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
   const branch = await fetchDefaultBranch(repo, token).catch(() => null);
   if (!branch) return [];
   const b = encodeURIComponent(branch);
-  const [rules, branchInfo] = await Promise.all([
+  const [rules, protectionChecks, branchInfo] = await Promise.all([
     readGithubJson(`repos/${repo}/rules/branches/${b}`, token),
+    // App-aware source (`checks[].app_id`); needs admin read, so fall back to the branch response,
+    // whose name-only contexts are marked app-unknown (PR #1396).
+    readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),
     readGithubJson(`repos/${repo}/branches/${b}`, token),
   ]);
+  const classic =
+    typeof protectionChecks === "object" && protectionChecks !== null && "contexts" in protectionChecks
+      ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
+      : classicProtectionRequiredCheckNames(branchInfo);
   const seen = new Set<string>();
   const names: GithubRequiredCheck[] = [];
-  for (const c of [...rulesetRequiredCheckNames(rules), ...classicProtectionRequiredCheckNames(branchInfo)]) {
-    const key = `${c.name}\u0000${c.appId ?? ""}`;
+  for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
+    const key = `${c.name}\u0000${c.appId ?? ""}\u0000${c.appUnknown ? "?" : ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
     names.push(c);

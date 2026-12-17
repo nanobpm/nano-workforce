@@ -137,3 +137,21 @@ test("an app-pinned required check is matched by name and app id", () => {
   const ownRedOtherGreen = prState({ failingChecks: 1, checkGateConclusions: { rustfmt: ["SUCCESS", "FAILURE"] }, checkGateApps: { rustfmt: [999, 15368] } });
   assertEquals(githubRequiredChecksVerdict(ownRedOtherGreen, required), "blocked");
 });
+
+test("classicProtectionRequiredCheckNames: contexts with no app-aware checks list are marked app-unknown, not unpinned", () => {
+  const branch = { protection: { required_status_checks: { contexts: ["build"] } } };
+  assertEquals(classicProtectionRequiredCheckNames(branch), [{ name: "build", appUnknown: true }]);
+});
+
+test("an app-unknown requirement does not block while a same-named run is green (it may be the pinned app's)", () => {
+  const st = prState({
+    failingChecks: 1,
+    presentCheckNames: ["build"],
+    checkGateConclusions: { build: ["SUCCESS", "FAILURE"] },
+    checkGateApps: { build: [1, 2] },
+  });
+  assertEquals(githubRequiredChecksVerdict(st, [{ name: "build", appUnknown: true }]), "pass");
+  assertEquals(githubRequiredChecksVerdict(st, [{ name: "build" }]), "blocked");
+  const allRed = prState({ failingChecks: 1, presentCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] }, checkGateApps: { build: [2] } });
+  assertEquals(githubRequiredChecksVerdict(allRed, [{ name: "build", appUnknown: true }]), "blocked");
+});
