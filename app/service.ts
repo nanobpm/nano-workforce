@@ -93,6 +93,7 @@ import {
   removeCopilotReviewer,
   requestCopilotReview,
   runGh,
+  runInPollPass,
   useGh,
 } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
@@ -7104,6 +7105,17 @@ export async function pollOnce(
   token: string,
   engineRest?: EngineRest,
   opts: { github?: boolean } = {},
+) {
+  // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
+  return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
+}
+
+async function pollOncePass(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest: EngineRest | undefined,
+  opts: { github?: boolean },
 ) {
   // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
   // the local/engine reconciliation stages still run on the base cadence.

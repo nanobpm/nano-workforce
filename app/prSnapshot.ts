@@ -18,7 +18,7 @@
 // This module is transport-free: the GraphQL POST is injected ({@link GraphqlPost}) so tests count
 // queries with a fake transport, and `app/github.ts` supplies the real `gh`/token transports.
 
-import { throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, throwOnGraphqlErrors } from "./githubTransient.ts";
 
 /** A rollup entry in the same shape `gh pr view --json statusCheckRollup` exports (so every
  * existing rollup derivation in `app/github.ts` consumes it unchanged), plus the triggering
@@ -220,6 +220,11 @@ export class PrSnapshotStore {
   /** Per-PR write epoch: bumped at the start AND end of every write, so a read that began before
    * (or during) a write can never store its pre-write result (#1344 adversarial review). */
   private readonly epochs = new Map<string, number>();
+  /** Store-wide monotonic generation every epoch bump draws from, and the floor an UNTRACKED key
+   * reports: pruning a key's epoch can then never reset it to a value an in-flight read captured
+   * before a write (a per-key counter reset to 0 would let that read's pre-write result store). */
+  private generation = 0;
+  private epochFloor = 0;
   /** Per-PR count of writes in flight: no snapshot is stored while one is running. */
   private readonly writing = new Map<string, number>();
 
@@ -238,7 +243,12 @@ export class PrSnapshotStore {
 
   /** The PR's current write epoch — capture it BEFORE a network read and pass it to `put`. */
   epoch(repo: string, number: number | string): number {
-    return this.epochs.get(key(repo, number)) ?? 0;
+    return this.epochs.get(key(repo, number)) ?? this.epochFloor;
+  }
+
+  private bumpEpoch(k: string): void {
+    this.generation++;
+    this.epochs.set(k, this.generation);
   }
 
   /** Store a snapshot, unless a write is in flight or one started/finished since `epoch` was
@@ -246,7 +256,7 @@ export class PrSnapshotStore {
   put(s: PrSnapshot, epoch?: number): boolean {
     const k = key(s.repo, s.number);
     if ((this.writing.get(k) ?? 0) > 0) return false;
-    if (epoch !== undefined && epoch !== (this.epochs.get(k) ?? 0)) return false;
+    if (epoch !== undefined && epoch !== (this.epochs.get(k) ?? this.epochFloor)) return false;
     this.byKey.set(k, s);
     return true;
   }
@@ -257,7 +267,7 @@ export class PrSnapshotStore {
   beginWrite(repo: string, number: number | string): () => void {
     const k = key(repo, number);
     const bump = (): void => {
-      this.epochs.set(k, (this.epochs.get(k) ?? 0) + 1);
+      this.bumpEpoch(k);
       this.byKey.delete(k);
     };
     bump();
@@ -285,14 +295,33 @@ export class PrSnapshotStore {
   invalidate(repo: string, number: number | string): void {
     const k = key(repo, number);
     this.byKey.delete(k);
-    this.epochs.set(k, (this.epochs.get(k) ?? 0) + 1);
+    this.bumpEpoch(k);
+  }
+
+  /** Cache a definitive merge-queue probe made on top of a cached snapshot, so later stages reuse it
+   * instead of re-probing. Only when `snap` is still the cached one and no write landed since
+   * `epoch` was captured (the probe could otherwise reflect pre-write membership). */
+  recordMergeQueue(snap: PrSnapshot, entry: boolean, epoch: number): boolean {
+    const k = key(snap.repo, snap.number);
+    if (this.byKey.get(k) !== snap || (this.writing.get(k) ?? 0) > 0 || epoch !== (this.epochs.get(k) ?? this.epochFloor)) return false;
+    snap.mergeQueueProbed = true;
+    snap.mergeQueueEntry = entry;
+    return true;
   }
 
   /** Drop snapshots for PRs no longer tracked, so the cache cannot grow without bound. */
   retain(refs: PrRef[]): void {
     const keep = new Set(refs.map((r) => key(r.repo, r.number)));
     for (const k of this.byKey.keys()) if (!keep.has(k)) this.byKey.delete(k);
-    for (const k of this.epochs.keys()) if (!keep.has(k) && !this.writing.has(k)) this.epochs.delete(k);
+    let pruned = false;
+    for (const k of this.epochs.keys()) {
+      if (!keep.has(k) && !this.writing.has(k)) {
+        this.epochs.delete(k);
+        pruned = true;
+      }
+    }
+    // A pruned key now reports the floor, which is past every generation it ever held.
+    if (pruned) this.epochFloor = this.generation;
   }
 
   clear(): void {
@@ -301,16 +330,28 @@ export class PrSnapshotStore {
   }
 }
 
-/** A batched payload is fatal (thrown, so the shared classifier sees it) when it has no `data` or
- * any error is `RATE_LIMITED`; per-PR errors (e.g. one deleted PR → NOT_FOUND) leave the rest of
- * the batch usable and that PR simply gets no snapshot. */
-function batchData(payload: unknown, headers?: { get(k: string): string | null } | null): Record<string, unknown> | null {
+/** A batched payload is fatal (thrown, so the shared classifier sees it) when it has no `data`, any
+ * error is `RATE_LIMITED`, or any error is not scoped (via `errors[].path`) to one alias under
+ * `repository`. A scoped error (e.g. one deleted PR → NOT_FOUND, or a nested field such as the check
+ * rollup failing) EXCLUDES that alias — its node may be present with the failed field nulled, which
+ * must never read as an empty rollup or "not queued" — while the rest of the batch stays usable. */
+function batchData(payload: unknown, headers?: { get(k: string): string | null } | null): { repository: Record<string, unknown>; failed: Set<string> } {
   const p = obj(payload);
-  const errors = p?.errors;
-  const rateLimited = Array.isArray(errors) && errors.some((e) => obj(e)?.type === "RATE_LIMITED");
+  const errors = Array.isArray(p?.errors) ? p.errors : [];
   const repository = obj(obj(p?.data)?.repository);
-  if (rateLimited || repository === null) throwOnGraphqlErrors(payload, headers ?? null);
-  return repository;
+  const failed = new Set<string>();
+  let fatal = repository === null;
+  for (const e of errors) {
+    const eo = obj(e);
+    const path = eo?.path;
+    if (eo?.type === "RATE_LIMITED" || !Array.isArray(path) || path[0] !== "repository" || typeof path[1] !== "string") fatal = true;
+    else failed.add(path[1]);
+  }
+  if (fatal || repository === null) {
+    throwOnGraphqlErrors(payload, headers ?? null);
+    throw new GithubReadError("github graphql: batch returned no usable data");
+  }
+  return { repository, failed };
 }
 
 function chunks<T>(xs: T[], size: number): T[][] {
@@ -350,10 +391,14 @@ export async function refreshPrSnapshots(
     for (const batch of chunks([...numberSet], size)) {
       stats.fingerprintQueries++;
       const { payload, headers } = await post(buildBatchQuery(repo, batch, PR_FINGERPRINT_FIELDS), { site: opts.site ? `${opts.site}:fingerprint` : "pr-snapshot:fingerprint" });
-      const data = batchData(payload, headers);
+      const { repository: data, failed } = batchData(payload, headers);
       for (const n of batch) {
-        const node = obj(data?.[`p${n}`]);
-        if (node === null) continue; // unreadable PR → no snapshot; a stage's single read surfaces it
+        const node = failed.has(`p${n}`) ? null : obj(data[`p${n}`]);
+        if (node === null) {
+          // Unreadable PR → no snapshot (and drop a now-unconfirmed old one); a stage's single read surfaces it.
+          store.invalidate(repo, n);
+          continue;
+        }
         if (!store.revalidate(repo, n, fingerprintOf(node))) changed.push({ number: n, base: str(node.baseRefName) });
       }
     }
@@ -365,14 +410,18 @@ export async function refreshPrSnapshots(
         buildBatchQuery(repo, batch.map((c) => c.number), PR_SNAPSHOT_FIELDS, bases),
         { site: opts.site ? `${opts.site}:full` : "pr-snapshot:full" },
       );
-      const data = batchData(payload, headers);
+      const { repository: data, failed } = batchData(payload, headers);
       const now = store.now();
       for (const c of batch) {
-        const node = obj(data?.[`p${c.number}`]);
-        if (node === null) continue;
+        const node = failed.has(`p${c.number}`) ? null : obj(data[`p${c.number}`]);
+        if (node === null) {
+          // The pass saw this PR change but could not re-read it: the old snapshot is known-outdated.
+          store.invalidate(repo, c.number);
+          continue;
+        }
         const i = c.base === null ? -1 : bases.indexOf(c.base);
-        // `mq<i>` absent from data = an errored probe → treat as unprobed (indeterminate).
-        const mq = i < 0 || !data || !(`mq${i}` in data) ? undefined : data[`mq${i}`];
+        // `mq<i>` absent or errored = an unusable probe → treat as unprobed (indeterminate).
+        const mq = i < 0 || failed.has(`mq${i}`) || !(`mq${i}` in data) ? undefined : data[`mq${i}`];
         if (store.put(parseSnapshot(repo, c.number, node, now, mq), epochs.get(c.number))) stats.refreshed++;
       }
     }
@@ -385,9 +434,17 @@ export async function refreshPrSnapshots(
 export async function fetchPrSnapshot(store: PrSnapshotStore, post: GraphqlPost, repo: string, number: number, opts: { site?: string } = {}): Promise<PrSnapshot | null> {
   const epoch = store.epoch(repo, number);
   const { payload, headers } = await post(buildBatchQuery(repo, [number], PR_SNAPSHOT_FIELDS), { site: opts.site ?? "pr-snapshot:single" });
-  throwOnGraphqlErrors(payload, headers ?? null);
+  try {
+    throwOnGraphqlErrors(payload, headers ?? null);
+  } catch (err) {
+    store.invalidate(repo, number);
+    throw err;
+  }
   const node = obj(obj(obj(obj(payload)?.data)?.repository)?.[`p${number}`]);
-  if (node === null) return null;
+  if (node === null) {
+    store.invalidate(repo, number);
+    return null;
+  }
   const snap = parseSnapshot(repo, number, node, store.now());
   store.put(snap, epoch); // a read overlapping a write is returned to its caller but never cached
   return snap;

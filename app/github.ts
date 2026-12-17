@@ -11,6 +11,7 @@
 // The poller is app-side host glue (main.ts), so host-specific subprocess I/O is allowed here.
 // Cross-runtime: runs under Node (`node:child_process`).
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
@@ -2026,6 +2027,26 @@ export async function withPrWrite<T>(repo: string, number: number | string, writ
   }
 }
 
+/** Marks the poller's pass (issue #1344): inside it, `fetchPrState` reuses any snapshot validated
+ * since the pass started (the prefetch), however long the sequential stages take. In-process
+ * workers run outside this scope and keep the store's short freshness bound. */
+const pollPassScope = new AsyncLocalStorage<{ startedAt: number }>();
+/** Longest a pass may keep reusing its snapshots (a pathologically slow pass still re-reads). */
+export const POLL_PASS_SNAPSHOT_MAX_MS = 10 * 60_000;
+
+/** Run one poller pass under the pass-scoped snapshot lifetime. */
+export function runInPollPass<T>(fn: () => Promise<T>): Promise<T> {
+  return pollPassScope.run({ startedAt: prSnapshots.now() }, fn);
+}
+
+/** The freshness bound for a cached-snapshot read in the current async context. */
+function snapshotMaxAgeMs(): number {
+  const pass = pollPassScope.getStore();
+  if (!pass) return prSnapshots.maxAgeMs;
+  const sincePass = prSnapshots.now() - pass.startedAt;
+  return sincePass <= POLL_PASS_SNAPSHOT_MAX_MS ? Math.max(prSnapshots.maxAgeMs, sincePass) : prSnapshots.maxAgeMs;
+}
+
 /** The real GraphQL transport for snapshot reads, on the gh CLI (`gh api graphql -i`, so the
  * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
  * carrying `errors` is RETURNED (the batch reader decides what is fatal); a transport failure throws. */
@@ -2037,6 +2058,10 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
       const parsed = parseGhIncludeOutput(r.stdout);
       const bag = { get: (k: string) => parsed.headers.get(k.toLowerCase()) ?? null };
       if (parsed.status !== null) recordGithubQuota(bag);
+      // A non-2xx HTTP response (429/5xx/403 with a REST-style `message` body) is a transport failure:
+      // throw it classified (status + Retry-After) rather than handing it on as an empty payload. A
+      // HTTP-200 GraphQL error payload (gh exits non-zero for it too) IS returned for batch handling.
+      if (parsed.status !== null ? parsed.status < 200 || parsed.status > 299 : !r.ok) throw ghIncludeError(r.stdout, r.stderr);
       let payload: unknown;
       try {
         payload = JSON.parse(parsed.body);
@@ -2086,11 +2111,16 @@ export async function prStateFromSnapshot(
   if (isAmbiguousMergeSignal({ state: snap.state, mergedAt: snap.mergedAt })) return null;
   const merged = isConfirmedMerged({ state: snap.state, mergedAt: snap.mergedAt });
   const names = failingCheckNames(rollup);
-  const mergeQueueEntry = !opts?.withMergeQueue
-    ? null
-    : snap.mergeQueueProbed
-      ? snap.mergeQueueEntry
-      : await fetchMergeQueueMembership(snap.repo, snap.number, snap.baseRefName ?? "", token);
+  let mergeQueueEntry: boolean | null = null;
+  if (opts?.withMergeQueue) {
+    if (snap.mergeQueueProbed) mergeQueueEntry = snap.mergeQueueEntry;
+    else {
+      const epoch = prSnapshots.epoch(snap.repo, snap.number);
+      mergeQueueEntry = await fetchMergeQueueMembership(snap.repo, snap.number, snap.baseRefName ?? "", token);
+      // Cache a definitive probe so later stages reuse it (indeterminate `null` is re-probed).
+      if (mergeQueueEntry !== null) prSnapshots.recordMergeQueue(snap, mergeQueueEntry, epoch);
+    }
+  }
   const unresolvedThreads = !opts?.withReviewThreads
     ? -1
     : snap.unresolvedThreads !== null
@@ -2128,7 +2158,7 @@ export async function fetchPrState(
 ): Promise<PrState | null> {
   if (opts?.post || (await useGh())) {
     const n = Number(number);
-    let snap = opts?.fresh ? null : prSnapshots.get(repo, n);
+    let snap = opts?.fresh ? null : prSnapshots.get(repo, n, snapshotMaxAgeMs());
     if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token), repo, n);
     if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts);
     if (opts?.post) return null;

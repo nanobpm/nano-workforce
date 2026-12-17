@@ -4,7 +4,7 @@
 // rate-limit classification of a batched response.
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { fetchPrState, prefetchPrSnapshots, prSnapshots, withPrWrite } from "./github.ts";
+import { fetchPrState, POLL_PASS_SNAPSHOT_MAX_MS, prefetchPrSnapshots, prSnapshots, runInPollPass, withPrWrite } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { buildBatchQuery, fetchPrSnapshot, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
 
@@ -159,7 +159,7 @@ test("#1344 a per-PR error (e.g. a deleted PR) leaves the rest of the batch usab
   const post: GraphqlPost = async (query) => {
     const repository: Record<string, unknown> = {};
     for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) repository[`p${m[1]}`] = m[1] === "2" ? null : prNode(Number(m[1]));
-    return { payload: { data: { repository }, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a PullRequest" }] } };
+    return { payload: { data: { repository }, errors: [{ type: "NOT_FOUND", path: ["repository", "p2"], message: "Could not resolve to a PullRequest" }] } };
   };
   await refreshPrSnapshots(store, post, [1, 2, 3].map((number) => ({ repo: "o/r", number })));
   assert.ok(store.get("o/r", 1));
@@ -245,4 +245,128 @@ test("#1344 withPrWrite drops a snapshot cached before the write and releases th
   await fetchPrSnapshot(prSnapshots, t.post, "o/fence", 7); // fence released: reads cache again
   assert.ok(prSnapshots.get("o/fence", 7));
   prSnapshots.invalidate("o/fence", 7);
+});
+
+test("#1344 a NESTED field error excludes that PR (never an empty rollup) and keeps the rest", async () => {
+  const store = new PrSnapshotStore();
+  const post: GraphqlPost = async (query) => {
+    const repository: Record<string, unknown> = {};
+    for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) {
+      const node = prNode(Number(m[1]), { rollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "FAILURE" }] });
+      if (m[1] === "2") node.commits = null; // the failed nested field is nulled, the PR node stays
+      repository[`p${m[1]}`] = node;
+    }
+    return { payload: { data: { repository }, errors: [{ type: "INTERNAL", path: ["repository", "p2", "commits"], message: "boom" }] } };
+  };
+  await refreshPrSnapshots(store, post, [1, 2].map((number) => ({ repo: "o/r", number })));
+  assert.ok(store.get("o/r", 1));
+  assert.equal(store.get("o/r", 2), null);
+});
+
+test("#1344 an unscoped GraphQL error in a batch is fatal (not a silently empty pass)", async () => {
+  const store = new PrSnapshotStore();
+  const post: GraphqlPost = async (query) => {
+    const repository: Record<string, unknown> = {};
+    for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) repository[`p${m[1]}`] = prNode(Number(m[1]));
+    return { payload: { data: { repository }, errors: [{ message: "something failed" }] } };
+  };
+  await assert.rejects(refreshPrSnapshots(store, post, [{ repo: "o/r", number: 1 }]));
+  assert.equal(store.get("o/r", 1), null);
+});
+
+test("#1344 an errored merge-queue probe leaves the snapshot unprobed (not 'not queued')", async () => {
+  const store = new PrSnapshotStore();
+  const post: GraphqlPost = async (query) => {
+    const repository: Record<string, unknown> = {};
+    for (const m of query.matchAll(/\bp(\d+):pullRequest/g)) repository[`p${m[1]}`] = prNode(Number(m[1]));
+    for (const m of query.matchAll(/\b(mq\d+):mergeQueue/g)) repository[m[1]] = null;
+    const errors = /mergeQueue/.test(query) ? [{ type: "FORBIDDEN", path: ["repository", "mq0"], message: "no" }] : undefined;
+    return { payload: { data: { repository }, ...(errors ? { errors } : {}) } };
+  };
+  await refreshPrSnapshots(store, post, [{ repo: "o/r", number: 1 }]);
+  assert.equal(store.get("o/r", 1)?.mergeQueueProbed, false);
+});
+
+test("#1344 pruning a PR's epoch cannot let a read captured before a write store afterwards", () => {
+  const store = new PrSnapshotStore();
+  const before = store.epoch("o/r", 1);
+  store.beginWrite("o/r", 1)();
+  store.retain([]); // PR untracked: its epoch marker is pruned
+  const snap: unknown = { repo: "o/r", number: 1 };
+  assert.equal(store.put(snapOf(snap), before), false);
+  assert.equal(store.get("o/r", 1), null);
+});
+
+function snapOf(base: unknown): import("./prSnapshot.ts").PrSnapshot {
+  const now = Date.now();
+  return Object.assign(
+    {
+      repo: "o/r", number: 1, fetchedAt: now, validatedAt: now, fingerprint: "", state: "OPEN", mergedAt: null, isDraft: false,
+      headRefOid: "h", baseRefName: "main", mergeStateStatus: "BLOCKED", updatedAt: null, rollup: [], rollupComplete: true,
+      mergeQueueProbed: false, mergeQueueEntry: null, unresolvedThreads: 0,
+    },
+    base,
+  );
+}
+
+test("#1344 a changed PR whose full re-read fails drops its outdated snapshot", async () => {
+  const store = new PrSnapshotStore();
+  const prs = new Map<number, Pr>([[1, prNode(1)]]);
+  await refreshPrSnapshots(store, fakeTransport(prs).post, [{ repo: "o/r", number: 1 }]);
+  assert.ok(store.get("o/r", 1));
+  const post: GraphqlPost = async (query) => {
+    const full = query.includes("pageInfo");
+    const repository = { p1: full ? null : prNode(1, { head: "moved" }) };
+    return { payload: { data: { repository }, ...(full ? { errors: [{ type: "NOT_FOUND", path: ["repository", "p1"], message: "x" }] } : {}) } };
+  };
+  await refreshPrSnapshots(store, post, [{ repo: "o/r", number: 1 }]);
+  assert.equal(store.get("o/r", 1), null);
+});
+
+test("#1344 a failed single read drops the cached snapshot", async () => {
+  const store = new PrSnapshotStore();
+  assert.ok(store.put(snapOf({})));
+  const post: GraphqlPost = async () => ({ payload: { data: { repository: { p1: null } }, errors: [{ type: "INTERNAL", message: "x" }] } });
+  await assert.rejects(fetchPrSnapshot(store, post, "o/r", 1));
+  assert.equal(store.get("o/r", 1), null);
+});
+
+test("#1344 a definitive merge-queue probe is cached on the snapshot; a write in between discards it", () => {
+  const store = new PrSnapshotStore();
+  const s = snapOf({});
+  store.put(s);
+  const e = store.epoch("o/r", 1);
+  assert.equal(store.recordMergeQueue(s, true, e), true);
+  assert.equal(store.get("o/r", 1)?.mergeQueueProbed, true);
+  const s2 = snapOf({});
+  store.put(s2);
+  const e2 = store.epoch("o/r", 1);
+  store.beginWrite("o/r", 1)();
+  assert.equal(store.recordMergeQueue(s2, false, e2), false);
+});
+
+test("#1344 the poller pass reuses its prefetched snapshots past the worker freshness bound", async () => {
+  prSnapshots.clear();
+  const prs = new Map<number, Pr>([[41, prNode(41)]]);
+  const t = fakeTransport(prs);
+  const realNow = Date.now;
+  let clock = realNow();
+  Object.defineProperty(prSnapshots, "now", { value: () => clock, configurable: true });
+  try {
+    await runInPollPass(async () => {
+      await prefetchPrSnapshots([{ repo: "o/r", number: 41 }], "", { post: t.post });
+      const n = t.calls.length;
+      clock += prSnapshots.maxAgeMs + 5_000; // a slow pass: past the 30s worker bound
+      assert.ok(await fetchPrState("o/r", 41, "", { post: t.post }));
+      assert.equal(t.calls.length, n, "a stage in the same pass makes no extra read");
+    });
+    // Outside the pass (a worker) the short bound applies → a fresh read.
+    const n = t.calls.length;
+    assert.ok(await fetchPrState("o/r", 41, "", { post: t.post }));
+    assert.equal(t.calls.length, n + 1);
+    assert.ok(POLL_PASS_SNAPSHOT_MAX_MS > prSnapshots.maxAgeMs);
+  } finally {
+    Object.defineProperty(prSnapshots, "now", { value: realNow, configurable: true });
+    prSnapshots.clear();
+  }
 });
