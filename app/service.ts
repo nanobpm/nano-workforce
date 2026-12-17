@@ -2477,6 +2477,28 @@ export async function projectDeliveryRows(
 // The poller's PR current-head reader — the SAME branch-ref-preferring reader the converge-gate and
 // progress-check bind (#786/#799), so the poller's stale-review detection sees the exact head those
 // steps do. Fails OPEN to `null` (unreadable head → not stale, per `isReviewStale`).
+/** The ONE review-freshness predicate (issue #920): a review is fresh iff it is submitted and not yet
+ * consumed (`id > last_review_id`). Ordinary waits are NOT time-bounded by `waiting_since` — head-currency
+ * is judged separately by `isReviewStale`. The one exception is an owned ASSESSMENT wait, which passes
+ * `notBefore` (its park time) so only a verdict submitted at/after the park counts. Exported for tests and for any reconcile reuse (#791). */
+export function isFreshReview(
+  rv: { id: number; submitted_at?: string | null },
+  lastReviewId: number,
+  notBefore: string | null = null,
+): boolean {
+  if (!(rv.id > lastReviewId && !!rv.submitted_at)) return false;
+  // An owned ASSESSMENT wait (#1176) is parked WITHOUT advancing `last_review_id`, so the verdict the
+  // gate already evaluated is still `id > last_review_id`; there the park time bounds freshness so
+  // only a NEW verdict (submitted after the park) releases the wait. Ordinary waits pass `null`.
+  if (notBefore === null) return true;
+  // Compare instants, not strings: `waiting_since` carries milliseconds (`…:11.500Z`) while GitHub's
+  // `submitted_at` has none (`…:11Z`), and `"Z" > "."` lexically. Unparseable → fail closed (not fresh).
+  const submitted = Date.parse(rv.submitted_at);
+  const cutoff = Date.parse(notBefore);
+  if (Number.isNaN(submitted) || Number.isNaN(cutoff)) return false;
+  return submitted >= cutoff;
+}
+
 const readCurrentHead = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
 export async function pollReviews(data: DataLayer, engine: EngineClient, token: string) {
@@ -2521,9 +2543,12 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       const reviews = await fetchPrReviews(repo, number, token);
       if (reviews === null) return; // no usable transport (no gh, no token) → idle
       const fresh = reviews
-        .filter((rv) =>
-          rv.id > lastId && rv.submitted_at && (!pr.waiting_since || rv.submitted_at >= pr.waiting_since)
-        )
+        // Freshness is `id > last_review_id` ONLY (issue #920) — NOT `submitted_at >= waiting_since`.
+        // `waiting_since` is stamped at park time (after the round), so a review that landed DURING
+        // the round, or one already on the head before the loop started, was permanently excluded and
+        // the wait could only end via the timeout escalation. `last_review_id` already prevents
+        // double-consumption and `isReviewStale` (#799) below rejects reviews of a superseded head.
+        .filter((rv) => isFreshReview(rv, lastId, assessment !== null ? (pr.waiting_since ?? null) : null))
         .sort((a, b) => a.id - b.id)
         .pop();
       if (!fresh) {
@@ -3132,9 +3157,8 @@ export async function handoffWaitingMergeToConvergence(
   const prKey = pr.pr_key;
   const mergeKey = pr.process_key != null ? String(pr.process_key) : null;
   try {
-    // `waiting_since` bounds the review the fresh loop collects: only a review submitted at or after
-    // the handoff counts, so a pre-merge review (submitted before this flip) can never satisfy the new
-    // run's wait.
+    // `waiting_since` stamps the review-wait start (the review freshness itself is `last_review_id` +
+    // the stale-head guard, issue #920 — an unconsumed review on the CURRENT head is a valid verdict).
     // FENCE the staging write on the captured owner (PR #944 review): if a cancel/resubmit replaced the
     // owner while this pass awaited GitHub, the replacement owns the row (possibly parked on a stage such
     // as `waiting_deps`) — re-staging it to `waiting_review` would strand it outside its stage's scan.
