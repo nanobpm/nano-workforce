@@ -64,6 +64,7 @@ import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_
 // (PR #863 review). Re-exported here so existing `./deliveryGraphCompiler.ts` consumers keep resolving it.
 import { redactFreeText } from "./redactText.ts";
 import { AGENT_TASK_NS } from "./repoEnvelope.ts";
+import { LOCK_GRANTED_MESSAGE } from "./repoLockStore.ts";
 import { isoDuration } from "./reviewWait.ts";
 
 export { redactFreeText };
@@ -1084,6 +1085,13 @@ function renderBpmn(
       'xmlns:di="http://www.omg.org/spec/DD/20100524/DI" ' +
       'id="Definitions_delivery_graph" targetNamespace="http://nanobpm.io/nano-workforce">',
   );
+  // Issue #1348: the `lock-granted` message every agent step's repo-lock wait subscribes to, correlated
+  // on the step's node-local `featureKey` (its node-qualified lock run key).
+  if (wirings.some((w) => w.node.kind === "agent")) {
+    lines.push(
+      `  <bpmn:message id="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" name="${LOCK_GRANTED_MESSAGE}"><bpmn:extensionElements><zeebe:subscription correlationKey="=featureKey" /></bpmn:extensionElements></bpmn:message>`,
+    );
+  }
   const processName = graph.name ?? "Delivery graph";
   lines.push(`  <bpmn:process id="${DELIVERY_GRAPH_PROCESS_ID}" name="${escapeXml(processName)}" isExecutable="true">`);
 
@@ -2304,7 +2312,9 @@ function serviceBodyLines(
   // Issue #962: the lowered converge/merge enrollment (see {@link enrollmentLines}). Computed up front
   // because BOTH escalations' validated resumes route through it.
   const hasEnrollment = isAgent && enrollmentTarget !== null;
-  const enrollTarget = hasEnrollment ? `${el}_enroll` : `${el}_end`;
+  // Issue #1348: an agent's "node end" is the repo-lock release gateway ({@link agentLockReleaseLines}).
+  const nodeEnd = isAgent ? agentLockReleaseEntry(el) : `${el}_end`;
+  const enrollTarget = hasEnrollment ? `${el}_enroll` : nodeEnd;
   const timeoutResumable = resumeEmits.length > 0;
   const contractResumable = isAgent && contractEmits.length > 0;
   const enrollment = hasEnrollment && enrollmentTarget !== null
@@ -2342,6 +2352,7 @@ function serviceBodyLines(
       ...(resumeEmits.length > 0 ? { resume: { kind, emits: resumeEmits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}),
       displayName: taskName,
       retryElement: el,
+      endTarget: nodeEnd,
       reservedTargets: reservedFlagTargets,
     },
   );
@@ -2369,7 +2380,7 @@ function serviceBodyLines(
         `            <zeebe:output source="=false" target="${slaExpiredVar}" />`,
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
-        `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
         `        <bpmn:incoming>${el}_r1</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
@@ -2475,7 +2486,7 @@ function serviceBodyLines(
     // instead of threading null downstream (PR #876 review), and routed through the retry gate
     // (`retryElement`) so Retry resets+reruns the node (#863). With a converge/merge policy the valid
     // branch targets the ENROLLMENT (not the bare end), so a resumed producer's PR is enrolled too.
-    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
+    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}), displayName: taskName, retryElement: el, endTarget: nodeEnd, reservedTargets: reservedFlagTargets },
   );
   return [
     ...head,
@@ -2487,21 +2498,157 @@ function serviceBodyLines(
     ...contractEscalation,
     ...reset,
     ...enrollment,
-    `      <bpmn:endEvent id="${el}_end">${[
+    // Issue #1348: every completion funnels through the repo-lock release before the node ends.
+    ...agentLockReleaseLines(el, [
       hasEnrollment ? `${el}_e1` : `${el}_g0`,
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
       ...(hasEnrollment && contractResumable ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
-    ]
-      .map((f) => `<bpmn:incoming>${f}</bpmn:incoming>`)
-      .join("")}</bpmn:endEvent>`,
-    flow(`${el}_i0`, `${el}_start`, `${el}_slaArm`),
+    ]),
+    ...agentLockAcquireLines(el, reservedFlagTargets),
+    flow(`${el}_i0`, `${el}_start`, `${el}_lock`),
+    flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
     flow(`${el}_wc`, `${el}_cf`, `${el}_gate`),
     `      <bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${enrollTarget}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${proceedCondition}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_g1" name="contract broken" sourceRef="${el}_gate" targetRef="${contractEsc}" />`,
     flow(`${el}_g2`, contractEsc, `${contractEsc}Rg`),
-    ...(hasEnrollment ? [flow(`${el}_e1`, `${el}_enroll`, `${el}_end`), flow(`${el}_e2`, `${el}_enrollBe`, esc)] : []),
+    ...(hasEnrollment ? [flow(`${el}_e1`, `${el}_enroll`, nodeEnd), flow(`${el}_e2`, `${el}_enrollBe`, esc)] : []),
     flow(`${el}_i3`, esc, `${esc}Rg`),
+  ];
+}
+
+/** The id of the process-level `<bpmn:message>` every compiled agent step's lock wait references. */
+export const DELIVERY_LOCK_GRANTED_MESSAGE_ID = "Message_lockGranted";
+/** The lock workers the compiled scaffold drives — the SAME `lock.acquire`/`lock.release` feature.bpmn
+ * runs (one canonical implementation, issue #1348). */
+export const LOCK_ACQUIRE_JOB_TYPE = "lock.acquire";
+export const LOCK_RELEASE_JOB_TYPE = "lock.release";
+/** How often a parked step re-checks the lock when its `lock-granted` publish was lost (feature.bpmn parity). */
+const LOCK_RECHECK_EVERY = "PT1M";
+
+/** FEEL: whether agent step `el` takes a repo lock — its runner-seeded `nodeInputs.<el>.lock.repo` is a
+ * non-null repository. Read from the ROOT `nodeInputs` (Nano evaluates gateway conditions against root
+ * variables), guarded so a hand-seeded instance without the field simply skips the lock. */
+export function agentLockNeededFeel(el: string): string {
+  const lock = `nodeInputs.${el}.lock`;
+  return `=if (is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then true else false`;
+}
+
+/** The node-local lock inputs (`featureKey`/`repo`/`lockMode`) the lock workers and the `lock-granted`
+ * subscription read. `featureKey` is the lock workers' run-key field (feature.bpmn's contract); here
+ * it carries the step's node-qualified key. Graph steps are always SHARED: a graph is never dispatched
+ * exclusive, so steps of one graph can never block each other (issue #1348 decision). */
+function agentLockInputLines(el: string, indent: string): string[] {
+  const lock = `nodeInputs.${el}.lock`;
+  return [
+    `${indent}<zeebe:input ${attr("source", `=if (is defined(${lock}.runKey)) then ${lock}.runKey else null`)} target="featureKey" />`,
+    `${indent}<zeebe:input ${attr("source", `=if (is defined(${lock}.repo)) then ${lock}.repo else null`)} target="repo" />`,
+    `${indent}<zeebe:input ${attr("source", '="shared"')} target="lockMode" />`,
+  ];
+}
+
+/** The element every agent end path flows into: the repo-lock release gateway (issue #1348). */
+function agentLockReleaseEntry(el: string): string {
+  return `${el}_unlockGw`;
+}
+
+/** Issue #1348: the repo-lock ACQUIRE at an agent step's entry — feature.bpmn's `lock-acquire` →
+ * `gw-lock` → `gw-wait-lock` (message `lock-granted` racing a re-check timer) loop, generated per step
+ * inside a `<el>_lock` subProcess that scopes the lock inputs. A step with no resolved repository
+ * (`repoless`) skips straight through. Entered by `<el>_i0`, left by `<el>_lk` (to the work SLA arm),
+ * so a Retry (which re-enters at `<el>_slaArm`) keeps the lock it already holds. */
+function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): string[] {
+  const granted = nodeControlVar(el, "lockGranted", reservedTargets);
+  const id = (s: string): string => `${el}_lock${s}`;
+  return [
+    `      <bpmn:subProcess id="${el}_lock" name="Acquire repo lock">`,
+    `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:startEvent id="${id("Start")}"><bpmn:outgoing>${id("F0")}</bpmn:outgoing></bpmn:startEvent>`,
+    `        <bpmn:exclusiveGateway id="${id("Need")}" name="repository to lock?" default="${id("Skip")}">`,
+    `          <bpmn:incoming>${id("F0")}</bpmn:incoming>`,
+    `          <bpmn:outgoing>${id("Go")}</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${id("Skip")}</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    `        <bpmn:serviceTask id="${id("Acquire")}" name="Acquire repo lock">`,
+    "          <bpmn:extensionElements>",
+    `            <zeebe:taskDefinition type="${LOCK_ACQUIRE_JOB_TYPE}" />`,
+    "            <zeebe:ioMapping>",
+    `              <zeebe:output source="=if (is defined(lockGranted)) then lockGranted = true else false" target="${granted}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${id("Go")}</bpmn:incoming>`,
+    `          <bpmn:incoming>${id("Signalled")}</bpmn:incoming>`,
+    `          <bpmn:incoming>${id("Rechecked")}</bpmn:incoming>`,
+    `          <bpmn:outgoing>${id("F1")}</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `        <bpmn:exclusiveGateway id="${id("Gw")}" name="lock granted?" default="${id("Wait")}">`,
+    `          <bpmn:incoming>${id("F1")}</bpmn:incoming>`,
+    `          <bpmn:outgoing>${id("Granted")}</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${id("Wait")}</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    `        <bpmn:eventBasedGateway id="${id("WaitGw")}" name="Waiting for the repo lock">`,
+    `          <bpmn:incoming>${id("Wait")}</bpmn:incoming>`,
+    `          <bpmn:outgoing>${id("ToMsg")}</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${id("ToTimer")}</bpmn:outgoing>`,
+    "        </bpmn:eventBasedGateway>",
+    `        <bpmn:intermediateCatchEvent id="${id("Msg")}" name="Lock granted">`,
+    `          <bpmn:incoming>${id("ToMsg")}</bpmn:incoming>`,
+    `          <bpmn:outgoing>${id("Signalled")}</bpmn:outgoing>`,
+    `          <bpmn:messageEventDefinition id="${id("MsgDef")}" messageRef="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" />`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:intermediateCatchEvent id="${id("Recheck")}" name="Re-check the lock">`,
+    `          <bpmn:incoming>${id("ToTimer")}</bpmn:incoming>`,
+    `          <bpmn:outgoing>${id("Rechecked")}</bpmn:outgoing>`,
+    `          <bpmn:timerEventDefinition id="${id("Ted")}"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${LOCK_RECHECK_EVERY}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:endEvent id="${id("End")}"><bpmn:incoming>${id("Granted")}</bpmn:incoming><bpmn:incoming>${id("Skip")}</bpmn:incoming></bpmn:endEvent>`,
+    `  ${flow(id("F0"), id("Start"), id("Need"))}`,
+    `        <bpmn:sequenceFlow id="${id("Go")}" name="lock" sourceRef="${id("Need")}" targetRef="${id("Acquire")}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `        <bpmn:sequenceFlow id="${id("Skip")}" name="repoless" sourceRef="${id("Need")}" targetRef="${id("End")}" />`,
+    `  ${flow(id("F1"), id("Acquire"), id("Gw"))}`,
+    `        <bpmn:sequenceFlow id="${id("Granted")}" name="granted" sourceRef="${id("Gw")}" targetRef="${id("End")}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${granted} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `        <bpmn:sequenceFlow id="${id("Wait")}" name="queued" sourceRef="${id("Gw")}" targetRef="${id("WaitGw")}" />`,
+    `  ${flow(id("ToMsg"), id("WaitGw"), id("Msg"))}`,
+    `  ${flow(id("ToTimer"), id("WaitGw"), id("Recheck"))}`,
+    `  ${flow(id("Signalled"), id("Msg"), id("Acquire"))}`,
+    `  ${flow(id("Rechecked"), id("Recheck"), id("Acquire"))}`,
+    "      </bpmn:subProcess>",
+  ];
+}
+
+/** Issue #1348: the repo-lock RELEASE every agent completion path (contract met / enrolled, and each
+ * escalation's Continue) funnels through before `<el>_end`. A converge/merge step has ALREADY enrolled
+ * its PR here, so the PR run takes over as the repo's in-flight holder (`implicitHolders`) with no gap.
+ * Cancelling or terminating the graph releases the step's lock through the cancel door instead
+ * (`releaseRepoLocksConfirmed` — the acquire binds the row to the graph's process instance key). */
+function agentLockReleaseLines(el: string, incoming: readonly string[]): string[] {
+  const gw = agentLockReleaseEntry(el);
+  return [
+    `      <bpmn:exclusiveGateway id="${gw}" name="repo lock held?" default="${el}_ulSkip">`,
+    ...incoming.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
+    `        <bpmn:outgoing>${el}_ulGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ulSkip</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:serviceTask id="${el}_unlock" name="Release repo lock">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_RELEASE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ulGo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ulDone</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_ulDone</bpmn:incoming><bpmn:incoming>${el}_ulSkip</bpmn:incoming></bpmn:endEvent>`,
+    `      <bpmn:sequenceFlow id="${el}_ulGo" name="release" sourceRef="${gw}" targetRef="${el}_unlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_ulSkip" name="no lock" sourceRef="${gw}" targetRef="${el}_end" />`,
+    flow(`${el}_ulDone`, `${el}_unlock`, `${el}_end`),
   ];
 }
 
@@ -3243,6 +3390,9 @@ function escalationTaskLines(
     /** The element the resume-validation gate's VALID branch flows to (the node end). Required iff
      * `resume` carries emits — a resumable escalation's Continue never routes straight to its end. */
     validTarget?: string;
+    /** Where a non-resumable Continue flows (the node end). Defaults to `${retryElement}_end`; an agent
+     * passes its repo-lock release gateway (issue #1348) so no end path skips the release. */
+    endTarget?: string;
     /** The emit-source var ({@link factSourceVar}) of EVERY declared emit of this node — required AND
      * non-required (a routing-only `when`-guard emit, or a declared-but-unconsumed one) — that shares
      * this escalation's flat subprocess scope. The resumed required emits are reserved regardless; this
@@ -3397,7 +3547,7 @@ function escalationTaskLines(
     const rg = `${esc}Rg`;
     const rr = `${esc}Rr`;
     const rc = `${esc}Rc`;
-    const continueTarget = resumable ? `${esc}Vg` : `${retryEl}_end`;
+    const continueTarget = resumable ? `${esc}Vg` : (opts?.endTarget ?? `${retryEl}_end`);
     tail.push(
       `      <bpmn:exclusiveGateway id="${rg}" name="retry node?" default="${rc}">`,
       `        <bpmn:incoming>${outgoing}</bpmn:incoming>`,

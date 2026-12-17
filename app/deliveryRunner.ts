@@ -129,10 +129,25 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; enrollment?: { target: string; dedupeKey: string } }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; lock: AgentStepLock; enrollment?: { target: string; dedupeKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
+
+/** The repo lock an `agent` step takes (issue #1348): the step's resolved repository (null for a
+ * `repoless` run or an unresolvable cell — no lock) and its node-qualified lock run key. The compiled
+ * lock scaffold reads both from `nodeInputs.<el>.lock`. */
+export interface AgentStepLock {
+  repo: string | null;
+  runKey: string;
+}
+
+/** The node-qualified repo-lock run key of a graph `agent` step (issue #1348) — the ONE derivation the
+ * seed and the tests share. Scoped by the run key + element, so two steps of one graph hold separate
+ * (shared) rows and never block each other. */
+export function agentStepLockRunKey(runKey: string, element: string): string {
+  return `${runKey}:${element}:lock`;
+}
 
 /** The result of compiling + preparing a graph for deployment: the content-addressed process id, the
  * deployable BPMN (base id rewritten), and the seeded `nodeInputs` map — everything `runDeliveryGraph`
@@ -218,11 +233,23 @@ export async function prepareDeliveryGraph(
   // which also counts the converge/merge enrollment as a required consumer of `pr` (#962), so the
   // prompt can never omit a requirement the compiled gate enforces.
   const requiredByNodeId = requiredEmitsByNodeId(graph.nodes, compiled.resolved.edges);
+  // Issue #1348: each agent step locks its EFFECTIVE repository (the SAME resolution the envelope
+  // injection uses); a `repoless` run, or a cell with no usable repository, takes no lock.
+  const lockRepoByNodeId = new Map<string, string | null>(
+    resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
+  );
   const nodeInputs: Record<string, NodeInput> = {};
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
+    nodeInputs[element] = buildNodeInput(node, {
+      runKey,
+      executionScope,
+      element,
+      ...timeouts,
+      requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS,
+      lockRepo: lockRepoByNodeId.get(node.id) ?? null,
+    });
   }
   return {
     ok: true,
@@ -679,7 +706,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; lockRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -713,7 +740,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element) }, ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
