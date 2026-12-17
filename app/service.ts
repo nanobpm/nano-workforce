@@ -3849,6 +3849,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (verdict === "ready") {
         const lane = await mergeLaneDecisionForPr(data, prKey);
         if (lane?.isHeld) {
+          // A lane wait is ordered separately from the repo lock, so holding a SHARED hold across it can
+          // deadlock (A waits on lane predecessor B, B's acquire queues behind exclusive X, X waits on A —
+          // issue #1316 review). Park it like `waiting_deps`; the lock gate above takes it back before
+          // any merge work resumes.
+          await parkPrRunSharedHold(data, engine, prKey);
           await prs(data).update(prKey, { status: "waiting_lane", updated_at: now() });
           await mirrorTaskStatusForPr(data, prKey, "waiting-for-lane");
           console.log(`[poller] merge lane held by ${lane.laneHeadOf ?? "unknown"} -> ${prKey}`);
@@ -3892,7 +3897,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // `wait-mergeable`, so the shared pre-check publishes `merge-ready {ready}` (→ attempt-merge).
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       const lane = await mergeLaneDecisionForPr(data, prKey);
-      if (lane?.isHeld) continue;
+      if (lane?.isHeld) {
+        // Idempotent: also covers a row that entered `waiting_lane` before holds were parked here.
+        await parkPrRunSharedHold(data, engine, prKey);
+        continue;
+      }
+      // Leave the lane wait only once the parked hold is back (the request keeps its place otherwise);
+      // the `waiting_merge` lock gate re-checks it before any merge verdict is published.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey))) continue;
       await prs(data).update(prKey, { status: "waiting_merge", updated_at: now() });
       await mirrorTaskStatusForPr(data, prKey, "opened");
       console.log(`[poller] merge lane released -> ${prKey}`);

@@ -467,3 +467,18 @@ test("review #7: cancel of a predecessor whose PR a successor owns (row not yet 
   await releaseRepoLocksForProcess(racing, engine, "c1");
   assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c1" });
 });
+
+test("review #8: cancelling a feature whose PR is live in its own instance keeps the parent hold until the PR settles", async () => {
+  const { raw, app, data, engine } = world();
+  feature(raw, "o/r#1", "running", "f1", "o/r#50");
+  await acquire(job({ featureKey: "o/r#1", repo: REPO, lockMode: "exclusive" }, "f1"), app);
+  pr(raw, "o/r#50", "converging", "c1");
+  const { releaseRepoLocksConfirmed } = await import("./repoLockStore.ts");
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "f1")).confirmed, true, "a retained cover is not a leak of the cancelled feature");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held", "the live PR stays protected by its parent's exclusive hold");
+  feature(raw, "o/r#3", "running", "f3");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#3", mode: "shared", processKey: "f3" })).granted, false);
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
+  await releasePrRunLock(data, engine, "o/r#50");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "released");
+});

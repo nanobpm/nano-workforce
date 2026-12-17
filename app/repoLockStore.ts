@@ -364,13 +364,17 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
     [processKey],
   );
   for (const { repo, run_key } of bound) {
-    if ((await releaseRepoLock(data, engine, { repo, runKey: run_key, processKey, fencePrOwner: true })).released) released++;
+    // `retainWhileChildPrLive`: cancelling a feature run whose PR was already handed to its own (still
+    // live) convergence instance must NOT free the parent hold that covers that PR (issue #1316 review) —
+    // the PR acquired through `coveringRunFor` and has no row of its own. The hold is released when the
+    // PR settles (`releaseRetainingParents`). A PR run key has no child, so this is a no-op for it.
+    if ((await releaseRepoLock(data, engine, { repo, runKey: run_key, processKey, fencePrOwner: true, retainWhileChildPrLive: true })).released) released++;
   }
   // The aggregate owner lookup covers unbound (legacy/admitted) rows of a feature run.
   for (const runKey of featureOwners) {
     const held = await db.query<{ repo: string }>(`SELECT "repo" FROM "repo_locks" WHERE "run_key" = ? AND "state" != '${RELEASED}' AND "process_key" IS NULL`, [runKey]);
     for (const { repo } of held) {
-      if ((await releaseRepoLock(data, engine, { repo, runKey, processKey })).released) released++;
+      if ((await releaseRepoLock(data, engine, { repo, runKey, processKey, retainWhileChildPrLive: true })).released) released++;
     }
   }
   // The instance that OWNS a PR run owns that run's lock whatever instance the row is still bound to
@@ -402,15 +406,26 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: Engine
  */
 export async function liveRepoLocksForProcess(data: DataLayer, processKey: string): Promise<number> {
   const db = data.open();
-  const rows = await db.query<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM "repo_locks" l WHERE l."state" != '${RELEASED}' AND (
+  const rows = await db.query<{ run_key: string }>(
+    `SELECT l."run_key" FROM "repo_locks" l WHERE l."state" != '${RELEASED}' AND (
         (l."process_key" = ? AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = l."run_key" AND p."process_key" IS NOT NULL AND p."process_key" != ?))
      OR (l."process_key" IS NULL AND l."run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "process_key" = ?))
      OR l."run_key" IN (SELECT "pr_key" FROM "pull_requests" WHERE "process_key" = ?)
      OR l."run_key" IN (SELECT f."feature_key" FROM "feature_runs" f JOIN "pull_requests" p ON p."pr_key" = f."pr_key" WHERE p."process_key" = ?))`,
     [processKey, processKey, processKey, processKey, processKey],
   );
-  return Number(rows[0]?.n ?? 0);
+  // A parent hold deliberately RETAINED for a still-live child PR run owned by ANOTHER instance is not a
+  // leak of this process (issue #1316 review): it now covers that PR and is freed when the PR settles.
+  let n = 0;
+  for (const { run_key } of rows) {
+    const child = await childPrOf(data, run_key);
+    if (child && child !== run_key && (await isPrRunLive(data, child))) {
+      const owner = (await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [child]))[0];
+      if (owner?.process_key != null && String(owner.process_key) !== processKey) continue;
+    }
+    n++;
+  }
+  return n;
 }
 
 /** Release the run's locks, retrying transient failures, and confirm none remain. True once confirmed. */
