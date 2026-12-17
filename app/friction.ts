@@ -1812,15 +1812,14 @@ export async function replayAndRelease(
 }
 
 /** Synchronous success bookkeeping for a replay (mirrors {@link recordFiled}); callers fence it. */
-function recordReplayFiled(data: DataLayer, sweepKey: string, res: FileResult, at: string): void {
-  const db = data.source().db;
-  db.run(
+function recordReplayFiled(db: SyncTx, sweepKey: string, res: FileResult, at: string): void {
+  db.exec(
     "UPDATE friction_sweeps SET status = 'filed', error = NULL, replay_attempts = replay_attempts + 1, created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ?",
     [res.created.join("\n") || null, res.updated.join("\n") || null, res.created.length, res.updated.length, res.skipped, at, sweepKey],
   );
   for (const [action, urls] of [["opened", res.created], ["updated", res.updated]] as const) {
     for (const url of urls) {
-      db.run("INSERT OR IGNORE INTO friction_filings (sweep_key, action, issue_url, created_at) VALUES (?, ?, ?, ?)", [sweepKey, action, url, at]);
+      db.exec("INSERT OR IGNORE INTO friction_filings (sweep_key, action, issue_url, created_at) VALUES (?, ?, ?, ?)", [sweepKey, action, url, at]);
     }
   }
 }
@@ -1845,21 +1844,30 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
         findings,
         malformed,
       );
-      // Fence the bookkeeping: re-check the lease and write synchronously (no await between the
-      // check and the writes), so a holder whose lease expired during the awaited GitHub calls
-      // never updates replay state its successor now owns.
-      if (!deps.leaseHeld()) break;
-      recordReplayFiled(data, key, res, now.toISOString());
+      // Fence the bookkeeping INSIDE a queued synchronous transaction (syncTx): the lease re-check and
+      // the writes are one critical section that never joins another handler's open, awaiting
+      // transaction on the shared connection (whose rollback would silently discard them).
+      const held = await syncTx(data.source().db, (t) => {
+        if (!deps.leaseHeld()) return false;
+        recordReplayFiled(t, key, res, now.toISOString());
+        return true;
+      });
+      if (!held) break;
       out.replayed.push(key);
     } catch (err) {
       // Lease loss is not a filing failure: it must not consume a replay attempt (the successor
       // replays instead), and an expired holder writes nothing.
-      if (err instanceof LeaseLostError || !deps.leaseHeld()) break;
-      data.source().db.run("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
-        redact(`failed (replay): ${String(err)}`).slice(0, 2000),
-        now.toISOString(),
-        key,
-      ]);
+      if (err instanceof LeaseLostError) break;
+      const held = await syncTx(data.source().db, (t) => {
+        if (!deps.leaseHeld()) return false;
+        t.exec("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
+          redact(`failed (replay): ${String(err)}`).slice(0, 2000),
+          now.toISOString(),
+          key,
+        ]);
+        return true;
+      });
+      if (!held) break;
       out.failed.push(key);
     }
   }

@@ -13,6 +13,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { serialTx } from "./serialTx.ts";
 import {
   AGENT_INSTANCE_PAGE_SIZE,
   listAllAgentInstances,
@@ -1648,5 +1649,45 @@ test("issue #1078: the release step replays a failed sweep even when the current
     await data.open().exec("UPDATE friction_sweeps SET replay_attempts = 0 WHERE sweep_key = 'S1'");
     assert(!(await replayAndRelease(data, "S3", { github, config: CONFIG }, () => now)));
     assertEquals((await frictionSweeps(data).get("S1"))?.status, "failed");
+  });
+});
+
+test("issue #1078 review: replay bookkeeping is queued behind an open shared-connection transaction, so its rollback cannot discard it", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await markFailed(data, "S1", "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    for (const failing of [false, true]) {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      // An unrelated handler holds an open transaction on the shared connection, awaiting I/O, then rolls back.
+      const outer = serialTx(data.open(), async () => {
+        await gate;
+        throw new Error("unrelated rollback");
+      }).catch(() => undefined);
+      const stub = githubStub();
+      if (failing) {
+        stub.github.listIssuesPage = async () => {
+          throw new Error("GitHub 503");
+        };
+      }
+      await new Promise((r) => setTimeout(r, 10)); // the unrelated transaction is now open and awaiting
+      const replay = replayFailedFilings(data, { github: stub.github, config: CONFIG, leaseHeld: HELD }, new Date("2026-01-02T12:00:00.000Z"), "S2");
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      await outer;
+      await replay;
+      const row = await frictionSweeps(data).get("S1");
+      if (failing) assertEquals(row?.status, "failed");
+      else {
+        assertEquals(row?.status, "filed");
+        assertEquals(row?.replay_attempts, 1);
+        // Reset to exercise the failure-bookkeeping path next.
+        data.source().db.run("UPDATE friction_sweeps SET status = 'failed', replay_attempts = 0 WHERE sweep_key = 'S1'");
+      }
+    }
+    assertEquals((await frictionSweeps(data).get("S1"))?.replay_attempts, 1, "the failure attempt survives the unrelated rollback");
   });
 });
