@@ -61,3 +61,18 @@ test("minorFindingsNote: null when empty, attributed when not", () => {
   assert.match(note, /- a\.ts:1: x \(minor\)/);
   assert.match(note, /<!-- nano-agent -->/);
 });
+
+test("triage: every recognised leading severity marker is stripped before path extraction", () => {
+  for (const line of [
+    "blocking: nano-generated/operations.ts:4: wrong type",
+    "[blocking] nano-generated/operations.ts:4: wrong type",
+    "(high) nano-generated/operations.ts:4: wrong type",
+    "critical: src/x.gen.ts:1: bypass",
+  ]) {
+    const t = triageAdversarialFindings(line);
+    assert.equal(t.blocking.length, 0, line);
+    assert.equal(t.generated.length, 1, line);
+  }
+  const real = triageAdversarialFindings("blocking: src/real.ts:1: bug");
+  assert.equal(real.blocking[0]?.path, "src/real.ts");
+});

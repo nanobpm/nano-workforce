@@ -603,3 +603,16 @@ for (const [label, shape, hasFindings, carried] of [
     }
   });
 }
+
+// An agent echo of `advRounds` must neither incident the budget gate (wrong type) nor move the
+// seeded budget (numeric) — review-round snapshots and restores it like advMax.
+test("#1361: an agent echo of advRounds cannot change or break the budget", async () => {
+  for (const echo of ["2", 99]) {
+    const { engine } = await boot({
+      responses: { "senior:pr-review": { status: "addressed", summary: "fixed", advRounds: echo } },
+      vars: { round: 1, advRounds: 0 },
+    });
+    assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+    assert(completions(engine, "adversarial-review") === 0, `echo ${String(echo)} must not re-enable: ${runs(engine)}`);
+  }
+});

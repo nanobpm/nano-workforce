@@ -6,7 +6,8 @@
 -- "hit" (the pass re-dispatched review-round). Additive only. No BEGIN/COMMIT (the runner wraps it).
 
 CREATE TABLE IF NOT EXISTS adversarial_passes (
-  pass_key             TEXT PRIMARY KEY,          -- `<process_instance_key>:<round>:<pass>`
+  pass_key             TEXT PRIMARY KEY,          -- the triage job's engine job key (stable across retries)
+  adversarial_job_key  TEXT,                      -- the adversarial-review attempt this pass timed (null: unobserved)
   pr_key               TEXT NOT NULL,
   process_instance_key TEXT,
   round                INTEGER NOT NULL,

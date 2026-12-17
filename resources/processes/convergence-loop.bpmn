@@ -336,6 +336,7 @@
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
           <zeebe:input source="=advPass" target="guardAdvPass" />
           <zeebe:input source="=advMax" target="guardAdvMax" />
+          <zeebe:input source="=if is defined(advRounds) then advRounds else null" target="guardAdvRounds" />
           <zeebe:input source="=ackRetryRound" target="guardAckRetryRound" />
           <zeebe:input source="=ackRetryMax" target="guardAckRetryMax" />
           <zeebe:input source="=huskRetries" target="guardHuskRetries" />
@@ -363,6 +364,7 @@
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />
           <zeebe:output source="=guardAdvMax" target="advMax" />
+          <zeebe:output source="=guardAdvRounds" target="advRounds" />
           <zeebe:output source="=guardAckRetryRound" target="ackRetryRound" />
           <zeebe:output source="=guardAckRetryMax" target="ackRetryMax" />
           <zeebe:output source="=guardHuskRetries" target="huskRetries" />
@@ -577,6 +579,7 @@
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
           <zeebe:input source="=advPass" target="guardAdvPass" />
           <zeebe:input source="=advMax" target="guardAdvMax" />
+          <zeebe:input source="=if is defined(advRounds) then advRounds else null" target="guardAdvRounds" />
           <zeebe:input source="=ackRetryRound" target="guardAckRetryRound" />
           <zeebe:input source="=ackRetryMax" target="guardAckRetryMax" />
           <zeebe:input source="=huskRetries" target="guardHuskRetries" />
@@ -601,6 +604,7 @@
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvMax" target="advMax" />
+          <zeebe:output source="=guardAdvRounds" target="advRounds" />
           <zeebe:output source="=guardAckRetryRound" target="ackRetryRound" />
           <zeebe:output source="=guardAckRetryMax" target="ackRetryMax" />
           <zeebe:output source="=guardHuskRetries" target="huskRetries" />
@@ -1202,6 +1206,7 @@
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
           <zeebe:input source="=advPass" target="guardAdvPass" />
           <zeebe:input source="=advMax" target="guardAdvMax" />
+          <zeebe:input source="=if is defined(advRounds) then advRounds else null" target="guardAdvRounds" />
           <zeebe:input source="=ackRetryRound" target="guardAckRetryRound" />
           <zeebe:input source="=ackRetryMax" target="guardAckRetryMax" />
           <zeebe:input source="=huskRetries" target="guardHuskRetries" />
@@ -1227,6 +1232,7 @@
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />
           <zeebe:output source="=guardAdvMax" target="advMax" />
+          <zeebe:output source="=guardAdvRounds" target="advRounds" />
           <zeebe:output source="=guardAckRetryRound" target="ackRetryRound" />
           <zeebe:output source="=guardAckRetryMax" target="ackRetryMax" />
           <zeebe:output source="=guardHuskRetries" target="huskRetries" />

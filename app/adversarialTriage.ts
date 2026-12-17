@@ -85,7 +85,13 @@ function classifyLine(line: string): AdversarialFinding {
     severity = tagSeverity(leading?.[1] ?? leading?.[2]);
   }
   if (path === null) {
-    const m = PATH_PREFIX.exec(text);
+    // Strip a recognised leading severity marker (`[blocking]`, `blocking:` …) before extracting the
+    // path, so every leading-marker form yields the same path (a generated-file finding tagged
+    // `blocking:` must still be dropped). An unrecognised `word:` prefix is left alone — it may be
+    // the path itself.
+    const leading = LEADING_TAG.exec(text);
+    const body = leading && tagSeverity(leading[1] ?? leading[2]) !== null ? text.slice(leading[0].length) : text;
+    const m = PATH_PREFIX.exec(body);
     path = m?.[1] ?? null;
   }
   return { text, severity: severity ?? "blocking", path };

@@ -8,7 +8,9 @@
 //   2. posts the minor findings as ONE PR note (best-effort — a failed post never blocks the loop);
 //   3. records the pass's metrics {round, pass, findingsBlocking, findingsMinor, durationMs} on the
 //      `adversarial_passes` read model behind the Velocity panel's hit-rate grid.
-// The row is keyed `<instance>:<round>:<pass>`, so a retried job neither double-counts nor re-posts.
+// The row is keyed by the triage job's engine job key (stable across delivery retries, distinct for
+// every genuine pass — `<instance>:<round>:<pass>` collided when a same-round husk retry reset
+// `advPass`), so a retried job neither double-counts nor re-posts.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { minorFindingsNote, triageAdversarialFindings } from "../../app/adversarialTriage.ts";
 import { enqueueViaComment } from "../../app/github.ts";
@@ -22,6 +24,7 @@ export const ADVERSARIAL_JOB_TYPE = "senior:adversarial-review";
 
 export interface AdversarialPassRow {
   pass_key: string;
+  adversarial_job_key: string | null;
   pr_key: string;
   process_instance_key: string | null;
   round: number;
@@ -39,22 +42,38 @@ export type NotePoster = (repo: string, prNumber: number, body: string) => Promi
 const defaultPostNote: NotePoster = async (repo, prNumber, body) =>
   (await enqueueViaComment(repo, prNumber, process.env.GITHUB_TOKEN ?? "", body)).ok;
 
-/** Duration of the pass just completed: now minus the newest adversarial job activation recorded for
- * this instance on `agent_job_attempts` (null when unknown). */
-async function passDurationMs(data: DataLayer, processInstanceKey: string | null, nowMs: number): Promise<number | null> {
-  if (processInstanceKey === null) return null;
+/** The adversarial job this triage follows and its duration: the newest adversarial activation for
+ * this instance on `agent_job_attempts`, unless that activation is already attributed to an earlier
+ * recorded pass (the current pass's activation was never observed) — then both are null, never an
+ * earlier pass's activation stretched over the intervening review/queue time. */
+async function passAttempt(
+  data: DataLayer,
+  processInstanceKey: string | null,
+  nowMs: number,
+): Promise<{ jobKey: string | null; durationMs: number | null }> {
+  const none = { jobKey: null, durationMs: null };
+  if (processInstanceKey === null) return none;
   try {
+    const recorded = await data
+      .table<AdversarialPassRow>("adversarial_passes", "pass_key")
+      .find({ process_instance_key: processInstanceKey });
+    const used = new Set(recorded.map((r) => r.adversarial_job_key).filter((k) => k != null));
     const rows = await data
       .table<{ job_key: string; process_instance_key: string; job_type: string; activated_at: string | null }>("agent_job_attempts", "job_key")
       .find({ process_instance_key: processInstanceKey, job_type: ADVERSARIAL_JOB_TYPE });
     let newest = Number.NaN;
+    let newestKey: string | null = null;
     for (const r of rows) {
       const t = r.activated_at ? Date.parse(r.activated_at) : Number.NaN;
-      if (Number.isFinite(t) && !(t <= newest)) newest = t;
+      if (Number.isFinite(t) && !(t <= newest)) {
+        newest = t;
+        newestKey = String(r.job_key);
+      }
     }
-    return Number.isFinite(newest) && nowMs >= newest ? nowMs - newest : null;
+    if (newestKey === null || used.has(newestKey) || !(nowMs >= newest)) return none;
+    return { jobKey: newestKey, durationMs: nowMs - newest };
   } catch {
-    return null;
+    return none;
   }
 }
 
@@ -75,13 +94,15 @@ export function makeHandler(deps: { postNote: NotePoster; now?: () => Date }): A
     const pass = typeof v.advPass === "number" ? v.advPass : 0;
     const processInstanceKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
     const now = (deps.now ?? (() => new Date()))();
-    const passKey = `${processInstanceKey ?? v.prKey}:${round}:${pass}`;
+    const passKey = String(job.jobKey);
 
     const table = app.data.table<AdversarialPassRow>("adversarial_passes", "pass_key");
     const existing = await table.find({ pass_key: passKey });
     if (existing.length > 0) return out; // a retried job: already recorded and noted
+    const attempt = await passAttempt(app.data, processInstanceKey, now.getTime());
     await table.insert({
       pass_key: passKey,
+      adversarial_job_key: attempt.jobKey,
       pr_key: v.prKey,
       process_instance_key: processInstanceKey,
       round,
@@ -89,7 +110,7 @@ export function makeHandler(deps: { postNote: NotePoster; now?: () => Date }): A
       findings_blocking: triage.blocking.length,
       findings_minor: triage.minor.length,
       findings_generated: triage.generated.length,
-      duration_ms: await passDurationMs(app.data, processInstanceKey, now.getTime()),
+      duration_ms: attempt.durationMs,
       created_at: now.toISOString(),
     });
 

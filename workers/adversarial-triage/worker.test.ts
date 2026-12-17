@@ -18,7 +18,9 @@ function fakeApp(seed: Record<string, Row[]> = {}) {
   return { app: { data } as never, tables };
 }
 
-const job = (variables: Row, processInstanceKey = "42") => ({ variables, processInstanceKey }) as never;
+let nextKey = 1000;
+const job = (variables: Row, processInstanceKey = "42", key: string = String(nextKey++)) =>
+  ({ jobKey: key, variables, processInstanceKey }) as never;
 const NOW = new Date("2026-12-17T10:00:00.000Z");
 
 test("adversarial-triage: publishes only blocking findings, posts one minor note, records metrics", async () => {
@@ -70,8 +72,8 @@ test("adversarial-triage: a retried job neither double-records nor re-posts", as
   });
   const { app, tables } = fakeApp();
   const vars = { prKey: "o/r#7", repo: "o/r", prNumber: 7, round: 1, advPass: 1, adversarialFindings: "a.ts:1: x (minor)" };
-  await handler(job(vars), app);
-  const second = await handler(job(vars), app);
+  await handler(job(vars, "42", "7001"), app);
+  const second = await handler(job(vars, "42", "7001"), app);
   assert.deepEqual(second, { adversarialFindings: "", adversarialMinorCount: 1 });
   assert.equal(tables.adversarial_passes.length, 1);
   assert.equal(posts, 1);
@@ -91,4 +93,36 @@ test("adversarial-triage: a clean pass records a zero row and posts nothing; a f
   assert.equal(tables.adversarial_passes[0]?.duration_ms, null);
   const minor = await handler(job({ prKey: "o/r#7", round: 1, advPass: 2, adversarialMinor: "a.ts:1: y" }), app);
   assert.equal(minor.adversarialMinorCount, 1);
+});
+
+test("adversarial-triage: a same-round re-entry (husk retry reset advPass) is a NEW pass, not a retry", async () => {
+  let posts = 0;
+  const handler = makeHandler({
+    postNote: async () => {
+      posts++;
+      return true;
+    },
+    now: () => NOW,
+  });
+  const { app, tables } = fakeApp();
+  const vars = { prKey: "o/r#7", repo: "o/r", prNumber: 7, round: 1, advPass: 1, adversarialFindings: "a.ts:1: x (minor)" };
+  await handler(job(vars, "42", "8001"), app);
+  await handler(job(vars, "42", "8002"), app);
+  assert.equal(tables.adversarial_passes.length, 2);
+  assert.equal(posts, 2);
+});
+
+test("adversarial-triage: an earlier pass's activation is never attributed to the current pass", async () => {
+  const handler = makeHandler({ postNote: async () => true, now: () => NOW });
+  const { app, tables } = fakeApp({
+    agent_job_attempts: [
+      { job_key: "a1", process_instance_key: "42", job_type: "senior:adversarial-review", activated_at: "2026-12-17T09:00:00.000Z" },
+    ],
+  });
+  await handler(job({ prKey: "o/r#7", round: 1, advPass: 1, adversarialFindings: "" }), app);
+  assert.equal(tables.adversarial_passes[0]?.adversarial_job_key, "a1");
+  // The second pass's activation was never observed: a1 is the newest but already attributed.
+  await handler(job({ prKey: "o/r#7", round: 2, advPass: 1, adversarialFindings: "" }), app);
+  assert.equal(tables.adversarial_passes[1]?.duration_ms, null);
+  assert.equal(tables.adversarial_passes[1]?.adversarial_job_key, null);
 });
