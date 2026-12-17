@@ -136,3 +136,40 @@ restarting the work. To retry it:
 - **Lockouts.** An instance behind a Basic-auth gateway may ban your address after repeated
   failed logins. If you get a `401`, stop and fix the profile; don't loop unauthenticated
   requests.
+
+## 8. Hot-reload a worker host
+
+Move a worker host's supervisor onto new code without losing jobs in progress. The plugin
+README has the mechanics:
+[hot code reload](https://github.com/jwulf/c8ctl-plugin-nano#hot-code-reload-supervisor-reload--workforce-reload)
+and [rolling daemon upgrade](https://github.com/jwulf/c8ctl-plugin-nano#rolling-daemon-hot-upgrade-supervisor-upgrade).
+Run these on `<host>`:
+
+1. **Update the harness on disk.** Update the agent binary (for example nano-coder) with the
+   host's own package manager, then run `c8ctl nano update` for the plugin. A newly published
+   plugin version can take a while to reach the npm registry; `c8ctl nano update --check` shows
+   the installed and latest versions.
+2. **Upgrade the daemon:** `c8ctl nano supervisor upgrade`. A successor daemon adopts the
+   running workers; no worker is signalled.
+   - If `c8ctl nano supervisor status` already shows the new version, skip this step.
+   - If it **refuses** because the installed service predates upgrade handover, run
+     `c8ctl nano supervisor install` while the workers are idle, then upgrade.
+   - If it reports **"successor daemon died"**, check the old daemon is still alive
+     (`c8ctl nano supervisor status`). A common cause is a shell whose `TMPDIR` differs from
+     the daemon's, so the control socket (`c8ctl-nano-sup-*.sock` under `$TMPDIR`) isn't
+     found. Rerun from a shell with the daemon's environment.
+3. **Roll the workers:** `c8ctl nano supervisor reload`. It is surge-then-drain: a new-code
+   replacement starts first, then the old worker finishes its in-flight job and exits. The
+   command blocks until the longest job finishes, which can take hours. Detaching (Ctrl-C or
+   a client timeout) is safe: the roll continues in the daemon. Don't hold a turn open on it;
+   start it and check later.
+4. **Verify:** `c8ctl nano supervisor status`. The daemon `version:` should be the new one.
+   A `reload: rolling N/M adopted` line means the roll is still in progress, and
+   `retiring: … finishing job <key>` lines are old workers draining, not stuck. Never restart
+   the daemon while a reload is rolling.
+5. **Never use these to adopt new code on a busy host:** `supervisor restart` (it
+   force-kills), `supervisor stop` (it drains but clears the worker list), or killing
+   processes directly.
+6. **Several hosts:** run the steps on each host in parallel; each roll is independent.
+   Report per host: the agent binary version, the plugin and daemon version, and the reload
+   progress.
