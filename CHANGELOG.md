@@ -1,3 +1,9 @@
+## [0.271.1](https://github.com/nanobpm/nano-workforce/compare/v0.271.0...v0.271.1) (2026-12-17)
+
+### Bug Fixes
+
+* **feature:** race-free intake launch claim + engine-completion-gated dismissability ([#1329](https://github.com/nanobpm/nano-workforce/issues/1329)) ([081dd15](https://github.com/nanobpm/nano-workforce/commit/081dd15901f5b7c4600c7e078669951a3ef4fde2)), closes [#810](https://github.com/nanobpm/nano-workforce/issues/810) [#810](https://github.com/nanobpm/nano-workforce/issues/810)
+
 ## [0.271.0](https://github.com/nanobpm/nano-workforce/compare/v0.270.0...v0.271.0) (2026-12-17)
 
 ### Features
