@@ -2662,6 +2662,13 @@ components:
         maxRounds:
           type: integer
           nullable: true
+        maxRoundsSource:
+          type: string
+          enum: [explicit, legacy-engine, legacy-default, unknown]
+          description: "Adoption only (issue 1125): where maxRounds came from — the run's explicit value, a legacy run's seeded engine variable, or the default budget for a legacy run with neither. unknown when the engine read failed (maxRounds is then null and maxRoundsError carries the error)."
+        maxRoundsError:
+          type: string
+          description: "Adoption only: the failed engine read, present when maxRoundsSource is unknown."
         blockedOn:
           type: array
           nullable: true
@@ -2720,6 +2727,12 @@ components:
           type: boolean
           description: True when a non-terminal convergence loop for this PR already exists; the aggregate was
             refreshed and no new instance was started.
+        outcome:
+          type: string
+          enum: [started, adopted]
+          description: "`started` — a new loop; `adopted` — an existing live loop was adopted (issue 1125)."
+        reconciled:
+          $ref: "#/components/schemas/AdoptionReconciled"
         effective:
           $ref: "#/components/schemas/EffectiveSettings"
         warnings:
@@ -2727,6 +2740,38 @@ components:
           items:
             type: string
           description: Anything the start adjusted or ignored from the request (issue 1059).
+    AdoptionReconciled:
+      type: object
+      description: What an adoption did with each field the caller sent (issue 1125).
+      required: [applied, unchanged, ignored]
+      additionalProperties: false
+      properties:
+        applied:
+          type: array
+          items:
+            type: object
+            required: [field]
+            additionalProperties: false
+            properties:
+              field:
+                type: string
+              from: {}
+              to: {}
+        unchanged:
+          type: array
+          items:
+            type: string
+        ignored:
+          type: array
+          items:
+            type: object
+            required: [field, reason]
+            additionalProperties: false
+            properties:
+              field:
+                type: string
+              reason:
+                type: string
     StartPlanResult:
       type: object
       required:
@@ -7192,8 +7237,17 @@ paths:
               type: object
               # END generated:mcp-body
       responses:
-        "202":
-          description: The loop was started (or refreshed).
+        "200":
+          description: >-
+            A convergence loop is already active for this PR and was adopted (idempotent repeat submit,
+            issue 1125). The body carries the live `processInstanceKey`, its `effective` settings read back
+            after reconciliation, and a structured `reconciled` applied/unchanged/ignored report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmitResult"
+        "201":
+          description: A new convergence loop was created and started.
           content:
             application/json:
               schema:

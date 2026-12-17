@@ -15,9 +15,10 @@
 
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
-import { adoptedConvergenceWarning, customInstructionsWarnings } from "../app/effectiveSettings.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { fetchIssueLabels } from "../app/github.ts";
+import { getRunAgentSla } from "../app/runAgentSla.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -82,7 +83,9 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   }
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
+  let autoAcceptBefore: number | null = null;
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+    if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
     const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
@@ -101,7 +104,41 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   });
   const adopted = "alreadyRunning" in result && result.alreadyRunning === true;
   if (adopted) {
-    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [adoptedConvergenceWarning({ autoMerge, autoResolveEscalations })] } };
+    // Issue #1125: an idempotent repeat submit is 200 OK with the LIVE run and a structured report
+    // of what took effect — read back from the row projection `/status` and finalize use.
+    const adoption = "adoption" in result ? result.adoption : undefined;
+    const processInstanceKey = "processKey" in result && typeof result.processKey === "string" ? result.processKey : null;
+    if (!adoption) {
+      return { status: 200, body: { outcome: "adopted", prKey: parsed.prKey, alreadyRunning: true, processInstanceKey, warnings: [] } };
+    }
+    const req: AdoptionRequest = {};
+    // The merge intent the caller asked for: `autoMerge` wins, else an explicit `convergeOnly` (either
+    // value) is its alias — so `convergeOnly:false` is reconciled too, not silently dropped.
+    if (autoMerge !== undefined) req.autoMerge = autoMerge;
+    else if (typeof body.convergeOnly === "boolean") req.autoMerge = !body.convergeOnly;
+    const adoptWarnings: string[] = [];
+    if (hasAutoMerge && typeof body.convergeOnly === "boolean") {
+      adoptWarnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
+    }
+    if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
+    if (typeof body.maxRounds === "number") req.maxRounds = maxRounds;
+    if (customInstructions != null) req.customInstructions = customInstructions;
+    if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
+    if (autoAccept.value !== undefined) req.autoAcceptAfterRounds = { from: autoAcceptBefore, to: autoAccept.value };
+    const slaRequested = Reflect.get(body, "agentSlaTimeout");
+    if (typeof slaRequested === "string" && slaRequested.trim() !== "") req.agentSlaTimeout = slaRequested;
+    return {
+      status: 200,
+      body: {
+        outcome: "adopted",
+        prKey: parsed.prKey,
+        alreadyRunning: true,
+        processInstanceKey,
+        effective: adoptedEffectiveSettings(adoption.after, await getRunAgentSla(app.data, parsed.prKey)),
+        reconciled: reconcileAdoption(req, adoption),
+        warnings: adoptWarnings,
+      },
+    };
   }
   const warnings: string[] = [];
   if (typeof body.maxRounds === "number" && body.maxRounds !== maxRounds) {
@@ -111,5 +148,5 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     warnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
   }
   warnings.push(...customInstructionsWarnings(body.customInstructions));
-  return { status: 202, body: { ...withProcessInstanceKey(result), warnings } };
+  return { status: 201, body: { ...withProcessInstanceKey(result), outcome: "started", warnings } };
 });
