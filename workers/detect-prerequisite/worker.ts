@@ -1,11 +1,11 @@
 // pr.detect-prerequisite — issue #1384. Runs on the implement cell's non-clean arm (before reconcile):
-// is this attempt blocked on an UNMERGED parent PR? If so, record the `feature_prerequisites` edge and
-// emit `prerequisitePr` so the cell parks on its prerequisite probe loop instead of escalating
+// is this attempt blocked on an UNMERGED parent PR? If so, emit `prerequisitePr` so the run parks on the
+// `prerequisite-wait` process (whose probe records the `feature_prerequisites` edge) instead of escalating
 // "wait or stack?". A PR inferred only from escalation TEXT must read back as a real PR on GitHub — a
 // mis-detected issue number falls through to the normal reconcile/escalation path. The structured
 // `blockedOnPr` channel is trusted (an unreadable PR is retried by the bounded probe loop).
 import type { AppJobHandler } from "@nanobpm/urban";
-import { detectPrerequisite, recordPrerequisite } from "../../app/featurePrerequisite.ts";
+import { detectPrerequisite } from "../../app/featurePrerequisite.ts";
 import { fetchPrState } from "../../app/github.ts";
 import { classifyGithubError } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
@@ -39,15 +39,7 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Out> {
         return { prerequisitePr: null };
       }
     }
-    const subjectKey = typeof v.subjectKey === "string" && v.subjectKey ? v.subjectKey : null;
-    if (subjectKey) {
-      recordPrerequisite(app.data, {
-        subjectKey,
-        dependsOnKey: found,
-        processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
-      });
-    }
-    app.log.info("detect-prerequisite: parking behind unmerged parent", { subjectKey, prerequisitePr: found, explicit });
+    app.log.info("detect-prerequisite: parking behind unmerged parent", { subjectKey: v.subjectKey, prerequisitePr: found, explicit });
     return { prerequisitePr: found };
   };
 }

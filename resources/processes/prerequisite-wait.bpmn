@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_nano_workforce_prerequisite_wait" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="prerequisite-wait" name="Parked: wait for parent PR" isExecutable="true">
+    <bpmn:startEvent id="Start" name="Parked">
+      <bpmn:outgoing>pw_toWait</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:subProcess id="prerequisite-loop" name="Poll the parent PR">
+      <bpmn:incoming>pw_toWait</bpmn:incoming>
+      <bpmn:outgoing>pw_toEnd</bpmn:outgoing>
+      <bpmn:startEvent id="pw_start">
+        <bpmn:outgoing>pw_toProbe</bpmn:outgoing>
+      </bpmn:startEvent>
+      <bpmn:serviceTask id="prerequisite-probe" name="Parent PR merged?">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="pr.prerequisite-probe" />
+        </bpmn:extensionElements>
+        <bpmn:incoming>pw_toProbe</bpmn:incoming>
+        <bpmn:incoming>pw_pollBack</bpmn:incoming>
+        <bpmn:outgoing>pw_probed</bpmn:outgoing>
+      </bpmn:serviceTask>
+      <bpmn:exclusiveGateway id="pw_gw" name="settled?" default="pw_open">
+        <bpmn:incoming>pw_probed</bpmn:incoming>
+        <bpmn:outgoing>pw_open</bpmn:outgoing>
+        <bpmn:outgoing>pw_settled</bpmn:outgoing>
+      </bpmn:exclusiveGateway>
+      <bpmn:intermediateCatchEvent id="pw_timer" name="Wait poll interval">
+        <bpmn:incoming>pw_open</bpmn:incoming>
+        <bpmn:outgoing>pw_pollBack</bpmn:outgoing>
+        <bpmn:timerEventDefinition id="pw_timer_ted">
+          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT10M</bpmn:timeDuration>
+        </bpmn:timerEventDefinition>
+      </bpmn:intermediateCatchEvent>
+      <bpmn:endEvent id="pw_end" name="Parent settled">
+        <bpmn:incoming>pw_settled</bpmn:incoming>
+      </bpmn:endEvent>
+      <bpmn:sequenceFlow id="pw_toProbe" sourceRef="pw_start" targetRef="prerequisite-probe" />
+      <bpmn:sequenceFlow id="pw_probed" sourceRef="prerequisite-probe" targetRef="pw_gw" />
+      <bpmn:sequenceFlow id="pw_open" name="still open" sourceRef="pw_gw" targetRef="pw_timer" />
+      <bpmn:sequenceFlow id="pw_settled" name="merged / closed" sourceRef="pw_gw" targetRef="pw_end">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisiteState != "open"</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:sequenceFlow id="pw_pollBack" sourceRef="pw_timer" targetRef="prerequisite-probe" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="be_prereq_bound" name="Parent still open after 7 days" attachedToRef="prerequisite-loop">
+      <bpmn:outgoing>pw_bound</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_prereq_bound">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">P7D</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="prerequisite-probe-last" name="Parent PR merged? (last attempt)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.prerequisite-probe" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="lastAttempt" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>pw_bound</bpmn:incoming>
+      <bpmn:outgoing>pw_lastToEnd</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="End" name="Parent settled / wait bound">
+      <bpmn:incoming>pw_toEnd</bpmn:incoming>
+      <bpmn:incoming>pw_lastToEnd</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="pw_toWait" sourceRef="Start" targetRef="prerequisite-loop" />
+    <bpmn:sequenceFlow id="pw_toEnd" sourceRef="prerequisite-loop" targetRef="End" />
+    <bpmn:sequenceFlow id="pw_bound" name="wait bound elapsed" sourceRef="be_prereq_bound" targetRef="prerequisite-probe-last" />
+    <bpmn:sequenceFlow id="pw_lastToEnd" sourceRef="prerequisite-probe-last" targetRef="End" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_prerequisite-wait">
+    <bpmndi:BPMNPlane id="BPMNPlane_prerequisite-wait" bpmnElement="prerequisite-wait">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="211" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="74" y="252" width="48" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_prerequisite-loop" bpmnElement="prerequisite-loop" isExpanded="true">
+        <dc:Bounds x="216" y="80" width="602" height="298" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_prerequisite-probe-last" bpmnElement="prerequisite-probe-last">
+        <dc:Bounds x="918" y="376" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
+        <dc:Bounds x="1118" y="211" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1099" y="164" width="74" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_prereq_bound" bpmnElement="be_prereq_bound">
+        <dc:Bounds x="499" y="360" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="474" y="421" width="87" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_toWait" bpmnElement="pw_toWait">
+        <di:waypoint x="116" y="229" />
+        <di:waypoint x="216" y="229" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_toEnd" bpmnElement="pw_toEnd">
+        <di:waypoint x="818" y="229" />
+        <di:waypoint x="1118" y="229" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_lastToEnd" bpmnElement="pw_lastToEnd">
+        <di:waypoint x="1018" y="416" />
+        <di:waypoint x="1136" y="416" />
+        <di:waypoint x="1136" y="247" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_bound" bpmnElement="pw_bound">
+        <di:waypoint x="517" y="396" />
+        <di:waypoint x="517" y="416" />
+        <di:waypoint x="918" y="416" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="681" y="383" width="74" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="BPMNShape_pw_start" bpmnElement="pw_start">
+        <dc:Bounds x="256" y="142" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_prerequisite-probe" bpmnElement="prerequisite-probe">
+        <dc:Bounds x="392" y="120" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pw_gw" bpmnElement="pw_gw" isMarkerVisible="true">
+        <dc:Bounds x="592" y="135" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="587" y="116" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pw_timer" bpmnElement="pw_timer">
+        <dc:Bounds x="742" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="726" y="269" width="68" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pw_end" bpmnElement="pw_end">
+        <dc:Bounds x="742" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="734" y="183" width="53" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_toProbe" bpmnElement="pw_toProbe">
+        <di:waypoint x="292" y="160" />
+        <di:waypoint x="392" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_probed" bpmnElement="pw_probed">
+        <di:waypoint x="492" y="160" />
+        <di:waypoint x="592" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_settled" bpmnElement="pw_settled">
+        <di:waypoint x="642" y="160" />
+        <di:waypoint x="742" y="160" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="662" y="127" width="60" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_open" bpmnElement="pw_open">
+        <di:waypoint x="617" y="185" />
+        <di:waypoint x="617" y="320" />
+        <di:waypoint x="742" y="320" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="622" y="246" width="71" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pw_pollBack" bpmnElement="pw_pollBack">
+        <di:waypoint x="760" y="338" />
+        <di:waypoint x="760" y="358" />
+        <di:waypoint x="442" y="358" />
+        <di:waypoint x="442" y="200" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

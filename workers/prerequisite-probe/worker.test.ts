@@ -1,4 +1,4 @@
-// Issue #1384: the detect/probe workers record, settle and project the parked-prerequisite edge.
+// Issue #1384: the probe worker records, settles and projects the parked-prerequisite edge.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -34,19 +34,21 @@ function instanceState(data: DataLayer, pi: string, state: string): void {
   );
 }
 
-test("detect records the parked edge, /status projects it, and a merged parent settles it with a resume nudge", async () => {
+test("the wait's probe records the parked edge (keyed on the wait instance), /status projects it, and a merged parent settles it", async () => {
   await withApp(async (data) => {
     const app = { data, log } as never;
     instanceState(data, "PI-1", "ACTIVE");
     const detect = makeDetect(async () => ({ merged: false, state: "open" }));
-    const out = await detect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: "o/r#100" }), app);
+    const out = await detect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: "o/r#100" }, "PI-cell"), app);
     assertEquals(out, { prerequisitePr: "o/r#7" });
-    assertEquals(readParkedPrerequisites(data).map((p) => [p.subjectKey, p.waitsOnPr, p.processInstanceKey]), [["o/r#100", "o/r#7", "PI-1"]]);
+    assertEquals(readParkedPrerequisites(data).length, 0, "detect only routes; the wait instance owns the edge");
 
     let state = { merged: false, state: "open" };
     const probe = makeProbe(async () => state);
     assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open" });
-    assertEquals(readParkedPrerequisites(data).length, 1, "still parked while open");
+    assertEquals(readParkedPrerequisites(data).map((p) => [p.subjectKey, p.waitsOnPr, p.processInstanceKey]), [["o/r#100", "o/r#7", "PI-1"]]);
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open" });
+    assertEquals(readParkedPrerequisites(data).length, 1, "re-probing is idempotent");
     state = { merged: true, state: "closed" };
     const merged = await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app);
     assertEquals(merged.prerequisiteState, "merged");
@@ -81,10 +83,10 @@ test("two cells of one plan waiting on the same parent keep separate edges; sett
     const app = { data, log } as never;
     instanceState(data, "PI-A", "ACTIVE");
     instanceState(data, "PI-B", "ACTIVE");
-    const detect = makeDetect(async () => ({ merged: false, state: "open" }));
-    const v = { status: "waiting", blockedOnPr: "o/r#7", subjectKey: "plan-1" };
-    await detect(job(v, "PI-A"), app);
-    await detect(job(v, "PI-B"), app);
+    const open = makeProbe(async () => ({ merged: false, state: "open" }));
+    const v = { prerequisitePr: "o/r#7", subjectKey: "plan-1" };
+    await open(job(v, "PI-A"), app);
+    await open(job(v, "PI-B"), app);
     assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey).sort(), ["PI-A", "PI-B"]);
     await makeProbe(async () => ({ merged: true, state: "closed" }))(job({ prerequisitePr: "o/r#7", subjectKey: "plan-1" }, "PI-A"), app);
     assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-B"], "PI-B is still parked");
@@ -94,8 +96,8 @@ test("two cells of one plan waiting on the same parent keep separate edges; sett
 test("a parked edge whose owning run was cancelled (terminated or pruned) leaves /status", async () => {
   await withApp(async (data) => {
     const app = { data, log } as never;
-    const detect = makeDetect(async () => ({ merged: false, state: "open" }));
-    for (const pi of ["PI-live", "PI-term", "PI-gone"]) await detect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: pi }, pi), app);
+    const open = makeProbe(async () => ({ merged: false, state: "open" }));
+    for (const pi of ["PI-live", "PI-term", "PI-gone"]) await open(job({ prerequisitePr: "o/r#7", subjectKey: pi }, pi), app);
     instanceState(data, "PI-live", "ACTIVE");
     instanceState(data, "PI-term", "TERMINATED");
     assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-live"]);

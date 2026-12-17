@@ -18,7 +18,7 @@ const settle = () => new Promise((r) => setTimeout(r, 300));
 async function boot(parentStates: string[]) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
-  await engine.deployResources([model("implement-cell"), model("human-escalation")]);
+  await engine.deployResources([model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
   const agentRuns: Record<string, unknown>[] = [];
   const probes: string[] = [];
   await engine.registerWorker("senior:feature", (job) => {
@@ -77,7 +77,7 @@ test("the parent closing unmerged escalates exactly once", async () => {
 test("an ordinary escalation without a prerequisite PR still reaches a human", async () => {
   const engine = await createWasmEngineClient();
   engines.push(engine);
-  await engine.deployResources([model("implement-cell"), model("human-escalation")]);
+  await engine.deployResources([model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
   await engine.registerWorker("senior:feature", () => ({ status: "escalated", question: "Which API?" }));
   for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
   await engine.registerWorker("pr.detect-prerequisite", () => ({ prerequisitePr: null }));
@@ -96,4 +96,92 @@ test("an ordinary escalation without a prerequisite PR still reaches a human", a
   await settle();
   assertEquals((await escalations(engine)).length, 1);
   assert(!probed, "no park without a prerequisite PR");
+});
+
+// Human decision on PR #1392: a 7-day wait must never hold the repo lock. feature.bpmn passes
+// `parkInCaller`, so the cell hands the park back; the feature run RELEASES its lock, parks on the
+// canonical `prerequisite-wait` process, and re-acquires the lock only once the parent has settled.
+async function bootFeature(parentStates: string[]) {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([model("feature"), model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
+  const lockLog: string[] = [];
+  let held = false;
+  const agentRuns: { vars: Record<string, unknown>; lockHeld: boolean }[] = [];
+  const probes: { state: string; lockHeld: boolean }[] = [];
+  await engine.registerWorker("lock.acquire", () => {
+    held = true;
+    lockLog.push("acquire");
+    return { lockGranted: true };
+  });
+  await engine.registerWorker("lock.release", () => {
+    held = false;
+    lockLog.push("release");
+    return {};
+  });
+  await engine.registerWorker("senior:feature", (job) => {
+    agentRuns.push({ vars: vars(job), lockHeld: held });
+    if (agentRuns.length === 1) return { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" };
+    return { status: "opened", pr: "o/r#9" };
+  });
+  for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.ensure-base-branch", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
+  await engine.registerWorker("pr.delivery-precheck", () => ({ deliveryVerdict: "none" }));
+  await engine.registerWorker("pr.record-feature", (job) => ({ featureStatus: vars(job).status === "opened" ? "opened" : "blocked", prKey: null }));
+  await engine.registerWorker("pr.detect-prerequisite", (job) => ({ prerequisitePr: vars(job).blockedOnPr ?? null }));
+  await engine.registerWorker("pr.prerequisite-probe", () => {
+    const s = parentStates[Math.min(probes.length, parentStates.length - 1)];
+    probes.push({ state: s, lockHeld: held });
+    if (s === "merged") return { prerequisiteState: s, retryNudge: "\n\nparent merged" };
+    if (s === "closed") return { prerequisiteState: s, status: "escalated", question: "Parent o/r#7 closed unmerged." };
+    return { prerequisiteState: s };
+  });
+  await engine.registerWorker("pr.reconcile-implement", () => ({ reconciled: false, retry: false }));
+  await engine.registerWorker("pr.record-feature-escalation", (job) => ({ question: vars(job).question }));
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "o/r#100",
+      repo: "o/r",
+      task: { id: "t1", prompt: "Build it." },
+      baseBranch: "main",
+      readinessProbes: null,
+      converge: false,
+      agentSlaTimeout: "PT1H",
+      escalationSlaTimeout: "PT1H",
+      status: null,
+      answer: null,
+      question: null,
+    },
+  });
+  await settle();
+  return { engine, agentRuns, probes, lockLog, isHeld: () => held };
+}
+
+test("a feature run parked behind its parent PR holds NO repo lock while it waits, and re-acquires it to resume", async () => {
+  const { engine, agentRuns, probes, lockLog, isHeld } = await bootFeature(["open", "open", "merged"]);
+  assertEquals(agentRuns.length, 1);
+  assert(agentRuns[0].lockHeld, "the first attempt ran under the lock");
+  assertEquals(lockLog, ["acquire", "release"], "parking released the lock");
+  assert(!isHeld(), "a parked run holds no repo lock");
+  assertEquals(probes, [{ state: "open", lockHeld: false }]);
+  await engine.advanceTime(11 * 60_000);
+  await settle();
+  assert(!isHeld(), "still no lock while the parent stays open");
+  await engine.advanceTime(11 * 60_000);
+  await settle();
+  assertEquals(probes.map((p) => p.lockHeld), [false, false, false], "every probe ran with the lock released");
+  assertEquals(agentRuns.length, 2, "the parent merging resumed the run");
+  assert(agentRuns[1].lockHeld, "the resumed attempt re-acquired the lock first");
+  assert(String(agentRuns[1].vars.appendPrompt).includes("parent merged"), "the re-run is told the parent merged");
+  assertEquals(lockLog, ["acquire", "release", "acquire", "release"]);
+  assertEquals((await escalations(engine)).length, 0);
+});
+
+test("a feature run whose parent closes unmerged escalates once — after re-acquiring the lock, never while parked", async () => {
+  const { engine, agentRuns, lockLog } = await bootFeature(["closed"]);
+  const open = await escalations(engine);
+  assertEquals(open.length, 1, "one escalation for the closed parent");
+  assertEquals(agentRuns.length, 1, "the agent is not re-run before the human answers");
+  assertEquals(lockLog, ["acquire", "release", "acquire"]);
 });
