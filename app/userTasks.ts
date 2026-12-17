@@ -26,6 +26,7 @@ import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import { RELEASE_APPROVAL_ELEMENT } from "./releaseGate.ts";
 import type { UserTaskSubjectType } from "./subjectTypes.ts";
 import { TRIAGE_REVIEW_ELEMENT } from "./triage.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
@@ -279,6 +280,8 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "Issue label review",
   // One review per merged PR that deferred follow-up issues (issue #1259): Dispatch / Hold / Close each.
   [FOLLOWUP_REVIEW_ELEMENT]: "Follow-up review",
+  // Human release approval over open deferred-from-review follow-ups (issue #1359).
+  [RELEASE_APPROVAL_ELEMENT]: "Release approval",
 };
 
 /** The Tasks-inbox label for an open user-task `elementId`, or `undefined` when the element is not a

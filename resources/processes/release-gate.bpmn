@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_release_gate" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="release-gate" name="Release gate — open deferred-from-review follow-ups (issue #1359)" isExecutable="true">
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="ReleaseGateStartIn" name="Release gate — start input">
+          <nano:extend name="gateKey" type="string" />
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="releaseMode" type="string" />
+        </nano:shape>
+        <nano:shape id="ReleaseCollectIn" name="Release gate collect — input">
+          <nano:extend name="gateKey" type="string" />
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="releaseMode" type="string" />
+        </nano:shape>
+        <nano:shape id="ReleaseRecordIn" name="Release gate record — input">
+          <nano:extend name="gateKey" type="string" />
+          <nano:extend name="releaseDecision" type="string" optional="true" />
+          <nano:extend name="releaseTriage" type="string" optional="true" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Release requested">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReleaseGateStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>rg_toCollect</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="collect" name="List deferred follow-ups merged since the last release">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="release.deferred-collect" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReleaseCollectIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>rg_toCollect</bpmn:incoming>
+      <bpmn:outgoing>rg_toGate</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw_needs_approval" name="Approval needed?" default="rg_clear">
+      <bpmn:incoming>rg_toGate</bpmn:incoming>
+      <bpmn:outgoing>rg_clear</bpmn:outgoing>
+      <bpmn:outgoing>rg_toApproval</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:userTask id="release-approval" name="Release approval: triage deferred follow-ups">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="release-approval" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:ioMapping>
+          <zeebe:output source="=if (is defined(releaseDecision)) then releaseDecision else null" target="releaseDecision" />
+          <zeebe:output source="=if (is defined(releaseTriage)) then releaseTriage else null" target="releaseTriage" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>rg_toApproval</bpmn:incoming>
+      <bpmn:outgoing>rg_toRecord</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:serviceTask id="record" name="Record release decision">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="release.deferred-record" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReleaseRecordIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>rg_toRecord</bpmn:incoming>
+      <bpmn:outgoing>rg_toDecided</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="cleared" name="Release gate clear (or listed as Known limitations)">
+      <bpmn:incoming>rg_clear</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="decided" name="Release approved or blocked">
+      <bpmn:incoming>rg_toDecided</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="rg_toCollect" sourceRef="Start" targetRef="collect" />
+    <bpmn:sequenceFlow id="rg_toGate" sourceRef="collect" targetRef="gw_needs_approval" />
+    <bpmn:sequenceFlow id="rg_clear" sourceRef="gw_needs_approval" targetRef="cleared" />
+    <bpmn:sequenceFlow id="rg_toApproval" sourceRef="gw_needs_approval" targetRef="release-approval">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=deferredCount &gt; 0 and releaseMode = "approval"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="rg_toRecord" sourceRef="release-approval" targetRef="record" />
+    <bpmn:sequenceFlow id="rg_toDecided" sourceRef="record" targetRef="decided" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_release-gate">
+    <bpmndi:BPMNPlane id="BPMNPlane_release-gate" bpmnElement="release-gate">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="65" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_collect" bpmnElement="collect">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw_needs_approval" bpmnElement="gw_needs_approval" isMarkerVisible="true">
+        <dc:Bounds x="416" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="410" y="62" width="62" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_release-approval" bpmnElement="release-approval">
+        <dc:Bounds x="566" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record" bpmnElement="record">
+        <dc:Bounds x="766" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_cleared" bpmnElement="cleared">
+        <dc:Bounds x="598" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="573" y="143" width="87" height="84" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_decided" bpmnElement="decided">
+        <dc:Bounds x="966" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="945" y="303" width="78" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_rg_toCollect" bpmnElement="rg_toCollect">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rg_toGate" bpmnElement="rg_toGate">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rg_clear" bpmnElement="rg_clear">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="598" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rg_toApproval" bpmnElement="rg_toApproval">
+        <di:waypoint x="441" y="145" />
+        <di:waypoint x="441" y="280" />
+        <di:waypoint x="566" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rg_toRecord" bpmnElement="rg_toRecord">
+        <di:waypoint x="666" y="280" />
+        <di:waypoint x="766" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rg_toDecided" bpmnElement="rg_toDecided">
+        <di:waypoint x="866" y="280" />
+        <di:waypoint x="966" y="280" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

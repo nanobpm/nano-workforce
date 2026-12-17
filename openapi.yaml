@@ -667,7 +667,7 @@ components:
           description: The PR key when this escalation belongs to a PR (review/merge loop); null for feature / plan / delivery / agent subjects.
         subjectType:
           type: string
-          description: The domain subject kind — feature | plan | pr | delivery | agent | friction | triage.
+          description: The domain subject kind — feature | plan | pr | delivery | agent | friction | triage | release.
         subjectKey:
           type: string
           description: The subject aggregate key (feature_key / plan_key / pr_key).
@@ -932,6 +932,20 @@ components:
         answer:
           type: string
           description: "Notes for the operator"
+    EscalationAnswerReleaseApproval:
+      title: release-approval
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `release-approval` (see Escalation.formKey / expectedFields)."
+      required: [releaseTriage, releaseDecision]
+      properties:
+        releaseTriage:
+          type: string
+          description: "Triage (one line per follow-up)"
+        releaseDecision:
+          type: string
+          enum: [approve, block]
+          description: "Decision"
     EscalationAnswerTriageReview:
       title: triage-review
       type: object
@@ -4532,6 +4546,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
             - $ref: "#/components/schemas/EscalationAnswerReadinessEscalation"
+            - $ref: "#/components/schemas/EscalationAnswerReleaseApproval"
             - $ref: "#/components/schemas/EscalationAnswerTriageReview"
             - $ref: "#/components/schemas/EscalationAnswerTrialMergeDecision"
         operator:
@@ -6653,7 +6668,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [epic, feature, plan, pr, delivery, agent, friction, triage]
+              enum: [epic, feature, plan, pr, delivery, agent, friction, triage, release]
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
@@ -10216,6 +10231,56 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /actions/start/release-gate:
+    post:
+      operationId: startReleaseGate
+      x-cli:
+        command: [release, gate]
+        positional: [repo]
+      summary: Start the release gate over open deferred-from-review follow-ups (issue 1359).
+      description: >-
+        Starts `release-gate` for a repo before releasing it: lists the open `deferred-from-review`
+        follow-up issues whose source PR merged since the last release. In `approval` mode (the
+        default, per repo via NANO_RELEASE_GATE_MODES) a release-approval human task lists them for
+        triage (fixed / waived with a reason / carried forward) and approve-or-block; in `notes` mode the
+        run records a "Known limitations" section for the release notes instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [repo]
+              properties:
+                repo:
+                  type: string
+                  description: "owner/repo"
+                mode:
+                  type: string
+                  enum: [approval, notes]
+                  description: "Override the repo's configured mode for this run."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The release gate was started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gateKey, processInstanceKey, mode]
+                properties:
+                  gateKey: { type: string }
+                  processInstanceKey: { type: string }
+                  mode: { type: string }
+        "400":
+          description: Invalid repo or mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /actions/start/triage:
     post:
       operationId: startTriage
@@ -10989,6 +11054,19 @@ paths:
                             - abandon
                         answer:
                           type: string
+                    - title: release-approval
+                      type: object
+                      required:
+                        - releaseTriage
+                        - releaseDecision
+                      properties:
+                        releaseTriage:
+                          type: string
+                        releaseDecision:
+                          type: string
+                          enum:
+                            - approve
+                            - block
                     - title: triage-review
                       type: object
                       required:

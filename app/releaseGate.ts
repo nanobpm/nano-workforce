@@ -1,0 +1,154 @@
+// Release gate over open `deferred-from-review` follow-ups (issue #1359).
+//
+// Before a release of a repo, `startReleaseGate` starts resources/processes/release-gate.bpmn:
+//   1. `release.deferred-collect` lists the repo's open deferred follow-ups, refreshes the Deferred
+//      read model, and keeps those whose source PR merged since the last release (app/deferredFollowUp.ts).
+//   2. None, or mode `notes` → the gate clears; in `notes` mode the run carries a "Known limitations"
+//      section for the release notes.
+//   3. Mode `approval` (the default) with items → a `release-approval` human task lists them; the
+//      operator triages each (fixed / waived with a reason / carried forward) and approves or blocks.
+//   4. `release.deferred-record` records the outcome on the `release_gates` row.
+import { randomUUID } from "node:crypto";
+import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import {
+  defaultDeferredGithub,
+  knownLimitationsSection,
+  parseDeferredSource,
+  type ReleaseGateGithub,
+  type ReleaseGateMode,
+  releaseGateItems,
+  releaseGateListing,
+  releaseGateMode,
+  syncDeferredFollowUps,
+} from "./deferredFollowUp.ts";
+
+export const RELEASE_GATE_PROCESS_ID = "release-gate";
+export const RELEASE_APPROVAL_ELEMENT = "release-approval";
+
+export interface ReleaseGateRow {
+  gate_key: string;
+  repo: string;
+  mode: string;
+  last_release_tag: string | null;
+  status: string;
+  process_key: string | null;
+  item_count: number | null;
+  listing: string | null;
+  known_limitations: string | null;
+  decision: string | null;
+  triage: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export const releaseGates = (data: DataLayer) => data.table<ReleaseGateRow>("release_gates", "gate_key");
+
+export class ReleaseGateInputError extends Error {}
+
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** Start one release-gate run for `repo`. `mode` overrides the per-repo `NANO_RELEASE_GATE_MODES`. */
+export async function startReleaseGate(
+  deps: { data: DataLayer; engine: EngineClient },
+  repoRaw: string,
+  opts: { mode?: string } = {},
+): Promise<{ gateKey: string; processInstanceKey: string; mode: ReleaseGateMode }> {
+  const repo = repoRaw.trim();
+  if (!REPO_RE.test(repo)) throw new ReleaseGateInputError("repo must be owner/repo");
+  if (opts.mode !== undefined && opts.mode !== "approval" && opts.mode !== "notes") {
+    throw new ReleaseGateInputError("mode must be approval or notes");
+  }
+  const mode: ReleaseGateMode = opts.mode === "approval" || opts.mode === "notes" ? opts.mode : releaseGateMode(repo);
+  const gateKey = `${repo}@${randomUUID()}`;
+  const at = new Date().toISOString();
+  await releaseGates(deps.data).insert({
+    gate_key: gateKey,
+    repo,
+    mode,
+    last_release_tag: null,
+    status: "collecting",
+    process_key: null,
+    item_count: null,
+    listing: null,
+    known_limitations: null,
+    decision: null,
+    triage: null,
+    created_at: at,
+    updated_at: at,
+  });
+  let processInstanceKey: string;
+  try {
+    const created = await deps.engine.createInstance({ processDefinitionId: RELEASE_GATE_PROCESS_ID, variables: { gateKey, repo, releaseMode: mode } });
+    processInstanceKey = String(created.processInstanceKey);
+  } catch (err) {
+    await releaseGates(deps.data).update(gateKey, { status: "failed", updated_at: new Date().toISOString() });
+    throw err;
+  }
+  await releaseGates(deps.data).update(gateKey, { process_key: processInstanceKey, updated_at: new Date().toISOString() });
+  return { gateKey, processInstanceKey, mode };
+}
+
+/** The collect step: list, refresh the read model, compute the gate items. */
+export async function collectReleaseGate(
+  deps: { data: DataLayer; github: ReleaseGateGithub },
+  gate: { gateKey: string; repo: string; mode: ReleaseGateMode },
+): Promise<{ deferredCount: number; deferredListing: string; knownLimitations: string; lastReleaseTag: string | null }> {
+  const open = await deps.github.listOpenDeferred(gate.repo);
+  syncDeferredFollowUps(deps.data.source().db, gate.repo, open);
+  const release = await deps.github.latestRelease(gate.repo);
+  const merged = new Map<string, string | null>();
+  for (const issue of open) {
+    const src = parseDeferredSource(issue.body);
+    if (!src) continue;
+    const key = `${src.repo}#${src.number}`;
+    if (!merged.has(key)) merged.set(key, await deps.github.prMergedAt(src.repo, src.number));
+  }
+  const items = releaseGateItems(open, (s) => merged.get(`${s.repo}#${s.number}`) ?? null, release?.publishedAt ?? null);
+  const deferredListing = releaseGateListing(items);
+  const knownLimitations = knownLimitationsSection(items);
+  const status = items.length === 0 ? "clear" : gate.mode === "notes" ? "noted" : "awaiting_approval";
+  await releaseGates(deps.data).update(gate.gateKey, {
+    status,
+    last_release_tag: release?.tag ?? null,
+    item_count: items.length,
+    listing: deferredListing,
+    known_limitations: knownLimitations,
+    updated_at: new Date().toISOString(),
+  });
+  return { deferredCount: items.length, deferredListing, knownLimitations, lastReleaseTag: release?.tag ?? null };
+}
+
+let githubFactory: (token: string) => ReleaseGateGithub = defaultDeferredGithub;
+
+/** Swap the GitHub transport (tests). Returns a restore function. */
+export function setReleaseGateGithubFactory(f: (token: string) => ReleaseGateGithub): () => void {
+  const prev = githubFactory;
+  githubFactory = f;
+  return () => {
+    githubFactory = prev;
+  };
+}
+
+export function currentReleaseGateGithub(): ReleaseGateGithub {
+  return githubFactory(process.env.GITHUB_TOKEN ?? "");
+}
+
+/** Pure: the release-approval task's Decision context. */
+export function releaseApprovalQuestion(row: Pick<ReleaseGateRow, "repo" | "last_release_tag" | "item_count" | "listing">): string {
+  const since = row.last_release_tag ? `since ${row.last_release_tag}` : "(no previous release)";
+  return (
+    `Release of ${row.repo}: ${row.item_count ?? 0} open deferred-from-review follow-up(s) whose source PR merged ${since}. ` +
+    `Triage each as fixed, waived (with a reason) or carried forward, then approve or block the release.\n\n${row.listing ?? ""}`
+  );
+}
+
+/** The record step: stamp the human decision (or the automatic outcome) on the gate row. */
+export async function recordReleaseGateDecision(
+  data: DataLayer,
+  gate: { gateKey: string; decision: string | null; triage: string | null },
+): Promise<string> {
+  const decision = gate.decision === "block" ? "block" : "approve";
+  const status = decision === "block" ? "blocked" : "approved";
+  await releaseGates(data).update(gate.gateKey, { status, decision, triage: gate.triage, updated_at: new Date().toISOString() });
+  return status;
+}

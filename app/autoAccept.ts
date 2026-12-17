@@ -16,7 +16,9 @@
 //   • a finding the run's issue explicitly scopes in (a `nano-scope-in: <term>` line on the issue).
 //
 // OFF by default: no policy row and no repo descriptor key ⇒ the #1037 human assessment is unchanged.
+
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub, deferredFollowUpBody, recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { startFeature } from "./feature.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
@@ -206,13 +208,16 @@ export function followUpIssue(args: { prKey: string; prUrl: string; head: string
     .join("\n");
   return {
     title: `${FOLLOW_UP_TITLE_PREFIX}${args.prKey} (${sha7})`,
-    body:
-      `${followUpMarker(args.prKey, args.head)}\n` +
-      `Residual review findings auto-accepted on ${args.prUrl} after ${args.round} assessment round(s) ` +
-      `(opt-in \`autoAcceptAfterRounds\`, issue https://github.com/nanobpm/nano-workforce/issues/1133).\n\n` +
-      `Head sha: \`${args.head}\`\n\n` +
-      `## Findings (verbatim, head-current review)\n\n${quoted}\n\n` +
-      `This follow-up is dispatched only after ${args.prKey} has merged, so the fix works on code that is on the base branch.\n`,
+    body: deferredFollowUpBody({
+      prUrl: args.prUrl,
+      head: args.head,
+      summary: `Residual review findings on ${args.prKey} (head \`${args.head}\`) — quoted verbatim below.`,
+      reason:
+        `Auto-accepted after ${args.round} assessment round(s) by the closer-look round cap ` +
+        `(opt-in \`autoAcceptAfterRounds\`, issue https://github.com/nanobpm/nano-workforce/issues/1133). ` +
+        `This follow-up is dispatched only after ${args.prKey} has merged, so the fix works on code that is on the base branch.`,
+      extra: `${followUpMarker(args.prKey, args.head)}\n\n## Findings (verbatim, head-current review)\n\n${quoted}`,
+    }),
   };
 }
 
@@ -487,8 +492,13 @@ export function markerScanSince(createdAt: string | null | undefined): string {
 
 export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
   const gh = frictionGithub(token);
+  const deferred = defaultDeferredGithub(token);
   return {
-    createIssue: (repo, issue) => gh.createIssue(repo, { ...issue, labels: [] }),
+    // Every deferred follow-up carries the `deferred-from-review` label, created on demand (#1359).
+    createIssue: async (repo, issue) => {
+      await deferred.ensureLabel(repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
+      return gh.createIssue(repo, { ...issue, labels: [DEFERRED_LABEL] });
+    },
     comment: async (repo, number, body) => {
       await gh.comment(repo, number, body);
     },
@@ -625,6 +635,14 @@ async function applyAutoAcceptExclusive(
         ctx.prKey,
         ctx.head,
       ]);
+    recordDeferredFollowUp(data.source().db, {
+      repo: ctx.repo,
+      number: made.number,
+      url: followUpUrl,
+      title: issue.title,
+      sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+      sourceSha7: ctx.head.slice(0, 7),
+    });
     row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
     if (found !== null && row !== null && Number(row.comment_posted) !== 1) await github.updateIssueBody(ctx.repo, found.number, issue.body);
   } else if (row !== null && Number(row.comment_posted) !== 1) {
