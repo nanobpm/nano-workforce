@@ -237,7 +237,7 @@ export const ENGINE_TERMINAL_STATES: ReadonlySet<string> = new Set(["COMPLETED",
  *  a single process instance key and reports whether the engine still considers it ACTIVE. This is the
  *  authoritative engine-truth check the vanished-instance pass consults before orphaning: an ACTIVE
  *  engine instance must NEVER be orphaned regardless of the app-side projection (issue #736), so a
- *  merlin-style deployment whose `_urban_instance_state` lags no longer false-orphans live work.
+ *  production-style deployment whose `_urban_instance_state` lags no longer false-orphans live work.
  *  Never throws — every transport/parse failure, and every `state` this app cannot interpret (missing,
  *  or outside {@link ENGINE_TERMINAL_STATES}), degrades to `null` ("unknown"), which the caller treats
  *  as "spare" (we never orphan what we could not confirm dead). */
@@ -735,7 +735,7 @@ export async function runEngineReconcile(
     runId: `${epoch.runId}-vanished`,
     // Cross-check ENGINE TRUTH before orphaning any vanished-instance candidate (issue #736): an
     // instance the engine still reports ACTIVE is spared even when its `_urban_instance_state`
-    // projection is absent (the merlin false-orphan: the projection lags, the instance is live). A
+    // projection is absent (the production false-orphan: the projection lags, the instance is live). A
     // caller-supplied `engineActive` wins (tests inject a deterministic one); otherwise build one from
     // the same engine address/auth the epoch probe used.
     engineActive: opts.engineActive ?? makeEngineActiveProbe(engineRest, { fetchImpl: opts.fetchImpl }),

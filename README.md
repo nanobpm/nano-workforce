@@ -724,7 +724,7 @@ becomes impossible:
 ```bash
 copilot mcp add --transport http workforce-local http://localhost:3000/app/mcp
 # guarded instance: add the app secret as a header (never in chat)
-copilot mcp add --transport http workforce-merlin http://merlin.local:3000/app/mcp \
+copilot mcp add --transport http workforce-lan http://engine.example.com:3000/app/mcp \
   --header "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"
 ```
 

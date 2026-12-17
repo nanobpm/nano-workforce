@@ -760,7 +760,7 @@ export function makeHandler(deps: {
       }
       auditMethod = "queue-comment";
     } else if (classifyMergeLanding(protocol ?? DEFAULT_MERGE_PROTOCOL) === "decision-required") {
-      // The repo requires a human to click Merge (`land.method=ui`); Merlin can't. This is the
+      // The repo requires a human to click Merge (`land.method=ui`); the app can't. This is the
       // only decision-required land method — escalate rather than pretend.
       outcome = "blocked";
       detail = "repo merge protocol requires a manual UI merge (land.method=ui)";

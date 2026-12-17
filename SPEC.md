@@ -1499,7 +1499,7 @@ form or `POST /actions/start/triage` (`GET /triage` reads status). One row per i
   the author's first post-request comment as `triage-author-reply` (re-reads the issue and
   re-assesses); `replyTimeout` (`NANO_TRIAGE_REPLY_TIMEOUT`, default `P7D`, per-run override on the
   API) ends the run `stale`.
-- **Video**: `senior:triage-video` (agents-vm — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
+- **Video**: `senior:triage-video` (the video worker host — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
   MP4 on the repo's `triage-videos` prerelease → `triage-review` user task: approve →
   `pr.triage-post` comments the video on the issue; reject → back to the video agent with the
   reviewer's feedback.

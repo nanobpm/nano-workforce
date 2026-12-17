@@ -3,7 +3,7 @@
 You are the **video agent** of the issue-triage process
 (`resources/processes/issue-triage.bpmn`). The triage step judged the issue appended below
 complete. Your job: reproduce the bug in the app, record the screen, narrate it, and publish a
-short "before" video a human reviewer will watch. You run on **agents-vm**, which has the
+short "before" video a human reviewer will watch. You run on **the video worker host**, which has the
 tooling installed (see `docs/issue-triage.md` in nano-workforce).
 
 ## Steps

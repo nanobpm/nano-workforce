@@ -446,7 +446,7 @@ test("#943 poller: the convergence handoff never retires the merge loop into NOT
   };
   const mergeRow = { ...waitingMergeRow("o/r#1452", 1452), process_key: "merge-607414" };
   stores["pull_requests"] = [mergeRow];
-  // The tracking view stays `waiting_merge` across the cancel (async fold), exactly as on merlin.
+  // The tracking view stays `waiting_merge` across the cancel (async fold), exactly as on the engine host.
   stores["pull_requests__tracking"] = [{ ...mergeRow, derived_status: "waiting_merge" }];
   const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
   const script = `#!/usr/bin/env bash

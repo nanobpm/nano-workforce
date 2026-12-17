@@ -344,6 +344,10 @@ Be honest and concrete (a misleading doc you followed, a missing instruction you
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
 
+## Keep internal infrastructure out of public artefacts
+
+**No internal infrastructure in public artefacts.** Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs of private instances, or account names. Describe them by role ("the engine host", "a worker host", "a reverse proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ## Attribute every GitHub comment you post
 
 You post under the operator's own GitHub account, so the app cannot tell your comments from

@@ -12,7 +12,7 @@
 //   After a request, the process races the author's reply (message `triage-author-reply`, correlated
 //   by `pollTriageReplies` here, driven from the poller) against a `replyTimeout` timer on an
 //   event-based gateway. A reply re-reads the issue and re-assesses; the timer ends the run `stale`.
-//   Video: senior:triage-video (agents-vm: Playwright + Kokoro TTS + ffmpeg) records a narrated
+//   Video: senior:triage-video (the video worker host: Playwright + Kokoro TTS + ffmpeg) records a narrated
 //   "before" video → pr.triage-video → the `triage-review` user task → approve: pr.triage-post posts
 //   the video to the issue; reject: back to the video agent with the reviewer's feedback.
 //   Each agent/decision step has an SLA boundary that ends the run `failed`.

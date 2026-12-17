@@ -165,7 +165,7 @@ test("claimRunForLaunch: winning a re-run claim ATOMICALLY invalidates the prior
 
 // ── #852: a launch claim stranded by a crash mid-launch must not wedge the run forever ──────────────
 // The dispatch claims the row `running` (process_key null) BEFORE deploy; if the process dies mid-launch
-// (merlin: a 54-node graph spent ~105 s in layout, the app went down) `markClaimFailed` never runs, and
+// (the engine host: a 54-node graph spent ~105 s in layout, the app went down) `markClaimFailed` never runs, and
 // the phantom row short-circuited every re-dispatch onto a run that does not exist.
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 

@@ -446,7 +446,7 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     const effBase = trimOrNull(declared.baseBranch) ?? runBase;
     // The deterministic per-node isolation branch (issue #776): the harness cuts `feat/<node.id>` itself
     // so a cell can never leave its agent committing on the checked-out base branch (a non-ff push that
-    // strands the run — merlin job 20974). The node id rides the marker so it survives into this
+    // strands the run — job 20974). The node id rides the marker so it survives into this
     // per-block rewrite; delivery-graph agent cells are single-instance, so the static per-node branch
     // never collides across siblings. Omitted when the marker predates the id (a blank id degrades to the
     // pre-#776 agent-cuts-its-own-branch behaviour rather than an ill-formed `feat/`).

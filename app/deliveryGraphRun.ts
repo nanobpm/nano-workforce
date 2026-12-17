@@ -158,7 +158,7 @@ export const deliveryGraphRunBranchScopes = (data: DataLayer) =>
 
 /** How long a launch claim (`running` with no `process_key` yet) may stay unlaunched before it is
  * presumed dead (issue #852). A dispatch claims the row BEFORE the CPU-bound layout + deploy; a large
- * graph legitimately spends minutes there (54 nodes ≈ 105 s on merlin), but a process that dies
+ * graph legitimately spends minutes there (54 nodes ≈ 105 s on the engine host), but a process that dies
  * mid-launch never runs `markClaimFailed`, stranding a phantom `running` row that short-circuited every
  * re-dispatch onto a run that does not exist. Past this TTL the claim is re-claimable by a dispatch and
  * reconciled to `failed` by the poller (`pollDeliveryGraphPhase`). Generous on purpose: re-claiming a

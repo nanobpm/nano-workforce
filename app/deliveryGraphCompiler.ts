@@ -2239,7 +2239,7 @@ function serviceBodyLines(
     // issue #745) INSIDE its extensionElements, as a sibling of the dispatch verb. Without it the
     // engine refuses to attach an AgentInstance to the element (`createAgentInstance failed — … has
     // no agentDefinition`), so every delivery-graph agent run persisted NO durable agentic
-    // transcript (269 failed creates on omarchy). The hand-authored `senior:*` tasks all declare it
+    // transcript (269 failed creates on a worker host). The hand-authored `senior:*` tasks all declare it
     // (guarded by `agent-marker.test.ts`); the compiler emits it on EVERY agent cell it generates —
     // the defect class is "every agent service task the app generates". A `connector` delegates to a
     // HOST worker (`pr.delivery-connector`), not an external agent, so it is NOT marked.
@@ -2282,7 +2282,7 @@ function serviceBodyLines(
     // semantics a task that declares ANY output mapping (the contract gate below) keeps its job
     // variables TASK-LOCAL and propagates only the mapped outputs — so on the production engine the
     // agent's `pr` stayed on the task scope, the node-local `pr` the lowered enrollment binds stayed
-    // null, and EVERY converge/merge enroll step incidented (merlin graph ea02c3162926). Map every
+    // null, and EVERY converge/merge enroll step incidented (graph ea02c3162926). Map every
     // node-local result var + declared emit source out of the task (guarded → null when omitted),
     // so the result reaches the node scope regardless of the engine's propagation default. `pr` is
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
@@ -2458,7 +2458,7 @@ function serviceBodyLines(
   // PR is enrolled into the shared convergence (+ merge) loop through the SAME `pr.delivery-connector`
   // worker an authored `connector[converge*]` node drives (no duplicated machinery). Without this the
   // flags validated but never acted — the PR was never enrolled and a downstream `wait[pr merged]`
-  // polled out its full SLA (the merlin `staged-dfc122d107e9f86e` wedge). BOTH contract-met paths
+  // polled out its full SLA (the production `staged-dfc122d107e9f86e` wedge). BOTH contract-met paths
   // route through it: the gate's success flow AND a contract-escalation resume that supplied the
   // missing `pr` out of band (the resume validation gate's valid branch targets the enrollment, so a
   // resumed producer's PR is enrolled exactly like a first-pass one).

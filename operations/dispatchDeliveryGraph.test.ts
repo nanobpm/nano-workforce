@@ -196,7 +196,7 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     const api = app.api;
     const staged = await api.call<{ digest: string }>("compileDeliveryGraph", { body: HUMAN_ONLY });
     const digest = staged.body.digest;
-    // The merlin state: the claim row + identity were written, then the process died before deploy.
+    // The production state: the claim row + identity were written, then the process died before deploy.
     const stale = new Date(Date.now() - LAUNCH_CLAIM_TTL_MS - 60_000).toISOString();
     await deliveryGraphRuns(app.db).insert({
       run_key: digest, process_key: null, process_definition_id: null, digest, status: "running", side_effecting: 0,

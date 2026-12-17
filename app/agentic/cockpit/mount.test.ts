@@ -227,7 +227,7 @@ test("replay renders a past session's transcript — never a raw nwfTranscriptEv
 // to `/` before the app routes, splitting the id into an extra segment → 404 {"error":"no such
 // operation"} → replayInto's fetch throws → the terminal region renders empty ("nothing").
 test("#744: replay fetches the proxy-safe ?stream= query form — a slash-bearing id never lands in a path segment", async () => {
-  const stream = "34:joshs-macbook-pro-copilot-3d6ee882/13859";
+  const stream = "34:worker-a-copilot-3d6ee882/13859";
   const replay = {
     stream,
     from: 0,

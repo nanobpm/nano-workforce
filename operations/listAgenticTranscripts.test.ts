@@ -179,7 +179,7 @@ test("#744: ?stream= returns the single transcript's bytes for a slash-bearing i
   relayFamily.mount(mountCtx(memSqlite()));
   const store = currentRelayTranscriptService()?.store;
   assert(store !== undefined);
-  const stream = "34:joshs-macbook-pro-copilot-3d6ee882/13859";
+  const stream = "34:worker-a-copilot-3d6ee882/13859";
   store.flush(
     stream,
     { since: () => ({ entries: [{ offset: 0, chunk: "aa" }, { offset: 1, chunk: "bb" }] }), nextOffset: 2 },
