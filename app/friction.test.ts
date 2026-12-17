@@ -48,6 +48,7 @@ import {
   replayFailedFilings,
   parseFindings,
   fingerprintSha,
+  fingerprintShaMarker,
   parseFrictionNotes,
   parseFingerprintMarker,
   readWatermark,
@@ -1574,6 +1575,30 @@ test("issue #1078: an analyst-supplied filedFingerprintSha cannot redirect a fin
   const { github, created } = githubStub(open);
   await fileFindings({ github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS }, parseFindings([{ ...finding(), filedFingerprintSha: fingerprintSha(other) }]).findings);
   assertEquals(created.length, 1, "filed as a new finding, not redirected to #9");
+});
+
+test("issue #1078 review: two replayed findings sharing a redacted slug keep distinct digests — the second is still filed", async () => {
+  const shaA = fingerprintSha("orig-a");
+  const shaB = fingerprintSha("orig-b");
+  const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: fingerprintShaMarker(shaA) }];
+  const { github, created } = githubStub(open);
+  const findings = parseFindings(
+    [
+      { ...finding({ fingerprint: "redacted-slack-token" }), filedFingerprintSha: shaA },
+      { ...finding({ fingerprint: "redacted-slack-token" }), filedFingerprintSha: shaB },
+    ],
+    { trusted: true },
+  ).findings;
+  await fileFindings({ github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS }, findings);
+  assertEquals(created.length, 1, "the second original is filed, not merged away");
+});
+
+test("issue #1078 review: a stored original digest is authoritative — no slug fallback onto an unrelated issue", async () => {
+  const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: `${fingerprintMarker("redacted-slack-token")}\n${fingerprintShaMarker(fingerprintSha("orig-a"))}` }];
+  const { github, created } = githubStub(open);
+  const findings = parseFindings([{ ...finding({ fingerprint: "redacted-slack-token" }), filedFingerprintSha: fingerprintSha("orig-b") }], { trusted: true }).findings;
+  await fileFindings({ github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS }, findings);
+  assertEquals(created.length, 1, "filed as its own issue, not attached to #7");
 });
 
 test("issue #1078: a replay finds the issue filed under the ORIGINAL fingerprint even when redaction changes it — no duplicate", async () => {

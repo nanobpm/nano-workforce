@@ -1530,7 +1530,10 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   // Merge duplicates within this batch (same fingerprint) before touching GitHub.
   const byFp = new Map<string, FrictionFinding>();
   for (const f of findingsIn) {
-    const prev = byFp.get(f.fingerprint);
+    // Key by the preserved original digest: distinct originals can redact to one replay slug, and a
+    // slug key would silently drop the second finding (issue #1078).
+    const key = f.filedFingerprintSha ?? fingerprintSha(f.fingerprint);
+    const prev = byFp.get(key);
     if (prev) {
       prev.occurrences += f.occurrences;
       // Sum, not max: merged findings usually cite DIFFERENT runs, and max() collapses N single-run
@@ -1541,7 +1544,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       prev.existingIssue = prev.existingIssue ?? f.existingIssue;
       prev.filedFingerprintSha = prev.filedFingerprintSha ?? f.filedFingerprintSha;
       prev.signalFingerprints = [...new Set([...(prev.signalFingerprints ?? []), ...(f.signalFingerprints ?? [])])];
-    } else byFp.set(f.fingerprint, { ...f });
+    } else byFp.set(key, { ...f });
   }
   // Dedupe against EVERY friction issue, open or closed: a closed finding that recurs must get a
   // recurrence comment (and a reopen when it was closed as completed), never a duplicate issue.
@@ -1577,7 +1580,11 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     // number would attach evidence to an unrelated finding and bypass the new-finding thresholds.
     // A replay also matches the ORIGINAL filing's fingerprint (by digest) — redaction of the kept
     // findings may have changed it, and a missed match would open a duplicate issue (issue #1078).
-    const match = openBySha.get(f.filedFingerprintSha ?? fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint);
+    // A stored original digest is authoritative: never fall back to the (possibly redacted, shared)
+    // slug, or a different original that redacted to the same slug would update an unrelated issue.
+    const match = f.filedFingerprintSha
+      ? openBySha.get(f.filedFingerprintSha)
+      : (openBySha.get(fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint));
     // Never trust the analyst's counts alone: take the smaller of its figure and the host recount —
     // for recurrences too, and skip one the persisted signals do not support at all.
     const seen = deps.observed(f.signalFingerprints ?? []);
