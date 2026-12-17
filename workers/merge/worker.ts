@@ -440,9 +440,12 @@ export function makeHandler(deps: {
     // A verified acceptance already recorded for THIS head survives landing retries: once an
     // `assessment-accepted` row exists for the head, a later `retry` row must not re-open the
     // assessment (it is no longer the newest row). A new head needs a new decision.
+    // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
+    // retry re-derives it below against `loadStewardGrants` (review r4958641250).
     const acceptedBefore = prior.some(
       (r) =>
         String(r.outcome ?? "") === "assessment-accepted" &&
+        String(r.method ?? "") !== "steward-assessment" &&
         parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed,
     );
     if (decision === "fix" && replayFix) {

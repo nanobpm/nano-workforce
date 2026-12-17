@@ -76,12 +76,14 @@ also carries `closerLook: { head, round, maxRounds, capReached }`. For it:
    - **accept** — the finding is vague, minor or already handled. **File one follow-up issue per
      residual finding** (`gh issue create -R <repo>`, quote the finding, link the PR, end the body
      with `<!-- nano-agent -->`) and list their URLs in `assessment.followUps`. Do **not** post the
-     `nano-assessment: accept` comment yourself — the host posts it with agent attribution.
+     `nano-assessment: accept` comment yourself — the host posts it with agent attribution. An
+     accept with no valid follow-up reference (an issue URL or `owner/repo#N`) is abstained by the host.
    - **fix** — a real bug: give a concrete send-back in `assessment.instructions` (what to change
      **plus a test**).
 4. When `closerLook.capReached` is true the PR has hit the round cap
    (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3): **accept with deferred follow-ups** (file them) unless an
-   abstain rule applies.
+   abstain rule applies. List those follow-ups in `assessment.followUps`; without at least one the
+   host abstains instead of accepting.
 
 Return the entry as `outcome: "resolved"` with an `assessment` object (the host builds the form
 variables itself — omit `variables`) and a non-blank `evidence`:

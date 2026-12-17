@@ -846,6 +846,20 @@ test("record worker: at the round cap a send-back becomes the default ACCEPT (#1
   );
 });
 
+test("record worker: the cap's default ACCEPT records the host-submitted selection, not the agent's choice hint (review r4958641321)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", choice: "fix", assessment: { action: "fix", instructions: "rename x; add a test", followUps: ["o/r#10"] }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 3 }),
+    async (data, completed) => {
+      assertEquals(completed[0].variables.answer, "accept");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].selected_option, "accept");
+    },
+    closerLookHandler(posted),
+  );
+});
+
 test("record worker: past the cap the closer-look loop guard abstains (#1358)", async () => {
   const posted: { repo: string; number: number; body: string }[] = [];
   await run(
@@ -880,7 +894,7 @@ test("record worker: at the round cap a MISSING assessment abstains, nothing pos
 test("record worker: the posted acceptance names its task and is granted only by the completed steward accept (review r4957907998)", async () => {
   const posted: { repo: string; number: number; body: string }[] = [];
   await run(
-    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit" }, rationale: "nit", evidence: "read diff" }],
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
     (data) => seedCloserLook(data),
     async (data) => {
       assertEquals(posted.length, 1);
@@ -903,7 +917,7 @@ test("record worker: a retry after an applied completion recovers it WITHOUT re-
     },
   });
   await run(
-    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit" }, rationale: "nit", evidence: "read diff" }],
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
     async (data) => {
       await seedCloserLook(data);
       // A prior attempt already completed the task as THIS steward run (the finalise then failed).

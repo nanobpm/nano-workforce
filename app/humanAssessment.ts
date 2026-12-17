@@ -94,9 +94,17 @@ function acceptanceAuthor(c: IssueComment, grants: StewardGrants): { author: str
 }
 
 /** Pure: the accepted sha + acceptor of one line under `who`, enforcing a steward grant's head. */
-function lineAcceptance(line: string, who: { author: string | null; grantHead?: string }): { sha: string; login: string } | null {
+function lineAcceptance(line: string, who: { author: string | null; grantHead?: string }, grants: StewardGrants): { sha: string; login: string } | null {
   const m = markedAcceptance(line, who.author);
   if (m === null) return null;
+  // A CARRIED line naming the steward as acceptor is plain text anyone could post: it counts only when
+  // its `from` head is one a host-verified (completed, unreverted) steward grant covers. A forged carry,
+  // or one whose original steward completion was reverted, authorises nothing (review r4958641174).
+  // Human carries keep their behaviour — their acceptor is the trusted human named in the line.
+  if (m.from !== undefined && m.login === STEWARD_ACCEPTOR) {
+    const from = m.from;
+    if (![...grants.values()].some((h) => shaCompatible(h, from))) return null;
+  }
   // A granted steward comment authorises ONLY the head its completed task assessed — never a carried
   // line or an accept for another head smuggled into the same body.
   if (who.grantHead !== undefined && (m.login !== STEWARD_ACCEPTOR || !shaCompatible(m.sha, who.grantHead))) return null;
@@ -202,7 +210,7 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
     const who = acceptanceAuthor(c, grants);
     if (who === undefined) continue;
     for (const line of markdownProseLines(c.body ?? "")) {
-      const m = lineAcceptance(line, who);
+      const m = lineAcceptance(line, who, grants);
       if (m === null) continue;
       const marked = m.sha;
       // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
@@ -295,7 +303,7 @@ export const ASSESSMENT_CARRIED_PREFIX = "nano-assessment: carried";
 // app under the operator's credentials, so its comment author is NOT the decision-maker. A carried line
 // without a valid embedded acceptor never counts as an acceptance (fail closed).
 const ASSESSMENT_CARRIED_LINE_RE =
-  /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})[ \t]+from[ \t]+[0-9a-f]{7,64}[ \t]+by[ \t]+@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?=[ \t]|$)/i;
+  /^nano-assessment:[ \t]+carried[ \t]+([0-9a-f]{7,64})[ \t]+from[ \t]+([0-9a-f]{7,64})[ \t]+by[ \t]+@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?=[ \t]|$)/i;
 
 /** Pure: the audit comment line recording a carried acceptance, attributed to the original acceptor. */
 export function assessmentCarriedMarker(head: string, from: string, acceptor: string): string {
@@ -304,11 +312,11 @@ export function assessmentCarriedMarker(head: string, from: string, acceptor: st
 
 /** Pure: the sha a line-start acceptance marker names and the human it is attributed to — the comment
  * author for a first-hand accept, the embedded original acceptor for a carried line — or null. */
-function markedAcceptance(line: string, author: string | null): { sha: string; login: string } | null {
+function markedAcceptance(line: string, author: string | null): { sha: string; login: string; from?: string } | null {
   const a = ASSESSMENT_ACCEPT_LINE_RE.exec(line);
   if (a) return author === null ? null : { sha: a[1].toLowerCase(), login: author };
   const c = ASSESSMENT_CARRIED_LINE_RE.exec(line);
-  if (c && !isBotLogin(c[2])) return { sha: c[1].toLowerCase(), login: c[2] };
+  if (c && !isBotLogin(c[3])) return { sha: c[1].toLowerCase(), login: c[3], from: c[2].toLowerCase() };
   return null;
 }
 
@@ -321,7 +329,7 @@ export function latestAcceptance(comments: readonly IssueComment[], grants: Stew
     if (who === undefined) continue;
     const at = String(c.createdAt ?? "");
     for (const line of markdownProseLines(c.body ?? "")) {
-      const m = lineAcceptance(line, who);
+      const m = lineAcceptance(line, who, grants);
       if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
     }
   }

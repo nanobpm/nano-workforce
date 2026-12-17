@@ -356,7 +356,10 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
           stewardAssessment = true;
           pendingAccept = { repo: pr.repo, number: pr.number, body: stewardAssessmentComment({ head, reason: decision.reason, followUps: decision.followUps, taskKey: key }) };
         }
-        sel = selectedOption(d, claim.element_id ?? null);
+        // The host rewrote `variables` from its own decision (e.g. the cap turned a send-back into
+        // `accept`), so the agent's optional `choice` hint no longer describes what is submitted: drop
+        // it and derive the recorded selection from the host-generated variables (review r4958641321).
+        sel = selectedOption({ ...d, choice: undefined }, claim.element_id ?? null);
       }
     }
     const selected = sel.value;

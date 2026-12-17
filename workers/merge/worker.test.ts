@@ -1011,6 +1011,22 @@ test("pr.merge #1037: a verified acceptance for this head survives a landing ret
   });
 });
 
+test("pr.merge #1358: a cached STEWARD acceptance is re-validated on retry — without a live grant it does not land (review r4958641250)", async () => {
+  await withGithub(landRoutes, async (calls) => {
+    const { app } = fakeApp();
+    await app.data.table("merges", "id").insert({
+      pr_key: "acme/widgets#40",
+      outcome: "assessment-accepted",
+      method: "steward-assessment",
+      detail: `the escalation steward (agent) accepted the "Needs a closer look" verdict ${reviewHeadToken(AHEAD)}`,
+    });
+    await app.data.table("merges", "id").insert({ pr_key: "acme/widgets#40", outcome: "retry", detail: "x" });
+    const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/pulls\/\d+\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
 // ── Land-time dependency re-check (issue #1134 human review) ──────────────────────────────────────
 // A dependency recorded AFTER `deps-cleared` (an overlap edge from a sibling's enrollment, an
 // agent-discovered prerequisite) must still hold the PR back at land time, and the check must share

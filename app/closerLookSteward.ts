@@ -115,7 +115,12 @@ export function decideCloserLook(input: {
   if (assessment === null) return { kind: "abstain", reason: "abstained: no closer-look assessment supplied — left for a human" };
   const capReached = priorRounds >= maxRounds;
   const followUps = (assessment.followUps ?? []).map(sanitizeFollowUp).filter((f): f is string => f !== null);
+  // Every acceptance — including the cap's default — defers the residual finding to at least one
+  // valid, tracked follow-up. With none, the finding would be accepted untracked: abstain instead
+  // (review r4958641092).
+  const untracked = followUps.length === 0;
   if (capReached) {
+    if (untracked) return { kind: "abstain", reason: "abstained: round cap reached but no valid follow-up issue was filed for the residual finding — left for a human" };
     return {
       kind: "accept",
       reason: `round cap reached (${priorRounds}/${maxRounds} steward closer-look rounds) — accepting with deferred follow-ups${assessment.reason ? `: ${assessment.reason}` : ""}`,
@@ -126,6 +131,7 @@ export function decideCloserLook(input: {
   const reason = (assessment.reason ?? "").trim();
   if (assessment.action === "accept") {
     if (reason === "") return { kind: "abstain", reason: "abstained: accept carried no reason — left for a human" };
+    if (untracked) return { kind: "abstain", reason: "abstained: accept carried no valid follow-up issue for the residual finding — left for a human" };
     return { kind: "accept", reason, followUps, capDefault: false };
   }
   if (assessment.action === "fix") {
