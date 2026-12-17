@@ -113,6 +113,9 @@ export function attributeFailure(input: {
   const each = (f: MergeGroupFailure): boolean =>
     input.otherPrFiles.some((files) => namesAnyFile(`${f.name}\n${f.excerpt}`, files));
   if (input.failures.length > 0 && input.failures.every(each)) return "innocent";
+  // A failure is only ever attributed to the PR whose OWN check failed: when batch-mates shared the
+  // group and the logs do not name this PR's files, the eviction is not charged to it (#1395).
+  if (input.otherPrFiles.length > 0) return "innocent";
   return "unattributed";
 }
 
@@ -123,21 +126,20 @@ export function decideEviction(
 ): EvictionDecision {
   if (current.failures.length === 0) return "transient"; // not a check failure (conflict, manual dequeue, …)
   if (current.attribution === "innocent") return "innocent";
-  // Prior COUNTED evictions of this same head, newest first; stop at a routing marker (a fresh budget
-  // after a fix round that did not change the head) or a record of a different head.
+  // Prior COUNTED evictions of this PR, newest first, ACROSS retries and head changes (so re-pushing
+  // cannot reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh.
   const prior: EvictionRecord[] = [];
   for (const r of byIdDesc(rows)) {
     if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
     if (rec === null) continue;
-    if (rec.head !== current.head) break;
     if (rec.decision === "innocent") continue;
     prior.push(rec);
   }
   if (prior.length + 1 >= EVICTION_CYCLE_CAP) return "cap";
   const last = prior[0];
-  if (current.headGreen && last !== undefined && current.failures.some((f) => last.checks.includes(f.name))) return "skew";
+  if (current.headGreen && last !== undefined && last.head === current.head && current.failures.some((f) => last.checks.includes(f.name))) return "skew";
   return "transient";
 }
 

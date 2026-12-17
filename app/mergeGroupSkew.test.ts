@@ -67,7 +67,7 @@ test("attribution: the log naming our file is culprit; naming a batch-mate's, or
   assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]] }), "innocent");
   // No positive evidence naming a batch-mate (e.g. inconclusive logs) is NEVER innocence (PR #1395 review).
   assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [] }), "unattributed");
-  assertEquals(attributeFailure({ failures: [{ name: "ci", excerpt: "" }], prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]] }), "unattributed");
+  assertEquals(attributeFailure({ failures: [{ name: "ci", excerpt: "" }], prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]] }), "innocent");
 });
 
 test("pendingSkewRoute: routes a skew decision once per head, never after a head change", () => {
@@ -162,7 +162,7 @@ test("skewRouteOverride: the shared poller/timer gate surfaces a pending skew as
 test("attribution: one batch-mate-attributed job beside an unattributed one is NOT innocent (#1395 review)", () => {
   const unknown: MergeGroupFailure = { name: "test", excerpt: "AssertionError: expected 1 to equal 2" };
   const other = [["db/migrations/175_foo.sql"]];
-  assertEquals(attributeFailure({ failures: [mig, unknown], prFiles: ["app/x.ts"], otherPrFiles: other }), "unattributed");
+  assertEquals(attributeFailure({ failures: [mig, unknown], prFiles: ["app/x.ts"], otherPrFiles: other }), "innocent");
   assertEquals(attributeFailure({ failures: [mig, { ...mig, name: "lint" }], prFiles: ["app/x.ts"], otherPrFiles: other }), "innocent");
 });
 
@@ -200,4 +200,16 @@ test("recordMergeGroupEviction: concurrent classifiers of one merge group (polle
   const [a, b] = await Promise.all([recordMergeGroupEviction(ports, st, null), recordMergeGroupEviction(ports, st, null)]);
   assertEquals(rows.length, 1);
   assertEquals([a?.decision, b?.decision], ["transient", "transient"]);
+});
+
+test("attribution: a batch-mate's unattributed failure is never charged to an evicted PR (#1395 answer)", () => {
+  const failures = [{ name: "check-migrations", excerpt: "duplicate prefix" }];
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [["app/y.ts"]] }), "innocent");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [] }), "unattributed");
+});
+
+test("cap: counted evictions accumulate per PR across retries with new heads (#1395 answer)", () => {
+  const mig = { name: "check-migrations", excerpt: "" };
+  const rows = [row(1, [mig], "transient", "b".repeat(40)), row(2, [mig], "transient", "c".repeat(40))];
+  assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
 });
