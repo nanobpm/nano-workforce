@@ -1691,3 +1691,27 @@ test("issue #1078 review: replay bookkeeping is queued behind an open shared-con
     assertEquals((await frictionSweeps(data).get("S1"))?.replay_attempts, 1, "the failure attempt survives the unrelated rollback");
   });
 });
+
+test("issue #1078 review: markFailed is queued behind an open shared-connection transaction, so its rollback cannot discard the failed status and findings", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({ runs: [{ key: "R1", at: "2026-01-01T12:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const outer = serialTx(data.open(), async () => {
+      await gate;
+      throw new Error("unrelated rollback");
+    }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 10));
+    const failing = markFailed(data, "S1", "boom", new Date("2026-01-02T00:01:00.000Z"), parseFindings([finding()]).findings);
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await outer;
+    await failing;
+    const row = await frictionSweeps(data).get("S1");
+    assertEquals(row?.status, "failed");
+    assertEquals(replayableSweeps(data).length, 1, "the kept findings survive the unrelated rollback");
+  });
+});

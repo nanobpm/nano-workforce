@@ -1726,9 +1726,10 @@ export async function acquireLease(data: DataLayer, engine: EngineClient, holder
 
 /** Release the lease iff `holder` still holds it (a taken-over holder can never free its successor). */
 export async function releaseLease(data: DataLayer, holder: string, now: Date): Promise<boolean> {
-  const res = await data
-    .open()
-    .exec("UPDATE friction_sweep_lock SET holder = NULL, expires_at = NULL, updated_at = ? WHERE id = ? AND holder = ?", [now.toISOString(), LEASE_ID, holder]);
+  // Queued via syncTx so an unrelated handler's rollback on the shared connection cannot undo it.
+  const res = await syncTx(data.source().db, (t) =>
+    t.exec("UPDATE friction_sweep_lock SET holder = NULL, expires_at = NULL, updated_at = ? WHERE id = ? AND holder = ?", [now.toISOString(), LEASE_ID, holder]),
+  );
   return res.changed === 1;
 }
 
@@ -1740,23 +1741,29 @@ export function leaseHolder(data: DataLayer): string | null {
 /** Record a skipped firing ("sweep already running") as its own sweep row, so the Friction page shows it. */
 export async function recordSkipped(data: DataLayer, sweepKey: string, heldBy: string | null, now: Date): Promise<void> {
   const at = now.toISOString();
-  await data
-    .open()
-    .exec(
+  await syncTx(data.source().db, (t) =>
+    t.exec(
       "INSERT OR IGNORE INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'skipped', 0, 0, ?, ?, ?)",
       [sweepKey, at, at, `skipped: sweep already running${heldBy ? ` (held by ${heldBy})` : ""}`, at, at],
-    );
+    ),
+  );
 }
 
 /** Mark a sweep row `failed` (the filing step errored after collection). When `findings` are given
  *  they are kept (redacted) so {@link replayFailedFilings} can re-file them later (issue #1078). */
 export async function markFailed(data: DataLayer, sweepKey: string, error: string, now: Date, findings?: readonly FrictionFinding[]): Promise<void> {
-  await frictionSweeps(data).update(sweepKey, {
-    status: "failed",
-    error: redact(`failed: ${error}`).slice(0, 2000),
-    ...(findings && findings.length > 0 ? { findings: serialiseRedacted(findings) } : {}),
-    updated_at: now.toISOString(),
-  });
+  // Queued via syncTx (never joining another handler's open, awaiting transaction on the shared
+  // connection, whose rollback would discard the failed status and the kept findings).
+  const err = redact(`failed: ${error}`).slice(0, 2000);
+  const kept = findings && findings.length > 0 ? serialiseRedacted(findings) : null;
+  await syncTx(data.source().db, (t) =>
+    t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ?", [
+      err,
+      kept,
+      now.toISOString(),
+      sweepKey,
+    ]),
+  );
 }
 
 /** How many times one failed sweep's filing is replayed before it is left `failed` for an operator. */
