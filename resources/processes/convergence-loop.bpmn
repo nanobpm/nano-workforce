@@ -92,6 +92,16 @@
           <nano:extend name="captureRetryRound" type="integer" optional="true" />
           <nano:extend name="captureEscalateReason" type="string" optional="true" />
         </nano:shape>
+        <nano:shape id="PrReviewTimeoutReconcileIn" name="Reconcile review-wait timeout — input">
+          <nano:extend name="prKey" type="string" />
+          <nano:extend name="reviewWaitExtensions" type="integer" optional="true" />
+        </nano:shape>
+        <nano:shape id="PrReviewTimeoutReconcileOut" name="Reconcile review-wait timeout — result">
+          <nano:extend name="reviewFound" type="boolean" />
+          <nano:extend name="reviewExtend" type="boolean" />
+          <nano:extend name="reviewWaitExtensions" type="integer" />
+          <nano:extend name="reviewReconcileDetail" type="string" optional="true" />
+        </nano:shape>
         <nano:shape id="PrLivenessIn" name="PR liveness check — input">
           <nano:extend name="prKey" type="string" />
           <nano:extend name="repo" type="string" optional="true" />
@@ -353,6 +363,7 @@
       </bpmn:extensionElements>
       <bpmn:incoming>f_start</bpmn:incoming>
       <bpmn:incoming>f_reviewLoop</bpmn:incoming>
+      <bpmn:incoming>f_reviewReconciledLoop</bpmn:incoming>
       <bpmn:incoming>f_answerLoop</bpmn:incoming>
       <bpmn:incoming>f_huskRetry</bpmn:incoming>
       <bpmn:incoming>f_ackRetry</bpmn:incoming>
@@ -684,6 +695,7 @@
     </bpmn:serviceTask>
     <bpmn:eventBasedGateway id="gw-review-wait" name="review ready or timeout?">
       <bpmn:incoming>f_guardOk</bpmn:incoming>
+      <bpmn:incoming>f_reviewReconciledExtend</bpmn:incoming>
       <bpmn:outgoing>f_toReviewWait</bpmn:outgoing>
       <bpmn:outgoing>f_toReviewTimeout</bpmn:outgoing>
     </bpmn:eventBasedGateway>
@@ -692,6 +704,7 @@
         <zeebe:ioMapping>
           <zeebe:output source="=round + 1" target="round" />
           <zeebe:output source="=false" target="reviewStale" />
+          <zeebe:output source="=0" target="reviewWaitExtensions" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toReviewWait</bpmn:incoming>
@@ -705,6 +718,31 @@
         <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=reviewWaitTimeout</bpmn:timeDuration>
       </bpmn:timerEventDefinition>
     </bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="reconcile-review-timeout" name="Reconcile: review landed?">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.review-timeout-reconcile" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="PrReviewTimeoutReconcileIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrReviewTimeoutReconcileOut" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:output source="=reviewFound" target="reviewFound" />
+          <zeebe:output source="=reviewExtend" target="reviewExtend" />
+          <zeebe:output source="=reviewWaitExtensions" target="reviewWaitExtensions" />
+          <zeebe:output source="=reviewReconcileDetail" target="reviewReconcileDetail" />
+          <zeebe:output source="=if reviewFound = true then round + 1 else round" target="round" />
+          <zeebe:output source="=false" target="reviewStale" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_reviewStalled</bpmn:incoming>
+      <bpmn:outgoing>f_toReviewReconciled</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-review-reconciled" name="review landed at timeout?" default="f_reviewReallyStalled">
+      <bpmn:incoming>f_toReviewReconciled</bpmn:incoming>
+      <bpmn:outgoing>f_reviewReconciledLoop</bpmn:outgoing>
+      <bpmn:outgoing>f_reviewReconciledExtend</bpmn:outgoing>
+      <bpmn:outgoing>f_reviewReallyStalled</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
     <bpmn:serviceTask id="persist-review-stalled" name="Escalate: review stalled">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="pr.persist-escalation" />
@@ -719,7 +757,7 @@
           <zeebe:input source="=null" target="agentSlaJobType" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
-      <bpmn:incoming>f_reviewStalled</bpmn:incoming>
+      <bpmn:incoming>f_reviewReallyStalled</bpmn:incoming>
       <bpmn:outgoing>f_stalledGate</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:serviceTask id="persist-escalation" name="Record escalation">
@@ -1171,7 +1209,15 @@
     <bpmn:sequenceFlow id="f_toReviewWait" sourceRef="gw-review-wait" targetRef="wait-review" />
     <bpmn:sequenceFlow id="f_toReviewTimeout" sourceRef="gw-review-wait" targetRef="wait-review-timeout" />
     <bpmn:sequenceFlow id="f_reviewLoop" sourceRef="wait-review" targetRef="capture-head" />
-    <bpmn:sequenceFlow id="f_reviewStalled" sourceRef="wait-review-timeout" targetRef="persist-review-stalled" />
+    <bpmn:sequenceFlow id="f_reviewStalled" sourceRef="wait-review-timeout" targetRef="reconcile-review-timeout" />
+    <bpmn:sequenceFlow id="f_toReviewReconciled" sourceRef="reconcile-review-timeout" targetRef="gw-review-reconciled" />
+    <bpmn:sequenceFlow id="f_reviewReconciledLoop" name="review present — consume it" sourceRef="gw-review-reconciled" targetRef="capture-head">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=reviewFound = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_reviewReconciledExtend" name="review in flight — keep waiting" sourceRef="gw-review-reconciled" targetRef="gw-review-wait">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=reviewExtend = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_reviewReallyStalled" name="no review" sourceRef="gw-review-reconciled" targetRef="persist-review-stalled" />
     <bpmn:sequenceFlow id="f_stalledGate" sourceRef="persist-review-stalled" targetRef="gw-escalated" />
     <bpmn:sequenceFlow id="f_escGate" sourceRef="persist-escalation" targetRef="gw-escalated" />
     <bpmn:sequenceFlow id="f_escWait" sourceRef="gw-escalated" targetRef="wait-answer">
@@ -1348,11 +1394,20 @@
       <bpmndi:BPMNShape id="BPMNShape_wait-review-timeout" bpmnElement="wait-review-timeout">
         <dc:Bounds x="4616" y="502" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4606" y="543" width="56" height="42" />
+          <dc:Bounds x="4606" y="455" width="56" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_reconcile-review-timeout" bpmnElement="reconcile-review-timeout">
+        <dc:Bounds x="4752" y="480" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-review-reconciled" bpmnElement="gw-review-reconciled" isMarkerVisible="true">
+        <dc:Bounds x="4952" y="495" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4945" y="448" width="64" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_persist-review-stalled" bpmnElement="persist-review-stalled">
-        <dc:Bounds x="4752" y="480" width="100" height="80" />
+        <dc:Bounds x="5102" y="480" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_persist-escalation" bpmnElement="persist-escalation">
         <dc:Bounds x="3516" y="640" width="100" height="80" />
@@ -1674,6 +1729,19 @@
         <di:waypoint x="791" y="885" />
         <di:waypoint x="791" y="865" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reviewReallyStalled" bpmnElement="f_reviewReallyStalled">
+        <di:waypoint x="5002" y="520" />
+        <di:waypoint x="5102" y="520" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="5019" y="498" width="67" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_stalledGate" bpmnElement="f_stalledGate">
+        <di:waypoint x="5152" y="560" />
+        <di:waypoint x="5152" y="885" />
+        <di:waypoint x="791" y="885" />
+        <di:waypoint x="791" y="865" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_escReenter" bpmnElement="f_escReenter">
         <di:waypoint x="816" y="840" />
         <di:waypoint x="916" y="840" />
@@ -1961,6 +2029,10 @@
         <di:waypoint x="4652" y="520" />
         <di:waypoint x="4752" y="520" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toReviewReconciled" bpmnElement="f_toReviewReconciled">
+        <di:waypoint x="4852" y="520" />
+        <di:waypoint x="4952" y="520" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_answerRecord" bpmnElement="f_answerRecord">
         <di:waypoint x="1016" y="1000" />
         <di:waypoint x="1116" y="1000" />
@@ -2042,12 +2114,12 @@
         <di:waypoint x="4316" y="360" />
         <di:waypoint x="4336" y="360" />
         <di:waypoint x="4336" y="385" />
-        <di:waypoint x="4872" y="385" />
-        <di:waypoint x="4872" y="1540" />
+        <di:waypoint x="5222" y="385" />
+        <di:waypoint x="5222" y="1540" />
         <di:waypoint x="2796" y="1540" />
         <di:waypoint x="2796" y="1520" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4574" y="363" width="60" height="14" />
+          <dc:Bounds x="4749" y="363" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_huskRetry" bpmnElement="f_huskRetry">
@@ -2059,11 +2131,23 @@
           <dc:Bounds x="838" y="692" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_stalledGate" bpmnElement="f_stalledGate">
-        <di:waypoint x="4802" y="560" />
-        <di:waypoint x="4802" y="885" />
-        <di:waypoint x="791" y="885" />
-        <di:waypoint x="791" y="865" />
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reviewReconciledLoop" bpmnElement="f_reviewReconciledLoop">
+        <di:waypoint x="4977" y="545" />
+        <di:waypoint x="4977" y="580" />
+        <di:waypoint x="266" y="580" />
+        <di:waypoint x="266" y="400" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2585" y="533" width="74" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_reviewReconciledExtend" bpmnElement="f_reviewReconciledExtend">
+        <di:waypoint x="4977" y="545" />
+        <di:waypoint x="4977" y="885" />
+        <di:waypoint x="4466" y="885" />
+        <di:waypoint x="4466" y="865" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4982" y="712" width="89" height="42" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_escGate" bpmnElement="f_escGate">
         <di:waypoint x="3566" y="720" />

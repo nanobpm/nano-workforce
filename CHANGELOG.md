@@ -1,3 +1,13 @@
+## [0.266.0](https://github.com/nanobpm/nano-workforce/compare/v0.265.0...v0.266.0) (2026-12-17)
+
+### Features
+
+* **runs:** surface implementation-agent worker/lease in run lookup before the PR opens ([#1289](https://github.com/nanobpm/nano-workforce/issues/1289)) ([b9fb9ae](https://github.com/nanobpm/nano-workforce/commit/b9fb9aeea3c5819e775398d65ceb0e9036ac3e7a)), closes [#1071](https://github.com/nanobpm/nano-workforce/issues/1071)
+
+### Bug Fixes
+
+* **delivery-graph:** complete nodes downstream of a skipped agent as skipped ([#1302](https://github.com/nanobpm/nano-workforce/issues/1302)) ([bb42a50](https://github.com/nanobpm/nano-workforce/commit/bb42a50467fa1fed0ba23ffbddf5812f49d7b7ce)), closes [#1028](https://github.com/nanobpm/nano-workforce/issues/1028)
+
 ## [0.265.0](https://github.com/nanobpm/nano-workforce/compare/v0.264.0...v0.265.0) (2026-12-17)
 
 ### Features

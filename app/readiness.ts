@@ -1885,3 +1885,7 @@ export function hasEmbeddedUrl(value: string): boolean {
 export function isUrlShaped(value: string): boolean {
   return /^([a-z][a-z0-9+.-]*:\s*)?\/\//i.test(value.trim());
 }
+
+/** Issue #1028: the `detail` prefix a wait gate reports when it was satisfied because its late-bound
+ * target's producer skipped (no target to wait on). Progress keys the node's `skipped` state on it. */
+export const WAIT_SKIPPED_DETAIL_PREFIX = "wait gate: skipped";

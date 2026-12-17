@@ -57,7 +57,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
-import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun } from "./feature.ts";
+import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import {
   FRICTION_PROCESS_ID,
@@ -2614,6 +2614,163 @@ export function isFreshReview(
 
 const readCurrentHead = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
+/** The newest review satisfying {@link isFreshReview} — the ONE selector the poller and the
+ * review-wait timeout reconcile (#791) share, so both agree on what "a fresh review" is. */
+export function selectFreshReview<R extends { id: number; submitted_at?: string | null }>(
+  reviews: readonly R[],
+  lastReviewId: number,
+  notBefore: string | null = null,
+): R | undefined {
+  return reviews
+    .filter((rv) => isFreshReview(rv, lastReviewId, notBefore))
+    .sort((a, b) => a.id - b.id)
+    .pop();
+}
+
+/** GitHub reads {@link reconcileReviewTimeout} needs — injectable so tests never touch the network. */
+export interface ReviewTimeoutReads {
+  fetchReviews(repo: string, number: number): Promise<readonly { id: number; state?: string; submitted_at?: string | null; commit_id?: string | null }[] | null>;
+  readHead(repo: string, number: number): Promise<string | null>;
+  /** Is a Copilot review demonstrably in flight (pending reviewer, or started but not submitted)? */
+  reviewPending(repo: string, number: number): Promise<boolean | null>;
+}
+
+export interface ReviewTimeoutVerdict {
+  /** A fresh, head-current review is on the PR (now consumed) — re-enter the review round. */
+  reviewFound: boolean;
+  /** No fresh review, but Copilot is still reviewing — extend the wait rather than escalate. */
+  reviewPending: boolean;
+  detail: string;
+}
+
+/** Default reads for {@link reconcileReviewTimeout}, bound to the same transports the poller uses. */
+export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
+  return {
+    fetchReviews: (repo, number) => fetchPrReviews(repo, number, token),
+    readHead: (repo, number) => readCurrentHead(repo, number, token),
+    reviewPending: async (repo, number) => {
+      const [pending, inFlight] = await Promise.all([
+        hasPendingCopilotReviewer(repo, number, token).catch(() => null),
+        isCopilotReviewInFlight(repo, number, token).catch(() => null),
+      ]);
+      return pending === true || inFlight === true;
+    },
+  };
+}
+
+/** Issue #791: reconcile GitHub review state BEFORE the review-wait timeout escalates to a human.
+ *
+ * The timer arm of the `gw-review-wait` race can win by seconds against a review that already landed
+ * but that the poller has not yet correlated. This synchronous read applies the poller's exact
+ * freshness ({@link selectFreshReview}) and head-currency ({@link isReviewStale}) rules; when a
+ * consumable review is present it is consumed exactly as `pollReviews` would (bump `last_review_id`,
+ * flip to `converging`) and the loop re-enters the review round. A row the poller already flipped to
+ * `converging` means the poller consumed a review whose message lost the race — also found. Any read
+ * failure fails toward escalation (the timeout stays the liveness backstop). */
+/** Upper bound on the whole reconcile read budget (#791 review): a hung GitHub read must never park the
+ * timer arm — on expiry the reconcile fails toward escalation, keeping the timeout a liveness backstop. */
+export const REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS = 30_000;
+
+/** The ONE review-consumption transition (#791 review), shared by `pollReviews` and the review-timeout
+ * reconcile: an atomic compare-and-set that only advances `last_review_id` and flips to `converging` while
+ * the row is STILL the wait the caller sampled (`waiting_review`, same cursor, same owning run). A racing
+ * actor that consumed a newer review first makes this lose, so the cursor can never regress and a review is
+ * never consumed twice. Returns whether this caller won (and so may publish readiness). */
+export async function consumeReview(
+  data: DataLayer,
+  prKey: string,
+  sampled: { lastReviewId: number; processKey: string | number | null | undefined },
+  reviewId: number,
+): Promise<boolean> {
+  const owner = sampled.processKey == null ? null : String(sampled.processKey);
+  const r = await data.open().exec(
+    "UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)",
+    [reviewId, now(), prKey, sampled.lastReviewId, owner, owner],
+  );
+  return r.changed > 0;
+}
+
+export async function reconcileReviewTimeout(
+  data: DataLayer,
+  prKey: string,
+  reads: ReviewTimeoutReads,
+  opts: { processInstanceKey?: string | number | null; deadlineMs?: number } = {},
+): Promise<ReviewTimeoutVerdict> {
+  const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
+  const jobOwner = opts.processInstanceKey ?? null;
+  // Fence against a replaced run (#791 review): a straggler job from a cancelled/replaced loop must never
+  // consume a review that belongs to the row's current owner. Fail open when either key is absent.
+  const superseded = (owner: unknown): boolean => owner != null && jobOwner !== null && String(owner) !== String(jobOwner);
+  const pr = await prs(data).get(prKey);
+  if (!pr) return none("no PR row");
+  if (superseded(pr.process_key)) return none("superseded: row owned by another run");
+  if (pr.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review already consumed by the poller" };
+  if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
+  const { repo, number } = pr;
+  // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
+  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key };
+  const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"deadline">((resolve) => {
+    timer = setTimeout(() => resolve("deadline"), deadlineMs);
+  });
+  const bounded = async <T>(p: Promise<T>): Promise<T> => {
+    const r = await Promise.race([p, deadline]);
+    if (r === "deadline") throw new Error(`reconcile reads exceeded ${deadlineMs}ms`);
+    return r;
+  };
+  // Re-read the row AFTER the async reads: the poller may have consumed the review meanwhile (its
+  // message then has no subscriber because the timer already won), so a concurrent consumption is found.
+  const recheck = async (): Promise<ReviewTimeoutVerdict | "held"> => {
+    const cur = await prs(data).get(prKey);
+    if (!cur) return none("no PR row");
+    if (superseded(cur.process_key)) return none("superseded: row owned by another run");
+    if (cur.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review consumed by the poller during reconcile" };
+    if (cur.status !== "waiting_review") return none(`PR row is ${cur.status}`);
+    return "held";
+  };
+  try {
+    const reviews = await bounded(reads.fetchReviews(repo, number));
+    if (reviews === null) return none("reviews unreadable");
+    const assessment = ownedAssessmentWait(readCloserLook(data, prKey), pr.process_key);
+    const notBefore = assessment !== null ? (pr.waiting_since ?? null) : null;
+    if (selectFreshReview(reviews, sampled.lastReviewId, notBefore)) {
+      // No local catch (#791 review): a deadline rejection must reach the outer catch and escalate, never
+      // degrade to a null head (which `isReviewStale` treats as current and would consume the review).
+      const head = await bounded(reads.readHead(repo, number));
+      // An unreadable head fails CLOSED here (#791 review): `isReviewStale` treats a null/blank head as
+      // current, which would consume a possibly-stale review. Throw so the outer catch escalates.
+      if (typeof head !== "string" || head.trim() === "") throw new Error("PR head unreadable");
+      // Select the newest fresh review ON THE CURRENT HEAD, independent of the API's list order and of
+      // whether a newer stale review exists (#791 review): filter by head first, then pick the max id.
+      const fresh = selectFreshReview(
+        reviews.filter((rv) => !isReviewStale(rv.commit_id, head)),
+        sampled.lastReviewId,
+        notBefore,
+      );
+      if (fresh) {
+        const held = await recheck();
+        if (held !== "held") return held;
+        if (!(await consumeReview(data, prKey, sampled, fresh.id))) {
+          const after = await recheck();
+          return after === "held" ? none("review consumption lost a concurrent race") : after;
+        }
+        return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
+      }
+    }
+    const pending = await bounded(reads.reviewPending(repo, number)).catch(() => null);
+    const held = await recheck();
+    if (held !== "held") return held;
+    return none(pending === true ? "Copilot review in flight" : "no fresh review", pending === true);
+  } catch (err) {
+    const held = await recheck().catch(() => "held" as const);
+    if (held !== "held") return held;
+    return none(`reconcile read failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function pollReviews(data: DataLayer, engine: EngineClient, token: string) {
   const waiting = await prs(data).find({ status: "waiting_review" });
   for (const pr of waiting) {
@@ -2655,15 +2812,12 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
       }
       const reviews = await fetchPrReviews(repo, number, token);
       if (reviews === null) return; // no usable transport (no gh, no token) → idle
-      const fresh = reviews
-        // Freshness is `id > last_review_id` ONLY (issue #920) — NOT `submitted_at >= waiting_since`.
-        // `waiting_since` is stamped at park time (after the round), so a review that landed DURING
-        // the round, or one already on the head before the loop started, was permanently excluded and
-        // the wait could only end via the timeout escalation. `last_review_id` already prevents
-        // double-consumption and `isReviewStale` (#799) below rejects reviews of a superseded head.
-        .filter((rv) => isFreshReview(rv, lastId, assessment !== null ? (pr.waiting_since ?? null) : null))
-        .sort((a, b) => a.id - b.id)
-        .pop();
+      // Freshness is `id > last_review_id` ONLY (issue #920) — NOT `submitted_at >= waiting_since`.
+      // `waiting_since` is stamped at park time (after the round), so a review that landed DURING
+      // the round, or one already on the head before the loop started, was permanently excluded and
+      // the wait could only end via the timeout escalation. `last_review_id` already prevents
+      // double-consumption and `isReviewStale` (#799) below rejects reviews of a superseded head.
+      const fresh = selectFreshReview(reviews, lastId, assessment !== null ? (pr.waiting_since ?? null) : null);
       if (!fresh) {
         if (assessment !== null) continue; // awaiting a human assessment — don't nudge Copilot
         // No fresh review yet. Copilot won't re-review a round with no new commit and dismisses
@@ -2710,7 +2864,10 @@ export async function pollReviews(data: DataLayer, engine: EngineClient, token: 
         console.log(`[poller] review ${fresh.id} for ${prKey} superseded by a gate re-entry -> not released`);
         continue;
       }
-      await prs(data).update(prKey, { last_review_id: fresh.id, status: "converging", updated_at: now() });
+      if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key }, fresh.id))) {
+        console.log(`[poller] review ${fresh.id} for ${prKey} consumed concurrently -> not republished`);
+        continue;
+      }
       await engine.publishMessage({
         name: READINESS_READY_MESSAGE,
         correlationKey: prKey,
@@ -4494,6 +4651,7 @@ async function pollJobActivation(
   const base = engineRest.restAddress.replace(/\/+$/, "");
   const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
   await pollJobActivationImpl(data, base, headers);
+  await pollFeatureJobActivationImpl(data, base, headers);
 }
 
 /** Testable core of {@link pollJobActivation}: given the normalised `base` URL and prepared auth
@@ -4564,15 +4722,7 @@ export async function pollJobActivationImpl(
       // the latest deadline if several are open (there is normally at most one). Re-filter on the
       // job type defensively in case the wire `$in` filter is ignored, so a non-agent job (e.g. an
       // internal `pr.*` worker) can never masquerade as a leasing convergence agent.
-      const activated = (body.items ?? [])
-        .filter(
-          (j) =>
-            typeof j.worker === "string" &&
-            j.worker.length > 0 &&
-            agentJobTypes.includes(j.type ?? ""),
-        )
-        .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""))
-        .pop();
+      const activated = latestLeasedJob(body.items ?? [], agentJobTypes);
       if (activated) {
         worker = activated.worker ?? null;
         leaseUntil = activated.deadline ?? null;
@@ -4588,6 +4738,92 @@ export async function pollJobActivationImpl(
         lease_until: leaseUntil,
         updated_at: now(),
       });
+    }
+  }
+}
+
+/** Lease precedence — the ONE rule both job-activation passes share (issue #1071 review): among open
+ * jobs of an allowed type that carry a leasing `worker`, the one with the LATEST lock `deadline` wins,
+ * compared as instants (`Date.parse`), not strings, so differing ISO precisions/offsets order
+ * correctly. A leased job with an unparseable/absent deadline ranks below any dated one; ties keep the
+ * first-seen job, so the result is independent of nothing but the engine's order on exact ties.
+ * Unleased (queued) jobs and other types never win. */
+export function latestLeasedJob(items: readonly JobSearchItem[], types: readonly string[]): JobSearchItem | undefined {
+  let best: JobSearchItem | undefined;
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const j of items) {
+    if (typeof j.worker !== "string" || j.worker.length === 0 || !types.includes(j.type ?? "")) continue;
+    const parsed = j.deadline ? Date.parse(j.deadline) : Number.NaN;
+    const at = Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+    if (!best || at > bestAt) {
+      best = j;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
+/** The implement-cell agent job type a feature run's lease is read from (issue #1071). */
+const FEATURE_AGENT_JOB_TYPE = "senior:feature";
+
+/** Job-activation pass for FEATURE runs (issue #1071): before a feature opens its PR there is no
+ * tracked PR row, so the implementation agent's lease is invisible to the run lookup. For every
+ * `running` feature this resolves the open `senior:feature` job across the feature instance and its
+ * callActivity descendants (the `implement-cell` child) and projects the leasing `worker` + lock
+ * `deadline` onto `feature_runs.active_worker`/`lease_until` — writing only on change. A non-running
+ * run with a stale lease is cleared. Best-effort: a transport failure keeps the last-known values. */
+export async function pollFeatureJobActivationImpl(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+) {
+  for (const run of await featureRunsTracking(data).all()) {
+    const clear = async () => {
+      if (run.active_worker || run.lease_until) {
+        await projectFeatureLease(data, run.feature_key, run.process_key ?? null, run.status, null, null);
+      }
+    };
+    if (run.derived_status !== "running" || !run.process_key) {
+      await clear();
+      continue;
+    }
+    const walk = await searchDescendantInstanceKeys(base, headers, run.process_key);
+    const instances = [run.process_key, ...walk.keys];
+    const items: JobSearchItem[] = [];
+    let failed = false;
+    for (const key of instances) {
+      try {
+        const res = await fetch(`${base}/jobs/search`, {
+          method: "POST",
+          headers: await resolveEngineHeaders(headers),
+          body: JSON.stringify({
+            filter: { type: FEATURE_AGENT_JOB_TYPE, processInstanceKey: key, state: "CREATED" },
+            page: { limit: 20 },
+          }),
+        });
+        if (!res.ok) {
+          failed = true;
+          break;
+        }
+        // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+        const body = (await res.json()) as { items?: JobSearchItem[] };
+        items.push(...(body.items ?? []));
+      } catch (err) {
+        console.error(`[poller] feature job-activation ${run.feature_key}: ${err}`);
+        failed = true;
+        break;
+      }
+    }
+    // An incomplete view can't prove absence — keep last-known and retry next pass.
+    if (failed) continue;
+    const activated = latestLeasedJob(items, [FEATURE_AGENT_JOB_TYPE]);
+    // A queued (unleased) job in a partial walk doesn't prove no lease exists in the unvisited
+    // hierarchy — only a positively-found lease may overwrite last-known on an incomplete walk.
+    if (!walk.complete && !activated) continue;
+    const worker = activated?.worker ?? null;
+    const leaseUntil = activated?.deadline ?? null;
+    if (worker !== (run.active_worker ?? null) || leaseUntil !== (run.lease_until ?? null)) {
+      await projectFeatureLease(data, run.feature_key, run.process_key, run.status, worker, leaseUntil);
     }
   }
 }

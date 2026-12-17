@@ -11,6 +11,7 @@
 // test locks the poller's own STATE TRANSITION (which those cannot), driving the real token-mode
 // transport with a stubbed `fetch` so a differing branch-head SHA vs review `commit_id` is exercised
 // end-to-end. A control with a CURRENT-head review asserts the loop still resumes.
+import { reviewCasOpen } from "../test/reviewCas.ts";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
@@ -132,6 +133,7 @@ test("pollReviews: a STALE review (branch head past the review's commit) nudges 
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
   } as any;
   const { engine, published } = makeEngine();
   const posts: string[] = [];
@@ -165,6 +167,7 @@ test("pollReviews: a CURRENT-head review (control) resumes the loop and publishe
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
   } as any;
   const { engine, published } = makeEngine();
   const posts: string[] = [];
@@ -235,6 +238,7 @@ async function runPoll(row: any, fetchOpts: { reviewCommitId: string; branchHead
   const stores: Record<string, { rows: unknown[]; key: string }> = { pull_requests: { rows: [row], key: "pr_key" } };
   const data = {
     table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
   } as any;
   const { engine, published } = makeEngine();
   const posts: string[] = [];
@@ -289,6 +293,7 @@ test("pollReviews #920/#1176: an owned ASSESSMENT wait does NOT re-accept the un
   };
   const data = {
     table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
     source: () => ({ db }),
   } as any;
   const { engine, published } = makeEngine();
