@@ -249,3 +249,13 @@ test("PR #1330 r5: a released row stays final for its bound incarnation — a de
   raw.exec(`UPDATE feature_runs SET process_key = 'p2', status = 'running' WHERE feature_key = 'o/r#1'`);
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
 });
+
+test("PR #1364 r16: a parent hold in ANOTHER repo is not counted live for the cancelled PR run", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "i/x#1", "running", "p-feat", "o/r#2");
+  pr(raw, "o/r#2", "reviewing");
+  raw.exec(`UPDATE pull_requests SET process_key = 'p-pr' WHERE pr_key = 'o/r#2'`);
+  await acquireRepoLock(data, engine, { repo: "i/x", runKey: "i/x#1", mode: "exclusive", processKey: "p-feat" });
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "p-pr")).confirmed, true);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'i/x#1'`).get() as { state: string }).state !== "released", true);
+});

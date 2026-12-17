@@ -419,10 +419,23 @@ export async function liveRepoLocksForProcess(data: DataLayer, processKey: strin
     `SELECT l."run_key", l."repo" FROM "repo_locks" l WHERE l."state" != '${RELEASED}' AND (
         (l."process_key" = ? AND NOT EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = l."run_key" AND p."process_key" IS NOT NULL AND p."process_key" != ?))
      OR (l."process_key" IS NULL AND l."run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "process_key" = ?))
-     OR l."run_key" IN (SELECT "pr_key" FROM "pull_requests" WHERE "process_key" = ?)
-     OR l."run_key" IN (SELECT f."feature_key" FROM "feature_runs" f JOIN "pull_requests" p ON p."pr_key" = f."pr_key" WHERE p."process_key" = ?))`,
-    [processKey, processKey, processKey, processKey, processKey],
+     OR l."run_key" IN (SELECT "pr_key" FROM "pull_requests" WHERE "process_key" = ?))`,
+    [processKey, processKey, processKey, processKey],
   );
+  // Parent holds retained for a PR this process owns count ONLY in the PR's own repo — the same scope
+  // the release path frees (`releaseRetainingParents` runs per PR repo). A feature's hold in another
+  // repo (e.g. its issue repo) is untouched by this cancel and is not this process's leak.
+  const parents = await db.query<{ run_key: string; repo: string; pr_key: string }>(
+    `SELECT l."run_key", l."repo", f."pr_key" FROM "repo_locks" l JOIN "feature_runs" f ON f."feature_key" = l."run_key"
+       JOIN "pull_requests" p ON p."pr_key" = f."pr_key" WHERE l."state" != '${RELEASED}' AND p."process_key" = ?`,
+    [processKey],
+  );
+  const seen = new Set(rows.map((r) => `${r.run_key}\u0000${r.repo}`));
+  for (const pr of parents) {
+    if (!prInRepo(pr.pr_key, pr.repo) || seen.has(`${pr.run_key}\u0000${pr.repo}`)) continue;
+    seen.add(`${pr.run_key}\u0000${pr.repo}`);
+    rows.push({ run_key: pr.run_key, repo: pr.repo });
+  }
   // A parent hold deliberately RETAINED for a still-live child PR run owned by ANOTHER instance is not a
   // leak of this process (issue #1316 review): it now covers that PR and is freed when the PR settles.
   let n = 0;
