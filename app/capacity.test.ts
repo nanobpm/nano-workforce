@@ -376,3 +376,14 @@ test("#1343 90d waits: hours older than the activation ledger keep their hourly 
   assertEquals(later.tiles.waitP90S, 660);
   assertEquals(later.tiles.waitP90Approx, true);
 });
+
+test("#1343 90d waits: the hour straddling the ledger cutoff keeps its hourly p90 (approximate)", () => {
+  const db = memDb();
+  seedHour(db);
+  rollupCapacity(db, T0 + H + 1);
+  db.run("DELETE FROM agent_job_attempts"); // the straddling hour's activations were pruned
+  // Cutoff lands 15 min into the seeded hour [T0, T0+H).
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 30 * 24 * H + 15 * 60_000 });
+  assertEquals(later.tiles.waitP90S, 660);
+  assertEquals(later.tiles.waitP90Approx, true);
+});

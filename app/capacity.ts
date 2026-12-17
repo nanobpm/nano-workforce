@@ -766,7 +766,12 @@ export function capacitySummary(
     ledgerFromMs === null || ledgerFromMs >= coveredToMs
       ? []
       : activationWaits(db, jobType, new Date(ledgerFromMs).toISOString(), new Date(coveredToMs).toISOString());
-  const olderP90s = ledgerFromMs === null ? [] : points.filter((p) => Date.parse(p.t) + HOUR_MS <= ledgerFromMs && p.waitP90S !== null).map((p) => Number(p.waitP90S));
+  // Only when the ledger cutoff actually truncates coverage: every hour STARTING before it (including
+  // the hour straddling the cutoff, whose earlier activations were pruned) contributes its hourly p90.
+  const ledgerTruncated = ledgerFromMs !== null && coveredFromMs !== null && ledgerFromMs > coveredFromMs;
+  const olderP90s = !ledgerTruncated
+    ? []
+    : points.filter((p) => Date.parse(p.t) < ledgerFromMs && p.waitP90S !== null).map((p) => Number(p.waitP90S));
   const exactP90 = waits.length ? percentile(waits, 90) : null;
   const waitP90S = olderP90s.length ? Math.max(exactP90 ?? 0, ...olderP90s) : exactP90;
   const idleSlotMin = sum((p) => p.idleSlotMinutes);
