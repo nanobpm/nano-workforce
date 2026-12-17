@@ -25,6 +25,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { readEnv } from "./contracts.ts";
 import { fetchDefaultBranch, runGh, useGh } from "./github.ts";
+import { githubFetch } from "./githubTransient.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_IO_TIMEOUT_MS, type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -133,7 +134,8 @@ function str(v: unknown): string | null {
 export function triageGithub(token: string): TriageGithub {
   const rest = async (method: string, path: string, body?: unknown): Promise<unknown> => {
     if (!token) throw new Error("no GitHub transport: gh is unavailable and GITHUB_TOKEN is unset");
-    const r = await fetch(`https://api.github.com/${path}`, {
+    const r = await githubFetch(`https://api.github.com/${path}`, {
+      site: "triage.triage-github",
       method,
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -147,7 +149,7 @@ export function triageGithub(token: string): TriageGithub {
     // every detail and trigger a public request for information the issue already has.
     async issue(repo, issueNumber) {
         const j: unknown = (await useGh())
-          ? JSON.parse(await runGh(["api", `repos/${repo}/issues/${issueNumber}`], { timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS }))
+          ? JSON.parse(await runGh(["api", `repos/${repo}/issues/${issueNumber}`], { site: "triage.triage-github", timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS }))
           : await rest("GET", `repos/${repo}/issues/${issueNumber}`);
         if (j === null || typeof j !== "object") return { author: null, title: null, body: null };
         const user = "user" in j && j.user !== null && typeof j.user === "object" && "login" in j.user ? str(j.user.login) : null;
@@ -157,7 +159,7 @@ export function triageGithub(token: string): TriageGithub {
     },
     async comment(repo, issueNumber, body) {
       if (await useGh()) {
-        const out = await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS });
+        const out = await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { site: "triage.triage-github", timeoutMs: ISSUE_PR_LINK_IO_TIMEOUT_MS });
         return out.trim() || `https://github.com/${repo}/issues/${issueNumber}`;
       }
       const j = await rest("POST", `repos/${repo}/issues/${issueNumber}/comments`, { body });

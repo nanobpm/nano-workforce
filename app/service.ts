@@ -102,6 +102,8 @@ import {
   useGh,
 } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
+import { githubFetch } from "./githubTransient.ts";
+import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage, withGithubStage } from "./githubUsage.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
@@ -5263,6 +5265,25 @@ export async function pollAgentActivationsImpl(
   if (complete && !observationFailed) sampleCapacity(data, seen, Date.now(), liveJobKeys);
 }
 
+let lastGithubUsageRollupHour = -1;
+
+/** One poller tick of GitHub quota observability (issue #1345): store the `GET /rate_limit` body's pool
+ * samples change-only, persist the buffered nwf call records, and fold complete hours into the hourly
+ * rollup (at most once per hour, retried next pass on a deferral). Advisory and best-effort — a failure
+ * is logged, never thrown into the poll loop. */
+export function sampleGithubUsage(data: DataLayer, rateLimitBody: unknown, nowMs: number): void {
+  const db = typeof data.source === "function" ? data.source()?.db : undefined;
+  if (!db) return;
+  try {
+    if (rateLimitBody !== null && rateLimitBody !== undefined) recordRateLimitSamples(db, rateLimitBody, new Date(nowMs).toISOString());
+    flushGithubCalls(db);
+    const hour = Math.floor(nowMs / 3_600_000);
+    if (hour !== lastGithubUsageRollupHour && !rollupGithubUsage(db, nowMs).deferred) lastGithubUsageRollupHour = hour;
+  } catch (err) {
+    console.error(`[poller] github usage sample: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 let lastCapacityRollupHour = -1;
 
 /** Issue #1262: write the change-only capacity sample for this pass and, once per hour, fold complete
@@ -6183,7 +6204,7 @@ export async function lookupMissingPr(
   try {
     if (await useGh()) {
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      const j = JSON.parse(await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], {
+      const j = JSON.parse(await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], { site: "service.lookup-missing-pr",
           timeoutMs,
         })) as {
         state?: string;
@@ -6195,9 +6216,9 @@ export async function lookupMissingPr(
     const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
     // ONE deadline bounds the whole token-mode lookup (both requests and the body read).
     const signal = AbortSignal.timeout(timeoutMs);
-    const r = await fetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { headers, signal });
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "service.lookup-missing-pr", headers, signal });
     if (r.status === 404) {
-      const probe = await fetch(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=1`, { headers, signal });
+      const probe = await githubFetch(`https://api.github.com/repos/${repo}/pulls?state=all&per_page=1`, { site: "service.lookup-missing-pr", headers, signal });
       return probe.ok ? "not_found" : null;
     }
     if (!r.ok) return null;
@@ -8412,12 +8433,12 @@ async function pollOncePass(
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
     await prefetchPrSnapshots(trackedPrRefs(data), token);
-    await pollReviews(data, engine, token);
-    await pollMerges(data, engine, token, engineRest);
+    await withGithubStage("reviews", () => pollReviews(data, engine, token));
+    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
   }
   await pollWaitGate(data);
   if (github) {
-    await reconcileMissingPrRows(data, token, { engine });
+    await withGithubStage("missing-pr", () => reconcileMissingPrRows(data, token, { engine }));
     // Issue #1222 class guard: a PR recorded `merged` that GitHub reports OPEN is retracted (throttled,
     // capped per pass). Runs BEFORE pollFeatureDelivery so a feature reset to `converging` re-derives
     // from the corrected PR row in the same pass. Best-effort — never starves the passes after it; each read
@@ -8428,12 +8449,12 @@ async function pollOncePass(
     } catch (err) {
       console.error(`[poller] false-merge heal: ${err instanceof Error ? err.message : String(err)}`);
     }
-    await pollPromotion(data, engine, token);
+    await withGithubStage("promotion", () => pollPromotion(data, engine, token));
     // #1279 review: a body refresh that exhausted its retries is retried here, independently of
     // whether any dependency edge remains or the PR still waits on one.
     await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
   }
-  await pollFeatureDelivery(data, engine, { github });
+  await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
     try {
@@ -8462,7 +8483,7 @@ async function pollOncePass(
             return v === true;
           };
           if (await live(`${repo}#${n}`)) return true;
-          const subs = await fetchSubIssueKeys(githubRest(token), repo, n);
+          const subs = await fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n);
           if (subs === null) return null;
           for (const key of subs) if (await live(key)) return true;
           if (unknown) return null;

@@ -73,7 +73,7 @@ const GH_TIMEOUT_MS = 30_000;
 async function tokenApi(path: string, init: { method?: string; body?: string } = {}): Promise<Response> {
   const token = process.env.GITHUB_TOKEN ?? "";
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
-  const r = await githubFetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "answer-escalation.token-api",
     ...init,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     signal: AbortSignal.timeout(GH_TIMEOUT_MS),
@@ -84,8 +84,8 @@ async function tokenApi(path: string, init: { method?: string; body?: string } =
 const ghScopeNoteDeps: ScopeNoteDeps = {
   prReferenceText: async (repo, prNumber) => {
     if (await useGh()) {
-      const head = await runGh(["pr", "view", String(prNumber), "--repo", repo, "--json", "title,body", "--jq", '[.title, (.body // "")] | join("\\n")'], { timeoutMs: GH_TIMEOUT_MS });
-      const commits = await runGh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/commits?per_page=100`, "--jq", ".[].commit.message"], { timeoutMs: GH_TIMEOUT_MS });
+      const head = await runGh(["pr", "view", String(prNumber), "--repo", repo, "--json", "title,body", "--jq", '[.title, (.body // "")] | join("\\n")'], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
+      const commits = await runGh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/commits?per_page=100`, "--jq", ".[].commit.message"], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return `${head.trim()}\n${commits.trim()}`;
     }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -102,14 +102,14 @@ const ghScopeNoteDeps: ScopeNoteDeps = {
   },
   comment: async (repo, number, body) => {
     if (await useGh()) {
-      await runGh(["issue", "comment", String(number), "--repo", repo, "--body", body], { timeoutMs: GH_TIMEOUT_MS });
+      await runGh(["issue", "comment", String(number), "--repo", repo, "--body", body], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return;
     }
     await tokenApi(`repos/${repo}/issues/${number}/comments`, { method: "POST", body: JSON.stringify({ body }) });
   },
   isOpenIssue: async (repo, number) => {
     if (await useGh()) {
-      const out = await runGh(["api", `repos/${repo}/issues/${number}`, "--jq", '(.state == "open") and (.pull_request == null)'], { timeoutMs: GH_TIMEOUT_MS });
+      const out = await runGh(["api", `repos/${repo}/issues/${number}`, "--jq", '(.state == "open") and (.pull_request == null)'], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return out.trim() === "true";
     }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -118,7 +118,7 @@ const ghScopeNoteDeps: ScopeNoteDeps = {
   },
   hasNote: async (repo, number, key) => {
     if (await useGh()) {
-      const out = await runGh(["api", "--paginate", `repos/${repo}/issues/${number}/comments?per_page=100`, "--jq", ".[].body"], { timeoutMs: GH_TIMEOUT_MS });
+      const out = await runGh(["api", "--paginate", `repos/${repo}/issues/${number}/comments?per_page=100`, "--jq", ".[].body"], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return out.includes(key);
     }
     for (let page = 1; page <= 50; page++) {

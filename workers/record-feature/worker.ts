@@ -139,7 +139,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       // PR gets its claim VERIFIED (PR merged + touches this issue); a verified claim closes the issue
       // with that evidence instead of escalating. Only an unverifiable claim still escalates.
       if (res.status === "blocked" && issueState === "open" && summary) {
-        const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
+        const rest = githubRest("record-feature.rest", process.env.GITHUB_TOKEN ?? "");
         const verified = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
         if (verified) {
           try {

@@ -17,6 +17,7 @@
 import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { githubFetch, githubHttpErrorFrom, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { withRateLimitCost } from "./githubUsage.ts";
 import { watchedRepos } from "./intermittentTests.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
@@ -136,10 +137,11 @@ export function autoAdoptDecision(
 
 // ── GitHub read (ONE call per repo) ──────────────────────────────────────────────────────────────
 
-const OPEN_PRS_QUERY =
+const OPEN_PRS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){" +
   "pageInfo{hasNextPage endCursor} nodes{number title url headRefName body createdAt isDraft mergeable author{__typename login} labels(first:20){nodes{name}} " +
-  "commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
+  "commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}",
+);
 
 const rec = (v: unknown): Record<string, unknown> | null =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)) : null;
@@ -227,14 +229,14 @@ async function fetchOpenPrPage(repo: string, after: string | null): Promise<unkn
   if (await useGh()) {
     const args = ["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-f", `o=${owner}`, "-f", `r=${name}`];
     if (after !== null) args.push("-f", `after=${after}`);
-    const out = await runGh(args, { timeoutMs: OPEN_PRS_TIMEOUT_MS });
+    const out = await runGh(args, { site: "unmanaged-prs.fetch-open-pr-page", timeoutMs: OPEN_PRS_TIMEOUT_MS });
     const payload: unknown = JSON.parse(out);
     throwOnGraphqlErrors(payload);
     return payload;
   }
   const token = readEnv("GITHUB_TOKEN");
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
-  const r = await githubFetch("https://api.github.com/graphql", {
+  const r = await githubFetch("https://api.github.com/graphql", { site: "unmanaged-prs.fetch-open-pr-page",
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ query: OPEN_PRS_QUERY, variables: { o: owner, r: name, after } }),

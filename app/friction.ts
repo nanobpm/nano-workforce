@@ -24,6 +24,7 @@ import type { AgentHistoryRecord, AgentInstanceSummary, DataLayer, EngineClient 
 import { publicBaseUrl } from "./blackboard.ts";
 import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
+import { githubFetch } from "./githubTransient.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import { serialSync, serialTx } from "./serialTx.ts";
@@ -730,11 +731,12 @@ export function frictionGithub(token: string): FrictionGithub {
         if (Array.isArray(v)) for (const item of v) args.push("-f", `${k}[]=${String(item)}`);
         else args.push("-f", `${k}=${String(v)}`);
       }
-      const out = await runGh(args, { timeoutMs: 60_000 });
+      const out = await runGh(args, { site: "friction.friction-github", timeoutMs: 60_000 });
       return out.trim() === "" ? null : JSON.parse(out);
     }
     if (!token) throw new Error("friction sweep: no GitHub transport (no gh CLI and no GITHUB_TOKEN)");
-    const r = await fetch(`https://api.github.com/${path}`, {
+    const r = await githubFetch(`https://api.github.com/${path}`, {
+      site: "friction.friction-github",
       method,
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
