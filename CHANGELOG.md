@@ -1,3 +1,10 @@
+## [0.262.0](https://github.com/nanobpm/nano-workforce/compare/v0.261.0...v0.262.0) (2026-12-17)
+
+### Features
+
+* **retro:** create/adopt the promotion PR after the supervisor push ([#1297](https://github.com/nanobpm/nano-workforce/issues/1297)) ([5276b8e](https://github.com/nanobpm/nano-workforce/commit/5276b8e72981627927b1edab09ecf3ae2cf80fdd)), closes [#1199](https://github.com/nanobpm/nano-workforce/issues/1199)
+* **ui:** show staged delivery-graph proposals at the top of the Delivery graphs page ([#1342](https://github.com/nanobpm/nano-workforce/issues/1342)) ([3b913da](https://github.com/nanobpm/nano-workforce/commit/3b913da53a3c4d338f208f9787314118e837326e))
+
 ## [0.261.0](https://github.com/nanobpm/nano-workforce/compare/v0.260.2...v0.261.0) (2026-12-17)
 
 ### Features
