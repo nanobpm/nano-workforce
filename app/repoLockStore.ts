@@ -350,6 +350,20 @@ async function parkFenceAllows(data: DataLayer, repo: string, runKey: string, jo
   return fence !== null && mine !== null && mine > fence;
 }
 
+/** Whether a parking release `jobKey` may park `runKey`'s row: true when no park was ever applied
+ *  (no recorded fence), else only for a job key strictly newer than the last applied park's. Fails
+ *  closed: an unparseable/absent key never passes a recorded fence. */
+async function parkReplayAllows(data: DataLayer, repo: string, runKey: string, jobKey: string | null): Promise<boolean> {
+  const rows = await data
+    .open()
+    .query<{ park_fence: string | null }>(`SELECT "park_fence" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, runKey]);
+  const recorded = rows[0]?.park_fence ?? null;
+  if (recorded == null) return true;
+  const fence = keyOf(recorded);
+  const mine = keyOf(jobKey);
+  return fence !== null && mine !== null && mine > fence;
+}
+
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
  *  {@link ADMITTED}). Idempotent and non-destructive: an existing row (a prior incarnation's hold or
  *  tombstone) is left alone — the new incarnation's fenced acquire takes it over. */
@@ -503,6 +517,12 @@ export async function releaseRepoLock(
     const from = input.park ? `"state" IN ('held','queued')` : `"state" != '${RELEASED}'`;
     // A park stamps the parking job's key as the fence only its later resume acquire can pass.
     const fence = input.park ? `, "park_fence" = ?` : "";
+    // Replay fence for the park itself: once a park has been applied, only a STRICTLY newer parking job
+    // may park the row again. A delayed duplicate (or an older/keyless/garbled) park release must never
+    // re-park the hold its own post-wait resume re-acquired, or regrant would admit conflicting work.
+    if (input.park && !(await parkReplayAllows(data, input.repo, input.runKey, input.jobKey ?? null))) {
+      return { released: false, granted: [] };
+    }
     const res = await data.open().exec(
       `UPDATE "repo_locks" SET "state" = '${target}'${fence} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${guard}`,
       [...(input.park ? [input.jobKey ?? null] : []), input.repo, input.runKey, ...(pk ? [pk] : [])],

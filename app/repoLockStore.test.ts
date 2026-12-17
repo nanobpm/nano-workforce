@@ -555,3 +555,23 @@ test("review #1392 r5: a delayed duplicate of a PRE-park acquire cannot regrant 
   // The resume acquire (minted after the park) re-queues and is granted.
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "300" })).granted, true);
 });
+
+test("review #1392 r7: a delayed duplicate PARK release cannot re-park a resumed hold", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  const stateOf = () => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string }).state;
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "100" })).granted, true);
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "200" })).released, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "300" })).granted, true);
+  // Replayed (already-applied), older, keyless and garbled park releases all leave the resumed hold alone.
+  for (const jobKey of ["200", "150", null, "x"]) {
+    assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey })).released, false);
+    assertEquals(stateOf(), "held");
+  }
+  // Conflicting work therefore stays queued behind the resumed hold.
+  feature(raw, "o/r#2", "running", "p-2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p-2", jobKey: "310" })).granted, false);
+  // A genuinely newer park (a later prerequisite wait) still parks.
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "400" })).released, true);
+  assertEquals(stateOf(), "parked");
+});
