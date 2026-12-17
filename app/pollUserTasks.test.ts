@@ -9,6 +9,7 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
 import { pollUserTasks } from "./service.ts";
+import { readinessEscalationQuestion } from "./userTasks.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory table double, mirrors featureEscalation.test.ts
 function memData(seed: Record<string, any[]> = {}): { data: DataLayer; stores: Record<string, any[]> } {
@@ -300,7 +301,12 @@ test("pollUserTasks: projects a readiness-escalation-pf preflight task on a feat
   assertEquals(byKey["ut-readiness-pf"].subject_type, "feature");
   assertEquals(byKey["ut-readiness-pf"].subject_key, "o/r#674");
   assertEquals(byKey["ut-readiness-pf"].subject_title, "Ship the widget");
-  assertEquals(byKey["ut-readiness-pf"].question, "waiting on @scope/upstream@1.2.0 · re-checks every 30s");
+  assertEquals(
+    byKey["ut-readiness-pf"].question,
+    readinessEscalationQuestion("waiting on @scope/upstream@1.2.0 · re-checks every 30s", "feature-preflight"),
+  );
+  // Issue #1350: the feature preflight's question names the blocker and what acknowledge means.
+  assertEquals(String(byKey["ut-readiness-pf"].question).includes("Acknowledge = keep waiting"), true);
   assertEquals(byKey["ut-readiness-pf"].form_key, "26");
 });
 
@@ -331,7 +337,12 @@ test("pollUserTasks: projects a readiness-escalation wait-gate task on a plan, w
   assertEquals(byKey["ut-readiness"].kind_label, "Readiness escalation");
   assertEquals(byKey["ut-readiness"].subject_type, "plan");
   assertEquals(byKey["ut-readiness"].subject_key, "o/r#700");
-  assertEquals(byKey["ut-readiness"].question, "escalated · still waiting on @scope/producer@2.0.0 after 24h");
+  assertEquals(
+    byKey["ut-readiness"].question,
+    readinessEscalationQuestion("escalated · still waiting on @scope/producer@2.0.0 after 24h", "wait-gate"),
+  );
+  // A wait-gate acknowledge releases the gate — it must not promise a quiet re-check (issue #1350).
+  assertEquals(String(byKey["ut-readiness"].question).includes("keep waiting"), false);
 });
 
 test("pollUserTasks: projects a merge-loop wait-merge-answer escalation into user_tasks as \"PR merge\"", async () => {

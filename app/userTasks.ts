@@ -441,13 +441,30 @@ export function latestTrialMergeQuestion(audits: readonly TrialMergeAuditRow[]):
  *  on `feature_runs.delivery_label`. Prefer whichever the subject supplies; fall back to a static
  *  readiness-stalled line so the Tasks grid never renders a blank question for a parked gate.
  *  Always returns a non-empty string — the static fallback guarantees a question is never blank. */
-export function readinessEscalationQuestion(label?: string | null): string {
-  const t = typeof label === "string" ? label.trim() : "";
-  return (
-    t ||
-    "The readiness preflight timed out before its ReadinessProbe went green. Proceed against the (now-published) upstream, or abandon the gate."
-  );
+/** The quiet re-check window an ACKNOWLEDGED feature readiness gate waits before it re-escalates
+ *  (issue #1350) — mirrors the `be_pf_probe_timeout` FEEL in `resources/processes/feature.bpmn`. */
+export const READINESS_ACK_RECHECK_CAP = "P1D";
+
+export function readinessEscalationQuestion(label?: string | null, gate: "feature-preflight" | "wait-gate" = "feature-preflight"): string {
+  const t = typeof label === "string" ? label.trim().replace(/[.\s]+$/, "") : "";
+  // Issue #1350: never claim the upstream is published — the gate only escalates because the probe
+  // has NOT gone green. Name the blocker when the subject supplies it, and spell out what each answer
+  // does, including the quiet re-check window an acknowledge buys.
+  const what = t
+    ? `The readiness preflight timed out while still ${/^waiting on /i.test(t) ? t : `waiting: ${t}`}.`
+    : "The readiness preflight timed out before its ReadinessProbe went green — the upstream is not ready yet.";
+  // Only the feature preflight's acknowledge re-parks the probe loop (feature.bpmn `pf_escalationAcked`);
+  // a standalone wait-gate's acknowledge releases the gate, so proceeding means going on without it.
+  return `${what} ${gate === "feature-preflight" ? READINESS_ESCALATION_CHOICES : WAIT_GATE_ESCALATION_CHOICES}`;
 }
+
+/** The answer semantics for a standalone wait-gate readiness escalation (acknowledge releases it). */
+export const WAIT_GATE_ESCALATION_CHOICES = "Acknowledge = proceed without the upstream. Abandon = fail the gate.";
+
+/** The answer semantics appended to every feature-preflight readiness escalation question (issue #1350). */
+export const READINESS_ESCALATION_CHOICES =
+  `Acknowledge = keep waiting: the gate keeps re-checking silently and proceeds as soon as the upstream lands, re-escalating only if it is still not ready after ${READINESS_ACK_RECHECK_CAP}. Abandon = end the run.`;
+
 export interface PrEscalationRow {
   id: number;
   pr_key: string;

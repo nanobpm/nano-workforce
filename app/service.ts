@@ -9100,7 +9100,10 @@ async function reconcileEscalationInboxPass(
         // The leading readiness/capability gate stalled: surface WHAT it is waiting on. The wait-gate
         // projection already rendered that clause on the subject row (`plans.wait_gate_label`, or the
         // feature preflight's `delivery_label`), with a static readiness-stalled fallback (#674).
-        question = readinessEscalationQuestion(subj?.waitGateLabel ?? null);
+        question = readinessEscalationQuestion(
+          subj?.waitGateLabel ?? null,
+          elementId === READINESS_ESCALATION_PF_ELEMENT ? "feature-preflight" : "wait-gate",
+        );
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);

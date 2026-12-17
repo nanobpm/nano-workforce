@@ -293,6 +293,49 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
     }
   });
 
+  test("ACK QUIET (issue #1350): an acknowledged gate does not re-escalate within the next probeTimeout window while the upstream stays open", async () => {
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ACK QUIET e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#13",
+          issue: "owner/repo#13",
+          readinessProbes: [{ kind: "command", target: "upstream-landed", onTimeout: "escalate" }],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#13",
+        }),
+      });
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const escalations = async () =>
+        (await app.engine.searchUserTasks({ processInstanceKey })).filter(
+          (t) => t.elementId === "readiness-escalation-pf" && !acked.has(t.userTaskKey),
+        );
+      const acked = new Set<string>();
+      const open = await escalations();
+      assert.equal(open.length, 1, "the stalled probe escalates once");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
+      acked.add(open[0].userTaskKey);
+      await app.settle();
+      // Several full probeTimeout (PT1M) windows pass with the upstream still open: before #1350 this
+      // re-escalated every window; an acknowledged gate now re-checks quietly for P1D.
+      for (let i = 0; i < 40; i++) await app.advanceTime(16_000);
+      await app.settle();
+      assert.equal((await escalations()).length, 0, "an acknowledged gate must not re-escalate within the next window");
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
   test("ABANDON (issue #1244): abandoning a stalled-probe escalation ends the run WITHOUT dispatching", async () => {
     const previousExec = __setProbeExecForTest({
       run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),

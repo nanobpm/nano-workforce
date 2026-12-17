@@ -26,7 +26,7 @@ import {
   recordAutoResolveEscalationsSource,
   resolveAutoResolveEscalations,
 } from "./autoResolveEscalations.ts";
-import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
+import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
@@ -142,6 +142,17 @@ export interface FeatureRun {
   list_bucket: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Pure: the `delivery_label` a readiness-gated (`blockedOn`/`readiness`) dispatch starts with — the
+ *  real blockers the preflight parks on (issue #1350), so the readiness escalation question names them
+ *  instead of a generic fallback. A `blockedOn` handle only releases once its issue closes / PR merges,
+ *  so its displayed state while parked is "still open". `null` for an ungated run. */
+export function readinessWaitLabel(probes: readonly ReadinessProbe[] | null | undefined): string | null {
+  const targets = blockedOnOf(probes);
+  if (!targets || targets.length === 0) return null;
+  const parts = targets.map((t) => (/^[^\s#]+\/[^\s#]+#\d+$/.test(t) ? `${t} (still open: not yet closed/merged)` : t));
+  return `waiting on ${parts.join(", ")}`;
 }
 
 export const FEATURE_RUN_STATUSES = [
@@ -858,7 +869,7 @@ async function startFeatureSerialized(
       // exists, so a poller-driven convergence (re-)enrollment recovers it with no job variables.
       custom_instructions: instructions,
       outcome: null,
-      delivery_label: null,
+      delivery_label: readinessWaitLabel(readinessProbes),
       // Clear the operator tick-off so a re-dispatched run is NOT silently dropped into History when
       // it next settles: a stale `acknowledged_at` from the prior terminal run would make
       // `deriveListBucket` flip the row to 'history' the moment it completes again, skipping the
@@ -888,7 +899,7 @@ async function startFeatureSerialized(
       // survives a worker/poller enrollment race or an interrupted handoff.
       custom_instructions: instructions,
       outcome: null,
-      delivery_label: null,
+      delivery_label: readinessWaitLabel(readinessProbes),
       created_at: ts,
       launched_at: ts,
       updated_at: ts,
