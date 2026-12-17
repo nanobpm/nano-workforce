@@ -2717,6 +2717,9 @@ export async function reconcileReviewTimeout(
       // No local catch (#791 review): a deadline rejection must reach the outer catch and escalate, never
       // degrade to a null head (which `isReviewStale` treats as current and would consume the review).
       const head = await bounded(reads.readHead(repo, number));
+      // An unreadable head fails CLOSED here (#791 review): `isReviewStale` treats a null/blank head as
+      // current, which would consume a possibly-stale review. Throw so the outer catch escalates.
+      if (typeof head !== "string" || head.trim() === "") throw new Error("PR head unreadable");
       // Select the newest fresh review ON THE CURRENT HEAD, independent of the API's list order and of
       // whether a newer stale review exists (#791 review): filter by head first, then pick the max id.
       const fresh = selectFreshReview(

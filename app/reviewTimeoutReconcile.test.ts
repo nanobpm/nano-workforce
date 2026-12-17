@@ -259,3 +259,23 @@ test("#791: consumeReview wins once per sampled cursor (poller and reconcile sha
   assertEquals(await consumeReview(data, "o/r#1", { lastReviewId: 5, processKey: null }, 8), false);
   assertEquals(rows[0].last_review_id, 9);
 });
+
+test("#791 reconcile: an unreadable head (null, blank, or thrown) escalates instead of consuming the review", async () => {
+  const variants: Array<[string, ReviewTimeoutReads["readHead"]]> = [
+    ["null", async () => null],
+    ["blank", async () => "  "],
+    ["thrown", async () => { throw new Error("head 502"); }],
+  ];
+  for (const [label, readHead] of variants) {
+    const { data, rows } = memData(waiting());
+    const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+      fetchReviews: async () => [{ id: 9, state: "COMMENTED", submitted_at: "x", commit_id: "old" }],
+      readHead,
+    }));
+    assertEquals(v.reviewFound, false, label);
+    assertEquals(v.reviewPending, false, label);
+    assert(v.detail.startsWith("reconcile read failed"), `${label}: ${v.detail}`);
+    assertEquals(rows[0].last_review_id, 5, `${label}: not consumed`);
+    assertEquals(rows[0].status, "waiting_review", label);
+  }
+});
