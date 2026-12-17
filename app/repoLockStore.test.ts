@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -329,4 +329,12 @@ test("graph lock sweep: an active run's locks, a superseded incarnation's lock, 
   assertEquals(lockState(raw, "g:n0:lock"), "held");
   assertEquals(lockState(raw, "g:n1:lock"), "released");
   assertEquals(lockState(raw, "other:n0:lock"), "held");
+});
+
+test("graphRunKeyOfLock derives the exact owning graph run key", () => {
+  assertEquals(graphRunKeyOfLock("deploy:n0:lock"), "deploy");
+  assertEquals(graphRunKeyOfLock("a:b:n0:lock"), "a:b");
+  assertEquals(graphRunKeyOfLock("deploy::lock"), null);
+  assertEquals(graphRunKeyOfLock("n0:lock"), null);
+  assertEquals(graphRunKeyOfLock("deploy:n0"), null);
 });

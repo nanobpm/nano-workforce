@@ -180,9 +180,9 @@ async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKe
     [processKey],
   );
   if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(r.status));
-  const owners = (await db.query<{ run_key: string; process_key: string | null }>(`SELECT "run_key", "process_key" FROM "delivery_graph_runs"`)).filter((r) =>
-    runKey.startsWith(`${r.run_key}:`),
-  );
+  const ownerKey = graphRunKeyOfLock(runKey);
+  if (ownerKey === null) return true;
+  const owners = await db.query<{ run_key: string }>(`SELECT "run_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [ownerKey]);
   return owners.length === 0;
 }
 
@@ -370,6 +370,19 @@ export async function releaseGraphRunLocksConfirmed(
  *  graph. BPMN element ids are NCNames (no `:`), so a key of another graph whose run key merely starts
  *  with `<graphRunKey>:` (e.g. `deploy:child:n0:lock` vs graph `deploy`) never matches. Compared in JS
  *  so no SQL/JS string-length unit mismatch (UTF-16 vs code points) can hide a row. */
+/** The ONE owner derivation for a node-qualified graph-step lock key (`<graphRunKey>:<element>:lock`,
+ *  element colon-free): the owning graph run key, or null when the key is not of that shape. Lets the
+ *  sweep and the fence look owners up by exact key instead of scanning every historical run. */
+export function graphRunKeyOfLock(lockRunKey: string): string | null {
+  const suffix = ":lock";
+  if (!lockRunKey.endsWith(suffix)) return null;
+  const head = lockRunKey.slice(0, lockRunKey.length - suffix.length);
+  const cut = head.lastIndexOf(":");
+  if (cut <= 0 || cut === head.length - 1) return null;
+  const owner = head.slice(0, cut);
+  return isGraphNodeLockKey(owner, lockRunKey) ? owner : null;
+}
+
 export function isGraphNodeLockKey(graphRunKey: string, lockRunKey: string): boolean {
   const prefix = `${graphRunKey}:`;
   const suffix = ":lock";
@@ -418,13 +431,23 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
   if (rows.length === 0) return 0;
   const gv = trackingTargetFor("delivery_graph_runs");
   const active = new Set(activeStatusesFor("delivery_graph_runs"));
-  const runs = await db.query<{ run_key: string; process_key: string | null; status: string }>(
-    `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}"`,
-    [],
-  );
+  // Fetch ONLY the owners the candidate locks name (terminal ones included), keyed for O(1) lookup —
+  // never every historical run (completed runs are retained, so a full scan grows without bound).
+  const ownerKeys = [...new Set(rows.map((r) => graphRunKeyOfLock(r.run_key)).filter((k): k is string => k !== null))];
+  if (ownerKeys.length === 0) return 0;
+  const runs = new Map<string, { process_key: string | null; status: string }>();
+  for (let i = 0; i < ownerKeys.length; i += 500) {
+    const chunk = ownerKeys.slice(i, i + 500);
+    const found = await db.query<{ run_key: string; process_key: string | null; status: string }>(
+      `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
+      chunk,
+    );
+    for (const r of found) runs.set(r.run_key, r);
+  }
   let released = 0;
   for (const row of rows) {
-    const owner = runs.find((r) => isGraphNodeLockKey(r.run_key, row.run_key));
+    const ownerKey = graphRunKeyOfLock(row.run_key);
+    const owner = ownerKey === null ? undefined : runs.get(ownerKey);
     if (!owner) continue;
     const live = active.has(owner.status) && (row.process_key === null || row.process_key === owner.process_key);
     if (live) continue;
