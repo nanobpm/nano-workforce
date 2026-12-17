@@ -135,6 +135,7 @@ async function bootFeature(
   parentStates: string[],
   firstResult: Record<string, unknown> = { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" },
   resumeResult: Record<string, unknown> = { status: "opened", pr: "o/r#9" },
+  middleResults: Record<string, unknown>[] = [],
 ) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
@@ -156,7 +157,7 @@ async function bootFeature(
   await engine.registerWorker("senior:feature", (job) => {
     agentRuns.push({ vars: vars(job), lockHeld: held });
     if (agentRuns.length === 1) return firstResult;
-    return resumeResult;
+    return middleResults[agentRuns.length - 2] ?? resumeResult;
   });
   for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.ensure-base-branch", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
   await engine.registerWorker("pr.delivery-precheck", () => ({ deliveryVerdict: "none" }));
@@ -246,4 +247,24 @@ test("review #1392 r8: a merged-parent resume does not inherit the parked attemp
     recorded.every((r) => r.pr !== "o/r#55"),
     "a resumed result that omits pr never reuses the parked attempt's key",
   );
+});
+
+test("review #1392 r13: an operator's escalation answer survives park + resume, so the question is never re-asked", async () => {
+  const { engine, agentRuns } = await bootFeature(
+    ["open", "merged"],
+    { status: "escalated", question: "Wait for o/r#7 or stack on it?" },
+    { status: "opened", pr: "o/r#9" },
+    [{ status: "waiting", blockedOnPr: "o/r#7", summary: "waiting on o/r#7 as instructed" }],
+  );
+  const [task] = await escalations(engine);
+  assert(task, "the first attempt escalated to a human");
+  await engine.completeUserTask(task.userTaskKey, { resolution: "answer", answer: "Wait for o/r#7 to merge." });
+  await settle();
+  assertEquals(agentRuns.length, 2, "the answer re-dispatched the agent");
+  assertEquals(agentRuns[1].vars.answer, "Wait for o/r#7 to merge.");
+  await engine.advanceTime(11 * 60_000);
+  await settle();
+  assertEquals(agentRuns.length, 3, "the merged parent resumed the parked run");
+  assertEquals(agentRuns[2].vars.answer, "Wait for o/r#7 to merge.", "the resumed agent still carries the operator's answer");
+  assertEquals((await escalations(engine)).length, 0, "the answered question is never asked again");
 });

@@ -488,6 +488,7 @@
           <zeebe:input source="=true" target="parkInCaller" />
           <zeebe:input source="=if (is defined(prerequisiteQuestion)) then prerequisiteQuestion else null" target="prerequisiteQuestion" />
           <zeebe:input source="=if (is defined(retryNudge)) then retryNudge else null" target="retryNudge" />
+          <zeebe:input source="=if (is defined(parkedAnswer)) then parkedAnswer else null" target="answer" />
           <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if (is defined(summary)) then summary else null" target="summary" />
           <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />
@@ -497,6 +498,7 @@
           <zeebe:output source="=if (is defined(prerequisitePr)) then prerequisitePr else null" target="prerequisitePr" />
           <zeebe:output source="=null" target="prerequisiteQuestion" />
           <zeebe:output source="=null" target="retryNudge" />
+          <zeebe:output source="=if (is defined(prerequisitePr) and prerequisitePr != null and is defined(answer)) then answer else null" target="parkedAnswer" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_implementing</bpmn:incoming>
