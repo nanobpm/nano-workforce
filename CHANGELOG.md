@@ -1,3 +1,9 @@
+## [0.263.2](https://github.com/nanobpm/nano-workforce/compare/v0.263.1...v0.263.2) (2026-12-17)
+
+### Bug Fixes
+
+* **workers:** fail the job on missing required variables (status, prKey) ([#1374](https://github.com/nanobpm/nano-workforce/issues/1374)) ([d5b1666](https://github.com/nanobpm/nano-workforce/commit/d5b1666129d22f51e7183db1cb9c27df9a2c9db5)), closes [#1369](https://github.com/nanobpm/nano-workforce/issues/1369)
+
 ## [0.263.1](https://github.com/nanobpm/nano-workforce/compare/v0.263.0...v0.263.1) (2026-12-17)
 
 ### Bug Fixes
