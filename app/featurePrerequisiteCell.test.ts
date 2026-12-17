@@ -101,7 +101,7 @@ test("an ordinary escalation without a prerequisite PR still reaches a human", a
 // Human decision on PR #1392: a 7-day wait must never hold the repo lock. feature.bpmn passes
 // `parkInCaller`, so the cell hands the park back; the feature run RELEASES its lock, parks on the
 // canonical `prerequisite-wait` process, and re-acquires the lock only once the parent has settled.
-async function bootFeature(parentStates: string[]) {
+async function bootFeature(parentStates: string[], firstResult: Record<string, unknown> = { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" }) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([model("feature"), model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
@@ -114,14 +114,14 @@ async function bootFeature(parentStates: string[]) {
     lockLog.push("acquire");
     return { lockGranted: true };
   });
-  await engine.registerWorker("lock.release", () => {
+  await engine.registerWorker("lock.release", (job) => {
     held = false;
-    lockLog.push("release");
+    lockLog.push(vars(job).park === true ? "park" : "release");
     return {};
   });
   await engine.registerWorker("senior:feature", (job) => {
     agentRuns.push({ vars: vars(job), lockHeld: held });
-    if (agentRuns.length === 1) return { status: "waiting", blockedOnPr: "o/r#7", summary: "needs o/r#7" };
+    if (agentRuns.length === 1) return firstResult;
     return { status: "opened", pr: "o/r#9" };
   });
   for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.ensure-base-branch", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
@@ -162,7 +162,7 @@ test("a feature run parked behind its parent PR holds NO repo lock while it wait
   const { engine, agentRuns, probes, lockLog, isHeld } = await bootFeature(["open", "open", "merged"]);
   assertEquals(agentRuns.length, 1);
   assert(agentRuns[0].lockHeld, "the first attempt ran under the lock");
-  assertEquals(lockLog, ["acquire", "release"], "parking released the lock");
+  assertEquals(lockLog, ["acquire", "park"], "parking released the lock as a resumable park");
   assert(!isHeld(), "a parked run holds no repo lock");
   assertEquals(probes, [{ state: "open", lockHeld: false }]);
   await engine.advanceTime(11 * 60_000);
@@ -174,8 +174,19 @@ test("a feature run parked behind its parent PR holds NO repo lock while it wait
   assertEquals(agentRuns.length, 2, "the parent merging resumed the run");
   assert(agentRuns[1].lockHeld, "the resumed attempt re-acquired the lock first");
   assert(String(agentRuns[1].vars.appendPrompt).includes("parent merged"), "the re-run is told the parent merged");
-  assertEquals(lockLog, ["acquire", "release", "acquire", "release"]);
+  assertEquals(lockLog, ["acquire", "park", "acquire", "release"]);
   assertEquals((await escalations(engine)).length, 0);
+});
+
+test("review #1392: a LEGACY escalated result whose parent then merges resumes the agent, not a human", async () => {
+  const { engine, agentRuns, lockLog } = await bootFeature(["merged"], {
+    status: "escalated",
+    question: "Blocked until o/r#7 merges",
+    blockedOnPr: "o/r#7",
+  });
+  assertEquals(agentRuns.length, 2, "the merged parent re-dispatched the agent");
+  assertEquals((await escalations(engine)).length, 0, "the inherited escalated status/question never reaches a human");
+  assertEquals(lockLog, ["acquire", "park", "acquire", "release"]);
 });
 
 test("a feature run whose parent closes unmerged escalates once — after re-acquiring the lock, never while parked", async () => {
@@ -183,5 +194,5 @@ test("a feature run whose parent closes unmerged escalates once — after re-acq
   const open = await escalations(engine);
   assertEquals(open.length, 1, "one escalation for the closed parent");
   assertEquals(agentRuns.length, 1, "the agent is not re-run before the human answers");
-  assertEquals(lockLog, ["acquire", "release", "acquire"]);
+  assertEquals(lockLog, ["acquire", "park", "acquire"]);
 });

@@ -35,7 +35,10 @@ const ADMITTED = "admitted";
  *  review): holding it there can deadlock (PR A holds shared waiting on PR B, an exclusive run X queues
  *  behind A, and B's convergence acquire queues behind X). Not live — the grant rule ignores it — but the
  *  row keeps the run lock-aware (never an implicit legacy holder), and only a parked row is revived by
- *  {@link reacquireParkedPrRunLock} when the dependencies clear. Any release finalises it. */
+ *  {@link reacquireParkedPrRunLock} when the dependencies clear. Any release finalises it.
+ *  The same state also parks a feature run that released its lock only to WAIT behind an unmerged parent
+ *  PR (issue #1384): that (non-PR) run's own incarnation's next acquire re-queues it. A cancel still
+ *  releases it for good. */
 const PARKED = "parked";
 
 /** States that are a live request/hold the grant rule sees. */
@@ -384,9 +387,12 @@ export async function acquireRepoLock(
           -- process must not revive it (e.g. while that run waits on an operator after lock-release-blocked).
           -- Only an unbound (pre-173) row, an unfenced acquire, or a NEW incarnation (below) may requeue it.
           OR ("repo_locks"."state" = '${RELEASED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL))
+          -- A PARKED feature row (issue #1384) is a deliberate, resumable release: its own incarnation (or an
+          -- unfenced acquire) re-queues it. A parked PR-run hold is revived only by reacquireParkedPrRunLock.
+          OR (NOT ? AND "repo_locks"."state" = '${PARKED}' AND ("repo_locks"."process_key" IS NULL OR excluded."process_key" IS NULL OR "repo_locks"."process_key" = excluded."process_key"))
           OR (excluded."process_key" IS NOT NULL AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key"
               AND NOT (? AND "repo_locks"."state" IN ('held','queued')))`,
-      [input.repo, input.runKey, input.mode, ts, pk, isPrRun ? 1 : 0],
+      [input.repo, input.runKey, input.mode, ts, pk, isPrRun ? 1 : 0, isPrRun ? 1 : 0],
     );
     // A PR run's live hold FOLLOWS the run across its instances (issue #1316 review): the
     // merge→convergence continuations (`pr.reconverge`, `handoffWaitingMergeToConvergence`) start a new
@@ -432,7 +438,7 @@ export async function acquireRepoLock(
 export async function releaseRepoLock(
   data: DataLayer,
   engine: LockEngine | null,
-  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean },
+  input: { repo: string; runKey: string; processKey?: string | null; park?: boolean; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean },
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
@@ -456,8 +462,11 @@ export async function releaseRepoLock(
     // one), so a superseded instance's late release never frees its replacement's lock.
     const pk = input.processKey ?? null;
     const guard = pk ? ` AND ("process_key" IS NULL OR "process_key" = ?)` : "";
+    // A park only parks a LIVE row (never revives a final release); a final release also finalises a parked one.
+    const target = input.park ? PARKED : RELEASED;
+    const from = input.park ? `"state" IN ('held','queued')` : `"state" != '${RELEASED}'`;
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
+      `UPDATE "repo_locks" SET "state" = '${target}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${guard}`,
       [input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
     const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);

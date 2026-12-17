@@ -93,13 +93,15 @@ test("two cells of one plan waiting on the same parent keep separate edges; sett
   });
 });
 
-test("a parked edge whose owning run was cancelled (terminated or pruned) leaves /status", async () => {
+test("a parked edge whose owning wait was cancelled leaves /status; a live wait with NO lifecycle fact stays", async () => {
   await withApp(async (data) => {
     const app = { data, log } as never;
     const open = makeProbe(async () => ({ merged: false, state: "open" }));
-    for (const pi of ["PI-live", "PI-term", "PI-gone"]) await open(job({ prerequisitePr: "o/r#7", subjectKey: pi }, pi), app);
+    for (const pi of ["PI-live", "PI-nofact", "PI-term", "PI-done"]) await open(job({ prerequisitePr: "o/r#7", subjectKey: pi }, pi), app);
     instanceState(data, "PI-live", "ACTIVE");
     instanceState(data, "PI-term", "TERMINATED");
-    assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-live"]);
+    instanceState(data, "PI-done", "COMPLETED");
+    // Urban's reconciler records terminal facts only (review #1392): a live wait usually has NO row.
+    assertEquals(readParkedPrerequisites(data).map((p) => p.processInstanceKey), ["PI-live", "PI-nofact"]);
   });
 });

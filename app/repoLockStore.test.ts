@@ -509,3 +509,30 @@ test("PR #1504 review: while a restarted plan's key is unbound, a delayed OLD ac
   const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = ?`).get(runKey) as Record<string, string>;
   assertEquals({ ...row }, { state: "held", process_key: "p-new" });
 });
+
+test("review #1392: a run that PARKS its lock (prerequisite wait) re-acquires it with the same incarnation", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1" })).granted, true);
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true })).released, true);
+  const parked = raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string };
+  assertEquals(parked.state, "parked");
+  // A parked row is not a live hold: another exclusive run is granted while this one waits on its parent.
+  feature(raw, "o/r#2", "running", "p-2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p-2" })).granted, true);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", processKey: "p-2" });
+  // Parent settled: the SAME incarnation re-acquires its parked lock instead of wedging in waiting_lock.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1" })).granted, true);
+  assertEquals(statusOf(raw, "o/r#1"), "running");
+});
+
+test("review #1392: a FINAL release stays final for its incarnation, and cancel frees a parked lock", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1" });
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true });
+  assertEquals(await liveRepoLocksForProcess(data, "p-1"), 1);
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "p-1"), 1);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string }).state, "released");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1" })).granted, false);
+});

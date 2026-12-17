@@ -134,10 +134,12 @@ export function settlePrerequisite(
   );
 }
 
-/** Every follow-up currently parked behind an unmerged parent PR, oldest first. A `parked` row is
- *  only shown while its owning implement-cell instance is ACTIVE in the framework's engine-lifecycle
- *  projection (`_urban_instance_state`): a cancelled/terminated run leaves no live probe loop to settle
- *  its edge, so a lifecycle filter (not a second settlement path) keeps `/status` honest. Best-effort:
+/** Every follow-up currently parked behind an unmerged parent PR, oldest first. The owning
+ *  `prerequisite-wait` instance is tracked through the manifest's `instanceTracking` binding on
+ *  `feature_prerequisites.process_key`, so the framework reconciler records a TERMINATED fact in
+ *  `_urban_instance_state` when the wait is cancelled (directly or with its parent run). That
+ *  reconciler records terminal facts only, never ACTIVE snapshots, so a parked row is shown UNLESS its
+ *  owner has a terminal fact — never "only while ACTIVE", which would hide every live wait. Best-effort:
  *  a store predating migration 179 reads as an empty queue. */
 export function readParkedPrerequisites(data: DataLayer): ParkedFeature[] {
   let db: ReturnType<typeof table>;
@@ -150,7 +152,7 @@ export function readParkedPrerequisites(data: DataLayer): ParkedFeature[] {
   try {
     db.all("SELECT 1 FROM _urban_instance_state LIMIT 0");
     liveFilter =
-      " AND EXISTS (SELECT 1 FROM _urban_instance_state s WHERE s.process_instance_key = p.process_key AND UPPER(s.state) = 'ACTIVE')";
+      " AND NOT EXISTS (SELECT 1 FROM _urban_instance_state s WHERE s.process_instance_key = p.process_key AND UPPER(s.state) IN ('TERMINATED', 'COMPLETED'))";
   } catch {
     // No lifecycle projection on this store — fall back to the stored state alone.
   }

@@ -98,6 +98,7 @@
           <nano:extend name="planKey" type="string" optional="true" />
           <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
+          <nano:extend name="park" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="ConvergeFeatureIn" name="Converge feature PR — input">
           <nano:extend name="featureKey" type="string" />
@@ -512,6 +513,9 @@
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="LockReleaseIn" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="park" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_parked</bpmn:incoming>
       <bpmn:outgoing>f_toPrereqWait</bpmn:outgoing>
@@ -523,7 +527,8 @@
           <zeebe:input source="=prerequisitePr" target="prerequisitePr" />
           <zeebe:input source="=featureKey" target="subjectKey" />
           <zeebe:output source="=if (is defined(retryNudge)) then retryNudge else null" target="retryNudge" />
-          <zeebe:output source="=if (is defined(status) and status = &#34;escalated&#34;) then question else null" target="prerequisiteQuestion" />
+          <zeebe:output source="=if (is defined(prerequisiteState) and (prerequisiteState = &#34;closed&#34; or prerequisiteState = &#34;timed_out&#34;)) then question else null" target="prerequisiteQuestion" />
+          <zeebe:output source="=null" target="prerequisiteState" />
           <zeebe:output source="=null" target="prerequisitePr" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>

@@ -16,6 +16,20 @@
   },
   "instanceTracking": [
     {
+      "table": "feature_prerequisites",
+      "keyField": "process_key",
+      "statusField": "state",
+      "activeStatuses": [
+        "parked"
+      ],
+      "onTerminated": {
+        "set": {
+          "state": "cancelled"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "pull_requests",
       "keyField": "process_key",
       "statusField": "status",
