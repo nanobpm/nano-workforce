@@ -244,7 +244,7 @@ export function redactHighEntropy(text: string): string {
 export function normaliseMessage(text: string): string {
   let out = redact(text)
     .toLowerCase()
-    .replace(/\/(?:tmp|var\/folders|private\/var)\/\S*/g, "<path>")
+    .replace(/\/(?:tmp|var\/folders|private\/var)\/[^\s"'(),:\]]*/g, "<path>")
     // Every other absolute path collapses too (issue #1382), so one error doesn't split by worktree.
     // Only a path at a token start: a URL's `//host/…` (preceded by `:`) is left alone.
     .replace(/(?<=^|[\s"'(=,[])\/[^\s"'(),:\]]+/g, "<path>")
@@ -1561,6 +1561,12 @@ export interface FixCheckResult {
   pending: number[];
 }
 
+/** A GitHub error meaning the issue itself is gone (deleted → 404, transferred/removed → 410). */
+export function isMissingIssueError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /(?:\bHTTP |→ )(?:404|410)\b|\bNot Found\b|\bGone\b/.test(msg);
+}
+
 /** Check every pending fix in `repo` (issue #1382). A covered signal that occurred after the deploy
  *  (outside any outage) is a regression: reopen with the evidence. Otherwise, once `verifyRuns` runs
  *  have been swept since the deploy, post a verified comment and close as completed. Signals that
@@ -1638,7 +1644,7 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
       ]);
     return true;
   };
-  for (const fix of fixes) {
+  const checkOne = async (fix: FrictionFix): Promise<void> => {
     const verdict = evaluate(fix);
     if (verdict.kind === "regressed") {
       const { hits } = verdict;
@@ -1652,31 +1658,42 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
           "<!-- nano-friction-regression -->",
         ].join("\n"),
       );
-      if (!(await notify(fix, "regressed", body))) continue;
-      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening a regressed fix");
-      if (!current(fix) || evaluate(fix).kind !== "regressed") continue;
+      if (!(await notify(fix, "regressed", body))) return;
       // Preserve the state found: reopen only an issue still closed as completed (the shipped fix),
-      // never one a human closed otherwise or already reopened.
+      // never one a human closed otherwise or already reopened. Lease, revision and eligibility are
+      // re-checked AFTER the GET, immediately before the state change (the GET is an await).
       const issue = await deps.github.getIssue(repo, fix.issue_number);
+      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening a regressed fix");
+      if (!current(fix) || evaluate(fix).kind !== "regressed") return;
       if (issue?.state === "closed" && issue.stateReason === "completed") await deps.github.reopen(repo, fix.issue_number);
       if (await write(fix, "regressed")) out.regressed.push(fix.issue_number);
-      continue;
+      return;
     }
     if (verdict.kind === "pending") {
-      if (fix.status === "verified") continue;
+      if (fix.status === "verified") return;
       await write(fix, fix.status);
       out.pending.push(fix.issue_number);
-      continue;
+      return;
     }
     const { swept } = verdict;
     const body = `verified: 0 occurrences across ${swept} runs since ${fix.version} deployed (${fix.deployed_at}).\n\n<!-- nano-friction-verified -->`;
-    if (!(await notify(fix, "verified", body))) continue;
-    if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before closing a verified fix");
-    if (!current(fix) || evaluate(fix).kind !== "verified") continue;
-    // Preserve the state found: close only an issue that is still open.
+    if (!(await notify(fix, "verified", body))) return;
+    // Preserve the state found: close only an issue that is still open. Re-check lease, revision and
+    // eligibility after the GET, immediately before the state change.
     const issue = await deps.github.getIssue(repo, fix.issue_number);
+    if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before closing a verified fix");
+    if (!current(fix) || evaluate(fix).kind !== "verified") return;
     if (issue?.state === "open") await deps.github.close(repo, fix.issue_number);
     if (await write(fix, "verified")) out.verified.push(fix.issue_number);
+  };
+  for (const fix of fixes) {
+    try {
+      await checkOne(fix);
+    } catch (e) {
+      // A deleted/transferred issue must not wedge every later fix behind it: skip it and keep
+      // checking the rest. Lease loss (and any other failure) still aborts the sweep.
+      if (e instanceof LeaseLostError || !isMissingIssueError(e)) throw e;
+    }
   }
   return out;
 }

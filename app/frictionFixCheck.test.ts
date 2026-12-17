@@ -545,3 +545,58 @@ test("a retried check never notifies twice for the same fix revision and event",
     assertEquals(calls, ["comment:9", "close:9"]);
   });
 });
+
+test("checkFixes re-checks lease after the issue GET, before reopen/close", async () => {
+  for (const kind of ["regressed", "verified"] as const) {
+    await withData(async (data) => {
+      await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+      if (kind === "regressed") await insertSignal(data, "new", "fp", "2026-12-17T08:00:00.000Z");
+      else await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+      let held = true;
+      const { github, calls, states } = githubStub();
+      if (kind === "regressed") states.set(9, { state: "closed", stateReason: "completed" });
+      const get = github.getIssue;
+      github.getIssue = async (...a) => {
+        const r = await get(...a);
+        held = false;
+        return r;
+      };
+      await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: () => held, now: new Date() }).then(
+        () => assert(false, "expected LeaseLostError"),
+        () => {},
+      );
+      assertEquals(calls, ["comment:9"]);
+    });
+  }
+});
+
+test("checkFixes skips a deleted issue (404/410) and keeps checking later fixes", async () => {
+  await withData(async (data) => {
+    for (const n of [7, 9]) {
+      await recordIssueSignals(data, CONFIG.repo, n, [`fp${n}`]);
+      await markFixed(data, { repo: CONFIG.repo, issue: n, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    }
+    await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+    const { github, calls } = githubStub();
+    const comment = github.comment;
+    github.comment = async (r, n, b) => {
+      if (n === 7) throw new Error("GitHub POST repos/acme/friction/issues/7/comments → 410");
+      return comment(r, n, b);
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date() });
+    assertEquals(res.verified, [9]);
+    assertEquals(calls, ["comment:9", "close:9"]);
+    // A non-missing error still aborts.
+    github.comment = async () => {
+      throw new Error("GitHub POST x → 500");
+    };
+    await markFixed(data, { repo: CONFIG.repo, issue: 7, version: "v2", deployedAt: "2026-12-17T06:30:00Z" });
+    await assertRejects(() => checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date() }));
+  });
+});
+
+test("normaliseMessage treats quoted temp and non-temp paths identically", () => {
+  assertEquals(normaliseMessage("ENOENT: open '/tmp/work/file'"), normaliseMessage("ENOENT: open '/srv/work/file'"));
+  assertEquals(normaliseMessage('ENOENT: open "/var/folders/x/file"'), normaliseMessage('ENOENT: open "/srv/work/file"'));
+});
