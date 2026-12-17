@@ -14,6 +14,7 @@ import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
 import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, latestLeasedJob, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
+import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 
@@ -1863,6 +1864,41 @@ test("a review-only adopter withdraws merge intent before awaiting deferred lega
     assertEquals(adoptHead(res), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(res.adoption.before.maxRoundsSource, "legacy-engine", "the report still carries the pre-withdrawal engine budget");
     assertEquals(res.adoption.before.maxRounds, 7);
+  });
+});
+
+// PR #1311 review: a LEGACY convergence-stage row (`merge_requested` NULL) awaits its reporting-only
+// merge-intent read before narrowing. That wait must happen under the owner's policy lock, so a
+// concurrent `pr.finalize` (which takes the same lock for its policy read + merge handoff) cannot hand
+// off with `merge_requested = 1` in the gap and land before the withdrawal.
+test("a legacy convergence-stage withdrawal holds the policy lock across its reporting read (issue #1125)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("converging", "ACTIVE");
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: null, max_rounds: 20 });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let reads = 0;
+    (loop.engine as any).searchVariables = async (q: any) => {
+      reads++;
+      await gate;
+      return q.name === "autoMerge" ? [{ name: "autoMerge", processInstanceKey: "PI-LOOP", scopeKey: "PI-LOOP", value: "true" }] : [];
+    };
+    const adopting = submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(reads > 0, true, "the legacy reporting read is in flight");
+    // A concurrent finalize takes the owner's policy lock and reads the intent for its handoff.
+    let seenByFinalize: unknown = "not-run";
+    const finalize = withMergePolicyLock("PI-LOOP", async () => {
+      seenByFinalize = (await rows.get(pr.prKey))?.merge_requested;
+    });
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(seenByFinalize, "not-run", "finalize cannot hand off while the withdrawal holds the lock");
+    release();
+    await adopting;
+    await finalize;
+    assertEquals(seenByFinalize, 0, "finalize's policy read sees the withdrawal");
   });
 });
 

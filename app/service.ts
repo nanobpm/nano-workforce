@@ -1430,13 +1430,18 @@ async function submitPrCritical(
           const state = match ? String(match.state ?? "").trim().toUpperCase() : null;
           const isConvergenceLoop = match?.processDefinitionId == null || match.processDefinitionId === PROCESS_ID;
           if (state !== null && !ENGINE_TERMINAL_STATES.has(state) && isConvergenceLoop) {
-            // The legacy merge-intent read must observe the PRE-withdrawal variables, so let it settle
-            // before overwriting them. Safe to wait here (unlike the merge stage): a convergence-stage
-            // row has no land-time merge in flight, and this branch already paid an engine read.
-            if (legacyIntentRead) await legacyIntentRead;
-            // Serialized with merge-approval completion on this loop (same lock the gated-adopt uses), so
-            // the variable write and the projection stamp land as one pair.
+            // Serialized with merge-approval completion AND `pr.finalize`'s handoff on this loop (the
+            // same owner-keyed lock), so the variable write and the projection stamp land as one pair.
             await withMergePolicyLock(loopKey, async () => {
+              // The legacy merge-intent read must observe the PRE-withdrawal variables, so let it settle
+              // before overwriting them — but INSIDE the policy lock (PR #1311 review): awaited outside
+              // it, `pr.finalize` could take the lock during the wait, hand off to the merge loop with
+              // `merge_requested = 1`, and land before the withdrawal retried.
+              if (legacyIntentRead) await legacyIntentRead;
+              // Finalize may have won the lock before us: re-verify the convergence-stage owner under
+              // the lock; if ownership moved, the outer loop re-reads and withdraws on the merge stage.
+              const locked = await table.get(parsed.prKey);
+              if (locked == null || locked.process_key !== loopKey || locked.converged_at != null) return;
               await engine.setVariables({ scopeKey: loopKey, variables: { autoMerge: false, convergeOnly: true } });
               await data.open().exec(
                 `UPDATE "pull_requests" SET "merge_requested" = 0 WHERE "pr_key" = ? AND "process_key" = ? AND "converged_at" IS NULL`,
