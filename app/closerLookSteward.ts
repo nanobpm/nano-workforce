@@ -252,7 +252,14 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
       // Any non-steward completion of the same task (e.g. a human `fix:` answer that won the race)
       // means the steward's row is not the winning completion: grant nothing.
       if (rows.some((r) => Number(r.reverted) === 0 && !(r.actor_kind === "agent" && isStewardAgentId(r.actor_id)))) continue;
-      const ok = rows.some((r) => {
+      // Bind the grant to the EXACT winning completion: the task's newest ledger row (ids are
+      // monotonic). If that row is revoked/superseded or not a first-hand steward accept, grant
+      // nothing — never fall back to a stale predecessor row (PR #1370 review).
+      let winner: (typeof rows)[number] | undefined;
+      for (const r of rows) if (winner === undefined || Number(r.id) > Number(winner.id)) winner = r;
+      const ok = (() => {
+        const r = winner;
+        if (r === undefined) return false;
         if (r.actor_kind !== "agent" || !isStewardAgentId(r.actor_id)) return false;
         if (Number(r.auto_applied ?? 0) !== 0 || Number(r.reverted) !== 0) return false;
         try {
@@ -261,7 +268,7 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
         } catch {
           return false;
         }
-      });
+      })();
       if (ok) grants.set(key, head);
     }
   } catch {

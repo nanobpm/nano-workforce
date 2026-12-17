@@ -178,6 +178,23 @@ test("loadStewardGrants: only a steward-claimed closer-look task with a live ste
   assertEquals(grants.get("T1"), HEAD.toLowerCase());
 });
 
+test("loadStewardGrants: win, revoke, then a stale predecessor steward row is rejected", async () => {
+  const claims = [{ id: 1, user_task_key: "T1", subject_key: "o/r#5", subject_type: "pr", question: Q, outcome: "resolved", submitted_variables: JSON.stringify({ answer: "accept" }) }];
+  const row = (id: number, reverted: number) => ({ id, user_task_key: "T1", actor_kind: "agent", actor_id: "escalation-steward:9", auto_applied: 0, reverted, variables_json: JSON.stringify({ answer: "accept" }) });
+  // id 1: a stale predecessor steward row left unreverted; id 2: the winning completion, later revoked.
+  let completions = [row(1, 0), row(2, 0)];
+  // biome-ignore lint/suspicious/noExplicitAny: minimal DataLayer test double
+  const data: any = {
+    table: (name: string) => ({
+      find: async (q: Record<string, unknown>) =>
+        name === "escalation_auto_resolutions" ? claims.filter((c) => c.subject_key === q.subject_key) : completions.filter((c) => c.user_task_key === q.user_task_key),
+    }),
+  };
+  assertEquals([...(await loadStewardGrants(data, "o/r#5")).keys()], ["T1"], "the live winning completion grants");
+  completions = [row(1, 0), row(2, 1)];
+  assertEquals((await loadStewardGrants(data, "o/r#5")).size, 0, "a revoked winner never falls back to the stale row");
+});
+
 test("gates: an agent-attributed acceptance WITHOUT the steward marker never counts", () => {
   const body = "nano-assessment: accept 68de21c — looks fine\n\n<!-- nano-agent -->";
   assertEquals(assessmentAcceptor([comment(body)], HEAD), null);
