@@ -460,7 +460,10 @@ export function makeHandler(deps: {
             // CLOSER-LOOK ASSESSOR (issue #1398): before asking a human, hand the verdict to the assessor
             // agent once per head. It sends back a narrow fix, accepts with a filed follow-up, or escalates
             // (security / cap / undecidable) — `pr.apply-closer-look-assessment` applies the decision.
-            if (deps.assessor && store) {
+            // Only a definition that has the `f_assessorNeeded` arm seeds `assessorCapable`; an older
+            // in-flight instance would read `convergeBlocked: false` as converged and bypass both the
+            // assessor and the human block, so it keeps the human path.
+            if (deps.assessor && store && job.variables.assessorCapable === true) {
               const step = assessorGateStep({
                 enabled: await deps.assessor.enabled(app, ghRepo).catch(() => false),
                 assessedThisHead: deps.assessor.assessed(app, closerKey, headSha),
@@ -474,7 +477,8 @@ export function makeHandler(deps: {
                   operatorFeedbackBrief: "",
                   assessorNeeded: true,
                   assessorHead: headSha,
-                  assessorVerdict: reviewVerdictExcerpt(review.body) || review.body.slice(0, 4000),
+                  // The FULL body: the host-side security veto must screen every paragraph, not a display excerpt.
+                  assessorVerdict: review.body,
                 };
               }
             }

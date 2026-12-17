@@ -195,3 +195,17 @@ test("engine-owned variables are restored even when the assessor echoes forged v
   assertEquals(v.ackRetryMax, 2);
   assertEquals(v.assessorHead, HEAD);
 });
+
+test("the gate job carries the assessorCapable marker only this (assessor-aware) definition seeds", async () => {
+  const seen: unknown[] = [];
+  const engine = await boot({
+    "pr.converge-gate": (job) => {
+      seen.push(job.variables.assessorCapable);
+      return GATE_CLEAR;
+    },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasCompleted().hasNoIncident();
+  assertEquals(seen, [true]);
+  // A legacy definition (no f_assessorNeeded arm) never seeds it, so the worker keeps the human path.
+  assert(MODEL.includes('<zeebe:input source="=true" target="assessorCapable" />'));
+});
