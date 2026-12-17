@@ -4299,9 +4299,9 @@ export async function fetchMergeGroupFailures(
   token: string,
 ): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
-    if (await useGh()) return await runGh(["api", path], { timeoutMs: 30_000 });
+    if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
-    const r = await githubFetch(`https://api.github.com/${path}`, {
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.fetch-merge-group-failures",
       headers: { authorization: `Bearer ${token}`, accept: raw ? "application/vnd.github.raw" : "application/vnd.github+json" },
       signal: AbortSignal.timeout(30_000),
     });
