@@ -99,11 +99,24 @@ test("missingExamples includes inherited path-level params and honours operation
   assertEquals(missingExamples(spec), ["GET /x subject", "GET /x q", "POST /x subject"]);
 });
 
-test("openapi.yaml examples leak no internal host names", () => {
-  const text = readFileSync(join(ROOT, "openapi.yaml"), "utf8");
-  for (const leak of ["agents-vm", "omarchy", "merlin", "tail685e11", ".ts.net"]) {
-    assertEquals(text.includes(leak), false, `openapi.yaml contains ${leak}`);
-  }
+test("openapi.yaml host examples use neutral placeholders only", () => {
+  // Allowlist (not a denylist) so the test itself names no real infrastructure.
+  const neutral = /^(worker-\d+|localhost|([a-z0-9-]+\.)*example\.(com|org|net))$/;
+  const spec = parse(readFileSync(join(ROOT, "openapi.yaml"), "utf8"));
+  const hosts: string[] = [];
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n);
+      return;
+    }
+    if (node === null || typeof node !== "object") return;
+    const rec: Record<string, unknown> = Object.fromEntries(Object.entries(node));
+    if (/host/i.test(String(rec.name ?? "")) && typeof rec.example === "string") hosts.push(rec.example);
+    for (const v of Object.values(rec)) walk(v);
+  };
+  walk(spec);
+  assertEquals(hosts.length > 0, true, "expected at least one host parameter example");
+  assertEquals(hosts.filter((h) => !neutral.test(h)), []);
 });
 
 test("every free-form string parameter in openapi.yaml has an example or enum (#1053)", () => {
