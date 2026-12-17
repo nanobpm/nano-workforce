@@ -239,6 +239,28 @@ test("recordIssueSignals with a holder writes coverage only while that holder's 
   });
 });
 
+test("recordIssueSignals reads its clock inside the queued transaction, not before the queue wait", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweep_lock (id, holder, expires_at, acquired_at, updated_at) VALUES ('sweep', 'S1', ?, ?, ?)", [
+        "2026-01-02T01:00:00.000Z",
+        now.toISOString(),
+        now.toISOString(),
+      ]);
+    // Captured-before-queue would see `now` (live); the in-callback read sees the lease already expired.
+    let calls = 0;
+    const clock = () => {
+      calls++;
+      return new Date("2026-01-02T02:00:00.000Z");
+    };
+    await assertRejects(() => recordIssueSignals(data, CONFIG.repo, 9, ["fp"], clock, "S1"));
+    assertEquals(calls > 0, true, "the clock is read in the critical section");
+    assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp"]), [], "a lease that expired while queued writes nothing");
+  });
+});
+
 test("fileFindings rechecks the lease before recording coverage on a fixed-issue match", async () => {
   await withData(async (data) => {
     await insertSignal(data, "a", "fp", "2026-12-17T05:00:00.000Z");

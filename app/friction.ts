@@ -1507,16 +1507,19 @@ export async function recordIssueSignals(
   repo: string,
   issueNumber: number,
   signalFingerprints: readonly string[],
-  now: Date = new Date(),
+  now: Date | (() => Date) = () => new Date(),
   holder?: string,
 ): Promise<void> {
   const fps = [...new Set(signalFingerprints.filter((f) => f !== ""))].slice(0, 200);
   if (fps.length === 0) return;
-  const at = now.toISOString();
+  const clock = typeof now === "function" ? now : () => now;
   // Synchronous critical section (issue #1382 review): `acquireLease` writes outside the `serialTx`
   // queue, so an async transaction could let a takeover interleave at an `await` between the fence
   // check and the inserts. With no await between BEGIN and COMMIT nothing can interleave.
   await syncTx(data.source().db, (t) => {
+    // Read the clock INSIDE the queued callback (issue #1382 review): an instant captured before the
+    // queue wait would let a lease that expired while this write was queued still pass the fence.
+    const at = clock().toISOString();
     // An expired or superseded sweep must not alter shared overlap/regression state.
     if (holder !== undefined && !leaseFenceHolds(t, holder, at)) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
     for (const fp of fps) {
