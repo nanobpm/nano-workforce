@@ -88,3 +88,33 @@ test("#1375: mixed bounds — each preflight child escalates on its OWN effectiv
   await engine.advanceTime(2 * HOUR);
   assertEquals(await escalations(engine), 2, "the blockedOn child escalates at P3D");
 });
+
+for (const timeoutMs of [500, 1500]) {
+  test(`#1375: sub-second remainder (${timeoutMs}ms) rounds UP — never escalates before the requested bound`, async () => {
+    const readiness = parseFeatureReadiness(
+      { readiness: [{ kind: "http", target: "https://example.com/health", poll: { timeoutMs } }] },
+      {},
+    );
+    const engine = await createWasmEngineClient();
+    engines.push(engine);
+    await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+    await engine.registerWorker("pr.readiness-probe", () => ({ ready: false }));
+    await engine.createInstance({
+      processDefinitionId: "feature",
+      awaitCompletion: false,
+      variables: {
+        featureKey: "octo/cat#1",
+        readinessProbes: readiness.probes,
+        probeTimeout: readiness.probeTimeout,
+        probePollEvery: "PT6H",
+        gateKey: "feature-readiness:octo/cat#1",
+        resolvedArtifacts: null,
+        escalationAssignee: null,
+      },
+    });
+    await engine.advanceTime(timeoutMs - 100);
+    assertEquals(await escalations(engine), 0, "no escalation before the requested millisecond bound");
+    await engine.advanceTime(2_000);
+    assertEquals(await escalations(engine), 1, "escalates once the rounded-up bound elapses");
+  });
+}
