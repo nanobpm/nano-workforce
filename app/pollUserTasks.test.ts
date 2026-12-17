@@ -789,7 +789,7 @@ test("pollUserTasks (engine-first): surfaces an inlined delivery-graph human tas
   // `delivery-human-task__<node>` — the bare `delivery-human-task` never appears at runtime. The poller's
   // leak guards must recognise it through the single-source-of-truth predicate (`userTaskKindLabel` /
   // `isDeliveryHumanElement`), NOT exact `USER_TASK_KIND_LABELS` membership — else every delivery-graph
-  // human gate is silently dropped from the Tasks inbox and no operator can tick it off (merlin task 35002).
+  // human gate is silently dropped from the Tasks inbox and no operator can tick it off (task 35002).
   const { data, stores } = memData({
     delivery_graph_runs: [
       { run_key: "delivery-graph-403eb22e", process_key: "dg-1", status: "running", title: "release runbook" },

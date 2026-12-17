@@ -1003,6 +1003,7 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `NANO_PR_REVIEW_WAIT_TIMEOUT` | PT30M | ISO-8601 wait before a stalled review escalates (timer arm of the `wait-review` event-based gateway); malformed → default |
 | `NANO_PR_REVIEW_NUDGE_MINUTES` | 5 | cooldown between poller Copilot re-request nudges per PR (clamped 1–1440) |
 | `NANO_PR_AGENT_SLA_TIMEOUT` | PT2H | ISO-8601 liveness bound on an external **agent** service task (see §12.1); seeded as `agentSlaTimeout` at every process start that hosts one. Malformed → default |
+| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | PT3H | Per-job-type agent SLA for `senior:feature` (implement) jobs only (issue #1336); seeded as `implementAgentSlaTimeout` and mapped into the implement-cell's `agentSlaTimeout`. Explicit per-run value / size label still win; capped at PT8H. Malformed → default |
 
 ### 12.1 Agent-task liveness SLA (issue #849)
 
@@ -1039,7 +1040,7 @@ durable, in-process backstop — no external watchdog.
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
   `MAX_AGENT_SLA_OVERRIDE` (`PT8H`; above it is a `400`). Absent, an issue/PR size label
-  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the global default. One resolver
+  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the job type's per-type default (`senior:feature` → `PT3H`, `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336 — the implement-cell only; the source reads `type:senior:feature`); else the global default. One resolver
   (`resolveAgentSla`) owns the precedence explicit > label > default; the effective value and its
   source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
   `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
@@ -1276,10 +1277,14 @@ escalation user task** (`delivery-human-task__<el>__esc`, and the agent-only
   target — may instead satisfy it by entering the coerced `value` (the value field stays inert
   for a node declaring two or more emits even when only one is required, matching
   `declaredEmits.length === 1 && emits.length === 1` in the compiler).
-  (A **wait** gate owing **two or more**
+  (A **wait** gate declaring **two or more**
   emits is a special case: it has no Retry exit and its single value field can resume
-  none of them, so its escalation grows **no** validation gate at all and Continue simply
-  acknowledges and proceeds to the node end — see issue #863 — rather than looping forever.)
+  none of them, so its escalation grows **no** validation gate (a re-park loop with no
+  escape, issue #863). It still **fails closed** (issue #878): Continue **re-arms the gate** —
+  the escalation's return flow loops back into the probe loop under a fresh `probeTimeout`
+  bound — and never proceeds to the node end, so no fact-qualified consumer is released
+  with null facts. The node stays parked (probing, re-escalating on each elapsed bound)
+  until a ready probe binds every fact; to give up, cancel the run.)
   Because the form
   captures `value` as textfield **text**, the single-emit resume **coerces/validates it to
   the emit's declared type** before publishing (`escalationResumeValueFeel`): a `boolean`
@@ -1495,7 +1500,7 @@ form or `POST /actions/start/triage` (`GET /triage` reads status). One row per i
   the author's first post-request comment as `triage-author-reply` (re-reads the issue and
   re-assesses); `replyTimeout` (`NANO_TRIAGE_REPLY_TIMEOUT`, default `P7D`, per-run override on the
   API) ends the run `stale`.
-- **Video**: `senior:triage-video` (agents-vm — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
+- **Video**: `senior:triage-video` (the video worker host — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
   MP4 on the repo's `triage-videos` prerelease → `triage-review` user task: approve →
   `pr.triage-post` comments the video on the issue; reject → back to the video agent with the
   reviewer's feedback.
@@ -1546,6 +1551,22 @@ Proposals it is not confident about go to one batched human review per tick. It 
   nor the escalation steward can complete it. `pr.issue-labelling-review` carries out the decision:
   `apply` writes the parked labels that still exist on the repo; `skip` records the issues as
   `skipped` so they are not proposed again.
+
+## 13.8 Single-issue delivery precheck (`feature.bpmn`) — issue #1254
+
+Before a claimed single-issue run (`claimIssue`) enters the implement cell, `pr.delivery-precheck`
+(`app/deliveryPrecheck.ts`) reads GitHub cheaply and stops the run when the issue is already
+**closed**, is closed by a **merged PR** (a cross-referencing merged PR carrying a closing keyword for
+it — a `Part of #N` slice does not count), was delivered from the run's own `feat/<task.id>` branch
+that has since been **merged and deleted**, or has become an **epic with sub-issues**. The run then
+completes as `skipped` with `delivery_label` `already delivered` / `superseded by epic`, the host
+posts one evidence comment (closing an open issue on merged-PR evidence; an epic stays open as its
+sub-issues' tracker and is not flagged as unowned), and `gw-delivered` routes straight to End — no
+implement job, no escalation. Every read fails open (dispatch proceeds as before).
+
+When the agent itself reports `skipped` with a merged-PR link (scope already delivered),
+`pr.record-feature` verifies it (PR merged and closing/referencing the issue) and closes the issue
+with that evidence; only an unverifiable claim takes the #1243 operator escalation.
 
 ## 14. Open questions / future
 

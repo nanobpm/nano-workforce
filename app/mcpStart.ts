@@ -89,6 +89,7 @@ export async function admitFeatureTool(
     humanApproval: optionalBool(variables, "humanApproval", tool),
   });
   const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const exclusive = optionalBool(variables, "exclusive", tool) === true;
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Per-run agent SLA (issue #1160): validated by the ONE parser; an invalid/over-cap value throws (→ incident).
   const agentSlaTimeout = parseAgentSlaOverride(variables.agentSlaTimeout);
@@ -119,6 +120,7 @@ export async function admitFeatureTool(
     humanApproval,
     autoResolveEscalations,
     agentSlaTimeout,
+    exclusive,
   );
   assertFeatureDispatched(result);
 }
@@ -196,6 +198,7 @@ export async function admitConvergenceTool(
     null,
     customInstructions,
     agentSla,
+    true, // operator door: an explicit autoMerge=true releases a merge hold
   );
 }
 

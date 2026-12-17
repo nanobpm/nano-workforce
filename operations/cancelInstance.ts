@@ -40,6 +40,7 @@
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
 import { commitRunCancellation, recordRunCancellation, removeRunCancellation } from "../app/runTerminal.ts";
 import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/service.ts";
 import { envVar } from "../app/version.ts";
@@ -253,6 +254,7 @@ export async function cancelTrackedRun(
     // cancel (an unreadable probe falls back to nothing: a lagging tracking snapshot alone cannot
     // distinguish a fresh termination from an out-of-band one).
     let provenanceUnfinalized = false;
+    let lockReleaseError: string | null = null;
     if (canResolveRecord && cancellationRecorded && resolvedRecordActive && engineLiveBefore === true) {
       // The engine already terminated the run, so after this point no retry can prove freshness again:
       // finalisation must be recovered HERE, in the request that owns the row. Retry the commit a
@@ -283,6 +285,14 @@ export async function cancelTrackedRun(
       } catch (err) {
         app.log.warn("cancelInstance: could not close the run's open escalations", { processInstanceKey, error: String(err) });
       }
+      // A cancelled run never reaches its process's `lock-release`: free its repo lock here (issue #1315)
+      // and grant the next waiter. NOT best-effort (PR #1330 review): the release is retried and then
+      // CONFIRMED by re-reading repo_locks; a cancel that cannot confirm it is a 502, never a success.
+      const lock = await releaseRepoLocksConfirmed(app.data, app.engine, processInstanceKey);
+      if (!lock.confirmed) {
+        app.log.warn("cancelInstance: could not release the run's repo lock", { processInstanceKey, error: lock.error });
+        lockReleaseError = lock.error ?? "unknown";
+      }
     }
 
     let reconciled = result.reconciled;
@@ -291,6 +301,19 @@ export async function cancelTrackedRun(
       const after = await resolveTrackedInstance(app.data, processInstanceKey);
       recordReconciled = !!after && !after.active;
       reconciled = recordReconciled ? 1 : 0;
+    }
+
+    if (lockReleaseError !== null) {
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          processInstanceKey: result.processInstanceKey,
+          state: result.state,
+          reconciled,
+          error: `instance terminated but its repo lock could not be released: ${lockReleaseError}`,
+        },
+      };
     }
 
     if (provenanceUnfinalized) {

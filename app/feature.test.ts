@@ -61,6 +61,11 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
     // status = the observed transient, now a bound param) against the mid-reseed row.
     open: () => ({
       exec: (sql: string, params: any[]) => {
+        // Repo-lock admission (issue #1315 review): startFeature marks the run lock-aware.
+        if (/^INSERT INTO "repo_locks"/.test(sql)) {
+          admittedLocks.push(String(params[1]));
+          return Promise.resolve({ changed: 1 });
+        }
         if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {
           throw new Error(`memData.exec: unhandled sql: ${sql}`);
         }
@@ -81,12 +86,23 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
   } as any;
 }
 
+/** Run keys `startFeature` admitted as lock-aware, across every memData in this file. */
+const admittedLocks: string[] = [];
+
 const PARSED = {
   repo: "owner/repo",
   number: 42,
   url: "https://github.com/owner/repo/issues/42",
   planKey: "owner/repo#42",
 };
+
+test("startFeature: admits the run as lock-aware so its readiness wait is not a legacy holder (#1315 review)", async () => {
+  const data = memData({ feature_runs: { rows: [] as any[], key: "feature_key" } });
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }) } as any;
+  const before = admittedLocks.length;
+  await startFeature(data, engine, PARSED, "main", true, false);
+  assertEquals(admittedLocks.slice(before), ["owner/repo#42"]);
+});
 
 test("featureTaskId: deterministic branch slug derivable from the issue number alone", () => {
   assertEquals(featureTaskId(42), "issue-42");
@@ -709,6 +725,7 @@ test("startFeature: `effective` echoes exactly the seeded variables (issue #1059
     customInstructions: { present: true, length: vars.customInstructions.length },
     baseBranch: vars.baseBranch,
     agentSla: { timeout: vars.agentSlaTimeout, source: vars.agentSlaSource },
+    implementAgentSla: { timeout: vars.implementAgentSlaTimeout, source: vars.implementAgentSlaSource },
   });
   assertEquals(result.effective?.customInstructions.length, 5);
 });
@@ -766,6 +783,16 @@ test("startFeature: no explicit value and no size label ⇒ the global default (
   const { vars } = await startWithLabels(["bug"], null);
   assertEquals(vars.agentSlaTimeout, AGENT_SLA_TIMEOUT);
   assertEquals(vars.agentSlaSource, "default");
+});
+
+test("startFeature: the implement budget is echoed and persisted beside the global one (#1336)", async () => {
+  const { vars, stores, result } = await startWithLabels(["bug"], null);
+  const implement = { timeout: vars.implementAgentSlaTimeout, source: vars.implementAgentSlaSource };
+  assertEquals(result.effective?.agentSla, { timeout: AGENT_SLA_TIMEOUT, source: "default" });
+  assertEquals(result.effective?.implementAgentSla, implement);
+  assertEquals(stores.run_agent_sla.rows[0].timeout, AGENT_SLA_TIMEOUT);
+  assertEquals(stores.run_agent_sla.rows[0].implement_timeout, implement.timeout);
+  assertEquals(stores.run_agent_sla.rows[0].implement_source, implement.source);
 });
 
 test("startFeature: an over-cap agentSlaTimeout is rejected before anything is written (#1160)", async () => {

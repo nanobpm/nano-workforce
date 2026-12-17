@@ -54,6 +54,9 @@ There are no pre-existing failures or warnings, and you will not allow any to
 enter the codebase. `tsc`, `urban check`, `biome check`, and `node --test` must all
 be clean.
 
+### No internal infrastructure in public artefacts
+**No internal infrastructure in public artefacts.** Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs of private instances, or account names. Describe them by role ("the engine host", "a worker host", "a reverse proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ### No task without a tracked issue or PR
 Before starting planned work, check for an existing issue or PR. If one is
 already in progress, stop and flag it with a link. Otherwise create and claim an
@@ -422,6 +425,27 @@ contract-registry check, and the Node test suite. Run `npm run layout <file.bpmn
 any BPMN flow change and commit the regenerated diagram — the `layout:check`
 gate fails the build otherwise.
 
+### Test runtime: run targeted files while iterating; the full suite is ~8 min on 4 cores
+
+`npm test` runs `scripts/run-unit-tests.ts`: one `node --test` child per `*.test.ts`
+file, `TEST_CONCURRENCY` (default: CPU count) at a time, each under a **per-file
+timeout** (`TEST_FILE_TIMEOUT_MS`, default 5 min). A file that hangs (an open handle, a
+real wait) is killed and reported **by name**, so it fails fast instead of stalling the
+suite. The run ends with the 10 slowest files.
+
+- **Expected wall time:** about **7.5 min on a 4-core budget** (410 files; issue #1255).
+  The slowest single file (`app/deliveryGraphCompiler.test.ts`) takes about 2.5 min.
+- **While iterating, run only the files your change touches** (after `npm run gen`):
+  `node --experimental-strip-types --test <dir>/<module>.test.ts`, or several at once
+  with `node --experimental-strip-types scripts/run-unit-tests.ts a.test.ts b.test.ts`.
+  - `app/<x>.ts` → `app/<x>.test.ts`, plus any test that imports it
+    (`grep -rl "<x>.ts" --include=*.test.ts .`).
+  - `workers/<w>/worker.ts` → `workers/<w>/worker.test.ts`.
+  - `operations/<op>.ts` → `operations/<op>.test.ts`.
+  - `resources/processes/*.bpmn` → the tests that boot that process (grep its file name).
+  - `db/migrations/` → `app/migration-upgrade-smoke.test.ts` and the read-model tests.
+- Run the full `npm test` once before you open the PR.
+
 ### Fresh clone: `npm ci` first
 
 A fresh clone/agent workspace has no `node_modules`, so run **`npm ci`** before
@@ -522,7 +546,7 @@ instance-seed time** (`app/service.ts`), then rendered into each remote agent's 
   hostname the fleet can reach.
 - When the app runs **embedded behind the nano console**, the base **must include the
   reverse-proxy prefix**, e.g.
-  `http://<merlin-lan-ip>:<console-port>/console/app-view/Workforce`. `abandonUrl()`
+  `http://<engine-host-lan-ip>:<console-port>/console/app-view/Workforce`. `abandonUrl()`
   then appends `/app/api/hooks/abandon?token=...`.
 - The base is **captured at instance-seed time**. Changing `NANO_WORKFORCE_BASE_URL`
   later does **not** heal already-running instances — re-seed to pick up the new value.

@@ -227,3 +227,41 @@ test("the delivery-human forms render the prompt readonly, so prefill shows it b
     assert(prompt?.readonly === true, `${formId} keeps a readonly prompt`);
   }
 });
+
+test("a timer-boundary repeat visit reopens blank: retro synthesize SLA back to conformance-escalation (#1233)", async () => {
+  // Behavioural counterpart of the boundary-exit class guard: the synthesize agent never completes,
+  // its `=agentSlaTimeout` boundary timer fires and routes back to conformance-escalation. The note
+  // submitted on the FIRST visit must not prefill the reopened task.
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([
+    { name: "retro.bpmn", content: readFileSync(`${PROCESSES}/retro.bpmn`, "utf8"), contentType: "text/xml" },
+  ]);
+  const acks: unknown[] = [];
+  await engine.registerWorker("pr.retro-gather", () => ({}));
+  await engine.registerWorker("senior:conformance", () => ({ status: "deviations" }));
+  await engine.registerWorker("pr.conformance-record", () => ({ hasDeviations: true }));
+  await engine.registerWorker("pr.conformance-ack", (job) => {
+    acks.push((job as { variables: Record<string, unknown> }).variables.note);
+    return {};
+  });
+  // `senior:retro` (synthesize) deliberately has no worker: its job stays open until the SLA fires.
+  await engine.createInstance({
+    processDefinitionId: "retro",
+    awaitCompletion: false,
+    variables: { planKey: "o/r#1", repo: "o/r", issueUrl: "", agentSlaTimeout: "PT1H" },
+  });
+  const openEscalation = async () => {
+    const rows = (await engine.openUserTasks()).filter((t) => t.elementId === "conformance-escalation");
+    assertEquals(rows.length, 1, "exactly one conformance-escalation task is open");
+    return rows[0];
+  };
+  const first = await openEscalation();
+  await engine.completeUserTask(first.userTaskKey, { note: "Accepted: the deviation is intentional." });
+  assertEquals(acks[0], "Accepted: the deviation is intentional.", "the note still reaches the ack worker");
+  await engine.advanceTime(61 * 60_000);
+  const second = await openEscalation();
+  assert(second.userTaskKey !== first.userTaskKey, "the synthesize SLA boundary reopened the escalation");
+  const pik = String(second.processInstanceKey);
+  assertEquals(await prefilledKeys(engine, pik, editableKeys("conformance-escalation")), [], "no stale note prefilled");
+});

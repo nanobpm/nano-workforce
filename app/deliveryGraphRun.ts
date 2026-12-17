@@ -30,6 +30,7 @@ import { redactFreeText } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { RUN_TERMINAL_STATUS } from "./runTerminal.ts";
+import { serialTx } from "./serialTx.ts";
 
 const now = () => new Date().toISOString();
 
@@ -158,7 +159,7 @@ export const deliveryGraphRunBranchScopes = (data: DataLayer) =>
 
 /** How long a launch claim (`running` with no `process_key` yet) may stay unlaunched before it is
  * presumed dead (issue #852). A dispatch claims the row BEFORE the CPU-bound layout + deploy; a large
- * graph legitimately spends minutes there (54 nodes ≈ 105 s on merlin), but a process that dies
+ * graph legitimately spends minutes there (54 nodes ≈ 105 s on the engine host), but a process that dies
  * mid-launch never runs `markClaimFailed`, stranding a phantom `running` row that short-circuited every
  * re-dispatch onto a run that does not exist. Past this TTL the claim is re-claimable by a dispatch and
  * reconciled to `failed` by the poller (`pollDeliveryGraphPhase`). Generous on purpose: re-claiming a
@@ -226,7 +227,7 @@ export async function claimRunForLaunch(
   // the observed one makes a moved row lose the claim instead.
   const snapshotGuard = observed ? ` AND "status" = ? AND "process_key" IS ? AND "updated_at" = ?` : "";
   const snapshotArgs = observed ? [observed.status, observed.process_key, observed.updated_at] : [];
-  const res = await data.open().tx(async (t) => {
+  const res = await serialTx(data.open(), async (t) => {
     const flip = await t.exec(
       `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))${snapshotGuard}`,
       [
@@ -282,7 +283,7 @@ export async function releaseLostLaunchClaim(
   preClaimScope: DeliveryGraphRunBranchScope | null,
 ): Promise<boolean> {
   const guard = `"run_key" = ? AND "status" = 'running' AND "process_key" IS NULL AND "updated_at" = ?`;
-  return data.open().tx(async (t) => {
+  return serialTx(data.open(), async (t) => {
     let changed: number;
     if (preClaimRow) {
       const cols = Object.keys(preClaimRow).filter((c) => c !== "run_key");
@@ -350,7 +351,7 @@ export async function reconcileStaleLaunchClaim(
   // predicate can never drift apart. This also fences the engine cancel: a fresh in-flight claim never
   // reaches the flip, so `finalize` (the cancellation) never runs against it.
   if (!isStaleLaunchClaim(run, nowMs)) return false;
-  const res = await data.open().tx(async (t) => {
+  const res = await serialTx(data.open(), async (t) => {
     const flip = await t.exec(
       `UPDATE "delivery_graph_runs" SET "status" = 'failed', "phase" = ?, "phase_node_id" = NULL, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" IS NULL AND "updated_at" = ?`,
       [DELIVERY_PHASE.FAILED, new Date(nowMs).toISOString(), run.run_key, run.updated_at],

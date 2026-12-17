@@ -20,7 +20,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { recoverBranchCreate } from "../app/repoEnvelope.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { advancePastTimer, settleFully } from "./support/time.ts";
@@ -95,7 +95,8 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
       }
       const planKey = "owner/repo#1";
       const started = await app.api?.call("startPlanFanout", { body: { issue: planKey, baseBranch: "epic/e2e" } });
-      assert.equal(started?.status, 202, "startPlanFanout accepted the issue");
+      assert.ok(started, "the OpenAPI driver is available");
+      assertThatResponse(started).hasStatus(202);
       // Drive the whole fanout to quiescence: a wave whose PRs open enrolls each PR via
       // `pr.record-wave` -> `submitPr` -> nested `createInstance`, whose re-entrant drain leaves the
       // enroller undrained for a tick (issue #786's `pr.capture-head`). A single settle parks the
@@ -377,7 +378,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
     );
   });
 
-  // Empty-plan escalation (issues #623/#624 — regression for Merlin instance-46 / epic #1067). A
+  // Empty-plan escalation (issues #623/#624 — regression for production instance-46 / epic #1067). A
   // planner that legitimately emits `{tasks:[]}` (meta/tracking epic, or all sub-issues closed) must
   // NOT enter the adversarial plan-review loop (feeding an empty plan into review caused a
   // plan↔plan-review livelock — it can neither be approved nor produce findings), and must NOT
@@ -414,11 +415,9 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         // While parked, the plan is NON-terminal: the instance is still live (#624), so terminal
         // `done` is owned by the poller on COMPLETED, not written here from the empty-plan signal.
-        const parked = await app.db
-          .table<{ plan_key: string; status: string; outcome: string | null }>("plans", "plan_key")
-          .findOne({ plan_key: planKey });
-        assert.equal(parked?.status, "planning", "a parked empty plan stays non-terminal (planning)");
-        assert.equal(parked?.outcome, "all sub-issues closed", "the planner note was recorded as the outcome");
+        await assertThatDb(app)
+          .table("plans")
+          .hasRow({ plan_key: planKey, status: "planning", outcome: "all sub-issues closed" });
       },
     );
   });
@@ -584,15 +583,18 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
   test("keyless opened: a wave-1 slice that omits `pr` is reconciled from GitHub, so wave 2 still dispatches (issue #1011)", async () => {
     // The #1011 defect: wave-1's agent reported `opened` without a `pr` key; the empty merge-target set
     // cleared the wave vacuously and the dependant was skipped ("dependency not opened") → NO_WORK_DISPATCHED.
-    githubState.openPrs.set("feat/t1", { number: 225, base: "epic/e2e" });
+    // The wave-1 slice uses a globally-unique `issue-<N>` id: since #1198 an open PR on a PLAN-LOCAL branch
+    // (`feat/t1`) is adopted only with per-run ownership proof, which a keyless result without a supervisor
+    // push cannot supply — that fail-closed path is covered in app/implementReconcile.test.ts.
+    githubState.openPrs.set("feat/issue-71", { number: 225, base: "epic/e2e" });
     const dispatched: string[] = [];
     try {
       await withApp(
         {
           "senior:plan": () => ({
             tasks: [
-              { id: "t1", title: "T1", prompt: "do t1" },
-              { id: "t2", title: "T2", prompt: "do t2", dependsOn: ["t1"] },
+              { id: "issue-71", title: "T1", prompt: "do t1" },
+              { id: "t2", title: "T2", prompt: "do t2", dependsOn: ["issue-71"] },
             ],
           }),
           "senior:plan-review": approveReview,
@@ -600,23 +602,21 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
             const task = (job.variables as { task?: { id?: string } }).task;
             dispatched.push(String(task?.id));
             // t1 omits `pr` (the defect); t2 reports a keyed PR.
-            return task?.id === "t1" ? { status: "opened", summary: "opened via gh" } : { status: "opened", pr: "owner/repo#226" };
+            return task?.id === "issue-71" ? { status: "opened", summary: "opened via gh" } : { status: "opened", pr: "owner/repo#226" };
           },
         },
         async ({ app, planKey }) => {
-          const t1 = await app.db
-            .table<{ id: number; plan_key: string; task_id: string; status: string; pr_key: string | null }>("plan_tasks", "id")
-            .findOne({ plan_key: planKey, task_id: "t1" });
-          assert.equal(t1?.status, "opened", "wave-1 slice recorded opened");
-          assert.equal(t1?.pr_key, "owner/repo#225", "the reconciled PR key was recorded");
+          await assertThatDb(app)
+            .table("plan_tasks")
+            .hasRow({ plan_key: planKey, task_id: "issue-71", status: "opened", pr_key: "owner/repo#225" });
           // The wave gate (poller) releases wave 2 once t1's PR merges — publish it directly here.
           await app.engine.publishMessage({ name: "wave-merged", correlationKey: planKey, variables: {} });
           await settleFully(app);
-          assert.deepEqual(dispatched, ["t1", "t2"], "wave 2's dependant was dispatched");
+          assert.deepEqual(dispatched, ["issue-71", "t2"], "wave 2's dependant was dispatched");
         },
       );
     } finally {
-      githubState.openPrs.delete("feat/t1");
+      githubState.openPrs.delete("feat/issue-71");
     }
   });
 
@@ -863,10 +863,8 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
       },
       async ({ app, planKey }) => {
         const prs = app.db.table<{ pr_key: string; root_request_key: string | null }>("pull_requests", "pr_key");
-        const deps = app.db.table<{ pr_key: string; depends_on_key: string }>("pr_dependencies", "pr_key");
-        const wave1 = await prs.findOne({ pr_key: "owner/repo#101" });
-        assert.ok(wave1, "wave 1's slice PR was enrolled into a convergence loop with no manual converge");
-        assert.equal(wave1?.root_request_key, planKey, "the slice loop rolls up under the epic");
+        // Wave 1's slice PR was enrolled into a convergence loop (no manual converge), rolled up under the epic.
+        await assertThatDb(app).table("pull_requests").hasRow({ pr_key: "owner/repo#101", root_request_key: planKey });
         assert.equal(await prs.findOne({ pr_key: "owner/repo#102" }), undefined, "wave 2 has not run yet");
         const flows = takenFlows(app);
         // F3 (#1007 review): the converge-cell call is a wave-scoped step after record-wave + the
@@ -878,11 +876,11 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         await app.engine.publishMessage({ name: "wave-merged", correlationKey: planKey, variables: {} });
         await settleFully(app);
 
-        const wave2 = await prs.findOne({ pr_key: "owner/repo#102" });
-        assert.ok(wave2, "wave 2's slice PR was enrolled too");
-        assert.equal(wave2?.root_request_key, planKey);
-        const dep = await deps.findOne({ pr_key: "owner/repo#102" });
-        assert.equal(dep?.depends_on_key, "owner/repo#101", "t2's loop declares t1's PR as its merge dependency");
+        await assertThatDb(app).table("pull_requests").hasRow({ pr_key: "owner/repo#102", root_request_key: planKey });
+        // t2's loop declares t1's PR as its merge dependency.
+        await assertThatDb(app)
+          .table("pr_dependencies")
+          .hasRow({ pr_key: "owner/repo#102", depends_on_key: "owner/repo#101" });
         assert.ok(takenFlows(app).includes("gw-more->record-results"), "the epic reaches record-results");
       },
     );

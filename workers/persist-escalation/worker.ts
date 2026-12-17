@@ -16,6 +16,7 @@
 // gateway (issue #333): a `false` return re-enters the loop via `gw-guard` instead of flowing into
 // the `wait-answer` catch, so a non-escalation (e.g. a blank `convergeBlockReason`) can never wedge
 // a token on a durable wait that has no escalation for a human to answer.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
@@ -23,6 +24,7 @@ import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
+import { serialTx } from "../../app/serialTx.ts";
 import { ensurePr, parsePr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -161,7 +163,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // so its snapshot-fenced CAS misses (the discriminator moved) and never clobbers. The same transaction
   // also means a crash mid-write rolls back cleanly — never an `open` escalation row with no `escalated` PR.
   let escalationId: number | bigint = 0;
-  await app.data.open().tx(async (t) => {
+  await serialTx(app.data.open(), async (t) => {
     escalationId = await t.table("escalations", "id").insert({
       pr_key: prKey,
       round_no: round,

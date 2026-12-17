@@ -37,6 +37,8 @@
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" />
           <nano:extend name="capsWaitTimeout" type="string" />
+          <nano:extend name="implementAgentSlaTimeout" type="string" optional="true" />
+          <nano:extend name="implementAgentSlaSource" type="string" optional="true" />
           <nano:extend name="blackboardUrl" type="string" optional="true" />
           <nano:extend name="blackboardBrief" type="string" optional="true" />
           <nano:extend name="baseBranch" type="string" />
@@ -502,7 +504,8 @@
             <zeebe:input source="=if (is defined(claimIssue)) then claimIssue else null" target="claimIssue" />
             <zeebe:input source="=baseBranch" target="baseBranch" />
             <zeebe:input source="=escalationSlaTimeout" target="escalationSlaTimeout" />
-            <zeebe:input source="=agentSlaTimeout" target="agentSlaTimeout" />
+            <zeebe:input source="=if (is defined(implementAgentSlaTimeout) and implementAgentSlaTimeout != null) then implementAgentSlaTimeout else agentSlaTimeout" target="agentSlaTimeout" />
+            <zeebe:input source="=if (is defined(implementAgentSlaSource) and implementAgentSlaSource != null) then implementAgentSlaSource else null" target="agentSlaSource" />
             <zeebe:input source="=if (is defined(escalationAssignee)) then escalationAssignee else null" target="escalationAssignee" />
             <zeebe:input source="=if (is defined(baseBranchBrief)) then baseBranchBrief else null" target="baseBranchBrief" />
             <zeebe:input source="=if (is defined(blackboardBrief)) then blackboardBrief else null" target="blackboardBrief" />

@@ -14,8 +14,8 @@ const base = (over: Partial<StageInput> & { status: string }): StageInput => ({
   ...over,
 });
 
-test("deriveStage is TOTAL: every one of the 11 statuses maps to a defined stage and state", () => {
-  assertEquals(FEATURE_RUN_STATUSES.length, 11);
+test("deriveStage is TOTAL: every one of the 12 statuses maps to a defined stage and state", () => {
+  assertEquals(FEATURE_RUN_STATUSES.length, 12);
   for (const status of FEATURE_RUN_STATUSES) {
     const d = deriveStage(base({ status }));
     assert(d.stage !== undefined, `stage undefined for ${status}`);

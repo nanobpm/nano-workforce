@@ -1,0 +1,86 @@
+// pages/velocity/chart.js — the ONE SVG line-chart implementation the Velocity tab uses (issue #1187
+// merged-per-day, issue #1262 capacity charts). Urban has no chart page-node, so each chart is drawn
+// here and mounted by an App View embed. Pure (no DOM), so it is unit-tested under Node.
+
+/** Escape untrusted strings before they touch innerHTML. */
+export function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+}
+
+/** A "nice" y-axis ceiling and tick step for a max value. */
+export function yScale(max, integer = false) {
+  if (max <= 0) return { top: 1, step: 1 };
+  const raw = max / 4;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  let step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw) ?? 10 * mag;
+  if (integer) step = Math.max(1, step);
+  const top = Math.max(step, Math.ceil(max / step) * step);
+  return { top, step };
+}
+
+function fmtTick(v) {
+  return Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100);
+}
+
+/**
+ * Draw one or more lines over shared x labels. Pure.
+ * @param {string[]} labels  x-axis labels, one per point
+ * @param {Array<{ name: string, values: Array<number|null>, cls?: string, title?: (i: number, v: number) => string }>} lines
+ *   a null value breaks the line (no data for that point)
+ * @param {{ width?: number, height?: number, label?: string, className?: string, points?: boolean, yMax?: number, integer?: boolean }} [opts]
+ */
+export function renderLineChartSvg(labels, lines, opts = {}) {
+  const W = opts.width ?? 800;
+  const H = opts.height ?? 320;
+  const pad = { l: 48, r: 16, t: 16, b: 32 };
+  const iw = W - pad.l - pad.r;
+  const ih = H - pad.t - pad.b;
+  const all = lines.flatMap((l) => l.values.filter((v) => typeof v === "number" && Number.isFinite(v)));
+  const { top, step } = yScale(opts.yMax ?? Math.max(0, ...all), opts.integer === true);
+  const n = labels.length;
+  const x = (i) => pad.l + (n > 1 ? (i / (n - 1)) * iw : iw / 2);
+  const y = (v) => pad.t + ih - (v / top) * ih;
+
+  const parts = [];
+  for (let v = 0; v <= top + 1e-9; v += step) {
+    parts.push(`<line class="grid" x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}"/>`);
+    parts.push(`<text class="ytick" x="${pad.l - 6}" y="${y(v) + 4}" text-anchor="end">${fmtTick(v)}</text>`);
+  }
+  const every = Math.max(1, Math.ceil(n / 8));
+  labels.forEach((label, i) => {
+    if (i % every === 0 || i === n - 1) {
+      parts.push(`<text class="xtick" x="${x(i)}" y="${H - 10}" text-anchor="middle">${esc(label)}</text>`);
+    }
+  });
+  for (const line of lines) {
+    const cls = line.cls ? `line ${line.cls}` : "line";
+    // Split at nulls so a gap is drawn as a gap, never interpolated.
+    let run = [];
+    const runs = [];
+    line.values.forEach((v, i) => {
+      if (typeof v === "number" && Number.isFinite(v)) run.push(`${x(i).toFixed(1)},${y(v).toFixed(1)}`);
+      else if (run.length) {
+        runs.push(run);
+        run = [];
+      }
+    });
+    if (run.length) runs.push(run);
+    for (const r of runs) parts.push(`<polyline class="${esc(cls)}" data-series="${esc(line.name)}" points="${r.join(" ")}"/>`);
+    const finite = (v) => typeof v === "number" && Number.isFinite(v);
+    line.values.forEach((v, i) => {
+      if (!finite(v)) return;
+      // An isolated value is a one-point polyline (invisible), so it always gets a marker.
+      const isolated = !finite(line.values[i - 1]) && !finite(line.values[i + 1]);
+      if (opts.points !== false || isolated) {
+        const title = line.title ? line.title(i, v) : `${labels[i]}: ${v}`;
+        parts.push(
+          `<circle class="pt${line.cls ? ` ${esc(line.cls)}` : ""}" cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="3"><title>${esc(title)}</title></circle>`,
+        );
+      }
+    });
+  }
+  const legend = lines.length > 1
+    ? lines.map((l, i) => `<text class="legend ${esc(l.cls ?? "")}" x="${pad.l + i * 140}" y="${pad.t - 4}">${esc(l.name)}</text>`).join("")
+    : "";
+  return `<svg class="${esc(opts.className ?? "velocity-chart")}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label ?? "chart")}">${parts.join("")}${legend}</svg>`;
+}

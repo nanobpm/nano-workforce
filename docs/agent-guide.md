@@ -15,6 +15,10 @@ recipe. Without MCP, use the curl door in the §10 crosswalk. If the deployment 
 read endpoints (`/version`, `/status`, `/escalations`, `/agent`, `/agent/guide`, …) are
 guarded too, not only the POSTs.
 
+**CLI.** The same operations are generated as `c8ctl nwf …` commands from this instance's
+OpenAPI spec. The bootstrap skill at `__BASE__/agent/skill` sets that up, and the driver skill
+at `__BASE__/agent/skill?variant=driver` is the playbook for it.
+
 ---
 
 ## 0. Orient yourself first
@@ -85,7 +89,7 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `dependsOn` | string[] | `prKey`s that must land before this one merges. |
 | `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Default `false`. |
 | `autoAcceptAfterRounds` | integer | OPT-IN auto-accept of residual "Needs a closer look" findings after N rounds (§3, *Auto-accept residual findings*). 0–100; `0` = off; omitted = the repo default. Also accepted by the feature start door. |
-| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > default). A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
+| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
@@ -135,6 +139,13 @@ curl -sS -X POST __BASE__/actions/start/feature \
 
 A started run's 202 echoes the **effective** `converge`, `autoMerge`, `humanApproval`, so the
 caller sees the implied value. A non-boolean flag (e.g. `"true"`) is a `400`.
+
+**`start/feature` repo lock (`exclusive`).** Every feature run takes a per-repo lock before it
+implements. The default is **shared**: shared runs work side by side and only wait behind an
+exclusive one. `exclusive: true` (`nwf start feature --exclusive=true`) waits until every other run
+in the repo has finished — including runs started before the lock shipped, which count as implicit
+shared holders — and no other run starts while it holds the repo. A waiting run shows status
+`waiting_lock`. The lock is released when the run ends, and on `nwf cancel`.
 
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
@@ -541,6 +552,16 @@ clicks **Dispatch**. That click is the approval, bound to the previewed digest. 
 accepts `autoResolveEscalations` (§3). The running graph shows in **Active Delivery Graphs**,
 and `human` nodes are answered like escalations (§3), emitting their declared facts.
 
+**Operator one-call path (issue #1061).** An operator who has already approved a graph can skip
+the digest copy: `compileAndDispatchDeliveryGraph` (`POST /actions/delivery-graph/compile-and-dispatch`,
+`d8ctl nwf graph compile-and-dispatch`) takes `{ graph, dispatch? }` — `dispatch` carries the same
+fields as Dispatch minus `digest` (`repository` + `baseBranch`, or `repoless: true`, timeouts,
+`idempotencyKey`, `autoResolveEscalations`). It compiles and stages exactly like `compileDeliveryGraph`,
+then dispatches the staged digest exactly like Dispatch, returning
+`{ dispatched, compile (preview incl. sideEffects/humanNodes), dispatch }`. If the compile is not
+`ready` (`400`), nothing is staged or dispatched. It is **operator-only**, like Dispatch: not an MCP
+tool and an operator-audience CLI command — agents still stop at stage.
+
 **Re-dispatching a finished graph (issue #1111).** Dispatch never trusts a `running` run record:
 before it short-circuits a re-dispatch as `alreadyRunning`, it reads the record's engine instance. If
 that instance has already COMPLETED (or was TERMINATED), dispatch closes the record the same way the
@@ -573,7 +594,9 @@ engine's read model doesn't expose them.
 > token past the gate, so the downstream side-effecting node runs against the unmet dependency.
 > If the dependency isn't ready, don't complete it: raise `poll.timeoutMs` and re-dispatch, or
 > abandon. (`onTimeout: "continue"` proceeds the same way with no human stop.) **Exception:** a
-> `wait` that declares `emits` validates the resume value and re-parks on a missing or invalid one.
+> `wait` that declares **one** emit validates the resume value and re-parks on a missing or invalid
+> one; a `wait` declaring **two or more** emits never proceeds on Continue — Continue re-arms the
+> gate (re-probes under a fresh timeout) until a ready probe binds every fact (issue #878).
 
 ### 9.3 Worked example — the cross-repo human-in-the-loop release
 

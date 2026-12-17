@@ -10,6 +10,7 @@
 // token-transport GitHub stub that serves BOTH the REST PR view and the GraphQL merge-queue probe.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
+import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { fetchMergeQueueMembership } from "./github.ts";
@@ -31,8 +32,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
         return rows.filter((r) => match(r, where));
       },
       async insert(row: any) {
-        rows.push({ ...row });
-        return row[pk];
+        // Autoincrement like SQLite, so ledger ordering (by id) works for inserted audit rows.
+        const stored = { ...row, [pk]: row[pk] ?? rows.length + 1 };
+        rows.push(stored);
+        return stored[pk];
       },
       async update(id: any, patch: any) {
         const r = rows.find((row) => row[pk] === id);
@@ -46,6 +49,11 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
+      query: async (sql: string, params: any[] = []) => {
+        const rows = memHeldQuery(stores, sql, params);
+        if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
+        return rows;
+      },
       exec: async (sql: string, params: any[] = []) => {
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
@@ -74,6 +82,8 @@ interface Fixture {
   mergeableState: string; // e.g. "blocked" | "unstable" | "clean" | "dirty"
   hasQueue: boolean;
   enrolled: boolean;
+  /** GitHub auto-merge request state: armed (and whether a disable sticks). Default: none armed. */
+  autoMerge?: "none" | "armed-disarmable" | "armed-stuck";
 }
 function githubFetch(fx: Fixture) {
   return (url: string | URL | Request, _init?: RequestInit): Promise<Response> => {
@@ -81,6 +91,15 @@ function githubFetch(fx: Fixture) {
     const json = (obj: unknown, status = 200) =>
       Promise.resolve(new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } }));
     if (u.pathname === "/graphql") {
+      const q = String(JSON.parse(String(_init?.body ?? "{}")).query ?? "");
+      if (q.includes("disablePullRequestAutoMerge")) {
+        if (fx.autoMerge === "armed-disarmable") fx.autoMerge = "none";
+        return json({ data: { disablePullRequestAutoMerge: { clientMutationId: null } } });
+      }
+      if (q.includes("autoMergeRequest")) {
+        const armed = fx.autoMerge === "armed-disarmable" || fx.autoMerge === "armed-stuck";
+        return json({ data: { repository: { pullRequest: { id: "PR_1", autoMergeRequest: armed ? { enabledAt: "t" } : null } } } });
+      }
       return json({
         data: {
           repository: {
@@ -248,4 +267,132 @@ test("PR #1137 review: an authoritative queue drop records the confirmed dequeue
   stores["pull_requests"] = [queuedRow("o/r#100", 100)];
   await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false }, () => pollMerges(data, engine, "tok"));
   assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 1);
+});
+
+test("PR #1314 review: a held queued PR with a closed subscription gate is evicted and audited ONCE across passes", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  // Keyless (no process_key) → the `merge-evicted` subscription gate always `continue`s, so the row
+  // stays `queued` and is rescanned every pass.
+  stores["pull_requests"] = [{ ...queuedRow("o/r#100", 100), merge_requested: 0 }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const rest = { restAddress: "http://engine.invalid", auth: undefined } as any;
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false }, async () => {
+    const base = globalThis.fetch;
+    // No repo merge protocol file → the default (native) protocol is read, not "unreadable".
+    // No pending auto-merge to cancel.
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).pathname.includes("/contents/")) return Promise.resolve(new Response("{}", { status: 404 }));
+      if (String(init?.body ?? "").includes("autoMergeRequest")) {
+        // Answer `mergeQueueEntry` too when the query selects it (nativeMergeArmed's absence probe).
+        const withQueue = String(init?.body ?? "").includes("mergeQueueEntry");
+        const pr = withQueue ? { id: "PR_1", autoMergeRequest: null, mergeQueueEntry: null } : { id: "PR_1", autoMergeRequest: null };
+        const body = { data: { repository: { pullRequest: pr } } };
+        return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+      }
+      return base(url, init);
+    }) as typeof fetch;
+    await pollMerges(data, engine, "tok", rest);
+    await pollMerges(data, engine, "tok", rest);
+  });
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 1);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+test("PR #1314 review: a held queued PR on a repo WITHOUT a native queue records the verified absence (no stranded withdrawal)", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  // Keyless (no process_key) → the `merge-evicted` subscription gate always `continue`s, so the row
+  // stays `queued` and is rescanned every pass.
+  stores["pull_requests"] = [{ ...queuedRow("o/r#100", 100), merge_requested: 0 }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const rest = { restAddress: "http://engine.invalid", auth: undefined } as any;
+  await withGithub({ mergeableState: "blocked", hasQueue: false, enrolled: false }, async () => {
+    const base = globalThis.fetch;
+    // No repo merge protocol file → the default (native) protocol is read, not "unreadable".
+    // No pending auto-merge to cancel.
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).pathname.includes("/contents/")) return Promise.resolve(new Response("{}", { status: 404 }));
+      if (String(init?.body ?? "").includes("autoMergeRequest")) {
+        // Answer `mergeQueueEntry` too when the query selects it (nativeMergeArmed's absence probe).
+        const withQueue = String(init?.body ?? "").includes("mergeQueueEntry");
+        const pr = withQueue ? { id: "PR_1", autoMergeRequest: null, mergeQueueEntry: null } : { id: "PR_1", autoMergeRequest: null };
+        const body = { data: { repository: { pullRequest: pr } } };
+        return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+      }
+      return base(url, init);
+    }) as typeof fetch;
+    await pollMerges(data, engine, "tok", rest);
+    await pollMerges(data, engine, "tok", rest);
+  });
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 1);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+// PR #1314 review: a PARTIAL GraphQL failure (top-level `errors` alongside readable data, or an
+// OMITTED `mergeQueueEntry` field) is unverifiable absence — it must read indeterminate (null),
+// never a confirmed removal (false) that would clear the ledger of a still-queued held PR.
+test("PR #1314 review: GraphQL errors alongside a nulled mergeQueueEntry read indeterminate (null)", async () => {
+  const membership = await withProbeFetch(
+    {
+      data: { repository: { mergeQueue: { id: "MQ_1" }, pullRequest: { mergeQueueEntry: null } } },
+      errors: [{ message: "Something went wrong while executing your query.", path: ["repository", "pullRequest", "mergeQueueEntry"] }],
+    },
+    () => fetchMergeQueueMembership("o/r", 100, "main", "tok"),
+  );
+  assertEquals(membership, null);
+});
+
+test("PR #1314 review: an OMITTED mergeQueueEntry field reads indeterminate (null), not removed", async () => {
+  const membership = await withProbeFetch(
+    { data: { repository: { mergeQueue: { id: "MQ_1" }, pullRequest: {} } } },
+    () => fetchMergeQueueMembership("o/r", 100, "main", "tok"),
+  );
+  assertEquals(membership, null);
+});
+
+test("PR #1314 review: a queue drop with auto-merge STILL ARMED keeps the ledger entry outstanding", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100)];
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false, autoMerge: "armed-stuck" }, () =>
+    pollMerges(data, engine, "tok"),
+  );
+  assertEquals(messages.length, 1, "the eviction still re-arms the run");
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 0, "armed auto-merge is not a withdrawal");
+});
+
+test("PR #1314 review: a queue drop disarms a pending auto-merge, then records the confirmed dequeue", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100)];
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false, autoMerge: "armed-disarmable" }, () =>
+    pollMerges(data, engine, "tok"),
+  );
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 1);
+});
+
+test("PR #1314 review: a held queued PR whose PR-state read FAILS still attempts withdrawal of its outstanding entry", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [{ ...queuedRow("o/r#100", 100), merge_requested: 0 }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const withdrawals: string[] = [];
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: true }, async () => {
+    const base = globalThis.fetch;
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      if (path.includes("/contents/")) return Promise.resolve(new Response("{}", { status: 404 }));
+      if (/\/pulls\/\d+$/.test(path)) return Promise.resolve(new Response("boom", { status: 502 }));
+      const body = String(init?.body ?? "");
+      if (body.includes("dequeuePullRequest")) withdrawals.push("dequeue");
+      if (body.includes("autoMergeRequest")) withdrawals.push("disarm");
+      return base(url, init);
+    }) as typeof fetch;
+    await pollMerges(data, engine, "tok");
+  });
+  assertEquals(withdrawals.length > 0, true, "the withdrawal is attempted despite the failed state read");
+  assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 0, "unconfirmed → not recorded");
 });

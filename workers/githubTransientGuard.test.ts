@@ -13,6 +13,7 @@ import { test } from "node:test";
 
 const PENDING = new Set([
   "answer-escalation",
+  "delivery-precheck",
   "ensure-base-branch",
   "issue-labelling-apply",
   "issue-labelling-collect",

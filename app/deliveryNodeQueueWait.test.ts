@@ -13,7 +13,7 @@ import { GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryQueueEscalation
 import { watchedJobAttempt, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
-const MIG = ["119_agent_job_activations.sql"];
+const MIG = ["119_agent_job_activations.sql", "173_capacity_samples.sql"];
 const key = deliveryNodeActivationJobType("senior:feature", "n0_task");
 
 test("the alert names the job type, the wait and the worker capacity, and says the job was not cancelled", () => {

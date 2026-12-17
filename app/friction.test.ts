@@ -433,7 +433,7 @@ test("an agent swept while IDLE and completed in a later window is counted once"
 
 test("a swept active run that gains new history is re-read, its new signal collected (#1098 review)", async () => {
   await withData(async (data) => {
-    const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x", [], 1)];
+    const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const run = { agentInstanceKey: "R1", status: "IDLE", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "implement-task" } as Record<string, unknown>;
     const engine = {
       searchAgentInstances: async () => [run],
@@ -1316,7 +1316,7 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const prep = await prepareDeliveryGraph(graph, { repoless: true });
   assert(prep.ok, "prepare");
   const agent = Object.values(prep.prepared.nodeInputs).find((v) => "jobType" in v) as Record<string, unknown> | undefined;
-  assert(String(agent?.appendPrompt).endsWith(renderFrictionNotes()), "agent appendPrompt carries the friction-notes paragraph");
+  assert(String(agent?.appendPrompt).includes(renderFrictionNotes()), "agent appendPrompt carries the friction-notes paragraph");
   const compiled = await compileDeliveryGraphSemantic(graph);
   assert(compiled.ok, "compile");
   const bpmn = compiled.semanticBpmn;
@@ -1328,4 +1328,72 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const work = bpmn.slice(bpmn.indexOf('_work" name='), bpmn.indexOf("</bpmn:subProcess>", bpmn.indexOf('_work" name=')));
   assert(!work.includes(CAPTURE_FRICTION_JOB_TYPE), "capture is not inside the SLA-guarded _work subProcess");
   assert(/target="friction"/.test(bpmn), "friction mapped out of the agent task node-locally");
+});
+
+test("a sweep whose lease was taken over is fenced: its collect commits nothing (#1075)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2026-01-01T06:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1", "P2"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // P1's lease lapses and P2 takes it over while P1 is still running.
+    const later = new Date(t0.getTime() + LEASE + 1000);
+    assert((await acquireLease(data, live, "P2", later, LEASE)).acquired);
+    const stale = await collectFriction({ data, engine, sweepKey: "P1", now: later, config: CONFIG, baseUrl: "http://h", fence: "P1", clock: () => later });
+    assertEquals(stale.status, "superseded");
+    assertEquals(readWatermark(data), null, "a fenced (stale) holder must not advance the watermark");
+    assertEquals((await frictionSweeps(data).all()).length, 0);
+    // The current holder commits normally.
+    const fresh = await collectFriction({ data, engine, sweepKey: "P2", now: later, config: CONFIG, baseUrl: "http://h", fence: "P2", clock: () => later });
+    assertEquals(fresh.status, "collected");
+    assertEquals(readWatermark(data), later.toISOString());
+  });
+});
+
+test("a sweep whose lease expired mid-collect (no successor) is fenced on the commit-time clock (#1075)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2025-12-31T23:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // Started inside the lease, but the commit lands after it expired; the holder is unchanged.
+    const commitAt = new Date(t0.getTime() + LEASE + 1000);
+    const res = await collectFriction({ data, engine, sweepKey: "P1", now: t0, config: CONFIG, baseUrl: "http://h", fence: "P1", clock: () => commitAt });
+    assertEquals(res.status, "superseded");
+    assertEquals(readWatermark(data), null, "an expired lease must not advance the watermark");
+    assertEquals((await frictionSweeps(data).all()).length, 0);
+  });
+});
+
+test("a takeover racing the fenced commit cannot interleave writes after the fence check (#1075 review)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2025-12-31T23:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1", "P2"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    const now = new Date(t0.getTime() + 1000);
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // The clock is read AT the fence check: schedule a takeover to run at the very next yield point.
+    // Lease expiry is forced so the takeover would succeed whenever it runs.
+    let takeover: Promise<unknown> | null = null;
+    let committedBeforeTakeover: boolean | null = null;
+    const clock = () => {
+      takeover = Promise.resolve().then(async () => {
+        committedBeforeTakeover = readWatermark(data) !== null;
+        data.source().db.run("UPDATE friction_sweep_lock SET expires_at = ? WHERE id = 'sweep'", [t0.toISOString()]);
+        return acquireLease(data, live, "P2", now, LEASE);
+      });
+      return now;
+    };
+    const res = await collectFriction({ data, engine, sweepKey: "P1", now, config: CONFIG, baseUrl: "http://h", fence: "P1", clock });
+    await takeover;
+    assertEquals(res.status, "collected");
+    assertEquals(committedBeforeTakeover, true, "the fenced commit must finish before any other task can run");
+    assertEquals(leaseHolder(data), "P2");
+  });
 });
