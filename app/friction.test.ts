@@ -22,6 +22,7 @@ import {
   extractRunSignals,
   type FrictionConfig,
   type FrictionGithub,
+  sweepMarker,
   type FrictionIssue,
   fetchRunHistory,
   fileFindings,
@@ -227,6 +228,7 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
   const calls: string[] = [];
   const allPages = pages ?? [open];
   const created: { title: string; body: string; labels: string[] }[] = [];
+  const comments = new Map<number, string[]>();
   const github: FrictionGithub = {
     listOpenIssues: async () => {
       calls.push("list");
@@ -247,12 +249,17 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
       created.push(issue);
       return { number: 100 + created.length, url: `https://github.com/acme/friction/issues/${100 + created.length}` };
     },
-    comment: async (_repo, n) => {
+    comment: async (_repo, n, body) => {
       calls.push(`comment:${n}`);
+      comments.set(n, [...(comments.get(n) ?? []), body]);
       return { url: `https://github.com/acme/friction/issues/${n}#c` };
     },
+    listComments: async (_repo, n) => {
+      calls.push(`comments:${n}`);
+      return comments.get(n) ?? [];
+    },
   };
-  return { github, calls, created };
+  return { github, calls, created, comments };
 }
 
 /** A recount that agrees with whatever the analyst claimed (isolates the non-threshold tests). */
@@ -1462,4 +1469,34 @@ test("a takeover racing the fenced commit cannot interleave writes after the fen
     assertEquals(committedBeforeTakeover, true, "the fenced commit must finish before any other task can run");
     assertEquals(leaseHolder(data), "P2");
   });
+});
+
+// ── Write-replay idempotency (issue #1077) ──────────────────────────────────────────────────────
+
+test("a replayed filing job reconciles by its sweep marker: no second recurrence comment", async () => {
+  const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: fingerprintMarker("redirect-blocked") }];
+  const { github, calls, comments } = githubStub(open);
+  const deps = { github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS, sweepKey: "S1" };
+  const first = await fileFindings(deps, parseFindings([finding()]).findings);
+  assert((comments.get(7)?.[0] ?? "").includes(sweepMarker("S1")));
+  const replay = await fileFindings(deps, parseFindings([finding()]).findings);
+  assertEquals(calls.filter((c) => c === "comment:7").length, 1);
+  assertEquals(replay.updated, first.updated);
+  // A DIFFERENT sweep still records its recurrence.
+  await fileFindings({ ...deps, sweepKey: "S2" }, parseFindings([finding()]).findings);
+  assertEquals(calls.filter((c) => c === "comment:7").length, 2);
+});
+
+test("a replayed filing job reports the issue it already created instead of commenting on it", async () => {
+  const stub = githubStub();
+  const deps = { github: stub.github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS, sweepKey: "S1" };
+  const first = await fileFindings(deps, parseFindings([finding()]).findings);
+  const made = stub.created[0];
+  assert(made !== undefined && made.body.includes(sweepMarker("S1")));
+  // The replay now sees the issue the crashed attempt opened.
+  const { github, calls } = githubStub([{ number: 101, url: first.created[0] ?? "", title: made.title, body: made.body }]);
+  const replay = await fileFindings({ ...deps, github }, parseFindings([finding()]).findings);
+  assertEquals(calls, ["list"]);
+  assertEquals(replay.created, first.created);
+  assertEquals(replay.updated, []);
 });
