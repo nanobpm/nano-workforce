@@ -1689,3 +1689,69 @@ test("pr.merge #1140: a refusal after the write-ahead reservation releases the r
     assertEquals(stores.merges.some((r) => r.outcome === "enqueue-abandoned" && String(r.detail).startsWith("native merge attempt released")), true);
   });
 });
+
+// Issue #901 (PR #1396 review): the CI-refusal classification for a land-time `blocked`.
+const refusingRoutes = (url: string): Response | null => {
+  if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("Required status check failing", { status: 405 });
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "blocked" }));
+  return null;
+};
+const redState = (head: string) =>
+  ({ failingChecks: 2, failingCheckNames: ["rustfmt", "lint"], headRefOid: head }) as any;
+function refusalHandler(readPrState: () => Promise<any>) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+    readHeadSha: async () => "reviewedhead",
+    readPrState,
+  });
+}
+const job901 = { variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any;
+
+test("#901: a refused merge re-reads checks AFTER the refusal and reports the attempted head's failures", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    let reads = 0;
+    const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+    assertEquals(reads, 1);
+    assertEquals(out.blockedByChecks, true);
+    assertEquals(out.attemptFailingChecks, 2);
+    assertEquals(out.attemptFailingChecksList, "rustfmt\nlint");
+  });
+});
+
+test("#901: a post-refusal check read of a DIFFERENT head is not trusted", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await refusalHandler(async () => redState("otherhead"))(job901, app)) as Record<string, unknown>;
+    assertEquals(out.blockedByChecks, false);
+  });
+});
+
+test("#901: an unreadable post-refusal check read keeps the escalation", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await refusalHandler(async () => {
+      throw new Error("boom");
+    })(job901, app)) as Record<string, unknown>;
+    assertEquals(out.blockedByChecks, false);
+  });
+});
+
+test("#901: a manual-UI protocol block is never a CI refusal, even with a red check, and carries an explicit false", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/contents\/AGENTS\.md$/.test(url))
+        return new Response('# r\n\n```merge-protocol\n{ "land": { "method": "ui" } }\n```\n');
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.blockedByChecks, false);
+      assertEquals(reads, 0);
+    },
+  );
+});

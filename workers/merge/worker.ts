@@ -161,6 +161,8 @@ export function makeHandler(deps: {
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
+  /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
+  readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -178,7 +180,15 @@ export function makeHandler(deps: {
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
+  const readPrState =
+    deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
+  // Issue #901 (PR #1396 review): EVERY outcome carries an explicit `blockedByChecks`, so a later
+  // non-CI `blocked` can never inherit a stale `true` from an earlier attempt's process variable.
   const handler: AppJobHandler<In, Out> = async (job, app) => {
+    const r = await attempt(job, app);
+    return r && r.mergeStatus === "blocked" ? { blockedByChecks: false, ...r } : r;
+  };
+  const attempt: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const now = new Date().toISOString();
@@ -538,6 +548,10 @@ export function makeHandler(deps: {
     let cooldown = false;
     let detail: string;
     let auditMethod: string;
+    // Issue #901: only a refusal GitHub returned to an issued merge call can be a CI refusal. Operator
+    // holds, the manual-UI protocol, Mergify enqueue failures and audit/head races are NOT — those
+    // keep escalating even when an unrelated (optional) check is red.
+    let checksRefusal = false;
 
     if (method === "mergify-queue") {
       // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
@@ -907,6 +921,7 @@ export function makeHandler(deps: {
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";
+      checksRefusal = attempted && res?.outcome === "blocked";
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
     }
@@ -937,7 +952,10 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
-        ...landTimeFailingChecks(pre),
+        ...landTimeFailingChecks(
+          checksRefusal ? await boundedRead(() => readPrState(repo, prNumber), holdBudgetMs) : null,
+          verifiedHead,
+        ),
         question:
           `Automated merge was blocked: ${o.detail}. ` +
           `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
@@ -967,14 +985,16 @@ async function boundedRead<T>(read: () => Promise<T>, budgetMs: number): Promise
   return await Promise.race([read().catch(() => null), expired]).finally(() => clearTimeout(timer));
 }
 
-/** Issue #901: a land-time `blocked` on a head with failing checks (read on the same live state the
- * merge was attempted against) is a CI problem, not a human decision — surface it so the model's
+/** Issue #901: a land-time `blocked` on a head with failing checks (re-read AFTER the refusal, and
+ * only trusted when it observed the attempted head) is a CI problem, not a human decision — surface it so the model's
  * `gw-merge` routes to fix-ci within its budget. Unreadable / token-mode (`failingChecks < 0`) or
  * green state keeps the escalation. */
 export function landTimeFailingChecks(
-  st: Pick<PrState, "failingChecks" | "failingCheckNames"> | null,
+  st: Pick<PrState, "failingChecks" | "failingCheckNames" | "headRefOid"> | null,
+  attemptedHead: string | null | undefined,
 ): Pick<Out, "blockedByChecks" | "attemptFailingChecks" | "attemptFailingChecksList"> {
-  if (!st || st.failingChecks <= 0) return { blockedByChecks: false };
+  // A snapshot of a different head (or an unknown one) says nothing about why THIS attempt was refused.
+  if (!st || !attemptedHead || st.headRefOid !== attemptedHead || st.failingChecks <= 0) return { blockedByChecks: false };
   return {
     blockedByChecks: true,
     attemptFailingChecks: st.failingChecks,

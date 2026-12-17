@@ -2091,3 +2091,20 @@ test("a post-attempt blocked WITHOUT failing checks still escalates (#901)", asy
   assert(completedElementIds(engine).has("merge-esc-attempt"), "a non-check block escalates");
   assert(!completedElementIds(engine).has("fix-ci"), "a stale pre-attempt failingChecks must not route to fix-ci");
 });
+
+test("a CI block followed by a non-CI block that omits blockedByChecks escalates, not fix-ci again (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "a\nb" },
+        { mergeStatus: "blocked", status: "blocked", question: "operator hold" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "the non-CI block escalates");
+});
