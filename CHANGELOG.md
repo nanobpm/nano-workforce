@@ -1,3 +1,9 @@
+## [0.267.0](https://github.com/nanobpm/nano-workforce/compare/v0.266.1...v0.267.0) (2026-12-17)
+
+### Features
+
+* **delivery-graph:** non-cancelling queue-wait capacity alert for never-activated agent jobs ([#1283](https://github.com/nanobpm/nano-workforce/issues/1283)) ([b877bdf](https://github.com/nanobpm/nano-workforce/commit/b877bdf364aa477d98c4dfc9abedfee240b27ff7)), closes [#1020](https://github.com/nanobpm/nano-workforce/issues/1020)
+
 ## [0.266.1](https://github.com/nanobpm/nano-workforce/compare/v0.266.0...v0.266.1) (2026-12-17)
 
 ### Bug Fixes
