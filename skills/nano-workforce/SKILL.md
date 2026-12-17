@@ -1,135 +1,103 @@
 ---
 name: nano-workforce
-description: Drive and debug a running Nano Workforce instance — submit PRs for review convergence, submit issues/epics for plan→implement→converge, submit agent-authored delivery graphs (ADR 0005), answer escalations, and unstick stuck instances. Prefer the instance's MCP server (add it → its tools appear); fall back to the live operator guide. Use when the user asks to operate, drive, submit work to, or debug their Nano Workforce.
+description: Bootstrap an agent to drive a running Nano Workforce instance from the c8ctl CLI — install c8ctl, add a profile for the instance, add the generated `c8ctl nwf` extension from the instance's OpenAPI spec, then install and load the instance's driver skill. Use when the user asks to connect to, operate, drive or debug their Nano Workforce.
 ---
 
-# Nano Workforce operator skill
+# Nano Workforce bootstrap skill
 
-Nano Workforce (nwf) is a durable orchestration app that drives pull requests to
-**review convergence** and merges them, takes whole issues and **plans →
-implements → converges** them across a fleet of coding agents, and runs
-**agent-authored delivery graphs** (heterogeneous cross-repo, human-in-the-loop
-DAGs — ADR 0005).
+Nano Workforce (nwf) drives pull requests to review convergence and merges them, takes
+issues through plan → implement → converge across a fleet of coding agents, and runs
+delivery graphs. You drive it through a CLI that `c8ctl` generates from **this instance's
+OpenAPI spec**, so the commands always match the running version.
 
-**This skill is a thin bootstrap.** Every running instance describes itself, over **MCP**
-(§A, preferred) or through its **live operator guide** (§B). Reach that live surface and
-follow it rather than a cached copy that drifts between versions.
+This skill was served by the instance at:
 
-## A. Preferred — drive over MCP
+- **nwf control API:** `__BASE__`
+- **OpenAPI spec:** `__SPEC_URL__`
 
-Every instance serves a Streamable-HTTP MCP endpoint at **`/app/mcp`**. Its tools are the
-app's operations (projected from its OpenAPI spec) plus framework engine-debug tools. The
-operator guide itself is the `getAgentInstructions` tool.
+Every step below is idempotent. Never print credentials, and never write them into a file
+you create. Say which instance you are setting up before each side-effecting command.
 
-**Register one MCP server entry per instance.** Naming the instance
-(`"drive workforce-merlin"`) makes the wrong-instance mistake structurally
-impossible — tool calls are namespaced per server entry. For the Copilot CLI, in
-`~/.copilot/mcp-config.json` (user-wide) or `.mcp.json` (repo-scoped):
+## 1. Install c8ctl and add a profile
+
+```bash
+c8ctl --version || npm i -g @camunda8/cli   # needs Node 18+
+c8ctl list profiles
+```
+
+You need a c8ctl profile that can reach the nwf API above, using the auth that front door
+needs (Basic or OIDC). Ask the user for the credentials if no profile fits. Let them type
+secrets into `c8ctl add profile` themselves; don't echo them back. See
+`c8ctl add profile --help`.
+
+**Shared-secret instances.** If the instance sets `NANO_PR_WEBHOOK_SECRET`, every nwf call
+(reads too, including `version` and `guide skill`) must also send it as an `x-hook-secret`
+header; Basic or OIDC auth alone gets a `401`. Only use the c8ctl path if your c8ctl can send
+that header for the extension (check `c8ctl extension add --help`). Otherwise connect over
+MCP instead, at `__MCP_URL__`, with the header in the server entry:
 
 ```json
-{
-  "mcpServers": {
-    "workforce-local": {
-      "type": "http",
-      "url": "http://localhost:3000/app/mcp",
-      "tools": ["*"]
-    },
-    "workforce-merlin": {
-      "type": "http",
-      "url": "http://merlin.local:3000/app/mcp",
-      "headers": { "x-hook-secret": "$NANO_PR_WEBHOOK_SECRET" },
-      "tools": ["*"]
-    }
-  }
-}
+{ "type": "http", "url": "__MCP_URL__", "headers": { "x-hook-secret": "$NANO_PR_WEBHOOK_SECRET" } }
 ```
 
-Or from the terminal:
-`copilot mcp add --transport http workforce-local http://localhost:3000/app/mcp`
-(add `--header` for a guarded instance). Claude/Cursor use the same server entries.
+Ask the user for the secret; never print it.
 
-Then: start a session, confirm the `workforce-*` tools appear, and ask the agent to
-use a **named** instance (`"Using workforce-local, show what's in flight and any open
-escalations"`). It should call the status operation tool, not curl.
+**Don't assume nwf shares the engine profile's host.** Check where nwf is served:
 
-**Guard posture.** If `NANO_PR_WEBHOOK_SECRET` is set, every read and mutation needs it as an
-`x-hook-secret` header (otherwise `401`). Put it in the server entry's `headers`, never in
-chat. Delivery-graph dispatch is deliberately **not** a tool: it stays a human action in the
-cockpit.
+- **Under the engine's console** (the API base contains `/console/app-view/<App>/app/api`):
+  the engine's profile already carries the right host and auth. Use the root-relative
+  paths in step 2a.
+- **Standalone** (for example its own `:3000` port) or behind its own auth: use a profile
+  whose host and auth reach nwf itself, and the absolute URLs in step 2b.
 
-The full server-entry recipes (multiple instances, Basic-Auth-fronted instances,
-LAN exposure) live in the **agent-configuration runbook** — see the repo README
-("Configure an agent over MCP") and [`docs/mcp-runbook.md`](../../docs/mcp-runbook.md).
+For a relative extension, c8ctl resolves the profile as `--profile`, then the active
+profile, then the profile active when you added it. Pass `--profile` whenever you are not
+using the active one.
 
-## B. Fallback — no MCP client? Fetch the live guide
+<!-- TODO(https://github.com/camunda/c8ctl/issues/1422): once c8ctl supports per-profile
+extension endpoints and auth, write the profile's `extensions.nwf` entry here instead. -->
 
-Agents without MCP are unchanged: resolve the instance, then fetch and follow its
-live guide.
+## 2. Add the nwf extension, with operator operations
 
-### B.1 Confirm which instance you are driving — always
-
-A user typically runs **several** instances — a local dev copy, one on the LAN
-(`http://merlin.local:3000/app/api`), and a public tunnel (ngrok) when off the LAN.
-Every action is **side-effecting**, so targeting the wrong instance is a real
-mistake. **Never silently default to a base URL.** Gather candidates, in order:
-
-1. A named-instance registry the user maintains — first that exists:
-   `$NANO_WORKFORCE_INSTANCES` (JSON `name → base URL`) or
-   `~/.config/nano-workforce/instances.json` (same shape). This is also the source
-   for the per-instance MCP server names in §A. Example:
-
-   ```json
-   { "local": "http://localhost:3000/app/api",
-     "merlin": "http://merlin.local:3000/app/api",
-     "remote": "https://<subdomain>.ngrok.app/app/api" }
-   ```
-
-2. `$NANO_WORKFORCE_URL`, if set (a single default; append `/app/api` only if it is
-   a bare origin).
-3. Any URL the user names in the conversation.
-4. Local fallback: `http://localhost:3000/app/api` (port `PR_REVIEW_PORT`, default `3000`).
-
-If the user named an instance, use it. Otherwise probe candidates for reachability
-and ask which to use, marking which are live:
+2a. nwf served under the engine profile's host (root-relative paths):
 
 ```bash
-curl -sS --max-time 3 \
-  ${NANO_PR_WEBHOOK_SECRET:+-H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"} \
-  "$BASE/version" | jq '{appVersion, gitSha, uptimeSeconds}'
+c8ctl extension add nwf --spec __SPEC_PATH__ \
+  --base-url __API_PATH__ --operator --profile <profile>
 ```
 
-Only skip the question when exactly **one** candidate exists and is reachable — and
-even then, name the instance you're about to drive before acting. If the user has
-`$NANO_PR_WEBHOOK_SECRET` set, send it as `x-hook-secret` on every request.
-
-### B.2 Fetch the live guide — your real playbook
+2b. nwf standalone or behind its own auth (absolute URLs):
 
 ```bash
-curl -sS ${NANO_PR_WEBHOOK_SECRET:+-H "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"} \
-  "$BASE/agent" | jq -r '.instructions'
+c8ctl extension add nwf --spec __SPEC_URL__ \
+  --base-url __BASE__ --operator --profile <profile>
 ```
 
-`GET /app/api/agent` (`getAgentInstructions`) returns
-`{ format, appVersion, generatedAt, baseUrl, engineBase, instructions }` — the
-authoritative, version-matched operator guide, every example keyed to this
-instance. Read it and follow it: orientation, submitting work, answering escalations,
-debugging. **Re-fetch it every session.** For one section, use
-`GET $BASE/agent/guide?section=<id>` (no `section` = table of contents).
+Smoke-test it, then keep it fresh:
 
-## Principles
+```bash
+c8ctl nwf version --profile <profile>   # prints the running version as JSON
+c8ctl extension list                     # reports nwf as stale after an nwf update?
+c8ctl extension update nwf               # …then refresh the cached spec
+```
 
-- **The live surface wins.** If this skill and the instance disagree, follow the instance.
-- **Confirm the target instance** before any side-effecting call (name the MCP server entry,
-  or ask when the base URL is ambiguous).
-- **Preview before dispatch.** Show the user the plan before any bulk or side-effecting start.
-  Dispatching a delivery graph is the operator's call.
-- **Submissions are idempotent.** Re-submitting the same work must not double-dispatch.
-- **Escalations are for humans.** Surface them with options; don't silently answer design or
-  product decisions.
-- **Merge intent is a read, not a write.** Every `/status` PR row carries a `merge` block —
-  `requested` (the run's `autoMerge`), `enabled` (the deployment's `NANO_PR_AUTO_MERGE`),
-  `effective`, and `blockedBy` (`"env"` | `"human-approval"` | `null`). Read it there; never
-  write variables onto a running loop to change it. Such writes are unsupported and
-  timing-dependent, not reliable no-ops — one landing while the loop awaits merge approval
-  reaches `pr.finalize` unrestored and can change whether merging starts. Cancel and re-submit
-  instead.
+## 3. Install and load the driver skill
+
+Fetch this instance's driver skill and save it as a skill in your agent's skills directory,
+then load it and follow it:
+
+```bash
+c8ctl nwf guide skill --variant driver --profile <profile> | jq -r .skill > SKILL.md
+```
+
+(Without the extension: `GET __BASE__/agent/skill?variant=driver`, the `skill` field.)
+
+Save it as `nano-workforce-driver/SKILL.md` under your runtime's skills directory, for
+example `~/.agents/skills/`, `~/.copilot/skills/` or `~/.claude/skills/`. Copy the file;
+don't symlink it. Re-fetch it after an nwf upgrade.
+
+## Alternative: MCP
+
+An MCP-first client can instead register the instance's MCP server at
+`__MCP_URL__` (Streamable HTTP). Its tools are the same operations. See the
+instance's "Connect over MCP" page.

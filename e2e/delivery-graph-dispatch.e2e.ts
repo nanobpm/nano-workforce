@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "../app/service.ts";
@@ -49,7 +49,7 @@ interface DispatchResult {
 const GRAPH: DeliveryGraph = {
   name: "release runbook e2e",
   nodes: [
-    { id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "open + prep" } },
+    { id: "open", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "open + prep" } },
     { id: "publish", kind: "human", human: { prompt: "run the manual OTP publish" } },
   ],
   edges: [{ from: "open", to: "publish" }],
@@ -83,7 +83,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── Agent surface ends at stage: compile → ready + digest, staged, NOTHING launched ───────────
     const staged = await api.call<StagedResult>("compileDeliveryGraph", { body: GRAPH });
-    assert.equal(staged.status, 200, "a valid graph compiles");
+    assertThatResponse(staged).hasStatus(200);
     assert.equal(staged.body.status, "ready");
     assert.ok(staged.body.digest, "the response carries the content digest that names the proposal");
     // The self-approval hole is closed by ABSENCE: no run key / token / PIK in the response.
@@ -102,7 +102,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── Operator dispatch: dispatch the digest → deploys + runs engine-natively ───────────────────
     const dispatched = await api.call<DispatchResult>("dispatchDeliveryGraph", { body: { digest, repoless: true } });
-    assert.equal(dispatched.status, 202, "dispatching a staged digest launches the run");
+    assertThatResponse(dispatched).hasStatus(202);
     assert.equal(dispatched.body.status, "running");
     assert.equal(dispatched.body.alreadyRunning, false);
     assert.ok(dispatched.body.processInstanceKey, "the run carries the started engine instance key");
@@ -124,7 +124,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── No replay: the consumed proposal cannot re-launch ─────────────────────────────────────────
     const replay = await api.call<DispatchResult>("dispatchDeliveryGraph", { body: { digest, repoless: true } });
-    assert.equal(replay.status, 400, "an already-dispatched digest cannot be re-dispatched");
+    assertThatResponse(replay).hasStatus(400);
     await app.settle();
     assert.equal(agentFired, 1, "the agent side effect STILL fired only once (no double-launch)");
 
@@ -146,9 +146,9 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
     const api = app.api;
     const graph: DeliveryGraph = { name: "manual gate", nodes: [{ id: "ack", kind: "human", human: { prompt: "click done" } }] };
     const staged = await api.call<StagedResult>("compileDeliveryGraph", { body: graph });
-    assert.equal(staged.status, 200);
+    assertThatResponse(staged).hasStatus(200);
     const res = await api.call<DispatchResult>("dispatchDeliveryGraph", { body: { digest: staged.body.digest, repoless: true } });
-    assert.equal(res.status, 202, "dispatching a human-only graph runs it");
+    assertThatResponse(res).hasStatus(202);
     assert.equal(res.body.status, "running");
     assert.equal(res.body.sideEffecting, false);
     assert.ok(res.body.processInstanceKey);

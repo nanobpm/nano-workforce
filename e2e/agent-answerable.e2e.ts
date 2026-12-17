@@ -24,7 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import {
   completeEscalationAsAgent,
@@ -97,7 +97,8 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
       }
       const planKey = "owner/repo#1";
       const started = await app.api?.call("startPlanFanout", { body: { issue: planKey, baseBranch: "epic/e2e" } });
-      assert.equal(started?.status, 202, "startPlanFanout accepted the issue");
+      assert.ok(started, "the OpenAPI driver is available");
+      assertThatResponse(started).hasStatus(202);
       await app.settle();
       const plan = await app.db
         .table<{ plan_key: string; process_key: string | null }>("plans", "plan_key")
@@ -138,6 +139,8 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
       async ({ app, processKey }) => {
         const task = await openTask(app, processKey, "escalation");
         assert.ok(task.userTaskKey, "the human-escalation cell task carries a completable userTaskKey");
+        // The plan instance itself is still live, parked behind the escalation cell.
+        assertThatInstance(app, processKey).isActive().hasNoIncident();
 
         // Complete AS AN AGENT through the host-side completer — the same typed `{resolution, answer}`
         // a human submits through the inbox, only the caller differs.
@@ -168,19 +171,23 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
           .find({ user_task_key: task.userTaskKey });
         assert.equal(completions.length, 1, "exactly one attribution row for the completion");
         const row = completions[0];
-        assert.equal(row.actor_kind, "agent");
-        assert.equal(row.actor_id, "senior:answer-bot");
-        assert.equal(row.element_id, "escalation");
+        await assertThatDb(app).table("task_completions").hasRow({
+          user_task_key: task.userTaskKey,
+          actor_kind: "agent",
+          actor_id: "senior:answer-bot",
+          element_id: "escalation",
+          reversible: 1,
+          reverted: 0,
+        });
         assert.deepEqual(JSON.parse(row.variables_json), { resolution: "answer", answer: "use v2" });
-        assert.equal(row.reversible, 1, "an agent completion is reversible");
-        assert.equal(row.reverted, 0);
 
         // Reversibility: a human overrides the agent's answer; the ledger records who + when.
         const rev = await revertAgentCompletion(app.db, row.id, { kind: "human", id: "alice" });
         assert.equal(rev.ok, true, "a human can revert the agent completion");
+        await assertThatDb(app)
+          .table("task_completions")
+          .hasRow({ id: row.id, reverted: 1, reverted_by: "alice" });
         const after = (await latestCompletion(app.db, task.userTaskKey))!;
-        assert.equal(after.reverted, 1);
-        assert.equal(after.reverted_by, "alice");
         assert.ok(after.reverted_at, "reverted_at is stamped");
       },
     );

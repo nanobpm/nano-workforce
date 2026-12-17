@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, assertThatUserTask, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
 import { pollUserTasks } from "../app/service.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -131,7 +131,7 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true },
     });
-    assert.equal(started.status, 202, "start returns 202 Accepted");
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
 
     const prs = app.db.table<{ pr_key: string; status: string; process_key: string | null }>(
       "pull_requests",
@@ -145,6 +145,9 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
     // PR `escalated` and returns the `question`) and parks on the native `wait-answer` userTask.
     await app.settle();
     assert.equal(reviewCalls, 1, "the review agent ran exactly once before parking");
+    assertThatInstance(app, processInstanceKey).isActive().hasActiveElement("wait-answer").hasNoIncident();
+    await assertThatUserTask(app, { instance: processInstanceKey, elementId: "wait-answer" }).isCreated();
+    await assertThatDb(app).table("pull_requests").hasRow({ pr_key: prKey, status: "escalated" });
 
     // The escalation is a native userTask — visible through the taskInbox surface, NOT a message wait.
     const listed = await app.callRoute<InboxTask[]>({
@@ -152,10 +155,8 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
       path: "/tasks/api/tasks",
       query: { processInstanceKey },
     });
-    assert.equal(listed.status, 200, "the taskInbox surface serves the task list");
-    assert.equal(listed.body.length, 1, "exactly one escalation userTask is open");
+    assertThatResponse(listed).hasStatus(200).hasJson([{ elementId: "wait-answer" }]);
     const task = listed.body[0];
-    assert.equal(task.elementId, "wait-answer", "the open task is the review-loop escalation userTask");
     assert.ok(task.userTaskKey, "the task carries a completable userTaskKey");
 
     // The open escalation is DERIVED from the `user_tasks` read model on the status endpoint — no
@@ -164,7 +165,7 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
     // explicitly (mirrors feature-run.e2e.ts) to project the parked `wait-answer` task first.
     await pollUserTasks(app.db, app.engine);
     const status = await app.callRoute<StatusBody>({ method: "GET", path: "/app/api/status" });
-    assert.equal(status.status, 200, "the status endpoint responds");
+    assertThatResponse(status).hasStatus(200);
     const statusRow = status.body.items.find((p) => p.prKey === prKey);
     assert.ok(statusRow, "the escalated PR is listed as active");
     assert.equal(statusRow?.status, "escalated", "the PR reads as escalated");
@@ -181,8 +182,7 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
       path: "/tasks/api/complete",
       body: JSON.stringify({ userTaskKey: task.userTaskKey, variables: { answer } }),
     });
-    assert.equal(completed.status, 200, "the completion route accepts the typed submission");
-    assert.equal(completed.body.ok, true, "the userTask was completed");
+    assertThatResponse(completed).hasStatus(200).hasJson({ ok: true });
 
     // The typed answer resumed the loop back into the review round: the token took
     // wait-answer → record-answer (which retires the escalations row) → gw-answer-route (default arm) → capture-head → review-round

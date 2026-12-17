@@ -107,3 +107,20 @@ test("retro-record: coerces filed without a PR to skipped", async () => {
   assertEquals(stores.plan_retros[0].status, "skipped");
   assertEquals(stores.plan_retros[0].pr_key, null);
 });
+
+test("retro-record: a filed result with no PR but a promotion branch stays filed (pending PR, #1199)", async () => {
+  const { app, stores } = fakeApp();
+  await handler(
+    { variables: { planKey: "o/r#8", status: "filed", retroBranch: "retro/epic-8", summary: "promoted 1" } } as any,
+    app as any,
+  );
+  assertEquals(stores.plan_retros[0].status, "filed");
+  assertEquals(stores.plan_retros[0].pr_key, null);
+  assertEquals(stores.plan_retros[0].summary, "promoted 1 (promotion PR pending on branch retro/epic-8)");
+});
+
+test("retro-record: a filed claim with neither PR nor branch is still skipped", async () => {
+  const { app, stores } = fakeApp();
+  await handler({ variables: { planKey: "o/r#9", status: "filed" } } as any, app as any);
+  assertEquals(stores.plan_retros[0].status, "skipped");
+});

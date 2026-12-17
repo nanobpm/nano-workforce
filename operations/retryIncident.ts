@@ -3,7 +3,7 @@
 // The app-owned, RECORD-AWARE incident-retry door. A convergence/merge/delivery instance parked on
 // an engine incident used to need a hand-run engine-REST remedy — `PATCH /v2/jobs/<k>
 // {changeset:{retries:1}}` to give the failed job a retry, then `POST /v2/incidents/<k>/resolution`
-// — which is exactly what the two merlin incidents (nano-bpm#1452 loop 576515, nano-workforce#930
+// — which is exactly what the two production incidents (nano-bpm#1452 loop 576515, nano-workforce#930
 // loop 594789) sat waiting on for hours. This delegate wraps that two-call remedy in ONE operator
 // action the UI's per-row "Retry incident" button and an operator/agent can call:
 //

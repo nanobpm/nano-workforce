@@ -62,6 +62,7 @@ import {
   withKeyLock,
 } from "../../app/autoAccept.ts";
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -99,7 +100,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, loadMergeProtocolChecked, loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -246,6 +247,13 @@ export function makeHandler(deps: {
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
    * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
   endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
+  /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
+   * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
+   * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
+  assessor?: {
+    enabled: (app: Parameters<AppJobHandler<In, Out>>[1], repo: string) => Promise<boolean>;
+    assessed: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, head: string) => boolean;
+  };
 }): AppJobHandler<In, Out> {
   const readHeadSha = deps.readHeadSha ?? defaultReadHead;
   const transportProblem = deps.transportProblem ?? (async () => null);
@@ -365,102 +373,136 @@ export function makeHandler(deps: {
       // An agent-attributed thread (#1156) is no reviewer finding: exclude it from summary
       // reconciliation so it can't pin a stale summary open — it still counts in the final gate
       // below and gets its bounded ack-only resolution attempt.
-      let openFindings = reconcileReviewOpenFindings(
-        review.body,
-        threadsRead.filter((t) => !isAgentAttributedThread(t)),
-      );
+      const reviewerThreads = threadsRead.filter((t) => !isAgentAttributedThread(t));
+      let openFindings = reconcileReviewOpenFindings(review.body, reviewerThreads);
       // HUMAN ASSESSMENT (issue #1037): a 🔵 "Needs a closer look" verdict with no open thread (its own
       // overview open-issue count included, issue #1205) is a request for a HUMAN — never a fix round (an agent push cannot clear it:
       // every new head gets a fresh review free to say the same thing). A trusted
       // `nano-assessment: accept <sha>` PR comment for THIS head clears it; otherwise block with an
       // assessment question (escalates to a human, never the ack-only auto-retry path).
-      if (headSha && isAssessmentOnly(openFindings, threadsRead)) {
+      // Issue #1179: an open agent-only thread must not void a current-head accept either — it is
+      // excluded here and still blocks (ack-only, bounded resolution) in the final gate below.
+      if (headSha && isAssessmentOnly(openFindings, reviewerThreads)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
         const acceptance: AssessmentAcceptance =
           comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
         if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
-        // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
-        // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
-        // the escalation nor dispatches an agent round — it parks on the review wait until a new
-        // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
-        const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
-        const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-        const closerState = store ? store.read(closerKey) : null;
-        // REDELIVERY of the job that persisted the record was already replayed at entry (above).
-        // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
-        // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
-        // must still escalate (security / divergence / failing check / scoped-in). Off by default.
-        let autoNote = "";
-        let autoAccepted = false;
-        if (!accepted && deps.autoAccept) {
-          try {
-            const outcome = await deps.autoAccept(app, {
-              prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
-              repo: ghRepo,
-              prNumber: ghNumber,
-              head: headSha,
-              round: typeof job.variables.round === "number" ? job.variables.round : null,
-              reviewBody: review.body,
-            });
-            if (outcome?.decision === "accept") autoAccepted = true;
-            else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
-          } catch (err) {
-            // A transient failure reaches the gate's retry handler, never a human escalation (#1183).
-            if (classifyGithubError(err).transient) throw err;
-            autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
-          }
-        }
-        // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
-        // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
-        // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
-        // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
-        // agent round.
-        if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
-          const cutoff = readCutoff;
-          const out = {
-            convergeBlocked: false,
-            convergeBlockReason: "",
-            convergeAckOnly: false,
-            reviewStale: false,
-            assessmentPending: true,
-            reviewWaitCutoff: cutoff,
-            operatorFeedbackBrief: "",
-          };
-          // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
-          // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-          const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
-          // Superseded run: touch nothing durable — its token lives in a terminated instance.
-          if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
-          return out;
-        }
-        if (autoAccepted || accepted) {
-          // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
-          // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
-          if (!autoAccepted) {
+        // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it
+        // takes its ack-only resolution round first; the human is asked once the thread set is clean.
+        if (accepted || isAssessmentOnly(openFindings, threadsRead)) {
+          // ONE ESCALATION PER HEAD, NO FIX ROUNDS (issue #1176): the verdict is escalated to a human
+          // exactly once per head. A later gate pass on the SAME head (still unaccepted) neither re-raises
+          // the escalation nor dispatches an agent round — it parks on the review wait until a new
+          // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
+          const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
+          const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+          const closerState = store ? store.read(closerKey) : null;
+          // REDELIVERY of the job that persisted the record was already replayed at entry (above).
+          // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
+          // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
+          // must still escalate (security / divergence / failing check / scoped-in). Off by default.
+          let autoNote = "";
+          let autoAccepted = false;
+          if (!accepted && deps.autoAccept) {
             try {
-              reconcileAcceptCommentPosted(app.data, typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`, headSha);
-            } catch {
-              // No decision table/row (auto-accept never ran): nothing to reconcile.
+              const outcome = await deps.autoAccept(app, {
+                prKey: typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`,
+                repo: ghRepo,
+                prNumber: ghNumber,
+                head: headSha,
+                round: typeof job.variables.round === "number" ? job.variables.round : null,
+                reviewBody: review.body,
+              });
+              if (outcome?.decision === "accept") autoAccepted = true;
+              else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
+            } catch (err) {
+              // A transient failure reaches the gate's retry handler, never a human escalation (#1183).
+              if (classifyGithubError(err).transient) throw err;
+              autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
             }
           }
-          openFindings = [];
+          // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
+          // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
+          // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
+          // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
+          // agent round.
+          if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
+            const cutoff = readCutoff;
+            const out = {
+              convergeBlocked: false,
+              convergeBlockReason: "",
+              convergeAckOnly: false,
+              reviewStale: false,
+              assessmentPending: true,
+              reviewWaitCutoff: cutoff,
+              operatorFeedbackBrief: "",
+            };
+            // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
+            // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
+            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+            // Superseded run: touch nothing durable — its token lives in a terminated instance.
+            if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
+            return out;
+          }
+          if (autoAccepted || accepted) {
+            // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
+            // response was lost / the worker died before stamping it) so the post-merge follow-up starts.
+            if (!autoAccepted) {
+              try {
+                reconcileAcceptCommentPosted(app.data, typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`, headSha);
+              } catch {
+                // No decision table/row (auto-accept never ran): nothing to reconcile.
+              }
+            }
+            openFindings = [];
+          } else {
+            // CLOSER-LOOK ASSESSOR (issue #1398): before asking a human, hand the verdict to the assessor
+            // agent once per head. It sends back a narrow fix, accepts with a filed follow-up, or escalates
+            // (security / cap / undecidable) — `pr.apply-closer-look-assessment` applies the decision.
+            // Only a definition that has the `f_assessorNeeded` arm seeds `assessorCapable`; an older
+            // in-flight instance would read `convergeBlocked: false` as converged and bypass both the
+            // assessor and the human block, so it keeps the human path.
+            if (deps.assessor && store && job.variables.assessorCapable === true) {
+              const step = assessorGateStep({
+                enabled: await deps.assessor.enabled(app, ghRepo).catch(() => false),
+                assessedThisHead: deps.assessor.assessed(app, closerKey, headSha),
+              });
+              if (step === "assess") {
+                return {
+                  convergeBlocked: false,
+                  convergeBlockReason: "",
+                  convergeAckOnly: false,
+                  reviewStale: false,
+                  operatorFeedbackBrief: "",
+                  assessorNeeded: true,
+                  assessorHead: headSha,
+                  // The FULL body: the host-side security veto must screen every paragraph, not a display excerpt.
+                  assessorVerdict: review.body,
+                };
+              }
+            }
+            const out = {
+              convergeBlocked: true,
+              convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
+                repo: ghRepo,
+                prNumber: ghNumber,
+                head: headSha,
+                verdict: reviewVerdictExcerpt(review.body),
+                channel: "comment",
+                conflicts: acceptance.kind === "conflicts" ? acceptance : null,
+              })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
+              convergeAckOnly: false,
+              reviewStale: false,
+            };
+            if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+            return out;
+          }
         } else {
-          const out = {
-            convergeBlocked: true,
-            convergeBlockReason: `Convergence blocked: the latest head-current Copilot review reports needs a closer look (a human assessment). ${assessmentQuestion({
-              repo: ghRepo,
-              prNumber: ghNumber,
-              head: headSha,
-              verdict: reviewVerdictExcerpt(review.body),
-              channel: "comment",
-              conflicts: acceptance.kind === "conflicts" ? acceptance : null,
-            })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
-            convergeAckOnly: false,
-            reviewStale: false,
-          };
-          if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
-          return out;
+          // Unaccepted closer-look verdict with an open agent-only thread (#1179): the verdict is
+          // deferred, not a summary finding — clear it so the final gate takes the bounded ack-only
+          // resolution route; the human is asked once the thread set is clean.
+          openFindings = [];
         }
       }
       if (openFindings.length > 0) {
@@ -756,6 +798,15 @@ export async function autoAcceptWithPolicy(
 
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
+  assessor: {
+    // Checked load: an unreadable descriptor (null) means DISABLED, so a transient failure never
+    // overrides a repo's explicit `closerLookAssessor: false` with the default-on protocol.
+    enabled: async (_app, repo) => {
+      const protocol = await loadMergeProtocolChecked(repo, process.env.GITHUB_TOKEN ?? "");
+      return protocol !== null && closerLookAssessorEnabled(protocol);
+    },
+    assessed: (app, prKey, head) => readAssessment(app.data, prKey, head) !== null,
+  },
   closerLook: (app) => dbCloserLookStore(app.data),
   ownsRun: async (app, prKey, processInstanceKey) => {
     // Same ownership fence as progress-check's commit: fail open only when either key is absent.

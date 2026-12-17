@@ -460,3 +460,13 @@ test("listLineage: deterministic order — active frontier first, then by rootRe
     "active first, then inactive sorted by rootRequestKey",
   );
 });
+
+test("feature: a redispatched run parked on the repo lock is pre-handoff, not its historical PR", () => {
+  const t = deriveLineage(
+    { kind: "feature", key: "o/r#1", title: "X", issueUrl: "u", status: "waiting_lock", processKey: "f2" },
+    [pr({ prKey: "o/r#2", status: "merged", processKey: "c-old" })],
+  );
+  assertEquals(t.stage, "implementing");
+  assert(t.active, "a run waiting on the lock is still active");
+  assertEquals(t.processKey, "f2", "points at the current run, not the historical PR's process");
+});

@@ -28,7 +28,7 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
   // Per-phase timing (issue #936, budget raised for #947): /status regressed to ~13 s (and
   // serialised concurrent callers into proxy 502s) on an unprofiled per-row engine fan-out, then
-  // to ~30 s on merlin when the batched fallback's page-cut probes still scaled with the fleet.
+  // to ~30 s on the engine host when the batched fallback's page-cut probes still scaled with the fleet.
   // The merge-policy engine read is now served from the app's OWN projection (zero engine reads
   // for every projected row; the #937 batched read only for legacy rows), and these phase timings
   // make any future regression attributable from the logs instead of rediscovered by hand. Debug
