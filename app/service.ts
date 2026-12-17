@@ -57,7 +57,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
-import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease } from "./feature.ts";
+import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import {
   FRICTION_PROCESS_ID,
@@ -6518,6 +6518,9 @@ export async function pollFeatureDelivery(
       // read above — the guard makes such a lost race a no-op instead of clobbering the new run.
       if (await foldCompletedFeatureRun(data, run.feature_key, processKey, status, label)) {
         foldedByCompletion.add(run.feature_key);
+        // The instance was just observed COMPLETED: persist the engine-completion marker so a folded
+        // `opened` row is dismissable (issue #810 §B). A lost race here is healed by edge (4).
+        if (status === "opened") await stampFeatureEngineCompleted(data, run.feature_key, processKey);
       }
     } catch (err) {
       console.error(`[poller] feature completion ${run.feature_key}: ${err}`);
@@ -6589,6 +6592,40 @@ export async function pollFeatureDelivery(
       await foldCompletedFeatureRun(data, run.feature_key, processKey, "abandoned", "handoff interrupted", "opened");
     } catch (err) {
       console.error(`[poller] feature handoff ${run.feature_key}: ${err}`);
+    }
+  }
+  // Edge (4): ENGINE-COMPLETION marker for a finished `opened` run (issue #810 §B). `record-feature`
+  // writes `opened` BEFORE the instance runs `gw-blocked`/`gw-converge`/End, so the row reads `opened`
+  // while its instance is still ACTIVE; the read model therefore gates an `opened` row's dismissability
+  // on the persisted `engine_completed_at` marker, and THIS edge owns stamping it. Scoped to the rows
+  // edge (3) does not own (a raise-only `converge=0` or keyless `pr_key IS NULL` run) — a mid-handoff
+  // row leaves `opened` via `converging`, or is folded `abandoned` by edge (3). Same tri-state snapshot
+  // read as edge (3): ACTIVE or an unknown/empty state is spared (stays non-dismissable, re-probed next
+  // pass); a KNOWN terminal or a genuinely-absent instance is settled. A row with no `process_key` (a
+  // crash after the engine accepted the start but before its key was saved) has no instance to probe,
+  // so it can never be shown live — it is stamped, so it cannot wedge un-dismissable in Active forever.
+  for (const run of await featureRunsTracking(data).find({ status: "opened" })) {
+    if (run.engine_completed_at != null) continue;
+    if (run.derived_status !== "opened") continue;
+    if (run.pr_key && run.converge === 1 && run.process_key) continue; // edge (3)'s mid-handoff row
+    try {
+      if (run.process_key) {
+        const processKey = run.process_key;
+        const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
+        const match = snapshots.find((s) => String(s.processInstanceKey) === processKey);
+        const state = match ? String(match.state ?? "").trim().toUpperCase() : null;
+        if (state === "ACTIVE") continue;
+        if (state !== null && !ENGINE_TERMINAL_STATES.has(state)) continue;
+        await stampFeatureEngineCompleted(data, run.feature_key, processKey);
+      } else {
+        // A null `process_key` may be a launch still awaiting `createInstance` (PR #1329 review), not a
+        // settled phantom: stamp it UNDER the same per-key launch lock, so it runs only after any in-flight
+        // launch settled. The stamp's `process_key IS NULL` CAS is then a no-op once the key is installed,
+        // and only a genuinely keyless phantom is stamped.
+        await withFeatureLaunchLock(run.feature_key.toLowerCase(), () => stampFeatureEngineCompleted(data, run.feature_key, null));
+      }
+    } catch (err) {
+      console.error(`[poller] feature engine-completion ${run.feature_key}: ${err}`);
     }
   }
 }

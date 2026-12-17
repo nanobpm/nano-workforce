@@ -337,14 +337,16 @@ test("a feature and an epic for the same issue: the live run wins, else the newe
     PKS,
   );
   assertEquals(((await handler(input("o/r#5"), acked)) as Row).body.kind, "epic");
-  // A FINISHED raise-only feature (`opened`, converge=0) is terminal: it never shadows an older live
-  // epic, and a newer terminal epic beats it on created_at (featureDismissableTerminal parity).
-  const raiseOnly = { status: "opened", converge: 0, pr_key: "o/r#6" };
+  // A FINISHED raise-only feature (`opened`, converge=0, engine instance settled — issue #810 §B) is
+  // terminal: it never shadows an older live epic, and a newer terminal epic beats it on created_at
+  // (featureDismissableTerminal parity).
+  const raiseOnly = { status: "opened", converge: 0, pr_key: "o/r#6", engine_completed_at: T0 };
   const raisedVsLive = memApp({ feature_runs: [feature({ ...raiseOnly, created_at: later })], plans: [epic()] }, PKS);
   assertEquals(((await handler(input("o/r#5"), raisedVsLive)) as Row).body.kind, "epic");
   const raisedVsNewerDone = memApp({ feature_runs: [feature(raiseOnly)], plans: [epic({ status: "done", created_at: later })] }, PKS);
   assertEquals(((await handler(input("o/r#5"), raisedVsNewerDone)) as Row).body.kind, "epic");
-  // ...but a mid-handoff `opened` (converge=1 with a PR) is still live and wins over an older live epic.
+  // ...but an `opened` whose engine instance is not yet known settled (here a mid-handoff converge=1
+  // with a PR) is still live and wins over an older live epic.
   const handoff = memApp({ feature_runs: [feature({ status: "opened", converge: 1, pr_key: "o/r#6", created_at: later })], plans: [epic({ status: "done" })] }, PKS);
   assertEquals(((await handler(input("o/r#5"), handoff)) as Row).body.kind, "feature");
   // Key resolution uses the SAME rolled-up feature terminal as the view: a feature row lagging at
@@ -480,10 +482,13 @@ test("a feature delegating to its PR reads the PR's rollup status and a `termina
   const handoff = await look(feature({ status: "converging", pr_key: "o/r#9" }), pr({ status: "waiting_review" }));
   assertEquals(handoff.terminal, false);
   assertEquals(handoff.children[0].terminal, false);
-  // A raise-only finished `opened` (converge=0) stays terminal.
-  const raised = await look(feature({ status: "opened", converge: 0, pr_key: "o/r#9" }), pr());
+  // A raise-only finished `opened` (converge=0, engine instance settled) stays terminal...
+  const raised = await look(feature({ status: "opened", converge: 0, pr_key: "o/r#9", engine_completed_at: T0 }), pr());
   assertEquals(raised.status, "opened");
   assertEquals(raised.terminal, true);
+  // ...but is NOT terminal while its instance is still on the record-feature→End hop (issue #810 §B).
+  const raisedLive = await look(feature({ status: "opened", converge: 0, pr_key: "o/r#9" }), pr());
+  assertEquals(raisedLive.terminal, false);
 });
 
 test("a closed or failed PR is terminal (the canonical PR terminal set, not the epic-delivery one)", async () => {
