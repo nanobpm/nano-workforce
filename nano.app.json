@@ -126,6 +126,21 @@
         }
       },
       "pollMs": 5000
+    },
+    {
+      "table": "release_gates",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "collecting",
+        "awaiting_approval"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
     }
   ],
   "workers": [

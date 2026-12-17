@@ -22,6 +22,7 @@ import {
   type SourceMerge,
   syncDeferredFollowUps,
 } from "./deferredFollowUp.ts";
+import { derivedTrackingTable } from "./instanceTracking.ts";
 
 export const RELEASE_GATE_PROCESS_ID = "release-gate";
 export const RELEASE_APPROVAL_ELEMENT = "release-approval";
@@ -43,6 +44,14 @@ export interface ReleaseGateRow {
 }
 
 export const releaseGates = (data: DataLayer) => data.table<ReleaseGateRow>("release_gates", "gate_key");
+
+/** A `release_gates` row seen through its ADR-0065 tracking VIEW: `derived_status` folds an
+ *  out-of-band cancel/terminate (→ `abandoned`) over the worker-owned transient. */
+export type TrackedReleaseGateRow = ReleaseGateRow & { derived_status: string };
+/** Read-only accessor over the derived tracking VIEW. Classifying readers (e.g. "which gates still hold
+ *  an approval task?") MUST read `derived_status`, so a cancelled gate is never seen as active. Writes
+ *  stay on {@link releaseGates}. */
+export const releaseGatesTracking = (data: DataLayer) => derivedTrackingTable<TrackedReleaseGateRow>(data, "release_gates", "gate_key");
 
 export class ReleaseGateInputError extends Error {}
 

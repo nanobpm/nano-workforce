@@ -218,7 +218,7 @@ import {
   readinessTimeout,
 } from "./readiness.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
-import { RELEASE_APPROVAL_ELEMENT, releaseApprovalQuestion, releaseGates } from "./releaseGate.ts";
+import { RELEASE_APPROVAL_ELEMENT, releaseApprovalQuestion, releaseGatesTracking } from "./releaseGate.ts";
 // The repository-provisioning envelope builder lives in its own module (app/repoEnvelope.ts) so the
 // PRE-PR implementation dispatch (`feature.ts`/`plan.ts`) can reuse the ONE canonical implementation
 // without a `plan.ts ↔ service.ts` import cycle (issue #684). Imported for the PR-based callers
@@ -9285,7 +9285,7 @@ async function reconcileEscalationInboxPass(
     }
   }
   // A release gate's approval task (issue #1359) parks on the gate's own instance.
-  for (const gate of await releaseGates(data).find({ status: "awaiting_approval" })) {
+  for (const gate of await releaseGatesTracking(data).find({ derived_status: "awaiting_approval" })) {
     if (gate.process_key) {
       subjectByInstance.set(gate.process_key, {
         type: "release",
@@ -9728,7 +9728,7 @@ async function reconcileEscalationInboxPass(
     // auto-closes after 24h, so only a recently filed sweep can still hold one — bound the scan to those.
     // A triage run's `triage-review` task parks on the run's own instance (issue #1157).
     for (const run of await triageRuns(data).find({ status: "awaiting_review" })) await scanInstance(run.process_key);
-    for (const gate of await releaseGates(data).find({ status: "awaiting_approval" })) await scanInstance(gate.process_key);
+    for (const gate of await releaseGatesTracking(data).find({ derived_status: "awaiting_approval" })) await scanInstance(gate.process_key);
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }

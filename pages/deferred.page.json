@@ -232,7 +232,7 @@
         "data": {
           "kind": "datasource",
           "source": "app",
-          "table": "release_gates",
+          "table": "release_gates_view",
           "orderBy": {
             "field": "created_at",
             "dir": "desc"
@@ -244,7 +244,7 @@
             "header": "Repository"
           },
           {
-            "field": "status",
+            "field": "effective_status",
             "header": "Status",
             "badge": true
           },
