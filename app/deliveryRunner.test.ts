@@ -923,3 +923,25 @@ test("runDeliveryGraph serialises deploy+createInstance per definition so a conc
   assertEquals([log[0], log[2]], ["deploy", "deploy"]);
   assertEquals([log[1], log[3]].sort(), ["create:aaaaaaaa", "create:bbbbbbbb"]);
 });
+
+// PR #1302 review (human answer on escalation 3518): a skipped agent opens no PR, so the agent-facing
+// producer contract must allow `pr: null` for a `skipped` outcome EXACTLY where the compiled gate does,
+// and still demand a non-null `pr` for every other outcome.
+test("#1028 the producer contract mirrors the gate's skip exemption for pr", async () => {
+  const graph = (consumer: Record<string, unknown>): DeliveryGraph => ({
+    name: "skip-contract",
+    nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" }, emits: [{ name: "pr", type: "pr" }] }, consumer],
+    edges: [{ from: "a.pr", to: String(consumer.id) }],
+  } as unknown as DeliveryGraph);
+  const promptOf = async (consumer: Record<string, unknown>): Promise<string> => {
+    const p = await prepareOk(graph(consumer));
+    const a = Object.values(p.nodeInputs).find((v) => String((v as Record<string, unknown>).appendPrompt ?? "").includes("do it")) as Record<string, unknown> | undefined;
+    return String(a?.appendPrompt);
+  };
+  const pr = [{ name: "pr", type: "pr" as const }];
+  const aware = await promptOf({ id: "conv", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } });
+  assert(aware.includes(renderProducerContract(pr, pr)), "a skip-aware consumer: the prompt lets a skipped outcome leave pr null");
+  assert(aware.includes("ONLY when your `status` is `skipped`"), "the exception is scoped to the skipped status");
+  const blind = await promptOf({ id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } });
+  assert(blind.includes(renderProducerContract(pr)) && !blind.includes("ONLY when your `status` is `skipped`"), "a skip-blind consumer: pr is required non-null even when skipped");
+});

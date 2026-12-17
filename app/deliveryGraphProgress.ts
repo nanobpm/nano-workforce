@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -183,6 +183,8 @@ export function deriveNodeProgress(input: {
     }
 
     let lastProbe: DeliveryNodeProbe | null = null;
+    // PR #1302 review: the TYPED skip signal the probe publishes; the `detail` string is diagnostic only.
+    let waitSkipped = false;
     if (node.kind === "wait") {
       // Read the probe result (`ready`/`detail`/`observed`) only from a scope this node OWNS: a
       // probeLoop scope, then the node's own element scope. A run-ROOT `ready` carries no producer
@@ -218,6 +220,7 @@ export function deriveNodeProgress(input: {
         const preTimeout = timedOut && !(finalDone && picked.id === node.element);
         const ready = parseJson(scope.get("ready") ?? "null");
         const detail = parseJson(scope.get("detail") ?? "null");
+        waitSkipped = parseJson(scope.get("waitSkipped") ?? "null") === true;
         lastProbe = {
           ready: typeof ready === "boolean" ? ready : null,
           detail: typeof detail === "string" ? detail : detail === null ? null : JSON.stringify(detail),
@@ -271,11 +274,22 @@ export function deriveNodeProgress(input: {
       }
     }
 
+    // Issue #1028: a node that COMPLETED as a no-op because its producer skipped (an agent reporting
+    // `status: "skipped"`, a converge connector with no PR to enroll, a wait with no target) shows as
+    // `skipped`, not `satisfied`.
+    const completedAsSkipped = (): boolean => {
+      if (node.kind === "agent") return parseJson(rootVars.get(agentStatusVar(node.element)) ?? "null") === AGENT_SKIPPED_STATUS;
+      if (node.kind === "wait") return waitSkipped;
+      if (node.kind === "connector") {
+        return own.some((e) => parseJson(varsByScope.get(e.elementInstanceKey)?.get("connectorOutcome") ?? "null") === "skipped");
+      }
+      return false;
+    };
     let state: DeliveryNodeState;
     if (incident) state = "failed";
     else if (escalation && escalation.reason !== "human") state = "escalated";
     else if (body.some((e) => e.state === "ACTIVE")) state = "active";
-    else if (body.some((e) => e.state === "COMPLETED")) state = "satisfied";
+    else if (body.some((e) => e.state === "COMPLETED")) state = completedAsSkipped() ? "skipped" : "satisfied";
     else if (body.some((e) => e.state === "TERMINATED")) state = "skipped";
     else state = input.instanceEnded ? "skipped" : "pending";
 
@@ -528,6 +542,8 @@ export async function readEngineFacts(
   for (const n of nodes) {
     for (const f of n.emits) rootNames.add(`${n.element}_${f.name}`);
     if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) rootNames.add(`${n.element}_${f}`);
+    // Issue #1028: the agent's published status, so a completed skipped agent projects as `skipped`.
+    if (n.kind === "agent") rootNames.add(agentStatusVar(n.element));
   }
   // The engine may return keys as numbers despite the typed shape; normalise every key to a string so root
   // (`scopeKey === pik`) and node-local (`varsByScope.get(elementInstanceKey)`) lookups share one representation.

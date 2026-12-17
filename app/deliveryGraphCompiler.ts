@@ -158,6 +158,125 @@ export function requiredEmitsByNodeId(
   return out;
 }
 
+/**
+ * Issue #1028 (PR #1302 review): the required emits of `producer` that a `skipped` agent may leave null.
+ * A fact is exempt only when EVERY consumer that binds it (transitively through waits) can complete as a skip no-op: a
+ * `connector` with a converge target (`skippedConvergeSources`) or a `wait` (late-bound probe target,
+ * `skippedTargetDetail`); a policy-flagged agent's lowered enrollment is itself a skip-aware converge
+ * connector. Any other consumer (a non-converge connector, a human, an agent) ignores the skip marker,
+ * so it keeps the non-null producer gate. Fails closed: an unknown consumer kind is never skip-aware.
+ */
+export function skipExemptEmits(
+  producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
+): Set<string> {
+  const exempt = new Set<string>();
+  if (producer.kind !== "agent") return exempt;
+  const blocked = new Set<string>();
+  // Memoised per call (PR #1302 review r4949120463): a shared downstream node is evaluated once, so a
+  // reconverging graph stays linear. The producer is pre-marked `false` so a path back to it fails closed.
+  const memo = new Map<string, boolean>([[producer.id, false]]);
+  // The lowered converge/merge enrollment has no edge but is a skip-aware converge consumer of `pr`.
+  if (producer.agent !== undefined && agentEnrollmentTarget(producer.agent) !== null) exempt.add("pr");
+  for (const e of edges) {
+    if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
+    if (skipAwareEdge(e, nodes, edges, memo)) exempt.add(e.fromFact);
+    else blocked.add(e.fromFact);
+  }
+  for (const f of blocked) exempt.delete(f);
+  return exempt;
+}
+
+/** The routing facts `nodeId`'s outgoing guards split on — empty when any outgoing edge is a `default`
+ * (a null routing fact then simply takes the else branch). ONE derivation shared by the compiled gate
+ * (`NodeWiring.guardFacts`) and {@link skipNullableEmits}. */
+export function producerGuardFacts(
+  nodeId: string,
+  edges: readonly { fromNode: string; when?: string | undefined; default?: boolean | undefined }[],
+  nodeFacts: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  if (edges.some((e) => e.fromNode === nodeId && e.default === true)) return new Set();
+  return new Set(
+    edges
+      .filter((e) => e.fromNode === nodeId && e.when !== undefined)
+      .map((e) => resolveDeliveryFrom(e.when ?? "", nodeFacts).fact)
+      .filter((f): f is string => f !== undefined),
+  );
+}
+
+/** Issue #1028 (PR #1302 review): the required emits a `skipped` agent may leave null — the canonical
+ * source for BOTH the compiled producer gate and the agent-facing producer contract (prompt), so the two
+ * can never disagree. {@link skipExemptEmits} minus the node's own routing facts (a null guard fact
+ * strands the run at the split, so the gate requires it even on a skip). Every NON-skipped outcome
+ * still needs every required emit non-null. */
+export function skipNullableEmits(
+  producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
+  nodeFacts: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  const exempt = skipExemptEmits(producer, nodes, edges);
+  for (const f of producerGuardFacts(producer.id, edges, nodeFacts)) exempt.delete(f);
+  return exempt;
+}
+
+type SkipEdge = { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined };
+
+/** Whether the fact-qualified edge `e` hands a skipped producer's null fact to a consumer that turns it
+ * into a skip no-op. Binding-specific (PR #1302 review r4951061834): the consumer must take its
+ * skip-aware TARGET from exactly this fact — a `wait` whose `wait.target` is `<from>.<fact>`, or a
+ * converge connector whose `payload.pr` names it (or, omitted, auto-binds it as the sole source,
+ * mirroring `skippedConvergeSources`). A consumer polling a literal or binding a different input runs
+ * despite the null fact, so the edge keeps the non-null gate. Then the consumer's own downstream must
+ * be skip-aware too ({@link skipAwareConsumer}). */
+function skipAwareEdge(e: SkipEdge, nodes: readonly DeliveryNode[], edges: readonly SkipEdge[], memo: Map<string, boolean>): boolean {
+  if (e.fromFact === undefined) return false;
+  const ref = `${e.fromNode}.${e.fromFact}`;
+  const consumer = nodes.find((n) => n.id === e.to);
+  let binds = false;
+  if (consumer?.kind === "wait") {
+    const target: unknown = consumer.wait.target;
+    binds = typeof target === "string" && target.trim() === ref;
+  } else if (consumer?.kind === "connector" && isConvergeTarget(consumer.connector.target.trim())) {
+    const payload: unknown = consumer.connector.payload;
+    const pr: unknown = typeof payload === "object" && payload !== null ? Reflect.get(payload, "pr") : undefined;
+    if (typeof pr === "string" && pr.trim() !== "") binds = pr.trim() === ref;
+    else {
+      const incoming = edges.filter((x) => x.to === consumer.id && x.fromFact !== undefined);
+      const named = incoming.filter((x) => x.fromFact === "pr");
+      const sources = named.length > 0 ? named : incoming;
+      binds = sources.length === 1 && sources[0] === e;
+    }
+  }
+  return binds && skipAwareConsumer(e.to, nodes, edges, memo);
+}
+
+/** Whether node `id` (already known to bind a skipped fact as its target) completes as a skip no-op
+ * WITHOUT handing a null required fact to a skip-blind node. A skipped wait/converge connector
+ * publishes null for each of its own emits — so it is aware only if EVERY fact-qualified edge out of it
+ * is (transitively, binding-specifically) skip-aware too (PR #1302 reviews r4948720822, r4949120311).
+ * Memoised per node; a node still being evaluated is pre-marked `false`, so a cycle fails closed. */
+function skipAwareConsumer(id: string, nodes: readonly DeliveryNode[], edges: readonly SkipEdge[], memo: Map<string, boolean>): boolean {
+  const cached = memo.get(id);
+  if (cached !== undefined) return cached;
+  memo.set(id, false);
+  // A skipped wait/connector publishes null for its emits, so a guarded split on them with no default
+  // would strand at the gateway (PR #1302 review r4949884875): such a node is not skip-aware.
+  let aware = !hasGuardsWithoutDefault(id, edges);
+  if (aware) aware = edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareEdge(e, nodes, edges, memo));
+  memo.set(id, aware);
+  return aware;
+}
+
+function hasGuardsWithoutDefault(
+  id: string,
+  edges: readonly { fromNode: string; when?: string | undefined; default?: boolean | undefined }[],
+): boolean {
+  const out = edges.filter((e) => e.fromNode === id);
+  return !out.some((e) => e.default === true) && out.some((e) => e.when !== undefined);
+}
+
 export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boolean }): string | null {
   if (agent.merge === true) return CONVERGE_MERGE_TARGET;
   if (agent.converge === true) return CONVERGE_TARGET;
@@ -490,6 +609,51 @@ interface BoundInput {
   fromNode: string;
   fact: string;
   producerElement: string;
+  /** Issue #1028: the producer is a skip-capable node (agent / wait / connector), so its published
+   * `<producerElement>_status` can mark the fact as coming from a SKIPPED producer (see
+   * {@link producerSkippedFeel}). */
+  producerCanSkip: boolean;
+  /** The producer is an agent (its skip marker is its published `status`, else {@link nodeSkippedVar}). */
+  producerIsAgent: boolean;
+}
+
+/** Issue #1028: the root variable an `agent` node publishes its self-reported `status` into, so a
+ * downstream consumer can tell "the producer SKIPPED (found nothing to do, opened no PR)" apart from
+ * "the producer's fact is merely unbound". `status` is a reserved agent emit name
+ * (`reservedDeliveryFactNames`), so `<element>_status` never collides with a published emit. */
+export function agentStatusVar(element: string): string {
+  return `${element}_status`;
+}
+
+/** The agent status that marks a node as skipped: nothing to do, so its downstream facts stay null and
+ * the nodes bound to them complete as no-ops instead of incident-ing / polling a null target (#1028). */
+export const AGENT_SKIPPED_STATUS = "skipped";
+
+/** FEEL true iff THIS wait was satisfied as skipped (its node-local typed `waitSkipped` flag). The ONE
+ * predicate the wait's skip marker, its null-on-skip emits and its ready exits share. */
+const WAIT_SKIPPED_FEEL = "(is defined(waitSkipped) and waitSkipped = true)";
+
+/** FEEL true iff THIS connector completed as a skip no-op (its node-local `connectorOutcome`). The ONE
+ * predicate the connector's skip marker and its null-on-skip emits share. */
+const CONNECTOR_SKIPPED_FEEL = `(is defined(connectorOutcome) and connectorOutcome = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+
+/** Issue #1028 (PR #1302 review): the root boolean a `wait`/`connector` node publishes when it completed
+ * as SKIPPED, so skip provenance propagates transitively (agent → wait → wait/connector). Deliberately
+ * NOT `<element>_<name>`-shaped: elements are `n<i>`, so `nodeSkipped_<el>` can never collide with a
+ * published `<element>_<fact>` emit (a wait/connector MAY emit a fact named `status`). */
+export function nodeSkippedVar(element: string): string {
+  return `nodeSkipped_${element}`;
+}
+
+/** FEEL that is `true` iff the bound fact's producer completed as skipped: an agent that reported
+ * `status: "skipped"`, or a wait/connector that published its {@link nodeSkippedVar} marker. */
+function producerSkippedFeel(b: BoundInput): string {
+  if (!b.producerIsAgent) {
+    const m = nodeSkippedVar(b.producerElement);
+    return `(is defined(${m}) and ${m} = true)`;
+  }
+  const v = agentStatusVar(b.producerElement);
+  return `(is defined(${v}) and ${v} = ${feelStr(AGENT_SKIPPED_STATUS)})`;
 }
 
 /** A compiled node's structural fixtures: its own BPMN `element` id, and — when it has >1 downstream
@@ -507,6 +671,13 @@ interface NodeWiring {
   joinExclusive: boolean;
   entry: string;
   exit: string;
+  /** Facts this node's outgoing edges route on (`when` guards). A `skipped` agent is NOT exempted from
+   * populating a required emit in this set — a null routing fact would match no exclusive-split arm
+   * (e.g. an exhaustive `== true`/`== false` split with no default) and strand the run (PR #1302). */
+  guardFacts: ReadonlySet<string>;
+  /** Required emits a `skipped` agent may leave null: only those whose EVERY consumer is skip-aware
+   * (see {@link skipExemptEmits}). Any other consumer still needs the non-null producer gate. */
+  skipExemptFacts: ReadonlySet<string>;
 }
 
 /** Fetch a key that MUST be present (every node id was registered in the map above). Returns the
@@ -680,6 +851,8 @@ export async function compileDeliveryGraphSemantic(
       joinExclusive: joinGateway !== undefined && joinExclusive,
       entry: joinGateway ?? element,
       exit: forkGateway ?? element,
+      guardFacts: producerGuardFacts(node.id, resolvedEdges, nodeFacts),
+      skipExemptFacts: skipNullableEmits(node, nodes, resolvedEdges, nodeFacts),
     };
     wirings.push(wiring);
     wiringById.set(node.id, wiring);
@@ -780,7 +953,12 @@ export async function compileDeliveryGraphSemantic(
     const consumerEl = mustGet(elementById, edge.to);
     const producerEl = mustGet(elementById, edge.fromNode);
     const list = boundInputsByElement.get(consumerEl) ?? [];
-    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl });
+    // Issue #1028: every node kind that can complete as SKIPPED (an agent reporting `status: "skipped"`,
+    // a wait satisfied as skipped, a connector with nothing to enroll) publishes `<el>_status`, so the
+    // skip provenance propagates TRANSITIVELY through a chain (agent → wait → converge/wait).
+    const producerKind = nodes.find((n) => n.id === edge.fromNode)?.kind;
+    const producerCanSkip = producerKind !== undefined && producerKind !== "human";
+    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl, producerCanSkip, producerIsAgent: producerKind === "agent" });
     boundInputsByElement.set(consumerEl, list);
   }
   for (const list of boundInputsByElement.values()) {
@@ -1824,8 +2002,11 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       if (boundTarget) {
         const varName = `${boundTarget.producerElement}_${boundTarget.fact}`;
         const probeRef = cfg("probe").slice(1);
+        const bound = `context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`;
         inputs.push({
-          source: `=context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`,
+          source: boundTarget.producerCanSkip
+            ? `=(if ${producerSkippedFeel(boundTarget)} then context put(${bound}, "skipped", true) else ${bound})`
+            : `=${bound}`,
           target: "probe",
         });
       } else {
@@ -1833,6 +2014,11 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       }
       inputs.push({ source: cfg("probeTimeout"), target: "probeTimeout" });
       inputs.push({ source: cfg("probePollEvery"), target: "probePollEvery" });
+      // PR #1302 review (thread r4946856575): seed `waitSkipped` on the ENCLOSING wait scope too, so the
+      // probeLoop's lift lands HERE (node-local) instead of escaping to the shared run root, where a
+      // later wait whose loop times out (final probe / human resume never writes it) would inherit a
+      // stale `true` and suppress its valid emits.
+      inputs.push({ source: "=null", target: "waitSkipped" });
       break;
     }
     case "human":
@@ -1941,7 +2127,10 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   if (boundInputs.length > 0) {
     const entries = boundInputs.map((b) => {
       const varName = `${b.producerElement}_${b.fact}`;
-      return `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
+      const fact = `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
+      // Issue #1028: an agent producer that SKIPPED marks its fact `skipped: true` (the key is present
+      // only then, so a non-skipped fact keeps the plain `{from,name,value}` shape).
+      return b.producerCanSkip ? `(if ${producerSkippedFeel(b)} then context put(${fact}, "skipped", true) else ${fact})` : fact;
     });
     inputs.push({ source: `=[${entries.join(", ")}]`, target: "boundFacts" });
   }
@@ -1964,7 +2153,20 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   for (const fact of normaliseEmits(node)) {
     const discardHumanValue =
       node.kind === "human" && fact.type !== "artifact" && humanValueEmit === undefined;
-    outputs.push({ source: discardHumanValue ? "=null" : guarded(factSourceVar(node.kind, fact)), target: `${el}_${fact.name}` });
+    // PR #1302 review: a wait satisfied as SKIPPED carries only a diagnostic `detail`, never a value, so
+    // every emit of a skipped wait publishes null (a diagnostic string can never trigger downstream work).
+    // The same null-on-skip rule covers a skipped CONNECTOR (PR #1302 review r4958029524): its no-op
+    // returns a non-null `connectorOutcome`/`connectorDetail`, which a connector may legally emit — left
+    // unmasked a downstream wait bound to it would probe the diagnostic instead of skipping. The metadata
+    // itself stays node-local (CONNECTOR_RESULT_LOCAL_VARS) for progress.
+    const source = discardHumanValue
+      ? "=null"
+      : node.kind === "wait"
+        ? `=if ${WAIT_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+        : node.kind === "connector"
+          ? `=if ${CONNECTOR_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+          : guarded(factSourceVar(node.kind, fact));
+    outputs.push({ source, target: `${el}_${fact.name}` });
   }
 
   // Stage 0 transcript correlation (#543): propagate the completing worker's `transcriptUrl` (built
@@ -1973,6 +2175,22 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   // completed without it (an older fleet worker) threads null instead of raising a FEEL error.
   if (node.kind === "agent") {
     outputs.push({ source: guarded(TRANSCRIPT_URL_VAR), target: TRANSCRIPT_URL_VAR });
+    // Issue #1028: publish the agent's self-reported status so a consumer bound to its facts can tell a
+    // SKIPPED producer (nothing to do, no PR) from an unbound fact and complete as a no-op.
+    outputs.push({ source: guarded("status"), target: agentStatusVar(el) });
+  } else if (node.kind === "wait") {
+    // Issue #1028: a wait satisfied as SKIPPED (its target's producer skipped) publishes the skip marker
+    // too, so a node bound to the wait's emitted facts (e.g. `closingPr`) completes as a no-op instead
+    // of incident-ing on a null PR or polling a null target until timeout.
+    outputs.push({
+      source: `=if ${WAIT_SKIPPED_FEEL} then true else null`,
+      target: nodeSkippedVar(el),
+    });
+  } else if (node.kind === "connector") {
+    outputs.push({
+      source: `=if ${CONNECTOR_SKIPPED_FEEL} then true else null`,
+      target: nodeSkippedVar(el),
+    });
   }
 
   const lines: string[] = ["        <zeebe:ioMapping>"];
@@ -1998,7 +2216,10 @@ function innerBodyLines(w: NodeWiring, requiredEmits: ReadonlySet<string>, displ
       // as a required data dependency. A broken producer (returns `in_progress`, or omits a required
       // emit) escalates AT this node instead of threading an incomplete result onward.
       const nodeEmits = normaliseEmits(node);
-      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name)), emits: nodeEmits };
+      // A routing-only guard fact (a `when` on an outgoing edge, never bound as data) stays optional for a
+      // normal completion (#731), but on a split with NO default arm a SKIPPED agent that leaves it null
+      // matches no arm and strands the run — so it is gated for the skip case (PR #1302 adversarial review).
+      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name) || w.guardFacts.has(f.name)), emits: nodeEmits, guardFacts: w.guardFacts, dataRequired: requiredEmits, skipExempt: w.skipExemptFacts };
       // The executable `<zeebe:taskDefinition type=…>` MUST carry the raw `jobType` verbatim for worker
       // routing (validateDeliveryGraph rejects a URL-shaped/credential-bearing jobType, so it can never
       // be a leak here), but the `descriptor` is embedded by `serviceBodyLines` into the operator-visible
@@ -2117,10 +2338,29 @@ export function agentResultOutputLines(emitSources: readonly string[], skip: str
 export const AGENT_PR_NORMALISE_FEEL =
   'if not(is defined(pr)) or pr = null then null else if not(pr instance of string) then pr else if matches(trim(pr), "^([Hh][Tt][Tt][Pp][Ss]?://)?([Ww][Ww][Ww]\\\\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\\\\.[Cc][Oo][Mm]/([^/]+)/([^/]+)/[Pp][Uu][Ll][Ll]/0*([0-9]+)([/?#].*)?$") then replace(trim(pr), "^([Hh][Tt][Tt][Pp][Ss]?://)?([Ww][Ww][Ww]\\\\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\\\\.[Cc][Oo][Mm]/([^/]+)/([^/]+)/[Pp][Uu][Ll][Ll]/0*([0-9]+)([/?#].*)?$", "$3/$4#$5") else pr';
 
-function agentContractProceedCondition(requiredEmits: readonly DeliveryFact[]): string {
+function agentContractProceedCondition(
+  requiredEmits: readonly DeliveryFact[],
+  guardFacts: ReadonlySet<string> = new Set(),
+  requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
+  skipExempt: ReadonlySet<string> = new Set(),
+): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
-  const emitClauses = requiredEmits.map((f) => `(is defined(${f.name}) and ${f.name} != null)`);
+  // Issue #1028: a `skipped` producer found nothing to do, so it legitimately leaves its required emits
+  // null — the consumers bound to them see the skip marker and complete as no-ops.
+  const skipped = `(is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+  // A required emit that ALSO drives this node's outgoing guards is never skip-exempt: a null routing
+  // fact matches no exclusive-split arm and would strand the run at the gateway (PR #1302 review).
+  const emitClauses = requiredEmits.map((f) => {
+    const present = `(is defined(${f.name}) and ${f.name} != null)`;
+    if (!guardFacts.has(f.name)) {
+      // A required data emit is skip-exempt only when every consumer handles a skip (PR #1302 review):
+      // a non-converge connector would otherwise dispatch with the null input.
+      if (requiredNames.has(f.name) && !skipExempt.has(f.name)) return present;
+      return `(${skipped} or ${present})`;
+    }
+    return requiredNames.has(f.name) ? present : `(not${skipped} or ${present})`;
+  });
   return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
 }
 
@@ -2196,7 +2436,7 @@ function serviceBodyLines(
   taskDefAttr: string,
   taskProps: readonly string[],
   descriptor: string,
-  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[] },
+  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[]; guardFacts?: ReadonlySet<string>; dataRequired?: ReadonlySet<string>; skipExempt?: ReadonlySet<string> },
   taskHeaders: readonly string[] = [],
   taskName: string = nodeId,
   // The node's kind (`agent`/`connector`) and its OWN declared emits. A connector passes
@@ -2288,7 +2528,7 @@ function serviceBodyLines(
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
-      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits))} target="${contractMetVar}" />`]
+      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt))} target="${contractMetVar}" />`]
       : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
@@ -2570,7 +2810,7 @@ function enrollmentLines(el: string, nodeId: string, target: string, incoming: r
     // The enrollment target PR is the node's own `pr` (see the doc above). `context put` builds the
     // payload the worker's `readConvergeInput` parses; a null `pr` fails closed there.
     `            <zeebe:input ${attr("source", '=context put({}, "pr", if (is defined(pr)) then pr else null)')} target="payload" />`,
-    `            <zeebe:input ${attr("source", `=[{from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null}]`)} target="boundFacts" />`,
+    `            <zeebe:input ${attr("source", `=[if (is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)}) then {from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null, skipped: true} else {from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null}]`)} target="boundFacts" />`,
     // The connector config is bound at THIS task's scope straight from the runner-seeded
     // `nodeInputs.<el>.enrollment` block — never from a subProcess-scoped variable that an agent emit
     // (`target`/`dedupeKey` are valid emit names) or the retry reset could overwrite/clear.
@@ -2794,10 +3034,12 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   // can report ready without e.g. a `mergedSha`. For a re-arming multi-emit wait both ready exits
   // (`_li2` in-loop, `_i7` at the boundary) therefore also require every emitted fact's source var to be
   // non-null: an in-loop ready-without-facts keeps polling, a boundary one escalates (and re-arms), so a
-  // consumer is never released with a null fact.
+  // consumer is never released with a null fact. Issue #1028 (PR #1302 review r4958029495): a wait
+  // satisfied as SKIPPED publishes null for EVERY emit (and the skip marker), so the typed `waitSkipped`
+  // flag bypasses the value-presence checks — otherwise a skipped multi-emit wait polls until escalation.
   const readyCond = escapeXml(
     waitRearm
-      ? `=ready = true${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => ` and ${v} != null`).join("")}`
+      ? `=ready = true and (${WAIT_SKIPPED_FEEL} or (${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => `${v} != null`).join(" and ")}))`
       : "=ready = true",
   );
   // Defect A: read-only probe diagnostics seeded onto the escalation task so the operator/agent can
@@ -2822,6 +3064,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     '            <zeebe:input source="=null" target="ready" />',
     '            <zeebe:input source="=null" target="detail" />',
     '            <zeebe:input source="=null" target="observed" />',
+    '            <zeebe:input source="=null" target="waitSkipped" />',
     '            <zeebe:output source="=ready" target="ready" />',
     '            <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />',
     '            <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />',
@@ -2836,6 +3079,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
       ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />']
       : []),
     '            <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />',
+    '            <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />',
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,

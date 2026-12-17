@@ -723,3 +723,61 @@ test("issue #1080: an unavailable or unparseable seed leaves the cadence unknown
   assert.equal(nodes[0]?.pollEvery, null);
   assert.equal(nodes[0]?.pollEveryDefaulted, undefined);
 });
+
+test("#1028 a skipped agent and the no-op connector / wait downstream of it show as skipped, not satisfied", () => {
+  const nodes = deriveNodeProgress({
+    nodes: [
+      { id: "open-1", kind: "agent", element: "n0", emits: [{ name: "pr", type: "pr" }], dependsOn: [] },
+      { id: "land", kind: "connector", element: "n1", emits: [], dependsOn: ["open-1"] },
+      { id: "merged", kind: "wait", element: "n2", emits: [], dependsOn: ["land"] },
+      { id: "after", kind: "agent", element: "n3", emits: [], dependsOn: ["merged"] },
+    ],
+    processInstanceKey: PIK,
+    elements: [
+      { elementId: "n0", elementInstanceKey: "1", state: "COMPLETED" },
+      { elementId: "n1", elementInstanceKey: "2", state: "COMPLETED" },
+      { elementId: "n2", elementInstanceKey: "3", state: "COMPLETED" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "COMPLETED" },
+      { elementId: "n3", elementInstanceKey: "5", state: "COMPLETED" },
+    ],
+    variables: [
+      { name: "n0_status", value: '"skipped"', scopeKey: PIK },
+      { name: "n3_status", value: '"opened"', scopeKey: PIK },
+      { name: "connectorOutcome", value: '"skipped"', scopeKey: "2" },
+      { name: "ready", value: "true", scopeKey: "4" },
+      { name: "detail", value: '"diagnostic only"', scopeKey: "4" },
+      { name: "waitSkipped", value: "true", scopeKey: "4" },
+    ],
+    userTasks: [],
+    incidents: [],
+  });
+  const by = new Map(nodes.map((n) => [n.id, n.state]));
+  assert.deepEqual(Object.fromEntries(by), { "open-1": "skipped", land: "skipped", merged: "skipped", after: "satisfied" });
+});
+
+test("#1028 readEngineFacts reads each agent's status so a completed skipped agent projects as skipped", async () => {
+  const elements: ElementInstanceFact[] = [{ elementId: "n1", elementInstanceKey: "2", state: "COMPLETED" }];
+  const variables: VariableFact[] = [{ name: "n1_status", value: '"skipped"', scopeKey: PIK }];
+  const read = await readEngineFacts(pagedEngine({ elements, variables }), PIK, NODES);
+  assert(read.variables.some((v) => v.name === "n1_status"), "the agent status var is read on the /status path");
+  const by = new Map(deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).map((n) => [n.id, n]));
+  assert.equal(by.get("build")?.state, "skipped");
+});
+
+test("PR #1302 review: a wait whose detail LOOKS like a skip diagnostic but carries no typed waitSkipped is satisfied, not skipped", () => {
+  const nodes = deriveNodeProgress({
+    nodes: [{ id: "merged", kind: "wait", element: "n2", emits: [], dependsOn: [] }],
+    processInstanceKey: PIK,
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "COMPLETED" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "COMPLETED" },
+    ],
+    variables: [
+      { name: "ready", value: "true", scopeKey: "4" },
+      { name: "detail", value: '"wait gate: skipped — upstream producer skipped (no target to wait on)"', scopeKey: "4" },
+    ],
+    userTasks: [],
+    incidents: [],
+  });
+  assert.equal(nodes[0]?.state, "satisfied");
+});
