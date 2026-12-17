@@ -271,6 +271,10 @@
       "handler": "workers/conformance-ack/worker.ts"
     },
     {
+      "taskType": "pr.review-timeout-reconcile",
+      "handler": "workers/review-timeout-reconcile/worker.ts"
+    },
+    {
       "taskType": "pr.progress-check",
       "handler": "workers/progress-check/worker.ts"
     },

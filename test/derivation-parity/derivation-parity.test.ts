@@ -137,10 +137,10 @@ test("convergence-loop golden has arbitrary-graph features the structured builde
   // round-entry head capture (`capture-head`) is the loop head sitting BEFORE `review-round`, so it
   // is `capture-head` that absorbs the back-edges (f_start, the review loop, the answer resume, the
   // #786 husk auto-retry, the #796 bounded auto-ack re-entry f_ackRetry, and the #826 merge-approval
-  // change request f_revise, and the #1252 GitHub-transient retry f_captureRetry); `review-round` then takes its single `f_capture` in-edge. A serviceTask
+  // change request f_revise, and the #1252 GitHub-transient retry f_captureRetry, and the #791 review-wait timeout reconcile f_reviewReconciledLoop); `review-round` then takes its single `f_capture` in-edge. A serviceTask
   // merging SIX back-edges directly is the arbitrary-graph shape the structured builder cannot emit —
   // the feature this asserts, now on `capture-head`.
-  assertEquals(between("capture-head", "serviceTask", "incoming"), 7, "capture-head should merge 7 flows on the task itself");
+  assertEquals(between("capture-head", "serviceTask", "incoming"), 8, "capture-head should merge 8 flows on the task itself");
   // #844: review-round also merges the bounded adversarial-findings back-edge (f_advFindings).
   assertEquals(between("review-round", "serviceTask", "incoming"), 2, "review-round takes f_capture + the f_advFindings back-edge");
   // (b) a single exclusive gateway forks FOUR heterogeneous-condition out-edges.
