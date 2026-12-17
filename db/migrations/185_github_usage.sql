@@ -1,4 +1,4 @@
--- 179_github_usage.sql — issue #1345: measure GitHub quota spend per pool, nwf site and agent command.
+-- 185_github_usage.sql — issue #1345: measure GitHub quota spend per pool, nwf site and agent command.
 --
 -- nwf, every worker's agents (via the supervisor's `gh` broker) and the operator's own `gh` share ONE
 -- user's GitHub quota pools, and GitHub reports no per-client usage. These tables make the spend
