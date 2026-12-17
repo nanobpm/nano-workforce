@@ -3730,6 +3730,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         console.log(`[poller] merge owner terminal (cancelled) — leaving ${prKey} abandoned, no merge message published`);
         continue;
       }
+      // LOCK GATE (issue #1316 review): a PR whose shared hold was parked in `waiting_deps` can reach this
+      // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight
+      // to `arm-merge`. Every merge verdict below dispatches work (merge, fix-ci, rebase), so none is
+      // published until the hold is back; the request keeps its place and is retried next pass.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey))) {
+        console.log(`[poller] ${prKey} waiting to take back its repo lock before any merge work`);
+        continue;
+      }
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.

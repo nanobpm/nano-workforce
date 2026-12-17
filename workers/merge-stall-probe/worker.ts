@@ -16,11 +16,12 @@
 // downstream arm is the same one the live poller feeds. A bounded `mergeStallRounds` counter
 // (incremented by this task's output mapping, capped by `mergeStallMax`) stops the probe from
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
-import type { AppJobHandler } from "@nanobpm/urban";
+import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { reacquireParkedPrRunLock } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -69,6 +70,9 @@ export interface StallProbeDeps {
   isUpdatePending: (repo: string, prNumber: number, headOid: string) => boolean;
   /** Wall clock (ms) — injectable so tests drive the pending-checks budget with a fake clock. */
   now: () => number;
+  /** Take back a parked repo-lock hold (issue #1316 review); false while it still waits. Optional so
+   *  GitHub-only tests need not stub it. */
+  reacquireLock?: (data: DataLayer, engine: EngineClient | null, prKey: string) => Promise<boolean>;
 }
 
 /** Per-head stall accounting carried across probes in process variables (issue #1215). */
@@ -134,6 +138,7 @@ const realDeps: StallProbeDeps = {
   readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
+  reacquireLock: reacquireParkedPrRunLock,
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
@@ -191,6 +196,15 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // `updatePending: false` here too: a terminal PR short-circuits the merge, so a stale hold
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
+  }
+  // LOCK GATE (issue #1316 review), mirroring the poller's: a PR resumed after a dependency-wait
+  // timeout may still have its shared repo-lock hold parked. Until it is taken back, every remediation
+  // arm (merge, fix-ci, rebase) is off limits, so surface `waiting`. `updatePending: true` keeps
+  // `gw-merge-stall` re-polling past the stall cap: waiting on another run's lock is a bounded, live
+  // wait, not "mergeability never settled".
+  if (deps.reacquireLock && !(await deps.reacquireLock(app.data, app.engine ?? null, job.variables.prKey))) {
+    app.log.info("merge-stall-probe: repo lock not yet taken back — deferring merge work", { prKey: job.variables.prKey });
+    return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", []) };
   }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
   let mergeState = classifyMergeability(st, protocol ?? undefined);

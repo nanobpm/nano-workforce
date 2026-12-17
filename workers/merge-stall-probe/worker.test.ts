@@ -212,3 +212,23 @@ test("loadMergeProtocolChecked: a failed refresh returns the last good policy, n
   assertEquals(absent?.requiredChecks.length, 0);
   _clearMergeProtocolCache();
 });
+
+test("merge-stall-probe: a PR whose parked repo-lock hold is not yet back waits — no merge work dispatched (#1316 review)", async () => {
+  const blocked = state({ failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  const probe = (held: boolean) =>
+    makeHandler({
+      readState: () => Promise.resolve(blocked),
+      readProtocol: () => Promise.resolve(MERGIFY),
+      isUpdatePending: () => false,
+      now: () => 0,
+      reacquireLock: async () => held,
+    });
+  // biome-ignore lint/suspicious/noExplicitAny: job/app doubles
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: job/app doubles
+  const app: any = { log: noopLog(), data: {}, engine: null };
+  const waiting = (await probe(false)(job, app)) as Record<string, unknown>;
+  assertEquals(waiting.mergeState, "waiting");
+  assertEquals(waiting.updatePending, true, "re-polls past the stall cap while waiting on the lock");
+  assertEquals(((await probe(true)(job, app)) as Record<string, unknown>).mergeState, "blocked");
+});
