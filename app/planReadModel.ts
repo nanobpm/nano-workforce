@@ -29,10 +29,11 @@
 // worker stamps its own BPMN element's phase) with no SQL twin — it is not a per-row function of the
 // plan row, so it stays hand-authored and out of this declaration.
 
-import { and, caseWhen, col, defineReadModel, type Expr, eq, gt, lit, not, or, type ReadModel, rcol, when } from "@nanobpm/urban";
+import { and, caseWhen, col, defineReadModel, type Expr, eq, gt, isNotNull, lit, not, or, type ReadModel, rcol, when } from "@nanobpm/urban";
 import { deriveAckOpenFromTerminal, deriveListBucketFromTerminal, terminalStatusIn } from "./listBucket.ts";
 import { PLAN_TERMINAL_STATUSES } from "./plan.ts";
 import { planDeliveryCounts, planWaveProgress } from "./planRollups.ts";
+import { cancellationProvenance, cancelledStatusExpr, runCancellationLookup } from "./runTerminal.ts";
 
 /** The base table the read model reads: the auto-provisioned `plans__tracking` derived VIEW (ADR-0065,
  * urban 0.81.0), NOT the raw `plans` table. It re-exports `plans.*` plus a terminal-folded
@@ -51,6 +52,8 @@ export const PLAN_READ_MODEL_BASE_ALIAS = "pl";
  * frontier). Pinned so the emitted SQL and the migration's hand-authored JOIN aliases agree. */
 export const DELIVERY_COUNTS_LOOKUP = "dc";
 export const WAVE_PROGRESS_LOOKUP = "wp";
+/** The operator-cancel lookup alias (issue #995) over the ONE shared cancellation rollup. */
+export const CANCELLATION_LOOKUP = "cx";
 
 /** The effective (terminal-folded) status column the bucket/ack derivations classify on — the tracking
  * VIEW's `derived_status`. Single source of truth for the name so the derivations can't drift from it. */
@@ -125,7 +128,7 @@ const currentWave: Expr = rcol(WAVE_PROGRESS_LOOKUP, "current_wave");
 /** The keys of {@link planReadModel}'s DERIVED columns, in the order the superseding migration emits
  * them. Base columns are identity pass-throughs (not derivations) and are listed in the migration
  * directly; `delivery_label`/`wave_label` are hand-authored display columns (no TS twin). */
-export const PLAN_READ_MODEL_DERIVED = ["delivery", "wave_count", "current_wave", "list_bucket", "ack_open"] as const;
+export const PLAN_READ_MODEL_DERIVED = ["delivery", "wave_count", "current_wave", "list_bucket", "ack_open", "status", "cancelled_by", "cancelled_at", "cancel_reason"] as const;
 export type PlanReadModelDerivedColumn = (typeof PLAN_READ_MODEL_DERIVED)[number];
 
 /**
@@ -154,6 +157,7 @@ export const planReadModel: ReadModel = defineReadModel({
       rollup: planWaveProgress,
       on: [{ base: "plan_key", rollup: "plan_key" }],
     },
+    runCancellationLookup(CANCELLATION_LOOKUP),
   ],
   derive: {
     delivery,
@@ -161,5 +165,9 @@ export const planReadModel: ReadModel = defineReadModel({
     current_wave: currentWave,
     list_bucket: listBucket,
     ack_open: ackOpen,
+    // The rendered epic status (issue #995): the terminal-folded status (falling back to the base row,
+    // as before), with an operator cancel promoted to `cancelled` (app/runTerminal.ts).
+    status: cancelledStatusExpr(caseWhen([when(isNotNull(col(EFFECTIVE_STATUS_COLUMN)), col(EFFECTIVE_STATUS_COLUMN))], bs), CANCELLATION_LOOKUP),
+    ...cancellationProvenance(CANCELLATION_LOOKUP),
   },
 });

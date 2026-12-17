@@ -14,6 +14,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { BpmnError } from "@nanobpm/urban";
 import { plans, planTasks } from "../../app/plan.ts";
+import { lockRunKeyOf, releaseRepoLock } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordResultsIn` in plan-fanout.bpmn) — ADR 0040.
@@ -59,6 +60,15 @@ const handler: AppJobHandler<In> = async (job, app) => {
     app.log.error(`record-results: ${planKey} finalized with 0 opened PRs`, {
       taskCount: rows.length,
     });
+    // The incident parks the token BEFORE plan-fanout's `lock-release`, so free the plan's repo lock
+    // here (process-bound, idempotent) — a failed plan with no work left must never keep blocking the
+    // repo's queued waiters. The incident itself is preserved by the throw below.
+    const repo = typeof job.variables.repo === "string" ? job.variables.repo.trim() : "";
+    const runKey = lockRunKeyOf({ planKey });
+    if (repo && runKey) {
+      const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+      await releaseRepoLock(app.data, app.engine ?? null, { repo, runKey, processKey });
+    }
     throw new BpmnError("NO_WORK_DISPATCHED", `${planKey}: ${outcome}`);
   }
 

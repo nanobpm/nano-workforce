@@ -9,7 +9,7 @@
 // that delivered a keyed PR, the comment targets the CLAIMED issue (the run row's repo +
 // issue_number, not the PR's repository), and a failed comment never fails the job.
 import { test } from "node:test";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
 import handler from "./worker.ts";
@@ -517,6 +517,52 @@ test("#1254: an UNVERIFIABLE already-delivered claim (PR not merged) still escal
     assertEquals(out.featureStatus, "blocked");
     assertEquals(gh.posted.length, 0);
     assert(!gh.calls.some((c) => c.startsWith("PATCH")), "the issue is not closed");
+  } finally {
+    gh.restore();
+  }
+});
+
+// Issue #1369: a MISSING status (engine var-spill) must fail the job, never record `blocked`.
+for (const status of [undefined, null, "  "]) {
+  test(`a missing status (${JSON.stringify(status)}) fails the job and records nothing`, async () => {
+    const gh = stubGithubComments();
+    const rows = [{ ...ROW }];
+    const { app } = fakeApp(rows);
+    try {
+      await assertRejects(
+        () => handler({ jobKey: "jm", variables: { featureKey: "owner/repo#7", status } } as never, app),
+        Error,
+        "required variable `status` missing",
+      );
+      assertEquals(rows[0].status, "running", "the run row was not recorded as blocked");
+      assertEquals((app.stores.feature_escalations ?? []).length, 0, "no blocked escalation recorded");
+    } finally {
+      gh.restore();
+    }
+  });
+}
+
+test("a status-less ABANDONED cell escalation still records blocked (a human decision)", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    const out = await handler(
+      { jobKey: "ja", variables: { featureKey: "owner/repo#7", status: null, cellResolution: "abandon" } } as never,
+      app,
+    );
+    assertEquals(out.featureStatus, "blocked");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("a blocked result without a reason says the agent gave no reason", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    await handler({ jobKey: "jr", variables: { featureKey: "owner/repo#7", status: "blocked" } } as never, app);
+    const rows = app.stores.feature_escalations as Record<string, unknown>[];
+    assert(String(rows[0].question).includes("agent gave no reason"));
   } finally {
     gh.restore();
   }

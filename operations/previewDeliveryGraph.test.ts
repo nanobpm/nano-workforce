@@ -36,7 +36,7 @@ async function call(app: AppApi, body: unknown) {
 const GOOD = JSON.stringify({
   name: "runbook",
   nodes: [
-    { id: "a", kind: "agent", agent: { jobType: "senior:feature" } },
+    { id: "a", kind: "agent", agent: { land: "none", jobType: "senior:feature" } },
     { id: "b", kind: "human", human: { prompt: "do X" } },
   ],
   edges: [{ from: "a", to: "b" }],
@@ -105,7 +105,7 @@ test("preview-delivery-graph: a blank paste → 400, never a 500", async () => {
 test("preview-delivery-graph: a valid-JSON but malformed graph → 400 with path-qualified errors, nothing staged", async () => {
   await withApp(async (app, data) => {
     const res = await call(app, {
-      graphJson: JSON.stringify({ nodes: [{ id: "a", kind: "agent", agent: { jobType: "j" } }], edges: [{ from: "a", to: "ghost" }] }),
+      graphJson: JSON.stringify({ nodes: [{ id: "a", kind: "agent", agent: { land: "none", jobType: "j" } }], edges: [{ from: "a", to: "ghost" }] }),
     });
     assertEquals(res.status, 400);
     assertEquals(res.body.ok, false);

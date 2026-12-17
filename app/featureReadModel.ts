@@ -32,6 +32,7 @@
 
 import { and, caseWhen, col, defineReadModel, type Expr, eq, exists, lit, neq, not, or, pcol, type ReadModel, when } from "@nanobpm/urban";
 import { deriveAckOpenFromTerminal, deriveListBucketFromTerminal, terminalStatusIn } from "./listBucket.ts";
+import { cancellationProvenance, cancelledStatusExpr, RUN_TERMINAL_STATUS, runCancellationLookup } from "./runTerminal.ts";
 
 /** The 6 TRULY-terminal statuses that map to the `Done` stage — the single source of truth for the
  * terminal tier of the pipeline `stage`/`stage_state` derivations (and the `stepAxis` render tier).
@@ -103,10 +104,17 @@ const stage: Expr = caseWhen(
 
 /** The active stage's render state in the `kind:"pipeline"` column's vocabulary: `ok` (merged/
  * converged), `blocked` (terminal blocked), `failed` (failed/skipped/abandoned), else NULL (in
- * progress). A pure function of the terminal-folded `derived_status`, so a terminated run renders a
+ * progress, or operator-cancelled — a neutral stop). A pure function of the terminal-folded `derived_status`, so a terminated run renders a
  * terminal `failed` state instead of a frozen NULL. */
+/** The operator-cancel lookup alias (issue #995) — `LEFT JOIN delivery_graph_cancellations cx ON
+ * fr.process_key = cx.process_key`, the ONE shared cancellation rollup (app/runTerminal.ts). */
+export const FEATURE_CANCELLATION_LOOKUP = "cx";
+
 const stageState: Expr = caseWhen(
   [
+    // A committed operator cancel is a deliberate stop, not a failure: NEUTRAL (null), like the
+    // delivery-graph model (issue #994/#995). An un-cancelled out-of-band terminate stays `failed`.
+    when(eq(cancelledStatusExpr(col(EFFECTIVE_STATUS_COLUMN), FEATURE_CANCELLATION_LOOKUP), lit(RUN_TERMINAL_STATUS.operatorCancel)), lit(null)),
     when(statusIn("merged", "converged"), lit("ok")),
     when(eq(col(EFFECTIVE_STATUS_COLUMN), lit("blocked")), lit("blocked")),
     when(statusIn("failed", "skipped", "abandoned"), lit("failed")),
@@ -145,57 +153,55 @@ const attention: Expr = caseWhen(
   lit(null),
 );
 
-/** The one transient to EXCLUDE from the dismissable-terminal set: an `opened` row still mid-handoff
- * into the convergence loop.
+/** The one transient to EXCLUDE from the dismissable-terminal set: an `opened` row whose engine
+ * instance is not yet known settled (no `engine_completed_at`, issue #810) — e.g. still mid-handoff
+ * into the convergence loop, or a raise-only/keyless run still on its gateway→End hop.
  *
  * Why (issue #808 follow-up): `record-feature` writes `status="opened"` for a converge-REQUESTED run
  * too, BEFORE `gw-converge` routes it into `converge-feature` (which flips it to `converging`). During
  * that in-between window the row reads `opened` while the engine instance is still ACTIVE, so a plain
  * "any `opened` is dismissable" rule would offer Dismiss on an in-flight handoff and let a premature
  * ack later drag a still-converging run to History — the SAME failure mode the epic model guards
- * against by excluding its own mid-flight `converging`. The row itself distinguishes the two: a
- * converge-requested run that actually handed off carries `converge=1 AND pr_key IS NOT NULL` — exactly
- * the transient to exclude. Every other `opened` is finished: a raise-only run (`converge=0`), or a
- * keyless `opened` that never satisfied the gateway's `prKey != null` and so fell through to `End`
- * (`pr_key IS NULL`). The status guard (`derived_status = 'opened'`) scopes the exclusion to `opened`
- * ONLY, so a genuinely-terminal row (e.g. `merged`) with `converge=1 AND pr_key` stays dismissable.
+ * against by excluding its own mid-flight `converging`. The same holds for a raise-only/keyless run on
+ * its final gateway→End hop, so the row is dismissable only once the engine is known done (see below).
+ * The status guard scopes the exclusion to `opened` ONLY, so a genuinely-terminal row stays dismissable.
  * `eq(col,col)` is the DSL's null-safe `IS NOT NULL` (see {@link isAckStamped}). A run stranded in this
  * window by an out-of-band termination is reconciled to terminal by `pollFeatureDelivery`'s handoff
  * edge (app/service.ts), which owns its liveness — so excluding it here never wedges it in Active. */
-const openedMidHandoff: Expr = and(
+const openedEngineLive: Expr = and(
   eq(col(EFFECTIVE_STATUS_COLUMN), lit("opened")),
-  eq(col("converge"), lit(1)),
-  eq(col("pr_key"), col("pr_key")),
+  not(eq(col("engine_completed_at"), col("engine_completed_at"))),
 );
 
-/* DEFERRED (issue #810): `openedMidHandoff` only excludes the `converge=1 AND pr_key` handoff window,
- * so a raise-only (`converge=0`) or keyless `opened` row IS treated as dismissable-terminal even in the
- * brief window before `record-feature`'s token reaches `gw-blocked`/`gw-converge`/End. This is an
- * accepted, bounded sub-transaction transient: `record-feature` writes `opened` only AFTER the
- * productive work (the PR was raised) is done, so the sole still-"live" work in that window is one inert
- * gateway→End hop the instance auto-completes near-instantly — there is nothing productive for an
- * ack/resubmission to hide or replace. The categorical fix — gating dismissability on a PERSISTED
- * engine-completion marker (which would reverse the option-1a `pr_key` heuristic adjudicated in
- * escalation 162) — is tracked in issue #810; do NOT reverse option-1a here. */
+/* Issue #810 §B: the exclusion above is gated on a PERSISTED ENGINE-COMPLETION MARKER
+ * (`feature_runs.engine_completed_at`, migration 171) rather than the option-1a `converge=1 AND pr_key`
+ * heuristic it supersedes. `record-feature` writes `opened` BEFORE `gw-blocked`/`gw-converge`/End
+ * evaluate, so EVERY freshly-`opened` row — raise-only (`converge=0`), keyless (`pr_key IS NULL`) and a
+ * converge-requested mid-handoff alike — is briefly backed by a still-ACTIVE instance. The marker is
+ * stamped only once the poller observes the instance settled (`pollFeatureDelivery`'s completion edges,
+ * app/service.ts), so an `opened` row is dismissable IFF its engine instance is known to be done. A
+ * mid-handoff converge run never gets the marker while `opened` (its live instance flips it to
+ * `converging` first), so the old heuristic's case is a strict subset of this one. `eq(col,col)` is
+ * the DSL's null-safe `IS NOT NULL` (see {@link isAckStamped}). */
 
 /** The feature DISMISSABLE-terminal PREDICATE — the epic read model's mid-flight refinement
  * (app/planReadModel.ts / app/listBucket.ts) applied to features. A row is dismissable-terminal IFF its
  * effective (terminal-folded) status is in the ONE canonical {@link FEATURE_ACK_TERMINAL_STATUSES} set
  * (the pipeline-`Done` set PLUS `opened`) AND it is NOT a mid-handoff `opened` transient
- * ({@link openedMidHandoff}). Built from the single {@link FEATURE_ACK_TERMINAL_STATUSES} source of
+ * ({@link openedEngineLive}). Built from the single {@link FEATURE_ACK_TERMINAL_STATUSES} source of
  * truth — never a re-listed copy of its members — so a newly-acknowledgeable status added there flows
  * through to `list_bucket`/`ack_open` without a second edit that could drift (issue #808 review). */
 export const featureDismissableTerminal: Expr = and(
   terminalStatusIn(EFFECTIVE_STATUS_COLUMN, FEATURE_ACK_TERMINAL_STATUSES),
-  not(openedMidHandoff),
+  not(openedEngineLive),
 );
 
 /** The row-level twin of {@link featureDismissableTerminal} for an in-memory tracking row (the run
  *  lookup's feature-vs-epic choice): terminal IFF the status is in {@link FEATURE_ACK_TERMINAL_STATUSES}
- *  and the row is not a mid-handoff `opened` (`converge = 1` with a `pr_key`). Same set, same exception. */
-export function isFeatureDismissableTerminal(row: { derived_status: string; converge?: number | null; pr_key?: string | null }): boolean {
+ *  and the row is not an engine-live `opened` (no `engine_completed_at` marker, issue #810). Same set, same exception. */
+export function isFeatureDismissableTerminal(row: { derived_status: string; engine_completed_at?: string | null }): boolean {
   if (!FEATURE_ACK_TERMINAL_STATUSES.includes(row.derived_status)) return false;
-  return !(row.derived_status === "opened" && row.converge === 1 && row.pr_key != null);
+  return !(row.derived_status === "opened" && row.engine_completed_at == null);
 }
 
 /** The Active/History partition: `history` IFF the row is DISMISSABLE-terminal AND has been
@@ -219,7 +225,8 @@ const ackOpen: Expr = deriveAckOpenFromTerminal(featureDismissableTerminal);
 
 /** The keys of {@link featureReadModel}'s DERIVED columns, in the order migration 099 emits them.
  * Base columns are identity pass-throughs (not derivations) and are listed in the migration directly. */
-export const FEATURE_READ_MODEL_DERIVED = ["stage", "stage_state", "stage_skipped", "attention", "list_bucket", "ack_open"] as const;
+export const FEATURE_READ_MODEL_DERIVED = ["stage", "stage_state", "stage_skipped", "attention", "list_bucket", "ack_open", "status", "cancelled_by", "cancelled_at", "cancel_reason"] as const;
+
 export type FeatureReadModelDerivedColumn = (typeof FEATURE_READ_MODEL_DERIVED)[number];
 
 /**
@@ -234,6 +241,7 @@ export const featureReadModel: ReadModel = defineReadModel({
   name: "feature_read_model",
   baseTable: FEATURE_READ_MODEL_BASE_TABLE,
   selectBaseColumns: false,
+  lookups: [runCancellationLookup(FEATURE_CANCELLATION_LOOKUP)],
   derive: {
     stage,
     stage_state: stageState,
@@ -241,6 +249,10 @@ export const featureReadModel: ReadModel = defineReadModel({
     attention,
     list_bucket: listBucket,
     ack_open: ackOpen,
+    // The rendered run status (issue #995): the terminal-folded `derived_status`, with an operator
+    // cancel promoted to `cancelled` — the ONE rule (app/runTerminal.ts) every run read model shares.
+    status: cancelledStatusExpr(col(EFFECTIVE_STATUS_COLUMN), FEATURE_CANCELLATION_LOOKUP),
+    ...cancellationProvenance(FEATURE_CANCELLATION_LOOKUP),
   },
 });
 

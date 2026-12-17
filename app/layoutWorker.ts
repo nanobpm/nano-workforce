@@ -1,8 +1,8 @@
 // app/layoutWorker.ts — the `node:worker_threads` entry that runs the CPU-bound BPMN autolayout
 // (`layoutBpmn` → `bpmn-auto-layout`) OFF the app's main event loop (issue #854).
 //
-// `bpmn-auto-layout` is superlinear in node/edge count: on the 54-node merlin delivery graph it ran
-// ~52s on merlin and >4min under real load, and because it ran SYNCHRONOUSLY on the event loop in
+// `bpmn-auto-layout` is superlinear in node/edge count: on the 54-node production delivery graph it ran
+// ~52s on the engine host and >4min under real load, and because it ran SYNCHRONOUSLY on the event loop in
 // `layoutDeliveryDiagram`, the whole app served no HTTP and ran no poll passes for that entire window
 // — the operator saw a hard lock-up (#852). Hoisting the layout into this worker keeps the main loop
 // free to serve pages/API/MCP and tick its poll loop while a large graph lays out; the parent bounds

@@ -42,6 +42,8 @@ function projectedOperations() {
 const EXPECTED_EXCLUDED = [
   "stageDeliveryGraph",
   "dispatchDeliveryGraph",
+  // #1061: the one-call compile + stage + dispatch door — operator-only, like dispatch.
+  "compileAndDispatchDeliveryGraph",
   "dismissProposal",
   "retryIncident",
   "cancelPrRun",

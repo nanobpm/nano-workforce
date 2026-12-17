@@ -416,8 +416,14 @@ test("stageProposal: two concurrent FIRST stages of the SAME digest do NOT prima
                   return async (fn: (t: unknown) => Promise<void>) => {
                     if (!injected) {
                       injected = true;
-                      // A competing first-stage commits its row before ours does (real data layer).
-                      await stageProposal(data, row());
+                      // A competing first-stage (another writer) commits its row before ours does. It is
+                      // written as an autocommit INSERT on the raw connection: we are already holding the
+                      // process-wide serialTx slot (#1210), so a nested stageProposal would queue behind us.
+                      const c = row();
+                      await s.exec(
+                        `INSERT INTO "delivery_graph_proposals" ("digest", "logical_key", "title", "graph", "preview", "node_count", "human_node_count", "side_effect_count", "side_effecting", "status", "created_at", "updated_at", "expires_at", "stage_seq") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+                        [c.digest, c.logical_key, c.title, c.graph, c.preview, c.node_count, c.human_node_count, c.side_effect_count, c.side_effecting, c.status, c.created_at, c.updated_at, c.expires_at],
+                      );
                     }
                     // @ts-expect-error the wrapped tx forwards the original callback unchanged
                     return s.tx(fn);

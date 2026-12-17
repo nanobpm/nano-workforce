@@ -4,7 +4,7 @@
 // of its `<zeebe:taskDefinition type="senior:*"/>` dispatch verb. Without the marker the engine refuses
 // to attach an AgentInstance to the element (`createAgentInstance failed — … has no agentDefinition`),
 // so the agent run persists NO durable agentic transcript — the exact #884 failure (269 failed creates
-// on omarchy across three compiled delivery-graph processes).
+// on a worker host across three compiled delivery-graph processes).
 //
 // The defect CLASS is "every agent service task the app generates", and there are TWO producers.
 // Both are checked against the SAME union invariant `missingExternalMarkerAgentTaskTypes`

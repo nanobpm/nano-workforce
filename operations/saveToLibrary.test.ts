@@ -40,7 +40,7 @@ async function stage(app: AppApi, graphJson: string) {
 const GOOD = JSON.stringify({
   name: "runbook",
   nodes: [
-    { id: "a", kind: "agent", agent: { jobType: "senior:feature" } },
+    { id: "a", kind: "agent", agent: { land: "none", jobType: "senior:feature" } },
     { id: "b", kind: "human", human: { prompt: "do X" } },
   ],
   edges: [{ from: "a", to: "b" }],
@@ -170,7 +170,7 @@ test("save-to-library: a valid-JSON but UNCOMPILABLE graph → 400 with path-qua
     // A structurally-invalid graph (edge references a node that does not exist) fails compilation.
     const uncompilable = JSON.stringify({
       name: "broken",
-      nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature" } }],
+      nodes: [{ id: "a", kind: "agent", agent: { land: "none", jobType: "senior:feature" } }],
       edges: [{ from: "a", to: "missing" }],
     });
     const res = await call(app, { name: "broken", graphJson: uncompilable });

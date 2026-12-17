@@ -15,6 +15,7 @@ import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
 import { relaunchBranchScope } from "./deliveryGraphDispatch.ts";
 import { freshBranchScope, prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope, runScopedBranch } from "./repoEnvelope.ts";
@@ -83,12 +84,13 @@ test("nodeInputs seeds the exact per-kind fields each node's subProcess ioMappin
   // Every agent node's appendPrompt is prefixed with the idempotency preflight (#551), then the
   // authored prompt, then the (emit-less) producer completion contract (#760) — this node declares no
   // emits, so the emit contract adds nothing but the status block still applies.
-  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes(), timeout: "PT10M", slaCheckEvery: "PT5M", lock: { repo: "owner/repo", runKey: "run-7:n1:lock", holdToEnd: false } });
+  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: "PT10M", slaCheckEvery: "PT5M", queueWait: "PT1350S", lock: { repo: "owner/repo", runKey: "run-7:n1:lock", holdToEnd: false } });
 
   const wait = byField((v) => "gateKey" in v);
   assertEquals(wait?.gateKey, "run-7:n3");
   assertEquals(wait?.probeTimeout, "PT20M");
   assertEquals(wait?.probePollEvery, "PT15S");
+  assertEquals(wait?.probePollEveryDefaulted, true); // no dispatch/per-node cadence: seed records the default (#1080)
   assert(wait?.probe && typeof wait.probe === "object", "the wait node carries its ReadinessProbe descriptor");
 
   const human = byField((v) => "escalationSlaTimeout" in v);
@@ -185,7 +187,7 @@ test("agent node classifier-emit contract (#506): a declared `emits` threads the
 
   // A node that declares NO facts still carries the preflight and the (emit-less) producer contract,
   // then exactly the authored prompt — the emit contract contributes nothing.
-  assertEquals(plain?.appendPrompt, renderIdempotencyPreamble() + renderCiWaitContract() + "just implement it" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes());
+  assertEquals(plain?.appendPrompt, renderIdempotencyPreamble() + renderCiWaitContract() + "just implement it" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene());
 });
 
 test("agent node producer completion contract (#760): every agent prompt carries the terminal-status vocabulary derived from AGENT_TERMINAL_SUCCESS_STATUSES + required-emit names; a non-agent node never does", async () => {
@@ -490,6 +492,7 @@ test("an invalid per-node poll.timeoutMs/everyMs falls back to the run-level ctx
   const wait = Object.values(p.nodeInputs).find((v) => "gateKey" in v) as { probeTimeout: string; probePollEvery: string } | undefined;
   assertEquals(wait?.probeTimeout, "PT20M"); // run-level override, NOT the built-in PT30M default
   assertEquals(wait?.probePollEvery, "PT42S"); // run-level cadence, NOT DEFAULT_EVERY_MS
+  assertEquals((wait as { probePollEveryDefaulted?: boolean } | undefined)?.probePollEveryDefaulted, false);
 });
 
 test("a malformed graph returns the S1 compile errors and prepares nothing", async () => {
@@ -919,4 +922,26 @@ test("runDeliveryGraph serialises deploy+createInstance per definition so a conc
   // Either run may take the lock first, but each create must immediately follow its OWN deploy.
   assertEquals([log[0], log[2]], ["deploy", "deploy"]);
   assertEquals([log[1], log[3]].sort(), ["create:aaaaaaaa", "create:bbbbbbbb"]);
+});
+
+// PR #1302 review (human answer on escalation 3518): a skipped agent opens no PR, so the agent-facing
+// producer contract must allow `pr: null` for a `skipped` outcome EXACTLY where the compiled gate does,
+// and still demand a non-null `pr` for every other outcome.
+test("#1028 the producer contract mirrors the gate's skip exemption for pr", async () => {
+  const graph = (consumer: Record<string, unknown>): DeliveryGraph => ({
+    name: "skip-contract",
+    nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" }, emits: [{ name: "pr", type: "pr" }] }, consumer],
+    edges: [{ from: "a.pr", to: String(consumer.id) }],
+  } as unknown as DeliveryGraph);
+  const promptOf = async (consumer: Record<string, unknown>): Promise<string> => {
+    const p = await prepareOk(graph(consumer));
+    const a = Object.values(p.nodeInputs).find((v) => String((v as Record<string, unknown>).appendPrompt ?? "").includes("do it")) as Record<string, unknown> | undefined;
+    return String(a?.appendPrompt);
+  };
+  const pr = [{ name: "pr", type: "pr" as const }];
+  const aware = await promptOf({ id: "conv", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } });
+  assert(aware.includes(renderProducerContract(pr, pr)), "a skip-aware consumer: the prompt lets a skipped outcome leave pr null");
+  assert(aware.includes("ONLY when your `status` is `skipped`"), "the exception is scoped to the skipped status");
+  const blind = await promptOf({ id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } });
+  assert(blind.includes(renderProducerContract(pr)) && !blind.includes("ONLY when your `status` is `skipped`"), "a skip-blind consumer: pr is required non-null even when skipped");
 });

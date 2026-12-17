@@ -11,9 +11,10 @@
 // The poller is app-side host glue (main.ts), so host-specific subprocess I/O is allowed here.
 // Cross-runtime: runs under Node (`node:child_process`).
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
 export { isConfirmedMerged };
@@ -23,6 +24,7 @@ export { isConfirmedMerged };
 // a merge independently of GitHub branch protection.
 import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
+import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -885,7 +887,7 @@ export async function fetchReviewThreads(
 
   const fetchPage = async (after: string | null): Promise<ReviewThreadsResponse> => {
     if (useGh) {
-      const args = ["api", "graphql", "-f", `query=${query}`, "-F", `o=${owner}`, "-F", `r=${name}`, "-F", `n=${number}`];
+      const args = ["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-F", `after=${after}`);
       const out = await runGh(args);
       const payload: unknown = JSON.parse(out);
@@ -1714,6 +1716,7 @@ interface MergeQueueMembershipResponse {
       pullRequest?: { mergeQueueEntry?: { id?: string } | null } | null;
     } | null;
   } | null;
+  errors?: unknown[] | null;
 }
 
 /** Remove a PR from its base branch's native GitHub merge queue (GraphQL `dequeuePullRequest`), e.g.
@@ -1721,6 +1724,15 @@ interface MergeQueueMembershipResponse {
  * prerequisite. Bounded by `timeoutMs` (gh killed / fetch aborted). Resolves `true` when GitHub
  * accepted the dequeue, `false` on a refusal (e.g. not queued), `null` with no usable transport. */
 export async function dequeuePr(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  return await withPrWrite(repo, number, () => dequeuePrUnfenced(repo, number, token, timeoutMs));
+}
+
+async function dequeuePrUnfenced(
   repo: string,
   number: number | string,
   token: string,
@@ -1759,6 +1771,109 @@ export async function dequeuePr(
   } catch {
     return false;
   }
+}
+
+/** Cancel a PR's pending GitHub AUTO-MERGE request (GraphQL `disablePullRequestAutoMerge`), PR #1314
+ * review: `gh pr merge` can report `queued` by ENABLING auto-merge while required checks are pending,
+ * before any native queue entry exists — so a dequeue that finds no queue entry is NOT a withdrawal
+ * while auto-merge is still armed to land the PR later. Resolves `true` when no auto-merge request is
+ * pending (none armed, or the disable was accepted and confirmed), `false` when the disable was
+ * refused or the request is still present, `null` with no usable transport. */
+export async function cancelPendingAutoMerge(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const mutation = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}";
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  const before = await readNativeMergeArm(call, repo, number);
+  if (before === undefined) return false; // fail closed: never call an unreadable state "cancelled"
+  if (!before.armed) return true;
+  try {
+    await call(mutation, { id: before.id });
+  } catch {
+    return false;
+  }
+  const after = await readNativeMergeArm(call, repo, number);
+  return after !== undefined && !after.armed;
+}
+
+type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
+
+/** A GraphQL caller over the active transport that THROWS on any `errors` (PR #1314 review): a PARTIAL
+ * response can carry data with a nulled `autoMergeRequest` (that field FAILED — not "none armed"), so a
+ * response carrying errors is never interpreted. `null` with no usable transport. */
+async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGraphql | null> {
+  const mode = githubTransport();
+  const useGhHere = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGhHere && !token) return null;
+  const rawCall = async (query: string, vars: Record<string, string | number>): Promise<unknown> => {
+    if (useGhHere) {
+      const args = ["api", "graphql", "-f", `query=${query}`];
+      for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
+      return JSON.parse(await runGh(args, { timeoutMs }));
+    }
+    const r = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: vars }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.json();
+  };
+  return async (query, vars) => {
+    const res = await rawCall(query, vars);
+    if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
+      throw new Error("GraphQL response carried errors");
+    }
+    return res;
+  };
+}
+
+/** The ONE reader of a PR's native merge arm: its node id, whether a GitHub auto-merge request is armed,
+ * and whether it sits in the native merge queue. `undefined` when unreadable (fail closed). */
+async function readNativeMergeArm(
+  call: StrictGraphql,
+  repo: string,
+  number: number | string,
+  withQueue = false,
+): Promise<{ id: string; armed: boolean; inQueue: boolean | null } | undefined> {
+  const [owner, name] = repo.split("/");
+  const lookup = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id autoMergeRequest{enabledAt}${withQueue ? " mergeQueueEntry{id}" : ""}}}}`;
+  let looked: unknown;
+  try {
+    looked = await call(lookup, { o: owner, r: name, n: Number(number) });
+  } catch {
+    return undefined;
+  }
+  const pr =
+    isRecord(looked) && isRecord(looked.data) && isRecord(looked.data.repository) && isRecord(looked.data.repository.pullRequest)
+      ? looked.data.repository.pullRequest
+      : undefined;
+  if (!pr || typeof pr.id !== "string" || !("autoMergeRequest" in pr)) return undefined;
+  // An OMITTED `mergeQueueEntry` is not a verified absence — only an explicit `null` is.
+  const inQueue = "mergeQueueEntry" in pr ? pr.mergeQueueEntry != null : null;
+  return { id: pr.id, armed: pr.autoMergeRequest != null, inQueue };
+}
+
+/** Whether GitHub will still land the PR on its own (issue #1140 operator decision): `true` when an
+ * auto-merge request is armed OR the PR sits in the native merge queue, `false` when verifiably
+ * neither, `null` when unknown (no transport / unreadable). Gates reclaiming an expired native merge
+ * reservation: only a verified `false` lets it expire. */
+export async function nativeMergeArmed(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  const state = await readNativeMergeArm(call, repo, number, true);
+  if (state === undefined) return null;
+  return state.armed ? true : state.inQueue;
 }
 
 /** Read GROUND-TRUTH native-merge-queue membership for a PR the merge loop enqueued (parked at
@@ -1819,6 +1934,9 @@ export async function fetchMergeQueueMembership(
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       payload = (await r.json()) as MergeQueueMembershipResponse;
     }
+    // ANY GraphQL error (even a partial one alongside readable data) makes absence unverifiable: a
+    // field-level failure nulls `mergeQueueEntry` exactly like a genuine removal (PR #1314 review).
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) return null;
     const repository = payload.data?.repository;
     if (!repository) return null; // unreadable / GraphQL error → indeterminate
     // No native merge queue on this base branch → an eviction is unobservable here (Mergify/plain).
@@ -1827,6 +1945,8 @@ export async function fetchMergeQueueMembership(
     // NOT an eviction — treat it as indeterminate so a transport hiccup can't thrash `arm-merge`.
     const pr = repository.pullRequest;
     if (pr == null) return null;
+    // An OMITTED `mergeQueueEntry` field is not a verified absence — only an explicit `null` is.
+    if (!Object.hasOwn(pr, "mergeQueueEntry")) return null;
     // Native queue exists and the PR is readable: enrolled iff it still carries a live queue entry.
     return pr.mergeQueueEntry != null;
   } catch {
@@ -1996,13 +2116,175 @@ export async function enrichRollupEvents(
   applyRollupEvents(rollup, nodes);
 }
 
+// ── Tick-scoped PR snapshot (issue #1344) ─────────────────────────────────────────────────────
+// The ONE process-wide snapshot cache. The poller refreshes it once per pass
+// ({@link prefetchPrSnapshots}); every `fetchPrState` caller — poller stages and in-process workers
+// alike — reads through it, so a second stage reading the same PR in one tick makes no network call.
+
+/** The process-wide snapshot store (exported for tests / diagnostics). */
+export const prSnapshots = new PrSnapshotStore();
+
+/** Run a GitHub write to one PR under the snapshot write fence (#1344): the cached snapshot is
+ * dropped before the write AND after it settles, and no read overlapping the write may cache its
+ * (possibly pre-write) result. The ONE path every PR-mutating helper goes through. */
+export async function withPrWrite<T>(repo: string, number: number | string, write: () => Promise<T>): Promise<T> {
+  const end = prSnapshots.beginWrite(repo, number);
+  try {
+    return await write();
+  } finally {
+    end();
+  }
+}
+
+/** Marks the poller's pass (issue #1344): inside it, `fetchPrState` reuses any snapshot validated
+ * since the pass started (the prefetch), however long the sequential stages take. In-process
+ * workers run outside this scope and keep the store's short freshness bound. */
+const pollPassScope = new AsyncLocalStorage<{ startedAt: number }>();
+/** Longest a pass may keep reusing its snapshots (a pathologically slow pass still re-reads). */
+export const POLL_PASS_SNAPSHOT_MAX_MS = 10 * 60_000;
+
+/** Run one poller pass under the pass-scoped snapshot lifetime. */
+export function runInPollPass<T>(fn: () => Promise<T>): Promise<T> {
+  return pollPassScope.run({ startedAt: prSnapshots.now() }, fn);
+}
+
+/** The freshness bound for a cached-snapshot read in the current async context. */
+function snapshotMaxAgeMs(): number {
+  const pass = pollPassScope.getStore();
+  if (!pass) return prSnapshots.maxAgeMs;
+  const sincePass = prSnapshots.now() - pass.startedAt;
+  return sincePass <= POLL_PASS_SNAPSHOT_MAX_MS ? Math.max(prSnapshots.maxAgeMs, sincePass) : prSnapshots.maxAgeMs;
+}
+
+/** The real GraphQL transport for snapshot reads, on the gh CLI (`gh api graphql -i`, so the
+ * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
+ * carrying `errors` is RETURNED (the batch reader decides what is fatal); a transport failure throws. */
+export function snapshotGraphqlPost(token: string): GraphqlPost {
+  return async (query, _ctx) => {
+    // `_ctx.site` is the call-site label for per-site quota instrumentation (issue #1345).
+    if (await useGh()) {
+      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`]);
+      const parsed = parseGhIncludeOutput(r.stdout);
+      const bag = { get: (k: string) => parsed.headers.get(k.toLowerCase()) ?? null };
+      if (parsed.status !== null) recordGithubQuota(bag);
+      // A non-2xx HTTP response (429/5xx/403 with a REST-style `message` body) is a transport failure:
+      // throw it classified (status + Retry-After) rather than handing it on as an empty payload. A
+      // HTTP-200 GraphQL error payload (gh exits non-zero for it too) IS returned for batch handling.
+      if (parsed.status !== null ? parsed.status < 200 || parsed.status > 299 : !r.ok) throw ghIncludeError(r.stdout, r.stderr);
+      let payload: unknown;
+      try {
+        payload = JSON.parse(parsed.body);
+      } catch {
+        throw r.ok ? new GithubReadError("gh api graphql: unparseable response") : ghIncludeError(r.stdout, r.stderr);
+      }
+      return { payload, headers: bag };
+    }
+    if (!token) throw new GithubReadError("no GitHub transport available for the PR snapshot");
+    const res = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    if (!res.ok) throw await githubHttpErrorFrom(res);
+    return { payload: await res.json(), headers: res.headers };
+  };
+}
+
+/** Build this pass's snapshot set for the tracked PRs (one fingerprint query per repo chunk, full
+ * reads only for changed PRs). Runs on the gh transport only — the token transport keeps its REST
+ * single-PR read. Never throws: a failed prefetch (e.g. RATE_LIMITED, classified transient by the
+ * shared classifier) leaves stages on their single-PR reads. `post` is injectable for tests. */
+export async function prefetchPrSnapshots(
+  refs: PrRef[],
+  token: string,
+  opts: { post?: GraphqlPost; site?: string } = {},
+): Promise<RefreshStats | null> {
+  prSnapshots.retain(refs);
+  if (!opts.post && !(await useGh())) return null;
+  try {
+    return await refreshPrSnapshots(prSnapshots, opts.post ?? snapshotGraphqlPost(token), refs, { site: opts.site ?? "poller" });
+  } catch (err) {
+    console.warn(`[poller] PR snapshot prefetch failed (stages fall back to single reads): ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/** Derive the canonical {@link PrState} view from a snapshot. `null` = an ambiguous merge signal
+ * (UNKNOWN, never a liveness verdict). Exported for the equivalence tests. */
+export async function prStateFromSnapshot(
+  snap: PrSnapshot,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+): Promise<PrState | null> {
+  const rollup: RollupEntry[] = snap.rollup;
+  if (isAmbiguousMergeSignal({ state: snap.state, mergedAt: snap.mergedAt })) return null;
+  const merged = isConfirmedMerged({ state: snap.state, mergedAt: snap.mergedAt });
+  const names = failingCheckNames(rollup);
+  let mergeQueueEntry: boolean | null = null;
+  if (opts?.withMergeQueue) {
+    if (snap.mergeQueueProbed) mergeQueueEntry = snap.mergeQueueEntry;
+    else {
+      const epoch = prSnapshots.epoch(snap.repo, snap.number);
+      mergeQueueEntry = await fetchMergeQueueMembership(snap.repo, snap.number, snap.baseRefName ?? "", token);
+      // Cache a definitive probe so later stages reuse it (indeterminate `null` is re-probed).
+      if (mergeQueueEntry !== null) prSnapshots.recordMergeQueue(snap, mergeQueueEntry, epoch);
+    }
+  }
+  const unresolvedThreads = !opts?.withReviewThreads
+    ? -1
+    : snap.unresolvedThreads !== null
+      ? snap.unresolvedThreads
+      : await countUnresolvedThreads(snap.repo, snap.number, token, opts); // > one capped page → full paged read
+  return {
+    merged,
+    state: merged ? "merged" : (snap.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
+    mergeStateStatus: snap.mergeStateStatus,
+    failingChecks: names.length,
+    failingCheckNames: names,
+    totalChecks: rollup.length,
+    presentCheckNames: allCheckNames(rollup),
+    pendingCheckNames: pendingCheckNames(rollup),
+    checkGateConclusions: checkGateConclusions(rollup),
+    isDraft: snap.isDraft,
+    headRefOid: snap.headRefOid,
+    mergeQueueEntry,
+    unresolvedThreads,
+  };
+}
+
+/**
+ * Read a PR's live state. On the gh transport this is a thin VIEW over the tick-scoped
+ * {@link prSnapshots} (issue #1344): a snapshot confirmed within the freshness bound is reused with
+ * no network call; otherwise ONE single-PR read through the same fragment. `fresh: true` bypasses
+ * the cache (a correctness-critical read, e.g. right before a merge). A head with more contexts
+ * than one capped page falls back to the paged legacy read so no check is ever hidden.
+ */
 export async function fetchPrState(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost },
+): Promise<PrState | null> {
+  if (opts?.post || (await useGh())) {
+    const n = Number(number);
+    let snap = opts?.fresh ? null : prSnapshots.get(repo, n, snapshotMaxAgeMs());
+    if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token), repo, n);
+    if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts);
+    if (opts?.post) return null;
+    return fetchPrStateGhPaged(repo, number, token, opts);
+  }
+  return fetchPrStateToken(repo, number, token, opts);
+}
+
+/** The paged gh read (`gh pr view` + paged event enrichment) — only for a head whose contexts
+ * exceed one snapshot page. */
+async function fetchPrStateGhPaged(
   repo: string,
   number: number | string,
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
 ): Promise<PrState | null> {
-  if (await useGh()) {
+  {
     const out = await runGh([
       "pr",
       "view",
@@ -2056,6 +2338,15 @@ export async function fetchPrState(
       unresolvedThreads,
     };
   }
+}
+
+/** The token-transport (REST) single-PR read. */
+async function fetchPrStateToken(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+): Promise<PrState | null> {
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
@@ -2701,6 +2992,10 @@ export interface MergeOptions {
 export interface MergeResult {
   outcome: "merged" | "queued" | "blocked" | "retry";
   detail: string;
+  /** `true` when a `blocked` answer is NOT a confirmed GitHub refusal (an unrecognised gh error or a
+   * 5xx): GitHub may still have armed auto-merge / enqueued the PR, so a caller holding a write-ahead
+   * reservation must keep it outstanding until queue absence is confirmed (PR #1314 review). */
+  uncertain?: boolean;
 }
 
 /** GitHub-flagged *retryable* merge races: the base (or head) branch advanced between the
@@ -2784,12 +3079,30 @@ async function verifiedMergeOutcome(
   return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
 }
 
+/** Classify a non-queue, non-race `gh pr merge` failure. gh's own preflight refuses a PR it reads as
+ * "not mergeable" BEFORE issuing any merge mutation, so that refusal is a definitive block (no
+ * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
+ * error after GitHub accepted the request). Pure; unit-tested. */
+export function classifyGhMergeFailure(msg: string): MergeResult {
+  if (/\bis not mergeable\b/i.test(msg)) return { outcome: "blocked", detail: msg };
+  return { outcome: "blocked", detail: msg, uncertain: true };
+}
+
 /** Attempt to land the PR. Returns `merged` (landed now), `queued` (added to the repo's merge
  * queue — the poller then watches for it to land), `retry` (a transient base/head-moved race —
  * GitHub says to re-attempt on the settled base, no human needed), or `blocked` (GitHub refused —
  * a human must resolve it, then reply to retry). `null` when no transport is usable. Never throws
  * for a refused merge; only a genuine transport failure propagates. */
 export async function mergePr(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts: MergeOptions,
+): Promise<MergeResult | null> {
+  return await withPrWrite(repo, number, () => mergePrUnfenced(repo, number, token, opts));
+}
+
+async function mergePrUnfenced(
   repo: string,
   number: number | string,
   token: string,
@@ -2816,7 +3129,7 @@ export async function mergePr(
       // A base/head-moved race is transient (GitHub says to retry) — re-enter the merge loop
       // rather than escalate. Checked before the catch-all block so it is never swallowed as blocked.
       if (isTransientMergeRace(msg)) return { outcome: "retry", detail: msg };
-      return { outcome: "blocked", detail: msg };
+      return classifyGhMergeFailure(msg);
     }
   }
   if (!token) return null;
@@ -2848,7 +3161,8 @@ export async function mergePr(
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
-  return { outcome: "blocked", detail };
+  // A 5xx is not a confirmed refusal: the request may have been applied before the error.
+  return r.status >= 500 ? { outcome: "blocked", detail, uncertain: true } : { outcome: "blocked", detail };
 }
 
 // ── Merge-protocol execution helpers (issue #43) ────────────────────────────
@@ -2922,6 +3236,14 @@ export async function ensureFreshHeadRun(
   number: number | string,
   action: "ready" | "reopen",
 ): Promise<boolean> {
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+}
+
+async function ensureFreshHeadRunUnfenced(
+  repo: string,
+  number: number | string,
+  action: "ready" | "reopen",
+): Promise<boolean> {
   if (!(await useGh())) return false;
   const n = String(number);
   try {
@@ -2946,6 +3268,14 @@ export async function ensureFreshHeadRun(
  * missing token, or a GraphQL error, so the caller falls through to the actionable escalation
  * instead of looping on a promotion that can never succeed. Never throws. */
 export async function markPullRequestReady(
+  repo: string,
+  number: number | string,
+  token: string,
+): Promise<boolean> {
+  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token));
+}
+
+async function markPullRequestReadyUnfenced(
   repo: string,
   number: number | string,
   token: string,
@@ -3004,6 +3334,15 @@ export async function markPullRequestReady(
  * gh transport shells out; token mode posts an issue comment via REST. Returns whether the
  * comment was accepted. */
 export async function enqueueViaComment(
+  repo: string,
+  number: number | string,
+  token: string,
+  comment: string,
+): Promise<EnqueuePostAttempt> {
+  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment));
+}
+
+async function enqueueViaCommentUnfenced(
   repo: string,
   number: number | string,
   token: string,
@@ -3343,6 +3682,8 @@ export interface HeadPr {
   url: string;
   state: string;
   baseRef: string | null;
+  /** True when the PR was MERGED (not merely closed) — gh `state: MERGED` / REST `merged_at` set. */
+  merged?: boolean;
 }
 
 /** List the PRs (any state) whose HEAD branch is `headBranch` on `repo`. Used to reconcile the
@@ -3376,6 +3717,7 @@ export async function listPrsForHead(
       url: p.url ?? "",
       state: (p.state ?? "").toLowerCase(),
       baseRef: p.baseRefName ?? null,
+      merged: (p.state ?? "").toUpperCase() === "MERGED",
     }));
   }
   if (!token) return null;
@@ -3386,12 +3728,13 @@ export async function listPrsForHead(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { number?: number; html_url?: string; state?: string; base?: { ref?: string | null } }[];
+  const arr = (await r.json()) as { number?: number; html_url?: string; state?: string; merged_at?: string | null; base?: { ref?: string | null } }[];
   return arr.map((p) => ({
     number: Number(p.number),
     url: p.html_url ?? "",
     state: (p.state ?? "").toLowerCase(),
     baseRef: p.base?.ref ?? null,
+    merged: typeof p.merged_at === "string" && p.merged_at !== "",
   }));
 }
 
@@ -3778,4 +4121,187 @@ export async function fetchIssueState(
   } catch {
     return null;
   }
+}
+
+/** A draft-state timeline event as the draft-hold classifier reads it (issue #1140). */
+export interface DraftTimelineEvent {
+  /** `ConvertToDraftEvent` (someone converted an open PR to draft) or `ReadyForReviewEvent`. */
+  type: string;
+}
+
+/** Provenance marker the implement reconcile stamps into the body of a recovered draft PR (issue #967 /
+ * #1138). The draft-hold classifier exempts a BORN draft only when its body carries this marker (or the
+ * pre-marker legacy recovered-body sentence): a human who OPENS a draft and enrols it is not exempt. */
+export const RECOVERED_DRAFT_MARKER = "<!-- nwf:recovered-draft -->";
+/** Legacy (pre-marker) bodies of BOTH nwf recovery builders (PR #1314 review): the implement-cell
+ *  reconcile AND the feature-run blocked reconcile (`reconcilePrBody`, issue #967). */
+const LEGACY_RECOVERED_DRAFT_TEXTS = [
+  "so the implement-cell reconcile opened this PR from the",
+  "reconciled with the remote and opened this PR from the pushed branch itself (issue #967)",
+];
+
+/** Pure: does this PR body prove nwf opened the PR as a recovered draft? */
+export function isRecoveredDraftBody(body: string | null | undefined): boolean {
+  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)));
+}
+
+/** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)
+ *
+ * The app only ever opens a PR AS a draft (a recovered PR, issue #967) — it never CONVERTS an open
+ * PR to draft. So a `ConvertToDraftEvent` that is the latest draft-state transition on the timeline
+ * means a person deliberately pulled the PR back to draft: that is a merge hold the poller must never
+ * override. A draft with NO transition (born draft) is exempt ONLY when its provenance is verified
+ * (`recovered` — the body carries the recovered-draft marker): a person can open a draft themselves and
+ * enrol it, and that draft is a hold too. `null` (timeline unreadable) is returned as `null` — callers
+ * fail CLOSED on it. A trailing `ReadyForReviewEvent` means the PR is no longer held. */
+export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null, recovered = false): boolean | null {
+  if (events === null) return null;
+  const last = events[events.length - 1];
+  if (last === undefined) return !recovered;
+  return last.type === "ConvertToDraftEvent";
+}
+
+/** Pure: map timeline nodes to draft transitions, or `null` (unreadable → callers fail CLOSED) when any
+ * node is null or not a recognised draft transition (PR #1314 review: a null node must never read as
+ * "no hold"). */
+export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelineEvent[] | null {
+  const out: DraftTimelineEvent[] = [];
+  for (const n of nodes) {
+    const t = n !== null && typeof n === "object" ? Reflect.get(n, "__typename") : undefined;
+    if (t !== "ConvertToDraftEvent" && t !== "ReadyForReviewEvent") return null;
+    out.push({ type: t });
+  }
+  return out;
+}
+
+/** Read the PR's draft-state transitions (oldest → newest) and classify a human draft hold
+ * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
+ * caller fails closed (treats the draft as held). Never throws. Bounded by `timeoutMs` on both transports
+ * (gh killed / fetch aborted → `null`) so a stalled read can never wedge the poll loop (PR #1314 review). */
+export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
+  const [owner, name] = repo.split("/");
+  const query =
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+  const parse = (raw: unknown): boolean | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    // A partial GraphQL response (errors present) is unreadable — fail closed (PR #1314 review).
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
+    if (!Array.isArray(nodes)) return null;
+    const body = Reflect.get(pull, "body");
+    return classifyDraftHold(parseDraftTimelineNodes(nodes), isRecoveredDraftBody(typeof body === "string" ? body : null));
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
+  } catch {
+    return null;
+  }
+}
+
+/** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
+const MERGE_GROUP_RUN_MAX_PAGES = 10;
+
+/** Pure: a run/job conclusion that evicts a merge group — `failure` or `timed_out` (issue #1391). */
+export function isMergeGroupFailureConclusion(conclusion: string | null | undefined): boolean {
+  return conclusion === "failure" || conclusion === "timed_out";
+}
+
+/** The failing checks of the newest failed merge group run since `since` that is THIS PR's own
+ * group (`gh-readonly-queue/<base>/pr-<N>-…`, issue #1391). A failure that cannot be associated with
+ * this PR's enqueue answers `null` (unknown) — never a repository-wide fallback: an unrelated group's
+ * logs must not attribute or count against this PR. `group` is the merge-group ref, the identifier
+ * the eviction ledger deduplicates on. Log excerpts are best-effort (empty on error). */
+export async function fetchMergeGroupFailures(
+  repo: string,
+  prNumber: number | string,
+  since: string | null,
+  token: string,
+): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
+  const get = async (path: string, raw = false): Promise<string | null> => {
+    if (await useGh()) return await runGh(["api", path], { timeoutMs: 30_000 });
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, {
+      headers: { authorization: `Bearer ${token}`, accept: raw ? "application/vnd.github.raw" : "application/vnd.github+json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.text();
+  };
+  // Page through EVERY completed merge-group run since the enqueue (a fixed repository-wide page
+  // could hide this PR's group behind newer unrelated failures), keeping the failed ones — `failure`
+  // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
+  const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
+  const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
+  const runs: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
+    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
+    if (runsText === null) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    runs.push(...batch);
+    if (batch.length < 100) break;
+  }
+  const recent = runs.filter(
+    (r) =>
+      typeof r.id === "number" &&
+      (r.head_branch ?? "").startsWith("gh-readonly-queue/") &&
+      isMergeGroupFailureConclusion(r.conclusion) &&
+      !(Date.parse(r.created_at ?? "") < sinceMs),
+  );
+  if (recent.length === 0) return null;
+  const own = recent.filter((r) => /\/pr-(\d+)-/.exec(r.head_branch ?? "")?.[1] === String(prNumber));
+  if (own.length === 0) return null; // no failed group of OUR enqueue: unknown, not "someone else's"
+  const chosen = own;
+  const group = chosen[0].head_branch ?? "";
+  // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
+  const failures: { name: string; excerpt: string }[] = [];
+  for (const run of chosen.filter((r) => r.head_branch === group)) {
+    const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
+    if (jobsText === null) continue;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
+    for (const job of jobs) {
+      if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
+      let excerpt = "";
+      try {
+        const log = (await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "";
+        excerpt = logExcerpt(log);
+      } catch {
+        // best-effort: the check name alone still drives the decision
+      }
+      failures.push({ name: job.name, excerpt });
+    }
+  }
+  return { failures, group };
+}
+
+/** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
+ * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
+ * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
+export function logExcerpt(log: string, max = 25, context = 3): string {
+  const lines = log
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
+    .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
+  const keep = new Set<number>();
+  lines.forEach((l, i) => {
+    if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
+    for (let j = i; j <= Math.min(lines.length - 1, i + context); j++) keep.add(j);
+  });
+  const picked = keep.size > 0 ? lines.filter((_, i) => keep.has(i)) : lines;
+  return picked.slice(-max).join("\n");
 }
