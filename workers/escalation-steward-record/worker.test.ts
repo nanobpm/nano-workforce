@@ -50,7 +50,7 @@ async function run(
   assertAfter: (data: DataLayer, completed: { userTaskKey: string; variables: Record<string, unknown> }[]) => Promise<void>,
   h: typeof handler = handler,
   closed: readonly string[] = [],
-  opts: { openFails?: boolean; expectError?: RegExp; canceled?: readonly string[] } = {},
+  opts: { openFails?: boolean; expectError?: RegExp; canceled?: readonly string[]; lagging?: readonly string[]; completeFails?: boolean } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
   const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
@@ -78,12 +78,14 @@ async function run(
           .map((c) => ({ userTaskKey: c.user_task_key, elementId: c.element_id ?? "wait-answer", processInstanceKey: "PI-1" }));
       },
       // A closed task is COMPLETED unless the test marks it canceled (the run was torn down).
+      // A `lagging` key is closed but not yet projected into either terminal state.
       searchUserTasks: async (filter?: { state?: string }) =>
         closed
-          .filter((k) => !(opts.canceled ?? []).includes(k))
-          .filter(() => filter?.state === undefined || filter.state === "COMPLETED")
+          .filter((k) => !(opts.lagging ?? []).includes(k))
+          .filter((k) => filter?.state === undefined || filter.state === ((opts.canceled ?? []).includes(k) ? "CANCELED" : "COMPLETED"))
           .map((k) => ({ userTaskKey: k, elementId: "wait-answer", processInstanceKey: "PI-1" })),
       completeUserTask: (userTaskKey: string, variables: Record<string, unknown>) => {
+        if (opts.completeFails) return Promise.reject(new Error("user task already completed"));
         completed.push({ userTaskKey, variables });
         return Promise.resolve();
       },
@@ -1046,9 +1048,63 @@ test("record worker: a prior ledger row for a STILL-OPEN task retries the comple
       const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
       assertEquals(rows[0].outcome, "resolved");
       const ledger = await taskCompletions(data).find({ user_task_key: "UT-1" });
-      assertEquals(ledger.length, 1, "the stale row is replaced, not duplicated");
+      assertEquals(ledger.length, 1, "the row is kept, not duplicated");
+      assertEquals(completed[0].variables.completedCompletionId, ledger[0].id, "the completion is re-driven from the existing row");
     },
     closerLookHandler(posted),
+  );
+});
+
+async function seedPriorStewardRow(data: DataLayer): Promise<void> {
+  await seedCloserLook(data);
+  await taskCompletions(data).insert({
+    user_task_key: "UT-1",
+    process_instance_key: "PI-1",
+    element_id: "wait-answer",
+    actor_kind: "agent",
+    actor_id: "escalation-steward:PI-STEWARD",
+    variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+    reversible: 1,
+    auto_applied: 0,
+    source_adjudication_id: null,
+    reverted: 0,
+    reverted_by: null,
+    reverted_note: null,
+    reverted_at: null,
+    created_at: "t",
+  });
+}
+
+test("record worker: a stale OPEN read after the completion landed keeps the ledger row and retries (review r4962125974)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data) => {
+      assertEquals(posted.length, 0);
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the valid row survives");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "the applied decision is not abstained");
+    },
+    closerLookHandler(posted),
+    [],
+    { completeFails: true, expectError: /already completed/ },
+  );
+});
+
+test("record worker: a closed task in NEITHER terminal state (projection lag) keeps the ledger row and retries (review r4962125974)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data) => {
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the row is not mistaken for a cancel");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "no abstain on an inconclusive read");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { lagging: ["UT-1"], expectError: /projection lag/ },
   );
 });
 
@@ -1089,7 +1145,7 @@ test("record worker: an unreadable engine during prior-completion recovery propa
   );
 });
 
-test("record worker: a failed stale-row deletion propagates instead of submitting a second completion (review r4960106995)", async () => {
+test("record worker: a failed stale-row deletion of a CANCELED task propagates instead of abstaining (review r4960106995)", async () => {
   const posted: { repo: string; number: number; body: string }[] = [];
   await run(
     [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
@@ -1126,8 +1182,8 @@ test("record worker: a failed stale-row deletion propagates instead of submittin
       assertEquals(ledger.length, 1, "no second accept row");
     },
     closerLookHandler(posted),
-    [],
-    { expectError: /delete failed/ },
+    ["UT-1"],
+    { canceled: ["UT-1"], expectError: /delete failed/ },
   );
 });
 

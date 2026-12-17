@@ -22,7 +22,7 @@
 //     ever written for a submission that never happened.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { getAgentJobActivation } from "../../app/agentActivationLedger.ts";
-import { completeEscalationAsAgent, escalationFormSelectKeys, isEscalationTaskCompleted, isEscalationTaskOpen, priorAgentCompletion, snapshotEscalationFormOptions, taskCompletions } from "../../app/agentCompletion.ts";
+import { completeEscalationAsAgent, escalationFormSelectKeys, isEscalationTaskCanceled, isEscalationTaskCompleted, isEscalationTaskOpen, priorAgentCompletion, recompleteFromLedger, snapshotEscalationFormOptions, taskCompletions } from "../../app/agentCompletion.ts";
 import {
   type CloserLookAssessment,
   closerLookMaxRounds,
@@ -441,22 +441,26 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
     // An unreadable engine or a failed row deletion PROPAGATES (the job retries): treating a read
     // failure as "open" would delete a valid completion row, and a failed delete followed by a fresh
     // completion would leave two unreverted accept grants (review r4960106882 / r4960106995).
-    let retryWithoutPost = false;
+    // Task reads are EVENTUALLY CONSISTENT (zero-wait search), so "still open" / "not COMPLETED" may be
+    // projection lag after a completion that DID land. Never delete the ledger row on such an inconclusive
+    // read (review r4962125974): an open read re-drives the engine completion FROM the existing row (the
+    // engine command is authoritative — it throws if the task already completed, and the job retries);
+    // only a positive CANCELED read drops the row; neither terminal state propagates for a retry.
     if (priorDone) {
       const stillOpen = await isEscalationTaskOpen(app.data, app.engine, key, claim.process_instance_key ?? null);
       if (stillOpen) {
-        await taskCompletions(app.data).delete(priorDone.id);
-        app.log.warn("escalation-steward record: a prior steward completion row exists but the task is still open — retrying the completion", { userTaskKey: key, completionId: priorDone.id });
-        priorDone = undefined;
-        retryWithoutPost = true;
+        app.log.warn("escalation-steward record: a prior steward completion row exists but the task reads open — re-driving the completion from that row", { userTaskKey: key, completionId: priorDone.id });
+        await recompleteFromLedger(app.engine, priorDone);
       } else if (!(await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null))) {
-        // Closed but NOT completed (e.g. the run was canceled after a crash between the ledger write and
-        // the engine completion): the acceptance was never applied, so it must never become a grant.
-        // Require positive proof of completion; drop the stale row and abstain (review r4961018364).
+        if (!(await isEscalationTaskCanceled(app.engine, key, claim.process_instance_key ?? null))) {
+          throw new Error(`escalation-steward record: task ${key} is neither open, COMPLETED nor CANCELED yet (projection lag) — retrying`);
+        }
+        // Positively CANCELED (the run was torn down after a crash between the ledger write and the
+        // engine completion): the acceptance was never applied, so it must never become a grant.
         await taskCompletions(app.data).delete(priorDone.id);
         priorDone = undefined;
         outcome = "abstained";
-        rationale = "abstained: the task closed without the steward's completion being applied (canceled or missing) — no closer-look decision recorded";
+        rationale = "abstained: the task closed without the steward's completion being applied (canceled) — no closer-look decision recorded";
       } else {
         // The task is closed, but our row only proves the steward TRIED. If any other actor's live
         // completion row exists for this task (e.g. a human answered after a crash), the steward's
@@ -470,7 +474,7 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         }
       }
     }
-    if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone && !retryWithoutPost) {
+    if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone) {
       try {
         await deps.postPrComment(pendingAccept.repo, pendingAccept.number, pendingAccept.body);
       } catch (err) {

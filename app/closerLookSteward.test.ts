@@ -210,6 +210,20 @@ test("closerLookAbstainCategory: identifier-spelled sensitive names are detected
   assertEquals(closerLookAbstainCategory(["rename user_name to userName"]), null);
 });
 
+test("closerLookAbstainCategory: wrapped or Markdown-formatted findings are detected (review r4962125810)", () => {
+  for (const [t, c] of [
+    ["the API\nkey is printed to the console", "security"],
+    ["a private\r\n  key is logged", "security"],
+    ["this can cause data **loss**", "data-loss"],
+    ["`data loss` on retry", "data-loss"],
+    ["a _breaking_ change", "breaking-change"],
+    ["a *design*\tdecision", "design"],
+  ] as const) {
+    assertEquals(closerLookAbstainCategory([t]), c, t);
+    assertEquals(decideCloserLook({ head: HEAD, question: Q, assessment: { ...accept, findings: t }, priorRounds: 0, maxRounds: 3 }).kind, "abstain", t);
+  }
+});
+
 test("decideCloserLook: a sensitive finding in evidence or rationale abstains (review r4961732964)", () => {
   for (const text of ["Reproduced SQL injection using an unauthenticated request", "the client_secret is logged"]) {
     for (const decisionTexts of [[text, "fine"], ["checked", text]]) {

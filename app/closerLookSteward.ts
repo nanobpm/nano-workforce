@@ -72,8 +72,12 @@ export function closerLookAbstainCategory(texts: readonly (string | null | undef
   // Identifier spellings (`client_secret`, `access.token`, `apiKey`, `drop_table`) must not slip past the
   // word-boundary rules: `_` is a word character and camelCase has no boundary. Test the raw text AND a
   // copy with identifier separators/camelCase humps split into spaces (review r4961018283).
-  const split = joined.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_.$/:-]+/g, " ");
-  for (const r of ABSTAIN_RULES) if (r.re.test(joined) || r.re.test(split)) return r.category;
+  // Wrapped or Markdown-formatted prose (`API\nkey`, `data **loss**`) must not slip past the multi-word
+  // rules either: strip emphasis/code markup and collapse all whitespace in BOTH variants (r4962125810).
+  const prose = (t: string): string => t.replace(/[*`~]+|<\/?[a-z]+>/gi, "").replace(/\s+/g, " ");
+  const plain = prose(joined);
+  const split = prose(joined.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_.$/:-]+/g, " "));
+  for (const r of ABSTAIN_RULES) if (r.re.test(plain) || r.re.test(split)) return r.category;
   return null;
 }
 

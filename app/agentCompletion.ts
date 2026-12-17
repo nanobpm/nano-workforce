@@ -683,6 +683,29 @@ export async function isEscalationTaskCompleted(engine: EngineClient, userTaskKe
   return tasks.some((t) => t.userTaskKey === userTaskKey);
 }
 
+/** Positive proof that the engine CANCELED a user task (its run was torn down). Paired with
+ *  `isEscalationTaskCompleted`: a task reported in NEITHER terminal state is INCONCLUSIVE (task reads
+ *  are eventually consistent), never "canceled". Read failures propagate. */
+export async function isEscalationTaskCanceled(engine: EngineClient, userTaskKey: string, processInstanceKey?: string | null): Promise<boolean> {
+  const pik = processInstanceKey?.trim();
+  const tasks = await engine.searchUserTasks({ ...(pik ? { processInstanceKey: pik } : {}), state: "CANCELED" });
+  return tasks.some((t) => t.userTaskKey === userTaskKey);
+}
+
+/** Re-drive the engine completion for an EXISTING ledger row, keeping the row (never deleting it on an
+ *  inconclusive read). The engine command is authoritative: it succeeds (the task really was open) or
+ *  throws (e.g. it already completed — the caller's job retries and recovers from the row). */
+export async function recompleteFromLedger(engine: EngineClient, row: TaskCompletion): Promise<void> {
+  let vars: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(row.variables_json);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) vars = { ...parsed };
+  } catch {
+    throw new Error(`ledger row ${row.id} has malformed variables_json — cannot re-drive its completion`);
+  }
+  await engine.completeUserTask(row.user_task_key, { ...vars, completedUserTaskKey: row.user_task_key, completedCompletionId: row.id });
+}
+
 async function resolveEscalationTask(
   data: DataLayer,
   engine: EngineClient,
