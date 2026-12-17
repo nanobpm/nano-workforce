@@ -1,3 +1,9 @@
+## [0.272.1](https://github.com/nanobpm/nano-workforce/compare/v0.272.0...v0.272.1) (2026-12-17)
+
+### Bug Fixes
+
+* **converge:** report an adopted loop as 200 with the live key and a structured reconcile report ([#1311](https://github.com/nanobpm/nano-workforce/issues/1311)) ([cbe54f5](https://github.com/nanobpm/nano-workforce/commit/cbe54f598d2ba91618d93c3f259e54e6ed07fc9b)), closes [#1125](https://github.com/nanobpm/nano-workforce/issues/1125) [#1140](https://github.com/nanobpm/nano-workforce/issues/1140)
+
 ## [0.272.0](https://github.com/nanobpm/nano-workforce/compare/v0.271.1...v0.272.0) (2026-12-17)
 
 ### Features
