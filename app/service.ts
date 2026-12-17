@@ -108,7 +108,7 @@ import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatu
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
-import { MERGE_GROUP_ROUTED_OUTCOME, mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, skewFixBrief } from "./mergeGroupSkew.ts";
+import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
  * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
@@ -4016,21 +4016,26 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // (merge base + fix), which escalates with the same evidence once fix rounds are exhausted.
       if (verdict === "ready") {
         const auditRows = await data.table("merges", "id").find({ pr_key: prKey });
-        const route = pendingSkewRoute(auditRows, st.headRefOid);
-        if (route !== null) {
-          const base = (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? "main";
-          await data.table("merges", "id").insert({ pr_key: prKey, outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `[head ${st.headRefOid}] ${route.decision}: ${route.checks.join(", ")}`, at: now() });
-          await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
+        const brief = pendingSkewRoute(auditRows, st.headRefOid) === null
+          ? null
+          : skewRouteOverride(auditRows, st.headRefOid, (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? "main");
+        if (brief !== null) {
+          const { route } = brief;
+          const handedOff = await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
             name: "merge-ready",
             correlationKey: prKey,
             variables: {
               mergeState: "blocked",
-              failingChecks: Math.max(1, route.checks.length),
-              failingChecksList: skewFixBrief(route, base),
+              failingChecks: brief.failingChecks,
+              failingChecksList: brief.failingChecksList,
               reviewThreads: st.unresolvedThreads,
               pendingChecks: st.pendingCheckNames.length,
             },
           });
+          // Consume the decision only after a CONFIRMED handoff: a failed publish (status restored)
+          // or a lost CAS leaves it pending, so the next pass retries the fix route, not a re-enqueue.
+          if (!handedOff) continue;
+          await data.table("merges", "id").insert({ pr_key: prKey, ...routedRow(st.headRefOid, route), at: now() });
           console.log(`[poller] merge group ${route.decision} (${route.checks.join(", ")}) -> fix round -> ${prKey}`);
           continue;
         }

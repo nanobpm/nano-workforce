@@ -212,3 +212,29 @@ test("loadMergeProtocolChecked: a failed refresh returns the last good policy, n
   assertEquals(absent?.requiredChecks.length, 0);
   _clearMergeProtocolCache();
 });
+
+test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix-ci, never `ready` (#1391 review)", async () => {
+  const rec = (id: number, decision: string) => ({
+    id,
+    outcome: "merge-group-failed",
+    detail: JSON.stringify({ head: "abc", checks: ["check-migrations"], attribution: "culprit", decision, excerpt: "" }),
+  });
+  const rows: Record<string, unknown>[] = [rec(1, "transient"), rec(2, "skew")];
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ mergeStateStatus: "CLEAN" })),
+    readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: async () => rows, insert: async (r: Record<string, unknown>) => void rows.push({ id: rows.length + 1, ...r }) }) },
+  };
+  const out = (await handler(job, app)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "blocked");
+  assertEquals(String(out.failingChecksList).includes("check-migrations"), true);
+  // Consumed: a second probe on the same head is `ready` again (fresh budget after the fix round).
+  const again = (await handler(job, app)) as Record<string, unknown>;
+  assertEquals(again.mergeState, "ready");
+});

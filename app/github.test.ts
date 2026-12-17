@@ -2069,5 +2069,17 @@ test("fetchDraftHold (token): the read carries an abort signal and an aborted re
 
 test("logExcerpt keeps the error-bearing tail of a job log without timestamps (issue #1391)", () => {
   const log = "2026-12-17T08:56:01.1234567Z ##[group]Run x\n2026-12-17T08:56:02.1Z ok line\n2026-12-17T08:56:03.1Z error: duplicate migration prefix 175\n";
-  assertEquals(logExcerpt(log), "error: duplicate migration prefix 175");
+  assertEquals(logExcerpt(log, 25, 0), "error: duplicate migration prefix 175");
+});
+
+test("logExcerpt keeps the multiline check-migrations diagnostic incl. the colliding filenames (issue #1391)", () => {
+  const log = [
+    "2026-12-17T08:56:01.1Z > check:migrations",
+    "2026-12-17T08:56:02.1Z check-migrations: db/migrations failed its merge-safety checks:",
+    "2026-12-17T08:56:02.2Z   prefix 175 is used by 2 files: 175_a.sql, 175_b.sql — two migrations cannot share an apply-order slot.",
+    "2026-12-17T08:56:03.1Z ##[error]Process completed with exit code 1.",
+  ].join("\n");
+  const got = logExcerpt(log);
+  assertEquals(got.includes("175_a.sql, 175_b.sql"), true);
+  assertEquals(got.includes("> check:migrations"), false);
 });

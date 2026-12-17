@@ -4,6 +4,8 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
   attributeFailure,
+  routedRow,
+  skewRouteOverride,
   decideEviction,
   EVICTION_CYCLE_CAP,
   evictionRecord,
@@ -60,11 +62,11 @@ test("innocent batch-mates are neither counted nor routed; a routing marker rese
 
 test("attribution: the log naming our file is culprit; naming a batch-mate's, or another PR's group, is innocent", () => {
   const failures = [mig];
-  assertEquals(attributeFailure({ failures, prFiles: ["db/migrations/175_foo.sql"], otherPrFiles: [], groupOwnedByThisPr: false }), "culprit");
-  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]], groupOwnedByThisPr: true }), "innocent");
-  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [], groupOwnedByThisPr: false }), "innocent");
-  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [], groupOwnedByThisPr: true }), "unattributed");
-  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [], groupOwnedByThisPr: null }), "unattributed");
+  assertEquals(attributeFailure({ failures, prFiles: ["db/migrations/175_foo.sql"], otherPrFiles: [] }), "culprit");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]] }), "innocent");
+  // No positive evidence naming a batch-mate (e.g. inconclusive logs) is NEVER innocence (PR #1395 review).
+  assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [] }), "unattributed");
+  assertEquals(attributeFailure({ failures: [{ name: "ci", excerpt: "" }], prFiles: ["app/x.ts"], otherPrFiles: [["db/migrations/175_foo.sql"]] }), "unattributed");
 });
 
 test("pendingSkewRoute: routes a skew decision once per head, never after a head change", () => {
@@ -93,7 +95,7 @@ test("recordMergeGroupEviction: two deterministic evictions of a green head reco
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
     readRows: async () => rows,
-    fetchFailures: async () => ({ failures: [mig], groupOwnedByThisPr: true }),
+    fetchFailures: async () => ({ failures: [mig], group: `gh-readonly-queue/main/pr-1-g${rows.length}` }),
     prFiles: async () => ["db/migrations/175_foo.sql"],
     otherPrFiles: async () => [],
     insert: async (r: { outcome: string; method: string; detail: string }) => {
@@ -114,7 +116,7 @@ test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and 
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
     readRows: async () => rows,
-    fetchFailures: async () => ({ failures: [mig], groupOwnedByThisPr: true }),
+    fetchFailures: async () => ({ failures: [mig], group: `gh-readonly-queue/main/pr-1-g${rows.length}` }),
     prFiles: async () => ["app/other.ts"],
     otherPrFiles: async () => [["db/migrations/175_foo.sql"]],
     insert: async (r: { outcome: string; method: string; detail: string }) => {
@@ -124,4 +126,31 @@ test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and 
   const st = { headRefOid: HEAD, failingCheckNames: [] };
   for (let i = 0; i < 4; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "innocent");
   assertEquals(pendingSkewRoute(rows, HEAD), null);
+});
+
+test("recordMergeGroupEviction: a retried classification of the SAME merge group never double-counts (PR #1395 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-abc" }),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  for (let i = 0; i < 4; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "transient");
+  assertEquals(rows.length, 1);
+  assertEquals(pendingSkewRoute(rows, HEAD), null);
+});
+
+test("skewRouteOverride: the shared poller/timer gate surfaces a pending skew as blocked with the fix brief", () => {
+  const rows = [row(1, [mig], "transient"), row(2, [mig], "skew")];
+  const o = skewRouteOverride(rows, HEAD, "main");
+  if (o === null) throw new Error("expected a pending route");
+  assertEquals(o.failingChecks, 1);
+  assertEquals(o.failingChecksList.includes("check-migrations"), true);
+  assertEquals(skewRouteOverride([...rows, { id: 3, ...routedRow(HEAD, o.route) }], HEAD, "main"), null);
+  assertEquals(skewRouteOverride(rows, "other-head", "main"), null);
 });

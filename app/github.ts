@@ -3996,16 +3996,17 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   }
 }
 
-/** The failing checks of the newest failed `merge_group` run since `since` (issue #1391),
- * plus whether that merge group is THIS PR's own group (`gh-readonly-queue/<base>/pr-<N>-…`) — a
- * batch-mate's group failing tells us the PR may be an innocent bystander. `null` when no transport
- * is usable or no failed merge-group run was found. Log excerpts are best-effort (empty on error). */
+/** The failing checks of the newest failed merge group run since `since` that is THIS PR's own
+ * group (`gh-readonly-queue/<base>/pr-<N>-…`, issue #1391). A failure that cannot be associated with
+ * this PR's enqueue answers `null` (unknown) — never a repository-wide fallback: an unrelated group's
+ * logs must not attribute or count against this PR. `group` is the merge-group ref, the identifier
+ * the eviction ledger deduplicates on. Log excerpts are best-effort (empty on error). */
 export async function fetchMergeGroupFailures(
   repo: string,
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string }[]; groupOwnedByThisPr: boolean | null } | null> {
+): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { timeoutMs: 30_000 });
     if (!token) return null;
@@ -4025,7 +4026,8 @@ export async function fetchMergeGroupFailures(
   const recent = runs.filter((r) => !(Date.parse(r.created_at ?? "") < sinceMs));
   if (recent.length === 0) return null;
   const own = recent.filter((r) => /\/pr-(\d+)-/.exec(r.head_branch ?? "")?.[1] === String(prNumber));
-  const chosen = own.length > 0 ? own : recent;
+  if (own.length === 0) return null; // no failed group of OUR enqueue: unknown, not "someone else's"
+  const chosen = own;
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
   const failures: { name: string; excerpt: string }[] = [];
@@ -4046,15 +4048,22 @@ export async function fetchMergeGroupFailures(
       failures.push({ name: job.name, excerpt });
     }
   }
-  return { failures, groupOwnedByThisPr: own.length > 0 ? true : group === "" ? null : false };
+  return { failures, group };
 }
 
-/** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. */
-export function logExcerpt(log: string, max = 25): string {
+/** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
+ * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
+ * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
+export function logExcerpt(log: string, max = 25, context = 3): string {
   const lines = log
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
-  const hits = lines.filter((l) => /error|fail|duplicate|✖|not ok/i.test(l));
-  return (hits.length > 0 ? hits : lines).slice(-max).join("\n");
+  const keep = new Set<number>();
+  lines.forEach((l, i) => {
+    if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
+    for (let j = i; j <= Math.min(lines.length - 1, i + context); j++) keep.add(j);
+  });
+  const picked = keep.size > 0 ? lines.filter((_, i) => keep.has(i)) : lines;
+  return picked.slice(-max).join("\n");
 }

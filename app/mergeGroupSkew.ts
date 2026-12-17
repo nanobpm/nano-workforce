@@ -8,9 +8,8 @@
 // Each eviction is recorded in the canonical `merges` audit ledger as a
 // {@link MERGE_GROUP_FAILED_OUTCOME} row carrying the failing merge-group checks, the PR head and a
 // DECISION derived here (pure, no I/O):
-//   • `innocent`  — the failure is attributed to a batch-mate (its changed files are named in the
-//     log, or the failing group belongs to another PR and nothing names ours): re-enqueue, never
-//     counted, never escalated.
+//   • `innocent`  — the failure is attributed to a batch-mate (positive evidence only: its changed
+//     files are named in the log and ours are not): re-enqueue, never counted, never escalated.
 //   • `transient` — first failure on this head, or a different failure than last time: re-enqueue.
 //   • `skew`      — the same check failed on two consecutive counted evictions of an unchanged,
 //     green head: route to a fix round (merge main + fix) or, out of budget, escalate.
@@ -42,6 +41,8 @@ export interface EvictionRecord {
   attribution: Attribution;
   decision: EvictionDecision;
   excerpt: string;
+  /** The merge-group ref of the failed enqueue — the dedupe key across retried classifications. */
+  group?: string;
 }
 
 interface AuditRow {
@@ -62,6 +63,7 @@ export function parseEvictionRecord(detail: unknown): EvictionRecord | null {
     const attribution = o.get("attribution");
     const decision = o.get("decision");
     const excerpt = o.get("excerpt");
+    const group = o.get("group");
     if (typeof head !== "string" || !Array.isArray(checks)) return null;
     if (attribution !== "culprit" && attribution !== "innocent" && attribution !== "unattributed") return null;
     if (decision !== "innocent" && decision !== "transient" && decision !== "skew" && decision !== "cap") return null;
@@ -71,6 +73,7 @@ export function parseEvictionRecord(detail: unknown): EvictionRecord | null {
       attribution,
       decision,
       excerpt: typeof excerpt === "string" ? excerpt : "",
+      ...(typeof group === "string" && group !== "" ? { group } : {}),
     };
   } catch {
     return null;
@@ -95,19 +98,17 @@ export function namesAnyFile(excerpt: string, files: readonly string[]): boolean
 }
 
 /** Pure: who caused a merge-group failure, from the PR's own point of view.
- *  `culprit` when the logs name one of this PR's changed files; `innocent` when they name a
- *  batch-mate's files instead, or the failing group belongs to another PR and nothing names ours;
- *  else `unattributed` (counted against this PR). */
+ *  `culprit` when the logs name one of this PR's changed files; `innocent` only on POSITIVE evidence
+ *  (the logs name a batch-mate's files and not ours) — never inferred from the group's ref, which
+ *  does not rule out PRs ahead of the named one; else `unattributed` (counted against this PR). */
 export function attributeFailure(input: {
   failures: readonly MergeGroupFailure[];
   prFiles: readonly string[];
   otherPrFiles: readonly (readonly string[])[];
-  groupOwnedByThisPr: boolean | null;
 }): Attribution {
   const text = input.failures.map((f) => `${f.name}\n${f.excerpt}`).join("\n");
   if (namesAnyFile(text, input.prFiles)) return "culprit";
   if (input.otherPrFiles.some((files) => namesAnyFile(text, files))) return "innocent";
-  if (input.groupOwnedByThisPr === false) return "innocent";
   return "unattributed";
 }
 
@@ -147,8 +148,10 @@ export function evictionRecord(
   failures: readonly MergeGroupFailure[],
   attribution: Attribution,
   decision: EvictionDecision,
+  group?: string,
 ): EvictionRecord {
   return {
+    ...(group !== undefined && group !== "" ? { group } : {}),
     head,
     checks: failures.map((f) => f.name),
     attribution,
@@ -169,6 +172,35 @@ export function pendingSkewRoute(rows: readonly AuditRow[], head: string | null)
     return rec.decision === "skew" || rec.decision === "cap" ? rec : null;
   }
   return null;
+}
+
+/** Pure: has the eviction of merge group `group` already been recorded (a retried classification of
+ *  the same queue drop must not append a second counted eviction)? */
+export function evictionAlreadyRecorded(rows: readonly AuditRow[], group: string): EvictionRecord | null {
+  if (group === "") return null;
+  for (const r of rows) {
+    if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
+    const rec = parseEvictionRecord(r.detail);
+    if (rec?.group === group) return rec;
+  }
+  return null;
+}
+
+/** The ONE audit-aware override shared by the poller and the mergeable-wait timer probe: a CLEAN
+ *  head with a pending skew/cap decision is surfaced as `blocked` with the fix brief, never `ready`. */
+export function skewRouteOverride(
+  rows: readonly AuditRow[],
+  head: string | null,
+  base: string,
+): { route: EvictionRecord; failingChecks: number; failingChecksList: string } | null {
+  const route = pendingSkewRoute(rows, head);
+  if (route === null) return null;
+  return { route, failingChecks: Math.max(1, route.checks.length), failingChecksList: skewFixBrief(route, base) };
+}
+
+/** The routing-marker audit row that consumes a decision — insert only AFTER a confirmed handoff. */
+export function routedRow(head: string | null, route: EvictionRecord): { outcome: string; method: string; detail: string } {
+  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
 }
 
 /** The `failingChecksList` handed to the fix-ci agent (and quoted by the escalation question). */
@@ -207,7 +239,7 @@ export interface EvictionPorts {
   /** The PR's `merges` audit rows. */
   readRows(): Promise<AuditRow[]>;
   /** The failing merge-group checks since `since` (null: unreadable / none found). */
-  fetchFailures(since: string | null): Promise<{ failures: MergeGroupFailure[]; groupOwnedByThisPr: boolean | null } | null>;
+  fetchFailures(since: string | null): Promise<{ failures: MergeGroupFailure[]; group: string } | null>;
   /** This PR's changed files (null: unreadable). */
   prFiles(): Promise<string[] | null>;
   /** Changed files of the other in-flight PRs of the repo (possible batch-mates). */
@@ -227,17 +259,19 @@ export async function recordMergeGroupEviction(
   if (head === null || head === "") return null;
   const got = await ports.fetchFailures(since);
   if (got === null || got.failures.length === 0) return null;
+  const rows = await ports.readRows();
+  // Idempotent per enqueue: a retried pass over the same queue drop re-reports, never re-counts.
+  const seen = evictionAlreadyRecorded(rows, got.group);
+  if (seen !== null) return { decision: seen.decision, record: seen };
   const prFiles = (await ports.prFiles()) ?? [];
   const attribution = attributeFailure({
     failures: got.failures,
     prFiles,
     otherPrFiles: prFiles.length > 0 ? await ports.otherPrFiles() : [],
-    groupOwnedByThisPr: got.groupOwnedByThisPr,
   });
-  const rows = await ports.readRows();
   const headGreen = st.failingCheckNames.length === 0;
   const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution });
-  const record = evictionRecord(head, got.failures, attribution, decision);
+  const record = evictionRecord(head, got.failures, attribution, decision, got.group);
   await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
   return { decision, record };
 }

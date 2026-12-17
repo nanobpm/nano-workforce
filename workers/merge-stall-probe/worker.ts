@@ -20,6 +20,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
+import { routedRow, skewRouteOverride } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -204,6 +205,17 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // update stops holding and the next probe judges the (still-red) head afresh.
   // `updatePending` is surfaced so `gw-merge-stall` keeps re-polling inside the remedy's bounded hold
   // window even once `mergeStallMax` is spent (an ordinary `waiting` still respects the stall cap).
+  // Issue #1391 review: the SAME audit-aware skew gate the poller applies — a CLEAN head with a pending
+  // merge-group skew/cap decision must enter fix-ci, not `ready` → attempt-merge (re-enqueue).
+  let skewOverride: ReturnType<typeof skewRouteOverride> = null;
+  if (mergeState === "ready" && st.headRefOid) {
+    const rows = await Promise.resolve()
+      .then(() => app.data.table("merges", "id").find({ pr_key: job.variables.prKey }))
+      .catch(() => []);
+    skewOverride = skewRouteOverride(rows, st.headRefOid, "the base branch");
+    if (skewOverride !== null) mergeState = "blocked";
+  }
+
   let updatePending = false;
   if (mergeState === "blocked" && st.headRefOid && deps.isUpdatePending(repo, prNumber, st.headRefOid)) {
     updatePending = true;
@@ -220,13 +232,20 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     mergeStateStatus: st.mergeStateStatus,
   });
 
+  if (skewOverride !== null && mergeState === "blocked") {
+    // The job's completion IS the handoff to fix-ci: consume the decision now (best-effort).
+    await Promise.resolve()
+      .then(() => app.data.table("merges", "id").insert({ pr_key: job.variables.prKey, ...routedRow(st.headRefOid, skewOverride.route), at: new Date().toISOString() }))
+      .catch(() => undefined);
+  }
+
   return {
     mergeState,
     updatePending,
     // Carried for the CI-fix arm (mergeState "blocked" = a failed required check), mirroring the
     // poller's `merge-ready` payload so fix-ci knows which gates to green.
-    failingChecks: st.failingChecks,
-    failingChecksList: st.failingCheckNames.join("\n"),
+    failingChecks: skewOverride?.failingChecks ?? st.failingChecks,
+    failingChecksList: skewOverride?.failingChecksList ?? st.failingCheckNames.join("\n"),
     reviewThreads: st.unresolvedThreads,
     pendingChecks: st.pendingCheckNames.length,
     // An update-pending hold is the remedy's own bounded window, not a pending-CI wait.
