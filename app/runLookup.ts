@@ -11,6 +11,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type AssessorDecision, listAssessments } from "./closerLookAssessor.ts";
+import { humanizeMs } from "./agentSlaEscalation.ts";
 import { epicIsAcknowledgeable } from "./delivery.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRunsTracking } from "./deliveryGraphRun.ts";
 import { blockedOnOf } from "./effectiveSettings.ts";
@@ -19,6 +20,7 @@ import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { PLAN_TERMINAL_STATUSES, plansTracking, planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { PR_TERMINAL_STATUSES } from "./pullRequestReadModel.ts";
+import { isoDurationToMs } from "./reviewWait.ts";
 import { effectiveTerminalStatus, RUN_TERMINAL_STATUS, readRunCancellation } from "./runTerminal.ts";
 import {
   type ActiveDelivery,
@@ -44,6 +46,8 @@ export interface RunSettings {
   /** The feature's readiness gate (the desugared `blockedOn`/`readiness` probes), read best-effort
    *  from the run's root-scope `readinessProbes` variable; null when none/unreadable. */
   blockedOn: Array<string | { waitGate: string | null; label: string | null }> | null;
+  /** A gated feature's readiness bound (issue #1375): the seeded `probeTimeout`; null when ungated/unreadable. */
+  readinessTimeout: string | null;
   /** The PR loop's round budget (`maxRounds` root variable), best-effort; null when unset/unreadable. */
   maxRounds: number | null;
   autoResolveEscalations: boolean;
@@ -69,6 +73,8 @@ export interface RunView {
    *  lists the handles/targets its unmet gate waits on (display-redacted, as `settings.blockedOn`); an
    *  epic parked on its inter-epic wait gate lists the gate label. Null when the run is not parked. */
   waitingOn: string[] | null;
+  /** A one-line label for a readiness wait (issue #1375): `waiting on X · times out after 3d`; null when not parked on one. */
+  waitLabel: string | null;
   processInstanceKey: string | null;
   /** Every engine instance this run spans (its own, then its children's). */
   processInstanceKeys: string[];
@@ -118,6 +124,15 @@ async function readRootVar(engine: Engine | undefined, processKey: string | null
   } catch {
     return undefined;
   }
+}
+
+/** The ONE wait-label rule for a feature parked on its readiness gate (issue #1375): the unmet targets
+ *  plus the configured bound, e.g. `waiting on o/r#1 · times out after 3d`. Null when not parked. */
+export function readinessWaitLabel(waitingOn: readonly string[] | null, timeout: string | null): string | null {
+  if (!waitingOn || waitingOn.length === 0) return null;
+  const base = `waiting on ${waitingOn.join(", ")}`;
+  if (!timeout) return base;
+  return `${base} · times out after ${humanizeMs(isoDurationToMs(timeout, timeout))}`;
 }
 
 /** The feature preflight subprocess (feature.bpmn) a gated run parks in until every readiness probe is green. */
@@ -188,6 +203,7 @@ function emptySettings(): RunSettings {
     autoMerge: null,
     humanApproval: null,
     blockedOn: null,
+    readinessTimeout: null,
     maxRounds: null,
     autoResolveEscalations: false,
     hasCustomInstructions: false,
@@ -250,6 +266,7 @@ async function prViews(
           hasCustomInstructions: p.hasCustomInstructions,
         },
         waitingOn: null,
+        waitLabel: null,
         processInstanceKey: p.processKey,
         processInstanceKeys: p.processKey ? [p.processKey] : [],
         activeWorker: p.activeWorker,
@@ -385,6 +402,8 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     const blockedOn = blockedOnOf(probes);
     const unmet = blockedOn && blockedOn.length > 0 ? await unmetPreflightProbes(engine, feature.process_key, probes) : null;
     const waitingOn = unmet ? blockedOnOf(unmet) : null;
+    const rawTimeout = blockedOn && blockedOn.length > 0 ? await readRootVar(engine, feature.process_key, "probeTimeout") : undefined;
+    const readinessTimeout = typeof rawTimeout === "string" && rawTimeout.trim() !== "" ? rawTimeout : null;
     const { children, child, delegating, terminalBasis, rolledStatus, terminal } = await featureRollup(data, engine, feature);
     const topStatus = rolledStatus ?? status;
     // Stage derives from the SAME rolled-up basis as `terminal` (a lagging feature row must not read
@@ -412,11 +431,13 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
         humanApproval: feature.human_approval === 1,
         // Redacted display strings only (never the raw probe: a target can carry credentials).
         blockedOn,
+        readinessTimeout,
         maxRounds: child?.settings.maxRounds ?? null,
         autoResolveEscalations: feature.auto_resolve_escalations === 1,
         hasCustomInstructions: typeof feature.custom_instructions === "string" && feature.custom_instructions !== "",
       },
       waitingOn,
+      waitLabel: readinessWaitLabel(waitingOn, readinessTimeout),
       processInstanceKey: feature.process_key ?? null,
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
@@ -464,6 +485,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
         autoResolveEscalations: plan.auto_resolve_escalations === 1,
       },
       waitingOn: gated && gateLabel ? [gateLabel] : null,
+      waitLabel: null,
       processInstanceKey: plan.process_key ?? null,
       processInstanceKeys: plan.process_key ? [plan.process_key] : [],
       activeWorker: null,
@@ -496,6 +518,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       stage: d.phase ?? status,
       settings: { ...emptySettings(), autoResolveEscalations: d.autoResolveEscalations },
       waitingOn: null,
+      waitLabel: null,
       processInstanceKey: d.processKey,
       processInstanceKeys: d.processKey ? [d.processKey] : [],
       activeWorker: null,
