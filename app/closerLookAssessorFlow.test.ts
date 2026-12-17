@@ -161,6 +161,19 @@ test("security / cap escalation parks a human and runs no fix round", async () =
   assertEquals(completions(engine, "review-round"), 1);
 });
 
+test("a superseded run ends side-effect-free: no escalation write, no human park, no fix round", async () => {
+  const engine = await boot({
+    "pr.converge-gate": GATE_ASSESS,
+    "pr.apply-closer-look-assessment": { convergeBlocked: false, convergeBlockReason: "superseded", convergeAckOnly: false, operatorFeedbackBrief: "", assessorDecision: "superseded" },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasCompleted().hasNoIncident();
+  assertEquals(completions(engine, "persist-escalation-blockedcomments"), 0);
+  assertEquals(completions(engine, "persist-converged"), 0);
+  assertEquals(completions(engine, "check-converge"), 1);
+  assertEquals(completions(engine, "review-round"), 1);
+  assert(!(await openWaitAnswer(engine)), "a superseded run must not park a human");
+});
+
 test("an assessor with no result reaches the apply step with blank decision fields (no stale carry-over)", async () => {
   const seen: Record<string, unknown>[] = [];
   const engine = await boot(

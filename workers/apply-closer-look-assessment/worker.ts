@@ -69,9 +69,11 @@ export function makeHandler(github: () => AssessorGithub, ownsRun: OwnsRun = dbO
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     if (!(await ownsRun(app, v.prKey, pik))) {
       app.log.info("closer-look assessment skipped: superseded run", { prKey: v.prKey, processInstanceKey: pik });
-      // No durable write, no GitHub side effect. Route to a human block so the stale instance parks.
+      // No durable write, no GitHub side effect. `gw-assessor-outcome` routes `superseded` straight to
+      // a side-effect-free end event (never gw-ack-retry → persist-escalation, which is unfenced and
+      // would escalate the replacement run's PR row).
       return {
-        convergeBlocked: true,
+        convergeBlocked: false,
         convergeBlockReason: `Convergence blocked: this run no longer owns ${v.prKey} (superseded); the closer-look assessment was not applied.`,
         convergeAckOnly: false,
         operatorFeedbackBrief: "",

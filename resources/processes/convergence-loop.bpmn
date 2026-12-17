@@ -1087,7 +1087,11 @@
       <bpmn:incoming>f_toAssessorOutcome</bpmn:incoming>
       <bpmn:outgoing>f_assessorBlocked</bpmn:outgoing>
       <bpmn:outgoing>f_assessorAccepted</bpmn:outgoing>
+      <bpmn:outgoing>f_assessorSuperseded</bpmn:outgoing>
     </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="EndSuperseded" name="Superseded run — no side effects">
+      <bpmn:incoming>f_assessorSuperseded</bpmn:incoming>
+    </bpmn:endEvent>
     <bpmn:exclusiveGateway id="gw-ack-retry" name="auto-ack within budget?" default="f_ackEscalate">
       <bpmn:incoming>f_convergeBlocked</bpmn:incoming>
       <bpmn:incoming>f_assessorBlocked</bpmn:incoming>
@@ -1287,8 +1291,11 @@
     <bpmn:sequenceFlow id="f_assessorLive" name="open / default" sourceRef="gw-assessor-live" targetRef="assess-closer-look" />
     <bpmn:sequenceFlow id="f_toApplyAssessment" sourceRef="assess-closer-look" targetRef="apply-closer-look-assessment" />
     <bpmn:sequenceFlow id="f_toAssessorOutcome" sourceRef="apply-closer-look-assessment" targetRef="gw-assessor-outcome" />
+    <bpmn:sequenceFlow id="f_assessorSuperseded" name="superseded run" sourceRef="gw-assessor-outcome" targetRef="EndSuperseded">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=assessorDecision = "superseded"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_assessorBlocked" name="send back / escalate" sourceRef="gw-assessor-outcome" targetRef="gw-ack-retry">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=convergeBlocked = true</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=convergeBlocked = true and assessorDecision != "superseded"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_assessorAccepted" name="accepted — re-check" sourceRef="gw-assessor-outcome" targetRef="check-converge" />
     <bpmn:sequenceFlow id="f_convergeOk" name="addressed / default" sourceRef="gw-converge-gate" targetRef="liveness-scope" />
@@ -1634,7 +1641,13 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-assessor-outcome" bpmnElement="gw-assessor-outcome" isMarkerVisible="true">
         <dc:Bounds x="2741" y="1775" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2796" y="1779" width="75" height="42" />
+          <dc:Bounds x="2729" y="1870" width="75" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_EndSuperseded" bpmnElement="EndSuperseded">
+        <dc:Bounds x="2948" y="1782" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2923" y="1823" width="86" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-ack-retry" bpmnElement="gw-ack-retry" isMarkerVisible="true">
@@ -2203,6 +2216,13 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_toAssessorLive" bpmnElement="f_toAssessorLive">
         <di:waypoint x="2066" y="1800" />
         <di:waypoint x="2166" y="1800" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_assessorSuperseded" bpmnElement="f_assessorSuperseded">
+        <di:waypoint x="2791" y="1800" />
+        <di:waypoint x="2948" y="1800" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2833" y="1767" width="74" height="28" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toApproved" bpmnElement="f_toApproved">
         <di:waypoint x="3016" y="680" />

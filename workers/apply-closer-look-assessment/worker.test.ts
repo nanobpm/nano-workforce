@@ -19,7 +19,7 @@ test("a superseded run applies nothing: no GitHub write, no durable record", asy
   const out = await (handler as any)(job, app);
   assertEquals(seenPik, "42");
   assertEquals(ghCalls, 0);
-  assertEquals(out.convergeBlocked, true);
+  assertEquals(out.convergeBlocked, false);
   assertEquals(out.assessorDecision, "superseded");
 });
 
