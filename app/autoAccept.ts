@@ -615,6 +615,16 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
       // at `converged`, merged by the operator on GitHub) is reconciled against GitHub here.
       // (Only `converged` is probed: every other live status is advanced by the merge/review passes.)
       eligible: async (c) => c.row.pr_status === "merged" || (c.row.pr_status === "converged" && deps.isMerged !== undefined && (await deps.isMerged(c.row.pr_key))),
+      // The SAME cross-ledger dedup as the harvested-follow-up dispatch (app/followUps.ts): an issue
+      // another merged PR's run already started (harvested `followups` ledger, or another auto-accept
+      // row) is never started again — e.g. PR A unmerged, PR B dispatches the issue, then A merges.
+      skip: async (c) => autoAcceptAlreadyDispatched(data, c.issueRef, c.row.pr_key),
+      // Durably retire an already-handled candidate WITHOUT starting it: stamp it dispatched (it was —
+      // by the other run) and keep the reason visible, so no later pass reconsiders it.
+      skipped: (c, reason) =>
+        data
+          .source()
+          .db.run(`UPDATE auto_accept_decisions SET dispatched_at = ?, dispatch_error = ? ${where}`, [at, `not started: ${reason}`, c.row.pr_key, c.row.head_sha]),
       claim: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
       done: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatched_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
       // Never parked: retried with exponential backoff; the last error stays visible on the row.
@@ -628,6 +638,22 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
           ),
     },
   );
+}
+
+/** Cross-ledger dedup for an auto-accept follow-up: the reason it was already started from ANOTHER PR
+ *  (a harvested `followups` row that dispatched it, or another auto-accept row), else null. */
+export async function autoAcceptAlreadyDispatched(data: DataLayer, issueRef: string, prKey: string): Promise<string | null> {
+  const db = data.source().db;
+  const harvested = db.all<{ pr_key: string }>(
+    "SELECT pr_key FROM followups WHERE issue_ref = ? COLLATE NOCASE AND status = 'dispatched' AND pr_key <> ? LIMIT 1",
+    [issueRef, prKey],
+  )[0];
+  if (harvested) return `already dispatched from ${harvested.pr_key}`;
+  const ledger = db.all<{ pr_key: string }>(
+    "SELECT pr_key FROM auto_accept_decisions WHERE followup_issue = ? COLLATE NOCASE AND decision = 'accept' AND dispatched_at IS NOT NULL AND pr_key <> ? LIMIT 1",
+    [issueRef, prKey],
+  )[0];
+  return ledger ? `already dispatched from ${ledger.pr_key}` : null;
 }
 
 /** Pure-ish: did a follow-up feature run for `issueRef` get an engine instance at/after `sinceIso`?
