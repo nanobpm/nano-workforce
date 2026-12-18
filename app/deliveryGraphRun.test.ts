@@ -29,6 +29,7 @@ import {
   ReconcileConflictError,
   reconcileOriginalInstanceBeforeRelaunch,
   reconcileStaleLaunchClaim,
+  effectiveDeliveryRunStatus,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./service.ts";
@@ -47,7 +48,7 @@ async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   }
 }
 
-const claimRow = (status: "awaiting-approval" | "running") =>
+const claimRow = (status: "awaiting-approval" | "running" | "done" | "abandoned") =>
   buildDeliveryGraphRunRow({
     runKey: "rk",
     digest: "d",
@@ -625,8 +626,8 @@ test("parseHumanLabels: round-trips a stored map and tolerates null/blank/corrup
 
 // ── deriveDeliveryPhase ───────────────────────────────────────────────────────
 test("deriveDeliveryPhase: COMPLETED → done, TERMINATED → failed", () => {
-  assertEquals(deriveDeliveryPhase("COMPLETED", [], {}), { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null });
-  assertEquals(deriveDeliveryPhase("TERMINATED", [], {}), { status: "abandoned", phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null });
+  assertEquals(deriveDeliveryPhase("COMPLETED", [], {}), { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null, engine_mismatch: null });
+  assertEquals(deriveDeliveryPhase("TERMINATED", [], {}), { status: "abandoned", phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null, engine_mismatch: null });
 });
 
 test("deriveDeliveryPhase: ACTIVE with an open human task → parked on that node with its label", () => {
@@ -666,14 +667,15 @@ test("deliveryHuman: a parked bounded-timeout twin (`…__esc`) resolves the bas
 });
 
 test("deriveDeliveryPhase: ACTIVE with only a non-human open task (or none) → a bare Running", () => {
-  assertEquals(deriveDeliveryPhase("ACTIVE", [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null });
+  assertEquals(deriveDeliveryPhase("ACTIVE", [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null, engine_mismatch: null });
   assertEquals(deriveDeliveryPhase("ACTIVE", [{ elementId: "some-service-task" }], {}), {
     status: "running",
     phase: DELIVERY_PHASE.RUNNING,
     phase_node_id: null,
+    engine_mismatch: null,
   });
   // A null state (instance not found this pass) is treated as still-running, never a false terminal.
-  assertEquals(deriveDeliveryPhase(null, [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null });
+  assertEquals(deriveDeliveryPhase(null, [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null, engine_mismatch: null });
 });
 
 test("deriveDeliveryPhase: multiple open human tasks pick the lowest element id deterministically", () => {
@@ -742,7 +744,54 @@ test("#1494 pollDeliveryGraphPhase: an engine-COMPLETED instance whose gates are
     const row = await runs.get("rk");
     assertEquals(row?.status, "running");
     assertStringIncludes(row?.phase ?? "", DELIVERY_PHASE.ENGINE_STATE_MISMATCH);
+    assertEquals(row?.engine_mismatch, "COMPLETED: n3-probe");
   });
+});
+
+test("#1494 pollDeliveryGraphPhase: once the elements finish, the mismatch flag is cleared and the run settles", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9", engine_mismatch: "TERMINATED: n3-probe" });
+    const engine = {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "TERMINATED" }],
+      searchUserTasks: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "abandoned");
+    assertEquals(row?.engine_mismatch, null);
+  });
+});
+
+test("#1494 pollDeliveryGraphPhase: a row already stored `done`/`abandoned` with live elements is reopened running; an acknowledged one is left filed", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("done"), run_key: "rk-done", process_key: "PI-1" });
+    await runs.insert({ ...claimRow("abandoned"), run_key: "rk-ab", process_key: "PI-2" });
+    await runs.insert({ ...claimRow("done"), run_key: "rk-ack", process_key: "PI-3", acknowledged_at: new Date().toISOString() });
+    await runs.insert({ ...claimRow("done"), run_key: "rk-clean", process_key: "PI-4" });
+    const states: Record<string, string> = { "PI-1": "COMPLETED", "PI-2": "TERMINATED", "PI-3": "COMPLETED", "PI-4": "COMPLETED" };
+    const engine = {
+      searchElementInstances: async (f?: { processInstanceKey?: string }) =>
+        f?.processInstanceKey === "PI-4" ? [] : [{ elementInstanceKey: "e", processInstanceKey: f?.processInstanceKey, elementId: "gate", state: "ACTIVE" }],
+      searchProcessInstances: async (f?: { processInstanceKeys?: string[] }) => (f?.processInstanceKeys ?? []).map((k) => ({ processInstanceKey: k, state: states[k] })),
+      searchUserTasks: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    assertEquals((await runs.get("rk-done"))?.status, "running");
+    assertEquals((await runs.get("rk-done"))?.engine_mismatch, "COMPLETED: gate");
+    assertEquals((await runs.get("rk-ab"))?.status, "running");
+    assertEquals((await runs.get("rk-ab"))?.engine_mismatch, "TERMINATED: gate");
+    assertEquals((await runs.get("rk-ack"))?.status, "done");
+    assertEquals((await runs.get("rk-clean"))?.status, "done");
+  });
+});
+
+test("#1494 effectiveDeliveryRunStatus: a flagged running row reads running over a terminal derived_status; a stale flag on a terminal row does not", () => {
+  assertEquals(effectiveDeliveryRunStatus({ status: "running", derived_status: "abandoned", engine_mismatch: "TERMINATED: g" }), "running");
+  assertEquals(effectiveDeliveryRunStatus({ status: "running", derived_status: "abandoned", engine_mismatch: null }), "abandoned");
+  assertEquals(effectiveDeliveryRunStatus({ status: "failed", derived_status: "failed", engine_mismatch: "TERMINATED: g" }), "failed");
 });
 
 test("#1494 settleEndedRunningRun: does not settle a COMPLETED instance that still has ACTIVE elements", async () => {

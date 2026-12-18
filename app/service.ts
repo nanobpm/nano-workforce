@@ -48,7 +48,7 @@ import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
-import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
+import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, effectiveDeliveryRunStatus, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, reopenMisclassifiedTerminalRun, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
@@ -3008,7 +3008,7 @@ export async function activeDeliveries(data: DataLayer): Promise<ActiveDelivery[
   // idiom `TERMINAL_STATUSES: readonly string[]` gives the PR side) rather than a banned `as` cast.
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const active = (await deliveryGraphRunsTracking(data).all())
-    .filter((r) => !terminal.includes(r.derived_status))
+    .filter((r) => !terminal.includes(effectiveDeliveryRunStatus(r)))
     .sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
   return projectDeliveryRows(data, active);
 }
@@ -6323,7 +6323,7 @@ async function reconcileDeliveryIncidents(
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const all = await deliveryGraphRunsTracking(data).all();
   for (const run of all) {
-    if (!run.process_key || terminal.includes(run.derived_status)) {
+    if (!run.process_key || terminal.includes(effectiveDeliveryRunStatus(run))) {
       await clearIncidentMirror(run, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
       continue;
     }
@@ -8150,7 +8150,12 @@ export async function pollDeliveryGraphPhase(
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
       if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);
-      if (run.status !== projection.status || run.phase !== projection.phase || run.phase_node_id !== projection.phase_node_id) {
+      if (
+        run.status !== projection.status ||
+        run.phase !== projection.phase ||
+        run.phase_node_id !== projection.phase_node_id ||
+        (run.engine_mismatch ?? null) !== projection.engine_mismatch
+      ) {
         // CAS on the snapshot we projected from (issue #1111 review): a dispatch may have settled this row
         // and launched a REPLACEMENT instance between our `find()` and here. Matching only `run_key` would
         // write the OLD instance's COMPLETED projection over the live replacement (marking it `done` and
@@ -8158,12 +8163,28 @@ export async function pollDeliveryGraphPhase(
         await data
           .open()
           .exec(
-            `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
-            [projection.status, projection.phase, projection.phase_node_id, now(), run.run_key, processKey],
+            `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = ?, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
+            [projection.status, projection.phase, projection.phase_node_id, projection.engine_mismatch, now(), run.run_key, processKey],
           );
       }
     } catch (err) {
       console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
+    }
+  }
+  // Issue #1494: a run stored terminal (`done`/`abandoned`) while its instance still had ACTIVE elements
+  // — misclassified before the mismatch guard existed — is reopened to `running` so the pass above follows
+  // it from the next poll. Scoped to UNACKNOWLEDGED terminal rows (an operator-dismissed run is filed
+  // history), so the scan stays bounded by the Active grid rather than all of history.
+  for (const status of ["done", "abandoned"] as const) {
+    for (const run of await deliveryGraphRuns(data).find({ status })) {
+      if (run.acknowledged_at || !run.process_key) continue;
+      try {
+        if (await reopenMisclassifiedTerminalRun(data, engine, run)) {
+          console.error(`[poller] delivery graph ${run.run_key}: reopened a ${status} run whose instance ${run.process_key} still has ACTIVE elements`);
+        }
+      } catch (err) {
+        console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
+      }
     }
   }
 }
