@@ -24,29 +24,6 @@ CREATE INDEX IF NOT EXISTS ix_adversarial_passes_created ON adversarial_passes (
 -- Velocity panel read model: per-day hit rate of the stage, plus the mean rounds-to-merge of the PRs
 -- merged that day (the outcome the stage exists to shorten).
 CREATE VIEW IF NOT EXISTS "adversarial_hit_rate" AS
-WITH p AS (
-  SELECT
-    substr(created_at, 1, 10) AS day,
-    COUNT(*) AS passes,
-    SUM(CASE WHEN findings_blocking > 0 THEN 1 ELSE 0 END) AS blocking_passes,
-    SUM(findings_blocking) AS findings_blocking,
-    SUM(findings_minor) AS findings_minor,
-    CAST(AVG(duration_ms) / 1000 AS INTEGER) AS avg_duration_s
-  FROM adversarial_passes
-  GROUP BY substr(created_at, 1, 10)
-), m AS (
-  SELECT
-    substr(merged_at, 1, 10) AS day,
-    COUNT(*) AS merged,
-    ROUND(AVG(current_round), 1) AS avg_rounds_to_merge
-  FROM pull_requests
-  WHERE merged_at IS NOT NULL
-  GROUP BY substr(merged_at, 1, 10)
-), days AS (
-  -- Union of pass days and merge days: a merge-only day (no passes, e.g. the stage disabled) still
-  -- shows its merge count and rounds-to-merge.
-  SELECT day FROM p UNION SELECT day FROM m
-)
 SELECT
   d.day AS day,
   COALESCE(p.passes, 0) AS passes,
@@ -57,6 +34,30 @@ SELECT
   p.avg_duration_s AS avg_duration_s,
   COALESCE(m.merged, 0) AS merged,
   m.avg_rounds_to_merge AS avg_rounds_to_merge
-FROM days d
-LEFT JOIN p ON p.day = d.day
-LEFT JOIN m ON m.day = d.day;
+FROM (
+  -- Union of pass days and merge days: a merge-only day (no passes, e.g. the stage disabled) still
+  -- shows its merge count and rounds-to-merge.
+  SELECT substr(created_at, 1, 10) AS day FROM adversarial_passes
+  UNION
+  SELECT substr(merged_at, 1, 10) AS day FROM pull_requests WHERE merged_at IS NOT NULL
+) d
+LEFT JOIN (
+  SELECT
+    substr(created_at, 1, 10) AS day,
+    COUNT(*) AS passes,
+    SUM(CASE WHEN findings_blocking > 0 THEN 1 ELSE 0 END) AS blocking_passes,
+    SUM(findings_blocking) AS findings_blocking,
+    SUM(findings_minor) AS findings_minor,
+    CAST(AVG(duration_ms) / 1000 AS INTEGER) AS avg_duration_s
+  FROM adversarial_passes
+  GROUP BY substr(created_at, 1, 10)
+) p ON p.day = d.day
+LEFT JOIN (
+  SELECT
+    substr(merged_at, 1, 10) AS day,
+    COUNT(*) AS merged,
+    ROUND(AVG(current_round), 1) AS avg_rounds_to_merge
+  FROM pull_requests
+  WHERE merged_at IS NOT NULL
+  GROUP BY substr(merged_at, 1, 10)
+) m ON m.day = d.day;

@@ -14,6 +14,7 @@
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { minorFindingsNote, triageAdversarialFindings } from "../../app/adversarialTriage.ts";
 import { enqueueViaComment } from "../../app/github.ts";
+import { classifyGithubError } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -120,7 +121,7 @@ export function makeHandler(deps: { postNote: NotePoster; now?: () => Date }): A
         const ok = await deps.postNote(repo, prNumber, note);
         if (!ok) console.warn(`[adversarial-triage] ${v.prKey}: minor-findings note was not accepted`);
       } catch (e) {
-        console.warn(`[adversarial-triage] ${v.prKey}: minor-findings note failed: ${e instanceof Error ? e.message : String(e)}`);
+        console.warn(`[adversarial-triage] ${v.prKey}: minor-findings note failed (${classifyGithubError(e).cause}): ${e instanceof Error ? e.message : String(e)}`);
       }
     }
     return out;
