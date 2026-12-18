@@ -139,10 +139,11 @@ export function partsKey(parts) {
  */
 export function patchRows(tbody, prevTimes, before, nextTimes, after) {
   const prevHtml = new Map(prevTimes.map((t, i) => [t, before[i]]));
+  const wanted = new Set(nextTimes);
   const live = new Map();
   for (const tr of [...(tbody.children ?? [])]) {
     const t = tr.getAttribute?.("data-t");
-    if (t == null || live.has(t) || !nextTimes.includes(t)) tr.remove();
+    if (t == null || live.has(t) || !wanted.has(t)) tr.remove();
     else live.set(t, tr);
   }
   let anchor = null;
