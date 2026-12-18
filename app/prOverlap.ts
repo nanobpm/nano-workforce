@@ -458,6 +458,9 @@ export async function isOverlapEdgeMoot(
     readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
     /** Whether the leader may still sit in its external landing queue (default: the `merges` ledger). */
     queueOutstanding?: (prKey: string) => Promise<{ since?: string } | boolean | null>;
+    /** The caller's deadline (issue #1246 review): once aborted no further probe starts and the
+     * edge is kept (fail closed — never waived on a cancelled read). */
+    signal?: AbortSignal;
   } = {},
 ): Promise<boolean> {
   // Provenance, fail closed: only an edge that is EXCLUSIVELY automatic may be waived. An explicit
@@ -478,6 +481,7 @@ export async function isOverlapEdgeMoot(
   // cancel / escalation changes its row without withdrawing the queue entry. Keep the edge blocking
   // until GitHub reports it terminal (closed here; merged is handled by the caller's merged check)
   // or the withdrawal is confirmed (which clears the ledger entry).
+  if (io.signal?.aborted) return false;
   const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
   // A STOPPED leader (untracked, cancelled, or converged without merge intent) is never re-armed, so
   // once its queue entry is gone it can never land. An ACTIVELY managed leader evicted from its queue
@@ -488,12 +492,15 @@ export async function isOverlapEdgeMoot(
     leader.status === "abandoned" ||
     leader.derived_status === "abandoned" ||
     (leader.status === "converged" && !leader.merge_requested);
+  if (io.signal?.aborted) return false;
   const outstanding = await (io.queueOutstanding ?? ((k) => hasOutstandingQueueEntry(data, k)))(depKey);
+  if (io.signal?.aborted) return false;
   if (stopped && (leader?.status === "queued" || outstanding)) {
     const since = typeof outstanding === "object" && outstanding !== null ? outstanding.since : undefined;
     return (await queueEntryLiveness(parsed.repo, parsed.number, token, { ...io, since })) === "gone";
   }
   if (stopped) return true;
+  if (io.signal?.aborted) return false;
   const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
   return classifyPrLiveness(st) === "closed";
 }

@@ -3438,11 +3438,13 @@ async function maybeRerequestReview(data: DataLayer, pr: PullRequest, token: str
 /** Is a dependency PR merged? Prefer our own tracked row (cheap, authoritative once we've
  * merged it); otherwise ask GitHub whether that PR has merged (it may be an untracked PR, or
  * one merged out-of-band). A transport failure surfaces as "not merged yet" (caller retries). */
-async function isDepMerged(data: DataLayer, depKey: string, token: string): Promise<boolean> {
+async function isDepMerged(data: DataLayer, depKey: string, token: string, signal?: AbortSignal): Promise<boolean> {
   const tracked = await prs(data).get(depKey);
   if (tracked && tracked.status === "merged") return true;
   const parsed = parsePr(depKey);
   if (!parsed) return true; // unparseable dep can't be checked on GitHub → treat as cleared so it never wedges the PR
+  // Cancelled (issue #1246 review): start no further GitHub probe past the caller's deadline; fail closed.
+  if (signal?.aborted) return false;
   try {
     const st = await fetchPrState(parsed.repo, parsed.number, token);
     return st?.merged ?? false;
@@ -4280,9 +4282,12 @@ export async function queuedFollowerBarrier(
   data: DataLayer,
   prKey: string,
   token = "",
-  io: Parameters<typeof queueEntryLiveness>[3] = {},
+  io: Parameters<typeof queueEntryLiveness>[3] & { signal?: AbortSignal } = {},
 ): Promise<string | null> {
   for (const d of await deps(data).find({ depends_on_key: prKey })) {
+    // Cancelled (issue #1246 review): start no further probe past the caller's deadline. Fail
+    // closed — report this follower as still barring the landing.
+    if (io.signal?.aborted) return d.pr_key;
     const row = await prsTracking(data).get(d.pr_key);
     const status = row?.status;
     if (status === "merged") continue;
@@ -4317,12 +4322,16 @@ export async function firstPendingDependency(
   opts: { signal?: AbortSignal } = {},
 ): Promise<string | null> {
   const depRows = await deps(data).find({ pr_key: prKey });
+  const signal = opts.signal;
   for (const d of depRows) {
-    if (await isDepMerged(data, d.depends_on_key, token)) continue;
+    // Cancelled (issue #1246 review): the caller's deadline fired — start no further probe, fail closed.
+    if (signal?.aborted) return d.depends_on_key;
+    if (await isDepMerged(data, d.depends_on_key, token, signal)) continue;
     // An automatically derived overlap leader closed without merging can never land (#1134).
     if (
       !isEnrolling(d.depends_on_key) &&
       (await isOverlapEdgeMoot(data, d, token, {
+        signal,
         fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
         queueOutstanding: (k) => hasOutstandingQueueEntry(data, k, nativeArmProbeFor(k, token)),
       }))
@@ -4349,7 +4358,8 @@ export async function firstPendingDependency(
   // declared A -> B reversed an automatic B -> A while A sat in the queue) must be withdrawn before
   // `prKey` may land — otherwise both are in flight and A can land first. Derived from live state, so
   // it lifts exactly when the queued pass confirms A's removal (A leaves `queued`).
-  return await queuedFollowerBarrier(data, prKey, token);
+  if (signal?.aborted) return prKey;
+  return await queuedFollowerBarrier(data, prKey, token, { signal });
 }
 
 /** Re-evaluate every AUTOMATIC overlap edge by readiness (issue #1397). Overlap ordering is SOFT:

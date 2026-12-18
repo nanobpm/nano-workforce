@@ -47,3 +47,34 @@ test("#1246 firstPendingDependency: an uncancelled check still retires a moot ov
   assertEquals(pending, null);
   assertEquals(edges(db), 0);
 });
+
+test("#1246 review: once cancelled, the readers behind firstPendingDependency start no further probe", async () => {
+  const { isOverlapEdgeMoot } = await import("./prOverlap.ts");
+  const { queuedFollowerBarrier } = await import("./service.ts");
+  const { data, db } = await seedMootEdge();
+  const ctl = new AbortController();
+  ctl.abort();
+  let probes = 0;
+  const probe = async () => {
+    probes++;
+    return null;
+  };
+  const moot = await isOverlapEdgeMoot(data, { pr_key: "o/r#2", depends_on_key: "o/r#1", source: "overlap" }, "", {
+    signal: ctl.signal,
+    fetchLeader: async () => {
+      probes++;
+      return null;
+    },
+    queueOutstanding: async () => {
+      probes++;
+      return null;
+    },
+    fetchState: probe,
+  });
+  assertEquals(moot, false, "a cancelled moot check keeps the edge (fail closed)");
+  // queuedFollowerBarrier over the same edge (o/r#2 depends on o/r#1): aborted → reports the follower, no probe.
+  const barrier = await queuedFollowerBarrier(data, "o/r#1", "", { signal: ctl.signal, fetchState: probe });
+  assertEquals(barrier, "o/r#2", "a cancelled barrier fails closed");
+  assertEquals(probes, 0, "no reader probe starts after the signal aborted");
+  assertEquals(edges(db), 1);
+});
