@@ -215,3 +215,55 @@ test("maybeEnsureFreshHeadRun: a non-draft reopen never consults the draft hold"
   assertEquals(ret, true);
   assertEquals(read, false);
 });
+
+// Issue #1478: required checks ABSENT on the head of a NON-draft PR (a repo whose CI skips
+// `synchronize`, so review pushes onto an already-ready PR never ran CI). The poller must produce a
+// head run by toggling draft → ready, once per head, and fall back to close+reopen if it can't.
+const READY_OR_REOPEN = parseMergeProtocol({
+  freshHeadRun: "ready-or-reopen",
+  land: { method: "mergify-queue" },
+  requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }],
+});
+const absentOnReadyHead = (): PrState =>
+  draftState({ isDraft: false, mergeStateStatus: "BLOCKED", totalChecks: 2, presentCheckNames: ["CodeQL", "Mergify Merge Queue"] });
+
+test("maybeEnsureFreshHeadRun: required checks absent on a non-draft head → draft toggle, once per head", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ensure = async (_r: string, _n: number | string, act: string) => {
+    actions.push(act);
+    return true;
+  };
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), ensure, async () => false);
+  assertEquals(ret, true);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+  // Next pass, same head: checks still absent, but the nudge already fired → wait (no repeat).
+  const again = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), row(), ensure, async () => false);
+  assertEquals(again, false);
+  assertEquals(actions, ["toggle"]);
+});
+
+test("maybeEnsureFreshHeadRun: a refused draft toggle falls back to close+reopen", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return act === "reopen";
+  }, async () => false);
+  assertEquals(ret, true);
+  assertEquals(actions, ["toggle", "reopen"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a ready-only protocol does not fall back to reopen", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "waiting", draftState({ isDraft: false, totalChecks: 0 }), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return false;
+  }, async () => false);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, null);
+});

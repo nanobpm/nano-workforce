@@ -144,6 +144,7 @@ import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import {
   draftPromotionReady,
+  type FreshHeadRunAction,
   freshHeadRunAction,
   headRunPresenceCount,
   loadMergeProtocol,
@@ -4173,11 +4174,17 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
     return false;
   }
-  const ok = await ensure(repo, number, action).catch(() => false);
+  let ok = await ensure(repo, number, action).catch(() => false);
+  let applied: FreshHeadRunAction = action;
+  // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
+  if (!ok && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
+    applied = "reopen";
+    ok = await ensure(repo, number, "reopen").catch(() => false);
+  }
   if (ok && st.headRefOid) {
     await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
   }
-  console.log(`[poller] ${verdict} -> fresh head run (${action}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
+  console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;
 }
 
@@ -5685,12 +5692,18 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // approval) leaves no head-current Copilot review, and nothing in this stage asked for one.
         // Ask (or adopt an in-flight ask) once per head — review-only: no `merge-ready`, no status
         // flip, so every landing gate still runs on the next normal verdict.
-        const asked = await ensureHeadReviewRequested(data, prKey, repo, number, token);
-        if (asked !== "none" && asked !== "skipped") {
-          console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
-        }
+        // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
+        // request must never starve the head run that the required checks are waiting on.
         if (protocol) {
           await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token));
+        }
+        try {
+          const asked = await ensureHeadReviewRequested(data, prKey, repo, number, token);
+          if (asked !== "none" && asked !== "skipped") {
+            console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
+          }
+        } catch (err) {
+          console.warn(`[poller] head-current review ask failed -> ${prKey}: ${err}`);
         }
         continue; // GitHub still computing / checks pending
       }

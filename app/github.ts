@@ -23,7 +23,7 @@ export { isConfirmedMerged };
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
-import type { MergeProtocol } from "./mergeProtocol.ts";
+import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
@@ -3391,7 +3391,7 @@ export function isNotFoundMessage(msg: string): boolean {
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
+  action: FreshHeadRunAction,
 ): Promise<boolean> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
 }
@@ -3399,13 +3399,23 @@ export async function ensureFreshHeadRun(
 async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
+  action: FreshHeadRunAction,
 ): Promise<boolean> {
   if (!(await useGh())) return false;
   const n = String(number);
   try {
     if (action === "ready") {
       await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+    } else if (action === "toggle") {
+      // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
+      // so the caller can fall back. Once converted, the PR MUST come back ready (a dangling draft would
+      // read as a human hold), so the mark-ready is retried once before reporting failure.
+      await runGh(["pr", "ready", n, "--repo", repo, "--undo"], { site: "github.ensure-fresh-head-run" });
+      try {
+        await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      } catch {
+        await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      }
     } else {
       await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
       await runGh(["pr", "reopen", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
