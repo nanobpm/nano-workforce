@@ -282,3 +282,62 @@ async function isBare(dir: string, timeoutMs: number, signal?: AbortSignal): Pro
   const r = await git(["rev-parse", "--is-bare-repository"], dir, timeoutMs, undefined, signal);
   return r.code === 0 && r.stdout.trim() === "true";
 }
+
+/** Pure: the conflicted paths from `git merge-tree --write-tree --name-only --no-messages` stdout. The
+ * first line is the result tree OID; on a conflict (exit 1) every following non-blank line is one
+ * conflicted path (issue #1498). Deduplicated, order kept. */
+export function parseMergeTreeConflicts(stdout: string): string[] {
+  const lines = stdout.split("\n").slice(1);
+  const out: string[] = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line === "") break; // --no-messages: the informational section is suppressed; stop at any blank
+    if (!out.includes(line)) out.push(line);
+  }
+  return out;
+}
+
+const safeRef = (ref: string) => /^[\w./-]+$/.test(ref) && !ref.includes("..") && !ref.startsWith("-");
+
+/** The files PR `prNumber` of `repo` conflicts on against the tip of `baseRef` (issue #1498), from
+ * `git merge-tree`. `[]` when it merges cleanly; `null` when the check could not run (bad input, fetch
+ * refused, timeout) — the caller records the conflict without files rather than guessing. Uses its own
+ * bare cache so it never races the overlap check's repo-wide lock. */
+export async function conflictingFilesAgainstBase(
+  repo: string,
+  prNumber: number,
+  baseRef: string,
+  token: string,
+  timeoutMs = 60_000,
+): Promise<string[] | null> {
+  if (!safeRepo(repo) || !Number.isInteger(prNumber) || !safeRef(baseRef)) return null;
+  const deadlineAt = Date.now() + timeoutMs;
+  const left = () => Math.max(1, deadlineAt - Date.now());
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const dir = join(tmpdir(), "nwf-conflict-files", repo.replace("/", "__"));
+    await mkdir(dir, { recursive: true });
+    if (!(await isBare(dir, left(), ctl.signal))) {
+      if ((await git(["init", "--bare", "--quiet", dir], undefined, left(), undefined, ctl.signal)).code !== 0) return null;
+    }
+    const head = `refs/nwf/pr/${prNumber}`;
+    const base = `refs/nwf/base/${baseRef}`;
+    const fetched = await git(
+      ["fetch", "--quiet", "--no-tags", "--force", `https://github.com/${repo}.git`, `+refs/pull/${prNumber}/head:${head}`, `+refs/heads/${baseRef}:${base}`],
+      dir,
+      left(),
+      authEnv(token),
+      ctl.signal,
+    );
+    if (fetched.code !== 0) return null;
+    const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", base, head], dir, left(), undefined, ctl.signal);
+    const verdict = mergeTreeVerdict(res.code);
+    if (verdict === null) return null;
+    return verdict ? [] : parseMergeTreeConflicts(res.stdout);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}

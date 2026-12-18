@@ -47,6 +47,7 @@ import {
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -84,6 +85,7 @@ import {
   classifyMergeability,
   classifyPrLiveness,
   coalesceTitle,
+  createIssue,
   dequeuePr,
   enqueueViaComment,
   ensureFreshHeadRun,
@@ -132,6 +134,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -5686,6 +5689,21 @@ export async function reconcileStrandedDepsWaiters(
   return woken;
 }
 
+/** Record a merge-loop conflict episode and file split issues for hot files (issue #1498). Never throws. */
+export async function trackConflictHotspot(data: DataLayer, repo: string, number: number, headSha: string, token: string): Promise<void> {
+  try {
+    const meta = await fetchPrMeta(repo, number, token).catch(() => null);
+    const recorded = await recordConflictObservation(
+      data,
+      { repo, prNumber: number, headSha, baseRef: meta?.baseRef ?? null },
+      (r, n, base) => conflictingFilesAgainstBase(r, n, base, token),
+    );
+    if (recorded) await fileHotspotIssues(data, (r, title, body) => createIssue(r, title, body, token), { nowMs: Date.now() });
+  } catch (err) {
+    console.warn(`[hotspots] ${repo}#${number}: ${err}`);
+  }
+}
+
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
   const rest = engineRest
     ? {
@@ -5860,6 +5878,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
       const verdict = classifyMergeability(st, protocol ?? undefined);
+      if (verdict === "conflict" && st.headRefOid) {
+        // Issue #1498: record the conflict episode with its files (once per head) and file a split
+        // issue for any file that crossed the hot-spot threshold. Fire-and-forget — it never delays
+        // or changes the merge routing below.
+        void trackConflictHotspot(data, repo, Number(number), st.headRefOid, token);
+      }
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
         // remedies, in order: (1) PROMOTE-AFTER-VALIDATION — a draft that has already passed every

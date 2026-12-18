@@ -4462,6 +4462,24 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
 }
 
+/** Open an issue in `repo` (issue #1498: the conflict hot-spot split issue). Returns its number and
+ *  URL. Throws on failure or when no transport is usable — a write must never silently no-op. */
+export async function createIssue(
+  repo: string,
+  title: string,
+  body: string,
+  token: string,
+): Promise<{ number: number; url: string }> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body });
+  if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+  const rec = typeof res === "object" && res !== null ? new Map(Object.entries(res)) : new Map<string, unknown>();
+  const number = rec.get("number");
+  const url = rec.get("html_url");
+  if (typeof number !== "number" || typeof url !== "string") throw new Error("issue create returned no number/url");
+  return { number, url };
+}
+
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
  * the poller's terminal-but-open reconcile). `null` on ANY failure — the caller decides how to treat
  * an unknown state (the record-feature guard fails CLOSED to an operator escalation; the poller pass

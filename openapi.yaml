@@ -1469,6 +1469,25 @@ components:
         deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
         coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
         coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }
+    ConflictHotspot:
+      type: object
+      description: One file's merge-loop rebase conflicts over the window (issue 1498).
+      required: [repo, file, conflicts, prs, lastConflictAt, splitIssueUrl]
+      properties:
+        repo: { type: string }
+        file: { type: string }
+        conflicts: { type: integer, description: Conflict episodes on this file in the window. }
+        prs: { type: array, items: { type: integer }, description: The PRs the conflicts delayed. }
+        lastConflictAt: { type: string, description: Last conflict (ISO-8601). }
+        splitIssueUrl: { type: [string, "null"], description: The refactor issue filed for this file, if any. }
+    ConflictHotspots:
+      type: object
+      description: Files ranked by merge-loop rebase conflicts (issue 1498).
+      required: [windowDays, threshold, hotspots]
+      properties:
+        windowDays: { type: integer }
+        threshold: { type: integer, description: "Conflicts in the window that file a split issue (0 = filing off)." }
+        hotspots: { type: array, items: { $ref: "#/components/schemas/ConflictHotspot" } }
     CapacitySummary:
       type: object
       description: Worker capacity and queue depth for a range (issue 1262).
@@ -7007,6 +7026,50 @@ paths:
                           type: integer
                         bar:
                           type: string
+  /conflict-hotspots:
+    get:
+      operationId: getConflictHotspots
+      x-cli:
+        command: [hotspots]
+      summary: Merge-conflict hot-spot files (issue 1498) — files ranked by merge-loop rebase conflicts over the last 7 days, the PRs those conflicts delayed, and the split issue filed for the file once it crossed NANO_CONFLICT_HOTSPOT_THRESHOLD.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: repo
+          in: query
+          required: false
+          example: "owner/repo"
+          schema:
+            type: string
+          description: "Only this repository (owner/name)."
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+          description: "At most this many files (default 50)."
+      responses:
+        "200":
+          description: The ranked hot-spot list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConflictHotspots"
+        "400":
+          description: Bad repo or limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /github-usage:
     get:
       operationId: getGithubUsage
