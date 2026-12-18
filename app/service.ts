@@ -8872,6 +8872,15 @@ export async function readinessPreflightLabel(
   return await configured;
 }
 
+/** The full-value variable reader bound to a poll's raw-REST context, so a clipped variable is re-read
+ *  from the SAME engine (address + auth) the poll searched, not the process-wide defaults. */
+export function fullVariableReader(
+  engineRest?: EngineRest,
+  fetchImpl?: typeof fetch,
+): (variableKey: string) => Promise<string | undefined> {
+  return (k) => fetchFullVariableValue(k, { restAddress: engineRest?.restAddress, auth: engineRest?.auth, fetchImpl });
+}
+
 /** Options for the escalation-inbox reconcile ({@link reconcileEscalationInbox} / {@link pollUserTasks}). */
 export interface UserTaskReconcileOpts {
   /** PR conversation-comment reader for the human-assessment marker resume (issue #1037). Defaults
@@ -9192,7 +9201,7 @@ async function reconcileEscalationInboxPass(
           // prerequisites (not current blockers). Fail-open to the subject's label.
           let pfLabel: string | null = null;
           try {
-            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? fetchFullVariableValue, {
+            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? fullVariableReader(engineRest), {
               elementInstanceKey,
               waitStates: waitStatesByInstance,
               configuredLabels: configuredLabelsByInstance,

@@ -124,7 +124,8 @@ test("READINESS_ESCALATION_CHOICES: acknowledge is scoped to one prerequisite an
 
 test("readinessWaitLabel: github-check probes on one ref name their check, so siblings stay distinct", () => {
   const ck = (checkName: string) => ({ kind: "github-check", target: "o/r@main", match: { checkName } });
-  const label = readinessWaitLabel([ck("build"), ck("e2e (linux)")]) ?? "";
+  const label = readinessWaitLabel([ck("build"), ck("e2e (linux)"), ck("typecheck + test (Node)")]) ?? "";
+  assert.match(label, /check typecheck \+ test \(Node\)/);
   assert.match(label, /check build/);
   assert.match(label, /check e2e \(linux\)/);
   const unsafe = readinessWaitLabel([ck("https://user:tok@example.com/x")]) ?? "";
@@ -137,4 +138,12 @@ test("readinessEscalationQuestion: a plan readiness-gate keeps the projected sta
   assert.match(q, /^The readiness gate timed out/);
   assert.ok(q.includes(`(gate status: ${status})`));
   assert.doesNotMatch(q, /preflight|waiting: escalated/);
+});
+
+test("readinessWaitLabel: pr probes on one PR name the awaited condition, so siblings stay distinct", () => {
+  const pr = (prState: string) => ({ kind: "pr", target: "o/r#5", match: { prState } });
+  const label = readinessWaitLabel([pr("merged"), pr("checks-green")]) ?? "";
+  assert.match(label, /awaiting merged/);
+  assert.match(label, /awaiting checks-green/);
+  assert.doesNotMatch(readinessWaitLabel([pr("https://user:tok@example.com")]) ?? "", /tok|example/);
 });
