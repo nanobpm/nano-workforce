@@ -1,3 +1,9 @@
+## [0.280.0](https://github.com/nanobpm/nano-workforce/compare/v0.279.0...v0.280.0) (2026-12-18)
+
+### Features
+
+* **lock:** delivery-graph agent steps acquire the repo lock ([#1363](https://github.com/nanobpm/nano-workforce/issues/1363)) ([0823dfa](https://github.com/nanobpm/nano-workforce/commit/0823dfaaa19d56ebd8e1ef5abfd325bf3688294e)), closes [#1348](https://github.com/nanobpm/nano-workforce/issues/1348) [#1201](https://github.com/nanobpm/nano-workforce/issues/1201) [#1372](https://github.com/nanobpm/nano-workforce/issues/1372)
+
 ## [0.279.0](https://github.com/nanobpm/nano-workforce/compare/v0.278.1...v0.279.0) (2026-12-18)
 
 ### Features
