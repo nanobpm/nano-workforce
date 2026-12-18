@@ -895,6 +895,35 @@ async function reacquireUnderMutex(
  * an unbound row of a still-active run, and a key no graph run claims, are left alone.
  * Returns the number of rows released.
  */
+/** PR run statuses that never reach a BPMN `lock-release` again: their lock is reclaimable. */
+const TERMINAL_PR_STATUSES: readonly string[] = ["merged", "abandoned"];
+
+async function sweepTerminalPrRunLocks(
+  data: DataLayer,
+  engine: LockEngine | null,
+  rows: readonly { repo: string; run_key: string; process_key: string | null }[],
+): Promise<number> {
+  const prKeys = [...new Set(rows.filter((r) => parsePr(r.run_key) !== null).map((r) => r.run_key))];
+  if (prKeys.length === 0) return 0;
+  const terminal = new Set<string>();
+  for (let i = 0; i < prKeys.length; i += 500) {
+    const chunk = prKeys.slice(i, i + 500);
+    const found = await data
+      .open()
+      .query<{ pr_key: string }>(
+        `SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")}) AND "status" IN (${TERMINAL_PR_STATUSES.map(() => "?").join(",")})`,
+        [...chunk, ...TERMINAL_PR_STATUSES],
+      );
+    for (const r of found) terminal.add(r.pr_key);
+  }
+  let released = 0;
+  for (const row of rows) {
+    if (!terminal.has(row.run_key)) continue;
+    if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;
+  }
+  return released;
+}
+
 export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
@@ -902,12 +931,16 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
     [],
   );
   if (rows.length === 0) return 0;
+  // PR-run locks (issue #1364 review): an out-of-band terminal path (abandon, out-of-band merge) frees
+  // its lock only best-effort, so a failed release there would strand an exclusive waiter forever.
+  // Reclaim every lock whose PR run row is terminal here, in the ONE canonical stranded-lock sweep.
+  let released = await sweepTerminalPrRunLocks(data, engine, rows);
   const gv = trackingTargetFor("delivery_graph_runs");
   const active = new Set(activeStatusesFor("delivery_graph_runs"));
   // Fetch ONLY the owners the candidate locks name (terminal ones included), keyed for O(1) lookup —
   // never every historical run (completed runs are retained, so a full scan grows without bound).
   const ownerKeys = [...new Set(rows.map((r) => graphRunKeyOfLock(r.run_key)).filter((k): k is string => k !== null))];
-  if (ownerKeys.length === 0) return 0;
+  if (ownerKeys.length === 0) return released;
   const runs = new Map<string, { process_key: string | null; status: string }>();
   for (let i = 0; i < ownerKeys.length; i += 500) {
     const chunk = ownerKeys.slice(i, i + 500);
@@ -917,7 +950,6 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
     );
     for (const r of found) runs.set(r.run_key, r);
   }
-  let released = 0;
   for (const row of rows) {
     const ownerKey = graphRunKeyOfLock(row.run_key);
     const owner = ownerKey === null ? undefined : runs.get(ownerKey);

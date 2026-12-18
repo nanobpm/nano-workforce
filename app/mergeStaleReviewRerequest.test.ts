@@ -46,6 +46,8 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The repo-lock reads (issue #1316) find no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
@@ -56,7 +58,6 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
         if (cas) return cas;
         throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
       },
-      query: async () => [],
     }),
   } as any as DataLayer;
   return { data, stores };

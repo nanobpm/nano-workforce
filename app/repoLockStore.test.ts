@@ -418,3 +418,17 @@ test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnatio
   const row = raw.prepare(`SELECT state, mode, process_key FROM repo_locks WHERE run_key = ?`).get(restarted) as Record<string, string>;
   assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
 });
+
+test("lock sweep: a TERMINAL PR run's lock whose best-effort release failed is reclaimed; a live PR's is kept (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  pr(raw, "o/r#1", "merged");
+  pr(raw, "o/r#2", "abandoned");
+  pr(raw, "o/r#3", "waiting_review");
+  lockRow(raw, "o/r#1", "p1");
+  lockRow(raw, "o/r#2", "p2");
+  lockRow(raw, "o/r#3", "p3");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "o/r#1"), "released");
+  assertEquals(lockState(raw, "o/r#2"), "released");
+  assertEquals(lockState(raw, "o/r#3"), "held");
+});
