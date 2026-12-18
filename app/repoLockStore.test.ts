@@ -439,3 +439,13 @@ test("#1494 graph locks: a flagged engine-mismatch run (derived terminal, gates 
   assertEquals(lockState(raw, "g:n0:lock"), "held");
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n1:lock", mode: "shared", processKey: "p1" })).granted, true);
 });
+
+test("#1494 graph locks: an owner whose engine check was inconclusive this pass keeps its locks", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "abandoned", "p1");
+  lockRow(raw, "g:n0:lock", "p1");
+  assertEquals(await sweepStrandedGraphLocks(data, engine, new Set(["g"])), 0);
+  assertEquals(lockState(raw, "g:n0:lock"), "held");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+});

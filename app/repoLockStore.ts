@@ -490,9 +490,12 @@ export async function releaseRepoLocksConfirmed(
  *    an empty lock set (the fence and the cleanup do not share a mutex across repos).
  * A row bound to a process key other than its run's current one (a superseded instance) is released too;
  * an unbound row of a still-active run, and a key no graph run claims, are left alone.
+ * `retain` names graph runs whose owner check was INCONCLUSIVE this pass (an engine read failed before
+ * a mismatch could be flagged): their locks are kept until a successful check confirms they can go
+ * (issue #1494 review — fail closed, never release a lock whose gates may still be ACTIVE).
  * Returns the number of rows released.
  */
-export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
+export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null, retain: ReadonlySet<string> = new Set()): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
     `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
@@ -519,7 +522,7 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
   for (const row of rows) {
     const ownerKey = graphRunKeyOfLock(row.run_key);
     const owner = ownerKey === null ? undefined : runs.get(ownerKey);
-    if (!owner) continue;
+    if (!owner || (ownerKey !== null && retain.has(ownerKey))) continue;
     const live = active.has(owner.status) && (row.process_key === null || row.process_key === owner.process_key);
     if (live) continue;
     if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;
