@@ -25,7 +25,7 @@ Read, read-only, before you decide:
 2. The diff at the head: `gh pr diff <prNumber> -R <repo>`.
 3. The PR body: `gh pr view <prNumber> -R <repo> --json title,body`.
 4. The linked issue(s) the PR closes or references, with comments:
-   `gh issue view <n> -R <repo> --comments`.
+   `gh issue view <n> -R <repo> --json title,body,state,labels,comments`.
 
 Do **not** push, comment, file issues or change labels. The app applies your
 decision. You only return it.

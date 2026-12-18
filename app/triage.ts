@@ -29,7 +29,7 @@ import { githubFetch } from "./githubTransient.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_IO_TIMEOUT_MS, type IssueComment, listIssueComments } from "./issuePrLink.ts";
-import { isBotLogin } from "./operatorFeedback.ts";
+import { isBotLogin, issueReadCommand } from "./operatorFeedback.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { isoDuration } from "./reviewWait.ts";
 import { effectiveTerminalStatus, RUN_TERMINAL_STATUS, readRunCancellation } from "./runTerminal.ts";
@@ -203,7 +203,7 @@ export class TriageAlreadyRunningError extends Error {
 
 /** The brief appended to the triage agent's prompt (its job context). */
 export function triageBrief(triageKey: string, repo: string, issueNumber: number, issueUrl: string): string {
-  return `\n\n---\n\nIssue to triage: ${triageKey} (${issueUrl}). Repository: ${repo}. Read it with \`gh issue view ${issueNumber} -R ${repo} --comments\`.`;
+  return `\n\n---\n\nIssue to triage: ${triageKey} (${issueUrl}). Repository: ${repo}. Read it with \`${issueReadCommand(issueNumber, repo)}\`.`;
 }
 
 /** The brief appended to the video agent's prompt. */
@@ -214,7 +214,7 @@ export function videoAssetName(issueNumber: number, runStartedAt: string): strin
 }
 
 export function videoBrief(triageKey: string, repo: string, issueNumber: number, issueUrl: string, assetName: string = `issue-${issueNumber}-before.mp4`): string {
-  return `\n\n---\n\nIssue to reproduce on video: ${triageKey} (${issueUrl}). Repository: ${repo} (checked out in your workspace). Read it with \`gh issue view ${issueNumber} -R ${repo} --comments\`. Publish the MP4 as \`${assetName}\` (this run's own asset name — never reuse another run's) on the \`triage-videos\` prerelease of ${repo}.`;
+  return `\n\n---\n\nIssue to reproduce on video: ${triageKey} (${issueUrl}). Repository: ${repo} (checked out in your workspace). Read it with \`${issueReadCommand(issueNumber, repo)}\`. Publish the MP4 as \`${assetName}\` (this run's own asset name — never reuse another run's) on the \`triage-videos\` prerelease of ${repo}.`;
 }
 
 export interface StartTriageDeps {
