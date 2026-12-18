@@ -26,8 +26,9 @@ export {
 
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
-import { resolveTrackedInstance } from "./instanceTracking.ts";
+import { activeStatusesFor, resolveTrackedInstance } from "./instanceTracking.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
+import { plansTracking } from "./plan.ts";
 import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import {
@@ -38,6 +39,7 @@ import {
   lockFenceSeq,
   normaliseRepo,
   type ObservedLockRow,
+  planKeyOfLockRunKey,
   regrantRepoLocks,
   releaseObservedRepoLock,
   repoFencedSince,
@@ -169,6 +171,13 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, _engineRest?
       // The PR may be keyed by its PR key or by its loop's process key (a lock alias).
       const pr = (await prsTracking(data).get(runKey)) ?? (await prsTracking(data).findOne({ process_key: runKey }));
       if (pr) return prLockLiveness(pr, await prQueued(data, pr.pr_key));
+      // A plan-fanout lock is keyed `plan:<planKey>`: resolve it through the plans tracking view so a
+      // plan terminated outside the cancel door (derived terminal) releases its locks.
+      const planKey = planKeyOfLockRunKey(runKey);
+      if (planKey != null) {
+        const plan = await plansTracking(data).get(planKey);
+        if (plan) return activeStatusesFor("plans").includes(plan.derived_status) ? "live" : "ended";
+      }
       const inst = await resolveTrackedInstance(data, runKey);
       if (inst) return inst.active ? "live" : "ended";
       return "unknown";

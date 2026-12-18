@@ -241,11 +241,18 @@ async function regrant(
   return { grants, rows: await rowsFor(data, repo) };
 }
 
+/** Decode a `plan:<planKey>` lock run key to its plan key (null for any other run key). The ONE
+ *  decoder of {@link lockRunKeyOf}'s plan spelling — the reconciler resolves plan liveness through it. */
+export function planKeyOfLockRunKey(runKey: string): string | null {
+  return runKey.startsWith(PLAN_RUN_KEY_PREFIX) ? runKey.slice(PLAN_RUN_KEY_PREFIX.length) : null;
+}
+
 /** The tracked base table + key that own a lock run key: a `plan:<planKey>` run is fenced on its
  *  `plans` row, every other run key on its `feature_runs` row (see {@link lockRunKeyOf}). */
 function incarnationOwnerOf(runKey: string): { table: "plans" | "feature_runs"; keyColumn: string; key: string } {
-  return runKey.startsWith(PLAN_RUN_KEY_PREFIX)
-    ? { table: "plans", keyColumn: "plan_key", key: runKey.slice(PLAN_RUN_KEY_PREFIX.length) }
+  const planKey = planKeyOfLockRunKey(runKey);
+  return planKey != null
+    ? { table: "plans", keyColumn: "plan_key", key: planKey }
     : { table: "feature_runs", keyColumn: "feature_key", key: runKey };
 }
 
@@ -484,12 +491,25 @@ export function coalesceLockRows(rows: readonly Omit<LockRowShape, "repo" | "rev
  *  identity across a merge handoff, restart or reopen). Colliding live rows on one repo coalesce into
  *  the strongest hold ({@link coalesceLockRows}); the source rows are kept as `released` tombstones
  *  (never deleted), and admitted/released rows are never promoted into a live hold. */
-export async function rebindRepoLocks(data: DataLayer, fromKeys: string | readonly string[], toKey: string): Promise<void> {
-  await serialTx(data.open(), (q) => rebindRepoLocksIn(q, fromKeys, toKey));
+export async function rebindRepoLocks(
+  data: DataLayer,
+  fromKeys: string | readonly string[],
+  toKey: string,
+  successorProcessKey?: string | null,
+): Promise<void> {
+  await serialTx(data.open(), (q) => rebindRepoLocksIn(q, fromKeys, toKey, successorProcessKey));
 }
 
-/** {@link rebindRepoLocks} inside a caller's transaction (atomic with the write that replaces the key). */
-export async function rebindRepoLocksIn(q: LockTx, fromKeys: string | readonly string[], toKey: string): Promise<void> {
+/** {@link rebindRepoLocks} inside a caller's transaction (atomic with the write that replaces the key).
+ *  The lock's incarnation binding (`process_key`) moves WITH ownership: the rebound hold is bound to
+ *  `successorProcessKey` when given, else to the target row's own binding (or unbound) — NEVER to a
+ *  source's process key, so a late cancel of the replaced instance cannot release the successor's lock. */
+export async function rebindRepoLocksIn(
+  q: LockTx,
+  fromKeys: string | readonly string[],
+  toKey: string,
+  successorProcessKey?: string | null,
+): Promise<void> {
   const sources = [...new Set(typeof fromKeys === "string" ? [fromKeys] : fromKeys)].filter((k) => k && k !== toKey);
   if (!toKey || sources.length === 0) return;
   const keys = [toKey, ...sources];
@@ -497,11 +517,14 @@ export async function rebindRepoLocksIn(q: LockTx, fromKeys: string | readonly s
     `SELECT "repo","run_key","mode","state","requested_at","granted_at","process_key","rev" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`,
     keys,
   );
-  const byRepo = new Map<string, { spelling: string | null; live: LockRowShape[]; liveRows: { repo: string; runKey: string }[]; rev: number }>();
+  const byRepo = new Map<
+    string,
+    { spelling: string | null; live: LockRowShape[]; liveRows: { repo: string; runKey: string }[]; rev: number; ownBinding: string | null }
+  >();
   for (const r of rows) {
     const repo = String(r.repo);
     const runKey = String(r.run_key);
-    const g = byRepo.get(normaliseRepo(repo)) ?? { spelling: null, live: [], liveRows: [], rev: 0 };
+    const g = byRepo.get(normaliseRepo(repo)) ?? { spelling: null, live: [], liveRows: [], rev: 0, ownBinding: null };
     // Prefer the target run's existing spelling so its row is updated in place.
     if (runKey === toKey) g.spelling = repo;
     const row: LockRowShape = {
@@ -515,6 +538,7 @@ export async function rebindRepoLocksIn(q: LockTx, fromKeys: string | readonly s
     };
     g.rev = Math.max(g.rev, row.rev);
     if (isLive(row.state)) {
+      if (runKey === toKey && row.process_key != null) g.ownBinding = row.process_key;
       g.live.push(row);
       g.liveRows.push({ repo, runKey });
     }
@@ -534,7 +558,7 @@ export async function rebindRepoLocksIn(q: LockTx, fromKeys: string | readonly s
       `INSERT INTO "repo_locks"("repo","run_key","mode","state","requested_at","granted_at","process_key","rev") VALUES(?,?,?,?,?,?,?,?)
        ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = excluded."state", "requested_at" = excluded."requested_at",
          "granted_at" = excluded."granted_at", "process_key" = excluded."process_key", "rev" = excluded."rev"`,
-      [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, m.process_key, rev],
+      [repo, toKey, m.mode, m.state, m.requested_at, m.granted_at, successorProcessKey !== undefined ? successorProcessKey : g.ownBinding, rev],
     );
   }
 }

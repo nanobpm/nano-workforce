@@ -2119,7 +2119,7 @@ async function submitPrCritical(
           // back) together with the rebind.
           await serialTx(data.open(), async (q) => {
             await table.update(parsed.prKey, reopenRow);
-            if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey);
+            if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
           });
           reopened = true;
           if (priorKey) rebound = true;
@@ -2179,7 +2179,7 @@ async function submitPrCritical(
           // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
           if (rebound && prior?.process_key) {
             try {
-              await rebindRepoLocks(data, parsed.prKey, String(prior.process_key));
+              await rebindRepoLocks(data, parsed.prKey, String(prior.process_key), String(prior.process_key));
             } catch (rebindErr) {
               console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
             }
@@ -2327,7 +2327,7 @@ export async function startMerge(
     // caller marks the PR `converged`, so reconciliation would release its lock under it. Cancel it.
     try {
       const prior = (await prs(data).get(pr.prKey))?.process_key;
-      if (prior) await rebindRepoLocks(data, String(prior), pr.prKey);
+      if (prior) await rebindRepoLocks(data, String(prior), pr.prKey, String(processInstanceKey));
       await prs(data).update(pr.prKey, {
         process_key: String(processInstanceKey),
         // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved

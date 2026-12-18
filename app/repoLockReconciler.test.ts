@@ -10,7 +10,7 @@ import { baseStatusFieldFor, engineBackedBindings, trackingTargetFor } from "./i
 import { pullRequestTrackingReadModel } from "./prTrackingReadModel.ts";
 import { startFeature } from "./feature.ts";
 import { submitPr } from "./service.ts";
-import { coalesceLockRows, implicitHolders } from "./repoLockStore.ts";
+import { coalesceLockRows, implicitHolders, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 import {
   isLockFenced,
   isRepoLockFenced,
@@ -927,4 +927,47 @@ test("the reconciler never grants, counts or deletes admitted rows and released 
     { run_key: "o/r#2", state: "held" },
     { run_key: "o/r#3", state: "admitted" },
   ]);
+});
+
+test("a plan-fanout lock (plan:<planKey>) of a plan terminated outside the cancel door is released and unblocks the waiter", async () => {
+  const { data, db } = fresh();
+  const seedPlan = (key: string, status: string) =>
+    db
+      .prepare(`INSERT INTO plans(plan_key,repo,issue_number,issue_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`)
+      .run(key, "o/r", Number(key.split("#")[1]), "u", status, NOW, NOW);
+  seedPlan("o/r#50", "dispatched");
+  seedRun(db, "o/r#2", "running");
+  seedLock(db, "o/r", "plan:o/r#50", "exclusive", "held", "1");
+  seedLock(db, "o/r", "o/r#2", "exclusive", "queued", "2");
+  const { engine, published } = fakeEngine();
+  // An active plan keeps its hold.
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  // Terminated out of band: the tracking view now derives a terminal status.
+  db.prepare(`UPDATE plans SET status='abandoned' WHERE plan_key='o/r#50'`).run();
+  const r = await reconcileRepoLocks(repoLockDeps(data, engine));
+  assert.deepEqual(r.released, [{ repo: "o/r", runKey: "plan:o/r#50" }]);
+  assert.deepEqual(r.granted, [{ repo: "o/r", runKey: "o/r#2" }]);
+  assert.deepEqual(published, [{ name: LOCK_GRANTED_MESSAGE, correlationKey: "o/r#2" }]);
+});
+
+test("a rebind moves the lock's process_key binding to the successor: a late cancel of the old instance keeps the replacement's lock", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#77", "converging", "p1");
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at,granted_at,process_key) VALUES(?,?,?,?,?,?,?)`).run(
+    "o/r", "p1", "exclusive", "held", "1", "1", "p1",
+  );
+  // startMerge-style handoff: rebind onto the PR key, bound to the successor merge loop m1.
+  await rebindRepoLocks(data, "p1", "o/r#77", "m1");
+  db.prepare(`UPDATE pull_requests SET process_key='m1' WHERE pr_key='o/r#77'`).run();
+  const bound = db.prepare(`SELECT process_key FROM repo_locks WHERE run_key='o/r#77'`).get();
+  assert.equal(bound?.process_key, "m1");
+  // A cancellation already in flight for the OLD instance must not release the replacement's hold.
+  assert.equal(await releaseRepoLocksForProcess(data, null, "p1"), 0);
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
+  // Without a named successor, the source binding is never carried over.
+  db.prepare(`INSERT INTO repo_locks(repo,run_key,mode,state,requested_at,granted_at,process_key) VALUES(?,?,?,?,?,?,?)`).run(
+    "o/s", "q1", "shared", "held", "1", "1", "q1",
+  );
+  await rebindRepoLocks(data, "q1", "o/s#1");
+  assert.equal(db.prepare(`SELECT process_key FROM repo_locks WHERE run_key='o/s#1'`).get()?.process_key, null);
 });
