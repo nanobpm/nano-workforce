@@ -9,7 +9,7 @@
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
+import { ABANDONED_STATUS, abandonTokenFromUrl, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
 import {
   AGENT_SLA_JOB_TYPES,
@@ -4794,6 +4794,224 @@ export async function restoreDepsWaitAfterTimeout(data: DataLayer, prKey: string
   return restored;
 }
 
+/** Every OPEN (`CREATED`) `deps-cleared` subscription in the engine, as `{prKey, processKey}`.
+ * `null` when the transport is unhappy (unknown — retry next pass). Paginates by cursor. */
+export async function openDepsWaitSubscriptions(
+  base: string,
+  headers: EngineHeaderSource,
+): Promise<{ prKey: string; processKey: string }[] | null> {
+  const out: { prKey: string; processKey: string }[] = [];
+  let after: string | undefined;
+  for (let pageNo = 0; pageNo < 100; pageNo++) {
+    try {
+      const res = await fetch(`${base}/message-subscriptions/search`, {
+        method: "POST",
+        headers: await resolveEngineHeaders(headers),
+        body: JSON.stringify({
+          filter: { messageName: "deps-cleared", messageSubscriptionState: "CREATED" },
+          page: after ? { limit: 100, after } : { limit: 100 },
+        }),
+      });
+      if (!res.ok) return null;
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const body = (await res.json()) as { items?: MessageSubscriptionSearchItem[]; page?: { endCursor?: string } };
+      const items = body.items ?? [];
+      for (const it of items) {
+        if (it.messageName !== "deps-cleared") continue;
+        if (typeof it.messageSubscriptionState !== "string" || it.messageSubscriptionState.toUpperCase() !== "CREATED") continue;
+        if (typeof it.correlationKey !== "string" || it.correlationKey === "") continue;
+        if (it.processInstanceKey == null || String(it.processInstanceKey) === "") continue;
+        out.push({ prKey: it.correlationKey, processKey: String(it.processInstanceKey) });
+      }
+      const next = body.page?.endCursor;
+      if (items.length < 100 || !next || next === after) return out;
+      after = next;
+    } catch (err) {
+      console.error(`[poller] deps-cleared subscription search: ${err}`);
+      return null;
+    }
+  }
+  return out;
+}
+
+/** Periodic engine-side reconcile for the dependency wait (issue #1489). For every merge loop parked
+ * at `wait-deps` (an open `deps-cleared` subscription) whose `pr_dependencies` rows are all satisfied
+ * or absent, publish `deps-cleared` — regardless of the read-model row's status, so a waiter that
+ * dropped out of the `waiting_deps` scan (a transient GitHub read failure, a missing/mis-staged row,
+ * an edge deleted by hand) is still woken on the next pass. Rows at `waiting_deps` are left to the
+ * canonical block-1 pass. Returns the woken prKeys. */
+/** Row statuses the engine-side deps reconcile may act on: merge-stage statuses only (fail closed). */
+const DEPS_RECONCILE_STATUSES: ReadonlySet<string> = new Set(["waiting_deps", "waiting_merge", "merging", "queued"]);
+
+/** The abandon token carried by a process instance's `abandonUrl` variable. `undefined` when the
+ * instance has no (parseable) `abandonUrl`; `null` when the engine read failed (caller defers). */
+async function instanceAbandonToken(
+  base: string,
+  headers: EngineHeaderSource,
+  processKey: string,
+): Promise<string | undefined | null> {
+  try {
+    const res = await fetch(`${base}/variables/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { processInstanceKey: processKey, name: "abandonUrl" }, page: { limit: 10 } }),
+    });
+    if (!res.ok) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const body = (await res.json()) as { items?: { name?: string; value?: unknown }[] };
+    for (const it of body.items ?? []) {
+      if (it.name !== "abandonUrl" || typeof it.value !== "string") continue;
+      let url: unknown = it.value;
+      try {
+        url = JSON.parse(it.value);
+      } catch {
+        // already a raw string
+      }
+      const t = typeof url === "string" ? abandonTokenFromUrl(url) : undefined;
+      if (t) return t;
+    }
+    return undefined;
+  } catch (err) {
+    console.error(`[poller] abandonUrl read for ${processKey}: ${err}`);
+    return null;
+  }
+}
+
+/** Whether the engine still runs `processKey`: `true` ACTIVE, `false` a known terminal state or
+ * absent, `null` unknown (transport failure / uninterpretable state — callers defer). */
+async function engineInstanceActive(base: string, headers: EngineHeaderSource, processKey: string): Promise<boolean | null> {
+  try {
+    const res = await fetch(`${base}/process-instances/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { processInstanceKey: processKey }, page: { limit: 10 } }),
+    });
+    if (!res.ok) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const body = (await res.json()) as { items?: { processInstanceKey?: string | number; state?: string }[] };
+    const match = (body.items ?? []).find((it) => it.processInstanceKey != null && String(it.processInstanceKey) === processKey);
+    if (!match) return false;
+    const state = String(match.state ?? "").trim().toUpperCase();
+    if (state === "ACTIVE") return true;
+    return ENGINE_TERMINAL_STATES.has(state) ? false : null;
+  } catch (err) {
+    console.error(`[poller] instance state ${processKey}: ${err}`);
+    return null;
+  }
+}
+
+/** Point a merge-stage row at the live `wait-deps` owner when its recorded owner is missing or
+ * verifiably retired. Owner- and status-fenced: a row whose owner is still ACTIVE (a live successor
+ * or any other live instance), or whose owner/status moved since it was read, is never rewritten.
+ * Returns whether the row is now owned by `liveKey` (callers skip the wake otherwise). */
+async function repairDepsWaiterOwner(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+  prKey: string,
+  status: string,
+  recorded: unknown,
+  liveKey: string,
+  retirePending: unknown = null,
+): Promise<boolean> {
+  const owner = recorded == null ? "" : String(recorded);
+  if (owner === liveKey) return true;
+  // Never re-adopt a predecessor that is pending retirement while the row names a different owner
+  // (PR #1492 review): its successor took over, and re-owning it would also make
+  // `process_key === retire_pending_key`, so later retirement retries would skip it.
+  if (retirePending != null && String(retirePending) === liveKey) return false;
+  if (owner !== "" && (await engineInstanceActive(base, headers, owner)) !== false) return false;
+  // Recover the live instance's abandon token too (PR #1492 review): a row rebuilt by `ensurePr`
+  // carries a freshly-minted token, which would 404 the live agents' abort checks. An unreadable
+  // variable defers the repair; an instance without `abandonUrl` keeps the row's token.
+  const recovered = await instanceAbandonToken(base, headers, liveKey);
+  if (recovered === null) return false;
+  const ts = now();
+  const res = await data
+    .open()
+    .exec(
+      // Also stamp the merge-stage marker if it is missing (PR #1492 review): `submitPrCritical`
+      // recognises a merge-stage owner by `converged_at`, so a NULL one would make an operator's
+      // `autoMerge=false` hold exhaust its retries against this live merge loop.
+      "UPDATE pull_requests SET process_key = ?, updated_at = ?, converged_at = COALESCE(converged_at, ?), abandon_token = COALESCE(?, abandon_token) WHERE pr_key = ? AND status = ? AND COALESCE(CAST(process_key AS TEXT), '') = ?",
+      [liveKey, ts, ts, recovered ?? null, prKey, status, owner],
+    );
+  if (res.changed === 0) return false;
+  console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
+  return true;
+}
+
+export async function reconcileStrandedDepsWaiters(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  base: string,
+  headers: EngineHeaderSource,
+  skip: ReadonlySet<string> = new Set(),
+): Promise<string[]> {
+  const subs = await openDepsWaitSubscriptions(base, headers);
+  if (subs === null) return [];
+  const woken: string[] = [];
+  for (const { prKey, processKey } of subs) {
+    try {
+      if (skip.has(prKey)) continue; // block 1 already decided it this pass
+      const row = await prs(data).get(prKey);
+      // Fail closed on ownership: only an absent row or a MERGE-stage status may belong to this
+      // waiter. A review-stage / handoff / terminal status (`converging` while finalize is still
+      // handing off, a successor's `waiting_review`, `escalated`, …) is never touched.
+      if (row && !DEPS_RECONCILE_STATUSES.has(row.status)) continue;
+      const parsed = row ? null : parsePr(prKey);
+      if (!row && parsed === null) continue; // unparseable correlation key: cannot restore a row
+      const done = await withDependencyLock(prKey, async () => {
+        if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
+        if (row) {
+          // Repair a missing or retired owner BEFORE the wake (PR #1492 review): `arm-merge` updates
+          // only the status, so a row left naming a null/terminated owner would make the next
+          // `waiting_merge` pass start a spurious convergence handoff (null) or skip the PR as
+          // cancelled (terminated). The live subscription's instance is the real owner.
+          if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey, row.retire_pending_key))) return false;
+          return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
+        }
+        // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
+        // so `arm-merge` (which only updates an existing row) moves it into the `waiting_merge` scan.
+        if (parsed === null || (await prs(data).get(prKey))) return false;
+        // Keep the abandon token the live instance's agents were handed (its `abandonUrl` var):
+        // a freshly-minted one would 404 their abort check, which reads as a cancellation. An
+        // unreadable variable defers the restore to a later pass; an instance with no `abandonUrl`
+        // at all (predates the variable) gets a fresh token, as `ensurePr` does.
+        const recovered = await instanceAbandonToken(base, headers, processKey);
+        if (recovered === null) return false;
+        const ts = now();
+        await prs(data).insert({
+          pr_key: prKey,
+          repo: parsed.repo,
+          number: parsed.number,
+          url: `https://github.com/${parsed.repo}/pull/${parsed.number}`,
+          status: "waiting_deps",
+          current_round: 0,
+          process_key: processKey,
+          // The waiter is a merge-stage owner: stamp the convergence marker `submitPrCritical`
+          // uses to recognise merge-stage adoption (PR #1492 review).
+          converged_at: ts,
+          abandon_token: recovered ?? mintAbandonToken(),
+          created_at: ts,
+          updated_at: ts,
+        });
+        return await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", message);
+      });
+      if (done) {
+        woken.push(prKey);
+        console.log(`[poller] deps reconcile: woke stranded waiter ${prKey} (row ${row?.status ?? "absent"})`);
+      }
+    } catch (err) {
+      console.error(`[poller] deps reconcile ${prKey}: ${err}`);
+    }
+  }
+  return woken;
+}
+
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
   const rest = engineRest
     ? {
@@ -4817,8 +5035,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   // One overlap cache for the whole pass (issue #1416): policy + projection read once, not per PR.
   const overlapPass = newOverlapPassCache();
   // 1) Dependencies merged?
+  const depsVisited = new Set<string>();
   for (const pr of await prs(data).find({ status: "waiting_deps" })) {
     const prKey = pr.pr_key;
+    // Marked visited only once block 1 has DECIDED (no throw): a waiter whose own GitHub read fails
+    // stays eligible for the engine-side reconcile below in this same pass (issue #1489 review).
+    depsVisited.add(prKey);
     try {
       // Out-of-band terminal FIRST: a PR merged/closed outside the loop while parked at `wait-deps`
       // must converge even if its declared deps never clear (the #368 wedge). `wait-deps` subscribes
@@ -4835,7 +5057,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         if (owner === "") return false;
         return (await messageSubscriptionOpen(rest.base, rest.headers, owner, "deps-cleared", prKey)) === true;
       };
-      if (!(await depsWaitOpen())) continue;
+      // A failed owner/subscription check (null or stale `process_key`, e.g. a row rebuilt by
+      // `ensurePr`) is NOT a decision: leave the row to the engine-derived reconcile below, which
+      // keys on the live subscription instead of the read model (PR #1492 review).
+      if (!(await depsWaitOpen())) {
+        depsVisited.delete(prKey);
+        continue;
+      }
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       // Readiness-first leaders + head-of-line cap (issue #1279): re-evaluate this PR's automatic
       // overlap edges now that it is ready, before the dependency check below reads them.
@@ -4847,7 +5075,10 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // strand the row at `merging`. The timeout's restoration holds this same lock, so it and this
       // publish are serialised — whichever runs second sees the other's effect.
       const cleared = await withDependencyLock(prKey, async () => {
-        if (!(await depsWaitOpen())) return false;
+        if (!(await depsWaitOpen())) {
+          depsVisited.delete(prKey);
+          return false;
+        }
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
@@ -4859,7 +5090,19 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (!cleared) continue;
       console.log(`[poller] deps cleared -> ${prKey}`);
     } catch (err) {
+      depsVisited.delete(prKey);
       console.error(`[poller] deps ${prKey}: ${err}`);
+    }
+  }
+
+  // 1b) Engine-side reconcile (issue #1489): wake every merge loop parked at `wait-deps` whose
+  // dependencies are all satisfied, even when its read-model row is not `waiting_deps` (so block 1
+  // never visits it). Derived from the ENGINE's open `deps-cleared` subscriptions, not the read model.
+  if (rest) {
+    try {
+      await reconcileStrandedDepsWaiters(data, engine, token, rest.base, rest.headers, depsVisited);
+    } catch (err) {
+      console.error(`[poller] deps reconcile: ${err}`);
     }
   }
 
@@ -6035,6 +6278,7 @@ const WAVE_MERGED_MESSAGE = "wave-merged";
  * awaited message; `correlationKey` is the plan key the catch event binds; `messageSubscriptionState`
  * is `CREATED` while the subscription is open (waiting) and `CORRELATED`/`DELETED` once consumed. */
 interface MessageSubscriptionSearchItem {
+  processInstanceKey?: string | number | null;
   messageName?: string;
   correlationKey?: string | null;
   messageSubscriptionState?: string;
