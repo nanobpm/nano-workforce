@@ -18,6 +18,7 @@ import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { githubFetch, githubHttpErrorFrom, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { withRateLimitCost } from "./githubUsage.ts";
+import { serialTx } from "./serialTx.ts";
 import { watchedRepos } from "./intermittentTests.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
@@ -296,7 +297,9 @@ export function withUnmanagedRowLock<T>(fn: () => Promise<T>): Promise<T> {
  *  to the repo's PREVIOUS rows — never a half-written or emptied list that would silently hide
  *  unmanaged PRs until the next scan — and no reader ever observes the transient empty set. */
 export async function replaceRepoRows(db: SqlSource, repo: string, rows: readonly UnmanagedPrRow[]): Promise<void> {
-  await db.tx(async (t) => {
+  // Through the process-wide serialTx queue (#1210): a raw `db.tx` here could nest a BEGIN inside
+  // another handler's open transaction on the shared connection.
+  await serialTx(db, async (t) => {
     await t.exec("DELETE FROM unmanaged_prs WHERE lower(repo) = lower(?)", [repo]);
     for (const row of rows) {
       await t.exec(`INSERT OR REPLACE INTO unmanaged_prs (${COLS.join(", ")}) VALUES (${COLS.map(() => "?").join(", ")})`, COLS.map((c) => row[c]));
