@@ -16,7 +16,7 @@
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
-import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
+import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { fetchIssueLabels } from "../app/github.ts";
 import { getRunAgentSla } from "../app/runAgentSla.ts";
 import { assertAdoptableHead, clampRounds, defaultAdoptHeadReader, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
@@ -135,7 +135,11 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
       adoptWarnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
     }
     if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
-    if (typeof body.maxRounds === "number") req.maxRounds = maxRounds;
+    if (typeof body.maxRounds === "number") {
+      req.maxRounds = maxRounds;
+      if (body.maxRounds !== maxRounds) req.maxRoundsRequested = body.maxRounds;
+    }
+    adoptWarnings.push(...maxRoundsClampWarnings(body.maxRounds, maxRounds));
     if (customInstructions != null) req.customInstructions = customInstructions;
     if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
     if (autoAccept.value !== undefined) req.autoAcceptAfterRounds = { from: autoAcceptBefore, to: autoAccept.value };
@@ -155,9 +159,7 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     };
   }
   const warnings: string[] = [];
-  if (typeof body.maxRounds === "number" && body.maxRounds !== maxRounds) {
-    warnings.push(`maxRounds ${body.maxRounds} was clamped to ${maxRounds}`);
-  }
+  warnings.push(...maxRoundsClampWarnings(body.maxRounds, maxRounds));
   if (hasAutoMerge && typeof body.convergeOnly === "boolean") {
     warnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
   }

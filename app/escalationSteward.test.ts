@@ -458,3 +458,24 @@ test("read model: projects the steward's process as `process_key` (cockpit link)
     assertEquals(rows[0].selected_option, "retry", "the selected option is projected for the grid");
   });
 });
+
+test("read model: projects `delivery_run_key` for a delivery subject (link to its run) and NULL for a PR subject (issue #895)", async () => {
+  await withData(async (data) => {
+    await claimEscalations(
+      data,
+      [
+        taskRow({ user_task_key: "UT-D", element_id: "delivery-human-task__x", kind_label: "Delivery", subject_type: "delivery", subject_key: "run-42", subject_url: null, form_key: "no-such-form-key" }),
+        taskRow({ user_task_key: "UT-P" }),
+      ],
+      "PI-STEWARD",
+    );
+    for (const key of ["UT-D", "UT-P"]) {
+      await recordResolution(data, key, { outcome: "abstained", submittedVariables: null, selectedOption: null, rationale: "left", evidence: null });
+    }
+    const rows = (await data.open().query(
+      `SELECT "user_task_key", "delivery_run_key", "subject_url" FROM "escalation_auto_resolutions__read_model" ORDER BY "user_task_key"`,
+    )) as unknown as { user_task_key: string; delivery_run_key: string | null; subject_url: string | null }[];
+    assertEquals(rows.map((r) => [r.user_task_key, r.delivery_run_key]), [["UT-D", "run-42"], ["UT-P", null]]);
+    assertEquals(rows[1].subject_url, "https://github.com/o/r/pull/1", "PR subjects keep linking via subject_url");
+  });
+});

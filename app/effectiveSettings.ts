@@ -34,6 +34,9 @@ export interface EffectiveSettings {
    * shows `<redacted>`, an `http` URL has its credentials stripped) — the raw target lives only in the
    * execution seed, never in this public echo. */
   blockedOn: string[] | null;
+  /** The readiness gate's timing (issue #1375): the seeded `probeTimeout` bound before the gate escalates
+   * and the `probePollEvery` re-probe cadence. `null` when the run is ungated. */
+  readiness: { timeout: string; pollEvery: string | null } | null;
   /** Steward auto-resolution opt-in. */
   autoResolveEscalations: boolean;
   /** Whether operator custom instructions were seeded, and their (trimmed) length — not the text. */
@@ -78,6 +81,14 @@ export function blockedOnOf(probes: unknown): string[] | null {
   return targets;
 }
 
+/** The ONE display rule for the readiness gate's timing (issue #1375), read off the seeded variables. */
+export function readinessOf(seeded: Readonly<Record<string, unknown>>): EffectiveSettings["readiness"] {
+  const timeout = seeded.probeTimeout;
+  if (typeof timeout !== "string" || timeout.trim() === "") return null;
+  const every = seeded.probePollEvery;
+  return { timeout, pollEvery: typeof every === "string" && every.trim() !== "" ? every : null };
+}
+
 /** Derive the effective settings from the variable map seeded on the instance. */
 export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>>): EffectiveSettings {
   const ci = seeded.customInstructions;
@@ -90,6 +101,7 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     convergeOnly: boolOrNull(seeded.convergeOnly),
     maxRounds: typeof maxRounds === "number" ? maxRounds : null,
     blockedOn: blockedOnOf(seeded.readinessProbes),
+    readiness: readinessOf(seeded),
     autoResolveEscalations: seeded.autoResolveEscalations === true,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
@@ -123,6 +135,9 @@ export interface AdoptionRequest {
   autoMerge?: boolean;
   autoResolveEscalations?: boolean;
   maxRounds?: number;
+  /** The raw `maxRounds` the caller sent, before clamping, when it differs from {@link maxRounds}
+   *  (issue #1426): a clamped budget is reported, never silently folded into "unchanged". */
+  maxRoundsRequested?: number;
   customInstructions?: string;
   dependsOn?: string[];
   /** The per-run auto-accept threshold the caller sent, with the live loop's value before it. */
@@ -189,6 +204,11 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
       field: "maxRounds",
       reason: `the live run's round budget could not be read: ${after.maxRoundsError ?? "unknown error"} — retry the request`,
     });
+  } else if (req.maxRounds !== undefined && req.maxRoundsRequested !== undefined && req.maxRoundsRequested !== req.maxRounds) {
+    out.ignored.push({
+      field: "maxRounds",
+      reason: `requested ${req.maxRoundsRequested} was clamped to ${req.maxRounds}; live run keeps its own round budget (${after.maxRounds})`,
+    });
   } else if (req.maxRounds !== undefined) {
     const origin =
       after.maxRoundsSource === "explicit"
@@ -220,9 +240,19 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
   }
   if (req.dependsOn !== undefined) {
     const prior = new Set(report.dependsOnBefore);
-    if (report.dependsOnAfter.some((k) => !prior.has(k))) {
+    const discarded = report.dependsOnDiscarded ?? [];
+    const added = report.dependsOnAfter.some((k) => !prior.has(k));
+    if (added) {
       out.applied.push({ field: "dependsOn", from: report.dependsOnBefore, to: report.dependsOnAfter });
-    } else out.unchanged.push("dependsOn");
+    }
+    // A discarded reference is reported as ignored WITH its reason, never folded into "unchanged"
+    // (issue #1328): the caller asked for it and it did not take effect.
+    if (discarded.length > 0) {
+      out.ignored.push({
+        field: "dependsOn",
+        reason: `discarded ${discarded.map((d) => `"${d.ref}" (${d.reason})`).join(", ")}`,
+      });
+    } else if (!added) out.unchanged.push("dependsOn");
   }
   return out;
 }
@@ -240,6 +270,7 @@ export function adoptedEffectiveSettings(
     maxRoundsSource: s.maxRoundsSource,
     ...(s.maxRoundsError !== undefined ? { maxRoundsError: s.maxRoundsError } : {}),
     blockedOn: null,
+    readiness: null,
     autoResolveEscalations: s.autoResolveEscalations,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
     baseBranch: null,
@@ -254,4 +285,10 @@ export function customInstructionsWarnings(requested: unknown): string[] {
   if (requested.trim() === "") return ["customInstructions was blank and was ignored"];
   if (requested.trim() !== requested) return ["customInstructions was trimmed of surrounding whitespace"];
   return [];
+}
+
+/** The warning for a requested round budget that was clamped (issue #1426) — one wording for the
+ *  fresh-start and adoption responses. */
+export function maxRoundsClampWarnings(requested: unknown, effective: number): string[] {
+  return typeof requested === "number" && requested !== effective ? [`maxRounds ${requested} was clamped to ${effective}`] : [];
 }

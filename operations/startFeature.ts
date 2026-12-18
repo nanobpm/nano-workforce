@@ -21,7 +21,7 @@ import {
 } from "../app/effectiveSettings.ts";
 import { startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
-import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
 import {
   admitPlan,
@@ -215,8 +215,13 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       readiness: "readiness" in body ? body.readiness : undefined,
       blockedOn,
       consumerPackage: "consumerPackage" in body ? body.consumerPackage : undefined,
+      probeTimeout: "probeTimeout" in body ? body.probeTimeout : undefined,
     });
   } catch (err) {
+    if (err instanceof InvalidProbeTimeoutError) {
+      app.log.warn("start-feature rejected: invalid probeTimeout", { message: err.message });
+      return { status: 400, body: { error: err.message, field: err.field } };
+    }
     const message = err instanceof Error ? err.message : "invalid readiness gate";
     app.log.warn("start-feature rejected: invalid readiness gate", { message });
     return { status: 400, body: { error: message } };

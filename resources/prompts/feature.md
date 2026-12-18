@@ -10,8 +10,9 @@ The job payload (stdin JSON) carries:
 - `variables.task` — your slice: `{ id, title, prompt }`. **`task.prompt` is your
   primary instruction.**
 - `variables.issue` — the parent issue reference, e.g. `owner/repo#123`, for
-  context (`gh issue view <n> -R <repo> --comments` — always pass `--comments`:
-  without it, the command shows only a comment COUNT, and operator comments carry scope).
+  context (`gh issue view <n> -R <repo> --json title,body,state,labels,comments` — this reads the
+  title, body AND every comment; a plain issue view shows only a comment COUNT, and
+  `--comments` without a TTY prints only the comments, dropping the body. Operator comments carry scope).
 - `variables.repo` — `owner/repo`.
 - `variables.answer` — **present only when you are resuming after an escalation**
   (see below): the human's answer to the question you asked. It is null/empty on a
@@ -117,6 +118,12 @@ against the wrong base will not be merged into the epic.
    for real PR→PR merge barriers — i.e. only when this PR genuinely cannot merge
    until another *PR* lands first, written as `Depends-on: owner/repo#123` (never
    pointing at an issue).
+   **The PR title MUST be a Conventional Commits header** — `type(scope?): subject`,
+   `type` one of `feat`, `fix`, `perf`, `build`, `chore`, `ci`, `docs`, `refactor`,
+   `revert`, `style`, `test`, subject starting lowercase (the grammar lives in
+   `app/prTitle.ts` of nano-workforce). The title becomes the squash commit subject
+   that drives releases. Put any slice/sequence number INSIDE the subject, never as a
+   type-less prefix: `feat: port models to defineFlow (S5)`, not `S5 · port models …`.
    **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (your own
    `git push` was refused by the sandbox — the supervisor pushes your branch only *after* the
    round), do **not** escalate and do not retry the push: complete with `status: "opened"` and

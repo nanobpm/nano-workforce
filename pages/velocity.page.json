@@ -118,7 +118,10 @@
     {
       "type": "text",
       "id": "title",
-      "props": { "text": "Velocity", "variant": "heading" }
+      "props": {
+        "text": "Velocity",
+        "variant": "heading"
+      }
     },
     {
       "type": "text",
@@ -133,14 +136,15 @@
       "id": "merges-per-day",
       "props": {
         "title": "PRs merged per day",
-        "embed": "./velocity/embed.html"
+        "embed": "./velocity/embed.html",
+        "height": "content"
       }
     },
     {
       "type": "text",
       "id": "capacity-subtitle",
       "props": {
-        "text": "Capacity \u2014 worker idle capacity and agent-job queue depth over time. Idle while queued is time when workers sat idle while this kind of work waited.",
+        "text": "Capacity — worker idle capacity and agent-job queue depth over time. Idle while queued is time when workers sat idle while this kind of work waited.",
         "variant": "sub"
       }
     },
@@ -149,7 +153,8 @@
       "id": "capacity",
       "props": {
         "title": "Worker capacity and queue depth",
-        "embed": "./velocity/capacity.html"
+        "embed": "./velocity/capacity.html",
+        "height": "content"
       }
     },
     {
@@ -165,7 +170,72 @@
       "id": "github-quota",
       "props": {
         "title": "GitHub quota spend",
-        "embed": "./velocity/github-quota.html"
+        "embed": "./velocity/github-quota.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
+      "id": "adversarial-subtitle",
+      "props": {
+        "text": "Adversarial review — per-day hit rate of the local adversarial-review stage (passes whose blocking findings re-dispatched the review round), its finding counts and mean pass duration, next to the mean rounds-to-merge of the PRs merged that day.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "adversarial-hit-rate",
+      "props": {
+        "title": "Adversarial review hit rate",
+        "rowKey": "day",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "adversarial_hit_rate",
+          "orderBy": {
+            "field": "day",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "day",
+            "header": "Day"
+          },
+          {
+            "field": "passes",
+            "header": "Passes"
+          },
+          {
+            "field": "blocking_passes",
+            "header": "Hits"
+          },
+          {
+            "field": "hit_rate_pct",
+            "header": "Hit rate %"
+          },
+          {
+            "field": "findings_blocking",
+            "header": "Blocking"
+          },
+          {
+            "field": "findings_minor",
+            "header": "Minor"
+          },
+          {
+            "field": "avg_duration_s",
+            "header": "Avg pass (s)"
+          },
+          {
+            "field": "merged",
+            "header": "Merged"
+          },
+          {
+            "field": "avg_rounds_to_merge",
+            "header": "Rounds to merge"
+          }
+        ]
       }
     }
   ]

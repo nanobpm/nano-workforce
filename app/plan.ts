@@ -391,13 +391,22 @@ export const admittedPlanDeps = (data: DataLayer) =>
   data.table<PlanDep>("admitted_plan_deps", "plan_key");
 
 /** The fields an admission caller supplies for one staged admitted epic; `created_at` is stamped
- * here (mirrors {@link PlanDepInput}). The escalation-steward opt-in (issue #889) is OPTIONAL on the
- * input even though it is required on the persisted {@link AdmittedEpic} row: `recordAdmittedEpic`
- * defaults an omitted value to `0` (opted out), so the typed API matches that default-off behavior
- * and a caller that does not care about the steward need not spell it out. */
+ * here (mirrors {@link PlanDepInput}).
+ *
+ * The escalation-steward opt-in (issue #889) is a BOOLEAN `autoResolveEscalations`, deliberately NOT
+ * the persisted 0|1 column (issue #895): the input type cannot carry the SQLite encoding at all, so a
+ * caller can never smuggle in a truthy-but-not-1 number (`2`, `NaN`, …) that a downstream reader
+ * might interpret differently. `recordAdmittedEpic` is the ONE fail-closed encoder: only the literal
+ * `true` opts in; omitted/`false` stages `0`. */
 export type AdmittedEpicInput = Omit<AdmittedEpic, "created_at" | "auto_resolve_escalations"> & {
-  auto_resolve_escalations?: number;
+  autoResolveEscalations?: boolean;
 };
+
+/** The ONE fail-closed encoder of the staged steward opt-in (issue #895): only the literal `true`
+ *  maps to `1`; anything else is `0` (opted out). */
+export function encodeAdmittedOptIn(autoResolveEscalations: boolean | undefined): 0 | 1 {
+  return autoResolveEscalations === true ? 1 : 0;
+}
 
 /** Stage one admitted epic (issue #292 slice S2). Idempotent on `plan_key`: a re-submitted set that
  * re-admits the same epic is a no-op returning the existing staged row, so the whole set door stays
@@ -413,22 +422,24 @@ export async function recordAdmittedEpic(
   epic: AdmittedEpicInput,
 ): Promise<AdmittedEpic> {
   const table = admittedEpics(data);
+  const { autoResolveEscalations, ...fields } = epic;
+  const optIn = encodeAdmittedOptIn(autoResolveEscalations);
   // The ONE canonical widening (issue #889 review): an opted-in caller observing a non-opted-in
   // staged row widens it 0→1 and returns the widened row; otherwise returns the row unchanged. Shared
   // by BOTH the read-existing path AND the concurrent-insert catch path, so the race below can never
   // skip the widening the single-threaded path applies.
   const widen = async (staged: AdmittedEpic): Promise<AdmittedEpic> => {
-    if (epic.auto_resolve_escalations === 1 && staged.auto_resolve_escalations !== 1) {
-      await table.update(epic.plan_key, { auto_resolve_escalations: 1 });
+    if (optIn === 1 && staged.auto_resolve_escalations !== 1) {
+      await table.update(fields.plan_key, { auto_resolve_escalations: 1 });
       return { ...staged, auto_resolve_escalations: 1 };
     }
     return staged;
   };
-  const existing = await table.get(epic.plan_key);
+  const existing = await table.get(fields.plan_key);
   if (existing) return widen(existing);
   // Default the opt-in to 0 (opted out) when a caller omits it, so the staged row always carries the
   // flag explicitly and the lowering never reads an undefined it would silently coerce.
-  const row: AdmittedEpic = { ...epic, auto_resolve_escalations: epic.auto_resolve_escalations ?? 0, created_at: now() };
+  const row: AdmittedEpic = { ...fields, auto_resolve_escalations: optIn, created_at: now() };
   try {
     await table.insert(row);
     return row;
@@ -438,7 +449,7 @@ export async function recordAdmittedEpic(
     // The winning row may be an opted-OUT insert that beat an opted-IN caller — apply the SAME
     // monotonic widening before returning it, or the raced opt-in is silently lost (issue #889
     // review): the caller opted in but the staged row stays 0.
-    const raced = await table.get(epic.plan_key);
+    const raced = await table.get(fields.plan_key);
     if (raced) return widen(raced);
     throw err;
   }

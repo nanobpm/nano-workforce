@@ -146,7 +146,7 @@ test("each capacity chart carries a distinctly named, lazily filled data-table d
   assertEquals(summaries.length, charts.length);
   assertEquals(new Set(summaries).size, summaries.length);
   assert(!html.includes("<table"), "collapsed disclosures carry no table rows");
-  const open = renderCapacity(seededSummary(), new Set(["queue-depth"]));
+  const open = renderCapacity(seededSummary(), { openTables: new Set(["queue-depth"]) });
   assert(open.includes('<details class="velocity-table" data-chart="queue-depth" open><summary>Data table: Queue depth</summary><table><caption>Queue depth</caption>'));
   assert(open.includes('<th scope="col">avg queued</th>'));
   assertEquals((open.match(/<table/g) ?? []).length, 1);
@@ -217,6 +217,45 @@ test("mountCapacity patches parts in place: an open table keeps its element, foc
     stop();
     mock.timers.reset();
   }
+});
+
+test("mountCapacity: a resize redraws the charts at the new width, keeping the open table; cleanup disconnects (#1340, #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const observers: Array<() => void> = [];
+  let disconnected = 0;
+  const prevRO = globalThis.ResizeObserver;
+  // biome-ignore lint/suspicious/noExplicitAny: minimal test double
+  (globalThis as any).ResizeObserver = class {
+    cb: () => void;
+    constructor(cb: () => void) { this.cb = cb; observers.push(() => this.cb()); }
+    observe() {}
+    disconnect() { disconnected++; }
+  };
+  const summary = seededSummary();
+  const { host, counter, toggle } = domHost();
+  let w = 900;
+  Object.defineProperty(host, "clientWidth", { get: () => w });
+  const stop = mountCapacity(host, { fetch: async () => ({ ok: true, json: async () => summary }), pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    assert(host.innerHTML.includes('viewBox="0 0 900 220"'));
+    const details = host.querySelector('details[data-chart="utilisation"]');
+    details?.setAttribute("open", "");
+    Object.assign(details ?? {}, { open: true });
+    toggle(details);
+    const table = host.querySelector('details[data-chart="utilisation"] table');
+    assert(table, "opening fills the table");
+    w = 1500;
+    for (const o of observers) o();
+    assert(host.innerHTML.includes('viewBox="0 0 1500 220"'), "charts redrawn at the new width");
+    assert(host.querySelector('details[data-chart="utilisation"] table') === table, "open table kept across a resize");
+    assertEquals(counter.writes, 1, "resize patches in place");
+  } finally {
+    stop();
+    globalThis.ResizeObserver = prevRO;
+    mock.timers.reset();
+  }
+  assertEquals(disconnected, 1, "cleanup disconnects the observer");
 });
 
 test("mountCapacity matches rows by timestamp on a window rollover: unchanged hours keep their nodes (issue #1327)", async () => {

@@ -6,7 +6,7 @@
 //
 // `renderCapacity` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM access
 // at load.
-import { esc, renderLineChartSvg } from "./chart.js";
+import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 30_000;
 // Anchored to this module's OWN url (served at `<appMount>/velocity/capacity.js`), so `../app/api/…`
@@ -177,7 +177,7 @@ export function capacityChartRows(s, id) {
  * The summary → its independently updatable parts: the head (filters, tiles, row count) and each
  * chart's SVG. `shape` changes only when the section's structure does (samples vs none). Pure.
  */
-export function capacityParts(s) {
+export function capacityParts(s, width) {
   const since = s.since ?? "24h";
   const filters = `<div class="capacity-filters">${select("range", since, RANGES, null)}${select("jobType", s.jobType ?? "", s.jobTypes ?? [], "all job types")}${select("host", s.host ?? "", s.hosts ?? [], "all hosts")}</div>`;
   const t = s.tiles ?? {};
@@ -200,7 +200,7 @@ export function capacityParts(s) {
     id,
     title,
     lines,
-    svg: renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra }),
+    svg: renderLineChartSvg(labels, lines, { label: title, width, height: 220, points: series.length <= 48, ...extra }),
   }));
   const head = `${filters}${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>`;
   return { shape: `charts:${charts.map((c) => c.id).join(",")}`, head, charts };
@@ -209,10 +209,12 @@ export function capacityParts(s) {
 /**
  * The summary → the capacity section HTML (filters, tiles, charts). Pure.
  * @param {any} s the getCapacitySummary body
- * @param {Set<string>} [openTables] chart ids whose data table is expanded (rendered with rows)
+ * @param {{ openTables?: Set<string>, width?: number }} [opts] `openTables`: chart ids whose data table
+ *   is expanded (rendered with rows); `width`: the chart width (the container's measured width, #1340)
  */
-export function renderCapacity(s, openTables = new Set()) {
-  const { head, charts } = capacityParts(s);
+export function renderCapacity(s, opts = {}) {
+  const openTables = opts.openTables ?? new Set();
+  const { head, charts } = capacityParts(s, opts.width);
   const times = (s.series ?? []).map((p) => p.t);
   const body = charts
     .map(({ id, title, lines, svg }) => {
@@ -240,6 +242,8 @@ export function mountCapacity(host, opts = {}) {
   let last;
   let seq = 0;
   let body = null;
+  // The chart width, re-measured on container resize so a wider page draws wider charts (#1340).
+  let width = chartWidthFor(host);
   // The body currently mounted with its parts, when the DOM can be patched in place.
   let shown = null;
   // Expanded data tables, by stable chart id: carried across every re-render (issue #1327).
@@ -311,7 +315,7 @@ export function mountCapacity(host, opts = {}) {
   }
   function draw() {
     if (disposed || !body) return;
-    const parts = capacityParts(body);
+    const parts = capacityParts(body, width);
     const next = { body, parts };
     if (shown && shown.parts.shape === parts.shape && typeof host.querySelector === "function" && patch(shown, next)) {
       shown = next;
@@ -320,7 +324,7 @@ export function mountCapacity(host, opts = {}) {
       last = undefined;
       return;
     }
-    render(`ok:${partsKey(parts)}`, () => renderCapacity(body, openTables));
+    render(`ok:${partsKey(parts)}`, () => renderCapacity(body, { openTables, width }));
     shown = next;
   }
   async function refresh() {
@@ -331,6 +335,7 @@ export function mountCapacity(host, opts = {}) {
       const json = await res.json();
       if (mine === seq) {
         body = json;
+        width = chartWidthFor(host);
         draw();
       }
     } catch (e) {
@@ -369,11 +374,17 @@ export function mountCapacity(host, opts = {}) {
     }
   };
   host.addEventListener?.("toggle", onToggle, true);
+  // A resize goes through draw(), like a poll: SVGs are patched in place, open tables and focus kept.
+  const unobserve = observeChartWidth(host, (w) => {
+    width = w;
+    draw();
+  });
   loop();
   return () => {
     disposed = true;
     clearTimeout(timer);
     host.removeEventListener?.("change", onChange);
     host.removeEventListener?.("toggle", onToggle, true);
+    unobserve();
   };
 }

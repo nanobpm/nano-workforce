@@ -2,7 +2,7 @@
 // echo always equals what the engine instance carries.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { customInstructionsWarnings, deriveEffectiveSettings, reconcileAdoption } from "./effectiveSettings.ts";
+import { customInstructionsWarnings, deriveEffectiveSettings, maxRoundsClampWarnings, reconcileAdoption } from "./effectiveSettings.ts";
 
 test("deriveEffectiveSettings: reads every setting from the seeded variables", () => {
   const eff = deriveEffectiveSettings({
@@ -11,6 +11,8 @@ test("deriveEffectiveSettings: reads every setting from the seeded variables", (
     convergeOnly: true,
     maxRounds: 4,
     readinessProbes: [{ kind: "capability", target: "owner/up#1" }],
+    probeTimeout: "P2D",
+    probePollEvery: "PT15S",
     autoResolveEscalations: true,
     customInstructions: "be terse",
     baseBranch: "epic/x",
@@ -25,6 +27,7 @@ test("deriveEffectiveSettings: reads every setting from the seeded variables", (
     convergeOnly: true,
     maxRounds: 4,
     blockedOn: ["owner/up#1"],
+    readiness: { timeout: "P2D", pollEvery: "PT15S" },
     autoResolveEscalations: true,
     customInstructions: { present: true, length: 8 },
     baseBranch: "epic/x",
@@ -40,6 +43,7 @@ test("deriveEffectiveSettings: an unseeded setting is null, never a guessed defa
     convergeOnly: null,
     maxRounds: null,
     blockedOn: null,
+    readiness: null,
     autoResolveEscalations: false,
     customInstructions: { present: false, length: 0 },
     baseBranch: null,
@@ -113,4 +117,46 @@ test("reconcileAdoption: an unreadable live budget is never unchanged — the re
   assertEquals(r.applied, []);
   assertEquals(r.ignored.map((i) => i.field), ["maxRounds"]);
   assertEquals(/could not be read: engine down/.test(r.ignored[0]?.reason ?? ""), true);
+});
+
+test("reconcileAdoption: discarded dependency references are ignored with a reason, not unchanged (issue #1328)", () => {
+  const snap = { autoMerge: true, autoResolveEscalations: false, maxRounds: 10, maxRoundsSource: "explicit" as const, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const r = reconcileAdoption(
+    { dependsOn: ["garbage"] },
+    { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: [], dependsOnDiscarded: [{ ref: "garbage", reason: "not a PR reference" }] },
+  );
+  assertEquals(r.unchanged, []);
+  assertEquals(r.ignored.length, 1);
+  assertEquals(r.ignored[0]?.field, "dependsOn");
+  assertEquals(/garbage.*not a PR reference/.test(r.ignored[0]?.reason ?? ""), true);
+  const mixed = reconcileAdoption(
+    { dependsOn: ["o/r#2", "o/r#1"] },
+    { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: ["o/r#2"], dependsOnDiscarded: [{ ref: "o/r#1", reason: "a PR cannot depend on itself" }] },
+  );
+  assertEquals(mixed.applied.map((a) => a.field), ["dependsOn"]);
+  assertEquals(mixed.ignored.map((a) => a.field), ["dependsOn"]);
+  const none = reconcileAdoption({ dependsOn: [] }, { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(none.unchanged, ["dependsOn"]);
+});
+
+test("reconcileAdoption: a clamped maxRounds is reported as ignored with the clamp, never folded into unchanged (issue #1426)", () => {
+  const base = { autoMerge: true, autoResolveEscalations: false, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const live = { ...base, maxRounds: 100, maxRoundsSource: "explicit" as const };
+  const r = reconcileAdoption({ maxRounds: 100, maxRoundsRequested: 500 }, { before: live, after: live, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(r.unchanged, []);
+  assertEquals(r.ignored.map((i) => i.field), ["maxRounds"]);
+  assertEquals(/requested 500 was clamped to 100/.test(r.ignored[0]?.reason ?? ""), true);
+  assertEquals(maxRoundsClampWarnings(500, 100), ["maxRounds 500 was clamped to 100"]);
+  assertEquals(maxRoundsClampWarnings(5, 5), []);
+  assertEquals(maxRoundsClampWarnings(undefined, 20), []);
+});
+
+test("reconcileAdoption: discarded dependency references are listed as ignored with their reasons (issue #1426)", () => {
+  const s = { autoMerge: true, autoResolveEscalations: false, hasCustomInstructions: false, customInstructionsLength: 0, maxRounds: 20, maxRoundsSource: "explicit" as const };
+  const r = reconcileAdoption(
+    { dependsOn: ["junk", "o/r#2"] },
+    { before: s, after: s, dependsOnBefore: [], dependsOnAfter: ["o/r#2"], dependsOnDiscarded: [{ ref: "junk", reason: "not a PR reference" }] },
+  );
+  assertEquals(r.applied.map((a) => a.field), ["dependsOn"]);
+  assertEquals(r.ignored, [{ field: "dependsOn", reason: 'discarded "junk" (not a PR reference)' }]);
 });

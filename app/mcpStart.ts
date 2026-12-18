@@ -103,6 +103,8 @@ export async function admitFeatureTool(
   const readiness: FeatureReadiness = parseFeatureReadiness({
     blockedOn: await blockedOnWithIssueDependencies(optionalStringList(variables, "blockedOn", tool), parsed, token),
     consumerPackage: variables.consumerPackage,
+    // Issue #1375: the same run-level probe bound as the HTTP door (an invalid duration throws → incident).
+    probeTimeout: variables.probeTimeout,
   });
   const normalizedBase = await admitPlan(data, parsed.repo, baseBranch, token, {
     allowSharedBase,

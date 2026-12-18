@@ -113,6 +113,7 @@
           <nano:extend name="customInstructions" type="string" optional="true" />
           <nano:extend name="blockedOn" type="string" list="true" optional="true" />
           <nano:extend name="consumerPackage" type="string" optional="true" />
+          <nano:extend name="probeTimeout" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
           <nano:extend name="exclusive" type="boolean" optional="true" />
         </nano:shape>
@@ -123,7 +124,7 @@
         <zeebe:properties>
           <zeebe:property name="io.camunda.tool:name" value="start_feature" />
           <zeebe:property name="io.camunda.tool:purpose" value="Implement a single GitHub issue end to end with one implementation agent: it branches off baseBranch, implements the issue, and opens exactly one pull request; optionally converge and merge that PR." />
-          <zeebe:property name="io.camunda.tool:inputs" value="issue (string, required): the issue reference owner/repo#123 or an issue URL. baseBranch (string, required): the branch the agent branches off and opens its PR against. converge (boolean, optional): hand the opened PR to the convergence loop. autoMerge (boolean, optional): drive the merge loop after convergence. humanApproval (boolean, optional): a human approves the merge first. confirmDefaultBase / allowSharedBase (boolean, optional): ADR 0003 admission acknowledgements. customInstructions (string, optional): operator steering for the implementation agent. blockedOn (string[], optional) + consumerPackage (string, optional): an intake readiness gate that parks the run until the named upstreams land." />
+          <zeebe:property name="io.camunda.tool:inputs" value="issue (string, required): the issue reference owner/repo#123 or an issue URL. baseBranch (string, required): the branch the agent branches off and opens its PR against. converge (boolean, optional): hand the opened PR to the convergence loop. autoMerge (boolean, optional): drive the merge loop after convergence. humanApproval (boolean, optional): a human approves the merge first. confirmDefaultBase / allowSharedBase (boolean, optional): ADR 0003 admission acknowledgements. customInstructions (string, optional): operator steering for the implementation agent. blockedOn (string[], optional) + consumerPackage (string, optional): an intake readiness gate that parks the run until the named upstreams land. probeTimeout (string, optional): ISO-8601 bound for every readiness probe before it escalates (default P3D for a blockedOn issue/PR wait, PT30M for http/command probes)." />
           <zeebe:property name="io.camunda.tool:when_to_use" value="When one GitHub issue should become one pull request with no human decomposition step." />
           <zeebe:property name="io.camunda.tool:when_not_to_use" value="When the work is an epic needing decomposition into parallel tasks — use start_plan_fanout. When a pull request already exists — use start_convergence_loop." />
           <zeebe:property name="io.camunda.tool:results" value="Starts the feature run and returns the process instance key. The run is registered idempotently on the issue key: a duplicate submission while a run is live short-circuits instead of starting a second run. Invalid input raises an incident." />
@@ -221,7 +222,7 @@
       <bpmn:boundaryEvent id="be_pf_probe_timeout" name="Probe timed out" attachedToRef="preflight-probe-loop">
         <bpmn:outgoing>pf_probeTimedOut</bpmn:outgoing>
         <bpmn:timerEventDefinition id="ted_pf_probe_timeout">
-          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probeTimeout</bpmn:timeDuration>
+          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=if probe.poll.timeoutMs != null then duration("PT" + string(ceiling(probe.poll.timeoutMs / 1000)) + "S") else probeTimeout</bpmn:timeDuration>
         </bpmn:timerEventDefinition>
       </bpmn:boundaryEvent>
       <bpmn:serviceTask id="preflight-probe-last-attempt" name="Probe readiness (last attempt)">

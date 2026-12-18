@@ -15,6 +15,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
+import { runDeliveryGraph } from "./deliveryRunner.ts";
+import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
+import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const engines: WasmEngineClient[] = [];
 after(async () => {
@@ -218,6 +221,45 @@ test("the delivery-human prompt is a process variable of the task, so the inbox 
   const pik = String(processInstanceKey);
   assertEquals((await inboxContext(engine, pik)).prompt, prompt, "the readonly 'Now do this' prompt is prefilled");
   assertEquals(await prefilledKeys(engine, pik, ["note", "value", "resolvedArtifact"]), [], "editable inputs open blank");
+});
+
+test("a compiled delivery-graph human prompt shows in the inbox, per task, for parallel human nodes (#1229)", async () => {
+  // The compiled human node seeds `prompt` on its OWN subprocess (hoisting it to process scope would let
+  // parallel human nodes overwrite each other). The inbox reads the task's scope chain
+  // (nanobpm/nano-ide#704), so each open task shows its own prompt and never a sibling's.
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  const graph: DeliveryGraph = {
+    name: "parallel humans",
+    nodes: [
+      { id: "ack", kind: "human", human: { prompt: "Confirm the changelog reads well." } },
+      { id: "publish", kind: "human", human: { prompt: "Publish @acme/widget@1.2.3 with your OTP." } },
+    ],
+    edges: [],
+  };
+  const run = await runDeliveryGraph(engine, graph, { escalationSlaTimeout: "PT1H", repoless: true });
+  assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+  const pik = String(run.handle.processInstanceKey);
+  await engine.drain();
+  const open = (await engine.searchUserTasks({ processInstanceKey: pik, state: "CREATED" })).filter(
+    (t) => (t.elementId ?? "").startsWith("delivery-human-task__") && !isDeliveryEscalationTwin(t.elementId ?? ""),
+  );
+  assertEquals(open.length, 2, "both parallel human nodes are open");
+  const seen: string[] = [];
+  for (const t of open) {
+    const elementId = t.elementId ?? "";
+    const taskKey = String(t.userTaskKey);
+    const ctx = await inboxContext(engine, pik, taskKey);
+    // The compiler seeds each human subprocess with its own graph `nodeId`, so the task's scope chain
+    // names the node it belongs to — pair the shown prompt with THAT node's declared prompt.
+    const node = graph.nodes.find((n) => n.id === ctx.nodeId);
+    assert(node !== undefined, `task ${elementId} carries its human node's id (got ${String(ctx.nodeId)})`);
+    seen.push(node.id);
+    assertEquals(ctx.prompt, node.human?.prompt, `${elementId} shows its OWN prompt, never a sibling's`);
+    assertEquals(await prefilledKeys(engine, pik, ["note", "value", "resolvedArtifact"], taskKey), [], `${elementId} editable inputs open blank`);
+  }
+  assertEquals(seen.sort(), graph.nodes.map((n) => n.id).sort(), "every human node has exactly one open task");
+  assertEquals((await inboxContext(engine, pik)).prompt, undefined, "the prompt is not hoisted to process scope");
 });
 
 test("the delivery-human forms render the prompt readonly, so prefill shows it but never edits it (#915)", () => {

@@ -135,7 +135,7 @@
         "title": "Staged proposals",
         "embed": "./delivery-graphs/staged-embed.html",
         "standalone": "./delivery-graphs/staged-standalone.html",
-        "fill": true,
+        "height": "content",
         "collapsible": true,
         "defaultCollapsed": false
       }
@@ -159,7 +159,7 @@
         "title": "Library",
         "embed": "./delivery-graphs/library-embed.html",
         "standalone": "./delivery-graphs/library-standalone.html",
-        "fill": true,
+        "height": "content",
         "collapsible": true,
         "defaultCollapsed": false
       }

@@ -1,6 +1,7 @@
 {
   "schemaVersion": "1.0",
   "title": "Cockpit",
+  "layout": { "width": "full" },
   "nodes": [
     {
       "type": "nav",

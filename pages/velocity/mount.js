@@ -9,7 +9,7 @@
 // `buildChartModel` / `renderChartSvg` are pure (no DOM) so they're unit-tested under Node; the module
 // performs no DOM access at load.
 
-import { esc, renderLineChartSvg } from "./chart.js";
+import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 5000;
 // Anchored to this module's OWN url (served at `<appMount>/velocity/mount.js`), so `../app/data/…`
@@ -156,7 +156,7 @@ export function mountVelocity(host, opts = {}) {
     const controls = renderWindowSelect(windowDays);
     render(
       dense.length && series.length
-        ? `<div class="velocity">${controls}<p class="muted">${series.length} day(s) · ${total} merged</p>${renderChartSvg(series)}${renderDailyTable(series)}</div>`
+        ? `<div class="velocity">${controls}<p class="muted">${series.length} day(s) · ${total} merged</p>${renderChartSvg(series, { width: chartWidthFor(host) })}${renderDailyTable(series)}</div>`
         : `<div class="velocity">${controls}<p class="muted">No merges recorded yet.</p></div>`,
     );
   }
@@ -169,6 +169,8 @@ export function mountVelocity(host, opts = {}) {
     draw();
   }
   host.addEventListener?.("change", onChange);
+  // Redraw at the new width when the container resizes, so a wider page draws a wider chart (#1340).
+  const unobserve = observeChartWidth(host, () => draw());
   async function refresh() {
     try {
       const res = await fetchFn(dataUrl);
@@ -176,6 +178,8 @@ export function mountVelocity(host, opts = {}) {
       rows = (await res.json()).rows ?? [];
       draw();
     } catch (e) {
+      // Drop the cached rows so a resize can't redraw a stale chart over the error.
+      rows = null;
       render(`<div class="velocity"><p class="err">Could not load velocity: ${esc(e?.message ?? e)}</p></div>`);
     }
   }
@@ -188,5 +192,6 @@ export function mountVelocity(host, opts = {}) {
     disposed = true;
     clearTimeout(timer);
     host.removeEventListener?.("change", onChange);
+    unobserve();
   };
 }

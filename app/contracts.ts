@@ -172,6 +172,14 @@ export const ENV_CONTRACTS = {
       "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. 0 disables the stage.",
     default: "1",
   },
+  NANO_PR_ADVERSARIAL_ROUNDS: {
+    category: "env",
+    name: "NANO_PR_ADVERSARIAL_ROUNDS",
+    owner: "app/service.ts",
+    semantics:
+      "Per-PR adversarial-review budget (#1361): the stage runs only in convergence rounds 1..N, in addition to the per-round NANO_PR_MAX_ADVERSARIAL_PASSES cap. 0 disables the stage.",
+    default: "2",
+  },
   NANO_PR_MAX_MERGE_STALL_ROUNDS: {
     category: "env",
     name: "NANO_PR_MAX_MERGE_STALL_ROUNDS",
@@ -591,8 +599,9 @@ export const ENV_CONTRACTS = {
   CAMUNDA_TRANSPORT: {
     category: "env",
     name: "CAMUNDA_TRANSPORT",
-    owner: "app/agentGuide.ts",
-    semantics: "Engine transport selector.",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Engine job-worker transport: auto (default — Falcon when the engine offers it, else REST) | falcon | rest. Mapped by app/engineAuth.ts onto oca-js's CAMUNDA_WORKER_TRANSPORT for EVERY auth strategy (issue #1486); the transport the workers actually selected is logged at boot and reported as `workerTransport` on /app/api/version.",
   },
   NANO_WORKFORCE_PERMISSION_ESCALATION: {
     category: "env",
@@ -705,7 +714,7 @@ export const WIRE_CONTRACTS = {
     name: "githubUsage.agentCalls",
     owner: "app/githubUsage.ts (validateAgentCall, consumer); jwulf/c8ctl-plugin-nano gh broker (producer)",
     semantics:
-      "Batch of agent GitHub-call records the supervisor's `gh` broker POSTs to `/app/api/agentic/github-usage` (operation `ingestGithubAgentCalls`, issue #1345) so the Velocity \"GitHub quota\" panel can attribute the shared user quota to agents by command, job type and host. Authenticated like the other agentic routes: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. `command` is a NORMALISED class (`pr view`, `pr checks`, `issue comment`, `api graphql`, `api rest` — `ghCommandClass` in app/githubUsage.ts is the reference normaliser), never raw args. `pool` is the GitHub rate-limit pool spent (`core` for `api rest`, `graphql` otherwise). `cost` is the points spent when the broker knows it (e.g. a GraphQL `rateLimit { cost }` or an `x-ratelimit-used` delta), omitted otherwise (counted, not costed). Each record is validated on its own: a bad record is rejected by index in the response `{accepted, rejected:[{index, error}]}` without breaking the batch. At most 5000 records per batch. Consume this ONE shape — do not re-declare a synonym.",
+      "Batch of agent GitHub-call records the supervisor's `gh` broker POSTs to `/app/api/agentic/github-usage` (operation `ingestGithubAgentCalls`, issue #1345) so the Velocity \"GitHub quota\" panel can attribute the shared user quota to agents by command, job type and host. Authenticated like the other agentic routes: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. `command` is a NORMALISED class (`pr view`, `pr checks`, `issue comment`, `api graphql`, `api rest` — `ghCommandClass` in app/githubUsage.ts is the reference normaliser), never raw args. `pool` is the GitHub rate-limit pool spent, per the ONE per-command-class table `ghCommandPool` in app/githubUsage.ts (`core` for `api rest` and REST-backed porcelain such as `run *`, `workflow *`, `release *` except `release list`, `pr diff`; `graphql` by default, including the GraphQL-backed `release list` / `gist list` / `ruleset list`, issue #1429). `cost` is the points spent when the broker knows it (e.g. a GraphQL `rateLimit { cost }` or an `x-ratelimit-used` delta), omitted otherwise (counted, not costed). Each record is validated on its own: a bad record is rejected by index in the response `{accepted, rejected:[{index, error}]}` without breaking the batch. At most 5000 records per batch. Consume this ONE shape — do not re-declare a synonym.",
     shape:
       "{ records: Array<{ ts: string /* ISO */, host: string, worker: string, jobType: string, jobKey?: string, repo?: string, command: string /* normalised class */, pool: string, exitCode: number, rateLimited: boolean, durationMs: number, cost?: number }> } → { accepted: number, rejected: Array<{ index: number, error: string }> }",
   },
@@ -804,7 +813,7 @@ export const WIRE_CONTRACTS = {
     name: "deliveryGraph.workerResult",
     owner: "app/deliveryGraph.ts",
     semantics:
-      "The delivery-graph worker-completion RESULT envelope (issue #863) — the canonical set of variable names a fleet worker (agent/connector) or an escalation completion returns on a delivery node's job, which the deliveryGraph compiler declares node-LOCAL on the node's subProcess (and clears on retry) so a parallel node never overwrites a sibling's result and a retry never reads a stale one. Three sibling sets, all exported from app/deliveryGraph.ts (the validator's home, so the reserved-fact-name set derives from them without an import cycle): `AGENT_RESULT_LOCAL_VARS` (status/summary/question/output/error/pr/prUrl/pullRequest/branch/commits/exitCode/next_steps/issue/completed/pushed/truncated/agentCheckpoint/transcriptUrl/delta/approved/findings/commentUrl/hasDeviations/slicesMet/slicesReduced/slicesNotVerified/deviationsRaised/deviationsUnraised, plus the prompt-contract outputs adopted/goalMet/dependsOn/adversarialFindings/adversarialSummary/scopeBlocked/scopeBlockReason/tasks/result/conflicts/failing/note, plus the self-reported `friction` notes captured in-body by `pr.capture-friction`, issue #1104), `CONNECTOR_RESULT_LOCAL_VARS` (connectorOutcome/connectorDedupeKey/connectorDetail), and `ESCALATION_LOCAL_VARS` (decision/value/escalationNote — the escalation-completion controls; the retry-guidance note is `escalationNote`, NOT the plain `note`, which is a plan.md WORKER result field that would otherwise be fed back as operator guidance on a note-less retry). These are job-completion outputs and escalation-form variables, NOT message payloads, so the scalar-only message-envelope rule does not apply (array-typed fields like dependsOn/tasks/conflicts/failing are legal here). A new worker/escalation result field MUST be added to the matching set here — never re-declared as a synonym list in the compiler or a worker — or it leaks to the shared root scope.",
+      "The delivery-graph worker-completion RESULT envelope (issue #863) — the canonical set of variable names a fleet worker (agent/connector) or an escalation completion returns on a delivery node's job, which the deliveryGraph compiler declares node-LOCAL on the node's subProcess (and clears on retry) so a parallel node never overwrites a sibling's result and a retry never reads a stale one. Three sibling sets, all exported from app/deliveryGraph.ts (the validator's home, so the reserved-fact-name set derives from them without an import cycle): `AGENT_RESULT_LOCAL_VARS` (status/summary/question/output/error/pr/prUrl/pullRequest/branch/commits/exitCode/next_steps/issue/completed/pushed/truncated/agentCheckpoint/transcriptUrl/delta/approved/findings/commentUrl/hasDeviations/slicesMet/slicesReduced/slicesNotVerified/deviationsRaised/deviationsUnraised, plus the prompt-contract outputs adopted/goalMet/dependsOn/adversarialFindings/adversarialSummary/adversarialMinor/scopeBlocked/scopeBlockReason/tasks/result/conflicts/failing/note, plus the self-reported `friction` notes captured in-body by `pr.capture-friction`, issue #1104), `CONNECTOR_RESULT_LOCAL_VARS` (connectorOutcome/connectorDedupeKey/connectorDetail), and `ESCALATION_LOCAL_VARS` (decision/value/escalationNote — the escalation-completion controls; the retry-guidance note is `escalationNote`, NOT the plain `note`, which is a plan.md WORKER result field that would otherwise be fed back as operator guidance on a note-less retry). These are job-completion outputs and escalation-form variables, NOT message payloads, so the scalar-only message-envelope rule does not apply (array-typed fields like dependsOn/tasks/conflicts/failing are legal here). A new worker/escalation result field MUST be added to the matching set here — never re-declared as a synonym list in the compiler or a worker — or it leaks to the shared root scope.",
     shape:
       "AGENT_RESULT_LOCAL_VARS: readonly string[] (28 base + 12 prompt-contract outputs + friction); CONNECTOR_RESULT_LOCAL_VARS: readonly ['connectorOutcome','connectorDedupeKey','connectorDetail']; ESCALATION_LOCAL_VARS: readonly ['decision','value','escalationNote']",
   },

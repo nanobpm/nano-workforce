@@ -137,3 +137,58 @@ test("all three prompts document the closing-keyword SYNTAX for every verb famil
     );
   }
 });
+
+test("scope-classify.md: commit bodies are scanned only when the repo's squash message carries them (issue #1425)", () => {
+  const lower = read("scope-classify.md").toLowerCase();
+  // The gate must read the repo's squash-merge message setting instead of assuming COMMIT_MESSAGES:
+  // with PR_BODY, commit bodies never reach the default branch, so demanding a reword is a false block.
+  assert(lower.includes("squash_merge_commit_message"), "scope-classify.md must read squash_merge_commit_message");
+  assert(lower.includes("pr_body"), "scope-classify.md must name the PR_BODY setting that skips commit bodies");
+  assert(
+    /gh api\s+repos\/<?[a-z]*/.test(lower),
+    "scope-classify.md must prescribe a `gh api repos/...` read of the repo merge settings",
+  );
+  assert(lower.includes("blank"), "scope-classify.md must cover the BLANK setting");
+  // Pin the BEHAVIOUR, not just the names, so the always-scan regression can't return unnoticed.
+  assert(
+    /pr_body`? or `?blank`?[\s\S]{0,300}skip the commit-body scan/.test(lower),
+    "PR_BODY/BLANK must instruct skipping the commit-body scan",
+  );
+  assert(
+    /unless\s+`?allow_merge_commit`?\s+or\s+`?allow_rebase_merge`?\s+is true/.test(lower),
+    "merge-commit / rebase-merge settings must re-enable the commit scan",
+  );
+  assert(
+    /settings cannot be read\s*→\s*scan commit bodies/.test(lower),
+    "unreadable settings must fall back to scanning commit bodies (fail safe)",
+  );
+  assert(!lower.includes("always perform the commit-body scan"), "must not regress to an unconditional scan");
+  // Commit SUBJECTS survive a single-commit squash under COMMIT_OR_PR_TITLE even when bodies don't.
+  assert(lower.includes("squash_merge_commit_title"), "must read squash_merge_commit_title");
+  assert(
+    /commit_or_pr_title[\s\S]{0,400}single-commit pr still check that commit \*\*subject\*\*/.test(lower),
+    "a single-commit PR's subject must be checked independently of the body-scan skip",
+  );
+  // A multi-commit squash takes the PR title as its subject: commit subjects must NOT block.
+  assert(
+    /multi-commit\*\* pr's squash subject is the pr title[\s\S]{0,400}do \*\*not\*\* block/.test(lower),
+    "multi-commit squash PRs must not be blocked on commit subjects",
+  );
+  assert(!lower.includes("still check every commit **subject**"), "must not regress to checking every subject");
+  // …but that exemption is limited to PR_BODY/BLANK: under COMMIT_MESSAGES the squash BODY carries every
+  // original subject, so a `Closes #N` in any subject closes #N (PR #1448 review).
+  assert(
+    /commit_messages` → scan every commit's \*\*full\s+message — subject and body\*\*/.test(lower),
+    "COMMIT_MESSAGES must scan every commit subject as well as body",
+  );
+  assert(
+    /exemption does \*\*not\*\* apply under `commit_messages`/.test(lower),
+    "the multi-commit subject exemption must not apply under COMMIT_MESSAGES",
+  );
+  // The PR_TITLE exemption is limited the same way: subjects ride in a COMMIT_MESSAGES squash body.
+  assert(
+    /`pr_title`, commit subjects can be ignored \*\*only\*\* when `squash_merge_commit_message`\s+is also `pr_body` or `blank`/.test(lower),
+    "the PR_TITLE subject exemption must be restricted to PR_BODY/BLANK",
+  );
+  assert(!/`pr_title` \(and no merge\/rebase merge is allowed\) commit subjects can be ignored/.test(lower), "must not regress to an unconditional PR_TITLE exemption");
+});

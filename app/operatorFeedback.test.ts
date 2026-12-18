@@ -124,18 +124,26 @@ test("pagination: comments beyond the first 100 are read (the ONE issue-comments
   }
 });
 
-// Defect-class guard: EVERY agent-facing issue-read instruction must read comments. Plain
-// `gh issue view` prints only a comment count (#985). A `--json` read selects explicit fields.
-test("every agent-facing `gh issue view` instruction carries --comments", () => {
-  assertEquals(issueReadCommand(9, "o/r"), "gh issue view 9 -R o/r --comments");
+// Defect-class guard: EVERY agent-facing issue-read instruction must read the body AND comments.
+// Plain `gh issue view` prints only a comment count (#985); `--comments` without a TTY (always the
+// case for agent jobs) prints ONLY the comments, dropping title and body (#1464). The one blessed
+// form is a `--json` read that selects body and comments explicitly.
+test("every agent-facing `gh issue view` instruction reads body and comments without a TTY", () => {
+  const cmd = issueReadCommand(9, "o/r");
+  assertEquals(cmd, "gh issue view 9 -R o/r --json title,body,state,labels,comments");
   const files = [
     ...readdirSync("resources/prompts").map((f) => `resources/prompts/${f}`),
     "app/feature.ts",
+    "app/triage.ts",
+    "skills/triaging-issues/SKILL.md",
   ];
   const offenders: string[] = [];
   for (const f of files) {
     for (const m of readFileSync(f, "utf8").matchAll(/`gh issue view([^`]*)`/g)) {
-      if (!/--comments|--json/.test(m[1])) offenders.push(`${f}: ${m[0]}`);
+      const args = m[1];
+      if (/--comments/.test(args) || !/--json\s+\S*\bbody\b/.test(args) || !/--json\s+\S*\bcomments\b/.test(args)) {
+        offenders.push(`${f}: ${m[0]}`);
+      }
     }
   }
   assertEquals(offenders, []);

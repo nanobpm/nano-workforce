@@ -20,7 +20,7 @@ import { test } from "node:test";
 import { createWasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
-import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
+import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { runDeliveryGraph } from "./deliveryRunner.ts";
 import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
 import { jobStream } from "./agentic/correlation.ts";
@@ -65,6 +65,10 @@ const MAX_ROUNDS = 16;
 async function engineWithFrictionCapture(): Promise<Awaited<ReturnType<typeof createWasmEngineClient>>> {
   const engine = await createWasmEngineClient();
   await engine.registerWorker(CAPTURE_FRICTION_JOB_TYPE, async () => ({}));
+  // Issue #1348: a repo-scoped agent step acquires/releases its repo lock; grant it immediately so
+  // tests that run against a repository (not repoless) reach the step's work.
+  await engine.registerWorker(LOCK_ACQUIRE_JOB_TYPE, async () => ({ lockGranted: true }));
+  await engine.registerWorker(LOCK_RELEASE_JOB_TYPE, async () => ({}));
   return engine;
 }
 

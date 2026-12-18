@@ -143,10 +143,11 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
-      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) = lower\(\?\)$/.test(sql)) {
+      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) IN \(\?(, \?)*\)$/.test(sql)) {
         const store = stores.unmanaged_prs;
         const before = store?.rows.length ?? 0;
-        if (store) store.rows = store.rows.filter((r) => String(r.pr_key).toLowerCase() !== String(params[0]).toLowerCase());
+        const drop = new Set(params.map((p: unknown) => String(p).toLowerCase()));
+        if (store) store.rows = store.rows.filter((r) => !drop.has(String(r.pr_key).toLowerCase()));
         return { changed: before - (store?.rows.length ?? 0) };
       }
       throw new Error(`unexpected exec sql: ${sql}`);
@@ -2362,6 +2363,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       convergeOnly: successorVars.convergeOnly,
       maxRounds: successorVars.maxRounds,
       blockedOn: null,
+      readiness: null,
       autoResolveEscalations: successorVars.autoResolveEscalations === true,
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,
@@ -3956,6 +3958,81 @@ test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, 
   });
 });
 
+test("#1379 automatic adoptUnmanagedPr re-checks releases under the lock, throws, and never clears a release", async () => {
+  await withGithubOff(async () => {
+    const releaseSql: string[] = [];
+    const withReleases = (f: ReturnType<typeof adoptFixture>, released: string[]) => {
+      const base = f.data.open;
+      f.data.open = () => {
+        const o = base();
+        return {
+          ...o,
+          query: async (sql: string, params: any[] = []) => {
+            if (/pr_releases/.test(sql)) return released.map((pr_key) => ({ pr_key }));
+            if (/task_completions|feature_escalations/.test(sql)) return [];
+            return o.query(sql, params);
+          },
+          exec: async (sql: string, params: any[] = []) => {
+            if (/pr_releases/.test(sql)) {
+              releaseSql.push(sql);
+              return { changed: 0 };
+            }
+            return o.exec(sql, params);
+          },
+        };
+      };
+      return f;
+    };
+    // Released (a leave answer won during the preflight): no loop, a THROW so the scan keeps the row.
+    const rel = withReleases(adoptFixture(null), ["owner/repo#43"]);
+    await assertRejects(() => adoptUnmanagedPr(rel.data, rel.engine, rel.parsed, undefined, async () => null, async () => false, true), Error, "leave answer");
+    assertEquals(rel.calls(), 0);
+    assertEquals(rel.stores.unmanaged_prs.rows.length, 1, "the unmanaged row stays listed for a manual Adopt");
+    // Not released: automatic enrollment starts the loop but writes NO convergence cutoff.
+    const ok = withReleases(adoptFixture(null), []);
+    await adoptUnmanagedPr(ok.data, ok.engine, ok.parsed, undefined, async () => null, async () => false, true);
+    assertEquals(ok.calls(), 1);
+    assertEquals(releaseSql.length, 0, "automatic adoption never clears a release");
+    // The explicit (operator) door still re-enters the PR and clears releases.
+    const manual = withReleases(adoptFixture(null), ["owner/repo#43"]);
+    await adoptUnmanagedPr(manual.data, manual.engine, manual.parsed, undefined, async () => null, async () => false);
+    assertEquals(manual.calls(), 1);
+    assert(releaseSql.length > 0, "an explicit adopt clears the release");
+  });
+});
+
+test("#1379 automatic adoptUnmanagedPr re-checks committed operator cancels under the lock (a cancel during the preflight wins)", async () => {
+  await withGithubOff(async () => {
+    const withCancels = (f: ReturnType<typeof adoptFixture>, cancelled: string[]) => {
+      const base = f.data.open;
+      f.data.open = () => {
+        const o = base();
+        return {
+          ...o,
+          query: async (sql: string, params: any[] = []) => {
+            if (/run_cancellations/.test(sql)) return cancelled.map((k) => ({ k }));
+            if (/pr_releases|task_completions|feature_escalations/.test(sql)) return [];
+            return o.query(sql, params);
+          },
+        };
+      };
+      return f;
+    };
+    const can = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-old"]);
+    await assertRejects(() => adoptUnmanagedPr(can.data, can.engine, can.parsed, undefined, async () => null, async () => false, true), Error, "cancelled by an operator");
+    assertEquals(can.calls(), 0, "no loop replaces the cancelled process key");
+    assertEquals(can.stores.pull_requests.rows[0].process_key, "PI-old");
+    assertEquals(can.stores.unmanaged_prs.rows.length, 1, "the row stays listed for a manual Adopt");
+    // An unrelated cancellation does not block, and the explicit door still restarts a cancelled PR.
+    const other = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-x"]);
+    await adoptUnmanagedPr(other.data, other.engine, other.parsed, undefined, async () => null, async () => false, true);
+    assertEquals(other.calls(), 1);
+    const manual = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-old"]);
+    await adoptUnmanagedPr(manual.data, manual.engine, manual.parsed, undefined, async () => null, async () => false);
+    assertEquals(manual.calls(), 1);
+  });
+});
+
 test("adoptUnmanagedPr via an alternate-case reference drops the scan's row (#1223 review)", async () => {
   await withGithubOff(async () => {
     const f = adoptFixture(null);
@@ -4356,5 +4433,30 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(failed.body.reconciled.unchanged, []);
     assertEquals(failed.body.reconciled.ignored.map((i: any) => i.field), ["maxRounds"]);
     assertEquals(/could not be read.*engine down/.test(failed.body.reconciled.ignored[0].reason), true);
+
+    // Issue #1328: discarded dependency references are reported as ignored WITH a reason, end to end —
+    // malformed, self-referencing (key and PR URL), and mixed with a valid new edge.
+    const depKeys = () => stores.pr_dependencies.rows.map((r: any) => r.depends_on_key).sort();
+    const mixed = await call({
+      pr: PR_KEY,
+      dependsOn: ["not-a-pr", PR_KEY, "https://github.com/owner/repo/pull/91", "owner/repo#90"],
+    });
+    assertEquals(mixed.status, 200);
+    assertEquals(depKeys(), ["owner/repo#89", "owner/repo#90"], "only the valid ref becomes an edge");
+    assertEquals(mixed.body.reconciled.applied, [
+      { field: "dependsOn", from: ["owner/repo#89"], to: ["owner/repo#89", "owner/repo#90"] },
+    ]);
+    assertEquals(mixed.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
+    const reason = mixed.body.reconciled.ignored[0].reason;
+    assertEquals(reason.includes('"not-a-pr" (not a PR reference'), true, reason);
+    assertEquals(reason.includes(`"${PR_KEY}" (a PR cannot depend on itself)`), true, reason);
+    assertEquals(reason.includes('"https://github.com/owner/repo/pull/91" (a PR cannot depend on itself)'), true, reason);
+    assertEquals(mixed.body.reconciled.unchanged.includes("dependsOn"), false);
+    // Only-invalid refs: nothing applied, ignored with reason, never folded into "unchanged".
+    const onlyBad = await call({ pr: PR_KEY, dependsOn: ["garbage"] });
+    assertEquals(depKeys(), ["owner/repo#89", "owner/repo#90"]);
+    assertEquals(onlyBad.body.reconciled.applied, []);
+    assertEquals(onlyBad.body.reconciled.unchanged, []);
+    assertEquals(onlyBad.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
   });
 });

@@ -9,17 +9,20 @@ import {
   autoAdoptDecision,
   autoAdoptPolicy,
   classifyOpenPr,
+  deleteUnmanagedRows,
   isMajorBump,
   listUnmanagedRows,
   type OpenPr,
   fetchAllOpenPrPages,
   parseOpenPrsPage,
   parseOpenPrsPayload,
+  replaceRepoRows,
   resetUnmanagedScanForTests,
   type SqlSource,
   scanStatuses,
   scanUnmanagedPrs,
   type TrackedIndex,
+  toRow,
 } from "./unmanagedPrs.ts";
 
 const REPO = "acme/app";
@@ -44,8 +47,10 @@ function pr(over: Partial<OpenPr> = {}): OpenPr {
 
 const none: TrackedIndex = { managed: new Set(), known: new Set() };
 
-function memDb(): SqlSource {
+/** `failOn`: inject a failure on the Nth write whose SQL matches (exercises mid-transaction aborts). */
+function memDb(failOn?: { match: RegExp; nth: number }): SqlSource {
   const db = new DatabaseSync(":memory:");
+  let hits = 0;
   db.exec(readFileSync(new URL("../db/migrations/168_unmanaged_prs.sql", import.meta.url), "utf8"));
   const coerce = (p: unknown[] = []): SQLInputValue[] => p.map((v) => (v === undefined ? null : (v as SQLInputValue)));
   return {
@@ -53,7 +58,19 @@ function memDb(): SqlSource {
       return db.prepare(sql).all(...coerce(params)) as T[];
     },
     async exec(sql: string, params?: unknown[]) {
+      if (failOn?.match.test(sql) && ++hits === failOn.nth) throw new Error("injected write failure");
       return db.prepare(sql).run(...coerce(params));
+    },
+    async tx<T>(fn: (t: Pick<SqlSource, "query" | "exec">) => Promise<T>): Promise<T> {
+      db.exec("BEGIN");
+      try {
+        const out = await fn(this);
+        db.exec("COMMIT");
+        return out;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
     },
   };
 }
@@ -375,4 +392,58 @@ test("scan: rows of repos no longer watched are pruned (an empty watched set cle
   assertEquals((await db.query<{ repo: string }>("SELECT repo FROM unmanaged_prs")).map((r) => r.repo), ["ACME/App"]);
   await scanUnmanagedPrs({ ...base, repos: [], fetch: async () => [] });
   assertEquals((await db.query<{ n: number }>("SELECT count(*) AS n FROM unmanaged_prs"))[0].n, 0);
+});
+
+// Issue #1234: the scan's per-repo replace is multi-row (DELETE + N INSERTs) — a failure between the
+// writes must roll back to the PREVIOUS rows, never leave the repo's list emptied or half-written.
+test("replaceRepoRows is atomic: a failure between the writes keeps the previous rows (#1234)", async () => {
+  const db = memDb({ match: /^INSERT/, nth: 3 });
+  const now = Date.parse("2026-01-10T00:00:00Z");
+  await replaceRepoRows(db, REPO, [toRow(REPO, pr({ number: 1 }), "external", now)]);
+  let failed = false;
+  try {
+    await replaceRepoRows(db, REPO, [toRow(REPO, pr({ number: 2 }), "external", now), toRow(REPO, pr({ number: 3 }), "external", now)]);
+  } catch {
+    failed = true;
+  }
+  assertEquals(failed, true);
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.number), [1]);
+});
+
+test("scan: a failed row write keeps the repo's earlier rows and records the error (#1234)", async () => {
+  const db = memDb({ match: /^INSERT/, nth: 2 });
+  const fetch = async () => [pr({ number: 7 })];
+  await scanUnmanagedPrs({ db, tracked: async () => none, adopt: async () => {}, fetch, repos: [REPO], policy: new Map(), log: () => {} });
+  resetUnmanagedScanForTests();
+  await scanUnmanagedPrs({ db, tracked: async () => none, adopt: async () => {}, fetch: async () => [pr({ number: 8 })], repos: [REPO], policy: new Map(), log: () => {} });
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.number), [7]);
+  assertEquals(scanStatuses([REPO])[0].error, "injected write failure");
+});
+
+test("deleteUnmanagedRows drops every key variant in one statement (#1234)", async () => {
+  const db = memDb();
+  const now = Date.parse("2026-01-10T00:00:00Z");
+  await replaceRepoRows(db, REPO, [toRow(REPO, pr({ number: 1 }), "external", now), toRow(REPO, pr({ number: 2 }), "external", now)]);
+  await deleteUnmanagedRows(db, [`${REPO.toUpperCase()}#1`, `${REPO}#1`]);
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.number), [2]);
+});
+
+test("#1379 scan: a released/operator-cancelled orphan is never auto-adopted (stays listed)", async () => {
+  const db = memDb();
+  const adopted: string[] = [];
+  await scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    policy: new Map([[REPO, new Set(["orphaned" as const])]]),
+    force: true,
+    log: () => {},
+    tracked: async () => ({ managed: new Set<string>(), known: new Set([`${REPO}#7`, `${REPO}#8`]), released: new Set([`${REPO}#7`]) }),
+    adopt: async (k: string) => {
+      adopted.push(k);
+      throw new Error("not really");
+    },
+    fetch: async () => [pr({ number: 7 }), pr({ number: 8 })],
+  });
+  assertEquals(adopted, [`${REPO}#8`]);
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#7`, `${REPO}#8`]);
 });

@@ -238,12 +238,21 @@ export function redactHighEntropy(text: string): string {
   });
 }
 
+const HOME_PREFIX = /(^|[^\w.~/-]|file:\/\/)(?:\/(?:users|home)\/(?:\[user\]|[^/\s"'<>]+)|\/root(?=\/)|~(?=\/))/g;
+const WORKTREE_ROOT = /<home>(?:\/[^/\s"']+)*?\/(?:[^/\s"']*worktrees?\/[^/\s"']+|agent-runs\/(?:[^/\s"']+\/)*?workspace)(?=\/|[\s"']|$)/g;
+
 /** Normalise a message into a grouping fingerprint: redacted, lower-cased, volatile tokens (numbers,
  *  hex ids, quoted strings, temp paths) collapsed so the same friction across runs groups together. */
 export function normaliseMessage(text: string): string {
   let out = redact(text)
     .toLowerCase()
     .replace(/\/(?:tmp|var\/folders|private\/var)\/\S*/g, "<tmp>")
+    // Home-directory worktrees (issue #1420): the same error from two checkouts must group, so the
+    // home prefix (`/Users/[user]`, `/home/[user]`, `/root`, `~`) folds to `<home>` and a worktree
+    // root under it (`…-worktrees/<name>`, `worktrees/<name>`, an agent-run `…/workspace`) folds
+    // to `<worktree>`, keeping only the repo-relative tail.
+    .replace(HOME_PREFIX, "$1<home>")
+    .replace(WORKTREE_ROOT, "<worktree>")
     .replace(/\b[0-9a-f]{7,}\b/g, "<hex>")
     .replace(/\d+/g, "<n>")
     .replace(/"[^"\n]{0,200}"|'[^'\n]{0,200}'/g, "<str>")
@@ -647,6 +656,10 @@ export interface FrictionSweepRow {
   digest: string | null;
   /** Why the filing stage failed (`markFailed`) — kept apart from `digest` so the findings survive. */
   error: string | null;
+  /** The analyst findings (redacted JSON) a FAILED filing kept for durable replay (issue #1078). */
+  findings?: string | null;
+  /** How many times a failed filing has been replayed (bounded by {@link MAX_FILING_REPLAYS}). */
+  replay_attempts?: number;
   created_issues: string | null;
   updated_issues: string | null;
   created_count: number;
@@ -818,6 +831,18 @@ export function fingerprintMarker(fingerprint: string): string {
  *  retry after a partial write never re-posts the same issue or comment. */
 export function sweepMarker(sweepKey: string): string {
   return `<!-- nano-friction-sweep: ${sweepKey.replace(/[^A-Za-z0-9_.:-]/g, "")} -->`;
+}
+
+/** The redaction-proof dedupe marker: the sha256 of the UNREDACTED fingerprint, written outside the
+ *  redacted body so a replay (whose kept findings were redacted) still finds the issue (issue #1078). */
+export function fingerprintShaMarker(sha: string): string {
+  return `<!-- nano-friction-fingerprint-sha: ${sha} -->`;
+}
+
+/** Parse the {@link fingerprintShaMarker} digest out of an issue body (`null` when absent). */
+export function parseFingerprintShaMarker(body: string): string | null {
+  const m = /<!-- nano-friction-fingerprint-sha: ([0-9a-f]{64}) -->/.exec(body);
+  return m ? (m[1] ?? null) : null;
 }
 
 /** Parse the fingerprint marker out of a filed finding's body (`null` when absent). */
@@ -1302,11 +1327,20 @@ export interface FrictionFinding {
   existingIssue?: number | null;
   /** The digest signal-group fingerprints this finding covers; the filer recounts them host-side. */
   signalFingerprints?: string[];
+  /** sha256 of the fingerprint the ORIGINAL (failed) filing used (issue #1078). Kept findings are
+   *  stored redacted, which can change the fingerprint; replay matches filed issues by this digest
+   *  too (hex survives redaction), so a partial failure never yields a duplicate issue. */
+  filedFingerprintSha?: string;
+}
+
+/** The digest replay uses to recognise a fingerprint across redaction/normalisation (issue #1078). */
+export function fingerprintSha(fingerprint: string): string {
+  return createHash("sha256").update(fingerprint).digest("hex");
 }
 
 /** Coerce the analyst's `findings` (an array, or a JSON-encoded array) into typed findings; malformed
  *  entries are dropped (and counted as skipped by the filer). */
-export function parseFindings(raw: unknown): { findings: FrictionFinding[]; malformed: number } {
+export function parseFindings(raw: unknown, opts: { trusted?: boolean } = {}): { findings: FrictionFinding[]; malformed: number } {
   let list: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -1347,6 +1381,9 @@ export function parseFindings(raw: unknown): { findings: FrictionFinding[]; malf
       signalFingerprints: Array.isArray(item.signalFingerprints)
         ? item.signalFingerprints.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim())
         : [],
+      // Host-computed by markFailed; honoured ONLY from trusted replay records — an analyst-supplied
+      // value could otherwise redirect a finding onto an unrelated existing issue.
+      ...(opts.trusted && /^[0-9a-f]{64}$/.test(str("filedFingerprintSha")) ? { filedFingerprintSha: str("filedFingerprintSha") } : {}),
     });
   }
   return { findings, malformed };
@@ -1369,6 +1406,41 @@ export interface FileDeps {
   /** The sweep's stable key (its process instance key). When set, every write carries
    *  {@link sweepMarker} and is reconciled against GitHub first, making a replayed job idempotent. */
   sweepKey?: string;
+  /** A pass-local dedupe index cache shared across several {@link fileFindings} calls (the replay
+   *  pass): the friction-issue listing is drained once and kept current with every create/reopen, so
+   *  N replays cost one listing scan, not N. Omitted → a fresh scan per call. */
+  issueIndex?: { value?: FrictionIssueIndex };
+}
+
+/** The fingerprint dedupe index over every friction issue (open or closed). */
+export interface FrictionIssueIndex {
+  byFp: Map<string, FrictionIssue>;
+  bySha: Map<string, FrictionIssue>;
+}
+
+function indexIssue(index: FrictionIssueIndex, issue: FrictionIssue): void {
+  const fp = parseFingerprintMarker(issue.body);
+  // The redaction-proof digest marker wins; a legacy issue without one falls back to its slug.
+  const sha = parseFingerprintShaMarker(issue.body) ?? (fp ? fingerprintSha(fp) : null);
+  if (fp) {
+    const prev = index.byFp.get(fp);
+    // Prefer an open issue carrying the marker over a closed one.
+    if (!prev || (prev.state === "closed" && issue.state !== "closed")) index.byFp.set(fp, issue);
+  }
+  if (!sha) return;
+  const prevSha = index.bySha.get(sha);
+  if (!prevSha || (prevSha.state === "closed" && issue.state !== "closed")) index.bySha.set(sha, issue);
+}
+
+/** Drain the friction-issue listing into a dedupe index; throws (fail closed) when incomplete. */
+async function loadIssueIndex(github: FrictionGithub, repo: string): Promise<FrictionIssueIndex> {
+  const index: FrictionIssueIndex = { byFp: new Map(), bySha: new Map() };
+  for (let page = 1; page <= ISSUE_PAGE_CAP; page++) {
+    const { issues, more } = await github.listIssuesPage(repo, FRICTION_LABEL, page);
+    for (const issue of issues) indexIssue(index, issue);
+    if (!more) return index;
+  }
+  throw new Error(`friction sweep: more than ${ISSUE_PAGE_CAP} pages of ${FRICTION_LABEL} issues — dedupe index incomplete, refusing to write`);
 }
 
 /** Thrown when the sweep lost its lease mid-filing: the worker stops and reports `failed`. */
@@ -1459,10 +1531,13 @@ export interface FileResult {
 }
 
 function issueBody(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
-  return redact(
+  // The dedupe markers are appended AFTER redaction: they are computed from the stable, unredacted
+  // fingerprint (as a digest, so no raw text leaks) and the sweep key, so redaction can never alter
+  // or strip them — a replay must always find the issue it already filed (issue #1078).
+  const markers = [fingerprintShaMarker(f.filedFingerprintSha ?? fingerprintSha(f.fingerprint)), ...(marker ? [marker] : [])];
+  return `${markers.join("\n")}\n${redact(
     [
       fingerprintMarker(f.fingerprint),
-      ...(marker ? [marker] : []),
       `**Fix surface:** ${f.fixSurface}  `,
       `**Target repo:** ${f.targetRepo}  `,
       `**Observed:** ${f.occurrences} occurrence(s) across ${f.runs} run(s), window ${window.start} → ${window.end}`,
@@ -1476,19 +1551,18 @@ function issueBody(f: FrictionFinding, window: { start: string; end: string }, l
       "",
       "_Filed by the nano-workforce friction sweep (nanobpm/nano-workforce#1073)._",
     ].join("\n"),
-  );
+  )}`;
 }
 
 function recurrenceComment(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
-  return redact(
+  return `${marker ? `${marker}\n` : ""}${redact(
     [
-      ...(marker ? [marker] : []),
       `Seen again: ${f.occurrences} occurrence(s) across ${f.runs} run(s) in ${window.start} → ${window.end}.`,
       "",
       f.evidence || "_(no new evidence supplied)_",
       ...evidenceSection(links),
     ].join("\n"),
-  );
+  )}`;
 }
 
 /** File the analyst's findings. Dedupes by fingerprint against the open `friction` issues (a match
@@ -1500,7 +1574,10 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   // Merge duplicates within this batch (same fingerprint) before touching GitHub.
   const byFp = new Map<string, FrictionFinding>();
   for (const f of findingsIn) {
-    const prev = byFp.get(f.fingerprint);
+    // Key by the preserved original digest: distinct originals can redact to one replay slug, and a
+    // slug key would silently drop the second finding (issue #1078).
+    const key = f.filedFingerprintSha ?? fingerprintSha(f.fingerprint);
+    const prev = byFp.get(key);
     if (prev) {
       prev.occurrences += f.occurrences;
       // Sum, not max: merged findings usually cite DIFFERENT runs, and max() collapses N single-run
@@ -1509,35 +1586,28 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       prev.runs += f.runs;
       prev.evidence = [prev.evidence, f.evidence].filter(Boolean).join("\n");
       prev.existingIssue = prev.existingIssue ?? f.existingIssue;
+      prev.filedFingerprintSha = prev.filedFingerprintSha ?? f.filedFingerprintSha;
       prev.signalFingerprints = [...new Set([...(prev.signalFingerprints ?? []), ...(f.signalFingerprints ?? [])])];
-    } else byFp.set(f.fingerprint, { ...f });
+    } else byFp.set(key, { ...f });
   }
   // Dedupe against EVERY friction issue, open or closed: a closed finding that recurs must get a
   // recurrence comment (and a reopen when it was closed as completed), never a duplicate issue.
-  const openByFp = new Map<string, FrictionIssue>();
-  let complete = false;
-  for (let page = 1; page <= ISSUE_PAGE_CAP; page++) {
-    const { issues, more } = await deps.github.listIssuesPage(deps.config.repo, FRICTION_LABEL, page);
-    for (const issue of issues) {
-      const fp = parseFingerprintMarker(issue.body);
-      if (!fp) continue;
-      const prev = openByFp.get(fp);
-      // Prefer an open issue carrying the marker over a closed one.
-      if (!prev || (prev.state === "closed" && issue.state !== "closed")) openByFp.set(fp, issue);
-    }
-    if (!more) {
-      complete = true;
-      break;
-    }
-  }
-  if (!complete) {
-    throw new Error(`friction sweep: more than ${ISSUE_PAGE_CAP} pages of ${FRICTION_LABEL} issues — dedupe index incomplete, refusing to write`);
-  }
+  // A shared pass-local cache is reused (and kept current below) so a replay pass scans once.
+  const index = deps.issueIndex?.value ?? (await loadIssueIndex(deps.github, deps.config.repo));
+  if (deps.issueIndex) deps.issueIndex.value = index;
+  const openByFp = index.byFp;
+  const openBySha = index.bySha;
   const marker = deps.sweepKey ? sweepMarker(deps.sweepKey) : null;
   for (const f of byFp.values()) {
     // Match by fingerprint only: an agent-supplied `existingIssue` is untrusted — a stale or wrong
     // number would attach evidence to an unrelated finding and bypass the new-finding thresholds.
-    const match = openByFp.get(f.fingerprint);
+    // A replay also matches the ORIGINAL filing's fingerprint (by digest) — redaction of the kept
+    // findings may have changed it, and a missed match would open a duplicate issue (issue #1078).
+    // A stored original digest is authoritative: never fall back to the (possibly redacted, shared)
+    // slug, or a different original that redacted to the same slug would update an unrelated issue.
+    const match = f.filedFingerprintSha
+      ? openBySha.get(f.filedFingerprintSha)
+      : (openBySha.get(fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint));
     // Never trust the analyst's counts alone: take the smaller of its figure and the host recount —
     // for recurrences too, and skip one the persisted signals do not support at all.
     const seen = deps.observed(f.signalFingerprints ?? []);
@@ -1564,6 +1634,8 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       if (match.state === "closed" && match.stateReason === "completed") {
         if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening an issue");
         await deps.github.reopen(deps.config.repo, match.number);
+        match.state = "open";
+        match.stateReason = null;
       }
       result.updated.push(matchUrl);
       continue;
@@ -1573,11 +1645,11 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       continue;
     }
     if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before creating an issue");
-    const made = await deps.github.createIssue(deps.config.repo, {
-      title: redact(f.title).slice(0, 200),
-      body: issueBody(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? []), marker),
-      labels: [FRICTION_LABEL],
-    });
+    const title = redact(f.title).slice(0, 200);
+    const body = issueBody(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? []), marker);
+    const made = await deps.github.createIssue(deps.config.repo, { title, body, labels: [FRICTION_LABEL] });
+    // Keep a shared index current so a later replay in this pass dedupes against this new issue.
+    indexIssue(index, { number: made.number, url: made.url, title, body, state: "open", stateReason: null });
     result.created.push(made.url || `https://github.com/${deps.config.repo}/issues/${made.number}`);
   }
   return result;
@@ -1722,9 +1794,10 @@ export async function acquireLease(data: DataLayer, engine: EngineClient, holder
 
 /** Release the lease iff `holder` still holds it (a taken-over holder can never free its successor). */
 export async function releaseLease(data: DataLayer, holder: string, now: Date): Promise<boolean> {
-  const res = await data
-    .open()
-    .exec("UPDATE friction_sweep_lock SET holder = NULL, expires_at = NULL, updated_at = ? WHERE id = ? AND holder = ?", [now.toISOString(), LEASE_ID, holder]);
+  // Queued via syncTx so an unrelated handler's rollback on the shared connection cannot undo it.
+  const res = await syncTx(data.source().db, (t) =>
+    t.exec("UPDATE friction_sweep_lock SET holder = NULL, expires_at = NULL, updated_at = ? WHERE id = ? AND holder = ?", [now.toISOString(), LEASE_ID, holder]),
+  );
   return res.changed === 1;
 }
 
@@ -1736,15 +1809,153 @@ export function leaseHolder(data: DataLayer): string | null {
 /** Record a skipped firing ("sweep already running") as its own sweep row, so the Friction page shows it. */
 export async function recordSkipped(data: DataLayer, sweepKey: string, heldBy: string | null, now: Date): Promise<void> {
   const at = now.toISOString();
-  await data
-    .open()
-    .exec(
+  await syncTx(data.source().db, (t) =>
+    t.exec(
       "INSERT OR IGNORE INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'skipped', 0, 0, ?, ?, ?)",
       [sweepKey, at, at, `skipped: sweep already running${heldBy ? ` (held by ${heldBy})` : ""}`, at, at],
+    ),
+  );
+}
+
+/** Mark a sweep row `failed` (the filing step errored after collection). When `findings` are given
+ *  they are kept (redacted) so {@link replayFailedFilings} can re-file them later (issue #1078). */
+export async function markFailed(data: DataLayer, sweepKey: string, error: string, now: Date, findings?: readonly FrictionFinding[]): Promise<void> {
+  // Queued via syncTx (never joining another handler's open, awaiting transaction on the shared
+  // connection, whose rollback would discard the failed status and the kept findings).
+  const err = redact(`failed: ${error}`).slice(0, 2000);
+  // Record each finding's ORIGINAL fingerprint digest before redaction can alter it (issue #1078).
+  const kept =
+    findings && findings.length > 0
+      ? serialiseRedacted(findings.map((f) => ({ ...f, filedFingerprintSha: f.filedFingerprintSha ?? fingerprintSha(f.fingerprint) })))
+      : null;
+  await syncTx(data.source().db, (t) =>
+    t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ?", [
+      err,
+      kept,
+      now.toISOString(),
+      sweepKey,
+    ]),
+  );
+}
+
+/** How many times one failed sweep's filing is replayed before it is left `failed` for an operator. */
+export const MAX_FILING_REPLAYS = 5;
+
+/** Failed sweeps still eligible for replay (kept findings, attempts below the cap), oldest first. */
+export function replayableSweeps(data: DataLayer, excludeKey = ""): FrictionSweepRow[] {
+  return data
+    .source()
+    .db.all<FrictionSweepRow>(
+      "SELECT * FROM friction_sweeps WHERE status = 'failed' AND findings IS NOT NULL AND findings <> '' AND replay_attempts < ? AND sweep_key <> ? ORDER BY created_at, sweep_key",
+      [MAX_FILING_REPLAYS, excludeKey],
     );
 }
 
-/** Mark a sweep row `failed` (the filing step errored after collection). */
-export async function markFailed(data: DataLayer, sweepKey: string, error: string, now: Date): Promise<void> {
-  await frictionSweeps(data).update(sweepKey, { status: "failed", error: redact(`failed: ${error}`).slice(0, 2000), updated_at: now.toISOString() });
+export interface ReplayDeps {
+  github: FrictionGithub;
+  config: FrictionConfig;
+  /** Whether the REPLAYING sweep still holds the singleton lease (re-checked before every write). */
+  leaseHeld: () => boolean;
+}
+
+export interface ReplayResult {
+  replayed: string[];
+  failed: string[];
+}
+
+/** Durable replay of failed filings (issue #1078): re-file every failed sweep's kept findings under
+ *  ITS OWN sweep key, so the per-sweep markers reconcile anything the failed attempt already wrote
+ *  (issue #1077) — a replay never duplicates an issue or a comment. Run by the lease-holding sweep
+ *  in its release step (every outcome, incl. no-op sweeps). Success marks the old sweep `filed`; failure bumps `replay_attempts`. A lost
+ *  lease stops the pass immediately (the successor replays instead). */
+/** The sweep's release step (issue #1073/#1078), shared by EVERY outcome — filed, no-op (no new
+ *  signals), failed, analyst SLA: while `holder` still holds the lease, replay earlier failed filings
+ *  (best-effort), then release the lease. Returns whether the lease was released. */
+export async function replayAndRelease(
+  data: DataLayer,
+  holder: string,
+  deps: Omit<ReplayDeps, "leaseHeld">,
+  now: () => Date,
+  onReplay: (r: ReplayResult | { error: string }) => void = () => {},
+): Promise<boolean> {
+  if (holder === "") return false;
+  if (leaseHeldBy(data, holder, now())) {
+    try {
+      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder);
+      if (r.replayed.length + r.failed.length > 0) onReplay(r);
+    } catch (err) {
+      onReplay({ error: String(err) });
+    }
+  }
+  return releaseLease(data, holder, now());
+}
+
+/** Synchronous success bookkeeping for a replay (mirrors {@link recordFiled}); callers fence it. */
+function recordReplayFiled(db: SyncTx, sweepKey: string, res: FileResult, at: string): void {
+  db.exec(
+    "UPDATE friction_sweeps SET status = 'filed', error = NULL, replay_attempts = replay_attempts + 1, created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ?",
+    [res.created.join("\n") || null, res.updated.join("\n") || null, res.created.length, res.updated.length, res.skipped, at, sweepKey],
+  );
+  for (const [action, urls] of [["opened", res.created], ["updated", res.updated]] as const) {
+    for (const url of urls) {
+      db.exec("INSERT OR IGNORE INTO friction_filings (sweep_key, action, issue_url, created_at) VALUES (?, ?, ?, ?)", [sweepKey, action, url, at]);
+    }
+  }
+}
+
+export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = ""): Promise<ReplayResult> {
+  const out: ReplayResult = { replayed: [], failed: [] };
+  // One dedupe scan per pass, not per replayed sweep (kept current with every create/reopen).
+  const issueIndex: { value?: FrictionIssueIndex } = {};
+  for (const row of replayableSweeps(data, excludeKey)) {
+    if (!deps.leaseHeld()) break;
+    const { findings, malformed } = parseFindings(row.findings ?? "", { trusted: true });
+    const key = row.sweep_key;
+    try {
+      const res = await fileFindings(
+        {
+          github: deps.github,
+          config: deps.config,
+          window: { start: row.window_start, end: row.window_end },
+          observed: (fps) => observedSignalCounts(data, key, fps),
+          leaseHeld: deps.leaseHeld,
+          evidenceLinks: (fps) => signalRunUrls(data, key, fps),
+          sweepKey: key,
+          issueIndex,
+        },
+        findings,
+        malformed,
+      );
+      // Fence the bookkeeping INSIDE a queued synchronous transaction (syncTx): the lease re-check and
+      // the writes are one critical section that never joins another handler's open, awaiting
+      // transaction on the shared connection (whose rollback would silently discard them).
+      const held = await syncTx(data.source().db, (t) => {
+        if (!deps.leaseHeld()) return false;
+        recordReplayFiled(t, key, res, now.toISOString());
+        return true;
+      });
+      if (!held) break;
+      out.replayed.push(key);
+    } catch (err) {
+      // Lease loss is not a filing failure: it must not consume a replay attempt (the successor
+      // replays instead), and an expired holder writes nothing.
+      if (err instanceof LeaseLostError) break;
+      // A failed replay may have committed a GitHub write whose response was lost (e.g. createIssue
+      // landed, then a 502): the cached index no longer mirrors GitHub, so drop it and let the next
+      // replay re-list and reconcile instead of filing a duplicate.
+      issueIndex.value = undefined;
+      const held = await syncTx(data.source().db, (t) => {
+        if (!deps.leaseHeld()) return false;
+        t.exec("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
+          redact(`failed (replay): ${String(err)}`).slice(0, 2000),
+          now.toISOString(),
+          key,
+        ]);
+        return true;
+      });
+      if (!held) break;
+      out.failed.push(key);
+    }
+  }
+  return out;
 }
