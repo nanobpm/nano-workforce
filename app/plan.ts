@@ -1157,6 +1157,14 @@ export async function startPlan(
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    // Heal a sibling's dispatch-failure fold (PR #1504 review): if a concurrent start's create failed
+    // while ours was in flight, it folded this shared keyless row to `failed`. That fold requires
+    // process_key IS NULL, so once our key is bound it can no longer fire — re-reading now is race-free.
+    // Restore `planning` so the lock acquire does not reject our healthy instance.
+    const bound = await table.get(parsed.planKey);
+    if (bound?.status === "failed" && bound.process_key === processKey) {
+      await table.update(parsed.planKey, { status: "planning", updated_at: now() });
+    }
     // The instance may already have reached `lock-acquire` and been refused by the exact incarnation
     // fence while its key was unbound: wake it now that the key is bound (a lost wake falls back to
     // the lock-recheck timer).

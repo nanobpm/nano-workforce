@@ -250,6 +250,28 @@ test("dispatch-failure recovery preserves a concurrently bound plan", async () =
   assertEquals(stores.plans.rows[0].process_key, "LIVE-PI");
 });
 
+test("a healthy launch binding after a sibling's failed dispatch restores planning", async () => {
+  const PLAN_KEY = "owner/repo#13";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const engine = {
+    // While B's create is pending, sibling A's dispatch fails and folds the shared keyless row.
+    createInstance: () => {
+      stores.plans.rows[0].status = "failed";
+      return Promise.resolve({ processInstanceKey: "B-PI" });
+    },
+    publishMessage: () => Promise.resolve(),
+  } as any;
+  const issue = { repo: "owner/repo", number: 13, url: "https://github.com/owner/repo/issues/13", planKey: PLAN_KEY };
+  await startPlan(memData(stores), engine, issue, "epic/x");
+  assertEquals(stores.plans.rows[0].status, "planning");
+  assertEquals(stores.plans.rows[0].process_key, "B-PI");
+});
+
 function memData(stores: Record<string, { rows: any[]; key: string }>, beforeExec?: () => void) {
   return {
     // Models only the dispatch-failure recovery CAS: UPDATE plans SET status, updated_at
