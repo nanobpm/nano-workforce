@@ -1,3 +1,12 @@
+## [0.274.2](https://github.com/nanobpm/nano-workforce/compare/v0.274.1...v0.274.2) (2026-12-18)
+
+### Bug Fixes
+
+* **convergence:** fail fast on a missing PR workspace and record the servicing worker ([#1450](https://github.com/nanobpm/nano-workforce/issues/1450)) ([fc0d824](https://github.com/nanobpm/nano-workforce/commit/fc0d824e74760fcee60f892eaa85b3d758727a36)), closes [#1424](https://github.com/nanobpm/nano-workforce/issues/1424)
+* **convergence:** reject cross-repo (fork) PRs at submit with a 400 ([#1442](https://github.com/nanobpm/nano-workforce/issues/1442)) ([7d5644a](https://github.com/nanobpm/nano-workforce/commit/7d5644abcd462b7b5ab49ba0d1ed0429a3d022d2)), closes [#969](https://github.com/nanobpm/nano-workforce/issues/969)
+* **merge:** harden merge-train eviction — generation-scoped withdrawals, prospective lane order, lock-section deadlines ([#1428](https://github.com/nanobpm/nano-workforce/issues/1428)) ([c945573](https://github.com/nanobpm/nano-workforce/commit/c9455730ac73d978685c05e398a5520d3984d850)), closes [#1246](https://github.com/nanobpm/nano-workforce/issues/1246)
+* **prompt:** name the routing facts a skipped producer must still populate ([#1438](https://github.com/nanobpm/nano-workforce/issues/1438)) ([70f9052](https://github.com/nanobpm/nano-workforce/commit/70f90524228c4530604d838749d31ca225426b0a)), closes [#1402](https://github.com/nanobpm/nano-workforce/issues/1402)
+
 ## [0.274.1](https://github.com/nanobpm/nano-workforce/compare/v0.274.0...v0.274.1) (2026-12-18)
 
 ### Documentation
