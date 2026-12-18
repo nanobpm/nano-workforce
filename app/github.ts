@@ -4269,8 +4269,9 @@ export async function promoteFirstPushDraft(
 ): Promise<FirstPushDraftPromotion> {
   const deadline = Date.now() + timeoutMs;
   const [owner, name] = repo.split("/");
-  const query =
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}";
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}",
+  );
   try {
     let raw: unknown;
     if (await useGh()) {
