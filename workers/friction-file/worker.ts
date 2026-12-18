@@ -44,6 +44,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
         observed: (fps) => observedSignalCounts(app.data, sweepKey, fps),
         leaseHeld: () => leaseHeldBy(app.data, sweepKey, new Date()),
         evidenceLinks: (fps) => signalRunUrls(app.data, sweepKey, fps),
+        sweepKey,
       },
       findings,
       malformed,
@@ -51,7 +52,8 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   } catch (err) {
     // The error path must still release the singleton lease (issue #1073): report `failed` so the
     // model routes to the release step instead of parking the sweep on an incident. A finding filed
-    // before the error carries its fingerprint marker, so the next sweep comments rather than re-files.
+    // before the error carries its fingerprint and per-sweep markers, so a replay of this job reconciles
+    // rather than re-posts (issue #1077) and the next sweep comments rather than re-files.
     app.log.warn("friction file failed", { sweepKey, error: String(err) });
     if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date());
     return { fileStatus: "failed", createdIssues: [], updatedIssues: [], createdCount: 0, updatedCount: 0, skippedCount: 0 };

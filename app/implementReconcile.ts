@@ -22,7 +22,7 @@
 import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
 import type { BranchLookup, ComparisonLookup, PrCreator } from "./featureReconcile.ts";
-import type { HeadPr } from "./github.ts";
+import { type HeadPr, RECOVERED_DRAFT_MARKER } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
@@ -61,6 +61,18 @@ export interface ReconcileImplementInput {
   /** Whether the supervisor's post-round push SUCCEEDED (issue #1193). With an auth-fault `question` it
    *  marks a FALSE "restore GitHub auth" escalation: reconcile the pushed branch instead of paging. */
   supervisorPushed?: boolean;
+  /** The head SHA the supervisor reported pushing for THIS run's implement round (issue #1198) — the
+   *  per-run branch-ownership proof. A plan-local task id (`t1`) does not make `feat/<id>` globally
+   *  unique, so its pushed branch is auto-opened ONLY when the remote branch head is exactly this SHA:
+   *  the branch then carries this run's own push, never another plan's leftover. The caller must pass
+   *  only a RUN-AUTHORED head (`runAuthoredHead`: the SHA is among this run's own commits) — a re-push
+   *  of an unchanged leftover head reports `pushed: true` too, and is not ownership evidence. */
+  pushedHead?: unknown;
+  /** Whether the slice's remote branch was CONFIRMED ABSENT when this slice started (issue #1198,
+   *  recorded in run state by `pr.slice-branch` as `sliceBranchAbsentAtStart`). The second half of the
+   *  plan-local ownership proof: a run-authored head on top of a LEFTOVER branch (another plan's prior
+   *  commits) is not this run's branch. Only a literal `true` counts — absent/unknown fails closed. */
+  branchAbsentAtStart?: unknown;
 }
 
 /** The reconcile decision. `reconciled` is the `ic_reconcile_gw` gate: true → adopt-and-converge (with
@@ -258,6 +270,8 @@ export function recoveredPrBody(issueKey: string, branch: string, subjectKey?: s
     `result, or a crash mid-implementation), so the implement-cell reconcile opened this PR from the`,
     `pushed branch (issue #1138) instead of re-running the implementation. Opened as a draft because`,
     `the agent never vouched for it as review-ready.`,
+    "",
+    RECOVERED_DRAFT_MARKER,
   ].join("\n");
 }
 
@@ -291,6 +305,7 @@ async function reconcileImplementCore(
   const branches = reconcileBranches(taskId, input.branch);
   const base = str(input.baseBranch);
   let adopt: HeadPr | null = null;
+  let adoptBranch: string | null = null;
   let ambiguous: { branch: string; prs: HeadPr[] } | null = null;
   for (const branch of branches) {
     let prs: HeadPr[] | null;
@@ -312,6 +327,7 @@ async function reconcileImplementCore(
     }
     if (verdict.kind === "one") {
       adopt = verdict.pr;
+      adoptBranch = branch;
       break;
     }
   }
@@ -323,6 +339,19 @@ async function reconcileImplementCore(
       ...escalate,
       evidence: `ambiguous: ${ambiguous.prs.length} open PRs (${nums}) from ${ambiguous.branch} into ${base ?? "any base"}`,
     };
+  }
+  if (adopt && adoptBranch && deliver && globallyUniqueIssueNumber(taskId) === null) {
+    // #1198 review: a plan-local branch name (`feat/t1`) is not globally unique, so an open PR on it may
+    // be another plan's leftover — or the PR a prior pass created right before the branch moved (the
+    // post-create re-read escalated, but the PR stayed open). Adopt it ONLY when the branch head is
+    // still exactly this run's supervisor-reported push; otherwise escalate unverified.
+    let head: string | null;
+    try {
+      head = await deliver.branch(parsed.repo, adoptBranch, token);
+    } catch {
+      return escalate;
+    }
+    if (!head || !ownsPlanLocalBranch(head, input, adoptBranch, taskId)) return escalate;
   }
   if (adopt) {
     return {
@@ -363,11 +392,16 @@ async function reconcileImplementCore(
       // a plan-local id (`t1`) may name another plan's leftover branch. Auto-open ONLY the
       // deterministic branch of a globally-unique id, and only when its commits reference `#<N>`
       // (checked in openPrFromAheadBranch). Any other pushed branch escalates unverified.
+      if (branch !== implementCellBranch(taskId)) return escalate;
       const issueNumber = globallyUniqueIssueNumber(taskId);
-      if (issueNumber === null || branch !== implementCellBranch(taskId)) return escalate;
+      // Issue #1198: a plan-local id is owned by THIS run only when the remote head is exactly the SHA
+      // the supervisor reported pushing for this run (verified per-run ownership); anything else —
+      // no reported head, or a head that moved/belongs to another plan — escalates unverified.
+      if (issueNumber === null && !ownsPlanLocalBranch(head, input, branch, taskId)) return escalate;
       // Attribute the CHILD's own issue (issue #1143) — `issue-<N>` names an issue in the run's repo,
-      // which for an epic slice is NOT the epic subject `parsed.prKey`.
-      const issueKey = `${parsed.repo}#${issueNumber}`;
+      // which for an epic slice is NOT the epic subject `parsed.prKey`. A plan-local slice has no issue
+      // of its own, so it is attributed to the run's subject.
+      const issueKey = issueNumber === null ? parsed.prKey : `${parsed.repo}#${issueNumber}`;
       const outcome = await openPrFromAheadBranch(
         parsed.repo,
         branch,
@@ -376,9 +410,21 @@ async function reconcileImplementCore(
         token,
         recoveredPrTitle(issueKey, taskId),
         recoveredPrBody(issueKey, branch, parsed.prKey),
-        issueNumber,
+        issueNumber ?? undefined,
       );
       if (outcome.kind === "created") {
+        // #1198 review: the ownership check above is a SNAPSHOT of a mutable branch name — another run
+        // may have moved it before the create, so the PR could carry a head that is not this run's push.
+        // Re-read the head AFTER creation and fail closed (unverified) unless it is still this run's SHA.
+        if (issueNumber === null) {
+          let after: string | null;
+          try {
+            after = await deliver.branch(parsed.repo, branch, token);
+          } catch {
+            return escalate;
+          }
+          if (!after || !ownsPlanLocalBranch(after, input, branch, taskId)) return escalate;
+        }
         return {
           reconciled: true,
           status: "opened",
@@ -456,6 +502,7 @@ export async function openPrFromAheadBranch(
   title: string,
   body: string,
   requireIssueRef?: number,
+  draft = true,
 ): Promise<AheadBranchOutcome> {
   try {
     const cmp = await io.compare(repo, base, branch, token);
@@ -469,7 +516,7 @@ export async function openPrFromAheadBranch(
   }
   if (!io.createPr) return { kind: "unknown" };
   try {
-    const created = await io.createPr(repo, branch, base, title, body, true, token);
+    const created = await io.createPr(repo, branch, base, title, body, draft, token);
     if (!created || !Number.isFinite(created.number) || created.number <= 0) return { kind: "unknown" };
     return { kind: "created", number: created.number };
   } catch {
@@ -484,6 +531,27 @@ export function globallyUniqueIssueNumber(taskId: string): number | null {
   if (!m) return null;
   const n = Number(m[1]);
   return Number.isSafeInteger(n) ? n : null;
+}
+
+/** Per-run ownership proof (issue #1198): the remote branch head equals the head SHA the supervisor
+ *  reported pushing for this run. Compared case-insensitively; a blank/absent reported head never owns. */
+export function ownsByRunPush(remoteHead: string, pushedHead: unknown): boolean {
+  const want = str(pushedHead)?.toLowerCase();
+  return want !== undefined && remoteHead.trim().toLowerCase() === want;
+}
+
+/** Plan-local branch ownership (issue #1198): this run CREATED the branch (it was confirmed absent at
+ *  slice start) AND the remote head is this run's own pushed head. The slice-start absence marker is
+ *  probed ONLY for the deterministic `sliceBranchCreate(taskId)` branch, so it proves nothing about any
+ *  other branch name — a different (e.g. reported custom) branch never owns (#1198 review). Fails closed. */
+export function ownsPlanLocalBranch(
+  remoteHead: string,
+  input: Pick<ReconcileImplementInput, "pushedHead" | "branchAbsentAtStart">,
+  branch: string,
+  taskId: string,
+): boolean {
+  const probed = sliceBranchCreate(taskId);
+  return probed !== null && branch === probed && input.branchAbsentAtStart === true && ownsByRunPush(remoteHead, input.pushedHead);
 }
 
 /** Whether any commit message references issue `#<n>` OF `repo` (word-bounded, so `#11` never matches

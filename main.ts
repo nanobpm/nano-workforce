@@ -21,14 +21,16 @@ import { Server } from "node:http";
 import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urban";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
+import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
-import { checkGhTransportAtStartup, sampleGhQuota } from "./app/github.ts";
+import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
 import { beginGithubQuotaPass, endGithubQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, scheduleNextGithubPass } from "./app/githubTransient.ts";
+import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce } from "./app/service.ts";
+import { MAX_ROUNDS, pollOnce, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
 
 // Issue #959: register the app-owned, merge-aware `pull_requests__tracking` read model BEFORE the
@@ -148,6 +150,16 @@ if (httpServer instanceof Server) {
   app.log.warn("agentic channel not mounted: app.httpServer is not a node:http Server on this host");
 }
 
+// Loopback-only `GET /agentic/mode` (issue #1211): the nano gateway probes it to decide whether a
+// remote peer may reach `/agentic` without gateway credentials. Report the EFFECTIVE mode — SECURE
+// only when the channel actually mounted with a secret; LOCAL / disabled / unmounted → `local`, so
+// the exemption fails closed.
+let agenticModeTeardown: (() => void) | undefined;
+if (httpServer instanceof Server) {
+  const effectiveMode = agentic !== undefined && agenticSecret ? "secure" : "local";
+  agenticModeTeardown = mountAgenticModeEndpoint(httpServer, () => effectiveMode);
+}
+
 // Standalone `/console` redirect (issue #771). Running behind the nano console, the console origin
 // serves `/console/*` and the reverse proxy strips its app-view prefix before the app ever sees a
 // request — but STANDALONE, the UI's `/console` links land on this app's own port, where nothing
@@ -208,10 +220,16 @@ async function pollLoop(): Promise<void> {
     beginGithubQuotaPass();
   }
   try {
-    if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github });
+    if (app.data) {
+      const data = app.data;
+      await withGithubStage("poller", () => pollOnce(data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github }));
+    }
   } catch (err) {
     console.error("poll error:", err);
   }
+  // GitHub quota observability (issue #1345): sample the free `GET /rate_limit` every tick, persist the
+  // buffered per-call records, roll up complete hours.
+  if (app.data) sampleGithubUsage(app.data, await withGithubStage("poller", () => fetchRateLimit(GITHUB_TOKEN)), Date.now());
   if (github) {
     // gh mode hides response headers, so sample the quota explicitly there.
     await sampleGhQuota();
@@ -236,6 +254,11 @@ async function drainAndExit(): Promise<void> {
     try {
       consoleRedirectTeardown();
     } catch { /* best-effort redirect teardown */ }
+  }
+  if (agenticModeTeardown) {
+    try {
+      agenticModeTeardown();
+    } catch { /* best-effort mode-endpoint teardown */ }
   }
   // Tear the agentic families + hub down (releases the WS clients) before the app stops its HTTP
   // server, which the channel shares.

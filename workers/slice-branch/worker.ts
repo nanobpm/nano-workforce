@@ -16,13 +16,82 @@
 // a retry (record-implementing → implement-task) stays in the same instance and re-reads the SAME
 // value, so the durable WIP checkpoint restore matches.
 //
-// PURE: no I/O. An implausible/missing `task.id` emits nothing (degrades to the agent cutting its own
-// branch) rather than an unusable branch.create.
+// An implausible/missing `task.id` emits nothing (degrades to the agent cutting its own branch) rather
+// than an unusable branch.create.
+//
+// Issue #1198: it also records `sliceBranchAbsentAtStart` — whether the slice branch was CONFIRMED absent
+// on the remote before this run touched it. That is the "this run created the branch" half of the
+// plan-local ownership proof `pr.reconcile-implement` requires; any unknown (no repo, lookup failure)
+// records `false` (fail closed). Runs once per implement-cell instance, so a retry keeps the original.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { fetchBranchHeadStrict } from "../../app/github.ts";
+import { classifyGithubError } from "../../app/githubTransient.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
 
 interface In {
   task?: unknown;
+  subjectKey?: unknown;
+}
+
+/** The run-state marker read by `pr.reconcile-implement` (issue #1198). */
+export const SLICE_BRANCH_ABSENT_VAR = "sliceBranchAbsentAtStart";
+
+/** Reads the remote branch head: `null` ONLY for a confirmed-absent ref; throws on any unknown. It
+ *  should honour `opts.timeoutMs` (kill its child / abort its request) — the caller also races it. */
+export type HeadProbe = (repo: string, branch: string, token: string, opts: { timeoutMs?: number }) => Promise<string | null>;
+
+/** Per-attempt deadline for the absence probe. This step runs BEFORE the SLA-protected implement
+ *  subprocess, so an unbounded read here could stall the slice indefinitely. The WHOLE retry
+ *  budget (`PROBE_TIMEOUT_MS * PROBE_ATTEMPTS`) must stay well inside the default 60s job lock,
+ *  or the job could be redelivered while the handler is still probing. */
+export const PROBE_TIMEOUT_MS = 20_000;
+/** Total attempts (first try + retries) before the probe gives up and records not-absent. */
+export const PROBE_ATTEMPTS = 2;
+
+class ProbeTimeoutError extends Error {}
+
+/** Race one probe attempt against a hard deadline, so even a probe that ignores `timeoutMs` cannot
+ *  hang the job. The timer is always cleared, so no handle outlives the attempt. */
+async function boundedAttempt(run: () => Promise<string | null>, timeoutMs: number): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ProbeTimeoutError(`branch absence probe timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([run(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Record whether `branch` was confirmed absent at slice start; any unknown → `false` (fail closed). A
+ *  read failure is classified (#1252) for the log but never fails the job: a missing proof only makes a
+ *  later plan-local reconcile escalate instead of auto-adopting, which is the safe direction. */
+export async function probeSliceBranchAbsent(
+  subjectKey: unknown,
+  branch: string,
+  probe: HeadProbe,
+  token: string,
+  log?: (msg: string, data: Record<string, unknown>) => void,
+  bounds: { timeoutMs?: number; attempts?: number } = {},
+): Promise<boolean> {
+  const parsed = parsePr(subjectKey);
+  if (!parsed) return false;
+  const timeoutMs = bounds.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const attempts = Math.max(1, bounds.attempts ?? PROBE_ATTEMPTS);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return (await boundedAttempt(() => probe(parsed.repo, branch, token, { timeoutMs }), timeoutMs)) === null;
+    } catch (err) {
+      const timedOut = err instanceof ProbeTimeoutError;
+      const failure = classifyGithubError(err);
+      log?.("slice-branch: absence probe failed", { branch, attempt, timedOut, cause: failure.cause, transient: failure.transient });
+    }
+  }
+  // Every attempt failed or timed out: an unknown is never proof of absence (fail closed).
+  log?.("slice-branch: absence probe exhausted; recording not-absent", { branch, attempts });
+  return false;
 }
 
 export function sliceTaskId(task: unknown): string | null {
@@ -31,9 +100,17 @@ export function sliceTaskId(task: unknown): string | null {
   return typeof id === "string" ? id : null;
 }
 
-const handler: AppJobHandler<In, Record<string, unknown>> = async (job) => {
-  const branchCreate = sliceBranchCreate(sliceTaskId(job.variables.task));
-  return branchCreate !== null ? { [AGENT_TASK_BRANCH_CREATE_VAR]: branchCreate } : {};
-};
+export function makeHandler(probe: HeadProbe): AppJobHandler<In, Record<string, unknown>> {
+  return async (job, app) => {
+    const branchCreate = sliceBranchCreate(sliceTaskId(job.variables.task));
+    if (branchCreate === null) return { [SLICE_BRANCH_ABSENT_VAR]: false };
+    const absent = await probeSliceBranchAbsent(job.variables.subjectKey, branchCreate, probe, process.env.GITHUB_TOKEN ?? "", (m, d) =>
+      app?.log?.warn(m, d),
+    );
+    return { [AGENT_TASK_BRANCH_CREATE_VAR]: branchCreate, [SLICE_BRANCH_ABSENT_VAR]: absent };
+  };
+}
+
+const handler = makeHandler(fetchBranchHeadStrict);
 
 export default handler;

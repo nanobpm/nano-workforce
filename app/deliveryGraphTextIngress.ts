@@ -10,6 +10,7 @@
 // #460 boundary (dispatch is an operator action on a staged proposal) is untouched.
 
 import type { DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
+import { completionPolicyErrors } from "./deliveryGraph.ts";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import { proposalReviewUrl } from "./deliveryGraphProposals.ts";
 import { validateDeliveryGraphShape } from "./deliveryGraphShape.ts";
@@ -115,6 +116,15 @@ export async function parseAndCompileText(
     // four doors, rather than leaking a partial/unhandled failure.
     const message = err instanceof Error ? err.message : String(err);
     return { ok: false, status: 400, body: { ok: false, error: `graph failed to compile: ${message}` } };
+  }
+  // Issue #553: the authoring-time completion-policy gate (preview/stage/save/import). It is NOT in
+  // the shared compiler (`validateDeliveryGraph`), so dispatching or running an already-staged graph is
+  // unaffected — only a NEW authoring submission must declare a policy on every PR-producing node.
+  if (compiled.ok) {
+    const policyErrors = completionPolicyErrors(parsed.graph);
+    if (policyErrors.length > 0) {
+      compiled = { ok: false, errors: policyErrors.map(({ path, message }) => ({ path, message })) };
+    }
   }
   if (!compiled.ok) {
     return {

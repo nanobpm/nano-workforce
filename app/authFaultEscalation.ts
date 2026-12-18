@@ -184,3 +184,17 @@ const DECISION_CUE = /\b(?:should|which|whether|decide|choose|prefer)\b/i;
 
 /** A credential noun left over after the GitHub auth span is stripped names a DIFFERENT credential. */
 const FOREIGN_CREDENTIAL_CUE = /\b(?:keys?|secrets?|passwords?|api)\b/i;
+
+/** The supervisor's pushed head ONLY when it is run-bound (issue #1198 review): the head must be one of
+ *  the commits THIS run authored (`io.nanobpm.agentResult.commits` — the finalizer's `startSha..HEAD`).
+ *  A successful re-push of an unchanged pre-existing head (e.g. another plan's leftover `feat/t1` the
+ *  agent resumed) reports `pushed: true` with that old SHA but no new commits, so it is NOT ownership
+ *  evidence and yields `null` (fail closed). Absent/malformed `commits` also yields `null`. */
+export function runAuthoredHead(vars: Record<string, unknown> | null | undefined): string | null {
+  const { head } = supervisorPush(vars);
+  if (!head) return null;
+  const commits = field(vars?.[AGENT_RESULT_KEY], "commits");
+  if (!Array.isArray(commits)) return null;
+  const want = head.toLowerCase();
+  return commits.some((c) => typeof c === "string" && c.trim().toLowerCase() === want) ? head : null;
+}

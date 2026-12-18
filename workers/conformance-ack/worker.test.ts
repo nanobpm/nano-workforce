@@ -36,7 +36,7 @@ test("conformance-ack: settles the review at reviewed and appends the operator n
   const rows = [{ plan_key: "owner/repo#7", review_status: "reviewing", summary: "slice 2 reduced" }];
   const app = fakeApp(rows);
   const out = await handler({ variables: { planKey: "owner/repo#7", note: "filed follow-up #9" } } as any, app);
-  assertEquals(out, {});
+  assertEquals(out, { status: null, pr: null, branch: null, "io.nanobpm.agentResult": null });
   assertEquals(rows[0].review_status, "reviewed");
   assertEquals(rows[0].summary, "slice 2 reduced\n\nOperator ack: filed follow-up #9");
 });

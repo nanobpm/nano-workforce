@@ -16,6 +16,24 @@ if this run was cancelled"** protocol with a status URL is appended to these ins
 the status URL) and stop immediately if it reports the run cancelled — follow its rules
 for an unreachable URL. Re-check right before the push — a cancel can land anytime.
 
+<!-- workspace-contract:begin -->
+## No provisioned workspace — fail fast, never escalate
+
+This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails (the variables are unset, or your current directory is not a git checkout), the worker
+host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
+
 ## Job input (`job.variables`)
 
 | var        | meaning                                                        |
@@ -416,3 +434,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

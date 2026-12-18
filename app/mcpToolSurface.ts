@@ -106,7 +106,17 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * remedy, so agents can triage open PRs with no convergence loop (orphaned / bot / external) and
  * adopt them — the issue's explicit operator API/MCP acceptance. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 66;
+/*
+ * RAISE PROVENANCE — 66 → 67 (issue 1262): the read-only `getCapacitySummary` door (the scriptable
+ * read of the velocity/capacity view). Read/orient doors stay exposed per the x-mcp convention.
+ * Deliberate, documented growth.
+ */
+/*
+ * RAISE PROVENANCE — 67 → 68 (issue 1345): the read-only `getGithubUsage` door (the scriptable read of
+ * the velocity GitHub-quota view). Its sibling ingest door `ingestGithubAgentCalls` is x-mcp excluded.
+ * Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 68;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -194,8 +204,15 @@ export const MCP_TOOL_COUNT_BUDGET = 66;
  * RAISE PROVENANCE — 100_000 → 101_000 (issue 1223): the read-only `listUnmanagedPrs` door and its
  * `adoptPr` remedy (see MCP_TOOL_COUNT_BUDGET). Measured 100,785 bytes serialized. Deliberate,
  * documented growth of a new operator surface — not schema fat.
+ *
+ * RAISE PROVENANCE — 101_000 → 102_000 (issue 1262): the read-only `getCapacitySummary` door (see
+ * MCP_TOOL_COUNT_BUDGET). Measured 101,470 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 101_000;
+/*
+ * RAISE PROVENANCE — 102_000 → 102_800 (issue 1345): the read-only `getGithubUsage` door (see
+ * MCP_TOOL_COUNT_BUDGET). Measured 102,306 bytes serialized. Deliberate, documented growth.
+ */
+export const MCP_SURFACE_BYTES_BUDGET = 102_800;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

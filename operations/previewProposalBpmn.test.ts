@@ -20,8 +20,8 @@ const GITHUB_ENV: Record<string, string> = { NANO_PR_GITHUB_TRANSPORT: "token", 
 const SIDE_EFFECTING = {
   name: "release runbook",
   nodes: [
-    { id: "open-b", kind: "agent", agent: { jobType: "senior:demo", prompt: "un-draft + merge #B" } },
-    { id: "cut", kind: "agent", agent: { jobType: "senior:demo", prompt: "cut the release" } },
+    { id: "open-b", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "un-draft + merge #B" } },
+    { id: "cut", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "cut the release" } },
   ],
   edges: [{ from: "open-b", to: "cut" }],
 };

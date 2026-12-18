@@ -199,11 +199,59 @@ export interface CommandResult {
 export interface ProbeExec {
   httpGet(url: string, headers: Record<string, string>): Promise<HttpResponse>;
   run(command: string, env: Record<string, string | undefined>): Promise<CommandResult>;
+  /** OPTIONAL in-process read of the app's own lineage read-model for `root` (issue #1141), returning
+   * the same `{ items: [...] }` envelope `GET /app/api/lineage?root=` serves. The `epic` kind reads
+   * its OWN app's data, so the worker wires this to `app.data` and never loops out over
+   * `NANO_WORKFORCE_BASE_URL` — a public base behind a gateway/auth proxy answered that self-call 401
+   * on every poll. Absent (a bare executor / tests) → the HTTP read is used. */
+  readLineage?(root: string): Promise<unknown>;
+}
+
+/** A probe that CANNOT observe its target (issue #1141): a permanent read failure — bad/missing
+ * credential, an unauthenticated self-read, a nonexistent repo, an absent or incompatible `gh` —
+ * that no amount of polling can clear. Reporting it as "not ready" would park the gate silently until
+ * its (multi-day) timeout, so {@link probeOnce} THROWS this instead and the worker lets it fail the
+ * job: the engine raises an incident carrying the message promptly. Transient failures (network,
+ * 5xx, 403 rate limit) never throw — they stay "not ready" and retry within the bounded wait. */
+export class ProbeUnobservableError extends Error {
+  override name = "ProbeUnobservableError";
+}
+
+/** The FIRST non-blank stderr line of a failed command, redacted and length-capped, so a probe
+ * detail says WHY a read failed (`HTTP 404: Not Found …`) instead of an opaque "gh api failed". */
+export function commandErrorSummary(out: CommandResult): string {
+  // Redact the WHOLE stderr first: splitting first would cut a credential that spans a line break
+  // out of `redactString`'s newline-safe handling and leak its head (PR #1284 review).
+  const redacted = redactString(out.stderr);
+  const line = redacted.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "";
+  const text = line === "" ? `exit ${out.code}` : line;
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+}
+
+/** Whether a failed `gh` read is PERMANENT (issue #1141): the CLI is absent (127), unauthenticated, or
+ * the target is invisible/absent (401/404/410), or the CLI rejects the invocation (too old for a flag).
+ * 403 is deliberately excluded — GitHub also uses it for a transient rate limit. */
+export function isPermanentGhFailure(out: CommandResult): boolean {
+  if (out.code === 127) return true;
+  return /\bHTTP (401|404|410)\b|Bad credentials|Not Found|gh auth login|not logged in|authentication (required|failed)|unknown (flag|shorthand flag|command)|command not found/i.test(
+    out.stderr,
+  );
+}
+
+/** Classify a failed `gh` read for `kind`: throw {@link ProbeUnobservableError} when permanent, else a
+ * not-ready result whose detail carries the (redacted) error. */
+function ghReadFailure(kind: string, out: CommandResult): ProbeResult {
+  const why = commandErrorSummary(out);
+  if (isPermanentGhFailure(out)) throw new ProbeUnobservableError(`${kind}: cannot observe target — gh api failed: ${why}`);
+  return { ready: false, detail: `${kind}: gh api failed: ${why} (not ready)` };
 }
 
 // ── Poll-policy defaults ──────────────────────────────────────────────────────────────────────
 /** Default interval between poll attempts (ms) when the descriptor omits `poll.everyMs`. */
 export const DEFAULT_EVERY_MS = 15_000;
+/** The default probe poll cadence as the ISO-8601 duration the delivery-graph compiler/runner seeds when a
+ * wait node declares none (issue #1080) — the ONE derivation of the default cadence string. */
+export const DEFAULT_PROBE_POLL_EVERY: string = msToIsoDuration(DEFAULT_EVERY_MS);
 /** Default bounded budget (ms) when the descriptor omits `poll.timeoutMs` (30 minutes). */
 export const DEFAULT_TIMEOUT_MS = 1_800_000;
 /** Default backoff shape when the descriptor omits `poll.backoff`. */
@@ -1294,13 +1342,14 @@ export async function probeOnce(
     case "github-check": {
       const { repo, ref } = parseRepoRef(probe.target);
       const out = await exec.run(githubCheckCommand(repo, ref), env);
-      if (out.code !== 0) return { ready: false, detail: "github-check: gh api failed (not ready)" };
+      // A check-runs 404 can be a ref not pushed YET, so github-check never raises — but it does say why.
+      if (out.code !== 0) return { ready: false, detail: `github-check: gh api failed: ${commandErrorSummary(out)} (not ready)` };
       return matchGithubCheck(probe.match, parseJson(out.stdout));
     }
     case "capability": {
       const repo = parseReleasesTarget(probe.target);
       const out = await exec.run(githubReleasesCommand(repo), env);
-      if (out.code !== 0) return { ready: false, detail: "capability: gh api failed (not ready)" };
+      if (out.code !== 0) return ghReadFailure("capability", out);
       return matchCapability(probe.match, parseReleases(parseJson(out.stdout)));
     }
     case "pr": {
@@ -1358,7 +1407,15 @@ export async function probeOnce(
         const headers: Record<string, string> = { accept: "application/json" };
         const hookSecret = readEnvOr("NANO_PR_WEBHOOK_SECRET", "", env);
         if (hookSecret) headers["x-hook-secret"] = hookSecret;
-        const resp = await exec.httpGet(url, headers);
+        // Prefer the in-process read (#1141): the app reading its own read-model needs no HTTP hop.
+        const resp = exec.readLineage
+          ? { status: 200, body: JSON.stringify(await exec.readLineage(key.planKey)) }
+          : await exec.httpGet(url, headers);
+        if (PERMANENT_READ_FAILURES.has(resp.status)) {
+          throw new ProbeUnobservableError(
+            `epic: cannot observe target — lineage read HTTP ${resp.status} (check NANO_WORKFORCE_BASE_URL reaches the app and NANO_PR_WEBHOOK_SECRET matches)`,
+          );
+        }
         if (resp.status < 200 || resp.status >= 300) {
           lineage = { ready: false, detail: `epic: lineage read HTTP ${resp.status} (not ready)` };
         } else {
@@ -1377,6 +1434,7 @@ export async function probeOnce(
           }
         }
       } catch (e) {
+        if (e instanceof ProbeUnobservableError) throw e;
         // Error CLASS only — never the raw message (it may carry URL/credential detail), matching the
         // worker's `errorDetail` sanitisation.
         lineage = { ready: false, detail: `epic: lineage read failed (${e instanceof Error ? e.name : "Error"})` };
@@ -1827,3 +1885,7 @@ export function hasEmbeddedUrl(value: string): boolean {
 export function isUrlShaped(value: string): boolean {
   return /^([a-z][a-z0-9+.-]*:\s*)?\/\//i.test(value.trim());
 }
+
+/** Issue #1028: the `detail` prefix a wait gate reports when it was satisfied because its late-bound
+ * target's producer skipped (no target to wait on). Progress keys the node's `skipped` state on it. */
+export const WAIT_SKIPPED_DETAIL_PREFIX = "wait gate: skipped";

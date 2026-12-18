@@ -23,12 +23,13 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
+import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 /** A node's derived lifecycle state. */
 export type DeliveryNodeState = DeliveryGraphNodeProgress["state"];
@@ -136,7 +137,10 @@ export function deriveNodeProgress(input: {
   userTasks: readonly UserTaskFact[];
   incidents: readonly IncidentFact[];
   processInstanceKey: string;
+  /** Per-wait-node cadence from the run seed; `undefined` = the seed is unavailable (cadence unknown). */
   pollEveryByNode?: Readonly<Record<string, string>>;
+  /** Wait nodes whose seeded cadence is the runner's default (no per-node or dispatch override). */
+  pollEveryDefaultedNodes?: ReadonlySet<string>;
   /** The run's process instance ended (COMPLETED/TERMINATED): unreached nodes are `skipped`, not `pending`. */
   instanceEnded?: boolean;
 }): DeliveryNodeProgress[] {
@@ -161,8 +165,9 @@ export function deriveNodeProgress(input: {
     const escTask = input.userTasks.find((t) => t.elementId !== undefined && owningNodeElement(t.elementId, nodeElements) === node.element);
     let escalation: DeliveryNodeEscalation | null = null;
     if (escTask?.elementId) {
-      // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts.
-      const reason = escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
+      // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts;
+      // `…__esc__queue` is the non-cancelling queue-wait capacity alert (issue #1020).
+      const reason = escTask.elementId.endsWith("__esc__queue") ? "capacity" : escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
       escalation = { userTaskKey: escTask.userTaskKey, elementId: escTask.elementId, reason };
     }
     const inc = input.incidents.find((i) => i.elementId !== undefined && owningNodeElement(i.elementId, nodeElements) === node.element);
@@ -179,6 +184,8 @@ export function deriveNodeProgress(input: {
     }
 
     let lastProbe: DeliveryNodeProbe | null = null;
+    // PR #1302 review: the TYPED skip signal the probe publishes; the `detail` string is diagnostic only.
+    let waitSkipped = false;
     if (node.kind === "wait") {
       // Read the probe result (`ready`/`detail`/`observed`) only from a scope this node OWNS: a
       // probeLoop scope, then the node's own element scope. A run-ROOT `ready` carries no producer
@@ -188,7 +195,10 @@ export function deriveNodeProgress(input: {
       // result lands in the node's element scope — once that final attempt COMPLETED it is newer than
       // any (cancelled) loop iteration, so the node scope then wins.
       const finalDone = own.some((e) => e.elementId === `${node.element}_lastAttempt` && e.state === "COMPLETED");
-      const scopes: Map<string, string>[] = [];
+      // The wait TIMED OUT once its boundary fired (the `_lastAttempt` probe was entered) or its timeout
+      // escalation twin is parked (issue #1080).
+      const timedOut = own.some((e) => e.elementId === `${node.element}_lastAttempt`) || escalation?.reason === "timeout";
+      const scopes: { id: string; scope: Map<string, string> }[] = [];
       for (const id of finalDone ? [node.element, `${node.element}_probeLoop`] : [`${node.element}_probeLoop`, node.element]) {
         // A wait has ONE probeLoop instance (polls loop inside it, overwriting its seeded `ready`); if the
         // node was ever re-entered, the newest instance wins — chosen by element-instance key, which the
@@ -201,16 +211,22 @@ export function deriveNodeProgress(input: {
           if (scope?.has("ready") !== true || key === null) continue;
           if (newest === null || key > newest.key) newest = { key, scope };
         }
-        if (newest) scopes.push(newest.scope);
+        if (newest) scopes.push({ id, scope: newest.scope });
       }
-      const scope = scopes[0];
-      if (scope !== undefined) {
+      const picked = scopes[0];
+      if (picked !== undefined) {
+        const scope = picked.scope;
+        // Only the COMPLETED final attempt's node-scope result is post-timeout; anything else read after
+        // the timeout is the last pre-timeout poll and must not read as current.
+        const preTimeout = timedOut && !(finalDone && picked.id === node.element);
         const ready = parseJson(scope.get("ready") ?? "null");
         const detail = parseJson(scope.get("detail") ?? "null");
+        waitSkipped = parseJson(scope.get("waitSkipped") ?? "null") === true;
         lastProbe = {
           ready: typeof ready === "boolean" ? ready : null,
           detail: typeof detail === "string" ? detail : detail === null ? null : JSON.stringify(detail),
           observed: scope.has("observed") ? parseJson(scope.get("observed") ?? "null") || null : null,
+          ...(preTimeout ? { preTimeout: true } : {}),
         };
       }
     }
@@ -259,11 +275,22 @@ export function deriveNodeProgress(input: {
       }
     }
 
+    // Issue #1028: a node that COMPLETED as a no-op because its producer skipped (an agent reporting
+    // `status: "skipped"`, a converge connector with no PR to enroll, a wait with no target) shows as
+    // `skipped`, not `satisfied`.
+    const completedAsSkipped = (): boolean => {
+      if (node.kind === "agent") return parseJson(rootVars.get(agentStatusVar(node.element)) ?? "null") === AGENT_SKIPPED_STATUS;
+      if (node.kind === "wait") return waitSkipped;
+      if (node.kind === "connector") {
+        return own.some((e) => parseJson(varsByScope.get(e.elementInstanceKey)?.get("connectorOutcome") ?? "null") === "skipped");
+      }
+      return false;
+    };
     let state: DeliveryNodeState;
     if (incident) state = "failed";
     else if (escalation && escalation.reason !== "human") state = "escalated";
     else if (body.some((e) => e.state === "ACTIVE")) state = "active";
-    else if (body.some((e) => e.state === "COMPLETED")) state = "satisfied";
+    else if (body.some((e) => e.state === "COMPLETED")) state = completedAsSkipped() ? "skipped" : "satisfied";
     else if (body.some((e) => e.state === "TERMINATED")) state = "skipped";
     else state = input.instanceEnded ? "skipped" : "pending";
 
@@ -276,12 +303,27 @@ export function deriveNodeProgress(input: {
       activeElements: state === "active" || state === "escalated" || state === "failed" ? activeElements : [],
       boundFacts,
       lastProbe,
-      pollEvery: node.kind === "wait" ? (input.pollEveryByNode && Object.hasOwn(input.pollEveryByNode, node.id) ? input.pollEveryByNode[node.id] : null) : null,
+      ...pollCadence(node, input.pollEveryByNode, input.pollEveryDefaultedNodes),
       childRunKeys,
       escalation,
       incident,
     };
   });
+}
+
+/** A wait node's poll cadence (issue #1080): the seeded one — flagged `pollEveryDefaulted` when the seed
+ * records it as the runner's default — else, for a seed that lacks the node, the compiler's default.
+ * An unavailable seed (`byNode` undefined) leaves the cadence unknown (`null`, no flag). Non-wait
+ * nodes have none. */
+function pollCadence(
+  node: ResolvedNodeRef,
+  byNode: Readonly<Record<string, string>> | undefined,
+  defaulted: ReadonlySet<string> | undefined,
+): Pick<DeliveryNodeProgress, "pollEvery" | "pollEveryDefaulted"> {
+  if (node.kind !== "wait" || byNode === undefined) return { pollEvery: null };
+  const configured = Object.hasOwn(byNode, node.id) ? byNode[node.id] : undefined;
+  if (!configured) return { pollEvery: DEFAULT_PROBE_POLL_EVERY, pollEveryDefaulted: true };
+  return defaulted?.has(node.id) ? { pollEvery: configured, pollEveryDefaulted: true } : { pollEvery: configured };
 }
 
 /** Render the graph's mermaid diagram annotated with per-node state classes. */
@@ -299,21 +341,29 @@ export function renderProgressMermaid(diagram: string, nodes: readonly DeliveryN
   return `${lines.join("\n")}\n`;
 }
 
-/** The per-wait-node configured poll cadence, read from the run-root `nodeInputs` seed. */
-function pollEveryFromSeed(raw: string | undefined, nodes: readonly ResolvedNodeRef[]): Record<string, string> {
+/** The per-wait-node poll cadence (and which of those the runner defaulted), read from the run-root
+ * `nodeInputs` seed. `undefined` when the seed is unavailable or unparseable — cadence unknown. */
+export function pollEveryFromSeed(
+  raw: string | undefined,
+  nodes: readonly ResolvedNodeRef[],
+): { byNode: Record<string, string>; defaulted: Set<string> } | undefined {
   const out: Record<string, string> = {};
-  if (raw === undefined) return out;
+  const defaulted = new Set<string>();
+  if (raw === undefined) return undefined;
   const seed = parseJson(raw);
-  if (seed === null || typeof seed !== "object") return out;
+  if (seed === null || typeof seed !== "object") return undefined;
   for (const n of nodes) {
     if (n.kind !== "wait") continue;
     const entry: unknown = Reflect.get(seed, n.element) ?? Reflect.get(seed, n.id);
     if (entry !== null && typeof entry === "object") {
       const every: unknown = Reflect.get(entry, "probePollEvery");
-      if (typeof every === "string" && every !== "") Object.defineProperty(out, n.id, { value: every, enumerable: true, writable: true, configurable: true });
+      if (typeof every === "string" && every !== "") {
+        Object.defineProperty(out, n.id, { value: every, enumerable: true, writable: true, configurable: true });
+        if (Reflect.get(entry, "probePollEveryDefaulted") === true) defaulted.add(n.id);
+      }
     }
   }
-  return out;
+  return { byNode: out, defaulted };
 }
 
 /** Load a run's per-node progress from the run row, its dispatched graph and engine truth. Null when no
@@ -361,6 +411,7 @@ export async function loadDeliveryGraphProgress(
   const nodeInputsVar = variables.find((v) => v.scopeKey === pik && v.name === "nodeInputs");
   // A truncated seed is a clipped preview: leave cadences unknown rather than parse partial JSON.
   const nodeInputs = nodeInputsVar?.isTruncated ? undefined : nodeInputsVar?.value;
+  const cadence = pollEveryFromSeed(nodeInputs, nodes);
   const progress = deriveNodeProgress({
     nodes,
     elements,
@@ -368,7 +419,8 @@ export async function loadDeliveryGraphProgress(
     userTasks,
     incidents,
     processInstanceKey: pik,
-    pollEveryByNode: pollEveryFromSeed(nodeInputs, nodes),
+    pollEveryByNode: cadence?.byNode,
+    pollEveryDefaultedNodes: cadence?.defaulted,
     instanceEnded: instanceState !== null && instanceState !== "ACTIVE",
   });
   return { ...base, instanceState, nodes: progress, mermaid: renderProgressMermaid(compiled.diagram, progress), truncated: read.truncated };
@@ -491,6 +543,8 @@ export async function readEngineFacts(
   for (const n of nodes) {
     for (const f of n.emits) rootNames.add(`${n.element}_${f.name}`);
     if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) rootNames.add(`${n.element}_${f}`);
+    // Issue #1028: the agent's published status, so a completed skipped agent projects as `skipped`.
+    if (n.kind === "agent") rootNames.add(agentStatusVar(n.element));
   }
   // The engine may return keys as numbers despite the typed shape; normalise every key to a string so root
   // (`scopeKey === pik`) and node-local (`varsByScope.get(elementInstanceKey)`) lookups share one representation.
