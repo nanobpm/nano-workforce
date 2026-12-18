@@ -270,6 +270,30 @@ for (const outcome of ["left-closed", "ok", "failed"] as const) {
   });
 }
 
+// PR #1307 review: a rejected close-intent write (after a won claim) must still release the guard,
+// or a later deliberate human close would be mistaken for an nwf-owned close and reopened.
+test("maybeEnsureFreshHeadRun: a rejected close-intent write releases the in-flight guard (PR #1307)", async () => {
+  const { data } = memData(prRow());
+  const table = data.table("pull_requests");
+  const orig = table.update.bind(table);
+  table.update = async (id: string, patch: Partial<PullRequest>) => {
+    if ("nwf_closed_at" in patch) throw new Error("db down");
+    return orig(id, patch);
+  };
+  let nudged = false;
+  await assertRejects(() =>
+    maybeEnsureFreshHeadRun(
+      data, "o/r", 1, "o/r#1", REOPEN, "waiting",
+      draftState({ isDraft: false, mergeStateStatus: "BLOCKED" }), prRow(), async () => {
+        nudged = true;
+        return "ok";
+      },
+    ),
+  );
+  assertEquals(nudged, false); // no close without a durable intent
+  assertEquals(nwfCloseNudgesInFlight.has("o/r#1"), false);
+});
+
 // PR #1307 review: the probe's park must compare the budget it judged exhausted, so a concurrent
 // claim for a NEW head makes the park lose instead of clearing that head's live claim.
 function parkData(row: PullRequest): { data: DataLayer; row: PullRequest } {

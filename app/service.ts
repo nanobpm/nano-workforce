@@ -4222,6 +4222,10 @@ export async function maybeEnsureFreshHeadRun(
   // mid-retry (or a lost close response) can never leave an UNMARKED closed PR the merge path would
   // abandon as human-closed. Cleared only once the PR is confirmed open (`ok`, or a reconciled
   // `failed`); kept on `left-closed`/throw — `clearNwfClosedMarkerIfOpen` drops it if seen open.
+  // PR #1307 review: the intent write sits inside the guarded try/finally — a rejection must still
+  // release the in-flight guard, or a later human close would be mistaken for nwf's.
+  let outcome: FreshHeadRunOutcome;
+  try {
   if (destructive) {
     await prs(data).update(prKey, { nwf_closed_at: now(), updated_at: now() });
   }
@@ -4238,8 +4242,6 @@ export async function maybeEnsureFreshHeadRun(
   // PR #1307 review: hold the in-flight guard (and generation ownership) through EVERY outcome-marker
   // write, not just the GitHub calls — releasing it first lets a racing OPEN read clear the marker
   // before the `left-closed` branch writes it back, mislabelling a later human close as nwf's.
-  let outcome: FreshHeadRunOutcome;
-  try {
     outcome = await ensure(repo, number, action, { headSha: head, countHeadRuns }).catch(
       (): FreshHeadRunOutcome => (destructive ? "left-closed" : "failed"),
     );
