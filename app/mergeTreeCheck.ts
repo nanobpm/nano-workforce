@@ -89,6 +89,7 @@ export async function prHeadsMergeCleanly(
   token: string,
   timeoutMs = 60_000,
   signal?: AbortSignal,
+  source: MergeCheckSource = {},
 ): Promise<boolean | null> {
   // ONE deadline for the whole fetch + merge sequence (#1279 review), not a fresh timeout per stage,
   // and a shared signal that kills the active git child and skips every later stage on expiry — so a
@@ -100,11 +101,20 @@ export async function prHeadsMergeCleanly(
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) ctl.abort();
   try {
-    return await runMergeCheck(repo, a, b, token, deadlineAt, ctl.signal);
+    return await runMergeCheck(repo, a, b, token, deadlineAt, ctl.signal, source);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** Where {@link prHeadsMergeCleanly} fetches from and caches objects (issue #1332 test seam).
+ * Production uses the defaults: `https://github.com/<repo>.git` and a per-repo dir under tmpdir. */
+export interface MergeCheckSource {
+  /** Remote URL to fetch `refs/pull/<n>/head` from. */
+  remote?: string;
+  /** Root of the per-repo bare caches. */
+  cacheRoot?: string;
 }
 
 async function runMergeCheck(
@@ -114,11 +124,12 @@ async function runMergeCheck(
   token: string,
   deadlineAt: number,
   signal: AbortSignal,
+  source: MergeCheckSource,
 ): Promise<boolean | null> {
   const left = () => Math.max(1, deadlineAt - Date.now());
   if (!safeRepo(repo) || !Number.isInteger(a) || !Number.isInteger(b)) return null;
   try {
-    const dir = join(tmpdir(), "nwf-merge-tree", repo.replace("/", "__"));
+    const dir = join(source.cacheRoot ?? join(tmpdir(), "nwf-merge-tree"), repo.replace("/", "__"));
     await mkdir(dir, { recursive: true });
     if (!(await isBare(dir, left(), signal))) {
       if ((await git(["init", "--bare", "--quiet", dir], undefined, left(), undefined, signal)).code !== 0) return null;
@@ -129,7 +140,7 @@ async function runMergeCheck(
         "--quiet",
         "--no-tags",
         "--force",
-        `https://github.com/${repo}.git`,
+        source.remote ?? `https://github.com/${repo}.git`,
         `+refs/pull/${a}/head:refs/nwf/pr/${a}`,
         `+refs/pull/${b}/head:refs/nwf/pr/${b}`,
       ],
@@ -145,6 +156,10 @@ async function runMergeCheck(
       if (isAuthFailure(fetched.stderr)) {
         console.warn(`[overlap] ${repo} #${a}+#${b} merge-tree: git fetch authentication failed — treating as a possible collision`);
       }
+      // Issue #1332: never fall through to the cached refs of an EARLIER successful fetch — they may
+      // be stale heads, and a verdict over them could retire (or keep) an edge for code that no
+      // longer exists. Unknown keeps the file rule; the next (re)submit re-runs the check and
+      // recovers the pair once the fetch succeeds again.
       return null;
     }
     return await mergeTreeClean(dir, `refs/nwf/pr/${a}`, `refs/nwf/pr/${b}`, left, signal);
