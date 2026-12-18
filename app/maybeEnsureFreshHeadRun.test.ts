@@ -13,7 +13,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { maybeEnsureFreshHeadRun, type PullRequest, TOGGLE_PENDING_PREFIX, togglePendingMarker } from "./service.ts";
+import { maybeEnsureFreshHeadRun, type PullRequest, togglePendingMarker } from "./service.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 
