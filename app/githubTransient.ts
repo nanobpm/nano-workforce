@@ -680,3 +680,17 @@ export function reviewSweepDue(qs: GithubQuota[], minIntervalMs: number, now: Da
 export function markReviewSweep(now: Date = new Date()): void {
   lastReviewSweepAt = now.getTime();
 }
+
+/** Issue #1421: whether the CURRENT quota can fund a full pass without dipping into the review-sweep
+ * reserve. A due full pass is deferred while any consumed pool, in its live window, has no headroom
+ * above the reserve (review-only sweeps may have drained it since the pass was scheduled). */
+export function fullPassFundable(qs: GithubQuota[], now: Date = new Date()): boolean {
+  return !qs.some(
+    (q) =>
+      q.consumed &&
+      q.remaining !== null &&
+      q.remaining <= reviewSweepReserve(q) &&
+      q.resetAt !== null &&
+      q.resetAt.getTime() > now.getTime(),
+  );
+}

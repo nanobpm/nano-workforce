@@ -387,3 +387,20 @@ test("review reserve (#1421): a pool too low to fund a full pass still funds the
   assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 1_801_000)), true);
   resetGithubBudgetForTests();
 });
+
+test("full-pass admission (#1421): a due pass is deferred once review sweeps drain the pool to the reserve", async () => {
+  const { fullPassFundable } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "1000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "900", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(fullPassFundable(githubQuotaPools(), NOW), true);
+  // Review-only sweeps spent the headroom down to the 250 reserve: the scheduled pass must not run.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "250", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(fullPassFundable(githubQuotaPools(), NOW), false);
+  // After the window resets the stale observation no longer blocks.
+  assertEquals(fullPassFundable(githubQuotaPools(), new Date(NOW.getTime() + 1_801_000)), true);
+  resetGithubBudgetForTests();
+});
