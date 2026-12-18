@@ -1167,7 +1167,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const overlap =
     readStart === windowStart
       ? null
-      : await listWindowAgentInstances(engine, { readStart, windowEnd: windowStart }, { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES });
+      : await listWindowAgentInstances(engine, { readStart, windowEnd: windowStart }, { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES }, isSwept);
   deps.log?.info?.("friction collect: agent instances read", {
     pages: listed.pages + (overlap?.pages ?? 0),
     bytes: listed.bytes + (overlap?.bytes ?? 0),
@@ -1238,6 +1238,12 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
       ceiling = new Date(Date.parse(listed.lastInstant) + 1).toISOString();
     }
     if (firstUnread === null || Date.parse(ceiling) < Date.parse(firstUnread)) firstUnread = ceiling;
+  }
+  if (overlap?.truncated) {
+    // The overlap ceiling left late-visible runs behind the watermark unread: hold the watermark so the
+    // next sweep re-reads the same overlap (its swept rows are free via the ledger) instead of sliding
+    // the read window past them (#1499 review).
+    if (firstUnread === null || Date.parse(windowStart) < Date.parse(firstUnread)) firstUnread = windowStart;
   }
   if (firstUnread !== null) {
     // Never advance past an unread run (but never rewind below the prior watermark either: the

@@ -2066,3 +2066,40 @@ test("file:// URLs from different home-directory worktrees share a fingerprint (
   assert(!/alice|bob|fix-alpha|fix-beta/.test(a), a);
   assert(normaliseMessage("Cannot find module file:///home/alice/code/nwf-worktrees/fix-alpha/src/b.ts") !== a);
 });
+
+// ── #1499 review round 4: overlap listing starved by already-swept rows ─────────────────────────
+
+test("a late-visible run behind 500+ already-swept overlap rows is still collected (#1499 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    type Row = { agentInstanceKey: string; processInstanceKey: string; status: string; elementId: string; lastUpdatedDate: string };
+    const rows: Row[] = [];
+    const row = (k: string, ms: number): Row => ({ agentInstanceKey: k, processInstanceKey: `P${k}`, status: "COMPLETED", elementId: "implement-task", lastUpdatedDate: new Date(ms).toISOString() });
+    // 600 rows in the hour behind t0 — more than the overlap's five-page budget.
+    for (let k = 0; k < 600; k++) rows.push(row(`OLD${k}`, t0.getTime() - 50 * 60_000 + k * 1000));
+    const engine = {
+      searchAgentInstancesPage: async (q: { filter?: { lastUpdatedDate?: { $gt: string; $lte: string } }; page?: { after?: string; limit?: number } }) => {
+        const w = q.filter?.lastUpdatedDate;
+        const m = rows.filter((r) => !w || (r.lastUpdatedDate > w.$gt && r.lastUpdatedDate <= w.$lte)).sort((a, b) => a.lastUpdatedDate.localeCompare(b.lastUpdatedDate));
+        const from = q.page?.after ? Number(q.page.after) : 0;
+        const limit = q.page?.limit ?? 100;
+        return { items: m.slice(from, from + limit), page: { endCursor: from + limit < m.length ? String(from + limit) : undefined } };
+      },
+      searchAgentInstanceHistoryPage: async (key: string) => ({
+        items: key === "LATE" ? [rec("TOOL_RESULT", "Blocked by nano-coder permissions: late", [], 9)] : [],
+        page: {},
+      }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    for (let i = 0; i < 5; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
+    // Visible only now, AFTER every swept row in the overlap hour.
+    rows.push(row("LATE", t0.getTime() - 30_000));
+    let found = 0;
+    for (let i = 0; i < 3; i++) {
+      const s = await collectFriction({ data, engine, sweepKey: `S1-${i}`, now: new Date(t0.getTime() + (i + 1) * 6 * 3600_000), config: CONFIG, baseUrl: "http://h" });
+      found += s.signalCount;
+    }
+    assertEquals(found, 1, "the late run behind the swept overlap rows is collected");
+  });
+});
