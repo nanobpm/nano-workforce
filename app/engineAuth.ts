@@ -129,12 +129,33 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
-  const client = createCamundaClient({ config: engineClientConfig(opts) });
+  const client = decrementRetriesOnFail(createCamundaClient({ config: engineClientConfig(opts) }));
   const auth: EngineAuth = {
     strategy,
     headers: async () => lowerKeys(await client.getAuthHeaders()),
   };
   return { client, auth };
+}
+
+/** Urban's job adapter fails a job WITHOUT a retry count and relies on the SDK to decrement the
+ *  job's remaining retries (the nano-sdk contract). oca-js's `job.fail` sends the body verbatim, and
+ *  the REST API treats an omitted `retries` as 0 — a transient handler failure would raise an
+ *  incident at once instead of being redelivered. Restore the decrement on every worker's jobs: an
+ *  explicit `retries` (e.g. urban's `0` for a BPMN error) is kept as-is. */
+export function decrementRetriesOnFail<C extends { createJobWorker: SdkClient["createJobWorker"] }>(client: C): C {
+  const original = client.createJobWorker.bind(client);
+  const wrapped: SdkClient["createJobWorker"] = (config) =>
+    original({
+      ...config,
+      jobHandler: (job) => {
+        const fail = job.fail.bind(job);
+        job.fail = (reason) =>
+          fail(reason.retries === undefined ? { ...reason, retries: Math.max(0, (job.retries ?? 1) - 1) } : reason);
+        return config.jobHandler(job);
+      },
+    });
+  Object.defineProperty(client, "createJobWorker", { value: wrapped, configurable: true, writable: true });
+  return client;
 }
 
 let current: EngineAuth | undefined;

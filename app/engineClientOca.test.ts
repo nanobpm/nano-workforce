@@ -8,6 +8,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CamundaClient } from "@camunda8/orchestration-cluster-api";
+import { BpmnError, createNanoSdkEngineClient } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { createAuthenticatedEngineClient, engineClientConfig, isNanoSdkClient, resolveEngineTransport } from "./engineAuth.ts";
 import {
@@ -149,4 +150,96 @@ test("no @nanobpm/nano-sdk import is left in nwf", () => {
   assertEquals(hits, []);
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   assertEquals(pkg.dependencies?.["@nanobpm/nano-sdk"], undefined);
+});
+
+/** A stub REST engine that hands out one job per job type, then records each job's outcome call. */
+async function restJobStub(jobTypes: string[]): Promise<{ rest: string; calls: { path: string; body: unknown }[]; close(): void }> {
+  const calls: { path: string; body: unknown }[] = [];
+  const pending = new Map(jobTypes.map((t, i) => [t, String(9000 + i)]));
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const path = (req.url ?? "").replace(/^\/v2/, "").split("?")[0] ?? "";
+      const body: unknown = raw ? JSON.parse(raw) : undefined;
+      let reply: unknown = {};
+      if (path === "/topology") reply = { brokers: [] };
+      else if (path === "/jobs/activation") {
+        const type = (body as { type?: string } | undefined)?.type ?? "";
+        const key = pending.get(type);
+        pending.delete(type);
+        reply = {
+          jobs: key
+            ? [
+                {
+                  jobKey: key,
+                  type,
+                  processInstanceKey: "1",
+                  processDefinitionKey: "2",
+                  processDefinitionId: "p",
+                  processDefinitionVersion: 1,
+                  elementId: "task",
+                  elementInstanceKey: "3",
+                  retries: 3,
+                  deadline: Date.now() + 60_000,
+                  variables: { in: 1 },
+                  customHeaders: {},
+                  worker: "w",
+                  tenantId: "<default>",
+                  kind: "BPMN_ELEMENT",
+                  listenerEventType: "UNSPECIFIED",
+                },
+              ]
+            : [],
+        };
+      } else if (path.startsWith("/jobs/")) {
+        calls.push({ path, body });
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as AddressInfo;
+  return {
+    rest: `http://127.0.0.1:${port}/v2`,
+    calls,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}
+
+test("urban's job adapter over the real oca-js client: completion variables, failure retries, BPMN errors", async () => {
+  const stub = await restJobStub(["adapter-complete", "adapter-fail", "adapter-bpmn"]);
+  const { client } = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "rest", env: {} });
+  const engine = await createNanoSdkEngineClient({ client });
+  try {
+    await engine.registerWorker("adapter-complete", (job) => ({ out: job.variables.in }));
+    await engine.registerWorker("adapter-fail", () => {
+      throw new Error("transient");
+    });
+    await engine.registerWorker("adapter-bpmn", () => {
+      throw new BpmnError("E_MODELLED", "modelled outcome");
+    });
+    const deadline = Date.now() + 10_000;
+    while (stub.calls.length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    const byPath = Object.fromEntries(stub.calls.map((c) => [c.path, c.body]));
+    assertEquals((byPath["/jobs/9000/completion"] as { variables?: unknown } | undefined)?.variables, { out: 1 });
+    const failure = byPath["/jobs/9001/failure"] as { retries?: number; errorMessage?: string } | undefined;
+    assertEquals(failure?.errorMessage, "transient");
+    assertEquals(failure?.retries, 2, "a generic failure decrements the job's retries");
+    const bpmn = byPath["/jobs/9002/error"] as { errorCode?: string; errorMessage?: string } | undefined;
+    assertEquals(bpmn?.errorCode, "E_MODELLED");
+    assertEquals(bpmn?.errorMessage, "modelled outcome");
+  } finally {
+    await engine.close();
+    stub.close();
+  }
 });
