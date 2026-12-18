@@ -5,7 +5,7 @@
 // app/autoAccept.ts) goes through `deferredFollowUpBody` / `fileDeferredFollowUp`.
 import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
-import { githubHttpErrorFrom } from "./githubTransient.ts";
+import { githubFetch, githubHttpErrorFrom } from "./githubTransient.ts";
 import { parsePr } from "./prParse.ts";
 
 /** The label every deferred follow-up carries (created on demand in the target repo). */
@@ -29,7 +29,11 @@ export function deferredFollowUpBody(args: { prUrl: string; head: string; summar
 
 /** Pure: the source PR backlink out of a deferred follow-up body (first matching line), else null. */
 export function parseDeferredSource(body: string): { prUrl: string; repo: string; number: number; sha7: string } | null {
-  const m = /^Deferred from (https:\/\/github\.com\/\S+) at ([0-9a-f]{7,40})\b/im.exec(body);
+  // Two authored forms: the canonical `Deferred from <URL> at <sha>` and the closer-look assessor's
+  // `Deferred from the review of <URL> (head \`<sha>\`)` — both must feed the release gate.
+  const m =
+    /^Deferred from (https:\/\/github\.com\/\S+) at ([0-9a-f]{7,40})\b/im.exec(body) ??
+    /^Deferred from the review of (https:\/\/github\.com\/\S+?)\s+\(head `?([0-9a-f]{7,40})\b/im.exec(body);
   if (!m) return null;
   // The PR grammar is parsePr's alone (app/prParse.ts): strip a query/fragment, then any trailing
   // sub-path (`/files`, `/commits/…`) until the canonical PR URL parses.
@@ -178,7 +182,8 @@ async function ghApi(token: string, method: string, path: string, body?: Record<
     }
   }
   if (!token) throw new Error("deferred follow-ups: no GitHub transport (no gh CLI and no GITHUB_TOKEN)");
-  const r = await fetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, {
+    site: "deferred-followup.api",
     method,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
@@ -298,7 +303,9 @@ export function recordDeferredFollowUp(
     "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, " +
       "source_pr_url = COALESCE(excluded.source_pr_url, deferred_followups.source_pr_url), " +
-      "source_sha7 = COALESCE(excluded.source_sha7, deferred_followups.source_sha7), state = 'open', updated_at = excluded.updated_at",
+      "source_sha7 = COALESCE(excluded.source_sha7, deferred_followups.source_sha7), state = 'open', " +
+      "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, " +
+      "updated_at = excluded.updated_at",
     [`${row.repo}#${row.number}`, row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now],
   );
 }

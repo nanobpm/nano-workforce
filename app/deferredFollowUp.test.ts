@@ -1,7 +1,10 @@
 // Issue #1359: deferred-from-review follow-ups — the canonical body/label, the backlink parser, the
 // per-repo release-gate mode, and the gate's "merged since the last release" filter.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { drainGithubCalls } from "./githubUsage.ts";
 import { followUpIssue } from "./autoAccept.ts";
 import {
   DEFERRED_LABEL,
@@ -13,6 +16,7 @@ import {
   isTagContainsStatus,
   knownLimitationsSection,
   parseDeferredSource,
+  recordDeferredFollowUp,
   releaseGateItems,
   releaseGateListing,
   releaseGateMode,
@@ -150,4 +154,38 @@ test("#1359 token transport: a non-OK response keeps its HTTP status + retry hea
     if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
   }
+});
+
+test("#1359 parseDeferredSource accepts the closer-look assessor's follow-up form", () => {
+  const body = "Deferred from the review of https://github.com/o/r/pull/42 (head `68de21c`). The closer-look assessor accepted the head and deferred this concern.\n\nx";
+  assert.deepEqual(parseDeferredSource(body), { prUrl: "https://github.com/o/r/pull/42", repo: "o/r", number: 42, sha7: "68de21c" });
+});
+
+test("#1359 token transport goes through githubFetch with site deferred-followup.api", async () => {
+  const prevMode = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  globalThis.fetch = async () => new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+  drainGithubCalls();
+  try {
+    await defaultDeferredGithub("t").listOpenDeferred("o/r");
+    assert.ok(drainGithubCalls().some((c) => c.site === "deferred-followup.api"), "call attributed to deferred-followup.api");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
+  }
+});
+
+test("#1359 upsert corrects filed_at to an older GitHub createdAt, never to a newer one", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/211_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00Z" });
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-01-01T00:00:00Z" });
+  const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
+  assert.equal(read(), "2026-01-01T00:00:00Z");
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-15T00:00:00Z" });
+  assert.equal(read(), "2026-01-01T00:00:00Z");
 });
