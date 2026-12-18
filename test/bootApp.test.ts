@@ -2,7 +2,7 @@
 // the runtime's own migration runner produces, seeding must never clobber an existing DB, and a boot
 // through the helper must leave a live, draining engine.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,11 +23,38 @@ function scratch(): string {
   return d;
 }
 
-function schema(path: string): string[] {
+/** The runtime-managed `instanceTracking` read-model VIEWs, derived from the manifest the runtime reads
+ *  (`readModel.view`, else the runtime's default `<table>__tracking`). They are created at boot, not by
+ *  a migration, so they are absent from the template by design. */
+function managedTrackingViews(): Set<string> {
+  const manifest: unknown = JSON.parse(readFileSync(join(APP_ROOT, "nano.app.json"), "utf8"));
+  const bindings = typeof manifest === "object" && manifest !== null ? Reflect.get(manifest, "instanceTracking") : undefined;
+  const names = new Set<string>();
+  for (const b of Array.isArray(bindings) ? bindings : []) {
+    const readModel: unknown = Reflect.get(b, "readModel");
+    const view = typeof readModel === "object" && readModel !== null ? Reflect.get(readModel, "view") : undefined;
+    names.add(typeof view === "string" ? view : `${String(Reflect.get(b, "table"))}__tracking`);
+  }
+  return names;
+}
+
+/** True for an object the runtime itself provisions at boot: its `_urban_*` sidecars (except the
+ *  migration ledger) and the managed tracking views. Matched by NAME, never by serialized SQL. */
+function isRuntimeOwned(name: string): boolean {
+  return (name.startsWith("_urban_") && name !== "_urban_migrations") || managedTrackingViews().has(name);
+}
+
+function schema(path: string, opts: { appOnly?: boolean } = {}): string[] {
   const db = new DatabaseSync(path);
   try {
-    const rows = db.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
-    return rows.map((r) => `${String(r.type)} ${String(r.name)} ${String(r.sql)}`);
+    const rows = db
+      .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+      .all();
+    return rows
+      // Filter on the object's identity (its name and owning table), never the serialized SQL:
+      // an app-owned view may legitimately reference `_urban_*` aliases in its body.
+      .filter((r) => !opts.appOnly || !(isRuntimeOwned(String(r.name)) || isRuntimeOwned(String(r.tbl_name))))
+      .map((r) => `${String(r.type)} ${String(r.name)} ${String(r.sql)}`);
   } finally {
     db.close();
   }
@@ -82,8 +109,12 @@ test("the template schema is identical to what the runtime's own migration runne
   const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${path}` } });
   await app.stop();
   // The runtime also provisions its own `_urban_*` sidecars on every boot; compare app schema only.
-  const appOnly = (rows: string[]) => rows.filter((r) => !/_urban_(?!migrations)/.test(r));
-  assertEquals(appOnly(schema(migratedTemplate())), appOnly(schema(path)));
+  const template = schema(migratedTemplate(), { appOnly: true });
+  assert(
+    template.some((r) => r.startsWith("view feature_read_model ")),
+    "app-owned views that reference runtime aliases stay in the parity check",
+  );
+  assertEquals(template, schema(path, { appOnly: true }));
 });
 
 test("a pre-migrated boot applies no migrations and leaves the engine draining", async () => {
