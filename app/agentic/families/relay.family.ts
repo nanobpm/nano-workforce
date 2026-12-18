@@ -42,6 +42,7 @@ import { currentCorrelation, type JobContext, type JobCorrelation, type JobPlace
 import { AgenticCorrelationStore } from "../correlation-store.ts";
 import type { ElementInstanceResolver, JobPlacement } from "../element-instance.ts";
 import type { AgenticContext, AgenticFamily } from "../registry.ts";
+import { transcriptSecrets } from "../transcriptSecrets.ts";
 import { currentPresenceRegistry } from "./presence.family.ts";
 
 /** The stable family name this slice registers under the seam (distinct from the wire family key). */
@@ -400,7 +401,11 @@ export class RelayTranscriptService {
     let store: TranscriptStore | undefined;
     if (options.db) {
       try {
-        store = new TranscriptStore(options.db, options.transcript);
+        // Register nwf's own credentials so a chunk echoing one is redacted on append (#1208).
+        store = new TranscriptStore(options.db, {
+          ...options.transcript,
+          secrets: [...(options.transcript?.secrets ?? []), ...transcriptSecrets()],
+        });
         if (options.ensureSchema !== false) store.ensureSchema();
       } catch (err) {
         this.#log.warn("agentic transcript store unavailable — relay runs unpersisted", {
