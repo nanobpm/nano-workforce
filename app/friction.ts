@@ -241,13 +241,22 @@ export function redactHighEntropy(text: string): string {
   });
 }
 
+const HOME_PREFIX = /(^|[^\w.~/-]|file:\/\/)(?:\/(?:users|home)\/(?:\[user\]|[^/\s"'<>]+)|\/root(?=\/)|~(?=\/))/g;
+const WORKTREE_ROOT = /<home>(?:\/[^/\s"']+)*?\/(?:[^/\s"']*worktrees?\/[^/\s"']+|agent-runs\/(?:[^/\s"']+\/)*?workspace)(?=\/|[\s"']|$)/g;
+
 /** Normalise a message into a grouping fingerprint: redacted, lower-cased, volatile tokens (numbers,
  *  hex ids, quoted strings, temp paths) collapsed so the same friction across runs groups together. */
 export function normaliseMessage(text: string): string {
   let out = redact(text)
     .toLowerCase()
-    .replace(/\/(?:tmp|var\/folders|private\/var)\/[^\s"'(),:\]]*/g, "<path>")
-    // Every other absolute path collapses too (issue #1382), so one error doesn't split by worktree.
+    .replace(/\/(?:tmp|var\/folders|private\/var)\/\S*/g, "<tmp>")
+    // Home-directory worktrees (issue #1420): the same error from two checkouts must group, so the
+    // home prefix (`/Users/[user]`, `/home/[user]`, `/root`, `~`) folds to `<home>` and a worktree
+    // root under it (`…-worktrees/<name>`, `worktrees/<name>`, an agent-run `…/workspace`) folds
+    // to `<worktree>`, keeping only the repo-relative tail.
+    .replace(HOME_PREFIX, "$1<home>")
+    .replace(WORKTREE_ROOT, "<worktree>")
+    // Every other absolute path (after the home/worktree folds) collapses too (issue #1382), so one error doesn't split by worktree.
     // Only a path at a token start: a URL's `//host/…` (preceded by `:`) is left alone.
     .replace(/(?<=^|[\s"'(=,[])\/[^\s"'(),:\]]+/g, "<path>")
     .replace(/\b[0-9a-f]{7,}\b/g, "<hex>")

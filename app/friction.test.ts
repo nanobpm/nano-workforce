@@ -1993,3 +1993,27 @@ test("issue #1078 review: a replay whose create commits but loses its response i
     assertEquals(creates, 1, "the second replay re-listed GitHub and matched the committed issue — no duplicate");
   });
 });
+
+test("equivalent errors from different home-directory worktrees share a fingerprint (#1420)", () => {
+  const variants = [
+    "ENOENT: no such file /Users/joshua.wulf/workspace/c8ctl-worktrees/fix-a/src/app.ts",
+    "ENOENT: no such file /home/alice/code/nwf-worktrees/feat-b/src/app.ts",
+    "ENOENT: no such file ~/.local/share/c8ctl-nano/agent-runs/worker-1-abc/run-xyz/workspace/src/app.ts",
+    "ENOENT: no such file /root/agent-runs/w-2/run-q/workspace/src/app.ts",
+  ];
+  const fps = new Set(variants.map(normaliseMessage));
+  assertEquals(fps.size, 1, [...fps].join(" | "));
+  const [fp] = [...fps];
+  assert(fp !== undefined && !/alice|joshua|fix-a|feat-b/.test(fp), fp ?? "");
+  assert(fp?.endsWith("/src/app.ts"), "the repo-relative tail is kept");
+  // A different file in the same worktree layout stays distinct.
+  assert(normaliseMessage("ENOENT: no such file /home/alice/code/nwf-worktrees/feat-b/src/other.ts") !== fp);
+});
+
+test("file:// URLs from different home-directory worktrees share a fingerprint (#1420)", () => {
+  const a = normaliseMessage("Cannot find module file:///home/alice/code/nwf-worktrees/fix-alpha/src/app.ts");
+  const b = normaliseMessage("Cannot find module file:///Users/bob/work/other-worktrees/fix-beta/src/app.ts");
+  assertEquals(a, b);
+  assert(!/alice|bob|fix-alpha|fix-beta/.test(a), a);
+  assert(normaliseMessage("Cannot find module file:///home/alice/code/nwf-worktrees/fix-alpha/src/b.ts") !== a);
+});
