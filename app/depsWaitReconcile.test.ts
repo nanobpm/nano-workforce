@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollMerges } from "./service.ts";
+import { openDepsWaitSubscriptions, pollMerges } from "./service.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};
@@ -278,5 +278,68 @@ for (const [label, ownerState] of [
     assertEquals(messages.length, 0);
     const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
     assertEquals([row?.process_key, row?.status], ["PI-other", "waiting_deps"]);
+  });
+}
+
+/** A deps-cleared listing split over two pages: 100 items + endCursor "c1", then a short page.
+ * `secondPage` controls the second listing read; every other request is delegated to `inner`. */
+function paged(inner: typeof fetch, secondPage: "ok" | "500" | "throw"): typeof fetch {
+  const sub = (n: number) => ({
+    processInstanceKey: n === 100 ? "PI-1" : `PI-${n}`,
+    messageName: "deps-cleared",
+    correlationKey: `o/r#${n}`,
+    messageSubscriptionState: "CREATED",
+  });
+  return ((url: string | URL | Request, init?: RequestInit) => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      const body = JSON.parse(String(init?.body));
+      const filter = body.filter ?? {};
+      if (filter.correlationKey === undefined && filter.processInstanceKey === undefined) {
+        const json = (obj: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(obj), { status }));
+        if (body.page?.after === undefined) {
+          return json({ items: Array.from({ length: 100 }, (_, i) => sub(i + 100)), page: { endCursor: "c1" } });
+        }
+        if (body.page.after !== "c1") return json({ message: "bad cursor" }, 400);
+        if (secondPage === "throw") return Promise.reject(new Error("socket hang up"));
+        if (secondPage === "500") return json({ message: "unavailable" }, 500);
+        return json({ items: [sub(200), sub(201)], page: { endCursor: "c2" } });
+      }
+    }
+    return inner(url, init);
+  }) as typeof fetch;
+}
+
+async function withFetch<T>(f: typeof fetch, fn: () => Promise<T>): Promise<T> {
+  const prev = globalThis.fetch;
+  globalThis.fetch = f;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = prev;
+  }
+}
+
+test("openDepsWaitSubscriptions returns every subscription across two pages", async () => {
+  const notFound = (() => Promise.resolve(new Response("{}", { status: 404 }))) as typeof fetch;
+  const subs = await withFetch(paged(notFound, "ok"), () => openDepsWaitSubscriptions("http://engine.test/v2", {}));
+  assertEquals(subs?.length, 102);
+  assertEquals(subs?.map((s) => s.prKey), [
+    ...Array.from({ length: 100 }, (_, i) => `o/r#${i + 100}`),
+    "o/r#200",
+    "o/r#201",
+  ]);
+});
+
+for (const failure of ["500", "throw"] as const) {
+  test(`a second-page listing failure (${failure}) returns null and the reconcile publishes nothing`, async () => {
+    const notFound = (() => Promise.resolve(new Response("{}", { status: 404 }))) as typeof fetch;
+    const subs = await withFetch(paged(notFound, failure), () =>
+      openDepsWaitSubscriptions("http://engine.test/v2", {}),
+    );
+    assertEquals(subs, null);
+    const { data } = memData();
+    const { engine, messages } = recordingEngine();
+    await pass(data, engine, paged(stub(new Map(), new Set()) as typeof fetch, failure));
+    assertEquals(messages.filter((m) => m.name === "deps-cleared"), []);
   });
 }

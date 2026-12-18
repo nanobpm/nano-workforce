@@ -4637,11 +4637,6 @@ export async function openDepsWaitSubscriptions(
 /** Row statuses the engine-side deps reconcile may act on: merge-stage statuses only (fail closed). */
 const DEPS_RECONCILE_STATUSES: ReadonlySet<string> = new Set(["waiting_deps", "waiting_merge", "merging", "queued"]);
 
-function parsePrKey(prKey: string): { repo: string; number: number } | null {
-  const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(prKey);
-  return m?.[1] && m[2] ? { repo: m[1], number: Number(m[2]) } : null;
-}
-
 /** The abandon token carried by a process instance's `abandonUrl` variable. `undefined` when the
  * instance has no (parseable) `abandonUrl`; `null` when the engine read failed (caller defers). */
 async function instanceAbandonToken(
@@ -4749,7 +4744,7 @@ export async function reconcileStrandedDepsWaiters(
       // waiter. A review-stage / handoff / terminal status (`converging` while finalize is still
       // handing off, a successor's `waiting_review`, `escalated`, …) is never touched.
       if (row && !DEPS_RECONCILE_STATUSES.has(row.status)) continue;
-      const parsed = row ? null : parsePrKey(prKey);
+      const parsed = row ? null : parsePr(prKey);
       if (!row && parsed === null) continue; // unparseable correlation key: cannot restore a row
       const done = await withDependencyLock(prKey, async () => {
         if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
