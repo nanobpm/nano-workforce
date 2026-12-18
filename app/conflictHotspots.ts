@@ -13,11 +13,16 @@
 // once, and a rebase that conflicts again (a new head) is a new episode.
 import type { ConflictHotspot } from "../nano-generated/api-io.d.ts";
 import { readEnvOr } from "./contracts.ts";
+import { serialTx } from "./serialTx.ts";
 
 /** The slice of the app's DataLayer this module uses (structural, so tests can back it with SQLite). */
 export interface HotspotStore {
   source(): { db: { all<T>(sql: string, params?: unknown[]): T[] } };
-  open(): { exec(sql: string, params?: unknown[]): Promise<{ changed: number }> };
+  open(): HotspotWriter & { tx<T>(fn: (t: HotspotWriter) => Promise<T>): Promise<T> };
+}
+
+interface HotspotWriter {
+  exec(sql: string, params?: unknown[]): Promise<{ changed: number }>;
 }
 
 /** The ranking window: conflicts per file over the last 7 days (the read-model view uses the same). */
@@ -75,18 +80,23 @@ export async function recordConflictObservation(
     inFlight.add(key);
     const files = obs.baseRef ? await readFiles(obs.repo, obs.prNumber, obs.baseRef, obs.headSha).catch(() => null) : null;
     const list = files ?? [];
-    const db = data.open();
-    const res = await db.exec(
-      "INSERT OR IGNORE INTO merge_conflicts (repo, pr_number, head_sha, base_ref, file_count, observed_at) VALUES (?, ?, ?, ?, ?, ?)",
-      [obs.repo, obs.prNumber, obs.headSha, obs.baseRef, list.length, nowIso],
-    );
-    if (res.changed !== 1) return false;
-    for (const file of list) {
-      await db.exec(
-        "INSERT OR IGNORE INTO merge_conflict_files (repo, pr_number, head_sha, file, observed_at) VALUES (?, ?, ?, ?, ?)",
-        [obs.repo, obs.prNumber, obs.headSha, file, nowIso],
+    // The episode row is the dedupe marker: write it and its file rows in ONE transaction, so a failed
+    // file insert rolls the marker back and a later observation retries instead of an incomplete record.
+    const inserted = await serialTx(data.open(), async (t) => {
+      const res = await t.exec(
+        "INSERT OR IGNORE INTO merge_conflicts (repo, pr_number, head_sha, base_ref, file_count, observed_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [obs.repo, obs.prNumber, obs.headSha, obs.baseRef, list.length, nowIso],
       );
-    }
+      if (res.changed !== 1) return false;
+      for (const file of list) {
+        await t.exec(
+          "INSERT OR IGNORE INTO merge_conflict_files (repo, pr_number, head_sha, file, observed_at) VALUES (?, ?, ?, ?, ?)",
+          [obs.repo, obs.prNumber, obs.headSha, file, nowIso],
+        );
+      }
+      return true;
+    });
+    if (!inserted) return false;
     console.log(`[hotspots] ${obs.repo}#${obs.prNumber} conflict recorded (${list.length} file(s)${files === null ? ", files unknown" : ""})`);
     return true;
   } catch (err) {

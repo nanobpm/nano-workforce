@@ -38,9 +38,23 @@ function store(): { db: DatabaseSync; data: HotspotStore } {
         },
       },
     }),
-    open: () => ({
-      exec: async (sql: string, params?: unknown[]) => ({ changed: Number(db.prepare(sql).run(...sqlArgs(params)).changes) }),
-    }),
+    open: () => {
+      const exec = async (sql: string, params?: unknown[]) => ({ changed: Number(db.prepare(sql).run(...sqlArgs(params)).changes) });
+      return {
+        exec,
+        async tx<T>(fn: (t: { exec: typeof exec }) => Promise<T>): Promise<T> {
+          db.exec("BEGIN");
+          try {
+            const out = await fn({ exec });
+            db.exec("COMMIT");
+            return out;
+          } catch (err) {
+            db.exec("ROLLBACK");
+            throw err;
+          }
+        },
+      };
+    },
   };
   return { db, data };
 }
@@ -91,6 +105,20 @@ test("an unreadable file list still records the episode, without files", async (
   assertEquals(await recordConflictObservation(data, { repo: "o/r", prNumber: 1, headSha: "h", baseRef: "main" }, async () => null), true);
   assertEquals(Number(db.prepare("SELECT file_count FROM merge_conflicts").get()?.file_count), 0);
   assertEquals(rankHotspots(data, { nowMs: NOW }), []);
+});
+
+test("a failed file-row write rolls back the episode, so a later observation retries it", async () => {
+  const { db, data } = store();
+  const obs = { repo: "o/r", prNumber: 3, headSha: "h", baseRef: "main" };
+  db.exec(
+    "CREATE TRIGGER boom BEFORE INSERT ON merge_conflict_files WHEN NEW.file = 'bad.ts' BEGIN SELECT RAISE(ABORT, 'boom'); END",
+  );
+  assertEquals(await recordConflictObservation(data, obs, async () => ["ok.ts", "bad.ts"], iso(0)), false);
+  assertEquals(Number(db.prepare("SELECT COUNT(*) AS n FROM merge_conflicts").get()?.n), 0);
+  assertEquals(Number(db.prepare("SELECT COUNT(*) AS n FROM merge_conflict_files").get()?.n), 0);
+  db.exec("DROP TRIGGER boom");
+  assertEquals(await recordConflictObservation(data, obs, async () => ["ok.ts", "bad.ts"], iso(0)), true);
+  assertEquals(Number(db.prepare("SELECT COUNT(*) AS n FROM merge_conflict_files").get()?.n), 2);
 });
 
 test("ranking counts only the last 7 days, most conflicts first, with the PRs delayed", async () => {
