@@ -109,12 +109,13 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
     if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-    // Follow-up override: written only after validation, inside serialized admission (issue #1259 review).
-    if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
     const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
     // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
     if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);
+    // Follow-up override: written only after SUCCESSFUL admission (a throwing submitPr must not leave
+    // a failed request's policy active), inside serialized admission (issue #1259 review).
+    if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
     if (followUps === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(app.data, parsed.prKey);
     return r;
   });
