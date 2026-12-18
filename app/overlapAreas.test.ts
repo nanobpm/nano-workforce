@@ -1,7 +1,7 @@
 // Areas and edit-anywhere files in the merge-protocol descriptor (issue #1293).
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { _clearMergeProtocolCache, loadMergeProtocolChecked, mergeProtocolWarnings, parseMergeProtocol } from "./mergeProtocol.ts";
+import { _clearMergeProtocolCache, loadMergeProtocolChecked, mergeProtocolWarnings, parseMergeProtocol, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
 import { DEFAULT_OVERLAP_IGNORE, overlapUnitOf, parseAreas } from "./overlapPolicy.ts";
 import { type OverlapCandidate, planOverlaps } from "./prOverlap.ts";
 
@@ -58,5 +58,31 @@ test("descriptor warnings are surfaced per repo for /status (nwf status)", async
   await loadMergeProtocolChecked("o/warn", "t", async (_r, path) => (path === ".github/merge-protocol.json" ? json : null));
   assertEquals(mergeProtocolWarnings("o/warn").length, 1);
   assertEquals(mergeProtocolWarnings("o/other"), []);
+  _clearMergeProtocolCache();
+});
+
+test("a clean git merge does not release a shared-area overlap (only file-level overlaps)", () => {
+  const files = new Map([[A.prKey, ["src/commands/plugins/install.ts"]], [B.prKey, ["src/commands/helpers/plugin-load.ts"]]]);
+  const cleanPairs = new Set(["o/r#1|o/r#2"]);
+  const out = planOverlaps(B, [A], files, new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units, cleanPairs });
+  assertEquals(out.map((o) => o.relation), ["waits-on", "leads"]);
+});
+
+test("a clean git merge still makes a file-only overlap informational", () => {
+  const files = new Map([[A.prKey, ["src/other.ts"]], [B.prKey, ["src/other.ts"]]]);
+  const cleanPairs = new Set(["o/r#1|o/r#2"]);
+  const out = planOverlaps(B, [A], files, new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units, cleanPairs });
+  assertEquals(out.map((o) => o.relation), ["informational", "informational"]);
+});
+
+test("the poller's diagnostics refresh surfaces warnings for an active repo with no other policy read", async () => {
+  _clearMergeProtocolCache();
+  const json = JSON.stringify({ editAnywhere: ["docs/[ab].md"] });
+  await refreshMergeProtocolDiagnostics(["o/lone", "o/lone", "o/broken"], (repo) =>
+    repo === "o/broken"
+      ? Promise.reject(new Error("boom"))
+      : loadMergeProtocolChecked(repo, "t", async (_r, path) => (path === ".github/merge-protocol.json" ? json : null)),
+  );
+  assertEquals(mergeProtocolWarnings("o/lone").length > 0, true);
   _clearMergeProtocolCache();
 });

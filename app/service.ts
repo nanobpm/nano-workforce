@@ -136,6 +136,7 @@ import {
   loadMergeProtocolChecked,
   type MergeProtocol,
   mergeProtocolWarnings,
+  refreshMergeProtocolDiagnostics,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
@@ -8446,6 +8447,12 @@ async function pollOncePass(
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
     await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merge-protocol-diagnostics", () =>
+      refreshMergeProtocolDiagnostics(
+        trackedPrRefs(data).map((r) => r.repo),
+        (repo) => loadMergeProtocolChecked(repo, token),
+      ),
+    );
   }
   await pollWaitGate(data);
   if (github) {

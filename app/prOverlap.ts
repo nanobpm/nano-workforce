@@ -27,7 +27,7 @@ import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { loadMergeProtocol } from "./mergeProtocol.ts";
 import { prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { mergifyQueueState } from "./mergifyEnqueue.ts";
-import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, matchesAnyGlob, type OverlapPolicy, overlapUnitOf } from "./overlapPolicy.ts";
+import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, isAreaUnit, matchesAnyGlob, type OverlapPolicy, overlapUnitOf } from "./overlapPolicy.ts";
 import { parsePr } from "./prParse.ts";
 
 /** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs).
@@ -280,8 +280,9 @@ export function planOverlaps(
     if (edges.length === 0) continue;
     const files = edges[0].files;
     // The heads merge cleanly together (#1279): no design collision git can see — record the overlap
-    // as informational, add no edge.
-    if (opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey))) {
+    // as informational, add no edge. Only for FILE-level overlaps: a shared area stays serialised even
+    // when its different files merge cleanly (#1293 review) — that is what the area is declared for.
+    if (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey))) {
       out.push({ prKey: self.prKey, other: o.prKey, relation: "informational", files });
       out.push({ prKey: o.prKey, other: self.prKey, relation: "informational", files });
       continue;
@@ -729,6 +730,8 @@ export async function detectPrOverlaps(
     if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
     const shared = significantFiles(theirs, policy.ignore, policy).filter((f) => mineSig.includes(f));
     if (shared.length === 0) continue;
+    // A shared area is serialised regardless of git's verdict (planOverlaps), so don't spend merge-tree on it.
+    if (shared.some(isAreaUnit)) continue;
     const remaining = mergeTreeDeadlineAt - Date.now();
     if (remaining <= 0) {
       console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);

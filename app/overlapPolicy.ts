@@ -121,6 +121,13 @@ export function overlapUnitOf(path: string, policy: Pick<OverlapPolicy, "areas" 
   return path;
 }
 
+/** Whether an overlap unit is a declared shared AREA (`area:<name>`), not a single file (#1293).
+ * A clean git merge proves nothing about an area: different files in one area merge cleanly by
+ * construction, yet the area exists precisely to serialise them. */
+export function isAreaUnit(unit: string): boolean {
+  return unit.startsWith("area:");
+}
+
 /** Whether `path` is an edit-anywhere (append-style) file under `policy` (#1293). */
 export function isEditAnywhere(path: string, policy: Pick<OverlapPolicy, "editAnywhere">): boolean {
   return policy.editAnywhere !== undefined && matchesAnyGlob(path, policy.editAnywhere);

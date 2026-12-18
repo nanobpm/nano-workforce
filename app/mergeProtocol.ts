@@ -255,6 +255,23 @@ export function mergeProtocolWarnings(repo: string): readonly string[] {
   return policyWarnings.get(repo) ?? [];
 }
 
+/** Refresh the descriptor diagnostics for every active repo (#1293 review): `/status` reads the
+ * process-local warnings map, so the poller loads each active repo's descriptor (cached, TTL-bound)
+ * to make warnings visible after a restart without waiting for an unrelated policy read. A failed
+ * read is logged and skipped — it never stops the other repos. */
+export async function refreshMergeProtocolDiagnostics(
+  repos: Iterable<string>,
+  load: (repo: string) => Promise<unknown>,
+): Promise<void> {
+  for (const repo of new Set(repos)) {
+    try {
+      await load(repo);
+    } catch (err) {
+      console.warn(`[merge-protocol] ${repo}: diagnostics refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
 /** Load a repo's merge protocol (AGENTS.md block first, then `.github/merge-protocol.json`).
  * Best-effort: any fetch/parse failure yields DEFAULT_MERGE_PROTOCOL, so a merge never wedges on
  * a missing or malformed descriptor. Results are cached per repo for a few minutes. */
