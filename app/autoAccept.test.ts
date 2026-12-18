@@ -245,6 +245,36 @@ test("#1133 follow-up is dispatched ONLY after the PR has merged, exactly once",
   });
 });
 
+test("#1259 auto-accept follow-up already dispatched by another PR's run is retired, never restarted", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    // PR A (o/r#7) is unmerged; PR B's run harvests and dispatches the same follow-up issue.
+    const now = new Date().toISOString();
+    data
+      .source()
+      .db.run(
+        "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#8','o/r#901','u','linked','o/r#8',1,'dispatch','dispatched','main',1,0,?,?)",
+        [now, now],
+      );
+    const started: string[] = [];
+    const deps = {
+      async start(ref: string) {
+        started.push(ref);
+      },
+    };
+    // Then PR A merges: its harvested follow-up must NOT start again, and is durably retired.
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(started, []);
+    const row = readAutoAcceptDecision(data, "o/r#7", HEAD);
+    assertEquals(row?.dispatched_at != null, true);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(started, []);
+  });
+});
+
 test("#1133 classifier: unreadable issue texts fail CLOSED (scoped-in), never accept", () => {
   const c = classifyResidualFindings({ ...base, findings: BENIGN, issueTextsUnreadable: true });
   assertEquals([c.decision, c.category], ["escalate", "scoped-in"]);

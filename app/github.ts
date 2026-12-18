@@ -1334,10 +1334,13 @@ export async function fetchIssueTitle(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
 ): Promise<string | null> {
+  // Bounded on BOTH transports (issue #1259 review): it is awaited by `startFeature`, which the
+  // follow-up dispatch runs inside `pollOnce`, so a hung read must not stall the poll loop.
   try {
     if (await useGh()) {
-      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title"], { site: "github.fetch-issue-title" });
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title"], { site: "github.fetch-issue-title", timeoutMs });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { title?: string };
       return j.title ?? null;
@@ -1345,6 +1348,7 @@ export async function fetchIssueTitle(
     if (!token) return null; // token mode with no token → no identity to fetch (caller falls back to the key)
     const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, { site: "github.fetch-issue-title",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape

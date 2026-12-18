@@ -231,7 +231,7 @@ export const plans = (data: DataLayer) => data.table<Plan>("plans", "plan_key");
 /** A plan row as seen through its derived tracking VIEW (`plans__tracking`): the base columns plus
  * urban's ADR-0065 `derived_status`, which folds the reconciler's terminal edge (out-of-band
  * terminate / in-app cancel → `abandoned`) over the worker-owned transient. */
-type TrackedPlan = Plan & { derived_status: string };
+export type TrackedPlan = Plan & { derived_status: string };
 /** Read-only accessor over the plan derived tracking VIEW. Use this — and read `derived_status`, not
  * `status` — for any terminal/active classification (the shared-base admission filter, the
  * epic-admission idempotency gate), so an out-of-band-terminated epic (whose base row is still

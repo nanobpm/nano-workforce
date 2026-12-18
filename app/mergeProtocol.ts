@@ -65,6 +65,9 @@ export interface MergeProtocol {
   /** Per-repo switch for the closer-look assessor agent (issue #1398, app/closerLookAssessor.ts).
    * Absent/true = on; `false` = every thread-less "Needs a closer look" verdict goes to a human. */
   closerLookAssessor?: boolean;
+  /** Repo default for merged-PR follow-ups (issue #1259, app/followUps.ts): `task` (one review task per
+   * merged PR — the default when absent), `dispatch` (auto-start, depth/cap guarded) or `off` (listed). */
+  followUps?: "task" | "dispatch" | "off";
 }
 
 /** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
@@ -132,6 +135,12 @@ function oneOf<T extends string>(v: unknown, allowed: ReadonlySet<string>): T | 
   return s !== undefined && allowed.has(s) ? (s as T) : undefined;
 }
 
+const FOLLOW_UP_POLICIES: ReadonlySet<string> = new Set(["task", "dispatch", "off"]);
+function followUpsField(v: unknown): { followUps?: "task" | "dispatch" | "off" } {
+  const p = oneOf<"task" | "dispatch" | "off">(v, FOLLOW_UP_POLICIES);
+  return p ? { followUps: p } : {};
+}
+
 function autoAcceptField(v: unknown): { autoAcceptAfterRounds?: number } {
   return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 100 ? { autoAcceptAfterRounds: v } : {};
 }
@@ -163,6 +172,7 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     ...autoAcceptField(raw.autoAcceptAfterRounds),
     ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
+    ...followUpsField(raw.followUps),
   };
 }
 
