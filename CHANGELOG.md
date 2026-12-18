@@ -1,3 +1,9 @@
+## [0.274.1](https://github.com/nanobpm/nano-workforce/compare/v0.274.0...v0.274.1) (2026-12-18)
+
+### Documentation
+
+* **skill:** make the agent guide CLI-first and point to the instance-served bootstrap ([#1435](https://github.com/nanobpm/nano-workforce/issues/1435)) ([5bb3494](https://github.com/nanobpm/nano-workforce/commit/5bb3494a7d6c0316d3f97dfc38e0d83f586e211f)), closes [#1378](https://github.com/nanobpm/nano-workforce/issues/1378)
+
 ## [0.274.0](https://github.com/nanobpm/nano-workforce/compare/v0.273.1...v0.274.0) (2026-12-17)
 
 ### Features
