@@ -55,6 +55,8 @@ const EXPECTED_EXCLUDED = [
   "acknowledgeBulk",
   // #1057: the run long-poll holds a call for up to 25 min — not a useful MCP tool (agents read getRun).
   "waitRun",
+  // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
+  "ingestGithubAgentCalls",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

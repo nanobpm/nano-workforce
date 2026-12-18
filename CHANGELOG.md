@@ -1,3 +1,19 @@
+## [0.274.0](https://github.com/nanobpm/nano-workforce/compare/v0.273.1...v0.274.0) (2026-12-17)
+
+### Features
+
+* **observability:** measure GitHub quota spend per pool, nwf stage and agent command ([#1360](https://github.com/nanobpm/nano-workforce/issues/1360)) ([ea013ce](https://github.com/nanobpm/nano-workforce/commit/ea013cef86c5adec4c93f34b0ce00fff42adcc9d)), closes [#1345](https://github.com/nanobpm/nano-workforce/issues/1345) [#1354](https://github.com/nanobpm/nano-workforce/issues/1354)
+
+### Documentation
+
+* **skill:** teach the driver skill to hot-reload a worker host's supervisor ([#1432](https://github.com/nanobpm/nano-workforce/issues/1432)) ([8cac853](https://github.com/nanobpm/nano-workforce/commit/8cac8534768458308f25d33a56562cf25402cd75)), closes [#1353](https://github.com/nanobpm/nano-workforce/issues/1353)
+
+## [0.273.1](https://github.com/nanobpm/nano-workforce/compare/v0.273.0...v0.273.1) (2026-12-17)
+
+### Bug Fixes
+
+* **delivery-graph:** create/adopt PR after supervisor push before the required-PR producer gate ([#1312](https://github.com/nanobpm/nano-workforce/issues/1312)) ([a036899](https://github.com/nanobpm/nano-workforce/commit/a036899654ac28acc17939fe08ddd54227842b26)), closes [#1201](https://github.com/nanobpm/nano-workforce/issues/1201)
+
 ## [0.273.0](https://github.com/nanobpm/nano-workforce/compare/v0.272.1...v0.273.0) (2026-12-17)
 
 ### Features
