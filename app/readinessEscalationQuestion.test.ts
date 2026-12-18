@@ -147,3 +147,21 @@ test("readinessWaitLabel: pr probes on one PR name the awaited condition, so sib
   assert.match(label, /awaiting checks-green/);
   assert.doesNotMatch(readinessWaitLabel([pr("https://user:tok@example.com")]) ?? "", /tok|example/);
 });
+
+test("readinessWaitLabel: issue probes on one issue name the awaited condition, so siblings stay distinct", () => {
+  const is = (issueState: string) => ({ kind: "issue", target: "o/r#7", match: { issueState } });
+  const label = readinessWaitLabel([is("closed"), is("closed-by-pr-merged")]) ?? "";
+  assert.match(label, /awaiting closed\)/);
+  assert.match(label, /awaiting closed-by-pr-merged/);
+  assert.doesNotMatch(readinessWaitLabel([is("https://user:tok@example.com")]) ?? "", /tok|example/);
+});
+
+test("readinessWaitLabel: workflow-qualified check names (`CI / build`) are kept; bare slashes and URLs are not", () => {
+  const ck = (checkName: string) => ({ kind: "github-check", target: "o/r@main", match: { checkName } });
+  const label = readinessWaitLabel([ck("CI / build"), ck("CI / test")]) ?? "";
+  assert.match(label, /check CI \/ build/);
+  assert.match(label, /check CI \/ test/);
+  for (const bad of ["a/b", "x / https://user:tok@example.com", "CI /  build", "CI / "]) {
+    assert.doesNotMatch(readinessWaitLabel([ck(bad)]) ?? "", /\(check /, bad);
+  }
+});

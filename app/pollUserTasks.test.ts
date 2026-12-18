@@ -2025,3 +2025,45 @@ test("readinessPreflightLabel: sibling tasks share ONE configured-prerequisites 
   assertEquals(a, b);
   assertEquals(probeReads, 1);
 });
+
+test("readinessPreflightLabel: a pre-#1350 task (no escalatedProbe) reads its own iteration's `probe`, not the root list", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  const own = (n: number) => ({ kind: "github-check", target: "o/r@main", match: { checkName: `check-${n}` } });
+  const engine = {
+    searchVariables: async (q: { name: string; userTaskKey?: string }) => {
+      if (q.name === "probe" && q.userTaskKey) return [{ name: "probe", processInstanceKey: "9", value: JSON.stringify(own(Number(q.userTaskKey))) }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify([own(1), own(2)]) }];
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-1" });
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-2" });
+  assertEquals(a, "waiting on o/r@main (check check-1)");
+  assertEquals(b, "waiting on o/r@main (check check-2)");
+});
+
+test("pollUserTasks: without a REST context a clipped probe is never re-read from the process-wide engine", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1353", status: "running", process_key: "fp-1353", issue_url: "https://github.com/o/r/issues/1353", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({ "fp-1353": [{ userTaskKey: "ut-d", elementId: "readiness-escalation-pf", formKey: "26" }] });
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => [{ elementInstanceKey: "ei-d", waitStateType: "USER_TASK", userTaskKey: "ut-d" }],
+    searchVariables: async (q: { name?: string }) =>
+      q.name === "escalatedProbe" ? [{ name: "escalatedProbe", value: "{", isTruncated: true, variableKey: "vk-d" }] : [],
+  });
+  const realFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (u) => {
+    calls.push(String(u));
+    return new Response("{}", { status: 500 });
+  };
+  try {
+    await pollUserTasks(data, engine);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assertEquals(calls.filter((u) => u.includes("vk-d")), []);
+  assertEquals((stores.user_tasks ?? []).some((r) => r.user_task_key === "ut-d"), true);
+});

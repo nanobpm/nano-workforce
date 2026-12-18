@@ -32,7 +32,7 @@ import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
-import { PR_CONDITIONS, type ReadinessProbe } from "./readiness.ts";
+import { ISSUE_CONDITIONS, PR_CONDITIONS, type ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { admitRepoLock, releaseSettledChildPrCover, wakeLockWaiter } from "./repoLockStore.ts";
@@ -173,7 +173,7 @@ export function readinessWaitLabel(
   for (const p of probes) {
     const [base] = blockedOnOf([p]) ?? [];
     if (base === undefined) continue;
-    parts.push(base + capabilityDetail(p) + checkNameDetail(p) + prConditionDetail(p));
+    parts.push(base + capabilityDetail(p) + checkNameDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
   }
   if (parts.length === 0) return null;
   return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
@@ -192,9 +192,23 @@ function prConditionDetail(p: unknown): string {
   return PR_CONDITIONS.some((c) => c === t) ? ` (awaiting ${t})` : "";
 }
 
-/** Display-safe GitHub check name: printable words, spaces and common punctuation (incl. `+`) only, no `@`/`:`/`/`
- *  (so no URL or `user:token@host` credential), bounded length. Anything else is dropped (fail closed). */
-const SAFE_CHECK_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._+()[\]-]{0,99}$/;
+/** An `issue` probe's validated `match.issueState` condition (what the gate awaits), so two probes on one
+ *  issue waiting on different conditions stay distinguishable. Only a known {@link ISSUE_CONDITIONS} value
+ *  is echoed (fail closed). */
+function issueConditionDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "issue" || typeof match !== "object" || match === null) return "";
+  const want: unknown = Reflect.get(match, "issueState");
+  const t = typeof want === "string" ? want.trim() : "";
+  return ISSUE_CONDITIONS.some((c) => c === t) ? ` (awaiting ${t})` : "";
+}
+
+/** Display-safe GitHub check name: printable words, spaces and common punctuation (incl. `+`) only, segments optionally joined by the
+ *  spaced workflow separator ` / ` (e.g. `CI / build`), no `@`/`:` and no bare `/` (so no URL or
+ *  `user:token@host` credential), bounded length. Anything else is dropped (fail closed). */
+const SAFE_CHECK_NAME = /^(?=.{1,200}$)[A-Za-z0-9][A-Za-z0-9 ._+()[\]-]{0,99}(?: \/ [A-Za-z0-9][A-Za-z0-9 ._+()[\]-]{0,99})*$/;
 
 /** A `github-check` probe's `match.checkName`, so two probes on one ref waiting on different checks stay
  *  distinguishable in the escalation question. */

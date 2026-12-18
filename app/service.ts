@@ -8859,6 +8859,16 @@ export async function readinessPreflightLabel(
   } catch (err) {
     console.error(`[poller] readiness preflight escalated probe (${processInstanceKey}): ${err}`);
   }
+  try {
+    // A pre-#1350 run has no `escalatedProbe`, but each multi-instance iteration still carries its own
+    // `probe`: read it through the task's effective scope chain before falling back to the root list.
+    const rows = await engine.searchVariables({ processInstanceKey, userTaskKey, name: "probe" });
+    const probe = await decodeRow(rows.find((r) => r.name === "probe" && (r.processInstanceKey === undefined || String(r.processInstanceKey) === processInstanceKey)));
+    const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe]);
+    if (label) return label;
+  } catch (err) {
+    console.error(`[poller] readiness preflight task probe (${processInstanceKey}): ${err}`);
+  }
   const readConfigured = async (): Promise<string | null> => {
     const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" });
     const probes = await decodeRow(rows.find((r) => r.name === "readinessProbes"));
@@ -9201,7 +9211,7 @@ async function reconcileEscalationInboxPass(
           // prerequisites (not current blockers). Fail-open to the subject's label.
           let pfLabel: string | null = null;
           try {
-            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? fullVariableReader(engineRest), {
+            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? (engineRest ? fullVariableReader(engineRest) : async () => undefined), {
               elementInstanceKey,
               waitStates: waitStatesByInstance,
               configuredLabels: configuredLabelsByInstance,
