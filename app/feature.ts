@@ -25,6 +25,7 @@ import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { admitRepoLock, wakeLockWaiter } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
@@ -773,6 +774,8 @@ async function startFeatureSerialized(
     // Escalation SLA + optional assignee — identical to the epic path (plan-fanout), read by the
     // `feature-escalation` user task's interrupting timer boundary and assignment definition.
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
+    // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
+    lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
     escalationAssignee: null,
     // Agent-task liveness SLA (issue #849): bounds the implement-cell's external agent task
     // (`implement-task`) — its interrupting timer boundary evaluates `=agentSlaTimeout` at timer

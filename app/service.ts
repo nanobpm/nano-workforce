@@ -216,10 +216,12 @@ import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } 
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
+  LOCK_DRAIN_ESCALATION_ELEMENT,
   latestFeatureEscalationQuestion,
   latestOpenEscalationQuestion,
   latestPlanReviewFindings,
   latestTrialMergeQuestion,
+  lockDrainEscalationQuestion,
   type OpenEscalation,
   PLAN_REVIEW_ELEMENT,
   PR_ESCALATION_PRODUCER_ELEMENTS,
@@ -7667,6 +7669,7 @@ export async function pollUserTasks(
     [CONFORMANCE_ESCALATION_ELEMENT]: "plan",
     [READINESS_ESCALATION_PF_ELEMENT]: "feature",
     [READINESS_ESCALATION_ELEMENT]: "plan",
+    [LOCK_DRAIN_ESCALATION_ELEMENT]: "feature",
     [PR_WAIT_ANSWER_ELEMENT]: "pr",
     [PR_WAIT_MERGE_ANSWER_ELEMENT]: "pr",
     [PR_MERGE_APPROVAL_ELEMENT]: "pr",
@@ -7746,6 +7749,9 @@ export async function pollUserTasks(
         // projection already rendered that clause on the subject row (`plans.wait_gate_label`, or the
         // feature preflight's `delivery_label`), with a static readiness-stalled fallback (#674).
         question = readinessEscalationQuestion(subj?.waitGateLabel ?? null);
+        break;
+      case LOCK_DRAIN_ESCALATION_ELEMENT:
+        question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.

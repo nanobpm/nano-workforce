@@ -81,6 +81,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   // Readiness/preflight gates (issue #674) — an agent must never auto-answer "is upstream ready?".
   "readiness-escalation",
   "readiness-escalation-pf",
+  // Repo-lock drain timeout (issue #1318) — its abandon arm ends the run; a human decides.
+  "lock-drain-escalation",
   // Human-only terminal acknowledgements — a blocked run / a conformance shortfall / an empty plan are
   // exactly the "the automatic path produced nothing usable" cases a human must adjudicate.
   "feature-blocked",

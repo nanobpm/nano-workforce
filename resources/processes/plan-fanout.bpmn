@@ -37,6 +37,7 @@
           <nano:extend name="planFindings" type="string" optional="true" />
           <nano:extend name="planReviewEpoch" type="integer" optional="true" />
           <nano:extend name="escalationSlaTimeout" type="string" />
+          <nano:extend name="lockDrainTimeout" type="string" optional="true" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="autoResolveEscalations" type="boolean" optional="true" />
           <nano:extend name="autoMerge" type="boolean" optional="true" />
@@ -308,45 +309,108 @@
           <zeebe:input source="=baseBranch" target="baseBranch" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
-      <bpmn:incoming>f_lockGranted</bpmn:incoming>
+      <bpmn:incoming>f_lockAcquired</bpmn:incoming>
       <bpmn:outgoing>f_toPlan</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:serviceTask id="lock-acquire" name="Acquire repo lock">
-      <bpmn:extensionElements>
-        <zeebe:taskDefinition type="lock.acquire" />
-        <zeebe:properties>
-          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="LockAcquireIn" />
-          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="LockAcquireOut" />
-        </zeebe:properties>
-      </bpmn:extensionElements>
+    <bpmn:exclusiveGateway id="gw-lock-join" name="wait for the lock">
       <bpmn:incoming>f_readiness_skip</bpmn:incoming>
       <bpmn:incoming>f_readiness_done</bpmn:incoming>
-      <bpmn:incoming>f_lockSignalled</bpmn:incoming>
-      <bpmn:incoming>f_lockRecheck</bpmn:incoming>
-      <bpmn:outgoing>f_toLockGw</bpmn:outgoing>
-    </bpmn:serviceTask>
-    <bpmn:exclusiveGateway id="gw-lock" name="lock granted?" default="f_lockWait">
-      <bpmn:incoming>f_toLockGw</bpmn:incoming>
-      <bpmn:outgoing>f_lockGranted</bpmn:outgoing>
-      <bpmn:outgoing>f_lockWait</bpmn:outgoing>
+      <bpmn:incoming>f_lockDrainWait</bpmn:incoming>
+      <bpmn:outgoing>f_toLockWait</bpmn:outgoing>
     </bpmn:exclusiveGateway>
-    <bpmn:eventBasedGateway id="gw-wait-lock" name="Waiting for the repo lock">
-      <bpmn:incoming>f_lockWait</bpmn:incoming>
-      <bpmn:outgoing>f_toWaitLock</bpmn:outgoing>
-      <bpmn:outgoing>f_toLockRecheck</bpmn:outgoing>
-    </bpmn:eventBasedGateway>
-    <bpmn:intermediateCatchEvent id="wait-lock" name="Lock granted">
-      <bpmn:incoming>f_toWaitLock</bpmn:incoming>
-      <bpmn:outgoing>f_lockSignalled</bpmn:outgoing>
-      <bpmn:messageEventDefinition id="med_lockGranted" messageRef="Message_lockGranted" />
-    </bpmn:intermediateCatchEvent>
-    <bpmn:intermediateCatchEvent id="lock-recheck" name="Re-check the lock">
-      <bpmn:incoming>f_toLockRecheck</bpmn:incoming>
-      <bpmn:outgoing>f_lockRecheck</bpmn:outgoing>
-      <bpmn:timerEventDefinition id="ted_lock_recheck">
-        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1M</bpmn:timeDuration>
+    <bpmn:subProcess id="lock-wait" name="Wait for the repo lock">
+      <bpmn:incoming>f_toLockWait</bpmn:incoming>
+      <bpmn:outgoing>f_lockAcquired</bpmn:outgoing>
+      <bpmn:startEvent id="lock-wait-start">
+        <bpmn:outgoing>f_lockWaitStart</bpmn:outgoing>
+      </bpmn:startEvent>
+      <bpmn:serviceTask id="lock-acquire" name="Acquire repo lock">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="lock.acquire" />
+          <zeebe:properties>
+            <zeebe:property name="io.nanobpm.dataEnvelope.in" value="LockAcquireIn" />
+            <zeebe:property name="io.nanobpm.dataEnvelope.out" value="LockAcquireOut" />
+          </zeebe:properties>
+        </bpmn:extensionElements>
+        <bpmn:incoming>f_lockWaitStart</bpmn:incoming>
+        <bpmn:incoming>f_lockSignalled</bpmn:incoming>
+        <bpmn:incoming>f_lockRecheck</bpmn:incoming>
+        <bpmn:outgoing>f_toLockGw</bpmn:outgoing>
+      </bpmn:serviceTask>
+      <bpmn:exclusiveGateway id="gw-lock" name="lock granted?" default="f_lockWait">
+        <bpmn:incoming>f_toLockGw</bpmn:incoming>
+        <bpmn:outgoing>f_lockGranted</bpmn:outgoing>
+        <bpmn:outgoing>f_lockWait</bpmn:outgoing>
+      </bpmn:exclusiveGateway>
+      <bpmn:eventBasedGateway id="gw-wait-lock" name="Waiting for the repo lock">
+        <bpmn:incoming>f_lockWait</bpmn:incoming>
+        <bpmn:outgoing>f_toWaitLock</bpmn:outgoing>
+        <bpmn:outgoing>f_toLockRecheck</bpmn:outgoing>
+      </bpmn:eventBasedGateway>
+      <bpmn:intermediateCatchEvent id="wait-lock" name="Lock granted">
+        <bpmn:incoming>f_toWaitLock</bpmn:incoming>
+        <bpmn:outgoing>f_lockSignalled</bpmn:outgoing>
+        <bpmn:messageEventDefinition id="med_lockGranted" messageRef="Message_lockGranted" />
+      </bpmn:intermediateCatchEvent>
+      <bpmn:intermediateCatchEvent id="lock-recheck" name="Re-check the lock">
+        <bpmn:incoming>f_toLockRecheck</bpmn:incoming>
+        <bpmn:outgoing>f_lockRecheck</bpmn:outgoing>
+        <bpmn:timerEventDefinition id="ted_lock_recheck">
+          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1M</bpmn:timeDuration>
+        </bpmn:timerEventDefinition>
+      </bpmn:intermediateCatchEvent>
+      <bpmn:endEvent id="lock-wait-end" name="Lock held">
+        <bpmn:incoming>f_lockGranted</bpmn:incoming>
+      </bpmn:endEvent>
+      <bpmn:sequenceFlow id="f_lockWaitStart" sourceRef="lock-wait-start" targetRef="lock-acquire" />
+      <bpmn:sequenceFlow id="f_toLockGw" sourceRef="lock-acquire" targetRef="gw-lock" />
+      <bpmn:sequenceFlow id="f_lockGranted" name="granted" sourceRef="gw-lock" targetRef="lock-wait-end">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=lockGranted = true</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:sequenceFlow id="f_lockWait" name="queued" sourceRef="gw-lock" targetRef="gw-wait-lock" />
+      <bpmn:sequenceFlow id="f_toWaitLock" sourceRef="gw-wait-lock" targetRef="wait-lock" />
+      <bpmn:sequenceFlow id="f_toLockRecheck" sourceRef="gw-wait-lock" targetRef="lock-recheck" />
+      <bpmn:sequenceFlow id="f_lockSignalled" sourceRef="wait-lock" targetRef="lock-acquire" />
+      <bpmn:sequenceFlow id="f_lockRecheck" sourceRef="lock-recheck" targetRef="lock-acquire" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="be_lock_drain" name="Lock drain timeout" attachedToRef="lock-wait">
+      <bpmn:outgoing>f_lockDrainTimeout</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_lock_drain">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=if (is defined(lockDrainTimeout) and lockDrainTimeout != null) then lockDrainTimeout else "PT6H"</bpmn:timeDuration>
       </bpmn:timerEventDefinition>
-    </bpmn:intermediateCatchEvent>
+    </bpmn:boundaryEvent>
+    <bpmn:userTask id="lock-drain-escalation" name="Repo lock wait timed out (human)">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="lock-drain-escalation" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:ioMapping>
+          <zeebe:output source="=resolution" target="lockDrainResolution" />
+          <zeebe:output source="=null" target="resolution" />
+          <zeebe:output source="=null" target="answer" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_lockDrainTimeout</bpmn:incoming>
+      <bpmn:outgoing>f_toLockDrainGw</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:exclusiveGateway id="gw-lock-drain" name="keep waiting?" default="f_lockDrainWait">
+      <bpmn:incoming>f_toLockDrainGw</bpmn:incoming>
+      <bpmn:outgoing>f_lockDrainWait</bpmn:outgoing>
+      <bpmn:outgoing>f_lockDrainAbandon</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="lock-release-abandoned" name="Release repo lock (abandoned)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="lock.release" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="LockReleaseIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_lockDrainAbandon</bpmn:incoming>
+      <bpmn:outgoing>f_lockAbandonReleased</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="EndLockAbandoned" name="Abandoned (repo lock never drained)">
+      <bpmn:incoming>f_lockAbandonReleased</bpmn:incoming>
+    </bpmn:endEvent>
     <bpmn:serviceTask id="lock-release" name="Release repo lock">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="lock.release" />
@@ -796,8 +860,8 @@
     <bpmn:sequenceFlow id="f_readiness_gate" name="dependent" sourceRef="gw-readiness" targetRef="readiness-preflight">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=readinessProbes != null and count(readinessProbes) &gt; 0</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="f_readiness_skip" name="root" sourceRef="gw-readiness" targetRef="lock-acquire" />
-    <bpmn:sequenceFlow id="f_readiness_done" sourceRef="readiness-preflight" targetRef="lock-acquire" />
+    <bpmn:sequenceFlow id="f_readiness_skip" name="root" sourceRef="gw-readiness" targetRef="gw-lock-join" />
+    <bpmn:sequenceFlow id="f_readiness_done" sourceRef="readiness-preflight" targetRef="gw-lock-join" />
     <bpmn:sequenceFlow id="f_toPlan" sourceRef="ensure-base-branch" targetRef="plan" />
     <bpmn:sequenceFlow id="f_toRecordPlan" sourceRef="plan" targetRef="record-plan" />
     <bpmn:sequenceFlow id="f_toPlanEmptyGw" sourceRef="record-plan" targetRef="gw-plan-empty" />
@@ -861,15 +925,15 @@
     <bpmn:sequenceFlow id="f_toEnd" sourceRef="record-results" targetRef="lock-release" />
     <bpmn:sequenceFlow id="f_released" sourceRef="lock-release" targetRef="End" />
     <bpmn:sequenceFlow id="f_releasedTaskless" sourceRef="lock-release-taskless" targetRef="EndTasklessDone" />
-    <bpmn:sequenceFlow id="f_toLockGw" sourceRef="lock-acquire" targetRef="gw-lock" />
-    <bpmn:sequenceFlow id="f_lockGranted" name="granted" sourceRef="gw-lock" targetRef="ensure-base-branch">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=lockGranted = true</bpmn:conditionExpression>
+    <bpmn:sequenceFlow id="f_toLockWait" sourceRef="gw-lock-join" targetRef="lock-wait" />
+    <bpmn:sequenceFlow id="f_lockAcquired" sourceRef="lock-wait" targetRef="ensure-base-branch" />
+    <bpmn:sequenceFlow id="f_lockDrainTimeout" sourceRef="be_lock_drain" targetRef="lock-drain-escalation" />
+    <bpmn:sequenceFlow id="f_toLockDrainGw" sourceRef="lock-drain-escalation" targetRef="gw-lock-drain" />
+    <bpmn:sequenceFlow id="f_lockDrainWait" name="keep waiting" sourceRef="gw-lock-drain" targetRef="gw-lock-join" />
+    <bpmn:sequenceFlow id="f_lockDrainAbandon" name="abandon" sourceRef="gw-lock-drain" targetRef="lock-release-abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=lockDrainResolution = "abandon"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="f_lockWait" name="queued" sourceRef="gw-lock" targetRef="gw-wait-lock" />
-    <bpmn:sequenceFlow id="f_toWaitLock" sourceRef="gw-wait-lock" targetRef="wait-lock" />
-    <bpmn:sequenceFlow id="f_toLockRecheck" sourceRef="gw-wait-lock" targetRef="lock-recheck" />
-    <bpmn:sequenceFlow id="f_lockSignalled" sourceRef="wait-lock" targetRef="lock-acquire" />
-    <bpmn:sequenceFlow id="f_lockRecheck" sourceRef="lock-recheck" targetRef="lock-acquire" />
+    <bpmn:sequenceFlow id="f_lockAbandonReleased" sourceRef="lock-release-abandoned" targetRef="EndLockAbandoned" />
   </bpmn:process>
   <bpmndi:BPMNDiagram id="BPMNDiagram_plan-fanout">
     <bpmndi:BPMNPlane id="BPMNPlane_plan-fanout" bpmnElement="plan-fanout">
@@ -906,31 +970,31 @@
       <bpmndi:BPMNShape id="BPMNShape_ensure-base-branch" bpmnElement="ensure-base-branch">
         <dc:Bounds x="966" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_lock-acquire" bpmnElement="lock-acquire">
-        <dc:Bounds x="616" y="600" width="100" height="80" />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_gw-lock" bpmnElement="gw-lock" isMarkerVisible="true">
-        <dc:Bounds x="816" y="615" width="50" height="50" />
+      <bpmndi:BPMNShape id="BPMNShape_gw-lock-join" bpmnElement="gw-lock-join" isMarkerVisible="true">
+        <dc:Bounds x="616" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="811" y="582" width="60" height="28" />
+          <dc:Bounds x="599" y="582" width="85" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_gw-wait-lock" bpmnElement="gw-wait-lock" isMarkerVisible="true">
-        <dc:Bounds x="991" y="775" width="50" height="50" />
+      <bpmndi:BPMNShape id="BPMNShape_lock-wait" bpmnElement="lock-wait">
+        <dc:Bounds x="766" y="600" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_lock-drain-escalation" bpmnElement="lock-drain-escalation">
+        <dc:Bounds x="966" y="760" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-lock-drain" bpmnElement="gw-lock-drain" isMarkerVisible="true">
+        <dc:Bounds x="1191" y="775" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="972" y="742" width="89" height="28" />
+          <dc:Bounds x="1185" y="742" width="63" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_wait-lock" bpmnElement="wait-lock">
-        <dc:Bounds x="1198" y="782" width="36" height="36" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="1173" y="763" width="87" height="14" />
-        </bpmndi:BPMNLabel>
+      <bpmndi:BPMNShape id="BPMNShape_lock-release-abandoned" bpmnElement="lock-release-abandoned">
+        <dc:Bounds x="1366" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_lock-recheck" bpmnElement="lock-recheck">
-        <dc:Bounds x="1198" y="942" width="36" height="36" />
+      <bpmndi:BPMNShape id="BPMNShape_EndLockAbandoned" bpmnElement="EndLockAbandoned">
+        <dc:Bounds x="1573" y="782" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1173" y="909" width="87" height="28" />
+          <dc:Bounds x="1556" y="823" width="71" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release" bpmnElement="lock-release">
@@ -1056,6 +1120,12 @@
           <dc:Bounds x="6935" y="663" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_lock_drain" bpmnElement="be_lock_drain">
+        <dc:Bounds x="798" y="662" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="720" y="703" width="73" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_plan_sla" bpmnElement="be_plan_sla">
         <dc:Bounds x="2348" y="822" width="36" height="36" />
         <bpmndi:BPMNLabel>
@@ -1162,16 +1232,13 @@
         <di:waypoint x="6854" y="640" />
         <di:waypoint x="6954" y="640" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toLockGw" bpmnElement="f_toLockGw">
-        <di:waypoint x="716" y="640" />
-        <di:waypoint x="816" y="640" />
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toLockWait" bpmnElement="f_toLockWait">
+        <di:waypoint x="666" y="640" />
+        <di:waypoint x="766" y="640" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_lockGranted" bpmnElement="f_lockGranted">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockAcquired" bpmnElement="f_lockAcquired">
         <di:waypoint x="866" y="640" />
         <di:waypoint x="966" y="640" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="890" y="618" width="53" height="14" />
-        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_empty_revise" bpmnElement="f_empty_revise">
         <di:waypoint x="1966" y="935" />
@@ -1225,15 +1292,14 @@
           <dc:Bounds x="5444" y="718" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toWaitLock" bpmnElement="f_toWaitLock">
-        <di:waypoint x="1041" y="800" />
-        <di:waypoint x="1198" y="800" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_lockSignalled" bpmnElement="f_lockSignalled">
-        <di:waypoint x="1216" y="818" />
-        <di:waypoint x="1216" y="845" />
-        <di:waypoint x="666" y="845" />
-        <di:waypoint x="666" y="680" />
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainWait" bpmnElement="f_lockDrainWait">
+        <di:waypoint x="1216" y="825" />
+        <di:waypoint x="1216" y="860" />
+        <di:waypoint x="641" y="860" />
+        <di:waypoint x="641" y="665" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="885" y="868" width="88" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_gate" bpmnElement="f_readiness_gate">
         <di:waypoint x="266" y="665" />
@@ -1247,12 +1313,10 @@
         <di:waypoint x="1591" y="615" />
         <di:waypoint x="1591" y="522" />
         <di:waypoint x="60" y="522" />
-        <di:waypoint x="60" y="860" />
-        <di:waypoint x="1696" y="860" />
-        <di:waypoint x="1696" y="940" />
-        <di:waypoint x="1716" y="940" />
+        <di:waypoint x="60" y="960" />
+        <di:waypoint x="1716" y="960" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="-2" y="684" width="57" height="14" />
+          <dc:Bounds x="797" y="500" width="57" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_escalate" bpmnElement="f_plan_escalate">
@@ -1319,23 +1383,10 @@
           <dc:Bounds x="6142" y="618" width="75" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_lockWait" bpmnElement="f_lockWait">
-        <di:waypoint x="841" y="665" />
-        <di:waypoint x="841" y="800" />
-        <di:waypoint x="991" y="800" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="846" y="726" width="46" height="14" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toLockRecheck" bpmnElement="f_toLockRecheck">
-        <di:waypoint x="1016" y="825" />
-        <di:waypoint x="1016" y="960" />
-        <di:waypoint x="1198" y="960" />
-      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_done" bpmnElement="f_readiness_done">
         <di:waypoint x="516" y="800" />
-        <di:waypoint x="666" y="800" />
-        <di:waypoint x="666" y="680" />
+        <di:waypoint x="641" y="800" />
+        <di:waypoint x="641" y="665" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwEmptyAnswer" bpmnElement="f_toGwEmptyAnswer">
         <di:waypoint x="1816" y="960" />
@@ -1369,17 +1420,31 @@
         <di:waypoint x="2216" y="960" />
         <di:waypoint x="2348" y="960" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toLockDrainGw" bpmnElement="f_toLockDrainGw">
+        <di:waypoint x="1066" y="800" />
+        <di:waypoint x="1191" y="800" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainAbandon" bpmnElement="f_lockDrainAbandon">
+        <di:waypoint x="1241" y="800" />
+        <di:waypoint x="1366" y="800" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1277" y="778" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockAbandonReleased" bpmnElement="f_lockAbandonReleased">
+        <di:waypoint x="1466" y="800" />
+        <di:waypoint x="1573" y="800" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainTimeout" bpmnElement="f_lockDrainTimeout">
+        <di:waypoint x="816" y="698" />
+        <di:waypoint x="816" y="800" />
+        <di:waypoint x="966" y="800" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_waveMerged" bpmnElement="f_waveMerged">
         <di:waypoint x="6604" y="818" />
         <di:waypoint x="6604" y="1020" />
         <di:waypoint x="2716" y="1020" />
         <di:waypoint x="2716" y="680" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_lockRecheck" bpmnElement="f_lockRecheck">
-        <di:waypoint x="1216" y="978" />
-        <di:waypoint x="1216" y="998" />
-        <di:waypoint x="666" y="998" />
-        <di:waypoint x="666" y="680" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_sla" bpmnElement="f_plan_sla">
         <di:waypoint x="2366" y="858" />
@@ -1388,8 +1453,8 @@
         <di:waypoint x="2121" y="598" />
         <di:waypoint x="1696" y="598" />
         <di:waypoint x="1696" y="675" />
-        <di:waypoint x="1546" y="675" />
-        <di:waypoint x="1546" y="598" />
+        <di:waypoint x="1553" y="675" />
+        <di:waypoint x="1553" y="598" />
         <di:waypoint x="1286" y="598" />
         <di:waypoint x="1286" y="640" />
         <di:waypoint x="1266" y="640" />
@@ -1685,6 +1750,90 @@
         <di:waypoint x="584" y="298" />
         <di:waypoint x="584" y="318" />
         <di:waypoint x="266" y="318" />
+        <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_lock-wait">
+    <bpmndi:BPMNPlane id="BPMNPlane_lock-wait" bpmnElement="lock-wait">
+      <bpmndi:BPMNShape id="BPMNShape_lock-wait-start" bpmnElement="lock-wait-start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_lock-acquire" bpmnElement="lock-acquire">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-lock" bpmnElement="gw-lock" isMarkerVisible="true">
+        <dc:Bounds x="416" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="411" y="62" width="60" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-wait-lock" bpmnElement="gw-wait-lock" isMarkerVisible="true">
+        <dc:Bounds x="566" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="547" y="222" width="89" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-lock" bpmnElement="wait-lock">
+        <dc:Bounds x="716" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="691" y="243" width="87" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_lock-recheck" bpmnElement="lock-recheck">
+        <dc:Bounds x="716" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="691" y="389" width="87" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_lock-wait-end" bpmnElement="lock-wait-end">
+        <dc:Bounds x="573" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="558" y="143" width="66" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockWaitStart" bpmnElement="f_lockWaitStart">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toLockGw" bpmnElement="f_toLockGw">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockGranted" bpmnElement="f_lockGranted">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="573" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="493" y="98" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toWaitLock" bpmnElement="f_toWaitLock">
+        <di:waypoint x="616" y="280" />
+        <di:waypoint x="716" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockSignalled" bpmnElement="f_lockSignalled">
+        <di:waypoint x="734" y="298" />
+        <di:waypoint x="734" y="325" />
+        <di:waypoint x="266" y="325" />
+        <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockWait" bpmnElement="f_lockWait">
+        <di:waypoint x="441" y="145" />
+        <di:waypoint x="441" y="280" />
+        <di:waypoint x="566" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="446" y="206" width="46" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toLockRecheck" bpmnElement="f_toLockRecheck">
+        <di:waypoint x="591" y="305" />
+        <di:waypoint x="591" y="440" />
+        <di:waypoint x="716" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_lockRecheck" bpmnElement="f_lockRecheck">
+        <di:waypoint x="734" y="458" />
+        <di:waypoint x="734" y="478" />
+        <di:waypoint x="266" y="478" />
         <di:waypoint x="266" y="160" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>

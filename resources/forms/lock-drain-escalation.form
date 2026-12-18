@@ -1,0 +1,29 @@
+{
+  "id": "lock-drain-escalation",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "text": "This run waited for its repository lock longer than its drain timeout: another run still holds the repo (or is ahead in the queue). The run keeps its queue position while you decide.",
+      "label": "Repo lock wait timed out"
+    },
+    {
+      "type": "select",
+      "key": "resolution",
+      "label": "Resolution",
+      "values": [
+        { "label": "Keep waiting — re-arm the drain timeout", "value": "wait" },
+        { "label": "Abandon — leave the queue and end this run", "value": "abandon" }
+      ],
+      "validate": {
+        "required": true
+      }
+    },
+    {
+      "type": "textarea",
+      "key": "answer",
+      "label": "Notes for the operator"
+    }
+  ]
+}

@@ -36,6 +36,7 @@ import { type ParsedIssue, parseIssue } from "./issueParse.ts";
 import { clearExclusions } from "./mergeExclusion.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { clearTaskDeltas } from "./taskDelta.ts";
 
 /** The BPMN process this module drives (resources/processes/plan-fanout.bpmn). */
@@ -1047,6 +1048,8 @@ export async function startPlan(
     // user tasks' `zeebe:assignmentDefinition` resolves (null = unassigned, routed via the
     // `operators` candidate group); an operator/agent can claim/reassign via the task inbox.
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
+    // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
+    lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
     escalationAssignee: null,
     // Opt-in escalation steward (issue #889): carried on the instance so child processes inherit it,
     // AND persisted on the `plans` row (the durable source the steward's eligibility reads), so an
