@@ -31,7 +31,7 @@ test("closerLookAbstainCategory: each abstain surface is detected; a benign nit 
   assertEquals(closerLookAbstainCategory(["this drops the table on rollback"]), "data-loss");
   assertEquals(closerLookAbstainCategory(["a breaking change for clients"]), "breaking-change");
   assertEquals(closerLookAbstainCategory(["this is really a design question"]), "design");
-  assertEquals(closerLookAbstainCategory(["the author could rename this variable"]), null);
+  assertEquals(closerLookAbstainCategory(["consider renaming this variable"]), null);
   // Authentication protocols are human-only too (review r4959332222).
   for (const t of ["OAuth callback accepts arbitrary redirect URIs", "the OIDC nonce is not checked", "JWT signature is not verified", "OAuth2 flow", "SAML assertion", "SSO bypass", "session fixation", "login form"]) {
     assertEquals(closerLookAbstainCategory([t]), "security", t);
@@ -271,4 +271,14 @@ test("decideCloserLook: an explicitly undecided agent abstains even with a recog
     }
   }
   assertEquals(decideCloserLook({ head: HEAD, question: Q, assessment: accept, priorRounds: 0, maxRounds: 3 }).kind, "accept");
+});
+
+test("closerLookAbstainCategory: shares the canonical auto-accept security screen", () => {
+  for (const f of [
+    "This permits remote code execution",
+    "The response includes another tenant's records",
+    "The cookie is written to the console",
+  ]) {
+    assertEquals(closerLookAbstainCategory([f]), "security", f);
+  }
 });

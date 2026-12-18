@@ -17,6 +17,7 @@
 //     ONLY when the task its steward marker names is host-granted (`loadStewardGrants`); every other agent-posted
 //     acceptance is ignored, so no other agent can launder a merge through the marker.
 import type { DataLayer } from "@nanobpm/urban";
+import { securityTermIn } from "./autoAccept.ts";
 import { readEnv } from "./contracts.ts";
 import {
   assessmentHeadFromQuestion,
@@ -78,6 +79,9 @@ export function closerLookAbstainCategory(texts: readonly (string | null | undef
   const prose = (t: string): string => t.replace(/[*`~]+|<\/?[a-z]+>/gi, "").replace(/\s+/g, " ");
   const plain = prose(joined);
   const split = prose(joined.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_.$/:-]+/g, " "));
+  // The canonical auto-accept security screen is shared here too (one net, no drift): anything it
+  // catches (e.g. "remote code execution", "another tenant's records") is security as well.
+  if (securityTermIn(plain) !== null || securityTermIn(split) !== null) return "security";
   for (const r of ABSTAIN_RULES) if (r.re.test(plain) || r.re.test(split)) return r.category;
   return null;
 }

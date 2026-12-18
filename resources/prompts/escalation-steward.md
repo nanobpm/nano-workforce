@@ -55,7 +55,9 @@ hold:
 - A **credential or permission** change is needed.
 - The **loop guard** trips: the same subject has already been auto-resolved twice and
   has escalated again. Repeated escalation means the automatic answer isn't working —
-  say so in your rationale.
+  say so in your rationale. **This generic loop guard does not apply to closer-look gates**
+  (below): their repeat budget is the record step's per-PR cap (`closerLook.maxRounds`), so do not
+  abstain on a closer-look gate merely because it was auto-resolved before.
 
 When in doubt, abstain. A human can always answer; a wrong automatic answer is worse.
 
