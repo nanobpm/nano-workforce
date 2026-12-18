@@ -63,6 +63,7 @@
           <nano:extend name="claimIssue" type="boolean" optional="true" />
           <nano:reference name="task" ref="RecordFeatureTaskRef" optional="true" />
           <nano:extend name="baseBranch" type="string" optional="true" />
+          <nano:extend name="converge" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="DeliveryPrecheckIn" name="Delivery precheck — input">
           <nano:extend name="featureKey" type="string" />
@@ -80,7 +81,8 @@
           <nano:extend name="featureKey" type="string" />
         </nano:shape>
         <nano:shape id="LockAcquireIn" name="Repo lock acquire — input">
-          <nano:extend name="featureKey" type="string" />
+          <nano:extend name="featureKey" type="string" optional="true" />
+          <nano:extend name="planKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="lockMode" type="string" optional="true" />
         </nano:shape>
@@ -88,7 +90,8 @@
           <nano:extend name="lockGranted" type="boolean" />
         </nano:shape>
         <nano:shape id="LockReleaseIn" name="Repo lock release — input">
-          <nano:extend name="featureKey" type="string" />
+          <nano:extend name="featureKey" type="string" optional="true" />
+          <nano:extend name="planKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
         </nano:shape>
         <nano:shape id="ConvergeFeatureIn" name="Converge feature PR — input">

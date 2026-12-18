@@ -151,7 +151,7 @@ test("collect persists occurred_at for self-reports, timed-out jobs, escalations
       .open()
       .exec("INSERT INTO feature_escalations (feature_key, question, created_at) VALUES ('o/r#1', 'why?', '2026-01-01T11:00:00.000Z')");
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async ({ state }: { state: string }) =>
         state === "TIMED_OUT"
@@ -206,7 +206,7 @@ test("an outage-only collection is a noop (no analyst), also on replay; the sign
   await withData(async (data) => {
     await addOutage(data, { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z", reason: "outage" });
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async ({ state }: { state: string }) =>
         state === "TIMED_OUT" ? [{ jobKey: "JT", type: "senior:x", processInstanceKey: "P2", deadline: "2026-01-01T09:00:00Z" }] : [],

@@ -490,7 +490,12 @@ agents:
   `feat:`. The `PR title lint` workflow (`.github/workflows/pr-title-lint.yml`)
   enforces this; if a non-releasing title ever slips through, push one empty
   releasable commit (`git commit --allow-empty -s -m "feat(scope): …"`) to release
-  the accumulated changes.
+  the accumulated changes. The title grammar has ONE source, `app/prTitle.ts`:
+  the workflow runs `scripts/check-pr-title.ts` over it, and the runtime heals a
+  non-conventional slice-PR title at the observe seam (`healPrTitle` in `submitPr`)
+  and normalizes titles at PR birth (`createPullRequest`) — never restate the type
+  list elsewhere. Slice numbers go inside the subject (`feat: port x (S5)`), never
+  as a type-less `S5 ·` prefix (issue #363).
 - **Feature work in a worktree** off `origin/main`, one branch per change; open a
   PR and reference the closing issue (`Closes #NN`).
 - **Never `git push --force` on `main`;** use `--force-with-lease` on feature

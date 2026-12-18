@@ -17,12 +17,12 @@
 
 import { parseStreamId } from "@nanobpm/agentic/emit";
 import type { TranscriptChunk, TranscriptRing, TranscriptStore, TranscriptStream } from "@nanobpm/agentic/transcript";
+import { utf8ByteLength } from "@nanobpm/agentic/transcript";
 import type { AgenticTranscript, AgenticTranscriptData, ErrorBody } from "../../nano-generated/api-io.d.ts";
 import type { CorrelationRegistry } from "./correlation.ts";
 import { jobKeyOfJobStream } from "./correlation.ts";
 import type { AgenticCorrelationStore } from "./correlation-store.ts";
 import type { RelayTranscriptService } from "./families/relay.family.ts";
-import { utf8ByteLength } from "./transcript-events.ts";
 
 /** Total captured bytes across a set of retained chunks (UTF-8, the on-the-wire terminal encoding). */
 export function byteLengthOf(chunks: readonly TranscriptChunk[]): number {
@@ -94,22 +94,24 @@ export function correlationFieldsFor(
   return fields;
 }
 
-/** Project a stored transcript's metadata (+ its retained chunks) onto the list wire shape. */
+/**
+ * Project a stored transcript's metadata onto the list wire shape. The retained-chunk aggregates
+ * (`byteLength`/`chunkCount`) come straight from the store's stream metadata (#233), so listing never
+ * reads a stream's chunks.
+ */
 export function toTranscript(
   meta: TranscriptStream,
-  store: TranscriptStore,
   correlation: CorrelationRegistry | undefined,
   durable?: AgenticCorrelationStore | undefined,
 ): AgenticTranscript {
-  const chunks = store.read(meta.stream);
   const out: AgenticTranscript = {
     stream: meta.stream,
     lifecycle: meta.lifecycle,
     status: meta.status,
     createdAt: meta.createdAt,
     nextOffset: meta.nextOffset,
-    byteLength: byteLengthOf(chunks),
-    chunkCount: chunks.length,
+    byteLength: meta.byteLength,
+    chunkCount: meta.chunkCount,
   };
   if (meta.completedAt !== undefined) out.completedAt = meta.completedAt;
   if (meta.firstOffset !== undefined) out.firstOffset = meta.firstOffset;
@@ -157,7 +159,7 @@ export function listTranscripts(
   const untilMs = filter.until !== undefined ? Date.parse(filter.until) : undefined;
   const rows = store
     .list()
-    .map((meta) => toTranscript(meta, store, correlation, durable))
+    .map((meta) => toTranscript(meta, correlation, durable))
     .filter((t) => {
       if (filter.jobKey !== undefined && t.jobKey !== filter.jobKey) return false;
       if (filter.processInstanceKey !== undefined && t.processInstanceKey !== filter.processInstanceKey) return false;

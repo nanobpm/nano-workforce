@@ -100,7 +100,7 @@ the worker fence says held), and do not bother writing a result.
    broader-scoped parent to under-deliver. Return **`scopeBlocked: false`** and stop.
 
 3. **For each closed issue, read its stated scope.**
-   `gh issue view <N> --repo <repo> --json title,body`. Read its acceptance
+   `gh issue view <N> --repo <repo> --json title,body,comments`. Read its acceptance
    criteria / definition of done. If the issue lives in another repo
    (`owner/repo#N`), pass that repo.
 

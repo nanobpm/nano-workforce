@@ -63,6 +63,7 @@ const ALL_JOB_TYPES = [
   "pr.persist-escalation",
   "pr.answer-escalation",
   "pr.record-dependency",
+  "pr.deps-timeout",
   "pr.request-review",
   "pr.reconverge",
 ] as const;
@@ -71,6 +72,7 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.arm-merge": {},
   "pr.mark-merged": {},
   "pr.record-dependency": {},
+  "pr.deps-timeout": { depsTimeoutVerdict: "escalate" },
   "pr.answer-escalation": {},
   "pr.persist-escalation": { escalated: true },
   "pr.landed-probe": { landedVerdict: "waiting" },
@@ -746,6 +748,17 @@ test("a stall escalation on a DIRTY PR never claims 'all checks green' — it na
   // zeros — so the escalation may only note that GitHub MAY not have run them, never assert it.
   assert(!q.includes("absent, NOT green"), "the verdict alone never establishes that the required checks are absent");
   assertStringIncludes(q, "may not have run", "the escalation notes the check-skip caveat without asserting it");
+});
+
+test("an exhausted-budget merge-group skew escalation quotes the failingChecksList evidence (#1391 review)", async () => {
+  const brief = "check-migrations — failed on the merge queue's merge_group commit. Merge or rebase the latest `main`.";
+  const engine = await boot({ vars: { ciFixMax: 0 } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "blocked", failingChecks: 1, failingChecksList: brief } });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "failing required checks");
+  assertStringIncludes(q, brief, "the human must see the merge-group evidence and base-update instructions");
 });
 
 test("a conflict-verdict escalation with GREEN required checks still names only the conflict (#930 review)", async () => {
@@ -1713,6 +1726,20 @@ test("wait-deps races a timer: a dependency that never merges escalates instead 
     .hasNoIncident()
     .hasCompletedElements("merge-esc-deps")
     .hasActiveElement("wait-merge-answer");
+});
+
+test("a dependency-wait timeout held only by overlap ordering re-waits instead of escalating (#1397)", async () => {
+  const engine = await boot({ vars: { depsWaitTimeout: "PT1H" }, responses: { "pr.deps-timeout": { depsTimeoutVerdict: "rewait" } } });
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasNoIncident()
+    .hasCompletedElements("deps-timeout-recheck")
+    .hasActiveElement("gw-deps-wait");
+  assertEquals((await engine.searchUserTasks({})).length, 0, "an overlap-only wait never escalates");
+  // The released wait then clears normally.
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("arm-merge");
 });
 
 test("a land-time deps-pending result re-parks at the bounded dependency wait (#1134)", async () => {

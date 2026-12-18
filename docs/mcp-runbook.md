@@ -311,7 +311,8 @@ that a large/dense graph stages fast rather than timing out.
 
 Agents without MCP are unchanged — resolve the instance, then
 `curl -sS $BASE/agent | jq -r .instructions`, or load the
-[`nano-workforce` skill](../skills/nano-workforce/SKILL.md), which fetches the same
+instance-served bootstrap skill (`curl -sS $BASE/agent/skill`, rendered with this instance's
+spec/API paths and base — the repository template is not runnable as-is), which fetches the same
 live guide through the generated `c8ctl nwf` CLI (the primary path, see
 [`skills/README.md`](../skills/README.md)). `GET /app/api/agent` and `GET /app/api/agent/skill`
 keep working.

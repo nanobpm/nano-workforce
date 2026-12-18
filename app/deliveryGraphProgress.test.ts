@@ -177,6 +177,20 @@ test("an expired wait's `__esc__wait` twin is classified as a timeout escalation
   assert.equal(landed?.state, "escalated");
 });
 
+test("a queue-wait `__esc__queue` twin is classified as a capacity escalation", () => {
+  const out = deriveNodeProgress({
+    nodes: NODES,
+    processInstanceKey: PIK,
+    elements: [{ elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" }],
+    variables: [],
+    userTasks: [{ userTaskKey: "u9", elementId: "delivery-human-task__n2__esc__queue" }],
+    incidents: [],
+  });
+  const landed = out.find((n) => n.id === "landed");
+  assert.equal(landed?.escalation?.reason, "capacity");
+  assert.equal(landed?.state, "escalated");
+});
+
 test("a no-emits converge connector reports the PR it resolved from its task-local inputs", () => {
   const nodes = [{ id: "merge", kind: "connector" as const, element: "n5", emits: [], dependsOn: [] }];
   const mk = (payload: string, boundFacts: string) =>

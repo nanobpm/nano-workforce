@@ -12,6 +12,7 @@
 
 import { redactProbeTargetForDisplay } from "./deliveryGraphCompiler.ts";
 import { handleOfIssueStateCommand } from "./featureReadiness.ts";
+import type { AdoptionReport, AdoptionSnapshot } from "./service.ts";
 
 /** The effective settings of a started run, as seeded on its engine instance. */
 export interface EffectiveSettings {
@@ -23,6 +24,11 @@ export interface EffectiveSettings {
   convergeOnly: boolean | null;
   /** The convergence round budget (convergence loops). `null` when not seeded. */
   maxRounds: number | null;
+  /** Adoption only (issue #1125): where `maxRounds` came from — explicit row value, a legacy run's
+   *  seeded engine variable, or the default budget for a legacy run with neither. */
+  maxRoundsSource?: "explicit" | "legacy-engine" | "legacy-default" | "unknown";
+  /** Adoption only: why the budget is unknown (the failed engine read), when `maxRoundsSource` is `"unknown"`. */
+  maxRoundsError?: string;
   /** The readiness-gate targets the run parks on before implementing; `null` when ungated. Each target is
    * REDACTED for display by the canonical {@link redactProbeTargetForDisplay} policy (a `command` probe
    * shows `<redacted>`, an `http` URL has its credentials stripped) — the raw target lives only in the
@@ -110,6 +116,146 @@ export function adoptedConvergenceWarning(req: { autoMerge: boolean | undefined;
   if (req.autoResolveEscalations) applied.push("autoResolveEscalations=true");
   applied.push("new dependsOn entries");
   return `a convergence loop is already active for this PR — it was adopted: ${applied.join(", ")} reconciled onto the live run; autoResolveEscalations is unchanged unless requested; maxRounds and customInstructions were NOT applied (the live run keeps its own)`;
+}
+
+/** What a caller asked an adoption to change — only the fields it actually SENT (issue #1125). */
+export interface AdoptionRequest {
+  autoMerge?: boolean;
+  autoResolveEscalations?: boolean;
+  maxRounds?: number;
+  customInstructions?: string;
+  dependsOn?: string[];
+  /** The per-run auto-accept threshold the caller sent, with the live loop's value before it. */
+  autoAcceptAfterRounds?: { from: number | null; to: number };
+  /** The caller sent an explicit `agentSlaTimeout` — a live loop keeps its own SLA. */
+  agentSlaTimeout?: string;
+}
+
+export interface ReconciledChange {
+  field: string;
+  from: unknown;
+  to: unknown;
+}
+export interface IgnoredField {
+  field: string;
+  reason: string;
+}
+/** The structured adoption report: what took effect, what already matched, and what the live run
+ *  refused. Derived from the row projection read back AFTER reconciliation — never a fixed string. */
+export interface Reconciled {
+  applied: ReconciledChange[];
+  unchanged: string[];
+  ignored: IgnoredField[];
+}
+
+/** Build the applied/unchanged/ignored split for an adopted convergence loop (issue #1125). */
+export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport): Reconciled {
+  const out: Reconciled = { applied: [], unchanged: [], ignored: [] };
+  const { before, after } = report;
+  const scalar = (field: string, want: unknown, from: unknown, to: unknown, reason: string) => {
+    if (to !== want) out.ignored.push({ field, reason });
+    else if (from === to) out.unchanged.push(field);
+    else out.applied.push({ field, from, to });
+  };
+  if (req.autoMerge !== undefined && after.autoMerge == null) {
+    out.ignored.push({
+      field: "autoMerge",
+      reason: "the live loop's merge intent is unknown (legacy row) — cancel and resubmit to set it",
+    });
+  } else if (req.autoMerge !== undefined) {
+    scalar(
+      "autoMerge",
+      req.autoMerge,
+      before.autoMerge,
+      after.autoMerge,
+      req.autoMerge
+        ? "merge intent is fixed once set: a live loop can only be narrowed to review-only — cancel and resubmit to enable auto-merge"
+        : "the loop has already converged into its merge stage, so it can no longer be narrowed to review-only — cancel it to stop the merge",
+    );
+  }
+  if (req.autoResolveEscalations !== undefined) {
+    scalar(
+      "autoResolveEscalations",
+      req.autoResolveEscalations,
+      before.autoResolveEscalations,
+      after.autoResolveEscalations,
+      "the escalation-steward opt-in is monotonic: a live loop cannot be opted out — cancel and resubmit",
+    );
+  }
+  if (req.maxRounds !== undefined && after.maxRoundsSource === "unknown") {
+    // A failed read is never the default: the requested budget cannot be compared, so it is not
+    // classified unchanged — it fails clearly with the error.
+    out.ignored.push({
+      field: "maxRounds",
+      reason: `the live run's round budget could not be read: ${after.maxRoundsError ?? "unknown error"} — retry the request`,
+    });
+  } else if (req.maxRounds !== undefined) {
+    const origin =
+      after.maxRoundsSource === "explicit"
+        ? "explicitly set"
+        : after.maxRoundsSource === "legacy-engine"
+          ? "seeded on the legacy run"
+          : "the legacy default";
+    scalar(
+      "maxRounds",
+      req.maxRounds,
+      before.maxRounds,
+      after.maxRounds,
+      `live run keeps its own round budget (${after.maxRounds}, ${origin}) — cancel and resubmit to change it`,
+    );
+  }
+  if (req.customInstructions !== undefined && req.customInstructions.trim() !== "") {
+    out.ignored.push({
+      field: "customInstructions",
+      reason: "live run keeps its own — cancel and resubmit, or steer through a PR comment",
+    });
+  }
+  if (req.autoAcceptAfterRounds !== undefined) {
+    const { from, to } = req.autoAcceptAfterRounds;
+    if (from === to) out.unchanged.push("autoAcceptAfterRounds");
+    else out.applied.push({ field: "autoAcceptAfterRounds", from, to });
+  }
+  if (req.agentSlaTimeout !== undefined) {
+    out.ignored.push({ field: "agentSlaTimeout", reason: "live run keeps its own agent SLA — cancel and resubmit to change it" });
+  }
+  if (req.dependsOn !== undefined) {
+    const prior = new Set(report.dependsOnBefore);
+    const discarded = report.dependsOnDiscarded ?? [];
+    const added = report.dependsOnAfter.some((k) => !prior.has(k));
+    if (added) {
+      out.applied.push({ field: "dependsOn", from: report.dependsOnBefore, to: report.dependsOnAfter });
+    }
+    // A discarded reference is reported as ignored WITH its reason, never folded into "unchanged"
+    // (issue #1328): the caller asked for it and it did not take effect.
+    if (discarded.length > 0) {
+      out.ignored.push({
+        field: "dependsOn",
+        reason: `discarded ${discarded.map((d) => `"${d.ref}" (${d.reason})`).join(", ")}`,
+      });
+    } else if (!added) out.unchanged.push("dependsOn");
+  }
+  return out;
+}
+
+/** The live run's effective settings after an adoption, in the canonical {@link EffectiveSettings} shape. */
+export function adoptedEffectiveSettings(
+  s: AdoptionSnapshot,
+  agentSla: { timeout: string; source: string } | null = null,
+): EffectiveSettings {
+  return {
+    converge: null,
+    autoMerge: s.autoMerge,
+    convergeOnly: s.autoMerge == null ? null : !s.autoMerge,
+    maxRounds: s.maxRounds,
+    maxRoundsSource: s.maxRoundsSource,
+    ...(s.maxRoundsError !== undefined ? { maxRoundsError: s.maxRoundsError } : {}),
+    blockedOn: null,
+    autoResolveEscalations: s.autoResolveEscalations,
+    customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
+    baseBranch: null,
+    agentSla: agentSla ? { timeout: agentSla.timeout, source: agentSla.source } : null,
+    implementAgentSla: null,
+  };
 }
 
 /** Warn when supplied custom instructions were normalised away (blank) or trimmed. */

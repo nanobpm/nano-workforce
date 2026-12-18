@@ -21,6 +21,8 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
   return {
     app: {
       stores,
+      // Engine liveness double (#846 review): every instance ACTIVE unless a test overrides it.
+      engine: { searchProcessInstances: async (q: { processInstanceKeys: string[] }) => q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state: "ACTIVE" })) },
       data: {
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
@@ -565,5 +567,68 @@ test("a blocked result without a reason says the agent gave no reason", async ()
     assert(String(rows[0].question).includes("agent gave no reason"));
   } finally {
     gh.restore();
+  }
+});
+
+test("record-feature (#846 review): a raise-only delivery promotes the first-push draft; a converging one leaves it to the loop", async () => {
+  const { isRaiseOnlyDelivery, makeHandler } = await import("./worker.ts");
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", undefined), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", false), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", true), false, "the convergence loop's park promotes it");
+  assertEquals(isRaiseOnlyDelivery("opened", null, false), false, "keyless: nothing to promote");
+  assertEquals(isRaiseOnlyDelivery("blocked", "o/r#5", false), false);
+  for (const converge of [false, true]) {
+    const calls: string[] = [];
+    const h = makeHandler({
+      promoteDraft: async (repo, n) => {
+        calls.push(`${repo}#${n}`);
+        throw new Error("boom: a failed promotion never fails the run");
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    const out = await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge } } as any,
+      app,
+    );
+    assertEquals(out.featureStatus, "opened");
+    assertEquals(calls, converge ? [] : ["o/r#5"]);
+  }
+});
+
+test("record-feature (#846 review): raise-only promotion re-checks THIS incarnation's ownership before mutating", async () => {
+  const { makeHandler } = await import("./worker.ts");
+  const cases: Array<{ name: string; tracking: Record<string, unknown>[]; owns: boolean; state?: string }> = [
+    { name: "live same incarnation", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: true },
+    { name: "cancelled (derived abandoned)", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "abandoned" }], owns: false },
+    { name: "replaced by a new incarnation", tracking: [{ feature_key: "o/r#1", process_key: "99", derived_status: "running" }], owns: false },
+    { name: "row missing", tracking: [], owns: false },
+    // `opened` is not an activeStatus, so the view never folds a terminated run: the engine decides.
+    { name: "terminated after the opened write", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: false, state: "TERMINATED" },
+    { name: "engine read fails", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: false, state: "THROW" },
+  ];
+  for (const c of cases) {
+    const verdicts: boolean[] = [];
+    const h = makeHandler({
+      promoteDraft: async (_repo, _n, stillOwns) => {
+        verdicts.push(await stillOwns());
+        return "promoted";
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    app.stores.feature_runs__tracking = c.tracking;
+    if (c.state) {
+      const state = c.state;
+      app.engine.searchProcessInstances = async (q: { processInstanceKeys: string[] }) => {
+        if (state === "THROW") throw new Error("engine unreachable");
+        return q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state }));
+      };
+    }
+    await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", processInstanceKey: "77", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge: false } } as any,
+      app,
+    );
+    assertEquals(verdicts, [c.owns], c.name);
   }
 });

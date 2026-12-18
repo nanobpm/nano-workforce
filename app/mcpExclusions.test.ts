@@ -58,6 +58,8 @@ const EXPECTED_EXCLUDED = [
   // #1382: friction outage windows and fix records are operator decisions, not agent tools.
   "addFrictionOutage",
   "markFrictionFixed",
+  // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
+  "ingestGithubAgentCalls",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

@@ -24,7 +24,25 @@ working directory is a fresh, isolated clone of the repo checked out on the PR's
 branch** — exposed via `AGENT_WORKSPACE`, `AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`.
 When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, or add a
 `git worktree`, and do not touch global/host state — other jobs get their own clones. If
-`AGENT_WORKSPACE` is **unset** (no provisioning), check out the PR head branch yourself.
+`AGENT_WORKSPACE` is **unset** (no provisioning), follow "No provisioned workspace" below.
+
+<!-- workspace-contract:begin -->
+## No provisioned workspace — fail fast, never escalate
+
+This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails (the variables are unset, or your current directory is not a git checkout), the worker
+host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
 
 ## Job input (`job.variables`)
 

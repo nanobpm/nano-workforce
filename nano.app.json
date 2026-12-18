@@ -187,6 +187,10 @@
       "handler": "workers/merge-stall-probe/worker.ts"
     },
     {
+      "taskType": "pr.deps-timeout",
+      "handler": "workers/deps-timeout/worker.ts"
+    },
+    {
       "taskType": "pr.record-dependency",
       "handler": "workers/record-dependency/worker.ts"
     },
@@ -259,6 +263,10 @@
       "handler": "workers/retro-promote-pr/worker.ts"
     },
     {
+      "taskType": "pr.reconcile-delivery-pr",
+      "handler": "workers/reconcile-delivery-pr/worker.ts"
+    },
+    {
       "taskType": "pr.retro-record",
       "handler": "workers/retro-record/worker.ts"
     },
@@ -297,8 +305,8 @@
     {
       "taskType": "pr.delivery-precheck",
       "handler": "workers/delivery-precheck/worker.ts"
-      },
-      {
+    },
+    {
       "taskType": "pr.record-feature-abandoned",
       "handler": "workers/record-feature-abandoned/worker.ts"
     },
@@ -389,10 +397,15 @@
     {
       "taskType": "pr.issue-labelling-review",
       "handler": "workers/issue-labelling-review/worker.ts"
+    },
+    {
+      "taskType": "pr.apply-closer-look-assessment",
+      "handler": "workers/apply-closer-look-assessment/worker.ts"
     }
   ],
   "externalTaskTypes": [
     "senior:pr-review",
+    "senior:closer-look-assess",
     "senior:fix-ci",
     "senior:rebase",
     "senior:plan",

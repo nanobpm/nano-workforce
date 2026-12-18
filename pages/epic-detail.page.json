@@ -217,7 +217,10 @@
             { "field": "wait_gate_label", "label": "Inter-epic gate (waiting on / bound version / escalated)" },
             { "field": "bound_artifacts", "label": "Bound producer capabilities (pkg@version)" },
             { "field": "promotion_pr", "label": "Promotion PR (epic/* → default branch)" },
-            { "field": "outcome", "label": "Outcome" }
+            { "field": "outcome", "label": "Outcome" },
+            { "field": "cancelled_by", "label": "Cancelled by" },
+            { "field": "cancelled_at", "label": "Cancelled at" },
+            { "field": "cancel_reason", "label": "Cancel reason" }
           ]
         }
       }
