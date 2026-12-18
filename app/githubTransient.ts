@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 // The ONE classifier for GitHub read failures (issue #1183).
 //
 // A converge gate that read GitHub during a rate-limit spike used to escalate EVERY loop to a human
@@ -239,6 +240,9 @@ export interface GithubQuota {
   observedAt: Date | null;
   /** Charged requests the last complete poll pass spent from this pool (null until measured). */
   passCost: number | null;
+  /** Charged requests the last complete REVIEW sweep (`pollReviews`, issue #1390) spent from this pool
+   * (null/absent until measured). The review loop budgets on this, never on the full-poll `passCost`. */
+  reviewPassCost?: number | null;
   /** Whether polling is known to SPEND from this pool: a real response was served from it, or a
    * measured pass drew on it. `core`/`graphql` (what the readers use) count by default; a pool merely
    * sampled from `gh api rate_limit` (e.g. `search`) never throttles polling on its own. */
@@ -251,6 +255,10 @@ const POLLING_POOLS = new Set(["core", "graphql"]);
 // pool mask an exhausted GraphQL one. Track each pool and pace on the most constrained.
 const pools = new Map<string, GithubQuota>();
 let passStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+let reviewPassStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+// Whether a full poll pass overlapped the in-flight review measurement: the pools are process-wide,
+// so a balance delta taken across an overlapping full pass would charge its calls to the review sweep.
+let reviewPassOverlapped = false;
 
 function emptyPool(resource: string): GithubQuota {
   return { resource, limit: null, remaining: null, resetAt: null, observedAt: null, passCost: null, consumed: POLLING_POOLS.has(resource) };
@@ -311,6 +319,7 @@ export function recordGithubQuotaFromRateLimit(body: unknown, now: Date = new Da
 /** Snapshot every pool at the start of a poll pass, so {@link endGithubQuotaPass} can measure what
  * the pass actually cost. */
 export function beginGithubQuotaPass(): void {
+  if (reviewPassStart !== null) reviewPassOverlapped = true;
   passStart = new Map();
   for (const [k, q] of pools) {
     if (q.remaining !== null) passStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
@@ -329,6 +338,36 @@ export function endGithubQuotaPass(): void {
     if (spent >= 0) pools.set(k, { ...q, passCost: spent, consumed: q.consumed || spent > 0 });
   }
   passStart = null;
+}
+
+/** Snapshot every pool at the start of a review sweep (issue #1390), so {@link endGithubReviewQuotaPass}
+ * measures the review-only cost separately from the full-poll `passCost`. */
+export function beginGithubReviewQuotaPass(): void {
+  reviewPassStart = new Map();
+  reviewPassOverlapped = passStart !== null;
+  for (const [k, q] of pools) {
+    if (q.remaining !== null) reviewPassStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
+  }
+}
+
+/** Measure each pool's spend since {@link beginGithubReviewQuotaPass} as its `reviewPassCost`. */
+export function endGithubReviewQuotaPass(): void {
+  if (reviewPassStart === null) return;
+  // A full pass ran concurrently: the shared-balance delta is not review-scoped, so keep the last
+  // clean measurement instead of recording an inflated cost that would suppress affordable sweeps.
+  if (reviewPassOverlapped || passStart !== null) {
+    reviewPassStart = null;
+    reviewPassOverlapped = false;
+    return;
+  }
+  for (const [k, q] of pools) {
+    const start = reviewPassStart.get(k);
+    if (!start || q.remaining === null) continue;
+    if ((q.resetAt?.getTime() ?? null) !== start.resetAt) continue;
+    const spent = start.remaining - q.remaining;
+    if (spent >= 0) pools.set(k, { ...q, reviewPassCost: spent, consumed: q.consumed || spent > 0 });
+  }
+  reviewPassStart = null;
 }
 
 /** The latest future reset among consumed pools observed exhausted (null when none is). */
@@ -406,6 +445,19 @@ export function pollDelayForQuota(baseMs: number, q: GithubQuota, now: Date = ne
   return Math.min(maxMs, untilReset + 5000, Math.max(baseMs, Math.round(baseMs * stretch)));
 }
 
+/** May the dedicated review-wait loop (issue #1390) spend GitHub quota now? It is scheduled
+ * INDEPENDENTLY of the full pass (it may run while an unrelated full-pass stage is in flight, and is
+ * not held back by the full pass's next-due deadline) but stays quota-accounted against the SAME shared
+ * pools: it runs only while no consumed pool is exhausted and every pool can still fund passes at
+ * `baseMs` cadence before its reset (i.e. the quota-derived delay does not exceed `baseMs`). The cost
+ * is the measured REVIEW-sweep cost (`reviewPassCost`), never the full-poll `passCost`: a full poll
+ * costs far more, so budgeting a review sweep on it would suppress the shorter review cadence. */
+export function reviewPassAllowed(baseMs: number, qs: GithubQuota[] = githubQuotaPools(), now: Date = new Date()): boolean {
+  if (qs.some((q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime())) return false;
+  const reviewCost = qs.map((q) => ({ ...q, passCost: q.reviewPassCost ?? null }));
+  return pollDelayForQuotas(baseMs, reviewCost, now) <= baseMs;
+}
+
 /** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
  * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
 let nextGithubPassAt: number | null = null;
@@ -434,6 +486,8 @@ const etagCache = new Map<string, CachedGet>();
 export function resetGithubBudgetForTests(): void {
   pools.clear();
   passStart = null;
+  reviewPassStart = null;
+  reviewPassOverlapped = false;
   nextGithubPassAt = null;
   etagCache.clear();
 }
@@ -514,6 +568,25 @@ export function githubDeadlineMs(timeoutMs: number | undefined): number {
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves
  * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
  * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
+/** Ambient cancellation scope for GitHub reads (issue #1390 review): a caller that bounds a whole
+ * multi-read operation with a deadline runs it inside {@link withGithubCancel}; every `githubFetch`
+ * and host `gh` invocation started inside the scope is then ABORTED when the signal fires, so a timed-out
+ * operation actually stops its I/O and settles instead of holding a hung request forever. */
+const githubCancelScope = new AsyncLocalStorage<AbortSignal>();
+
+/** Run `fn` with `signal` as the ambient cancellation for every GitHub read it starts. */
+export function withGithubCancel<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  return githubCancelScope.run(signal, fn);
+}
+
+/** The ambient GitHub cancellation signal, if any, combined with a caller-supplied one. */
+export function githubCancelSignal(own?: AbortSignal | null): AbortSignal | undefined {
+  const ambient = githubCancelScope.getStore();
+  if (!ambient) return own ?? undefined;
+  if (!own) return ambient;
+  return AbortSignal.any([ambient, own]);
+}
+
 export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
   const { site: rawSite, deadlineMs, ...init } = opts ?? { site: "" };
   const site = requireSite(rawSite);
@@ -530,7 +603,7 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     // token-transport read can hang forever. A caller's own signal (a per-walk budget shared by every
     // page) is passed through verbatim.
     const signal = init.signal ?? AbortSignal.timeout(githubDeadlineMs(deadlineMs));
-    r = await fetchImpl(url, { ...init, headers, signal });
+    r = await fetchImpl(url, { ...init, headers, signal: githubCancelSignal(signal) });
   } catch (err) {
     recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
     throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
