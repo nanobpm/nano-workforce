@@ -1498,6 +1498,22 @@ the subject row) is ever touched; everything else is fail-closed out.
   false `resolved`). Human-only / irreversible kinds (`merge-approval`, `acp-permission`,
   readiness gates, `feature-blocked`, `conformance-`/`empty-plan-`escalation) are refused before the
   agent is even dispatched.
+- **Closer-look gates (issue #1358, ADR 0007).** A Copilot "Needs a closer look" assessment
+  (`wait-answer`/`wait-merge-answer` parked by issue #1037) is steward-eligible on opted-in work. The
+  agent returns an `assessment` (`accept` + follow-up issues per residual finding, or `fix` + concrete
+  instructions and a test); the record step applies the ONE policy in `app/closerLookSteward.ts`:
+  **abstain** when the verdict or assessment touches security/credentials/secrets/auth, data loss, a
+  breaking API/wire change, or a design/scope question; a **per-PR round cap**
+  (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3) after which it **accepts with deferred follow-ups by
+  default**; and a loop guard that abstains when the PR escalates again after that. An accept posts
+  `nano-assessment: accept <sha7> — reason` with AGENT attribution (`<!-- nano-agent -->` plus
+  `<!-- nano-steward-assessment task=<key> -->`, naming the user task) after every host guard has
+  passed, then completes the task as the steward. The marker is public text and grants nothing alone:
+  gates count it ONLY when the named task is a steward-claimed closer-look gate of THIS PR/head with an
+  unreverted steward `accept` completion in the ledger (`loadStewardGrants`), report it as
+  `escalation-steward` (never
+  resumed as a human decision), and the completer admits an automated closer-look answer only from
+  the steward record step. Merge audit rows for a steward decision use method `steward-assessment`.
 - **The reviewable record.** Every final decision (`resolved`/`abstained`) is listed in
   Auto-resolutions, attributed to the steward agent, where an operator can **Dismiss** (reviewed, no
   action) or **Intervene** (stepped in) with a note — a record is never a hidden machine decision.

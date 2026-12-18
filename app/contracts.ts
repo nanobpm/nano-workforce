@@ -104,6 +104,14 @@ export const ENV_CONTRACTS = {
     semantics: "Poller cadence in milliseconds for the self-scheduling reconciliation loop.",
     default: "60000",
   },
+  NANO_REVIEW_POLL_MS: {
+    category: "env",
+    name: "NANO_REVIEW_POLL_MS",
+    owner: "main.ts",
+    semantics:
+      "Cadence in milliseconds of the dedicated review-wait pass (issue #1390): `pollReviews` also runs on this faster loop so a waiting_review PR is visited every few minutes, independent of the full poll pass.",
+    default: "120000",
+  },
   NANO_PR_CLONE_TIMEOUT_MS: {
     category: "env",
     name: "NANO_PR_CLONE_TIMEOUT_MS",
@@ -288,6 +296,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "Expiry (milliseconds) of the friction sweep's singleton DB lease (issue #1073). Exactly one friction-sweep instance sweeps at a time; a crashed or cancelled holder's lease lapses after this bound so the next poller-started sweep (every NANO_FRICTION_INTERVAL) takes over (the watermark makes the takeover safe).",
     default: "21600000",
+  },
+  NANO_CLOSER_LOOK_MAX_ROUNDS: {
+    category: "env",
+    name: "NANO_CLOSER_LOOK_MAX_ROUNDS",
+    owner: "app/closerLookSteward.ts",
+    semantics:
+      "Per-PR cap on escalation-steward assessments of a Copilot 'Needs a closer look' gate (issue #1358). Once the steward has assessed a PR's closer-look gate this many times it accepts with deferred follow-ups by default, unless an abstain rule applies.",
+    default: "3",
   },
   NANO_ESCALATION_STEWARD_MIN_AGE_MS: {
     category: "env",

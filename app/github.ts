@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -61,7 +61,7 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
       args,
       // `timeout` (0 = none) kills a hung `gh` so a bounded caller's deadline is actually enforced.
       // `signal` (issue #1246) kills the child when a bounded caller abandons the read.
-      { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), ...(opts.signal ? { signal: opts.signal } : {}) },
+      { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), signal: githubCancelSignal(opts.signal) },
       (err, stdout, stderr) => {
         recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
         // A GithubReadError carries the timeout signal (issue #1183) so the shared classifier can
@@ -124,7 +124,7 @@ async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: b
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal() }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       // Carry the kill signal (a deadline hit) so ghIncludeError classifies it as a transient timeout.
       const timedOut = err !== null && "killed" in err && err.killed === true;
@@ -4187,7 +4187,7 @@ async function runGhWithStdin(args: string[], stdin: string, opts: GhCallOpts): 
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise<string>((resolve, reject) => {
-    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs) }, (err, stdout, stderr) => {
+    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), signal: githubCancelSignal() }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       if (err) reject(new Error(String(stderr || "").trim() || err.message));
       else resolve(String(stdout));

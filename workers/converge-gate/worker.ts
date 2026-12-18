@@ -49,6 +49,7 @@
 // It FAILS CLOSED: if the live GitHub state cannot be read, it blocks (escalates) rather than
 // letting an unverifiable "converged" through — the opposite of the no-progress guard, because a
 // merge-gating check must escalate-on-uncertainty so #770 cannot recur.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import {
@@ -63,6 +64,7 @@ import {
 } from "../../app/autoAccept.ts";
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -385,7 +387,9 @@ export function makeHandler(deps: {
       if (headSha && isAssessmentOnly(openFindings, reviewerThreads)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
         const acceptance: AssessmentAcceptance =
-          comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
+          comments === null
+            ? { kind: "none" }
+            : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`));
         if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
         // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it

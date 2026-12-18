@@ -17,7 +17,9 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
 import { claimEscalations, escalationAutoResolutions, LOOP_GUARD_MAX_RESOLUTIONS, recordResolution } from "../../app/escalationSteward.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
-import handler, { FREE_TEXT_VALUE_KEYS, SELECTED_VALUE_KEYS } from "./worker.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
+import { assessmentAcceptor, assessmentQuestion, STEWARD_ACCEPTOR } from "../../app/humanAssessment.ts";
+import handler, { createRecordHandler, FREE_TEXT_VALUE_KEYS, SELECTED_VALUE_KEYS } from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -46,6 +48,9 @@ async function run(
   decisions: Record<string, unknown>[],
   seed: (data: DataLayer) => Promise<void>,
   assertAfter: (data: DataLayer, completed: { userTaskKey: string; variables: Record<string, unknown> }[]) => Promise<void>,
+  h: typeof handler = handler,
+  closed: readonly string[] = [],
+  opts: { openFails?: boolean; expectError?: RegExp; canceled?: readonly string[]; lagging?: readonly string[]; completeFails?: boolean } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
@@ -64,14 +69,23 @@ async function run(
     // open `wait-answer` escalation so the door resolves it (a key with no open task is a no-op).
     const engine = {
       openUserTasks: async () => {
+        if (opts.openFails) throw new Error("engine unreachable");
         const claims = await escalationAutoResolutions(app.db).all();
         return claims
-          .filter((c) => c.outcome === "claimed")
+          .filter((c) => c.outcome === "claimed" && !closed.includes(c.user_task_key))
           // Report each claimed task under its OWN element_id so the completer validates against the
           // task's real form contract (a trial-merge-decision validates `action`, not `answer`).
           .map((c) => ({ userTaskKey: c.user_task_key, elementId: c.element_id ?? "wait-answer", processInstanceKey: "PI-1" }));
       },
+      // A closed task is COMPLETED unless the test marks it canceled (the run was torn down).
+      // A `lagging` key is closed but not yet projected into either terminal state.
+      searchUserTasks: async (filter?: { state?: string }) =>
+        closed
+          .filter((k) => !(opts.lagging ?? []).includes(k))
+          .filter((k) => filter?.state === undefined || filter.state === ((opts.canceled ?? []).includes(k) ? "CANCELED" : "COMPLETED"))
+          .map((k) => ({ userTaskKey: k, elementId: "wait-answer", processInstanceKey: "PI-1" })),
       completeUserTask: (userTaskKey: string, variables: Record<string, unknown>) => {
+        if (opts.completeFails) return Promise.reject(new Error("user task already completed"));
         completed.push({ userTaskKey, variables });
         return Promise.resolve();
       },
@@ -81,7 +95,14 @@ async function run(
       processInstanceKey: "PI-STEWARD",
       variables: { resolutions: JSON.stringify(decisions) },
     };
-    await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never);
+    const call = h(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never);
+    if (opts.expectError) {
+      const err = await call.then(
+        () => null,
+        (e: unknown) => e,
+      );
+      assert(err instanceof Error && opts.expectError.test(err.message), `expected rejection matching ${String(opts.expectError)}`);
+    } else await call;
     await assertAfter(app.db, completed);
   } finally {
     await app.stop?.();
@@ -744,4 +765,543 @@ test("record worker: a service-job RETRY after the engine completion landed reco
     await app.stop?.();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ── Issue #1358: steward-assessed "Needs a closer look" gates ──────────────────────────────────────
+
+const CL_HEAD = "68de21c0aa";
+const clQuestion = (verdict = "naming could be clearer") => assessmentQuestion({ repo: "o/r", prNumber: 1, head: CL_HEAD, verdict, channel: "comment" });
+
+/** Seed one projected + claimed closer-look task, plus `priorRounds` earlier resolved closer-look rows. */
+async function seedCloserLook(data: DataLayer, opts: { elementId?: string; verdict?: string; priorRounds?: number } = {}): Promise<void> {
+  const row = taskRow({ element_id: opts.elementId ?? "wait-answer", question: clQuestion(opts.verdict) });
+  await userTasks(data).insert(row);
+  for (let i = 0; i < (opts.priorRounds ?? 0); i++) {
+    const prev = taskRow({ user_task_key: `UT-OLD-${i}`, question: clQuestion() });
+    await claimEscalations(data, [prev], "PI-STEWARD");
+    await recordResolution(data, prev.user_task_key, { outcome: "resolved", rationale: "earlier round" });
+  }
+  await claimEscalations(data, [row], "PI-STEWARD");
+}
+
+function closerLookHandler(posted: { repo: string; number: number; body: string }[]) {
+  return createRecordHandler({
+    maxRounds: 3,
+    postPrComment: async (repo, number, body) => {
+      posted.push({ repo, number, body });
+    },
+  });
+}
+
+test("record worker: a closer-look ACCEPT posts the agent-attributed steward comment and completes as the steward (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit", findings: "rename x", followUps: ["https://github.com/o/r/issues/9"] }, rationale: "nit", evidence: "read diff + CI green" }],
+    (data) => seedCloserLook(data),
+    async (data, completed) => {
+      assertEquals(posted.length, 1);
+      assertEquals(posted[0].repo, "o/r");
+      assertEquals(posted[0].body.split("\n")[0], "nano-assessment: accept 68de21c — minor naming nit");
+      assert(posted[0].body.includes("<!-- nano-agent -->"), "agent-attributed");
+      assert(posted[0].body.includes("https://github.com/o/r/issues/9"), "links the follow-up");
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "accept");
+      assertEquals(completed[0].variables.assessmentResume, true);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved");
+      const completions = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(completions[0].actor_kind, "agent");
+      assert(completions[0].actor_id.startsWith("escalation-steward:"));
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: a closer-look SEND-BACK answers fix: <instructions> without posting an acceptance (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", reason: "real bug", instructions: "handle the empty list; add a test" }, rationale: "bug", evidence: "repro in diff" }],
+    (data) => seedCloserLook(data, { elementId: "wait-merge-answer" }),
+    async (_data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "fix: handle the empty list; add a test");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: a closer-look finding in an abstain category is abstained, nothing posted or completed (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "fine", findings: "the password is written to the log" }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data),
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assert(/security/.test(rows[0].rationale ?? ""));
+    },
+    closerLookHandler(posted),
+  );
+});
+
+for (const [label, bad] of [
+  ["findings array", { findings: ["the client_secret is printed to the console"] }],
+  ["reason object", { reason: { text: "fine" } }],
+  ["instructions number", { instructions: 7 }],
+  ["followUps non-array", { followUps: "o/r#9" }],
+  ["followUps non-string entry", { followUps: ["o/r#9", 3] }],
+] as const) {
+  test(`record worker: a closer-look ACCEPT with a malformed ${label} is abstained, never accepted (#1358 review)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "fine", ...bad }, rationale: "x", evidence: "y" }],
+      (data) => seedCloserLook(data),
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0);
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assertEquals(rows[0].outcome, "abstained");
+      },
+      closerLookHandler(posted),
+    );
+  });
+}
+
+for (const [label, badRationale] of [
+  ["array", ["Reproduced SQL injection using an unauthenticated request"]],
+  ["object", { text: "fine" }],
+  ["number", 7],
+] as const) {
+  test(`record worker: a closer-look ACCEPT with a non-string ${label} rationale is abstained, never accepted (review r4963916151)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "fine" }, rationale: badRationale, evidence: "y" }],
+      (data) => seedCloserLook(data),
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0);
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assertEquals(rows[0].outcome, "abstained");
+        assert(/non-string rationale/.test(rows[0].rationale ?? ""));
+      },
+      closerLookHandler(posted),
+    );
+  });
+}
+
+test("record worker: at the round cap a send-back becomes the default ACCEPT (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", instructions: "rename x; add a test", followUps: ["https://github.com/o/r/issues/10"] }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 3 }),
+    async (data, completed) => {
+      assertEquals(posted.length, 1);
+      assert(/round cap reached/.test(posted[0].body));
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "accept");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: the cap's default ACCEPT records the host-submitted selection, not the agent's choice hint (review r4958641321)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", choice: "fix", assessment: { action: "fix", instructions: "rename x; add a test", followUps: ["o/r#10"] }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 3 }),
+    async (data, completed) => {
+      assertEquals(completed[0].variables.answer, "accept");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].selected_option, "accept");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: past the cap the closer-look loop guard abstains (#1358)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit" }, rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 4 }),
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assert(/loop guard/.test(rows[0].rationale ?? ""));
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: at the round cap a MISSING assessment abstains, nothing posted (review r4957907931)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", rationale: "x", evidence: "y" }],
+    (data) => seedCloserLook(data, { priorRounds: 3 }),
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: the posted acceptance names its task and is granted only by the completed steward accept (review r4957907998)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    (data) => seedCloserLook(data),
+    async (data) => {
+      assertEquals(posted.length, 1);
+      assert(posted[0].body.includes("<!-- nano-steward-assessment task=UT-1 -->"));
+      const grants = await loadStewardGrants(data, "o/r#1");
+      assertEquals(grants.get("UT-1"), CL_HEAD);
+      const c = { id: 1, login: "jwulf", association: "OWNER", body: posted[0].body, createdAt: "t" };
+      assertEquals(assessmentAcceptor([c], CL_HEAD, grants), STEWARD_ACCEPTOR);
+    },
+    closerLookHandler(posted),
+  );
+});
+
+test("record worker: a retry after an applied completion recovers it WITHOUT re-posting (review r4957908093)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  const failing = createRecordHandler({
+    maxRounds: 3,
+    postPrComment: async () => {
+      throw new Error("github down");
+    },
+  });
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      // A prior attempt already completed the task as THIS steward run (the finalise then failed).
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0, "no second completion");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved", "the applied decision is finalised, not abstained");
+    },
+    failing,
+    ["UT-1"],
+  );
+});
+
+test("record worker: a closed task a HUMAN answered after a crashed steward attempt is not recovered as a steward accept (review r4960667234)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "human",
+        actor_id: "jwulf",
+        variables_json: JSON.stringify({ answer: "fix: x" }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "no grant from the stale steward row");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+  );
+});
+
+test("record worker: a prior ledger row for a STILL-OPEN task retries the completion without re-posting (review r4959332433)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      // The ledger row landed but the worker died before engine.completeUserTask: the task is still open.
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0, "the acceptance comment is not re-posted");
+      assertEquals(completed.length, 1, "the still-open task is completed");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "resolved");
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(ledger.length, 1, "the row is kept, not duplicated");
+      assertEquals(completed[0].variables.completedCompletionId, ledger[0].id, "the completion is re-driven from the existing row");
+    },
+    closerLookHandler(posted),
+  );
+});
+
+async function seedPriorStewardRow(data: DataLayer): Promise<void> {
+  await seedCloserLook(data);
+  await taskCompletions(data).insert({
+    user_task_key: "UT-1",
+    process_instance_key: "PI-1",
+    element_id: "wait-answer",
+    actor_kind: "agent",
+    actor_id: "escalation-steward:PI-STEWARD",
+    variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+    reversible: 1,
+    auto_applied: 0,
+    source_adjudication_id: null,
+    reverted: 0,
+    reverted_by: null,
+    reverted_note: null,
+    reverted_at: null,
+    created_at: "t",
+  });
+}
+
+test("record worker: a stale OPEN read after the completion landed keeps the ledger row and retries (review r4962125974)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data) => {
+      assertEquals(posted.length, 0);
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the valid row survives");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "the applied decision is not abstained");
+    },
+    closerLookHandler(posted),
+    [],
+    { completeFails: true, expectError: /already completed/ },
+  );
+});
+
+test("record worker: a closed task in NEITHER terminal state (projection lag) keeps the ledger row and retries (review r4962125974)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data) => {
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the row is not mistaken for a cancel");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "no abstain on an inconclusive read");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { lagging: ["UT-1"], expectError: /projection lag/ },
+  );
+});
+
+test("record worker: an unreadable engine during prior-completion recovery propagates and keeps the ledger row (review r4960106882)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0, "nothing re-posted");
+      assertEquals(completed.length, 0, "no replacement completion");
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(ledger.length, 1, "the valid completion row survives a transient read failure");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "the applied decision is not abstained");
+    },
+    closerLookHandler(posted),
+    [],
+    { openFails: true, expectError: /engine unreachable/ },
+  );
+});
+
+test("record worker: a failed stale-row deletion of a CANCELED task propagates instead of abstaining (review r4960106995)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+      const store = taskCompletions(data);
+      const proto = Object.getPrototypeOf(store);
+      const original = proto.delete;
+      proto.delete = function () {
+        proto.delete = original;
+        return Promise.reject(new Error("delete failed"));
+      };
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0, "nothing re-posted");
+      assertEquals(completed.length, 0, "no replacement completion before cleanup succeeds");
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      assertEquals(ledger.length, 1, "no second accept row");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { canceled: ["UT-1"], expectError: /delete failed/ },
+  );
+});
+
+test("record worker: a prior steward ledger row for a CANCELED task never becomes an acceptance grant (review r4961018364)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "accept", assessmentResume: true }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the never-applied row is dropped");
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "no grant for a canceled task");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { canceled: ["UT-1"] },
+  );
+});
+
+test("record worker: a prior steward ledger row for a CANCELED task closer-look FIX is never recorded resolved (review r4961413914)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", reason: "needs a test", instructions: "add a test" }, rationale: "nit", evidence: "read diff" }],
+    async (data) => {
+      await seedCloserLook(data);
+      await taskCompletions(data).insert({
+        user_task_key: "UT-1",
+        process_instance_key: "PI-1",
+        element_id: "wait-answer",
+        actor_kind: "agent",
+        actor_id: "escalation-steward:PI-STEWARD",
+        variables_json: JSON.stringify({ answer: "fix it" }),
+        reversible: 1,
+        auto_applied: 0,
+        source_adjudication_id: null,
+        reverted: 0,
+        reverted_by: null,
+        reverted_note: null,
+        reverted_at: null,
+        created_at: "t",
+      });
+    },
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assertEquals(rows[0].outcome, "abstained");
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the never-applied row is dropped");
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "no grant for a canceled task");
+    },
+    closerLookHandler(posted),
+    ["UT-1"],
+    { canceled: ["UT-1"] },
+  );
 });

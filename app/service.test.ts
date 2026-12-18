@@ -62,6 +62,13 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
       return (stores[table]?.rows ?? []).filter((r) => r.pr_key === params[0]);
     },
     exec: async (sql: string, params: any[] = []) => {
+      // consumeReview's conditional cursor advance (params: id, ts, key, id, owner, since, status).
+      if (/^UPDATE pull_requests SET last_review_id = \?/.test(sql)) {
+        const r = stores.pull_requests?.rows.find((x) => x.pr_key === params[2]);
+        const ok = r !== undefined && (r.last_review_id ?? 0) < Number(params[3]) && (r.process_key ?? null) === params[4] && (r.waiting_since ?? null) === params[5] && r.status === params[6];
+        if (ok) Object.assign(r, { last_review_id: params[0], updated_at: params[1], status: r.status === "waiting_review" ? "converging" : r.status });
+        return { changed: ok ? 1 : 0 };
+      }
       if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) {
         ops?.push("adjudication-delete");
         const store = stores.pr_adjudications;
