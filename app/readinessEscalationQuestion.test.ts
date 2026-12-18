@@ -121,3 +121,20 @@ test("READINESS_ESCALATION_CHOICES: acknowledge is scoped to one prerequisite an
   assert.match(q, /THIS prerequisite only/);
   assert.match(q, /proceeds only once ALL prerequisites are ready/);
 });
+
+test("readinessWaitLabel: github-check probes on one ref name their check, so siblings stay distinct", () => {
+  const ck = (checkName: string) => ({ kind: "github-check", target: "o/r@main", match: { checkName } });
+  const label = readinessWaitLabel([ck("build"), ck("e2e (linux)")]) ?? "";
+  assert.match(label, /check build/);
+  assert.match(label, /check e2e \(linux\)/);
+  const unsafe = readinessWaitLabel([ck("https://user:tok@example.com/x")]) ?? "";
+  assert.doesNotMatch(unsafe, /tok|example\.com/);
+});
+
+test("readinessEscalationQuestion: a plan readiness-gate keeps the projected status intact and uses gate wording", () => {
+  const status = "escalated · still waiting on #12 @ pkg after 24h";
+  const q = readinessEscalationQuestion(status, "readiness-gate");
+  assert.match(q, /^The readiness gate timed out/);
+  assert.ok(q.includes(`(gate status: ${status})`));
+  assert.doesNotMatch(q, /preflight|waiting: escalated/);
+});

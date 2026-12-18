@@ -450,10 +450,18 @@ export function readinessEscalationQuestion(label?: string | null, gate: "featur
   // Issue #1350: never claim the upstream is published — the gate only escalates because the probe
   // has NOT gone green. Name the blocker when the subject supplies it, but never assert its current
   // state (the label is configuration, not an observation), and spell out what each answer does.
+  // A plan-level readiness-gate label is the projected gate STATUS (`plans.wait_gate_label`, e.g.
+  // "escalated · still waiting on …"): quote it intact as the gate status, never re-prefixed.
+  if (gate === "readiness-gate") {
+    const gateWhat = t
+      ? `The readiness gate timed out before it could confirm readiness (gate status: ${t}); the blocker's current state is not verified here.`
+      : "The readiness gate timed out without confirming that the upstream is ready.";
+    return `${gateWhat} ${READINESS_GATE_ESCALATION_CHOICES}`;
+  }
   const what = t
     ? `The readiness preflight timed out before it could confirm readiness (${/^(waiting on|configured prerequisites:) /i.test(t) ? t : `waiting: ${t}`}); the blocker's current state is not verified here.`
     : "The readiness check timed out without confirming that the upstream is ready.";
-  return `${what} ${gate === "feature-preflight" ? READINESS_ESCALATION_CHOICES : READINESS_GATE_ESCALATION_CHOICES}`;
+  return `${what} ${READINESS_ESCALATION_CHOICES}`;
 }
 
 /** The answer semantics for a plan-level `readiness-escalation` task. That element id is shared by the

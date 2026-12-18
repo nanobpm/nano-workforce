@@ -1996,3 +1996,32 @@ test("pollUserTasks: sibling readiness escalations without an elementInstanceKey
   assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
   assertEquals(waitStateCalls, 1);
 });
+
+test("readinessPreflightLabel: a blank owning instance key does no lookup (never another run's probes)", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  let calls = 0;
+  const engine = {
+    searchVariables: async () => { calls++; return [{ name: "readinessProbes", value: "[]" }]; },
+    searchElementInstanceWaitStates: async () => { calls++; return []; },
+  };
+  assertEquals(await readinessPreflightLabel(engine as never, "  ", "1", async () => undefined), null);
+  assertEquals(calls, 0);
+});
+
+test("readinessPreflightLabel: sibling tasks share ONE configured-prerequisites lookup per instance", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  let probeReads = 0;
+  const probes = JSON.stringify([{ kind: "github-check", target: "o/r@main", match: { checkName: "build" } }]);
+  const engine = {
+    searchVariables: async (q: { name: string }) => {
+      if (q.name === "readinessProbes") { probeReads++; return [{ name: "readinessProbes", value: probes }]; }
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const memo = { waitStates: new Map(), configuredLabels: new Map<string, Promise<string | null>>() };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, memo);
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, memo);
+  assertEquals(a, b);
+  assertEquals(probeReads, 1);
+});

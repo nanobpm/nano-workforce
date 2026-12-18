@@ -173,10 +173,26 @@ export function readinessWaitLabel(
   for (const p of probes) {
     const [base] = blockedOnOf([p]) ?? [];
     if (base === undefined) continue;
-    parts.push(base + capabilityDetail(p));
+    parts.push(base + capabilityDetail(p) + checkNameDetail(p));
   }
   if (parts.length === 0) return null;
   return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
+}
+
+/** Display-safe GitHub check name: printable words, spaces and common punctuation only, no `@`/`:`/`/`
+ *  (so no URL or `user:token@host` credential), bounded length. Anything else is dropped (fail closed). */
+const SAFE_CHECK_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._()[\]-]{0,99}$/;
+
+/** A `github-check` probe's `match.checkName`, so two probes on one ref waiting on different checks stay
+ *  distinguishable in the escalation question. */
+function checkNameDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "github-check" || typeof match !== "object" || match === null) return "";
+  const name: unknown = Reflect.get(match, "checkName");
+  const t = typeof name === "string" ? name.trim() : "";
+  return SAFE_CHECK_NAME.test(t) ? ` (check ${t})` : "";
 }
 
 function capabilityDetail(p: unknown): string {
