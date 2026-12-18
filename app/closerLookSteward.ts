@@ -1,7 +1,7 @@
 // Steward-assessed Copilot "Needs a closer look" gates (issue #1358).
 //
 // A 🔵 "Needs a closer look" verdict with no open thread parks the PR on an assessment (issue #1037,
-// app/humanAssessment.ts). That gate used to be human-only, and on agents-vm it was ~70% of all
+// app/humanAssessment.ts). That gate used to be human-only, and on a production engine it was ~70% of all
 // human tasks, with most answers mechanical: accept with a follow-up issue, or send back with a fix.
 // On OPTED-IN work the escalation steward may now assess it. This module is the ONE place that owns
 // the steward's closer-look policy, shared by the collect step (what the agent is told), the record

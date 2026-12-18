@@ -11,7 +11,7 @@
 ## Context
 
 Issue #1037 made a head-current Copilot "Needs a closer look" verdict a human-only assessment: no
-agent, steward or adjudication replay could answer it. On agents-vm about 70% of human tasks in a day
+agent, steward or adjudication replay could answer it. On a production engine about 70% of human tasks in a day
 were this gate, the same PR re-escalated on every new head, and most answers were mechanical: accept
 with a follow-up issue, or send back with a concrete fix.
 
