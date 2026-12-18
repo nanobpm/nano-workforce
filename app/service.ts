@@ -7642,27 +7642,36 @@ export async function pollUserTasks(
   for (const pr of await prs(data).all()) {
     prSubjectByPrKey.set(pr.pr_key, { type: "pr", key: pr.pr_key, title: pr.title, url: pr.url });
   }
-  const prKeyByInstance = new Map<string, string | null>();
+  // Recovery is keyed on the OWNING instance, never on the PR alone: a PR can carry several open
+  // escalations from different (replaced) loop instances, so an old parked task must read ITS OWN
+  // escalation (the instance's seeded `escalationId`), never the PR's newest one — otherwise it could
+  // surface (and, via an accepted assessment marker, auto-complete on) a replacement instance's question.
+  const recoveredByInstance = new Map<string, { prKey: string | null; escalationId: number | null }>();
+  const recoveredEscalationIdByInstance = new Map<string, number | null>();
   const prSubjectFromInstanceVars = async (elementId: string, processInstanceKey: string): Promise<Subject | undefined> => {
     if (DEFAULT_SUBJECT_TYPE[elementId] !== "pr" || !processInstanceKey) return undefined;
     if (typeof engine.searchVariables !== "function") return undefined;
-    let prKey = prKeyByInstance.get(processInstanceKey);
-    if (prKey === undefined) {
-      prKey = null;
+    let rec = recoveredByInstance.get(processInstanceKey);
+    if (rec === undefined) {
+      rec = { prKey: null, escalationId: null };
       try {
-        const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "prKey" });
-        for (const row of rows) {
-          if (row.name !== "prKey" || String(row.scopeKey) !== processInstanceKey) continue;
-          const v: unknown = JSON.parse(row.value);
-          if (typeof v === "string" && v.trim() !== "") prKey = v.trim();
+        for (const name of ["prKey", "escalationId"]) {
+          const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name });
+          for (const row of rows) {
+            if (row.name !== name || String(row.scopeKey) !== processInstanceKey) continue;
+            const v: unknown = JSON.parse(row.value);
+            if (name === "prKey" && typeof v === "string" && v.trim() !== "") rec.prKey = v.trim();
+            if (name === "escalationId" && typeof v === "number" && Number.isInteger(v)) rec.escalationId = v;
+          }
         }
       } catch (err) {
         console.error(`[poller] PR subject recovery (${processInstanceKey}): ${err}`);
       }
-      prKeyByInstance.set(processInstanceKey, prKey);
+      recoveredByInstance.set(processInstanceKey, rec);
     }
-    if (prKey === null) return undefined;
-    return prSubjectByPrKey.get(prKey) ?? { type: "pr", key: prKey, title: null, url: null };
+    if (rec.prKey === null) return undefined;
+    recoveredEscalationIdByInstance.set(processInstanceKey, rec.escalationId);
+    return prSubjectByPrKey.get(rec.prKey) ?? { type: "pr", key: rec.prKey, title: null, url: null };
   };
 
   // The SINGLE enrichment derivation both discovery paths feed: resolve one open escalation task (by
@@ -7722,7 +7731,15 @@ export async function pollUserTasks(
         break;
       case PR_WAIT_ANSWER_ELEMENT:
       case PR_WAIT_MERGE_ANSWER_ELEMENT:
-        question = latestOpenEscalationQuestion(await prEscalations(data).find({ pr_key: subjectKey, status: "open" }));
+        if (recoveredEscalationIdByInstance.has(processInstanceKey)) {
+          // A recovered (untracked) instance reads ONLY its own escalation; on a missing/mismatched id the
+          // question stays null, so nothing can auto-complete it and it reaches a human instead.
+          const ownId = recoveredEscalationIdByInstance.get(processInstanceKey);
+          const own = ownId == null ? [] : (await prEscalations(data).find({ pr_key: subjectKey, status: "open" })).filter((r) => r.id === ownId);
+          question = latestOpenEscalationQuestion(own);
+        } else {
+          question = latestOpenEscalationQuestion(await prEscalations(data).find({ pr_key: subjectKey, status: "open" }));
+        }
         break;
       case FRICTION_SUMMARY_ELEMENT:
         question = subj?.frictionSummary ?? null;

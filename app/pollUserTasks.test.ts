@@ -1733,7 +1733,9 @@ test("pollUserTasks (engine-first): a merge-loop wait-merge-answer on an instanc
     searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string }) =>
       f.processInstanceKey === "mp-old" && f.name === "prKey"
         ? [{ name: "prKey", value: JSON.stringify("o/r#1452"), processInstanceKey: "mp-old", scopeKey: "mp-old" }]
-        : [],
+        : f.processInstanceKey === "mp-old" && f.name === "escalationId"
+          ? [{ name: "escalationId", value: "1", processInstanceKey: "mp-old", scopeKey: "mp-old" }]
+          : [],
   } as unknown as EngineClient;
   const restore = stubUserTaskSearch([
     { userTaskKey: "616627", elementId: "wait-merge-answer", processInstanceKey: "mp-old", state: "CREATED" },
@@ -1776,4 +1778,65 @@ test("pollUserTasks (engine-first): keeps paging past a SHORT page from an engin
     globalThis.fetch = orig;
   }
   assertEquals((stores.user_tasks ?? []).length, 70);
+});
+
+test("pollUserTasks (engine-first): a recovered old parked task reads ITS OWN escalation, never a replacement instance's newer one, and is not auto-completed by that one's accepted assessment (issue #940)", async () => {
+  // The old merge-loop instance (escalationId 1) is still parked; a replacement instance (tracked by the
+  // row) escalated a newer human-assessment question (id 2) that a trusted marker already accepted.
+  const NEWER_Q =
+    'The head-current Copilot review of 68de21c0aaaa says "Needs a closer look" with no open thread … post a PR ' +
+    "comment on o/r#1452 starting `nano-assessment: accept 68de21c` to accept this head (68de21c) as-is.";
+  const { data, stores } = memData({
+    pull_requests: [{ pr_key: "o/r#1452", status: "escalated", process_key: "mp-new", url: "https://github.com/o/r/pull/1452", title: "Land it" }],
+    escalations: [
+      { id: 1, pr_key: "o/r#1452", status: "open", question: "old merge stall — decide" },
+      { id: 2, pr_key: "o/r#1452", status: "open", question: NEWER_Q },
+    ],
+  });
+  const vars: Record<string, unknown> = { prKey: "o/r#1452", escalationId: 1 };
+  const engine = {
+    ...fakeEngine({}),
+    searchVariables: async (f: { processInstanceKey?: string; name?: string }) =>
+      f.processInstanceKey === "mp-old" && f.name && f.name in vars
+        ? [{ name: f.name, value: JSON.stringify(vars[f.name]), processInstanceKey: "mp-old", scopeKey: "mp-old" }]
+        : [],
+  } as unknown as EngineClient;
+  const restore = stubUserTaskSearch([{ userTaskKey: "old-1", elementId: "wait-merge-answer", processInstanceKey: "mp-old", state: "CREATED" }]);
+  let markerReads = 0;
+  try {
+    await pollUserTasks(data, engine, REST, {
+      readAssessmentComments: async () => {
+        markerReads++;
+        return [{ id: 7, login: "jwulf", association: "OWNER", body: "nano-assessment: accept 68de21c0aaaa", createdAt: "2026-01-01T00:00:00Z" }];
+      },
+    });
+  } finally {
+    restore();
+  }
+  const rows = stores.user_tasks ?? [];
+  assertEquals(rows.map((r) => [r.user_task_key, r.subject_key, r.question]), [["old-1", "o/r#1452", "old merge stall — decide"]]);
+  assertEquals(markerReads, 0, "the newer instance's accepted assessment never auto-completes the old task");
+  assertEquals((stores.task_completions ?? []).length, 0);
+});
+
+test("pollUserTasks (engine-first): a recovered task whose escalationId is unknown gets NO question (never the PR's newest) (issue #940)", async () => {
+  const { data, stores } = memData({
+    pull_requests: [{ pr_key: "o/r#1452", status: "escalated", process_key: "mp-new", url: "https://github.com/o/r/pull/1452", title: "Land it" }],
+    escalations: [{ id: 2, pr_key: "o/r#1452", status: "open", question: "replacement's question" }],
+  });
+  const engine = {
+    ...fakeEngine({}),
+    searchVariables: async (f: { processInstanceKey?: string; name?: string }) =>
+      f.processInstanceKey === "mp-old" && f.name === "prKey"
+        ? [{ name: "prKey", value: JSON.stringify("o/r#1452"), processInstanceKey: "mp-old", scopeKey: "mp-old" }]
+        : [],
+  } as unknown as EngineClient;
+  const restore = stubUserTaskSearch([{ userTaskKey: "old-1", elementId: "wait-merge-answer", processInstanceKey: "mp-old", state: "CREATED" }]);
+  try {
+    await pollUserTasks(data, engine, REST);
+  } finally {
+    restore();
+  }
+  const rows = stores.user_tasks ?? [];
+  assertEquals(rows.map((r) => [r.subject_key, r.question]), [["o/r#1452", null]]);
 });
