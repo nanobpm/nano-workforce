@@ -580,17 +580,41 @@ test("retryStaleOverlapBodies: refreshes at most OVERLAP_BODY_REFRESH_CAP queued
   assertEquals(pending, []);
 });
 
-test("retryStaleOverlapBodies: a queued key whose body always fails is dropped, not retried forever (#1496 closer-look)", async () => {
+test("retryStaleOverlapBodies: a transient failure keeps the queue row for a later pass (#1496 review)", async () => {
   const { data, pending } = memData();
   pending.push({ pr_key: B.prKey });
-  let calls = 0;
-  const failing = { fetchBody: async () => { calls++; throw new Error("gone"); }, updateBody: async () => undefined };
+  const failing = { fetchBody: async () => { throw new Error("502"); }, updateBody: async () => undefined };
   assertEquals(await retryStaleOverlapBodies(data, "", failing, 50, { attempts: 2, baseDelayMs: 1 }), []);
-  assertEquals(calls, 2);
+  assertEquals(pending, [{ pr_key: B.prKey }]);
+  assertEquals(staleOverlapBodies().has(B.prKey), true);
+  const good = { fetchBody: async () => "hello", updateBody: async () => undefined };
+  assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), [B.prKey]);
   assertEquals(pending, []);
   assertEquals(staleOverlapBodies().has(B.prKey), false);
-  await retryStaleOverlapBodies(data, "", failing, 50, { attempts: 2, baseDelayMs: 1 });
-  assertEquals(calls, 2);
+});
+
+test("retryStaleOverlapBodies: persistently failing keys rotate and never starve a healthy one past the cap (#1496 review)", async () => {
+  const { data, pending, prs } = memData();
+  const bad = new Set<string>();
+  for (let n = 200; n < 200 + OVERLAP_BODY_REFRESH_CAP; n++) bad.add(`o/r#${n}`);
+  for (const k of [...bad, "o/r#299"]) {
+    pending.push({ pr_key: k });
+    prs.push({ pr_key: k, derived_status: "converging" });
+  }
+  const io = {
+    fetchBody: async (_r: string, n: number | string) => {
+      if (bad.has(`o/r#${n}`)) throw new Error("boom");
+      return "hello";
+    },
+    updateBody: async () => undefined,
+  };
+  assertEquals(await retryStaleOverlapBodies(data, "", io, 50, { attempts: 1, baseDelayMs: 1 }), []);
+  assertEquals(await retryStaleOverlapBodies(data, "", io, 50, { attempts: 1, baseDelayMs: 1 }), ["o/r#299"]);
+  // Terminal PRs are pruned from both the queue and the stale set.
+  for (const p of prs) p.derived_status = "merged";
+  await retryStaleOverlapBodies(data, "", io, 50, { attempts: 1, baseDelayMs: 1 });
+  assertEquals(pending, []);
+  assertEquals([...bad].some((k) => staleOverlapBodies().has(k)), false);
 });
 
 test("retryStaleOverlapBodies: a queued PR that is terminal or untracked is dropped without a fetch (#1496 closer-look)", async () => {

@@ -1062,6 +1062,9 @@ export async function refreshOverlapBodies(
           console.warn(`[overlap] ${key} body (attempt ${attempt + 1}/${retry.attempts}): ${err}`);
         }
       }
+      // Re-insert so the Map's order rotates: the most recent failure goes to the back of the
+      // retry line and can never starve a healthier key behind it (#1496 review).
+      staleBodies.delete(key);
       staleBodies.set(key, new Date().toISOString());
       console.warn(`[overlap] ${key} body: refresh failed after ${retry.attempts} attempts — marked stale, retried next pass`);
     });
@@ -1116,20 +1119,24 @@ export async function retryStaleOverlapBodies(
       live = undefined;
     }
     if (live) {
-      for (const k of pending.filter((k) => !live.has(k))) await dropOverlapBodyRefresh(data, k);
+      for (const k of pending.filter((k) => !live.has(k))) {
+        staleBodies.delete(k);
+        await dropOverlapBodyRefresh(data, k);
+      }
       pending = pending.filter((k) => live.has(k));
     }
   }
   // Cap the work per pass (#1496 closer-look): a failing key can cost ~90s, so an uncapped backlog
-  // would stall every later poll stage. Stale in-memory keys first, then queue keys; the rest wait.
-  const keys = [...new Set([...staleBodies.keys(), ...pending])].slice(0, OVERLAP_BODY_REFRESH_CAP);
+  // would stall every later poll stage. Fair order (#1496 review): never-attempted queue keys first,
+  // then previously failed keys oldest-failure first (a failure re-queues at the back), so a set of
+  // persistently failing keys can never starve a healthy one behind the cap.
+  const fresh = pending.filter((k) => !staleBodies.has(k));
+  const keys = [...new Set([...fresh, ...staleBodies.keys()])].slice(0, OVERLAP_BODY_REFRESH_CAP);
   if (keys.length === 0) return [];
   const refreshed = await refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
-  for (const k of keys.filter((r) => pending.includes(r))) {
-    // Refreshed → done; failed after its retries → dropped too, so it is never retried forever.
-    if (!refreshed.includes(k)) staleBodies.delete(k);
-    await dropOverlapBodyRefresh(data, k);
-  }
+  // Acknowledge only successful refreshes: a transient failure keeps its durable queue row (and its
+  // stale mark) for a later pass; a permanently gone PR is pruned above once it is terminal/untracked.
+  for (const k of refreshed.filter((r) => pending.includes(r))) await dropOverlapBodyRefresh(data, k);
   return refreshed;
 }
 
