@@ -4520,6 +4520,8 @@ export async function reevaluateOverlapOrdering(
     liveLandable?: (prKey: string) => Promise<boolean | null>;
     /** Merge-lane orderings around a PR, joined into the reversal cycle check (PR #1400 review). */
     laneEdges?: (prKey: string) => Promise<{ pr_key: string; depends_on_key: string }[]>;
+    /** Merged verdict for an UNTRACKED prerequisite (default {@link isDepMerged}); read once per pass. */
+    depMerged?: (depKey: string) => Promise<boolean>;
   } = {},
 ): Promise<{ pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[]> {
   const liveRaw = io.liveLandable ?? ((k: string) => liveLandableFromGithub(data, k, token));
@@ -4551,13 +4553,24 @@ export async function reevaluateOverlapOrdering(
   const edges = allDeps.filter((d) => d.source === "overlap");
   if (edges.length === 0) return out;
   // Tracking rows memoised per pass: a PR on many edges is read once.
+  // Prerequisites grouped by PR once per pass: a parked check inspects only that PR's own edges, never
+  // the whole table (PR #1513 review — no N² scan when many followers share a leader).
+  const depsOf = new Map<string, string[]>();
+  for (const d of allDeps) {
+    const list = depsOf.get(d.pr_key);
+    if (list) list.push(d.depends_on_key);
+    else depsOf.set(d.pr_key, [d.depends_on_key]);
+  }
+  const depMergedRaw = io.depMerged ?? ((k: string) => isDepMerged(data, k, token));
   const rowMemo = new Map<string, Promise<{ status: string | null; merged: boolean }>>();
   const rowOf = (k: string): Promise<{ status: string | null; merged: boolean }> => {
     let p = rowMemo.get(k);
     if (!p) {
       p = (async () => {
         const row = await prsTracking(data).get(k);
-        if (!row) return { status: null, merged: false };
+        // Untracked (PR #1513 review): ask the canonical dependency verdict once per pass; a failed or
+        // unknown read stays pending (fail closed).
+        if (!row) return { status: null, merged: await depMergedRaw(k).catch(() => false) };
         const merged = row.status === "merged" || row.derived_status === "merged";
         return { status: TERMINAL_STATUSES.includes(row.derived_status) ? null : row.status, merged };
       })();
@@ -4566,13 +4579,13 @@ export async function reevaluateOverlapOrdering(
     return p;
   };
   // Parked (issue #1416): `k` waits in `waiting_deps` on a dependency other than `peer` that has not
-  // merged per its tracking row (an untracked prerequisite counts as pending — fail closed). From the
-  // pass's dependency snapshot; no GitHub read.
+  // merged per its tracking row (an untracked prerequisite asks the canonical verdict once per pass; an
+  // unknown read counts as pending — fail closed). From the pass's dependency snapshot.
   const parkedBeside = async (k: string, status: string | null, peer: string): Promise<boolean> => {
     if (status !== "waiting_deps") return false;
-    for (const d of allDeps) {
-      if (d.pr_key !== k || d.depends_on_key === peer) continue;
-      if (!(await rowOf(d.depends_on_key)).merged) return isParked(status, true);
+    for (const dep of depsOf.get(k) ?? []) {
+      if (dep === peer) continue;
+      if (!(await rowOf(dep)).merged) return isParked(status, true);
     }
     return false;
   };

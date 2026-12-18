@@ -11,7 +11,7 @@ import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverl
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 const noRefresh = { refreshBodies: async () => {} };
-const noIo = { ...noRefresh, laneEdges: async () => [], liveLandable: async () => null };
+const noIo = { ...noRefresh, laneEdges: async () => [], liveLandable: async () => null, depMerged: async () => false };
 
 function realDb(statuses: Record<string, string>) {
   const db = new DatabaseSync(":memory:");
@@ -330,6 +330,36 @@ test("two parked PRs never ping-pong: a parked follower does not take the lead f
   await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
   assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
   assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1", "o/r#2->o/r#8 (hard)"]);
+  db.close();
+});
+
+test("an untracked prerequisite already merged on GitHub does not park a follower (read once per pass)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#7"], "", noBodies); // o/r#7 untracked
+  const reads: string[] = [];
+  const depMerged = async (k: string) => {
+    reads.push(k);
+    return k === "o/r#7";
+  };
+  const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged });
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#7 (hard)"]);
+  assertEquals(reads, ["o/r#7"]); // tracked prerequisites never hit GitHub
+  db.close();
+});
+
+test("an untracked prerequisite whose GitHub read fails stays pending (fail closed)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#7"], "", noBodies);
+  const depMerged = async () => {
+    throw new Error("boom");
+  };
+  assertEquals(await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged }), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1", "o/r#2->o/r#7 (hard)"]);
   db.close();
 });
 
