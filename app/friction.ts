@@ -238,7 +238,7 @@ export function redactHighEntropy(text: string): string {
   });
 }
 
-const HOME_PREFIX = /(^|[^\w.~/-])(?:\/(?:users|home)\/(?:\[user\]|[^/\s"'<>]+)|\/root(?=\/)|~(?=\/))/g;
+const HOME_PREFIX = /(^|[^\w.~/-]|file:\/\/)(?:\/(?:users|home)\/(?:\[user\]|[^/\s"'<>]+)|\/root(?=\/)|~(?=\/))/g;
 const WORKTREE_ROOT = /<home>(?:\/[^/\s"']+)*?\/(?:[^/\s"']*worktrees?\/[^/\s"']+|agent-runs\/(?:[^/\s"']+\/)*?workspace)(?=\/|[\s"']|$)/g;
 
 /** Normalise a message into a grouping fingerprint: redacted, lower-cased, volatile tokens (numbers,

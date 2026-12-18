@@ -1943,3 +1943,11 @@ test("equivalent errors from different home-directory worktrees share a fingerpr
   // A different file in the same worktree layout stays distinct.
   assert(normaliseMessage("ENOENT: no such file /home/alice/code/nwf-worktrees/feat-b/src/other.ts") !== fp);
 });
+
+test("file:// URLs from different home-directory worktrees share a fingerprint (#1420)", () => {
+  const a = normaliseMessage("Cannot find module file:///home/alice/code/nwf-worktrees/fix-alpha/src/app.ts");
+  const b = normaliseMessage("Cannot find module file:///Users/bob/work/other-worktrees/fix-beta/src/app.ts");
+  assertEquals(a, b);
+  assert(!/alice|bob|fix-alpha|fix-beta/.test(a), a);
+  assert(normaliseMessage("Cannot find module file:///home/alice/code/nwf-worktrees/fix-alpha/src/b.ts") !== a);
+});
