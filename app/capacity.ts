@@ -981,7 +981,16 @@ export function capacitySummary(
   const coveredFromMs = points.length === 0 ? null : Math.max(fromMs, firstCoveredMs ?? Date.parse(points[0].t));
   // The ledger keeps attempts for 30 days; hours older than that only survive as hourly p90s. Read
   // exact waits where the ledger reaches, and fold in the older hours' p90s flagged approximate.
-  const ledgerFromMs = coveredFromMs === null ? null : Math.max(coveredFromMs, toMs - ACTIVATION_LEDGER_RETENTION_MS);
+  const rawCutoffMs = toMs - ACTIVATION_LEDGER_RETENTION_MS;
+  // When the cutoff truncates coverage, align it UP to the next hour boundary: the straddling hour
+  // contributes its whole stored distribution, so the ledger must start where that hour ends —
+  // overlapping intervals would count the hour's post-cutoff activations twice (#1265).
+  const ledgerFromMs =
+    coveredFromMs === null
+      ? null
+      : rawCutoffMs > coveredFromMs
+        ? Math.max(coveredFromMs, Math.ceil(rawCutoffMs / HOUR_MS) * HOUR_MS)
+        : coveredFromMs;
   const waits =
     ledgerFromMs === null || ledgerFromMs >= coveredToMs
       ? []

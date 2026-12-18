@@ -493,6 +493,19 @@ test("#1265 waits: all-types p90 pools every type; >30d hours merge stored distr
   assertEquals([rebase.tiles.waitP90S, rebase.tiles.waitP90Approx], [600, false]);
 });
 
+test("#1265 waits: a mid-hour ledger cutoff never counts the straddling hour's activations twice", () => {
+  const db = memDb();
+  twoTypesStaggered(db);
+  for (let i = 0; i < 9; i++) {
+    db.run("INSERT INTO agent_job_attempts VALUES (?,'p','senior:feature',?,?,'w','x')", [`f${i}`, iso(T0 + 60_000), iso(T0 + 70_000)]);
+  }
+  db.run("INSERT INTO agent_job_attempts VALUES ('r','p','senior:rebase',?,?,'w','x')", [iso(T0), iso(T0 + 600_000)]);
+  rollupCapacity(db, T0 + H + 1);
+  // Cutoff 5 min into [T0, T0+H): the 600s wait (activated at T0+10m) is still in the ledger AND in the hour's histogram.
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 30 * 24 * H + 5 * 60_000 });
+  assertEquals([later.tiles.waitP90S, later.tiles.waitP90Approx], [10, false]);
+});
+
 test("#1265 wait histograms merge and yield nearest-rank percentiles", () => {
   const h = mergeWaitHists([waitHist([1, 2, 2]), waitHist([2, 9])]);
   assertEquals(h, [[1, 1], [2, 3], [9, 1]]);
