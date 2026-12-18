@@ -1,18 +1,28 @@
-// Drift-guard: the transcript grammar is DERIVED from its one owner, never re-forked here (#676).
+// Drift-guard: the transcript grammar is DERIVED from its one owner, never re-forked here (#676, #620).
 //
-// nano-workforce used to carry a byte-for-byte hand-rolled copy of the transcript-event grammar
-// (marker/version, the ONE parser, the vocabulary, the derive fold). That grammar now lives in exactly
-// one place — `@nanobpm/agentic/transcript` (agentic 0.10.0) — and `transcript-events.ts` is a thin
-// re-export barrel over it. This guard secures the *class* of failure ("a consumer hand-rolls the
+// nano-workforce used to carry a hand-rolled copy of the transcript-event grammar (marker/version, the
+// ONE parser, the vocabulary, the derive fold), later a re-export barrel. Both are retired (#620): every
+// consumer imports `@nanobpm/agentic/transcript` directly. This guard secures the *class* of failure ("a consumer hand-rolls the
 // transcript grammar instead of importing it") structurally, by scanning the app-tier source: it fails
-// if the barrel stops importing agentic, if a local module re-defines the envelope marker literal, or
+// if the local fork/barrel reappears, if a local module re-defines the envelope marker literal, or
 // if a transcript consumer re-parses a stored chunk itself instead of folding through the one parser.
 import { test } from "node:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert, assertEquals } from "#test-assert";
-import { TRANSCRIPT_EVENT_MARKER } from "./transcript-events.ts";
+import { TRANSCRIPT_EVENT_MARKER } from "@nanobpm/agentic/transcript";
+
+/** Every `.test.ts` file under app/agentic, recursively. */
+function testFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...testFiles(path));
+    else if (entry.name.endsWith(".test.ts")) out.push(path);
+  }
+  return out;
+}
 
 const AGENTIC_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -27,16 +37,13 @@ function sourceFiles(dir: string): string[] {
   return out;
 }
 
-const BARREL_MODULE = join(AGENTIC_DIR, "transcript-events.ts");
-const AGENTIC_TRANSCRIPT_SPECIFIER = "@nanobpm/agentic/transcript";
-
-test("the transcript grammar is imported from @nanobpm/agentic/transcript, never redefined locally", () => {
-  // The single source of truth is agentic; nano-workforce derives from it via a re-export barrel.
-  const barrel = readFileSync(BARREL_MODULE, "utf8");
-  assert(
-    barrel.includes(AGENTIC_TRANSCRIPT_SPECIFIER),
-    `${BARREL_MODULE} must re-export the grammar from "${AGENTIC_TRANSCRIPT_SPECIFIER}"`,
+test("the retired local transcript-events fork stays deleted and nothing imports it", () => {
+  // The single source of truth is agentic; consumers import `@nanobpm/agentic/transcript` directly.
+  assert(!existsSync(join(AGENTIC_DIR, "transcript-events.ts")), "app/agentic/transcript-events.ts must not reappear");
+  const importers = [...sourceFiles(AGENTIC_DIR), ...testFiles(AGENTIC_DIR)].filter((path) =>
+    /from\s+["'][./]+(?:\.\.\/)*transcript-events\.ts["']/.test(readFileSync(path, "utf8")),
   );
+  assertEquals(importers, []);
 });
 
 test("no local module re-defines the transcript-event marker literal (no second grammar)", () => {

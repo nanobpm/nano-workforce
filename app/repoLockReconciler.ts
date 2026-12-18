@@ -111,10 +111,10 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
 /** The ONE feature-run liveness predicate (shared by stale-lock release and legacy-holder counting).
  *  Live while the instance is active, or while its handed-off PR is. With no tracked PR, a run is
  *  `ended` only when it is dismissable-terminal by the canonical {@link isFeatureDismissableTerminal}
- *  predicate; anything else — `converging`, or an `opened` converge-requested run mid-handoff before
- *  enrollment — is an unresolved handoff → `unknown` (never released without terminal evidence). */
+ *  predicate; anything else — `converging`, or an `opened` run whose engine instance is not yet known
+ *  settled (no `engine_completed_at`, issue #810) — is an unresolved handoff → `unknown` (never released without terminal evidence). */
 export function featureRunLiveness(
-  run: Pick<TrackedFeatureRun, "derived_status" | "pr_key" | "converge">,
+  run: Pick<TrackedFeatureRun, "derived_status" | "pr_key" | "converge"> & { engine_completed_at?: string | null },
   pr: (Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">>) | undefined,
   prQueued = false,
 ): RunLiveness {

@@ -653,3 +653,32 @@ test("issue #637: the Overview 'Active Features' grid buckets on the derived rea
     "the Overview and Feature-tab feature grids must apply the IDENTICAL list_bucket activeness predicate",
   );
 });
+
+test("issue #538: delivery-graphs Compose/Staged/Library panels are collapsible; in-flight grid has explicit column widths", () => {
+  const page = JSON.parse(readFileSync(`${ROOT}pages/delivery-graphs.page.json`, "utf8"));
+
+
+  for (const id of ["delivery-graphs-staged", "delivery-graphs-compose", "delivery-graphs-library", "delivery-graphs-inflight"]) {
+    const n = findNode(page, id);
+    assert(n, `missing node ${id}`);
+    assert(n.props?.collapsible === true, `${id} must be collapsible`);
+  }
+  const grid = findNode(page, "delivery-graphs-inflight");
+  for (const c of grid.props.columns) assert(typeof c.width === "string" && c.width !== "", `column ${c.header} needs a width`);
+});
+
+function findNode(v: Json, id: string): Json | undefined {
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      const r = findNode(x, id);
+      if (r) return r;
+    }
+  } else if (v && typeof v === "object") {
+    if (v.id === id) return v;
+    for (const x of Object.values(v)) {
+      const r = findNode(x, id);
+      if (r) return r;
+    }
+  }
+  return undefined;
+}

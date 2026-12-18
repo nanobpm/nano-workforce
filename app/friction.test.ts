@@ -14,6 +14,8 @@ import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraphSemantic } from "./deliv
 import { prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import {
+  AGENT_INSTANCE_PAGE_SIZE,
+  listAllAgentInstances,
   acquireLease,
   buildDigest,
   captureFrictionFromJob,
@@ -22,6 +24,7 @@ import {
   extractRunSignals,
   type FrictionConfig,
   type FrictionGithub,
+  sweepMarker,
   type FrictionIssue,
   fetchRunHistory,
   fileFindings,
@@ -150,10 +153,13 @@ test("buildDigest stays within its character bound", () => {
 function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; records: AgentHistoryRecord[] }[] } = {}) {
   let reads = 0;
   const engine = {
-    searchAgentInstances: async () => {
+    searchAgentInstancesPage: async () => {
       reads += 1;
       if (opts.fail) throw new Error("engine down");
-      return (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" }));
+      return {
+        items: (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" })),
+        page: {},
+      };
     },
     searchAgentInstanceHistoryPage: async (key: string) => ({ items: (opts.runs ?? []).find((r) => r.key === key)?.records ?? [], page: {} }),
     searchJobs: async () => [],
@@ -227,6 +233,7 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
   const calls: string[] = [];
   const allPages = pages ?? [open];
   const created: { title: string; body: string; labels: string[] }[] = [];
+  const comments = new Map<number, string[]>();
   const github: FrictionGithub = {
     listOpenIssues: async () => {
       calls.push("list");
@@ -247,12 +254,17 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
       created.push(issue);
       return { number: 100 + created.length, url: `https://github.com/acme/friction/issues/${100 + created.length}` };
     },
-    comment: async (_repo, n) => {
+    comment: async (_repo, n, body) => {
       calls.push(`comment:${n}`);
+      comments.set(n, [...(comments.get(n) ?? []), body]);
       return { url: `https://github.com/acme/friction/issues/${n}#c` };
     },
+    listComments: async (_repo, n) => {
+      calls.push(`comments:${n}`);
+      return comments.get(n) ?? [];
+    },
   };
-  return { github, calls, created };
+  return { github, calls, created, comments };
 }
 
 /** A recount that agrees with whatever the analyst claimed (isolates the non-threshold tests). */
@@ -416,7 +428,7 @@ test("an agent swept while IDLE and completed in a later window is counted once"
     const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const run = { agentInstanceKey: "R1", status: "IDLE", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "implement-task" } as Record<string, unknown>;
     const engine = {
-      searchAgentInstances: async () => [run],
+      searchAgentInstancesPage: async () => ({ items: [run], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -433,10 +445,10 @@ test("an agent swept while IDLE and completed in a later window is counted once"
 
 test("a swept active run that gains new history is re-read, its new signal collected (#1098 review)", async () => {
   await withData(async (data) => {
-    const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x", [], 1)];
+    const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const run = { agentInstanceKey: "R1", status: "IDLE", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "implement-task" } as Record<string, unknown>;
     const engine = {
-      searchAgentInstances: async () => [run],
+      searchAgentInstancesPage: async () => ({ items: [run], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -691,7 +703,7 @@ test("different repeated commands never share a fingerprint", () => {
 test("run links are browser-facing cockpit links, never the protected history JSON", async () => {
   await withData(async (data) => {
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "A9", processInstanceKey: "P9", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A9", processInstanceKey: "P9", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -705,7 +717,7 @@ test("run links are browser-facing cockpit links, never the protected history JS
 test("failed-job and incident signals carry cockpit run links for their process instance", async () => {
   await withData(async (data) => {
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async ({ state }: { state: string }) => (state === "FAILED" ? [{ jobKey: "J7", type: "t", processInstanceKey: "P7", retries: 0 }] : []),
       searchIncidents: async () => [{ incidentKey: "I7", processInstanceKey: "P8", errorType: "E", errorMessage: "m" }],
@@ -736,7 +748,7 @@ test("a fingerprint survives the digest's redaction pass and recounts (digest-to
 test("a tool error, failed job and incident of ONE process instance count as one run", async () => {
   await withData(async (data) => {
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
       searchJobs: async ({ state }: { state: string }) => (state === "FAILED" ? [{ jobKey: "J1", type: "t", processInstanceKey: "P1", retries: 0 }] : []),
       searchIncidents: async () => [{ incidentKey: "I1", processInstanceKey: "P1", errorType: "E", errorMessage: "m" }],
@@ -861,7 +873,7 @@ test("an escalation and the transcript signals of one execution count as ONE run
     );
     db.run("INSERT INTO escalations (pr_key, round_no, kind, question, status, asked_at) VALUES ('o/r#9', 1, 'question', 'Blocker', 'open', '2026-01-01T06:00:00.000Z')");
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Error: one"), rec("TOOL_RESULT", "Error: two")], page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -891,7 +903,7 @@ test("a still-THINKING run is collected by lastUpdatedDate, not deferred until i
   await withData(async (data) => {
     const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "R1", status: "THINKING", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "R1", status: "THINKING", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -919,7 +931,7 @@ test("an incident created AND resolved between two sweeps is still collected", a
     // Sweep 1 sees nothing; the incident is raised and resolved before sweep 2 runs.
     let incidents: { incidentKey: string; processInstanceKey: string; errorType: string; errorMessage: string; state: string }[] = [];
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async () => [],
       searchIncidents: async (f?: { state?: string }) => incidents.filter((i) => !f?.state || i.state === f.state),
@@ -943,7 +955,7 @@ test("a job whose lease expired (TIMED_OUT) is collected as a lease-expiry signa
     const leaseMs = 5 * 60 * 1000;
     const clock = { now: activatedAt };
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async ({ state }: { state: string }) =>
         state === "TIMED_OUT" && clock.now > activatedAt + leaseMs ? [{ jobKey: "J5", type: "senior:implement", processInstanceKey: "P5", elementId: "impl" }] : [],
@@ -1316,7 +1328,7 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const prep = await prepareDeliveryGraph(graph, { repoless: true });
   assert(prep.ok, "prepare");
   const agent = Object.values(prep.prepared.nodeInputs).find((v) => "jobType" in v) as Record<string, unknown> | undefined;
-  assert(String(agent?.appendPrompt).endsWith(renderFrictionNotes()), "agent appendPrompt carries the friction-notes paragraph");
+  assert(String(agent?.appendPrompt).includes(renderFrictionNotes()), "agent appendPrompt carries the friction-notes paragraph");
   const compiled = await compileDeliveryGraphSemantic(graph);
   assert(compiled.ok, "compile");
   const bpmn = compiled.semanticBpmn;
@@ -1328,4 +1340,190 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const work = bpmn.slice(bpmn.indexOf('_work" name='), bpmn.indexOf("</bpmn:subProcess>", bpmn.indexOf('_work" name=')));
   assert(!work.includes(CAPTURE_FRICTION_JOB_TYPE), "capture is not inside the SLA-guarded _work subProcess");
   assert(/target="friction"/.test(bpmn), "friction mapped out of the agent task node-locally");
+});
+
+test("redact: fallback masks an unknown-vendor high-entropy token (issue #1082)", () => {
+  const tok = "zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a";
+  const out = redact(`auth failed with key ${tok} for vendor`);
+  assert(!out.includes(tok), out);
+  assert(out.includes("[REDACTED:high-entropy]"), out);
+  const b64 = "Qm9vbXJlZDpzM2NyM3RWYWx1ZTEyMzQ1Ng+/Zx==";
+  assert(!redact(`x=${b64}`).includes(b64));
+});
+
+test("redact: fallback keeps SHAs, hex fingerprints, UUIDs, paths and prose (issue #1082)", () => {
+  const keep = [
+    "commit 3f786850e387550fdab836ed7e6dc881de23001b landed",
+    "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "cmd:9a0364b9e99bb480dd25e1f0284c8555",
+    "id 123e4567-e89b-12d3-a456-426614174000",
+    "see app/frictionSweepPoll.test.ts and resources/processes/plan-fanout.bpmn",
+    "ERR_MODULE_NOT_FOUND while loading nano-generated/operations.ts",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  ];
+  for (const s of keep) assertEquals(redact(s), s);
+  // Fingerprints stay stable through the fixed point.
+  const fp = normaliseMessage("auth failed with key zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a");
+  assertEquals(redact(fp), fp);
+  assert(!fp.includes("zq9xk2lp"), fp);
+});
+
+test("redact: fallback keeps camelCase identifiers, SNAKE env keys and branch names (issue #1082)", () => {
+  const keep = [
+    "handleReadinessProbeTimeout2x",
+    "NANO_WORKFORCE_BASE_URL_V2abc",
+    "test_redactHighEntropyMasksVendor42Tokens",
+    "feat/issue-1082-highEntropyRedaction",
+    "nanobpm/nano-workforce/pull/1273-fixCaptureHead2",
+    "feat/issue-1082-someLongDescriptionOfTheChange",
+  ];
+  for (const s of keep) assertEquals(redact(`saw ${s} here`), `saw ${s} here`);
+});
+
+test("redact: slash-bearing, letter-run and file-component credentials (PR #1273 review)", () => {
+  // Base64 with short slash segments is still a credential, not a path.
+  for (const tok of ["aB3dE9fG7hI/kL2mN4pQ8rS/tU6vW1xY0zQ+Wp", "Kp7Qx2Zr/Wm9Tn4Bv/Lc8Hd3Fj/Rs6Yg1Nk5", "XkqwzrtpLmnbvcQ7Zx9Kd2Wq8Rs", "aBcDeFgHiJkLmNoPqRsTuVwX/7391046285"]) {
+    const out = redact(`key ${tok} rejected`);
+    assert(!out.includes(tok), out);
+  }
+  // A long opaque filename keeps its path context and extension.
+  const p = "fixtures/zq9Xk2LpT7vR4mN8bW3cY6dH1fJ5gS0a.json";
+  assertEquals(redact(`missing ${p}`), `missing ${p}`);
+});
+
+test("redact: padded slash credentials masked; mixed-case UUIDs kept (PR #1273 review round 3)", () => {
+  const tok = "ZXCVBNMQ/abcdefghjklm01234567g==";
+  assert(!redact(`key ${tok} rejected`).includes("abcdefghjklm01234567g"), redact(`key ${tok} rejected`));
+  const uuid = "aB12cD34-eF56-4789-aBcD-eF0123456789";
+  assertEquals(redact(`id ${uuid} here`), `id ${uuid} here`);
+});
+
+test("redact: short mixed-class slash segments and padded word-shaped values masked (PR #1273 review round 4)", () => {
+  for (const tok of ["aB3/cD4/eF5/gH6/iJ7/kL8/mN9", "Ab3/Cd4/Ef5/Gh6/Ij7/Kl8/Mn9", "ABCEFGH/abcdefgh123456789w==", "ab3/CD4/ef5/GH6/ij7/KL8/mn9/OP0", "x9q2/ZK2R/p7w4/RT5M/m3v8/QX8B"]) {
+    const out = redact(`vendor response: ${tok} end`);
+    assert(out.includes("[REDACTED:high-entropy]"), out);
+  }
+  // Real paths with short capitalised/lowercase segments stay intact.
+  const path = "src/App/lib/v2/Components/userProfile2024x.ts";
+  assertEquals(redact(`at ${path}`), `at ${path}`);
+});
+
+test("a sweep whose lease was taken over is fenced: its collect commits nothing (#1075)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2026-01-01T06:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1", "P2"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // P1's lease lapses and P2 takes it over while P1 is still running.
+    const later = new Date(t0.getTime() + LEASE + 1000);
+    assert((await acquireLease(data, live, "P2", later, LEASE)).acquired);
+    const stale = await collectFriction({ data, engine, sweepKey: "P1", now: later, config: CONFIG, baseUrl: "http://h", fence: "P1", clock: () => later });
+    assertEquals(stale.status, "superseded");
+    assertEquals(readWatermark(data), null, "a fenced (stale) holder must not advance the watermark");
+    assertEquals((await frictionSweeps(data).all()).length, 0);
+    // The current holder commits normally.
+    const fresh = await collectFriction({ data, engine, sweepKey: "P2", now: later, config: CONFIG, baseUrl: "http://h", fence: "P2", clock: () => later });
+    assertEquals(fresh.status, "collected");
+    assertEquals(readWatermark(data), later.toISOString());
+  });
+});
+
+test("a sweep whose lease expired mid-collect (no successor) is fenced on the commit-time clock (#1075)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2025-12-31T23:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // Started inside the lease, but the commit lands after it expired; the holder is unchanged.
+    const commitAt = new Date(t0.getTime() + LEASE + 1000);
+    const res = await collectFriction({ data, engine, sweepKey: "P1", now: t0, config: CONFIG, baseUrl: "http://h", fence: "P1", clock: () => commitAt });
+    assertEquals(res.status, "superseded");
+    assertEquals(readWatermark(data), null, "an expired lease must not advance the watermark");
+    assertEquals((await frictionSweeps(data).all()).length, 0);
+  });
+});
+
+test("a takeover racing the fenced commit cannot interleave writes after the fence check (#1075 review)", async () => {
+  await withData(async (data) => {
+    const { engine } = engineStub({
+      runs: [{ key: "R1", at: "2025-12-31T23:00:00.000Z", records: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")] }],
+    });
+    const live = liveEngine(new Set(["P1", "P2"]));
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    const now = new Date(t0.getTime() + 1000);
+    assert((await acquireLease(data, live, "P1", t0, LEASE)).acquired);
+    // The clock is read AT the fence check: schedule a takeover to run at the very next yield point.
+    // Lease expiry is forced so the takeover would succeed whenever it runs.
+    let takeover: Promise<unknown> | null = null;
+    let committedBeforeTakeover: boolean | null = null;
+    const clock = () => {
+      takeover = Promise.resolve().then(async () => {
+        committedBeforeTakeover = readWatermark(data) !== null;
+        data.source().db.run("UPDATE friction_sweep_lock SET expires_at = ? WHERE id = 'sweep'", [t0.toISOString()]);
+        return acquireLease(data, live, "P2", now, LEASE);
+      });
+      return now;
+    };
+    const res = await collectFriction({ data, engine, sweepKey: "P1", now, config: CONFIG, baseUrl: "http://h", fence: "P1", clock });
+    await takeover;
+    assertEquals(res.status, "collected");
+    assertEquals(committedBeforeTakeover, true, "the fenced commit must finish before any other task can run");
+    assertEquals(leaseHolder(data), "P2");
+  });
+});
+
+// ── Write-replay idempotency (issue #1077) ──────────────────────────────────────────────────────
+
+test("a replayed filing job reconciles by its sweep marker: no second recurrence comment", async () => {
+  const open = [{ number: 7, url: "https://github.com/acme/friction/issues/7", title: "t", body: fingerprintMarker("redirect-blocked") }];
+  const { github, calls, comments } = githubStub(open);
+  const deps = { github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS, sweepKey: "S1" };
+  const first = await fileFindings(deps, parseFindings([finding()]).findings);
+  assert((comments.get(7)?.[0] ?? "").includes(sweepMarker("S1")));
+  const replay = await fileFindings(deps, parseFindings([finding()]).findings);
+  assertEquals(calls.filter((c) => c === "comment:7").length, 1);
+  assertEquals(replay.updated, first.updated);
+  // A DIFFERENT sweep still records its recurrence.
+  await fileFindings({ ...deps, sweepKey: "S2" }, parseFindings([finding()]).findings);
+  assertEquals(calls.filter((c) => c === "comment:7").length, 2);
+});
+
+test("a replayed filing job reports the issue it already created instead of commenting on it", async () => {
+  const stub = githubStub();
+  const deps = { github: stub.github, config: CONFIG, window: WINDOW, observed: TRUST, leaseHeld: HELD, evidenceLinks: NOLINKS, sweepKey: "S1" };
+  const first = await fileFindings(deps, parseFindings([finding()]).findings);
+  const made = stub.created[0];
+  assert(made !== undefined && made.body.includes(sweepMarker("S1")));
+  // The replay now sees the issue the crashed attempt opened.
+  const { github, calls } = githubStub([{ number: 101, url: first.created[0] ?? "", title: made.title, body: made.body }]);
+  const replay = await fileFindings({ ...deps, github }, parseFindings([finding()]).findings);
+  assertEquals(calls, ["list"]);
+  assertEquals(replay.created, first.created);
+  assertEquals(replay.updated, []);
+});
+
+test("collect pages agent instances past the first server page (#1076)", async () => {
+  const pages: Record<string, { keys: string[]; next?: string }> = {
+    first: { keys: ["A1", "A2"], next: "c1" },
+    c1: { keys: ["A2", "A3"], next: "c2" },
+    c2: { keys: ["A4"] },
+  };
+  const requests: unknown[] = [];
+  const engine = {
+    searchAgentInstancesPage: async (q: { page?: { after?: string; limit?: number } }) => {
+      requests.push(q.page);
+      const p = pages[q.page?.after ?? "first"];
+      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED" })), page: { endCursor: p.next } };
+    },
+  } as any;
+  const all = await listAllAgentInstances(engine);
+  assertEquals(
+    all.map((r) => r.agentInstanceKey),
+    ["A1", "A2", "A3", "A4"],
+  );
+  assertEquals(requests, [{ limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c1", limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c2", limit: AGENT_INSTANCE_PAGE_SIZE }]);
 });

@@ -25,13 +25,14 @@ import { fileURLToPath } from "node:url";
 import { assertReadModelParity, type ParityDb, type ParitySample } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { FEATURE_RUN_STATUSES } from "./feature.ts";
+import { runCancellationByKey } from "./runTerminal.ts";
 import { FEATURE_READ_MODEL_BASE_ALIAS, FEATURE_READ_MODEL_DERIVED, featureReadModel } from "./featureReadModel.ts";
 import { deriveListBucket, deriveStage } from "./stage.ts";
 
 const MIG = (name: string) => readFileSync(fileURLToPath(new URL(`../db/migrations/${name}`, import.meta.url)), "utf8");
 const PAGE = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`../pages/${name}`, import.meta.url)), "utf8"));
 
-const MIGRATION_LATEST = "161_run_agent_sla.sql";
+const MIGRATION_LATEST = "182_run_read_models_cancelled_status.sql";
 
 // The base `feature_runs` shape the VIEW reads, plus the `user_tasks` inbox (034) the `attention`
 // derivation `EXISTS`-reads, plus a stand-in for the managed `feature_runs__tracking` derived VIEW
@@ -45,7 +46,7 @@ function viewDb(): DatabaseSync {
     `CREATE TABLE feature_runs (
        feature_key TEXT PRIMARY KEY, repo TEXT, issue_number INTEGER, issue_url TEXT, title TEXT,
        base_branch TEXT, status TEXT, process_key TEXT, pr_key TEXT, converge INTEGER, auto_merge INTEGER,
-       outcome TEXT, delivery_label TEXT, acknowledged_at TEXT, created_at TEXT, updated_at TEXT,
+       outcome TEXT, delivery_label TEXT, acknowledged_at TEXT, engine_completed_at TEXT, created_at TEXT, updated_at TEXT,
        stage TEXT, stage_state TEXT, stage_skipped TEXT, attention TEXT, list_bucket TEXT,
        derived_status_override TEXT);`,
   );
@@ -62,6 +63,14 @@ function viewDb(): DatabaseSync {
     `CREATE VIEW feature_runs__tracking AS
        SELECT f.*, COALESCE(f.derived_status_override, f.status) AS derived_status FROM feature_runs f;`,
   );
+  // 161 provisions `run_agent_sla` (the VIEW's `agent_sla` subquery). From the latest migration apply
+  // only its `feature_read_model` VIEW — its `delivery_units` mirror DDL (181) is covered by
+  // app/deliveryUnit.test.ts; `engine_completed_at` is declared on the stand-in table above.
+  db.exec(MIG("161_run_agent_sla.sql"));
+  db.exec(MIG("178_run_agent_sla_implement.sql").split("DROP VIEW")[0]);
+  db.exec(MIG("143_run_cancellations.sql"));
+  db.exec(MIG("145_run_cancellations_committed.sql"));
+  db.exec(runCancellationByKey.viewDdl());
   db.exec(MIG(MIGRATION_LATEST));
   return db;
 }
@@ -80,6 +89,7 @@ interface SampleRun {
   converge?: number;
   auto_merge?: number;
   acknowledged_at?: string | null;
+  engine_completed_at?: string | null;
   // Deliberately-stale STORED projection columns (simulating a row the gateway last projected while
   // in a different status). The VIEW must ignore these and re-derive.
   stored?: Partial<Record<"stage" | "stage_state" | "stage_skipped" | "attention" | "list_bucket", string>>;
@@ -113,6 +123,9 @@ function addRun(db: DatabaseSync, feature_key: string, run: SampleRun): void {
     s.attention ?? null,
     s.list_bucket ?? null,
   );
+  if (run.engine_completed_at) {
+    db.prepare("UPDATE feature_runs SET engine_completed_at = ? WHERE feature_key = ?").run(run.engine_completed_at, feature_key);
+  }
 }
 
 function projection(db: DatabaseSync, feature_key: string): Record<string, unknown> {
@@ -152,10 +165,17 @@ test("DRIFT GUARD: migration 080 embeds each derived column VERBATIM from featur
   // pass-through so the static pages↔schema contract guard still sees them.
   assert(/DROP VIEW IF EXISTS feature_read_model;/.test(sql), "080 must DROP the superseded VIEW first");
   assert(/CREATE VIEW feature_read_model AS/.test(sql), "080 must (re)create feature_read_model");
-  for (const base of ["feature_key", "status", "pr_key", "converge", "auto_merge", "acknowledged_at", "title", "repo"]) {
+  assert(sql.includes("LEFT JOIN delivery_graph_cancellations cx ON fr.process_key = cx.process_key"), "the VIEW must join the shared cancellation rollup on process_key");
+  for (const base of ["feature_key", "pr_key", "converge", "auto_merge", "acknowledged_at", "title", "repo"]) {
     assert(sql.includes(`fr.${base} AS ${base}`), `080 must pass base column "${base}" through the VIEW`);
   }
 });
+
+const CANCELLATION_SAMPLES: Array<Array<Record<string, unknown>>> = [
+  [],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "no longer needed", committed: 1 }],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "provisional", committed: 0 }],
+];
 
 test("FRAMEWORK PARITY GUARD: featureReadModel's SQL and TS lowerings agree over the full status × open-task matrix (assertReadModelParity)", () => {
   const samples: ParitySample[] = [];
@@ -168,13 +188,14 @@ test("FRAMEWORK PARITY GUARD: featureReadModel's SQL and TS lowerings agree over
             for (const openTask of el !== null ? [false, true] : [false]) {
               const userTasks =
                 openTask && el !== null ? [{ subject_type: "feature", subject_key: "self", element_id: el }] : [];
-              samples.push({
+              for (const cx of CANCELLATION_SAMPLES) samples.push({
                 // The status-classifying derivations read the tracking VIEW's terminal-folded
                 // `derived_status`; for a live (non-terminated) run it equals the base transient, so
                 // parity samples set it from `status`. (The parity guard's fixture table is named for the
                 // model's baseTable, `feature_runs__tracking`.)
-                baseRow: { feature_key: "self", status, derived_status: status, pr_key, converge, auto_merge, acknowledged_at },
+                baseRow: { feature_key: "self", process_key: "pk-self", status, derived_status: status, pr_key, converge, auto_merge, acknowledged_at },
                 projections: { user_tasks: userTasks },
+                lookups: { cx },
               });
             }
           }
@@ -264,19 +285,19 @@ test("RED/GREEN #808: a raise-only `opened` run is DISMISSABLE into History (ack
   const db = viewDb();
 
   // Unacknowledged raise-only run: dismissable and still in Active (stays until the operator ticks off).
-  addRun(db, "o/r#opened", { status: "opened", pr_key: "o/r#pr1" });
+  addRun(db, "o/r#opened", { status: "opened", pr_key: "o/r#pr1", engine_completed_at: "2026-01-03T00:00:00Z" });
   const open = projection(db, "o/r#opened");
   assertEquals(open.stage, "PR open", "a raise-only `opened` run STILL renders the LIVE `PR open` stage, not Done");
   assertEquals(open.stage_state, null, "its stage is in-progress (no terminal render state) — it is not `Done`");
   assertEquals(open.ack_open, 1, "the finished raise-only run is dismissable (ack_open=1) — acknowledgeDone no longer 409s");
   assertEquals(open.list_bucket, "active", "an un-dismissed `opened` run sits in Active until the operator ticks it off");
-  assertEquals(open.list_bucket, deriveListBucket("opened", null), "matches the TS oracle");
+  assertEquals(open.list_bucket, deriveListBucket("opened", null, { engine_completed_at: "2026-01-03T00:00:00Z" }), "matches the TS oracle");
 
   // Acknowledged raise-only run: dismissed to History (ack_open closes), pipeline still `PR open`.
-  addRun(db, "o/r#openedAck", { status: "opened", pr_key: "o/r#pr2", acknowledged_at: "2026-02-02T00:00:00Z" });
+  addRun(db, "o/r#openedAck", { status: "opened", pr_key: "o/r#pr2", acknowledged_at: "2026-02-02T00:00:00Z", engine_completed_at: "2026-01-03T00:00:00Z" });
   const acked = projection(db, "o/r#openedAck");
   assertEquals(acked.list_bucket, "history", "a dismissed `opened` run drops to History (no longer wedged in Active)");
-  assertEquals(acked.list_bucket, deriveListBucket("opened", "2026-02-02T00:00:00Z"), "matches the TS oracle");
+  assertEquals(acked.list_bucket, deriveListBucket("opened", "2026-02-02T00:00:00Z", { engine_completed_at: "2026-01-03T00:00:00Z" }), "matches the TS oracle");
   assertEquals(acked.ack_open, 0, "an already-dismissed run offers no Dismiss affordance");
   assertEquals(acked.stage, "PR open", "dismissal does NOT reclassify the pipeline STAGE to Done — it stays `PR open`");
 });
@@ -293,43 +314,39 @@ test("#808: a `converging` run stays LIVE (NOT dismissable) — the ack set excl
   assertEquals(row.list_bucket, "active", "it stays in Active (live), never History");
 });
 
-test("RED/GREEN #808 follow-up: a MID-HANDOFF `opened` run (converge=1 AND pr_key set) is NOT dismissable, but a finished `opened` (raise-only, or keyless converge=1) IS", () => {
-  // `record-feature` writes `status='opened'` for a converge-REQUESTED run too, BEFORE `gw-converge`
-  // routes it into `converge-feature` (which flips it to `converging`). In that window the row reads
-  // `opened` while the engine instance is still ACTIVE, so offering Dismiss would let a premature ack
-  // later drag a still-converging run to History. The row distinguishes the transient (`converge=1 AND
-  // pr_key IS NOT NULL`) from a genuinely-finished `opened`. Same mid-flight guard the epic model uses.
+test("RED/GREEN #810 §B: an `opened` run is dismissable ONLY once its engine instance is known settled (engine_completed_at) — raise-only, keyless and mid-handoff alike", () => {
+  // `record-feature` writes `status='opened'` BEFORE the instance runs `gw-blocked`/`gw-converge`/End,
+  // so every freshly-`opened` row — converge-requested mid-handoff, raise-only (converge=0) AND keyless
+  // (pr_key NULL) — is briefly backed by a still-ACTIVE instance. The old option-1a heuristic only
+  // excluded `converge=1 AND pr_key`, leaving raise-only/keyless rows dismissable while live (#810 §B).
+  // Dismissability is now gated on the persisted engine-completion marker the poller stamps.
   const db = viewDb();
-
-  // Mid-handoff: converge requested AND a keyed PR — about to enter the convergence loop. NOT dismissable.
-  addRun(db, "o/r#mid", { status: "opened", converge: 1, pr_key: "o/r#pr1" });
-  const mid = projection(db, "o/r#mid");
-  assertEquals(mid.stage, "PR open", "a mid-handoff `opened` still renders the LIVE `PR open` stage");
-  assertEquals(mid.ack_open, 0, "a mid-handoff `opened` run is NOT dismissable (it is about to hand off to converging)");
-  assertEquals(mid.list_bucket, "active", "it stays in Active — a premature ack must never drag a converging run to History");
-  // SQL/TS oracle parity (PR #809 review): the `deriveListBucket` adapter MUST receive `converge`/`pr_key`
-  // — the mid-handoff carve-out reads them — or it diverges from the VIEW for this state.
-  assertEquals(mid.list_bucket, deriveListBucket("opened", null, { converge: 1, pr_key: "o/r#pr1" }), "TS oracle matches SQL for a mid-handoff `opened`");
-
-  // A stray/premature ack on a mid-handoff row must STILL not drop it to History.
-  addRun(db, "o/r#midAck", { status: "opened", converge: 1, pr_key: "o/r#pr2", acknowledged_at: "2026-02-02T00:00:00Z" });
-  assertEquals(projection(db, "o/r#midAck").list_bucket, "active", "a stray ack on a mid-handoff `opened` does NOT move it to History");
-  // RED without the `converge`/`pr_key` args: a converge/pr_key-blind oracle would wrongly return `history`
-  // for this ACKED mid-handoff row (the parity gap the review flagged); with them it agrees with the VIEW.
-  assertEquals(
-    projection(db, "o/r#midAck").list_bucket,
-    deriveListBucket("opened", "2026-02-02T00:00:00Z", { converge: 1, pr_key: "o/r#pr2" }),
-    "TS oracle matches SQL for an ACKED mid-handoff `opened` (stays active, not history)",
-  );
-
-  // Raise-only (converge=0) with a PR: a FINISHED run — dismissable (the #808 case).
-  addRun(db, "o/r#raise", { status: "opened", converge: 0, pr_key: "o/r#pr3" });
-  assertEquals(projection(db, "o/r#raise").ack_open, 1, "a raise-only `opened` run (converge=0) is dismissable");
-
-  // Keyless `opened` with converge requested: never satisfied the gateway's `prKey != null`, fell through
-  // to End — a FINISHED run, so dismissable (not a mid-handoff, since it never handed off).
-  addRun(db, "o/r#keyless", { status: "opened", converge: 1, pr_key: null });
-  assertEquals(projection(db, "o/r#keyless").ack_open, 1, "a keyless `opened` (converge=1, pr_key NULL) is finished and dismissable");
+  const shapes: Array<[string, Partial<SampleRun>]> = [
+    ["mid", { converge: 1, pr_key: "o/r#pr1" }],
+    ["raise", { converge: 0, pr_key: "o/r#pr3" }],
+    ["keyless", { converge: 1, pr_key: null }],
+    ["keylessRaise", { converge: 0, pr_key: null }],
+  ];
+  for (const [name, shape] of shapes) {
+    // Engine still live (no marker): NOT dismissable, and a stray ack never drops it to History.
+    addRun(db, `o/r#${name}Live`, { status: "opened", ...shape });
+    const live = projection(db, `o/r#${name}Live`);
+    assertEquals(live.stage, "PR open", `${name}: an engine-live \`opened\` renders the LIVE \`PR open\` stage`);
+    assertEquals(live.ack_open, 0, `${name}: an engine-live \`opened\` run is NOT dismissable`);
+    assertEquals(live.list_bucket, deriveListBucket("opened", null, {}), `${name}: TS oracle matches SQL (live)`);
+    addRun(db, `o/r#${name}LiveAck`, { status: "opened", ...shape, acknowledged_at: "2026-02-02T00:00:00Z" });
+    assertEquals(projection(db, `o/r#${name}LiveAck`).list_bucket, "active", `${name}: a stray ack on a live \`opened\` stays Active`);
+    assertEquals(deriveListBucket("opened", "2026-02-02T00:00:00Z", {}), "active", `${name}: TS oracle agrees (live+acked)`);
+    // Engine settled (marker stamped): dismissable; once acked, History.
+    addRun(db, `o/r#${name}Done`, { status: "opened", ...shape, engine_completed_at: "2026-01-03T00:00:00Z" });
+    assertEquals(projection(db, `o/r#${name}Done`).ack_open, 1, `${name}: a settled \`opened\` run is dismissable`);
+    addRun(db, `o/r#${name}DoneAck`, { status: "opened", ...shape, engine_completed_at: "2026-01-03T00:00:00Z", acknowledged_at: "2026-02-02T00:00:00Z" });
+    assertEquals(projection(db, `o/r#${name}DoneAck`).list_bucket, "history", `${name}: a settled+acked \`opened\` drops to History`);
+    assertEquals(deriveListBucket("opened", "2026-02-02T00:00:00Z", { engine_completed_at: "2026-01-03T00:00:00Z" }), "history", `${name}: TS oracle agrees (settled+acked)`);
+  }
+  // The marker gates `opened` ONLY: a genuinely-terminal status is dismissable without it.
+  addRun(db, "o/r#merged", { status: "merged", converge: 1, pr_key: "o/r#pr9" });
+  assertEquals(projection(db, "o/r#merged").ack_open, 1, "a merged run is dismissable regardless of the marker");
 });
 
 test("the migration 080 VIEW IGNORES any stale STORED projection columns — it reads only from status et al.", () => {
@@ -353,7 +370,7 @@ test("the migration 080 VIEW IGNORES any stale STORED projection columns — it 
 test("RED/GREEN GUARD #422: an ANSWERED escalation (status sticky 'escalated', no open user task) shows NO ⚠; the badge tracks the OPEN task, not status", () => {
   // The `feature` process answer-loop returns the token to `implement-task` without resetting the
   // `status` variable, so a run whose escalation was already answered still reads `status="escalated"`
-  // until its next agent job completes (observed live on merlin: feature instance 31779). The badge
+  // until its next agent job completes (observed live on the engine host: feature instance 31779). The badge
   // now derives from engine truth — the presence of an OPEN `feature-escalation` user task
   // (`pollUserTasks` deletes the row the moment it is answered) — so it clears immediately regardless
   // of the stale status.
@@ -439,10 +456,43 @@ test("RED/GREEN #503: a DERIVE-ONLY terminated run (base status frozen at 'runni
   assertEquals(row.ack_open, 1, "the derive-only terminated run is dismissable (ack_open=1) though base status is frozen non-terminal");
 });
 
+test("#1336: agent_sla shows the implement budget beside the global one (and only the global when none)", () => {
+  const db = viewDb();
+  for (const k of ["o/r#1", "o/r#2"]) {
+    db.prepare("INSERT INTO feature_runs (feature_key, status) VALUES (?, 'running')").run(k);
+  }
+  db.prepare("INSERT INTO run_agent_sla VALUES ('o/r#1', 'PT2H', 'default', 'now', 'PT3H', 'type:senior:feature')").run();
+  db.prepare("INSERT INTO run_agent_sla (subject_key, timeout, source, updated_at) VALUES ('o/r#2', 'PT4H', 'explicit', 'now')").run();
+  const sla = (k: string) => (db.prepare("SELECT agent_sla FROM feature_read_model WHERE feature_key = ?").get(k) as { agent_sla: string }).agent_sla;
+  assertEquals(sla("o/r#1"), "PT2H (default); implement: PT3H (type:senior:feature)");
+  assertEquals(sla("o/r#2"), "PT4H (explicit)");
+});
+
 test("the Feature page binds the derived feature_read_model VIEW (not the raw feature_runs table)", () => {
   // `feature.page.json`'s runs grid is the ONLY thing making the UI consume the derived projection.
   const page = PAGE("feature.page.json");
   const runs = (page.nodes ?? []).find((n: { id: string }) => n.id === "feature-runs");
   assert(runs, "feature page must keep the Feature runs grid");
   assertEquals(runs.props.data.table, "feature_read_model");
+});
+
+// ── issue #995: operator-cancel fold ───────────────────────────────────────────────────────────────
+
+test("issue #995 — feature: an operator-cancelled run (terminated + COMMITTED run_cancellations row) reads `cancelled` with who/when/why; an uncommitted row or a plain out-of-band terminate stays `abandoned`", () => {
+  const db = viewDb();
+  const seed = (key: string, pk: string) =>
+    db.prepare("INSERT INTO feature_runs (feature_key, process_key, status, derived_status_override) VALUES (?, ?, ?, 'abandoned')").run(key, pk, "running");
+  seed("k-cancel", "pk-cancel");
+  seed("k-prov", "pk-prov");
+  seed("k-oob", "pk-oob");
+  const cx = db.prepare("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES (?, 'feature_runs', 'jwulf', ?, '2026-12-01T00:00:00Z', ?)");
+  cx.run("pk-cancel", "superseded", 1);
+  cx.run("pk-prov", "provisional", 0);
+  const row = (key: string) =>
+    db.prepare("SELECT status, stage_state, cancelled_by, cancelled_at, cancel_reason FROM feature_read_model WHERE feature_key = ?").get(key) as Record<string, unknown>;
+  // A committed cancel is a deliberate stop: NEUTRAL pipeline state (null), never failure styling.
+  assertEquals({ ...row("k-cancel") }, { status: "cancelled", stage_state: null, cancelled_by: "jwulf", cancelled_at: "2026-12-01T00:00:00Z", cancel_reason: "superseded" });
+  assertEquals({ ...row("k-prov") }, { status: "abandoned", stage_state: "failed", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  assertEquals({ ...row("k-oob") }, { status: "abandoned", stage_state: "failed", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  db.close();
 });

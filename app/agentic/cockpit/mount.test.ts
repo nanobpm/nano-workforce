@@ -5,11 +5,11 @@
 // stub `fetch`, so it exercises the actual live-drill sink wiring and the replay fetch→render path — the
 // two seams that used to write relay chunks straight to xterm. It also asserts the rendered transcript
 // region sits directly beneath the Workers — supply table.
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { encodeFrame } from "@nanobpm/agentic/protocol";
 import { parseHTML } from "linkedom";
-import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "../transcript-events.ts";
+import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "@nanobpm/agentic/transcript";
 
 function envChunk(kind: string, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({ [TRANSCRIPT_EVENT_MARKER]: TRANSCRIPT_EVENT_VERSION, kind, ...extra });
@@ -223,11 +223,11 @@ test("replay renders a past session's transcript — never a raw nwfTranscriptEv
 
 // #744 — the deployed cockpit's replay READ must be proxy-safe: the stream id rides the QUERY
 // (`?stream=`), never a path segment. A worker-instance stream id contains a real `/`
-// (`34:<instance>/<jobKey>`); the console gateway decodes an encoded %2F in a PATH segment back
+// (`<len>:<instance>/<jobKey>`); the console gateway decodes an encoded %2F in a PATH segment back
 // to `/` before the app routes, splitting the id into an extra segment → 404 {"error":"no such
 // operation"} → replayInto's fetch throws → the terminal region renders empty ("nothing").
 test("#744: replay fetches the proxy-safe ?stream= query form — a slash-bearing id never lands in a path segment", async () => {
-  const stream = "34:joshs-macbook-pro-copilot-3d6ee882/13859";
+  const stream = "25:worker-a-copilot-3d6ee882/13859";
   const replay = {
     stream,
     from: 0,
@@ -739,8 +739,11 @@ test("#834: a failed auto-opened history read is retried on a later poll", async
   });
   (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
   try {
+    // A 1 ms agent-history interval so the very next supply poll is also an agent-history refresh
+    // (#1368 runs the list on its own slower clock by default).
     const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
-    const handle = mountCockpit(document.getElementById("root"), OPTS);
+    mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1, agentHistoryMaxMs: 1 });
     try {
       await settle();
       assertEquals(historyCalls, 1, "the focus auto-opened the newest run's history once");
@@ -748,7 +751,8 @@ test("#834: a failed auto-opened history read is retried on a later poll", async
         (document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("working on the focused process") === false,
         "the failed read rendered nothing",
       );
-      // A later poll retries the failed read; the detail now renders.
+      // A later poll (once the agent-history slot is due) retries the failed read; the detail now renders.
+      mock.timers.tick(5);
       await handle.refresh();
       await settle();
       assert(historyCalls >= 2, "the failed auto-open was retried on a later poll");
@@ -757,6 +761,7 @@ test("#834: a failed auto-opened history read is retried on a later poll", async
         "the retried read rendered the focused agent's history",
       );
     } finally {
+      mock.timers.reset();
       handle.dispose();
     }
   } finally {

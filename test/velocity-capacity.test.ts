@@ -17,6 +17,7 @@ const MOUNT_JS = readFileSync(`${ROOT}pages/velocity/mount.js`, "utf8");
 function seededSummary() {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
+  raw.exec(readFileSync(`${ROOT}db/migrations/177_capacity_hourly_fleet_max_queued.sql`, "utf8"));
   const db = {
     exec: (sql: string) => raw.exec(sql),
     run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])) as never,
@@ -64,7 +65,7 @@ test("data door is module-anchored onto <appMount>/app/api/capacity", () => {
 
 test("renderCapacity draws tiles and every chart from seeded data", () => {
   const html = renderCapacity(seededSummary());
-  for (const label of ["time with idle capacity", "time with queued work", "idle while queued", "p90 queue wait", "deepest queue"]) {
+  for (const label of ["idle while queued", "utilisation", "time with queued work", "p90 queue wait", "deepest queue", "time with any slot idle"]) {
     assert(html.includes(label), `tile ${label}`);
   }
   for (const title of ["Queue depth", "Oldest waiting job", "Idle vs busy slots", "Utilisation %", "Idle while queued", "Queue wait"]) {
@@ -75,6 +76,15 @@ test("renderCapacity draws tiles and every chart from seeded data", () => {
   assert(html.includes('<option value="mac">mac</option>'), "host filter");
   assert(html.includes('<option value="90d">90d</option>'), "range selector");
   assert(html.includes(">3</div><div class=\"tile-label\">deepest queue"), "deepest queue tile");
+});
+
+test("#1343 renderCapacity states coverage shorter than the range, and flags an approximate deepest queue", () => {
+  const short = renderCapacity({ since: "24h", jobTypes: [], hosts: [], tiles: { deepestQueue: 5, deepestQueueApprox: true, coveredMinutes: 32, coveredFrom: "2026-12-16T21:19:00.000Z" }, series: [] });
+  assert(short.includes("based on 32 min of samples"), "coverage note");
+  assert(short.includes("since 2026-12-16 21:19 UTC"), "coverage start");
+  assert(short.includes("deepest queue (approx.)"), "approx label");
+  const full = renderCapacity({ since: "24h", jobTypes: [], hosts: [], tiles: { deepestQueue: 0, coveredMinutes: 1440 }, series: [] });
+  assert(!full.includes("of samples"), "no note at full coverage");
 });
 
 test("renderCapacity with no samples says so", () => {

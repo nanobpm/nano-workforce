@@ -110,3 +110,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

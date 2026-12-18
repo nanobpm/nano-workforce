@@ -11,7 +11,7 @@
 // hand-written SQL — matching app/service.ts.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
+import { AGENT_SLA_TIMEOUT, agentSlaForJobType } from "./agentSla.ts";
 import {
   InvalidBaseBranchError,
   isPlausibleBranchName,
@@ -27,6 +27,7 @@ import {
   BaseBranchMustExistError,
   coalesceTitle,
   ensureBaseBranch,
+  FIRST_PUSH_DRAFT_MARKER,
   fetchDefaultBranch,
   fetchIssueTitle,
 } from "./github.ts";
@@ -540,7 +541,7 @@ export function renderBaseBranchBrief(baseBranch: string): string {
     "",
     `- Branch off it: \`git fetch origin ${baseBranch} && git checkout -b feat/<task.id> origin/${baseBranch}\`.`,
     `- Read the epic's latest landed state from \`${baseBranch}\` (your prerequisites merged there, not into the default branch).`,
-    `- Open your PR against it: \`gh pr create --base ${baseBranch} --head feat/<task.id> ...\`.`,
+    `- Open your PR against it, as a first-push draft: \`gh pr create --draft --base ${baseBranch} --head feat/<task.id> ...\`, ending the body with the \`${FIRST_PUSH_DRAFT_MARKER}\` marker line (never run \`gh pr ready\` yourself).`,
     "",
     "Do not target the repository default branch — a PR opened against it will not be merged into the epic.",
   ].join("\n");
@@ -1057,6 +1058,10 @@ export async function startPlan(
     // task's interrupting timer boundary evaluates `=agentSlaTimeout` at timer creation, so a hung
     // or looping agent escalates to a human instead of parking forever.
     agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    // Issue #1336: the implement job (`senior:feature`) per-type budget (default PT3H), mapped into
+    // each slice's implement-cell `agentSlaTimeout` by plan-fanout.bpmn.
+    implementAgentSlaTimeout: IMPLEMENT_SLA.timeout,
+    implementAgentSlaSource: IMPLEMENT_SLA.source,
     // Capability-barrier bound (#289): the validated ISO-8601 duration read by the
     // `wait-caps-timeout` timer arm of the `wait-caps-resolved` event-based gateway. A task whose
     // declared cross-repo capabilities never resolve (most acutely an unresolvable capabilityRef the
@@ -1117,3 +1122,5 @@ export async function startPlan(
   return { planKey: parsed.planKey, processKey, effective: deriveEffectiveSettings(seeded) };
 }
 
+/** The implement-cell's per-type SLA seed (issue #1336) for a plan run on the global default. */
+const IMPLEMENT_SLA = agentSlaForJobType({ timeout: AGENT_SLA_TIMEOUT, source: "default" }, "senior:feature");

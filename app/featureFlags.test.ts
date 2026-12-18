@@ -31,6 +31,6 @@ for (const converge of values) {
   }
 }
 
-test("autoMerge without converge implies converge (the #1041 merlin case)", () => {
+test("autoMerge without converge implies converge (the #1041 production case)", () => {
   assert.deepEqual(resolveFeatureFlags({ autoMerge: true }), { converge: true, autoMerge: true, humanApproval: false });
 });

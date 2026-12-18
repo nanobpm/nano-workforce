@@ -11,11 +11,12 @@
 // test locks the poller's own STATE TRANSITION (which those cannot), driving the real token-mode
 // transport with a stubbed `fetch` so a differing branch-head SHA vs review `commit_id` is exercised
 // end-to-end. A control with a CURRENT-head review asserts the loop still resumes.
+import { reviewCasOpen } from "../test/reviewCas.ts";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { pollReviews } from "./service.ts";
+import { isFreshReview, pollReviews } from "./service.ts";
 
 function memTable(rows: any[], key: string) {
   return {
@@ -53,7 +54,7 @@ const HEAD_REF = "feat/x";
  * `branchHead` drives staleness: when it differs from the review's `commit_id` the review is stale.
  * Every non-GET request is recorded in `posts` so a test can assert the nudge's reviewer-request POST
  * actually fired (a regression that dropped the stale branch's nudge would leave `posts` empty). */
-function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: string[] }) {
+function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: string[]; submittedAt?: string; reviewId?: number }) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = typeof url === "string" ? url : url.toString();
     const method = (init?.method ?? "GET").toUpperCase();
@@ -70,7 +71,7 @@ function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: 
     }
     if (u.includes(`/pulls/${NUMBER}/reviews`)) {
       return json([
-        { id: 5, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: opts.reviewCommitId },
+        { id: opts.reviewId ?? 5, state: "COMMENTED", submitted_at: opts.submittedAt ?? "2026-09-16T00:45:33Z", commit_id: opts.reviewCommitId },
       ]);
     }
     if (u.includes(`/git/ref/heads/${HEAD_REF}`)) {
@@ -132,6 +133,7 @@ test("pollReviews: a STALE review (branch head past the review's commit) nudges 
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
   } as any;
   const { engine, published } = makeEngine();
   const posts: string[] = [];
@@ -165,6 +167,7 @@ test("pollReviews: a CURRENT-head review (control) resumes the loop and publishe
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
   } as any;
   const { engine, published } = makeEngine();
   const posts: string[] = [];
@@ -228,4 +231,96 @@ test("pollReviews #1176 review: a new verdict does not release an assessment wai
   assertEquals(published.length, 0, "no readiness-ready is published to the exited wait");
   assertEquals(row.status, "converged", "the finalized row is not overwritten with converging");
   assertEquals(row.last_review_id, 0);
+});
+
+// Issue #920: freshness must not be time-bounded by `waiting_since` (stamped AFTER the round).
+async function runPoll(row: any, fetchOpts: { reviewCommitId: string; branchHead: string; submittedAt?: string; reviewId?: number }) {
+  const stores: Record<string, { rows: unknown[]; key: string }> = { pull_requests: { rows: [row], key: "pr_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
+  } as any;
+  const { engine, published } = makeEngine();
+  const posts: string[] = [];
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = reviewFetch({ ...fetchOpts, posts }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+  return { published, posts };
+}
+
+test("pollReviews #920: a current-head review submitted DURING the round (before waiting_since) resumes the loop", async () => {
+  const row = { ...prRow(), waiting_since: "2026-11-03T23:26:43Z" };
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-11-03T23:24:06Z" });
+  assertEquals(published.length, 1, "readiness-ready is published without waiting for the timeout");
+  assertEquals(published[0]?.name, READINESS_READY_MESSAGE);
+  assertEquals(row.last_review_id, 5);
+  assertEquals(row.status, "converging");
+});
+
+test("pollReviews #920: a current-head review predating startConvergenceLoop resumes the loop", async () => {
+  const row = { ...prRow(), waiting_since: "2026-11-04T21:38:11Z" };
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-11-04T20:59:06Z" });
+  assertEquals(published.length, 1, "a pre-existing head-current review satisfies the wait");
+  assertEquals(row.status, "converging");
+});
+
+test("pollReviews #920: an already-consumed review (id <= last_review_id) is NOT re-correlated", async () => {
+  const row = { ...prRow(), last_review_id: 5 };
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-09-15T00:00:00Z" });
+  assertEquals(published.length, 0);
+  assertEquals(row.status, "waiting_review");
+});
+
+test("pollReviews #920: a pre-waiting_since review of a SUPERSEDED head is still NOT correlated", async () => {
+  const row = prRow();
+  const { published } = await runPoll(row, { reviewCommitId: "SHA_OLD", branchHead: "SHA_NEW", submittedAt: "2026-09-15T00:00:00Z" });
+  assertEquals(published.length, 0);
+  assertEquals(row.last_review_id, 0);
+});
+
+test("pollReviews #920/#1176: an owned ASSESSMENT wait does NOT re-accept the unchanged verdict the gate already read", async () => {
+  const row = { ...prRow(), process_key: "RUN1", waiting_since: "2026-11-04T21:38:11Z" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { pull_requests: { rows: [row], key: "pr_key" } };
+  const db = {
+    all: () => [{ phase: "awaiting", head_sha: "SHA_NEW", job_key: "P1", result: "{}", process_key: "RUN1" }],
+    run: () => undefined,
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: reviewCasOpen(stores.pull_requests.rows as never),
+    source: () => ({ db }),
+  } as any;
+  const { engine, published } = makeEngine();
+  const posts: string[] = [];
+  const base = reviewFetch({ reviewCommitId: "SHA_NEW", branchHead: "SHA_NEW", submittedAt: "2026-11-04T20:59:06Z", posts });
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.includes(`/issues/${NUMBER}/comments`)) return Promise.resolve(new Response("[]", { status: 200 }));
+      return base(url, init);
+    }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+  assertEquals(published.length, 0, "the pre-park verdict does not re-enter the assessment gate");
+  assertEquals(row.status, "waiting_review");
+  assertEquals(row.last_review_id, 0);
+});
+
+test("isFreshReview #920: notBefore compares instants, not strings (ms-precision park vs whole-second submitted_at)", () => {
+  // Same second, submitted BEFORE the park: lexically "…11Z" > "…11.500Z" — must still be NOT fresh.
+  assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:11Z" }, 1, "2026-11-04T21:38:11.500Z"), false);
+  assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:12Z" }, 1, "2026-11-04T21:38:11.500Z"), true);
+  assertEquals(isFreshReview({ id: 2, submitted_at: "not-a-date" }, 1, "2026-11-04T21:38:11.500Z"), false);
+  assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:11Z" }, 1, null), true);
 });

@@ -286,8 +286,9 @@ test("an opened converge-requested run before enrollment keeps its lock and its 
   assert.deepEqual(r.released, []);
   assert.deepEqual(r.granted, []);
   // A raise-only opened run (converge=0) is finished: its lock is released.
+  // Its engine instance is known settled (`engine_completed_at`, issue #810): an engine-live `opened` stays unknown.
   setRun(db, "o/r#3", "opened");
-  db.prepare(`UPDATE feature_runs SET converge=0 WHERE feature_key='o/r#3'`).run();
+  db.prepare(`UPDATE feature_runs SET converge=0, engine_completed_at='9' WHERE feature_key='o/r#3'`).run();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, [{ repo: "o/r", runKey: "o/r#3" }]);
 });
 
@@ -378,7 +379,7 @@ test("coalescing queued-only rows keeps the strongest requested mode", () => {
 test("startFeature restart of a raise-only opened feature (PR never enrolled) releases its locks", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#4", "opened", "o/r#90");
-  db.prepare(`UPDATE feature_runs SET process_key='9301', converge=0 WHERE feature_key='o/r#4'`).run();
+  db.prepare(`UPDATE feature_runs SET process_key='9301', converge=0, engine_completed_at='9' WHERE feature_key='o/r#4'`).run();
   seedLock(db, "o/r", "9301", "exclusive", "held", "1");
   await withHermeticGithub(() => startFeature(data, restartEngine("9302"), RESTART_ISSUE, "main", false, false).then(() => {}));
   assert.deepEqual(locks(db), []);

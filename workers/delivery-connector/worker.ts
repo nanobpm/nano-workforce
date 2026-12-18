@@ -16,6 +16,7 @@ import {
   dispatchConnector,
   isConvergeTarget,
   resolveConvergePr,
+  skippedConvergeSources,
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
 import { isPrSettled, MAX_ROUNDS, type ParsedPr, parsePr, submitPr } from "../../app/service.ts";
@@ -165,6 +166,21 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
   // A `converge`/`converge-merge` target enrolls a PR into the shared convergence (+ merge) loop.
   // Parse + validate its payload BEFORE claiming a ledger row, so a misconfigured converge node (no
   // parseable `pr`) fails CLOSED without writing a junk dispatch row it could never act on.
+  // Issue #1028: a converge connector whose PR comes only from SKIPPED upstream agent(s) (nothing to do,
+  // no PR) has nothing to enroll — complete as a recorded no-op instead of failing closed into an
+  // incident. No ledger row: there is no side effect to fence.
+  if (isConvergeTarget(target)) {
+    const skippedFrom = skippedConvergeSources(payload?.pr, boundFacts ?? []);
+    if (skippedFrom) {
+      const detail = `skipped — upstream ${skippedFrom.join(", ")} skipped (no PR to enroll)`;
+      app.log.info("delivery-connector: skipped", { target, detail });
+      return {
+        connectorOutcome: "skipped",
+        connectorDedupeKey: connectorDedupeKey({ dedupeKey: job.variables.dedupeKey ?? null, processInstanceKey: job.processInstanceKey ?? null, elementId: job.elementId ?? null }) ?? "",
+        connectorDetail: detail,
+      };
+    }
+  }
   const converge = isConvergeTarget(target) ? readConvergeInput(target, payload, boundFacts) : null;
   const dedupeKey = connectorDedupeKey({
     dedupeKey: job.variables.dedupeKey ?? null,

@@ -15,9 +15,9 @@ async function compareJson(repo: string, base: string, head: string, token: stri
 }
 
 async function apiJson(apiPath: string, token: string): Promise<unknown> {
-  if (await useGh()) return JSON.parse(await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"]));
+  if (await useGh()) return JSON.parse(await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "assessment-carry.api-json" }));
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+  const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "assessment-carry.api-json",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);

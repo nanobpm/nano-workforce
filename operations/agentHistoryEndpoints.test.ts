@@ -59,7 +59,7 @@ test("getAgentInstanceHistory: an unknown key → 200 with an empty history (rea
 // the authorised path — the point is to pin 401-without-header / non-401-with-header, so a future
 // refactor can't silently invert the condition or rename the header.
 const stubEngine: AgentHistoryReader = {
-  searchAgentInstances: async () => [],
+  searchAgentInstancesPage: async () => ({ items: [], page: { totalItems: 0 } }),
   searchAgentInstanceHistory: async () => [],
   getAgentInstance: async () => null,
 };

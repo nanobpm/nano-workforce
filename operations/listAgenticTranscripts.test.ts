@@ -172,14 +172,14 @@ test("shared-secret guard rejects a missing secret when configured", async () =>
 
 // #744 — the proxy-safe single-stream read form: `?stream=` on the collection route returns that
 // transcript's BYTES (the AgenticTranscriptData payload GET /{stream} serves), NOT the session
-// list. Worker-instance stream ids contain a slash (`34:<instance>/<jobKey>`); behind the console
+// list. Worker-instance stream ids contain a slash (`<len>:<instance>/<jobKey>`); behind the console
 // gateway — which decodes %2F in a path segment back to a real / before the app routes — the
 // legacy path form 404s, so the cockpit reads a single stream through this query form.
 test("#744: ?stream= returns the single transcript's bytes for a slash-bearing id (not the list)", async () => {
   relayFamily.mount(mountCtx(memSqlite()));
   const store = currentRelayTranscriptService()?.store;
   assert(store !== undefined);
-  const stream = "34:joshs-macbook-pro-copilot-3d6ee882/13859";
+  const stream = "25:worker-a-copilot-3d6ee882/13859";
   store.flush(
     stream,
     { since: () => ({ entries: [{ offset: 0, chunk: "aa" }, { offset: 1, chunk: "bb" }] }), nextOffset: 2 },

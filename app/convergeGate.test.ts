@@ -1133,14 +1133,18 @@ test("gw-converge-gate routes a STALE review back to persist-round (re-solicit),
   const f = flowElement("f_convergeStale");
   assert(f, "f_convergeStale flow missing");
   assertStringIncludes(f, 'sourceRef="gw-converge-gate"');
-  // A stale review re-enters the round loop via persist-round → check-progress, which parks
-  // waiting_review (the single writer) and the poller re-solicits a fresh review.
-  assertStringIncludes(f, 'targetRef="persist-round"');
+  // A stale review re-enters the round loop via gw-adv-due → persist-round → check-progress, which
+  // parks waiting_review (the single writer) and the poller re-solicits a fresh review. Issue #846
+  // review: it passes the canonical adversarial gate first, so a round-1 converged-without-review
+  // first push is hardened before the park promotes its draft; later stale rounds skip the pass
+  // (f_advSkip → persist-round).
+  assertStringIncludes(f, 'targetRef="gw-adv-due"');
   assertStringIncludes(f, "reviewStale = true");
-  // persist-round must accept the stale re-entry as an incoming.
-  const pr = flat.match(/<bpmn:serviceTask\b[^>]*\bid="persist-round"[^>]*>.*?<\/bpmn:serviceTask>/);
-  assert(pr, "persist-round task missing");
-  assertStringIncludes(pr[0], "<bpmn:incoming>f_convergeStale</bpmn:incoming>");
+  const gw = flat.match(/<bpmn:exclusiveGateway\b[^>]*\bid="gw-adv-due"[^>]*>.*?<\/bpmn:exclusiveGateway>/);
+  assert(gw, "gw-adv-due missing");
+  assertStringIncludes(gw[0], "<bpmn:incoming>f_convergeStale</bpmn:incoming>");
+  assertStringIncludes(flowElement("f_advDue") ?? "", "(reviewStale != true or round = 1)");
+  assertStringIncludes(flowElement("f_advSkip") ?? "", 'targetRef="persist-round"');
   // The gate's output envelope must declare reviewStale for the FEEL condition to read it.
   assertStringIncludes(flat, 'id="PrConvergeGateOut"');
   assert(

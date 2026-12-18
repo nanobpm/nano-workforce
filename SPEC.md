@@ -917,10 +917,41 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   broken by PR age (older leads). **Enrollment never strands:** a failed overlap read or
   edge commit is logged and the run proceeds without that edge. **Bounded wait:**
   *wait: deps merged* races a `depsWaitTimeout` timer (`NANO_PR_DEPS_WAIT_TIMEOUT`,
-  default `PT24H`) that escalates to a human. **Land-time re-check:** `pr.merge`
+  default `PT24H`) that escalates to a human when a hard dependency is pending. **Land-time re-check:** `pr.merge`
   re-reads every recorded dependency under the PR's dependency lock (the lock every edge
   writer takes) and, if one is still pending, returns `deps-pending` and re-parks at the
   bounded dependency wait instead of landing.
+  **Overlap ordering is soft; readiness decides it on every poll** (issue
+  https://github.com/nanobpm/nano-workforce/issues/1397). Each poll pass
+  (`reevaluateOverlapOrdering`) checks every `overlap` edge: when the follower is
+  merge-ready (`waiting_deps`/`waiting_lane`/`waiting_merge`/`queued`/`merging`) and the
+  leader is not, the edge is reversed — or dropped if reversing would close a cycle — so
+  the ready PR lands first and the other rebases on it. A resubmitted PR's overlap pass
+  re-derives its own overlap edges from current readiness (a stale reverse edge is
+  replaced, not honoured). When the dependency-wait timer fires, `pr.deps-timeout`
+  releases every pending overlap edge and re-enters the wait; only a pending declared or
+  agent-discovered dependency escalates. `/status` gives each overlap a `reason`
+  (`leader ready` / `follower not ready`). Declared and agent-discovered edges are hard
+  and never swapped.
+  **Overlap, part 3 (issue #1279):**
+  - *Only real collisions count.* Files matching the repo's ignored globs never count.
+    The defaults are `tests/**`, `test/**`, `**/__tests__/**`, `**/*.test.*`, `**/*.spec.*`,
+    `**/*.md` and `docs/**`. Before an edge is added, `git merge-tree --write-tree` checks
+    the two PR heads (`app/mergeTreeCheck.ts`). If they merge cleanly, the pair is recorded
+    as `informational`: no edge. A conflict adds the edge. If the check can't run, the
+    file rule applies.
+  - *Head-of-line cap.* Readiness ordering is `reevaluateOverlapOrdering`'s (issue #1397,
+    above). For a follower waiting in `waiting_deps`, `reconcileOverlapLeaders` drops an
+    automatic edge and the pair is recorded as `released` if the leader
+    has had more than N rounds (default 4) — unless it is already `queued`/`merging` — or
+    has been `escalated` for more than M minutes (default 30).
+  - N, M and the ignored globs are per-repo settings, set in the merge-protocol
+    descriptor's `overlap` block: `{ "ignore": [...], "maxLeaderRounds": N,
+    "maxLeaderEscalatedMinutes": M }`.
+  - `/status` overlaps and the PR body show the other PR's status and round, and how long
+    the follower has waited (`pull_requests.waiting_deps_since`, stamped by a trigger on
+    entry to `waiting_deps`). The poller refreshes a body whenever these displayed values
+    change, not only when the order flips.
 - **Mergeability** — the poller classifies GitHub's `mergeStateStatus`, but a
   first-class `isDraft` guard runs *first* (`classifyMergeability`, `app/github.ts`):
   a draft PR is `draft` regardless of `mergeStateStatus`. Otherwise, by status:
@@ -1003,6 +1034,7 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `NANO_PR_REVIEW_WAIT_TIMEOUT` | PT30M | ISO-8601 wait before a stalled review escalates (timer arm of the `wait-review` event-based gateway); malformed → default |
 | `NANO_PR_REVIEW_NUDGE_MINUTES` | 5 | cooldown between poller Copilot re-request nudges per PR (clamped 1–1440) |
 | `NANO_PR_AGENT_SLA_TIMEOUT` | PT2H | ISO-8601 liveness bound on an external **agent** service task (see §12.1); seeded as `agentSlaTimeout` at every process start that hosts one. Malformed → default |
+| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | PT3H | Per-job-type agent SLA for `senior:feature` (implement) jobs only (issue #1336); seeded as `implementAgentSlaTimeout` and mapped into the implement-cell's `agentSlaTimeout`. Explicit per-run value / size label still win; capped at PT8H. Malformed → default |
 
 ### 12.1 Agent-task liveness SLA (issue #849)
 
@@ -1039,7 +1071,7 @@ durable, in-process backstop — no external watchdog.
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
   `MAX_AGENT_SLA_OVERRIDE` (`PT8H`; above it is a `400`). Absent, an issue/PR size label
-  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the global default. One resolver
+  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the job type's per-type default (`senior:feature` → `PT3H`, `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336 — the implement-cell only; the source reads `type:senior:feature`); else the global default. One resolver
   (`resolveAgentSla`) owns the precedence explicit > label > default; the effective value and its
   source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
   `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
@@ -1234,6 +1266,19 @@ decision. The target behaviour is an **autonomy ladder**:
 
 A human escalation is then reserved for its one true case: **two slices that each pass
 but encode incompatible decisions about a shared contract** — a genuine design call.
+
+## 13.2a Delivery-graph agent completion policy is required (issue #553)
+
+Every delivery-graph `agent` node opens a PR, so it MUST declare what happens to it. The
+authoring doors (`compileDeliveryGraph`, `sequenceIssues`, the UI preview/stage, library
+save/import) run `completionPolicyErrors` (`app/deliveryGraph.ts`) and reject a node with
+none of: `agent.converge: true` (review only), `agent.converge + agent.merge` (converge then
+merge), `agent.land: "none"` (PR intentionally left for a human — no enrollment), or a
+downstream converge-target `connector` (`converge`/`converge-merge`/`merge-main`) consuming
+it. `land` is mutually exclusive with `converge`/`merge` (`land-policy-conflict`). The
+gate is deliberately NOT part of `validateDeliveryGraph`, so the dispatch, progress and
+runner compiles of an already-staged or running graph are unaffected. There is no silent
+default: a graph without a policy fails loudly at authoring time.
 
 ## 13.3 Delivery-graph node escalation — Continue / Retry / reset (PR #863)
 
@@ -1499,7 +1544,7 @@ form or `POST /actions/start/triage` (`GET /triage` reads status). One row per i
   the author's first post-request comment as `triage-author-reply` (re-reads the issue and
   re-assesses); `replyTimeout` (`NANO_TRIAGE_REPLY_TIMEOUT`, default `P7D`, per-run override on the
   API) ends the run `stale`.
-- **Video**: `senior:triage-video` (agents-vm — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
+- **Video**: `senior:triage-video` (the video worker host — Playwright, Kokoro TTS, ffmpeg) publishes a narrated
   MP4 on the repo's `triage-videos` prerelease → `triage-review` user task: approve →
   `pr.triage-post` comments the video on the issue; reject → back to the video agent with the
   reviewer's feedback.
