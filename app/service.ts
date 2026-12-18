@@ -7439,11 +7439,15 @@ export async function pollTasklessPlanTermination(
         const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
         const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
         if (state === "COMPLETED") {
-          await plans(data).update(plan.plan_key, {
-            status: "done",
-            outcome: plan.outcome ?? "planner emitted no tasks",
-            updated_at: now(),
-          });
+          // Guarded CAS, never a blind update: the engine read is async, so an operator decision (e.g.
+          // the lock-drain abandon, `foldAbandonedPlan`) or a resubmitted incarnation can land between
+          // the scan and this write. Fold only the EXACT incarnation observed, still taskless and live.
+          await data
+            .open()
+            .exec(
+              `UPDATE "plans" SET "status" = ?, "outcome" = COALESCE("outcome", ?), "updated_at" = ? WHERE "plan_key" = ? AND "process_key" = ? AND "task_count" = 0 AND "status" IN (${EPIC_LIVE_STATUSES.map(() => "?").join(", ")})`,
+              ["done", "planner emitted no tasks", now(), plan.plan_key, processKey, ...EPIC_LIVE_STATUSES],
+            );
         }
       } catch (err) {
         console.error(`[poller] taskless plan termination ${plan.plan_key}: ${err}`);
