@@ -11,9 +11,18 @@
 //   • `deriveLineage` — a PURE function: origin (feature run / epic plan / self-rooted PR) + its PR
 //     rows → a `LineageThread` (stage, human label, active flag, member PRs). No I/O, fully tested.
 //   • `getLineage` / `pollLineage` — the gateway glue: read the live rows for a root (or every root)
-//     and project them. `pollLineage` denormalises the result onto the `lineage_threads` read table
-//     the schema-driven pages consume (Urban's datasource cannot read a SQL VIEW), mirroring the
-//     `pollDelivery` / `pollFeatureDelivery` convention.
+//     and project them. `pollLineage` writes ONLY the genuinely procedural frontier columns onto the
+//     `lineage_threads` base table; the Lineage page binds the `lineage_thread_view` VIEW (064/079),
+//     which derives the view-expressible identity columns from the origin joins.
+//
+// Audit conclusion (issue #412): Urban datasources CAN read SQL VIEWs (nano-ide#424), so every
+// view-expressible lineage column (`kind`, `issue_url`, an epic/feature `title`) is derived in SQL
+// and was dropped from the base table (072). The remaining poller-written columns — `stage`,
+// `stage_label`, `process_key`, `active`, `pr_keys`, `pr_count`, and a self-rooted PR's `title` —
+// are NOT a VIEW-readability workaround: they need the procedural `deriveLineage` frontier logic
+// (representative-PR selection, origin-kind branching, `deriveDelivery` fan-out rollup, label
+// formatting, cross-root membership dedupe), which has no faithful plain-VIEW expression. Keep the
+// derivation in this one tested function rather than duplicating it in SQL.
 //
 // Human-opened / webhook PRs with no originating request are their OWN root: `submitPr` self-roots
 // them by persisting `root_request_key = pr_key`. The projection self-roots the thread on the
