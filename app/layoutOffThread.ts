@@ -142,8 +142,30 @@ type LayoutWorkerMessage = { ok: true; laidOut: string } | { ok: false; error: s
  * hang protection is unchanged — the next layout gets a fresh worker. */
 const idleLayoutWorkers: Worker[] = [];
 
+let pooledWorkerFactory: () => Worker = () => new Worker(new URL("./layoutWorker.ts", import.meta.url));
+
+/** Test seam: replace (or, with no argument, restore) the factory that builds POOLED workers, so a
+ * test can supply a controllable fixture (e.g. one that withholds its reply). */
+export function setPooledLayoutWorkerFactory(factory?: () => Worker): void {
+  pooledWorkerFactory = factory ?? (() => new Worker(new URL("./layoutWorker.ts", import.meta.url)));
+}
+
+/** Spawn a pooled worker with LIFETIME `error`/`exit` handlers (issue #1469 review). The per-request
+ * handlers are detached once a layout settles, so without these an error raised while the worker sits
+ * idle would be an unhandled Worker `error` (crashing the app) and an idle exit would leave a dead
+ * worker available for checkout. Both evict the worker from the idle pool. */
 function spawnPooledLayoutWorker(): Worker {
-  return new Worker(new URL("./layoutWorker.ts", import.meta.url));
+  const worker = pooledWorkerFactory();
+  const evict = (): void => {
+    const i = idleLayoutWorkers.indexOf(worker);
+    if (i !== -1) idleLayoutWorkers.splice(i, 1);
+  };
+  worker.on("error", () => {
+    evict();
+    void worker.terminate();
+  });
+  worker.on("exit", evict);
+  return worker;
 }
 
 /** Terminate every idle pooled layout worker (tests / clean shutdown). In-flight layouts are
