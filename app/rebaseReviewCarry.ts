@@ -13,8 +13,9 @@
 //     names the conflict-resolution files and range-diff so the reviewer and human can focus there.
 //   • none — anything else (no prior clean review, a new PR commit, an unreadable compare): the normal
 //     head-current review requirement applies (fail closed).
-import { parseReviewOpenFindings, type ReviewThread, reconcileReviewOpenFindings } from "./github.ts";
+import { classifyMergeability, type PrState, parseReviewOpenFindings, type ReviewThread, reconcileReviewOpenFindings } from "./github.ts";
 import { type AssessmentCarryReader, headDiffCarry } from "./humanAssessment.ts";
+import type { MergeProtocol } from "./mergeProtocol.ts";
 
 /** `merges` audit outcome recording that a clean rebase kept the review verdict (PR timeline). */
 export const REBASE_REVIEW_CARRIED_OUTCOME = "review-carried";
@@ -38,12 +39,12 @@ export async function rebaseReviewDecision(args: {
 }): Promise<RebaseReviewDecision> {
   const from = (args.reviewedHead ?? "").trim();
   const head = args.head.trim();
-  if (from === "" || head === "" || from === head || !args.reader) return { kind: "none" };
+  // An unclean prior verdict can only ever yield `none`: decide it before any GitHub diff read, so a
+  // waiting poller pass over a stale review with open findings spends no API quota (PR #1502 review).
+  if (!args.reviewClean || from === "" || head === "" || from === head || !args.reader) return { kind: "none" };
   const d = await headDiffCarry(from, head, args.reader);
-  if (d.kind === "carried") return args.reviewClean ? { kind: "carried", from, head } : { kind: "none" };
-  // A prior verdict with open findings is never described as "converged" for the untouched files:
-  // it takes the plain head-current review requirement (fail closed, PR #1502 review).
-  if (d.kind === "changed") return args.reviewClean ? { kind: "scoped", from, head, files: d.files } : { kind: "none" };
+  if (d.kind === "carried") return { kind: "carried", from, head };
+  if (d.kind === "changed") return { kind: "scoped", from, head, files: d.files };
   return { kind: "none" };
 }
 
@@ -60,23 +61,14 @@ export async function reviewVerdictClean(
   return threads !== null && reconcileReviewOpenFindings(body, threads).length === 0;
 }
 
-/** Whether the live PR state proves required CI green on EXACTLY `head` (PR #1502 review): the
- * `merge-ready` publish carries no SHA, so a carry must re-pin readiness to the head it carries onto.
- * GitHub's `CLEAN` merge state means every required check passed on that head; anything else (a
- * different head, pending/failing checks, an unreadable state) fails closed. */
-export function headCiGreen(
-  st: { headRefOid: string | null; mergeStateStatus: string; failingChecks: number; pendingCheckNames: readonly string[] } | null | undefined,
-  head: string,
-): boolean {
-  return (
-    st != null &&
-    (st.headRefOid ?? "").trim() === head.trim() &&
-    head.trim() !== "" &&
-    st.mergeStateStatus.toUpperCase() === "CLEAN" &&
-    // `-1` = the REST transport can't enumerate checks; GitHub's CLEAN alone then vouches for them.
-    st.failingChecks <= 0 &&
-    st.pendingCheckNames.length === 0
-  );
+/** Whether the live PR state proves the carried head merge-ready on EXACTLY `head` (PR #1502 review):
+ * the `merge-ready` publish carries no SHA, so a carry must re-pin readiness to the head it carries
+ * onto. Readiness is the ONE canonical protocol-aware {@link classifyMergeability} verdict (declared
+ * `requiredChecks` must be present and green; Mergify's pre-enqueue `BLOCKED` is ready), pinned to the
+ * exact head. A different head, a missing protocol, or an unreadable state fails closed. */
+export function headCiGreen(st: PrState | null | undefined, head: string, protocol: MergeProtocol | null | undefined): boolean {
+  const h = head.trim();
+  return st != null && protocol != null && h !== "" && (st.headRefOid ?? "").trim() === h && classifyMergeability(st, protocol) === "ready";
 }
 
 /** Pure: the PR timeline comment for a carried review. */

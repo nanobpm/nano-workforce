@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
+import type { PrState } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "./mergeProtocol.ts";
 import { headCiGreen, rebaseCarriedComment, rebaseReviewDecision, rebaseScopedComment, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 const A = "aaaaaaa111111111111111111111111111111111";
@@ -57,13 +59,58 @@ test("#1502 review: reviewVerdictClean reconciles live threads and fails closed 
   assertEquals(await reviewVerdictClean(body, async () => { throw new Error("x"); }), false);
 });
 
-test("#1502 review: headCiGreen pins CI-green to the exact head", () => {
-  const st = { headRefOid: B, mergeStateStatus: "CLEAN", failingChecks: 0, pendingCheckNames: [] as string[] };
-  assertEquals(headCiGreen(st, B), true);
-  assertEquals(headCiGreen({ ...st, failingChecks: -1 }, B), true);
-  assertEquals(headCiGreen(st, A), false);
-  assertEquals(headCiGreen({ ...st, mergeStateStatus: "BLOCKED" }, B), false);
-  assertEquals(headCiGreen({ ...st, failingChecks: 1 }, B), false);
-  assertEquals(headCiGreen({ ...st, pendingCheckNames: ["ci"] }, B), false);
-  assertEquals(headCiGreen(null, B), false);
+function st(over: Partial<PrState> = {}): PrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: "CLEAN",
+    failingChecks: 0,
+    failingCheckNames: [],
+    presentCheckNames: ["ci"],
+    pendingCheckNames: [],
+    checkGateConclusions: { ci: ["SUCCESS"] },
+    totalChecks: 1,
+    isDraft: false,
+    headRefOid: B,
+    mergeQueueEntry: null,
+    unresolvedThreads: -1,
+    ...over,
+  };
+}
+const requireCi: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "ci", acceptedConclusions: ["SUCCESS"] }] };
+
+test("#1502 review: headCiGreen pins merge readiness to the exact head", () => {
+  assertEquals(headCiGreen(st(), B, DEFAULT_MERGE_PROTOCOL), true);
+  assertEquals(headCiGreen(st(), A, DEFAULT_MERGE_PROTOCOL), false);
+  assertEquals(headCiGreen(st({ mergeStateStatus: "BLOCKED" }), B, DEFAULT_MERGE_PROTOCOL), false);
+  assertEquals(headCiGreen(st({ failingChecks: 1, mergeStateStatus: "BLOCKED" }), B, DEFAULT_MERGE_PROTOCOL), false);
+  assertEquals(headCiGreen(st({ mergeStateStatus: "UNKNOWN" }), B, DEFAULT_MERGE_PROTOCOL), false);
+  assertEquals(headCiGreen(null, B, DEFAULT_MERGE_PROTOCOL), false);
+  // an unreadable protocol fails closed
+  assertEquals(headCiGreen(st(), B, null), false);
+});
+
+test("#1502 review: a CLEAN head missing a DECLARED required check is not carried", () => {
+  const noRuns = st({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 });
+  assertEquals(headCiGreen(noRuns, B, requireCi), false);
+  assertEquals(headCiGreen(st(), B, requireCi), true);
+});
+
+test("#1502 review: Mergify pre-enqueue BLOCKED is ready for a carry on a mergify-queue repo", () => {
+  const preEnqueue = st({
+    mergeStateStatus: "BLOCKED",
+    unresolvedThreads: 0,
+    presentCheckNames: ["ci", "Mergify Merge Queue"],
+    checkGateConclusions: { ci: ["SUCCESS"], "Mergify Merge Queue": ["NEUTRAL"] },
+    totalChecks: 2,
+  });
+  assertEquals(headCiGreen(preEnqueue, B, { ...DEFAULT_MERGE_PROTOCOL, land: { method: "mergify-queue" } }), true);
+  assertEquals(headCiGreen(preEnqueue, B, DEFAULT_MERGE_PROTOCOL), false);
+});
+
+test("#1502 review: an unclean verdict reads no diff", async () => {
+  let reads = 0;
+  const r = { prSideDiff: async () => { reads++; return same; }, mergeOnly: async () => { reads++; return null; } };
+  assertEquals(await rebaseReviewDecision({ reviewedHead: A, head: B, reviewClean: false, reader: r }), { kind: "none" });
+  assertEquals(reads, 0);
 });

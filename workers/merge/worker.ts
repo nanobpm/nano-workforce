@@ -362,8 +362,16 @@ export function makeHandler(deps: {
     // A carry skips the review, so it must PIN required-CI-green to the exact head it carries onto:
     // `merge-ready` carries no SHA, and a rebase pushed after that poll is not CI-verified (PR #1502
     // review). A fresh state read for this head that isn't CLEAN falls back to the review path.
-    const carryCiGreen =
-      decision.kind === "carried" && headCiGreen(await fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null), headTrimmed);
+    // Readiness is judged under the repo's merge protocol (declared requiredChecks, Mergify pre-enqueue);
+    // an unreadable protocol fails closed to the review path.
+    let carryCiGreen = false;
+    if (decision.kind === "carried") {
+      const [carryState, carryProtocol] = await Promise.all([
+        fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null),
+        boundedRead((signal) => loadProtocol(repo, token, signal), lockIoMs),
+      ]);
+      carryCiGreen = headCiGreen(carryState, headTrimmed, carryProtocol);
+    }
     if (decision.kind === "scoped" || (decision.kind === "carried" && carryCiGreen)) {
       carried = decision.kind === "carried";
       const outcome = carried ? REBASE_REVIEW_CARRIED_OUTCOME : REBASE_REVIEW_SCOPED_OUTCOME;
