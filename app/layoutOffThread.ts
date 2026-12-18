@@ -142,6 +142,11 @@ type LayoutWorkerMessage = { ok: true; laidOut: string } | { ok: false; error: s
  * hang protection is unchanged — the next layout gets a fresh worker. */
 const idleLayoutWorkers: Worker[] = [];
 
+/** Pooled workers that have errored or exited (issue #1469 review). Node can deliver
+ * `message → exit` before the caller's `finally` runs, so the lifetime `exit` handler finds nothing
+ * idle to evict; recording the death here lets the re-pool step refuse a dead worker. */
+const deadLayoutWorkers = new WeakSet<Worker>();
+
 let pooledWorkerFactory: () => Worker = () => new Worker(new URL("./layoutWorker.ts", import.meta.url));
 
 /** Test seam: replace (or, with no argument, restore) the factory that builds POOLED workers, so a
@@ -161,10 +166,14 @@ function spawnPooledLayoutWorker(): Worker {
     if (i !== -1) idleLayoutWorkers.splice(i, 1);
   };
   worker.on("error", () => {
+    deadLayoutWorkers.add(worker);
     evict();
     void worker.terminate();
   });
-  worker.on("exit", evict);
+  worker.on("exit", () => {
+    deadLayoutWorkers.add(worker);
+    evict();
+  });
   return worker;
 }
 
@@ -270,7 +279,7 @@ export async function layoutBpmnOffThread(
     } finally {
       if (timer) clearTimeout(timer);
       detach();
-      if (pooled && reusable) {
+      if (pooled && reusable && !deadLayoutWorkers.has(worker)) {
         worker.unref(); // an idle pooled worker must never keep the process alive
         idleLayoutWorkers.push(worker);
       } else {

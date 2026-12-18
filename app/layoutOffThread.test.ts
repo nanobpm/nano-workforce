@@ -348,3 +348,26 @@ for (const [name, after] of [
     }
   });
 }
+
+test("#1469 a pooled worker whose exit is delivered before its reply settles is never re-pooled", async () => {
+  await shutdownLayoutPool();
+  // Force the `exit → message → finally` interleaving deterministically: the fixture emits `exit`
+  // (the lifetime handler finds nothing idle to evict) and THEN its reply, so the caller's `finally`
+  // would re-pool a dead worker unless the death is tracked.
+  class ReplyThenExitWorker extends Worker {
+    override postMessage(): void {
+      this.emit("exit", 0);
+      this.emit("message", { ok: true, laidOut: "x" });
+    }
+  }
+  setPooledLayoutWorkerFactory(
+    () => new ReplyThenExitWorker("require('node:worker_threads').parentPort.on('message', () => {});", { eval: true }),
+  );
+  try {
+    assert((await layoutBpmnOffThread(TINY_BPMN, 60_000)) === "x", "fixture replied");
+    assert(idleLayoutWorkerCount() === 0, "an exited worker must not be returned to the pool");
+  } finally {
+    setPooledLayoutWorkerFactory();
+    await shutdownLayoutPool();
+  }
+});
