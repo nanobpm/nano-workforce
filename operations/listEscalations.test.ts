@@ -365,3 +365,82 @@ test("engineOpenEscalationKeys: a hung engine is bounded by the deadline → nul
     };
   }
 });
+
+// ── Issue #1479: the list must not drift BEHIND the engine ───────────────────────────────────────
+function resetEngine() {
+  engineFetch = async () => {
+    throw new Error("engine unreachable (test default)");
+  };
+}
+function engineReportingTasks(open: { userTaskKey: string; elementId: string; processInstanceKey: string }[]): typeof fetch {
+  return async () => new Response(JSON.stringify({ items: open.map((t) => ({ ...t, state: "CREATED" })) }), { status: 200 });
+}
+
+test("listEscalations: an engine task created while ingestion failed appears after the reconcile (issue #1479)", async () => {
+  // The read model knows ONE escalation; the engine holds two more the poller never ingested.
+  const { app, stores } = memApp([utRow({ user_task_key: "ut-known", process_key: "pi-1" })], []);
+  engineFetch = engineReportingTasks([
+    { userTaskKey: "ut-known", elementId: "wait-answer", processInstanceKey: "pi-1" },
+    { userTaskKey: "ut-missed-1", elementId: "wait-merge-answer", processInstanceKey: "pi-2" },
+    { userTaskKey: "ut-missed-2", elementId: "feature-blocked", processInstanceKey: "pi-3" },
+  ]);
+  try {
+    const res = await callList(app);
+    assertEquals(res.status, 200);
+    assertEquals(
+      res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(),
+      ["ut-known", "ut-missed-1", "ut-missed-2"],
+    );
+    // Adopted into the ONE read model, not just echoed.
+    assertEquals(stores.user_tasks.map((r: { user_task_key: string }) => r.user_task_key).sort(), ["ut-known", "ut-missed-1", "ut-missed-2"]);
+  } finally {
+    resetEngine();
+  }
+});
+
+test("listEscalations: one task's failing enrichment never blocks ingesting the others (issue #1479)", async () => {
+  const { app } = memApp([], []);
+  // The PR-escalation audit read (wait-answer enrichment) throws; the task is still adopted bare.
+  const base = app.data;
+  const data = {
+    table: (n: string, pk: string) => {
+      const t = base.table(n, pk);
+      if (n !== "escalations") return t;
+      return {
+        ...t,
+        find: async () => {
+          throw new Error("read model unavailable");
+        },
+      };
+    },
+  };
+  // biome-ignore lint/suspicious/noExplicitAny: test harness cast, mirrors sibling op tests
+  const faulty = { ...app, data } as any as AppApi;
+  engineFetch = engineReportingTasks([
+    { userTaskKey: "ut-a", elementId: "wait-answer", processInstanceKey: "pi-a" },
+    { userTaskKey: "ut-b", elementId: "feature-blocked", processInstanceKey: "pi-b" },
+  ]);
+  try {
+    const res = await callList(faulty);
+    assertEquals(res.status, 200);
+    assertEquals(res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(), ["ut-a", "ut-b"]);
+  } finally {
+    resetEngine();
+  }
+});
+
+test("completeUserTask: an unprojected open task beyond the engine's first page is completed, not 404 (issue #1479)", async () => {
+  const { app, completed } = memApp([], []);
+  // The unscoped scan (the engine's first page) does NOT contain the task; an instance-scoped one does.
+  // biome-ignore lint/suspicious/noExplicitAny: test double
+  (app.engine as any).openUserTasks = async (filter?: { processInstanceKey?: string }) =>
+    filter?.processInstanceKey === "pi-far" ? [{ userTaskKey: "ut-far", elementId: "wait-answer", processInstanceKey: "pi-far" }] : [];
+  engineFetch = engineReportingTasks([{ userTaskKey: "ut-far", elementId: "wait-answer", processInstanceKey: "pi-far" }]);
+  try {
+    const res = await callComplete(app, { userTaskKey: "ut-far", variables: { answer: "go" } });
+    assertEquals(res.status, 200);
+    assertEquals(completed.map((c) => c.userTaskKey), ["ut-far"]);
+  } finally {
+    resetEngine();
+  }
+});

@@ -21,8 +21,9 @@
 // open (unchanged default), mirroring `listActivePrs`.
 import { escalationExpectedFields } from "../app/agentCompletion.ts";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
+import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { applyEscalationFilter, parseEscalationFilter } from "../app/listFilters.ts";
-import { engineOpenEscalationKeys } from "../app/service.ts";
+import { engineOpenEscalationKeys, reconcileEscalationInbox } from "../app/service.ts";
 import { toEscalationView, userTasks } from "../app/userTasks.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -37,8 +38,20 @@ export default defineOperation("listEscalations", async ({ req, query }, app) =>
   // Issue #1060: server-side filters (kind/repo/key), AND-combined; page.totalItems is the filtered count.
   const parsed = parseEscalationFilter({ ...query });
   if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
-  const persisted = await userTasks(app.data).all();
+  let persisted = await userTasks(app.data).all();
   const open = await engineOpenEscalationKeys();
+  // Issue #1479: the list must not silently drift BEHIND the engine either. When the engine reports an
+  // open escalation the read model lacks (its ingestion stalled — e.g. a poll pass wedged on GitHub
+  // timeouts), adopt it now through the ONE canonical reconcile (`reconcileEscalationInbox`, engine-only,
+  // single-flighted with the poller) and re-read, so every engine-open escalation is listed.
+  if (open && [...open].some((key) => !persisted.some((row) => row.user_task_key === key))) {
+    try {
+      await reconcileEscalationInbox(app.data, app.engine, { restAddress: resolveEngineAddress().restAddress });
+      persisted = await userTasks(app.data).all();
+    } catch (err) {
+      app.log.warn(`listEscalations: adopting engine-open escalations failed: ${err}`);
+    }
+  }
   const rows = open ? persisted.filter((row) => open.has(row.user_task_key)) : persisted;
   if (open) {
     for (const row of persisted) {

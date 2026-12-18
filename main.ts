@@ -32,7 +32,7 @@ import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, e
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce, pollReviews, sampleGithubUsage } from "./app/service.ts";
+import { MAX_ROUNDS, pollOnce, pollReviews, reconcileEscalationInbox, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
 import { trackWorkerTransports, watchWorkerTransport } from "./app/workerTransport.ts";
 
@@ -296,11 +296,28 @@ async function reviewLoop(): Promise<void> {
 }
 if (app.data && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
 
+// Issue #1479: the escalation inbox has its OWN engine-only reconcile loop, independent of the main
+// pass. The main pass runs the GitHub-consuming stages first, so a pass wedged on GitHub timeouts used
+// to stop ingesting new escalations entirely (the list drifted to 1 of 38 open engine tasks). This loop
+// reads only the engine (no GitHub token → no assessment-marker reads) and is single-flighted with the
+// main pass's own `pollUserTasks` call, so the two never run concurrently over the same rows.
+let escalationTimer: ReturnType<typeof setTimeout> | null = null;
+async function escalationReconcileLoop(): Promise<void> {
+  try {
+    if (app.data) await reconcileEscalationInbox(app.data, engine, { restAddress: engineAddress.restAddress });
+  } catch (err) {
+    console.error("escalation reconcile error:", err);
+  }
+  if (!shuttingDown) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
+}
+if (app.data) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
+
 async function drainAndExit(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (pollTimer) clearTimeout(pollTimer);
   if (reviewTimer) clearTimeout(reviewTimer);
+  if (escalationTimer) clearTimeout(escalationTimer);
   // Restore the original request listener set (drops the /console redirect wrapper).
   if (consoleRedirectTeardown) {
     try {
