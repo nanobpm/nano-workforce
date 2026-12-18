@@ -231,3 +231,33 @@ test("cap: counted evictions accumulate per PR across retries with new heads (#1
   const rows = [row(1, [mig], "transient", "b".repeat(40)), row(2, [mig], "transient", "c".repeat(40))];
   assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
 });
+
+test("an unconsumed manual dequeue is not masked by a LATER check-failure record (issue #1465 review)", () => {
+  const manual = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  assertEquals(pendingSkewRoute([manual, row(2, [mig], "transient")], HEAD)?.decision, "manual");
+  assertEquals(pendingSkewRoute([manual, row(2, [mig], "transient", "b".repeat(40))], HEAD)?.decision, "manual");
+  // A routing marker after the manual still consumes it.
+  assertEquals(pendingSkewRoute([manual, { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }, row(3, [mig], "transient")], HEAD), null);
+});
+
+test("recordMergeGroupEviction: a confirmed check-failure removal with no readable job is still recorded and capped (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "t-nojob",
+    readRows: async () => rows,
+    fetchFailures: async () => null,
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.decision, "transient");
+  // The same removal event re-classified never re-counts.
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.fresh, false);
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t2"))?.decision, "cap");
+  // Zero retry budget: the first unreadable check-failure removal already caps.
+  rows.length = 0;
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 1, "removal:t3"))?.decision, "cap");
+});

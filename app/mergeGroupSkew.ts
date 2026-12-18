@@ -202,18 +202,21 @@ export function evictionRecord(
 /** Pure: the newest skew/cap decision for `head` not yet consumed by a routing marker, or null. */
 export function pendingSkewRoute(rows: readonly AuditRow[], head: string | null): EvictionRecord | null {
   if (head === null || head === "") return null;
+  // A person's dequeue stays in force across head changes AND later check-failure records until a
+  // routing marker consumes it (issue #1465): a push, or a stale classifier appending a `transient`
+  // record after it, must never silently re-queue behind them. So scan the WHOLE unconsumed window
+  // for a manual decision first; only then does the newest check-failure record decide.
+  let newest: EvictionRecord | null = null;
   for (const r of byIdDesc(rows)) {
-    if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) return null;
+    if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
     if (rec === null || rec.decision === "innocent") continue;
-    // A person's dequeue stays in force across head changes until a routing marker consumes it
-    // (issue #1465): a push after the removal must never silently re-queue behind them.
     if (rec.decision === "manual") return rec;
-    if (rec.head !== head) return null; // head changed since: the skew no longer applies
-    return ROUTED_DECISIONS.has(rec.decision) ? rec : null;
+    newest ??= rec;
   }
-  return null;
+  if (newest === null || newest.head !== head) return null; // head changed since: the skew no longer applies
+  return ROUTED_DECISIONS.has(newest.decision) ? newest : null;
 }
 
 /** Pure: has the eviction of merge group `group` already been recorded (a retried classification of
@@ -334,8 +337,9 @@ export function recordMergeGroupEviction(
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,
   cap: number = EVICTION_CYCLE_CAP,
+  removalGroup: string | null = null,
 ): Promise<EvictionOutcome | null> {
-  return withEvictionLock(ports.lockKey, () => recordMergeGroupEvictionLocked(ports, st, since, cap));
+  return withEvictionLock(ports.lockKey, () => recordMergeGroupEvictionLocked(ports, st, since, cap, removalGroup));
 }
 
 /** A classified eviction. `fresh` is false when the same queue drop was already recorded (a retried
@@ -395,11 +399,21 @@ async function recordMergeGroupEvictionLocked(
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,
   cap: number,
+  removalGroup: string | null,
 ): Promise<EvictionOutcome | null> {
   const head = st.headRefOid;
   if (head === null || head === "") return null;
-  const got = await ports.fetchFailures(since);
-  if (got === null || got.failures.length === 0) return null;
+  const read = await ports.fetchFailures(since);
+  // A CONFIRMED check-failure removal (`removalGroup`, keyed by the timeline event) is recorded and
+  // counted toward the retry cap even when no failed job is readable — otherwise an unreadable run
+  // would re-queue without limit (issue #1465 review).
+  const got =
+    read !== null && read.failures.length > 0
+      ? read
+      : removalGroup !== null && removalGroup !== ""
+        ? { failures: [{ name: "merge group", excerpt: "" }], group: removalGroup }
+        : null;
+  if (got === null) return null;
   const rows = await ports.readRows();
   // Idempotent per enqueue: a retried pass over the same queue drop re-reports, never re-counts.
   const seen = evictionAlreadyRecorded(rows, got.group);

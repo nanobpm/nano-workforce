@@ -162,3 +162,9 @@ test("applyEvictionEffects: one shared effect set — a fresh re-queue comments 
   assertEquals(posted.length, 1);
   assertEquals((await applyEvictionEffects("o/r", 1, "", { mergeStateStatus: "DIRTY" }, null, post)).dequeuedAs, "conflict");
 });
+
+test("applyEvictionEffects: a known removal reason with no recorded eviction keeps its reason (issue #1465 review)", async () => {
+  const { applyEvictionEffects } = await import("./service.ts");
+  const post = async () => undefined;
+  assertEquals((await applyEvictionEffects("o/r", 1, "", {}, { decision: null, removal: "base_changed" }, post)).dequeuedAs, "base_changed");
+});

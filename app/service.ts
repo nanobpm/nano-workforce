@@ -5122,7 +5122,7 @@ export async function classifyMergeGroupEviction(
   st: PrState,
   token: string,
   readRemovals: (repo: string, number: number | string, token: string) => Promise<QueueRemovalEvent[] | null> = fetchMergeQueueRemovals,
-): Promise<(EvictionOutcome & { removal: QueueRemovalKind | null }) | null> {
+): Promise<ClassifiedEviction | null> {
   const { repo, number, pr_key: prKey } = pr;
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });
@@ -5147,7 +5147,7 @@ export async function classifyMergeGroupEviction(
   }
   // A conflicting head was removed for the conflict: only the removal reason matters (a person's
   // dequeue is caught above) — there is no merge-group failure to read, and the rebase arm handles it.
-  if (st.mergeStateStatus === "DIRTY") return null;
+  if (st.mergeStateStatus === "DIRTY") return kind === null ? null : { decision: null, removal: kind };
   const outcome = await recordMergeGroupEviction(
     {
       lockKey: prKey,
@@ -5175,9 +5175,16 @@ export async function classifyMergeGroupEviction(
     // The retry budget is the merge loop's ONE `mergeRetryMax` (issue #1465): that many re-queues,
     // then the next counted eviction routes to a fix round / escalation instead.
     MAX_MERGE_RETRIES + 1,
+    removal !== null && kind === "failed_checks" ? `removal:${removal.createdAt}` : null,
   );
-  return outcome === null ? null : { ...outcome, removal: kind };
+  // No classified failure: still carry the known removal reason so the status stays truthful.
+  if (outcome === null) return kind === null ? null : { decision: null, removal: kind };
+  return { ...outcome, removal: kind };
 }
+
+/** A classified queue departure: a recorded eviction, or just the removal reason when nothing was
+ *  recorded (e.g. `base_changed`, or a conflict). */
+export type ClassifiedEviction = (EvictionOutcome & { removal: QueueRemovalKind | null }) | { decision: null; removal: QueueRemovalKind };
 
 /** The ONE set of side effects of a classified queue departure, shared by the poller and the
  *  landed probe (issue #1465): the truthful `dequeued:<reason>` status, a log reason, and — on a FRESH
@@ -5187,11 +5194,12 @@ export async function applyEvictionEffects(
   number: number | string,
   token: string,
   st: { mergeStateStatus?: string | null },
-  skew: (EvictionOutcome & { removal: QueueRemovalKind | null }) | null,
+  skew: ClassifiedEviction | null,
   post: (repo: string, number: number | string, token: string, body: string) => Promise<unknown> = enqueueViaComment,
 ): Promise<{ reason: string; dequeuedAs: string }> {
   const dirty = st.mergeStateStatus === "DIRTY";
   if (skew === null) return { reason: dirty ? "conflict" : "dropped from queue", dequeuedAs: dirty ? "conflict" : "dropped" };
+  if (skew.decision === null) return { reason: `removed from queue (${skew.removal})`, dequeuedAs: skew.removal };
   const dequeuedAs = skew.removal ?? (skew.decision === "manual" ? "manual" : "failed_checks");
   const reason = skew.decision === "manual" ? `removed by a person (${skew.record.excerpt})` : `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
   if (skew.fresh && (skew.decision === "transient" || skew.decision === "innocent")) {
