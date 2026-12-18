@@ -97,7 +97,7 @@ async function hasComment(rest: Rest, repo: string, n: number, marker: string): 
   for (let page = 1; page <= COMMENT_PAGE_LIMIT; page++) {
     const list = await rest("GET", `repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
     // An unreadable page cannot prove absence: throw (the job retries) rather than post a duplicate.
-    if (!Array.isArray(list)) throw new Error(`comments on ${repo}#${n} are unreadable (no GitHub transport); cannot prove the settlement marker is absent`);
+    if (!Array.isArray(list)) throw new DeliveredIssueUnreadableError(`comments on ${repo}#${n}`);
     if (list.some((c) => str(rec(c)?.body).includes(marker))) return true;
     if (list.length < 100) return false;
   }
@@ -107,7 +107,7 @@ async function hasComment(rest: Rest, repo: string, n: number, marker: string): 
 async function postOnce(rest: Rest, repo: string, n: number, marker: string, body: string): Promise<void> {
   if (await hasComment(rest, repo, n, marker)) return;
   const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body });
-  if (posted === null || posted === undefined) throw new Error(`comment on ${repo}#${n} was not posted (no GitHub transport)`);
+  if (posted === null || posted === undefined) throw new DeliveredIssueUnreadableError(`posting a comment on ${repo}#${n}`);
 }
 
 /** The close-with-evidence comment body. */
@@ -127,7 +127,7 @@ export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, p
   const body = deliveredIssueCloseBody(prUrls, reason, by);
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
-  if (closed === null || closed === undefined) throw new Error(`closing ${repo}#${n} did not happen (no GitHub transport)`);
+  if (closed === null || closed === undefined) throw new DeliveredIssueUnreadableError(`closing ${repo}#${n}`);
 }
 
 /** Record the operator's remaining-scope answer on the issue (idempotent per answer text). */

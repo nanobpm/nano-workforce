@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
-import { runDeliveredIssueSettle } from "./worker.ts";
+import { isRetryableSettleError, runDeliveredIssueSettle } from "./worker.ts";
 
 function fakeRest(): { rest: Rest; calls: string[] } {
   const calls: string[] = [];
@@ -63,4 +63,24 @@ test("settle: an operator answer is honoured even after the incarnation was supe
   const { rest, calls } = fakeRest();
   await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => false }, { ...base, issueOpenResolution: "close" });
   assert.ok(calls.some((c) => c.startsWith("PATCH")));
+});
+
+test("#1511 a lost GitHub transport during settlement (read, comment, close) is retryable, never parked on a human", async () => {
+  const { DeliveredIssueUnreadableError } = await import("../../app/deliveredIssue.ts");
+  const variants: Array<[string, Rest]> = [
+    ["comment read", async () => null],
+    ["comment post", async (method) => (method === "GET" ? [] : null)],
+    ["close", async (method) => (method === "GET" ? [] : method === "POST" ? { id: 1 } : null)],
+  ];
+  for (const [name, rest] of variants) {
+    const questions: string[] = [];
+    const err = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { repo: "o/r", issueNumber: 7, deliveredPrs: "https://github.com/o/r/pull/1", issueDeliveryComplete: true, issueDeliveryReason: "done" }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    assert.ok(err instanceof DeliveredIssueUnreadableError, `${name}: expected an unreadable error, got ${String(err)}`);
+    assert.equal(isRetryableSettleError(err), true, name);
+    assert.deepEqual(questions, [], name);
+  }
+  assert.equal(isRetryableSettleError(new Error("403 forbidden")), false);
 });

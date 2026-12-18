@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
@@ -48,6 +48,13 @@ export async function runDeliveredIssueSettle(
   }
 }
 
+/** Should the settle job retry (throw) rather than hand the operator a decision? An unreadable GitHub
+ *  response (no transport / malformed body) is always retryable: the installed settle row stops the
+ *  poller from ever restarting the settlement, so parking it on a human task would lose the auto-close. */
+export function isRetryableSettleError(err: unknown): boolean {
+  return err instanceof DeliveredIssueUnreadableError || classifyGithubError(err).transient;
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest("delivered-issue-settle.rest", process.env.GITHUB_TOKEN ?? "");
   // Keyed by THIS settle instance, so its human task reads its own question (never a successor's).
@@ -62,8 +69,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   } catch (err) {
     // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
     // the same decision, with the failure, instead of parking on an incident.
+    if (isRetryableSettleError(err)) throw err;
     const failure = classifyGithubError(err);
-    if (failure.transient) throw err;
     const base = issueOpenAfterDeliveryQuestion(`${job.variables.repo}#${job.variables.issueNumber}`, splitDeliveredPrs(job.variables.deliveredPrs));
     await recordQuestion(`${base} (The app could not settle it itself: ${failure.detail})`);
     out = { issueSettled: false };
