@@ -27,7 +27,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertThatDb, assertThatInstance, assertThatResponse, assertThatUserTask, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, assertThatUserTask, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { pollUserTasks } from "../app/service.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -81,7 +82,7 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV });
     // `senior:pr-review` is an externalTaskType (no app worker), so register a stateful stub:
     // round 1 escalates (needs_input + question); round 2 captures the resume `answer` and converges.
     await app.engine.registerWorker("senior:pr-review", (job) => {

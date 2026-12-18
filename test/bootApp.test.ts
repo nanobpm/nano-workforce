@@ -1,0 +1,113 @@
+// Guards for the cheap-boot test helper (issue #1468): the pre-migrated template must be exactly what
+// the runtime's own migration runner produces, seeding must never clobber an existing DB, and a boot
+// through the helper must leave a live, draining engine.
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test } from "node:test";
+import { bootTestApp } from "@nanobpm/urban-testkit";
+import { assert, assertEquals } from "#test-assert";
+import { bootPreMigrated, fileDbPath, isDrainDeferred, migratedTemplate, migrationSetHash, seedMigratedDb } from "./bootApp.ts";
+import { readMigrationSetFromDisk } from "./migrations.ts";
+
+const APP_ROOT = resolve(import.meta.dirname, "..");
+const dirs: string[] = [];
+after(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+function scratch(): string {
+  const d = mkdtempSync(join(tmpdir(), "nwf-bootapp-"));
+  dirs.push(d);
+  return d;
+}
+
+function schema(path: string): string[] {
+  const db = new DatabaseSync(path);
+  try {
+    const rows = db.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
+    return rows.map((r) => `${String(r.type)} ${String(r.name)} ${String(r.sql)}`);
+  } finally {
+    db.close();
+  }
+}
+
+function ledger(path: string): string[] {
+  const db = new DatabaseSync(path);
+  try {
+    return db
+      .prepare("SELECT name FROM _urban_migrations ORDER BY name")
+      .all()
+      .map((r) => String(r.name));
+  } finally {
+    db.close();
+  }
+}
+
+test("fileDbPath: only a file: URL with a real path is seeded", () => {
+  assertEquals(fileDbPath("file:/tmp/x/app.db"), "/tmp/x/app.db");
+  assertEquals(fileDbPath("file:/tmp/x/app.db?mode=rwc"), "/tmp/x/app.db");
+  assertEquals(fileDbPath("file:///tmp/x/app.db"), "/tmp/x/app.db");
+  assertEquals(fileDbPath("file::memory:"), undefined);
+  assertEquals(fileDbPath(":memory:"), undefined);
+  assertEquals(fileDbPath(undefined), undefined);
+});
+
+test("the template is keyed by the migration set and records every migration in the ledger", () => {
+  const path = migratedTemplate();
+  assert(path.includes(migrationSetHash()), "template file name carries the migration-set hash");
+  const expected = readMigrationSetFromDisk()
+    .map((f) => f.name)
+    .sort();
+  assertEquals(ledger(path), expected);
+});
+
+test("seedMigratedDb copies the template into a missing DB and never overwrites an existing one", () => {
+  const dir = scratch();
+  const fresh = join(dir, "nested", "app.db");
+  seedMigratedDb({ NANO_APP_DB_URL: `file:${fresh}` });
+  assert(existsSync(fresh), "missing DB was seeded");
+  assertEquals(schema(fresh), schema(migratedTemplate()));
+
+  const existing = join(dir, "existing.db");
+  writeFileSync(existing, "");
+  seedMigratedDb({ NANO_APP_DB_URL: `file:${existing}` });
+  assertEquals(schema(existing), [], "an existing DB is left untouched");
+});
+
+test("the template schema is identical to what the runtime's own migration runner builds", async () => {
+  const dir = scratch();
+  const path = join(dir, "runtime.db");
+  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${path}` } });
+  await app.stop();
+  // The runtime also provisions its own `_urban_*` sidecars on every boot; compare app schema only.
+  const appOnly = (rows: string[]) => rows.filter((r) => !/_urban_(?!migrations)/.test(r));
+  assertEquals(appOnly(schema(migratedTemplate())), appOnly(schema(path)));
+});
+
+test("a pre-migrated boot applies no migrations and leaves the engine draining", async () => {
+  const dir = scratch();
+  const path = join(dir, "app.db");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${path}` }, captureLogs: true });
+  try {
+    const provisioned = app.logs.find((l) => l.msg.includes("datasource: provisioned"));
+    assert(provisioned, "datasource provisioned log captured");
+    assertEquals(provisioned.fields?.migrationsApplied, []);
+    // The boot-scoped drain deferral must not leak past the boot.
+    assertEquals(isDrainDeferred(app.engine), false);
+  } finally {
+    await app.stop();
+  }
+});
+
+test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", () => {
+  const res = spawnSync("git", ["grep", "-l", "-E", "\\bbootTestApp\\b[^;]*from \"@nanobpm/urban-testkit\"", "--", "*.ts"], {
+    cwd: APP_ROOT,
+    encoding: "utf8",
+  });
+  const offenders = res.stdout
+    .split("\n")
+    .filter((f) => f !== "" && !f.startsWith("test/bootApp"));
+  assertEquals(offenders, [], "boot via `bootPreMigrated` from #test-boot so boots stay cheap");
+});

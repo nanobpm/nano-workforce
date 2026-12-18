@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { readCloserLook } from "./closerLook.ts";
 import { parseReviewHead } from "./reviewWait.ts";
 import {
@@ -33,7 +33,7 @@ const VERDICT = "### 🔵 Needs a closer look\n\nThe retry loop may double-write
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-closer-look-assessor-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     // The merge audit (`merges`) references the PR row, as in production.
     await app.db.table("pull_requests", "pr_key").insert({ pr_key: PR, repo: "o/r", number: 7, url: "https://github.com/o/r/pull/7", status: "waiting_merge", merge_requested: 1, created_at: "t", updated_at: "t" });

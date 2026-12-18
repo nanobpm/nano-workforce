@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { runDeliveryGraph } from "../app/deliveryRunner.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { pollUserTasks } from "../app/service.ts";
@@ -55,7 +56,7 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
   async function boot(): Promise<TestApp> {
     const dir = mkdtempSync(join(tmpdir(), "nwf-node-scope-e2e-"));
     dirs.push(dir);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
     apps.push(app);
     return app;
   }

@@ -21,7 +21,8 @@ import { dirname, join, resolve } from "node:path";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { after, before, describe, test } from "node:test";
-import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { trackingTargetFor } from "../app/instanceTracking.ts";
 
 // The app root is this repo's root (one level up from `e2e/`) — where nano.app.json + openapi.yaml
@@ -84,7 +85,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
     // Enable the S4 coverage gate: `app.coverage` is pre-declared with this app's "operations"
     // (from openapi.yaml) and "workers" (from nano.app.json) surfaces, and records each hit
     // automatically as the pilot drives operations / the engine runs jobs.
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV, coverage: true });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV, coverage: true });
     // This app declares an `api` binding, so the spec-driven driver must be present.
     assert.ok(app.api, "app.api driver should be defined (nano.app.json declares an `api` binding)");
     assert.ok(app.coverage, "app.coverage should be defined (booted with { coverage: true })");
