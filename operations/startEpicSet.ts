@@ -188,7 +188,7 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
       base_branch: a.baseBranch,
       // Carry the per-epic steward opt-in (issue #889) into staging so the lowering forwards it to
       // `startPlan` — without it a batch-admitted epic stayed opted out despite the caller's choice.
-      auto_resolve_escalations: a.autoResolveEscalations ? 1 : 0,
+      autoResolveEscalations: a.autoResolveEscalations === true,
     });
   }
   for (const edge of edges) {
