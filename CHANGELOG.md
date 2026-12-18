@@ -1,3 +1,9 @@
+## [0.282.1](https://github.com/nanobpm/nano-workforce/compare/v0.282.0...v0.282.1) (2026-12-18)
+
+### Performance Improvements
+
+* scope agent-job wait-state lookups and batch blockedOn probes ([#1517](https://github.com/nanobpm/nano-workforce/issues/1517)) ([04ba385](https://github.com/nanobpm/nano-workforce/commit/04ba385bf1de998ed219c3ab2bc421c10001a912)), closes [#1509](https://github.com/nanobpm/nano-workforce/issues/1509)
+
 ## [0.282.0](https://github.com/nanobpm/nano-workforce/compare/v0.281.0...v0.282.0) (2026-12-18)
 
 ### Features
