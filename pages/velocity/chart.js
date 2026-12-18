@@ -67,7 +67,13 @@ function fmtTick(v) {
 export function renderLineChartSvg(labels, lines, opts = {}) {
   const W = opts.width ?? DEFAULT_CHART_WIDTH;
   const H = opts.height ?? 320;
-  const pad = { l: 48, r: 16, t: 16, b: 32 };
+  // Legend entries are LEGEND_STEP apart and wrap onto extra rows when they would overflow the
+  // supplied width, so a narrow container never clips an entry; the top pad grows per row.
+  const LEGEND_STEP = 140;
+  const LEGEND_ROW = 14;
+  const perRow = Math.max(1, Math.floor((W - 48 - 16) / LEGEND_STEP));
+  const legendRows = lines.length > 1 ? Math.ceil(lines.length / perRow) : 1;
+  const pad = { l: 48, r: 16, t: 16 + (legendRows - 1) * LEGEND_ROW, b: 32 };
   const iw = W - pad.l - pad.r;
   const ih = H - pad.t - pad.b;
   const all = lines.flatMap((l) => l.values.filter((v) => typeof v === "number" && Number.isFinite(v)));
@@ -115,7 +121,7 @@ export function renderLineChartSvg(labels, lines, opts = {}) {
     });
   }
   const legend = lines.length > 1
-    ? lines.map((l, i) => `<text class="legend ${esc(l.cls ?? "")}" x="${pad.l + i * 140}" y="${pad.t - 4}">${esc(l.name)}</text>`).join("")
+    ? lines.map((l, i) => `<text class="legend ${esc(l.cls ?? "")}" x="${pad.l + (i % perRow) * LEGEND_STEP}" y="${12 + Math.floor(i / perRow) * LEGEND_ROW}">${esc(l.name)}</text>`).join("")
     : "";
   return `<svg class="${esc(opts.className ?? "velocity-chart")}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label ?? "chart")}">${parts.join("")}${legend}</svg>`;
 }

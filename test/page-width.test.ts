@@ -102,3 +102,13 @@ for (const [name, mount, body] of [
     }
   });
 }
+
+test("legend entries wrap to fit the chart width instead of being clipped", () => {
+  const lines = ["a", "b", "c", "d", "e"].map((name) => ({ name, values: [1, 2] }));
+  for (const width of [MIN_CHART_WIDTH, 400, DEFAULT_CHART_WIDTH]) {
+    const svg = renderLineChartSvg(["x", "y"], lines, { width });
+    const xs = [...svg.matchAll(/class="legend[^"]*" x="(\d+(?:\.\d+)?)"/g)].map((m) => Number(m[1]));
+    assertEquals(xs.length, lines.length, `width ${width}`);
+    for (const x of xs) assert(x + 140 <= width - 16 + 1e-9, `legend at x=${x} overflows width ${width}`);
+  }
+});
