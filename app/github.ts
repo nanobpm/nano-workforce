@@ -3430,9 +3430,23 @@ async function ensureFreshHeadRunUnfenced(
       // PR #1480 review: `--undo` succeeds on an ALREADY-draft PR, so a person's convert landing after the
       // caller's snapshot would be silently adopted and un-drafted. Re-read the draft state right before
       // converting (draft or unreadable → hands off), and after it require proof the convert was ours.
-      const view = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "isDraft"]));
-      if (view === null || typeof view !== "object" || Reflect.get(view, "isDraft") !== false) return "held";
-      await gh(["pr", "ready", n, "--repo", repo, "--undo"]);
+      // Closer-look fix: only `false` ("nothing changed") when the PR is PROVABLY unchanged. An unreadable
+      // pre-read → "held" (no fallback); a failed `--undo` may still have converted (timeout after GitHub
+      // applied it), so re-read and report `false` only on a confirmed still-non-draft PR.
+      const readIsDraft = async (): Promise<unknown> => {
+        try {
+          const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "isDraft"]));
+          return v !== null && typeof v === "object" ? Reflect.get(v, "isDraft") : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      if ((await readIsDraft()) !== false) return "held";
+      try {
+        await gh(["pr", "ready", n, "--repo", repo, "--undo"]);
+      } catch {
+        return (await readIsDraft()) === false ? false : "held";
+      }
       if (verifyConverted && !(await verifyConverted().catch(() => false))) return "held";
       // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
       // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore

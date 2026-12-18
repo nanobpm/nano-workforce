@@ -8,7 +8,11 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { ensureFreshHeadRun, fetchDraftTransitionCount, parseDraftTransitionCount } from "./github.ts";
 
-async function withFakeGh(isDraft: boolean, run: (log: () => string[]) => Promise<void>): Promise<void> {
+async function withFakeGh(
+  isDraft: boolean,
+  run: (log: () => string[]) => Promise<void>,
+  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean } = {},
+): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
   const logFile = join(dir, "calls.log");
   writeFileSync(logFile, "");
@@ -16,7 +20,9 @@ async function withFakeGh(isDraft: boolean, run: (log: () => string[]) => Promis
     "#!/bin/sh",
     'if [ "$1" = "--version" ]; then echo "gh version 2.60.0 (2026-01-01)"; exit 0; fi',
     `echo "$*" >> '${logFile}'`,
-    `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then echo '{"isDraft":${isDraft}}'; exit 0; fi`,
+    ...(fail.view ? ['if [ "$1" = "pr" ] && [ "$2" = "view" ]; then echo boom >&2; exit 1; fi'] : []),
+    `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then if grep -q -- '--undo' '${logFile}'; then echo '{"isDraft":${fail.draftAfterUndo ?? isDraft}}'; else echo '{"isDraft":${isDraft}}'; fi; exit 0; fi`,
+    ...(fail.undo ? ['case "$*" in *--undo*) echo boom >&2; exit 1 ;; esac'] : []),
     "exit 0",
   ].join("\n");
   writeFileSync(join(dir, "gh"), script);
@@ -111,3 +117,18 @@ test("fetchDraftTransitionCount requests and reads filteredCount through the pro
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
   }
 });
+
+for (const [name, fail, expected] of [
+  ["the isDraft pre-read fails", { view: true }, "held"],
+  ["`pr ready --undo` fails and the PR is now draft", { undo: true, draftAfterUndo: true }, "held"],
+  ["`pr ready --undo` fails and the PR is confirmed still non-draft", { undo: true, draftAfterUndo: false }, false],
+] as const) {
+  test(`ensureFreshHeadRun toggle: ${name} -> ${String(expected)}, never close/reopen/ready`, async () => {
+    await withFakeGh(false, async (log) => {
+      const res = await ensureFreshHeadRun("acme/widgets", 7, "toggle", async () => {}, async () => true);
+      assertEquals(res, expected);
+      const calls = log();
+      assertEquals(calls.filter((c) => / pr (close|reopen) /.test(` ${c} `) || /^pr ready 7 --repo acme\/widgets$/.test(c)), []);
+    }, fail);
+  });
+}

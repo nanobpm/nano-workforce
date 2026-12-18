@@ -270,6 +270,20 @@ test("maybeEnsureFreshHeadRun: a ready-only protocol does not fall back to reope
   assertEquals(row().fresh_head_run_head, null);
 });
 
+test("maybeEnsureFreshHeadRun: a ready-or-reopen toggle held after a gh failure never reopens and keeps the pending marker", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    // What ensureFreshHeadRun now returns when `pr ready --undo` errors and the draft state is unknown.
+    return act === "toggle" ? "held" : true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assert(row().fresh_head_run_head !== "h1", "a held toggle must not record the head as a success");
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
+});
+
 // PR #1480 review: a toggle that converted the PR to draft but could not mark it ready again
 // ("stranded") must NOT fall back to reopen (that would record success on a still-draft PR), and the
 // app-owned restore intent must be persisted so a LATER pass (or a restarted poller) marks it ready
@@ -430,7 +444,7 @@ test("maybeEnsureFreshHeadRun: a toggle that finds a person's draft (held) leave
   }, async () => false, COUNT);
   assertEquals(ret, false);
   assertEquals(actions, ["toggle"]);
-  assertEquals(row().fresh_head_run_head, null);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3)); // closer-look fix: intent kept, never success
 });
 
 test("maybeEnsureFreshHeadRun: the toggle's convert proof requires exactly one new transition", async () => {

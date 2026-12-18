@@ -4280,8 +4280,9 @@ export async function maybeEnsureFreshHeadRun(
   const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
   if (first === "held") {
     // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
-    // Drop the intent and never un-draft or reopen it; the hold-aware draft path owns it now.
-    await prs(data).update(prKey, { fresh_head_run_head: lastAction ?? null, updated_at: now() });
+    // Never un-draft or reopen it. Closer-look fix: "held" also covers an unreadable/ambiguous gh failure
+    // where the draft state is UNKNOWN (possibly the app's own convert), so KEEP the toggle-pending marker:
+    // its fail-closed restore (intent-only → hold-aware path) is the recovery intent; never record success.
     console.log(`[poller] ${verdict} -> fresh head run (toggle) left a draft alone: not provably the app's own convert -> ${prKey}`);
     return false;
   }
