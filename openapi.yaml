@@ -3428,7 +3428,7 @@ components:
             capabilityRef: { type: string, description: "capability: the upstream issue/PR handle the resolved version must carry." }
             package: { type: string, description: "capability: the package whose releases are scanned for provenance." }
             verifyCommand: { type: string, description: "capability: optional empirical verifier run once at the gate boundary." }
-            prState: { type: string, enum: [ready, merged, mergeable, checks-green], description: "pr: the declared PR state to wait for (default merged)." }
+            prState: { type: string, enum: [ready, merged, mergeable, checks-green, released], description: "pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release." }
             epicState: { type: string, enum: [merged, done], description: "epic: the declared plan-fanout aggregate state to wait for (default merged) — both mean 'fully merged' (issue #568)." }
             issueState: { type: string, enum: [closed, completed, closed-by-pr-merged], description: "issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997)." }
         poll:
@@ -8303,7 +8303,8 @@ paths:
                                       - merged
                                       - mergeable
                                       - checks-green
-                                    description: 'pr: the declared PR state to wait for (default merged).'
+                                      - released
+                                    description: 'pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release.'
                                   epicState:
                                     type: string
                                     enum:
@@ -9152,10 +9153,10 @@ paths:
                     - kind: pr
                       target: "an owner/repo#N PR (or a <node>.pr fact reference)"
                       matchFields: [prState]
-                      conditions: [ready, merged, mergeable, checks-green]
+                      conditions: [ready, merged, mergeable, checks-green, released]
                       observes: "the live GitHub state of one in-flight PR; only OBSERVES, level-triggered."
-                      ready: "the PR reaches match.prState (default merged)."
-                      binds: [mergedSha]
+                      ready: "the PR reaches match.prState (default merged); released = a published release contains its merge commit."
+                      binds: [mergedSha, releasedTag]
                     - kind: epic
                       target: "the epic's durable planKey (owner/repo#NN, the epic issue)"
                       matchFields: [epicState]
@@ -9683,7 +9684,8 @@ paths:
                                   - merged
                                   - mergeable
                                   - checks-green
-                                description: 'pr: the declared PR state to wait for (default merged).'
+                                  - released
+                                description: 'pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release.'
                               epicState:
                                 type: string
                                 enum:
@@ -9868,7 +9870,8 @@ paths:
                                   - merged
                                   - mergeable
                                   - checks-green
-                                description: 'pr: the declared PR state to wait for (default merged).'
+                                  - released
+                                description: 'pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release.'
                               epicState:
                                 type: string
                                 enum:

@@ -528,3 +528,20 @@ test("#1509 withDependencyStates wires the shared batcher, and withLineage keeps
   const own: ProbeExec = { ...base, readDependencyState: () => Promise.resolve("pending") };
   assertEquals(withDependencyStates(own, batcher), own, "an executor with its own read keeps it");
 });
+
+test("#1495 review: an unresolved/blank target on a non-skipped `pr` wait raises ProbeUnobservableError (never waits out the timeout)", async () => {
+  for (const target of [null, undefined, "  "]) {
+    const job = { variables: { probe: { kind: "pr", target, match: { prState: "released", package: "p" } }, gateKey: "g1", probeTimeout: "PT30M" } };
+    const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() { throw new Error("must never publish"); } } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await assertRejects(() => handler(job as any, app as any), ProbeUnobservableError);
+  }
+  // A SKIPPED producer is still satisfied, not raised.
+  const published: string[] = [];
+  const skippedJob = { variables: { probe: { kind: "pr", target: null, skipped: true }, gateKey: "g1", probeTimeout: "PT30M" } };
+  const app = { log: { info() {}, warn() {} }, engine: { async publishMessage(m: { name: string }) { published.push(m.name); } } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(skippedJob as any, app as any);
+  assertEquals(out.ready, true);
+  assertEquals(published, [READINESS_READY_MESSAGE]);
+});
