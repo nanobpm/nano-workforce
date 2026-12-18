@@ -17,6 +17,7 @@ import {
   readOverlapsByPr,
   recordOverlaps,
   refreshOverlapBodies,
+  OVERLAP_BODY_REFRESH_CAP,
   retryStaleOverlapBodies,
   staleOverlapBodies,
   renderOverlapSection,
@@ -25,8 +26,10 @@ import {
 
 // Minimal fake for the two surfaces prOverlap uses: `pr_overlaps` upserts via `open().exec` and
 // reads via `table("pr_overlaps").all()/find()`.
-function memData(): { data: DataLayer; rows: any[]; edges: any[]; pending: any[] } {
+function memData(): { data: DataLayer; rows: any[]; edges: any[]; pending: any[]; prs: any[] } {
   const rows: any[] = [];
+  // `pull_requests__tracking`: tracked PRs; B is in flight by default (queue pruning, #1496).
+  const prs: any[] = [{ pr_key: "o/r#2", derived_status: "converging" }];
   // `overlap_body_refresh`: the durable body-refresh queue seeded by migration 211 (#1496 review).
   const pending: any[] = [];
   // `pr_dependencies`: the projection only shows a row whose edge exists (#1134 review). Auto-derived
@@ -63,7 +66,8 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[]; pending: any[]
       },
     }),
     table: (name: string) => {
-      const src = name === "pr_dependencies" ? edges : name === "overlap_body_refresh" ? pending : rows;
+      const src =
+        name === "pr_dependencies" ? edges : name === "overlap_body_refresh" ? pending : name === "pull_requests__tracking" ? prs : rows;
       return {
         async all() {
           return src;
@@ -74,7 +78,7 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[]; pending: any[]
       };
     },
   };
-  return { data, rows, edges, pending };
+  return { data, rows, edges, pending, prs };
 }
 
 const auto = (pr_key: string, depends_on_key: string) => ({ pr_key, depends_on_key, source: "overlap" });
@@ -119,7 +123,7 @@ test("planOverlaps: two runs on the same files are serialised (the later waits o
     [A.prKey, ["src/client.ts", "package-lock.json"]],
     [B.prKey, ["src/client.ts", "src/other.ts"]],
   ]);
-  const out = planOverlaps(B, [A], files);
+  const out = planOverlaps(B, [A], files, new Set(), () => false, { serialize: true });
   assertEquals(out, [
     { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["src/client.ts"] },
     { prKey: A.prKey, other: B.prKey, relation: "leads", files: ["src/client.ts"] },
@@ -131,7 +135,7 @@ test("planOverlaps: only shared lockfiles is not an overlap", () => {
     [A.prKey, ["package-lock.json"]],
     [B.prKey, ["package-lock.json", "src/b.ts"]],
   ]);
-  assertEquals(planOverlaps(B, [A], files), []);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => false, { serialize: true }), []);
 });
 
 test("planOverlaps: never creates a dependency cycle with an existing edge", () => {
@@ -140,7 +144,7 @@ test("planOverlaps: never creates a dependency cycle with an existing edge", () 
     [B.prKey, ["src/x.ts"]],
   ]);
   // A already declared it depends on B, so B must lead even though A is closer to merging.
-  const out = planOverlaps(B, [A], files, new Set([`${A.prKey}->${B.prKey}`]));
+  const out = planOverlaps(B, [A], files, new Set([`${A.prKey}->${B.prKey}`]), () => false, { serialize: true });
   assertEquals(out[0], { prKey: A.prKey, other: B.prKey, relation: "waits-on", files: ["src/x.ts"] });
 });
 
@@ -229,11 +233,11 @@ test("planOverlaps: a transitive chain never closes into a dependency cycle", ()
   const c = { prKey: "o/r#3", status: "converging", createdAt: "3" };
   // A is closer to merging (would lead C), but A -> B -> C already exists, so C -> A would cycle.
   const files = new Map([[a.prKey, ["src/x.ts"]], [c.prKey, ["src/x.ts"]]]);
-  const out = planOverlaps(c, [a], files, new Set(["o/r#1->o/r#2", "o/r#2->o/r#3"]));
+  const out = planOverlaps(c, [a], files, new Set(["o/r#1->o/r#2", "o/r#2->o/r#3"]), () => false, { serialize: true });
   // A transitively waits on C, so C must lead (flip), never C -> A.
   assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: a.prKey, other: c.prKey, relation: "waits-on", files: ["src/x.ts"] });
   // Both orders cyclic → no edge.
-  assertEquals(planOverlaps(c, [a], files, new Set(["o/r#1->o/r#3", "o/r#3->o/r#1"])), []);
+  assertEquals(planOverlaps(c, [a], files, new Set(["o/r#1->o/r#3", "o/r#3->o/r#1"]), () => false, { serialize: true }), []);
 });
 
 test("isOverlapEdgeMoot: an explicit dependency that also overlaps is never waived (provenance)", async () => {
@@ -253,8 +257,8 @@ test("planOverlaps: a pair already ordered by a merge-exclusion lane gets no ove
     [A.prKey, ["src/client.ts"]],
     [B.prKey, ["src/client.ts"]],
   ]);
-  assertEquals(planOverlaps(B, [A], files, new Set(), () => true), []);
-  assertEquals(planOverlaps(B, [A], files, new Set(), () => false).length, 2);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => true, { serialize: true }), []);
+  assertEquals(planOverlaps(B, [A], files, new Set(), () => false, { serialize: true }).length, 2);
 });
 
 test("overlapEdgesClosingCycle: only overlap-sourced edges on a to ⇝ from path are returned", () => {
@@ -288,7 +292,7 @@ test("planOverlaps: a lane ordering joins the cycle check (A lane B, A -> C; C o
     [Bw.prKey, ["src/x.ts"]],
   ]);
   const existing = new Set([`${A.prKey}->${C.prKey}`, `${A.prKey}->${Bw.prKey}`, `${Bw.prKey}->${A.prKey}`]);
-  const out = planOverlaps(C, [Bw], files, existing);
+  const out = planOverlaps(C, [Bw], files, existing, () => false, { serialize: true });
   // C -> B would close C ⇝ B ⇝(lane) A ⇝ C, so the planner orders the pair the safe way round.
   assertEquals(out.filter((o) => o.relation === "waits-on").map((o) => `${o.prKey}->${o.other}`), [`${Bw.prKey}->${C.prKey}`]);
 });
@@ -327,7 +331,7 @@ test("planOverlaps: a two-run cycle is broken — B already waits on A, so A nev
   ]);
   // Both at the same stage: PR age decides (the older A leads) and the existing B -> A edge agrees.
   const a = { ...A, status: "converging" };
-  const out = planOverlaps(a, [B], files, new Set([`${B.prKey}->${A.prKey}`]));
+  const out = planOverlaps(a, [B], files, new Set([`${B.prKey}->${A.prKey}`]), () => false, { serialize: true });
   assertEquals(out.filter((o) => o.relation === "waits-on").map((o) => `${o.prKey}->${o.other}`), [`${B.prKey}->${A.prKey}`]);
   assert(!wouldCloseCycle([{ pr_key: B.prKey, depends_on_key: A.prKey }], B.prKey, A.prKey));
   assert(wouldCloseCycle([{ pr_key: B.prKey, depends_on_key: A.prKey }], A.prKey, B.prKey));
@@ -339,7 +343,7 @@ test("planOverlaps: same-stage runs are ordered by PR age (older leads), whichev
     [B.prKey, ["src/x.ts"]],
   ]);
   const a = { ...A, status: "converging" };
-  for (const out of [planOverlaps(a, [B], files), planOverlaps(B, [a], files)]) {
+  for (const out of [planOverlaps(a, [B], files, new Set(), () => false, { serialize: true }), planOverlaps(B, [a], files, new Set(), () => false, { serialize: true })]) {
     assertEquals(out.find((o) => o.relation === "waits-on"), { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["src/x.ts"] });
   }
 });
@@ -550,4 +554,52 @@ test("retryStaleOverlapBodies: drains the migration-211 refresh queue once a bod
   assertEquals(written.map(stripRev), ["hello"]);
   assertEquals(pending, []);
   assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), []);
+});
+
+test("planOverlaps: an omitted serialize option orders nothing (#1496 closer-look)", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts"]],
+    [B.prKey, ["src/x.ts"]],
+  ]);
+  const out = planOverlaps(B, [A], files);
+  assertEquals(out.length > 0, true);
+  assertEquals(out.every((o) => o.relation === "informational"), true);
+});
+
+test("retryStaleOverlapBodies: refreshes at most OVERLAP_BODY_REFRESH_CAP queued keys per call (#1496 closer-look)", async () => {
+  const { data, pending, prs } = memData();
+  for (let n = 100; n < 100 + OVERLAP_BODY_REFRESH_CAP + 5; n++) {
+    pending.push({ pr_key: `o/r#${n}` });
+    prs.push({ pr_key: `o/r#${n}`, derived_status: "converging" });
+  }
+  const good = { fetchBody: async () => "hello", updateBody: async () => undefined };
+  const first = await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 });
+  assertEquals(first.length, OVERLAP_BODY_REFRESH_CAP);
+  assertEquals(pending.length, 5);
+  assertEquals((await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 })).length, 5);
+  assertEquals(pending, []);
+});
+
+test("retryStaleOverlapBodies: a queued key whose body always fails is dropped, not retried forever (#1496 closer-look)", async () => {
+  const { data, pending } = memData();
+  pending.push({ pr_key: B.prKey });
+  let calls = 0;
+  const failing = { fetchBody: async () => { calls++; throw new Error("gone"); }, updateBody: async () => undefined };
+  assertEquals(await retryStaleOverlapBodies(data, "", failing, 50, { attempts: 2, baseDelayMs: 1 }), []);
+  assertEquals(calls, 2);
+  assertEquals(pending, []);
+  assertEquals(staleOverlapBodies().has(B.prKey), false);
+  await retryStaleOverlapBodies(data, "", failing, 50, { attempts: 2, baseDelayMs: 1 });
+  assertEquals(calls, 2);
+});
+
+test("retryStaleOverlapBodies: a queued PR that is terminal or untracked is dropped without a fetch (#1496 closer-look)", async () => {
+  const { data, pending, prs } = memData();
+  prs.push({ pr_key: "o/r#7", derived_status: "merged" });
+  pending.push({ pr_key: "o/r#7" }, { pr_key: "o/r#8" });
+  let calls = 0;
+  const io = { fetchBody: async () => { calls++; return "x"; }, updateBody: async () => undefined };
+  assertEquals(await retryStaleOverlapBodies(data, "", io, 50, { attempts: 1, baseDelayMs: 1 }), []);
+  assertEquals(calls, 0);
+  assertEquals(pending, []);
 });

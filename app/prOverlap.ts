@@ -20,6 +20,7 @@
 //     never wedge the follower.
 
 import type { DataLayer } from "@nanobpm/urban";
+import { TERMINAL_STATUSES } from "./deliveryStatuses.ts";
 import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -310,7 +311,7 @@ export function planOverlaps(
     // when its different files merge cleanly (#1293 review) — that is what the area is declared for.
     // Automatic ordering is opt-in per repo (issue #1496): when off, or when the pair shares fewer
     // files than the repo's threshold, the overlap is shown but adds no edge.
-    const ordered = opts.serialize !== false && files.length >= (opts.minSharedFiles ?? 1);
+    const ordered = opts.serialize === true && files.length >= (opts.minSharedFiles ?? 1);
     if (!ordered || (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey)))) {
       out.push({ prKey: self.prKey, other: o.prKey, relation: "informational", files });
       out.push({ prKey: o.prKey, other: self.prKey, relation: "informational", files });
@@ -1097,17 +1098,50 @@ export async function retryStaleOverlapBodies(
   } catch {
     pending = [];
   }
-  const keys = [...new Set([...staleBodies.keys(), ...pending])];
-  if (keys.length === 0) return [];
-  const refreshed = await refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
-  for (const k of refreshed.filter((r) => pending.includes(r))) {
+  // Prune queue rows whose PR is no longer an in-flight tracked PR (terminal or missing) so the
+  // queue can never wedge on a closed/deleted PR (#1496 closer-look). Unreadable state → no pruning.
+  if (pending.length > 0) {
+    let live: Set<string> | undefined;
     try {
-      await data.open().exec(`DELETE FROM "${OVERLAP_BODY_REFRESH_TABLE}" WHERE "pr_key" = ?`, [k]);
-    } catch (err) {
-      console.warn(`[overlap] ${k}: body refresh queue not cleared (${err})`);
+      live = new Set();
+      for (const p of await derivedTrackingTable<{ pr_key: string; status?: unknown; derived_status?: unknown }>(
+        data,
+        "pull_requests",
+        "pr_key",
+      ).all()) {
+        const status = typeof p.derived_status === "string" ? p.derived_status : p.status;
+        if (typeof status === "string" && !TERMINAL_STATUSES.includes(status)) live.add(p.pr_key);
+      }
+    } catch {
+      live = undefined;
+    }
+    if (live) {
+      for (const k of pending.filter((k) => !live.has(k))) await dropOverlapBodyRefresh(data, k);
+      pending = pending.filter((k) => live.has(k));
     }
   }
+  // Cap the work per pass (#1496 closer-look): a failing key can cost ~90s, so an uncapped backlog
+  // would stall every later poll stage. Stale in-memory keys first, then queue keys; the rest wait.
+  const keys = [...new Set([...staleBodies.keys(), ...pending])].slice(0, OVERLAP_BODY_REFRESH_CAP);
+  if (keys.length === 0) return [];
+  const refreshed = await refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
+  for (const k of keys.filter((r) => pending.includes(r))) {
+    // Refreshed → done; failed after its retries → dropped too, so it is never retried forever.
+    if (!refreshed.includes(k)) staleBodies.delete(k);
+    await dropOverlapBodyRefresh(data, k);
+  }
   return refreshed;
+}
+
+/** Max PR bodies {@link retryStaleOverlapBodies} refreshes per poll pass (#1496 closer-look). */
+export const OVERLAP_BODY_REFRESH_CAP = 10;
+
+async function dropOverlapBodyRefresh(data: DataLayer, k: string): Promise<void> {
+  try {
+    await data.open().exec(`DELETE FROM "${OVERLAP_BODY_REFRESH_TABLE}" WHERE "pr_key" = ?`, [k]);
+  } catch (err) {
+    console.warn(`[overlap] ${k}: body refresh queue not cleared (${err})`);
+  }
 }
 
 /** Durable queue of PR bodies to re-render (migration 211, #1496): drained by {@link retryStaleOverlapBodies}. */

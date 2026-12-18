@@ -88,9 +88,9 @@ test("real-collision check: no edge when the heads merge cleanly (informational)
     [A.prKey, ["src/x.ts"]],
     [B.prKey, ["src/x.ts"]],
   ]);
-  const clean = planOverlaps(B, [A], files, new Set(), () => false, { cleanPairs: new Set(["o/r#1|o/r#2"]) });
+  const clean = planOverlaps(B, [A], files, new Set(), () => false, { serialize: true, cleanPairs: new Set(["o/r#1|o/r#2"]) });
   assertEquals(clean.map((o) => o.relation), ["informational", "informational"]);
-  const conflict = planOverlaps(B, [A], files, new Set(), () => false, { cleanPairs: new Set() });
+  const conflict = planOverlaps(B, [A], files, new Set(), () => false, { serialize: true, cleanPairs: new Set() });
   assertEquals(conflict.map((o) => `${o.prKey}:${o.relation}`), ["o/r#2:waits-on", "o/r#1:leads"]);
 });
 
