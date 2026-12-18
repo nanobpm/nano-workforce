@@ -7375,6 +7375,10 @@ paths:
         command: [start, pr]
         aliases: [[converge]]
         positional: [pr]
+      x-idempotency-key:
+        field: [pr, url]
+        lookup: getRun
+        lookupParam: key
       summary: "Start a PR review/convergence loop: review, fix, re-review until it converges, optionally merge."
       description: >-
         Registers/refreshes the PR aggregate (idempotent on prKey) and starts its convergence loop.
@@ -7493,6 +7497,10 @@ paths:
       x-cli:
         command: [start, epic]
         positional: [issue]
+      x-idempotency-key:
+        field: [issue, url]
+        lookup: getRun
+        lookupParam: key
       summary: Register/refresh a plan aggregate (idempotent on planKey) and start the planning fan-out.
       requestBody:
         required: true
@@ -8464,6 +8472,10 @@ paths:
       x-cli:
         command: [graph, dispatch]
         audience: operator
+      x-idempotency-key:
+        field: idempotencyKey
+        lookup: getRun
+        lookupParam: key
       # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): the canonical operator-only door. Dispatch
       # approval IS a human clicking Dispatch in the cockpit (ADR 0005 Decision 7) — there is no
       # replayable token and no agent-facing dispatch handle, so it is never a projected MCP tool.
@@ -8517,6 +8529,10 @@ paths:
       x-cli:
         command: [graph, compile-and-dispatch]
         audience: operator
+      x-idempotency-key:
+        field: dispatch.idempotencyKey
+        lookup: getRun
+        lookupParam: key
       # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): OPERATOR-ONLY, exactly like
       # `dispatchDeliveryGraph` — it dispatches, so it is never a projected MCP tool and the agent
       # surface still ends at compile → stage (issue #1061).
@@ -9266,6 +9282,10 @@ paths:
       x-cli:
         command: [triage, start]
         positional: [issue]
+      x-idempotency-key:
+        field: issue
+        lookup: getTriage
+        lookupParam: issue
       summary: Start the issue-triage process for one GitHub issue (issue 1157).
       description: >-
         Starts `issue-triage`: a triage agent checks the issue for repro steps, expected vs actual
@@ -9376,6 +9396,10 @@ paths:
       x-cli:
         command: [start, feature]
         positional: [issue]
+      x-idempotency-key:
+        field: [issue, url]
+        lookup: getRun
+        lookupParam: key
       summary: Register/refresh a feature-run aggregate (idempotent on featureKey) and start the single-issue run.
       requestBody:
         required: true
