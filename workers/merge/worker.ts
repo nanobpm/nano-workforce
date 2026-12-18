@@ -71,6 +71,15 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+import {
+  REBASE_REVIEW_CARRIED_OUTCOME,
+  REBASE_REVIEW_METHOD,
+  REBASE_REVIEW_SCOPED_OUTCOME,
+  rebaseCarriedComment,
+  rebaseDecisionDetail,
+  rebaseReviewDecision,
+  rebaseScopedComment,
+} from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import {
   abandonClosedPr,
@@ -337,7 +346,31 @@ export function makeHandler(deps: {
   // rebase/fix push moved the head, or no review exists yet) is not a human decision — the only
   // remedy is "request a Copilot review and wait for it". Return `review-pending` so the model
   // requests the review itself and waits on a bounded timer, escalating only when it never arrives.
+  // CLEAN-REBASE CARRY (issue #1497): a head moved only by a rebase/merge from base that applied every
+  // hunk of the PR unchanged keeps the converged review verdict — no new review round. A rebase that
+  // resolved conflicts by hand still takes the review-pending path, scoped to the conflict resolution.
+  let carried = false;
   if (!unverifiable && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
+    const decision = await rebaseReviewDecision({
+      reviewedHead: backstopReview.commitId,
+      head: headTrimmed,
+      reviewClean: parseReviewOpenFindings(backstopReview.body).length === 0,
+      reader: carry.reader(repo, prNumber),
+    });
+    if (decision.kind !== "none") {
+      carried = decision.kind === "carried";
+      const outcome = carried ? REBASE_REVIEW_CARRIED_OUTCOME : REBASE_REVIEW_SCOPED_OUTCOME;
+      const detail = rebaseDecisionDetail(decision);
+      // Record the path once per head in the PR timeline (the merge audit + one PR comment); a re-poll
+      // of the same head re-derives the same decision without re-posting.
+      const prior = await app.data.table("merges", "id").find({ pr_key: prKey }).catch(() => null);
+      if (prior !== null && !prior.some((r) => r.outcome === outcome && r.detail === detail)) {
+        await app.data.table("merges", "id").insert({ pr_key: prKey, outcome, method: REBASE_REVIEW_METHOD, detail, at: now });
+        await carry.post(repo, prNumber, decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision));
+      }
+    }
+  }
+  if (!unverifiable && !carried && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
     await recordUnlessRepeat(app.data, {
       pr_key: prKey,
       outcome: "review-pending",

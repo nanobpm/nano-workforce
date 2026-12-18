@@ -1848,3 +1848,95 @@ test("pr.merge #1430: a hung live draft re-check before landing is cancelled and
     },
   );
 });
+
+// ── Clean-rebase review carry (issue #1497) ──────────────────────────────────
+// A rebase that applied every hunk unchanged keeps the converged review verdict (no new review
+// round); a rebase that hand-resolved conflicts runs a review round scoped to the changed files.
+const OLD_HEAD = "aaaaaaa111111111111111111111111111111111";
+const NEW_HEAD = "bbbbbbb222222222222222222222222222222222";
+
+function carryReader(newDiff: Map<string, string | null>, posts: string[]) {
+  return {
+    reader: () => ({
+      prSideDiff: async (sha: string) => (sha === OLD_HEAD ? new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]) : newDiff),
+      mergeOnly: async () => null, // a rebase: the new head is not a descendant of the reviewed head
+    }),
+    post: async (_r: string, _n: number, body: string) => {
+      posts.push(body);
+    },
+  };
+}
+
+test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with no review round", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      return backstopRoutes(url);
+    },
+    async (calls) => {
+      const { app, stores } = fakeApp();
+      const posts: string[] = [];
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+        readHeadSha: async () => NEW_HEAD,
+        carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts),
+      });
+      const out = (await h({ variables: { prKey: "acme/widgets#31", repo: "acme/widgets", prNumber: 31 } } as any, app)) as Record<
+        string,
+        unknown
+      >;
+      assertEquals(out.mergeStatus, "merged");
+      assertEquals(stores.merges.some((r) => r.outcome === "review-pending"), false);
+      const carried = stores.merges.filter((r) => r.outcome === "review-carried");
+      assertEquals(carried.length, 1);
+      assertEquals(carried[0].method, "rebase-review-carry");
+      assertEquals(posts.length, 1);
+      assertEquals(posts[0].startsWith("nano-review: carried bbbbbbb from aaaaaaa"), true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), true);
+    },
+  );
+});
+
+test("pr.merge #1497: a hand-resolved rebase runs a review round scoped to the conflict files", async () => {
+  await withGithub(backstopRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), posts),
+    });
+    const vars = { variables: { prKey: "acme/widgets#32", repo: "acme/widgets", prNumber: 32 } } as any;
+    const out = (await h(vars, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+    const scoped = stores.merges.filter((r) => r.outcome === "review-scoped");
+    assertEquals(scoped.length, 1);
+    assertEquals(String(scoped[0].detail).includes("a.ts"), true);
+    assertEquals(posts.length, 1);
+    assertEquals(posts[0].includes("Changed files: a.ts"), true);
+    // A re-poll of the same head does not re-record or re-post the scoping.
+    await h(vars, app);
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);
+    assertEquals(posts.length, 1);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+  });
+});
+
+test("pr.merge #1497: a clean rebase of a review WITH open findings does not carry", async () => {
+  await withGithub(backstopRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "### 🟡 Changes recommended", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts),
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#33", repo: "acme/widgets", prNumber: 33 } } as any, app)) as Record<
+      string,
+      unknown
+    >;
+    assertEquals(out.mergeStatus, "review-pending");
+    assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
+    assertEquals(posts.length, 0);
+  });
+});
