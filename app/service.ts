@@ -4520,7 +4520,7 @@ export async function reevaluateOverlapOrdering(
     liveLandable?: (prKey: string) => Promise<boolean | null>;
     /** Merge-lane orderings around a PR, joined into the reversal cycle check (PR #1400 review). */
     laneEdges?: (prKey: string) => Promise<{ pr_key: string; depends_on_key: string }[]>;
-    /** Merged verdict for an UNTRACKED prerequisite (default {@link isDepMerged}); read once per pass. */
+    /** Merged verdict for a prerequisite not locally merged (default {@link isDepMerged}); read once per pass. */
     depMerged?: (depKey: string) => Promise<boolean>;
   } = {},
 ): Promise<{ pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[]> {
@@ -4563,6 +4563,18 @@ export async function reevaluateOverlapOrdering(
     else depsOf.set(d.pr_key, [item]);
   }
   const depMergedRaw = io.depMerged ?? ((k: string) => isDepMerged(data, k, token));
+  // The canonical merged verdict, memoised per pass (one read per key); a failed or unknown read stays
+  // pending (fail closed). Consulted for untracked prerequisites AND tracked ones not locally merged —
+  // a tracked row can lag a manual merge (PR #1513 review).
+  const verdictMemo = new Map<string, Promise<boolean>>();
+  const mergedVerdict = (k: string): Promise<boolean> => {
+    let p = verdictMemo.get(k);
+    if (!p) {
+      p = depMergedRaw(k).catch(() => false);
+      verdictMemo.set(k, p);
+    }
+    return p;
+  };
   const rowMemo = new Map<string, Promise<{ status: string | null; merged: boolean }>>();
   const rowOf = (k: string): Promise<{ status: string | null; merged: boolean }> => {
     let p = rowMemo.get(k);
@@ -4571,7 +4583,7 @@ export async function reevaluateOverlapOrdering(
         const row = await prsTracking(data).get(k);
         // Untracked (PR #1513 review): ask the canonical dependency verdict once per pass; a failed or
         // unknown read stays pending (fail closed).
-        if (!row) return { status: null, merged: await depMergedRaw(k).catch(() => false) };
+        if (!row) return { status: null, merged: await mergedVerdict(k) };
         const merged = row.status === "merged" || row.derived_status === "merged";
         return { status: TERMINAL_STATUSES.includes(row.derived_status) ? null : row.status, merged };
       })();
@@ -4590,7 +4602,7 @@ export async function reevaluateOverlapOrdering(
     for (const dep of depsOf.get(k) ?? []) {
       if (dep.key === peer) continue;
       const row = await rowOf(dep.key);
-      if (row.merged) continue;
+      if (row.merged || (await mergedVerdict(dep.key))) continue;
       if (skipYieldable && dep.overlap && !isEnrolling(dep.key) && (await parkedBeside(dep.key, row.status, k))) continue;
       return isParked(status, true);
     }

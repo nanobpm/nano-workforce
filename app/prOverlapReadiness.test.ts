@@ -384,7 +384,7 @@ test("an untracked prerequisite already merged on GitHub does not park a followe
   const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged });
   assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
   assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#7 (hard)"]);
-  assertEquals(reads, ["o/r#7"]); // tracked prerequisites never hit GitHub
+  assertEquals(reads.length, new Set(reads).size); // each key read at most once per pass
   db.close();
 });
 
@@ -398,6 +398,18 @@ test("an untracked prerequisite whose GitHub read fails stays pending (fail clos
   };
   assertEquals(await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged }), []);
   assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1", "o/r#2->o/r#7 (hard)"]);
+  db.close();
+});
+
+test("a tracked prerequisite merged manually (row still converged) does not park a follower", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#7": "converged", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#7"], "", noBodies); // o/r#7 tracked, merged out-of-band
+  const depMerged = async (k: string) => k === "o/r#7";
+  const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged });
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#7 (hard)"]);
   db.close();
 });
 
