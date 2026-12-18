@@ -69,10 +69,21 @@ test("#854 the main event loop keeps servicing queued work while a large graph l
 });
 
 test("#854 a layout that exceeds its timeout fails cleanly (rejects) instead of hanging", async () => {
-  // A 1ms bound is unsatisfiable for any real graph, so the worker is terminated and the call rejects.
+  // A never-reply fixture makes the timeout deterministically win: with the #1469 worker pool a
+  // warmed real worker could finish a tiny layout before even a 1ms timer, so a real worker plus a
+  // tiny bound would race nondeterministically.
   const semantic = "<?xml version=\"1.0\"?><bpmn:definitions xmlns:bpmn=\"http://www.omg.org/spec/BPMN/20100524/MODEL\" id=\"d\"><bpmn:process id=\"p\" isExecutable=\"true\"><bpmn:startEvent id=\"s\"/></bpmn:process></bpmn:definitions>";
-  const err = await assertRejects(() => layoutBpmnOffThread(semantic, 1));
-  assertStringIncludes(err.message, "854");
+  await shutdownLayoutPool();
+  setPooledLayoutWorkerFactory(
+    () => new Worker("require('node:worker_threads').parentPort.on('message', () => {});", { eval: true }),
+  );
+  try {
+    const err = await assertRejects(() => layoutBpmnOffThread(semantic, 50));
+    assertStringIncludes(err.message, "854");
+  } finally {
+    setPooledLayoutWorkerFactory();
+    await shutdownLayoutPool();
+  }
 });
 
 test("#854 layoutTimeoutMs honours the env knob and ignores garbage", () => {
