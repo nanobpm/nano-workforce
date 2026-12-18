@@ -257,6 +257,14 @@ export const ENV_CONTRACTS = {
       "How long the issue-triage process (resources/processes/issue-triage.bpmn, issue #1157) waits for the issue author to reply to a request for missing information before it ends the run as `stale` (ISO-8601 duration). Seeded as `replyTimeout` at start; drives the timer arm of the reply/timeout event-based gateway. A malformed value falls back to the default.",
     default: "P7D",
   },
+  NANO_CONFLICT_HOTSPOT_THRESHOLD: {
+    category: "env",
+    name: "NANO_CONFLICT_HOTSPOT_THRESHOLD",
+    owner: "app/conflictHotspots.ts",
+    semantics:
+      "How many merge-loop rebase conflicts a file must reach within the last 7 days before the poller files ONE (deduplicated) refactor issue in its repo asking to split it (issue #1498). A non-negative integer; `0` disables filing (conflicts are still recorded and ranked). A malformed value falls back to the default.",
+    default: "5",
+  },
   NANO_FRICTION_INTERVAL: {
     category: "env",
     name: "NANO_FRICTION_INTERVAL",

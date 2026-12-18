@@ -1,0 +1,184 @@
+// Issue #1498: merge-conflict hot-spot tracking — recording episodes with their files, ranking files
+// over the 7-day window, the read-model view the Velocity page renders, and the deduplicated split
+// issue filed once a file crosses the threshold. Runs against the REAL migration on in-memory SQLite.
+import { readFileSync } from "node:fs";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { assertEquals } from "#test-assert";
+import {
+  fileHotspotIssues,
+  type HotspotStore,
+  parseHotspotThreshold,
+  rankHotspots,
+  recordConflictObservation,
+  splitIssueText,
+} from "./conflictHotspots.ts";
+import { parseMergeTreeConflicts } from "./mergeTreeCheck.ts";
+
+const MIGRATION = fileURLToPath(new URL("../db/migrations/217_conflict_hotspots.sql", import.meta.url));
+
+const sqlArgs = (params: unknown[] = []): SQLInputValue[] =>
+  params.map((p) => (p === undefined || p === null ? null : typeof p === "number" || typeof p === "string" ? p : String(p)));
+
+function store(): { db: DatabaseSync; data: HotspotStore } {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(MIGRATION, "utf8"));
+  const data: HotspotStore = {
+    source: () => ({
+      db: {
+        all<T>(sql: string, params?: unknown[]): T[] {
+          const rows: unknown[] = db.prepare(sql).all(...sqlArgs(params));
+          return rows.map((r) => {
+            const row: T = JSON.parse(JSON.stringify(r));
+            return row;
+          });
+        },
+      },
+    }),
+    open: () => ({
+      exec: async (sql: string, params?: unknown[]) => ({ changed: Number(db.prepare(sql).run(...sqlArgs(params)).changes) }),
+    }),
+  };
+  return { db, data };
+}
+
+const NOW = Date.parse("2026-12-18T12:00:00.000Z");
+const iso = (daysAgo: number) => new Date(NOW - daysAgo * 86_400_000).toISOString();
+
+test("parseMergeTreeConflicts reads the conflicted paths after the tree OID", () => {
+  assertEquals(parseMergeTreeConflicts("abc123\napp/service.ts\nopenapi.yaml\napp/service.ts\n"), ["app/service.ts", "openapi.yaml"]);
+  assertEquals(parseMergeTreeConflicts("abc123\n"), []);
+});
+
+test("parseHotspotThreshold: integer, 0 disables, malformed falls back to 5", () => {
+  assertEquals(parseHotspotThreshold("3"), 3);
+  assertEquals(parseHotspotThreshold("0"), 0);
+  assertEquals(parseHotspotThreshold("lots"), 5);
+  assertEquals(parseHotspotThreshold("-1"), 5);
+});
+
+test("an episode is recorded once per head, with its files; a new head is a new episode", async () => {
+  const { data } = store();
+  let reads = 0;
+  const readFiles = async () => {
+    reads++;
+    return ["app/service.ts", "openapi.yaml"];
+  };
+  const obs = { repo: "o/r", prNumber: 7, headSha: "h1", baseRef: "main" };
+  assertEquals(await recordConflictObservation(data, obs, readFiles, iso(0)), true);
+  assertEquals(await recordConflictObservation(data, obs, readFiles, iso(0)), false);
+  assertEquals(reads, 1);
+  assertEquals(await recordConflictObservation(data, { ...obs, headSha: "h2" }, readFiles, iso(0)), true);
+  const ranked = rankHotspots(data, { nowMs: NOW });
+  assertEquals(
+    ranked.map((h) => [h.file, h.conflicts, h.prs]),
+    [
+      ["app/service.ts", 2, [7]],
+      ["openapi.yaml", 2, [7]],
+    ],
+  );
+});
+
+test("an unreadable file list still records the episode, without files", async () => {
+  const { db, data } = store();
+  assertEquals(await recordConflictObservation(data, { repo: "o/r", prNumber: 1, headSha: "h", baseRef: "main" }, async () => null), true);
+  assertEquals(Number(db.prepare("SELECT file_count FROM merge_conflicts").get()?.file_count), 0);
+  assertEquals(rankHotspots(data, { nowMs: NOW }), []);
+});
+
+test("ranking counts only the last 7 days, most conflicts first, with the PRs delayed", async () => {
+  const { data } = store();
+  const rec = (pr: number, head: string, files: string[], daysAgo: number, repo = "o/r") =>
+    recordConflictObservation(data, { repo, prNumber: pr, headSha: head, baseRef: "main" }, async () => files, iso(daysAgo));
+  await rec(1, "a", ["big.ts"], 1);
+  await rec(2, "b", ["big.ts", "small.ts"], 2);
+  await rec(3, "c", ["big.ts"], 3);
+  await rec(4, "d", ["small.ts"], 10); // outside the window
+  await rec(5, "e", ["big.ts"], 1, "o/other");
+  const ranked = rankHotspots(data, { nowMs: NOW });
+  assertEquals(
+    ranked.map((h) => [h.repo, h.file, h.conflicts, h.prs]),
+    [
+      ["o/r", "big.ts", 3, [1, 2, 3]],
+      ["o/other", "big.ts", 1, [5]],
+      ["o/r", "small.ts", 1, [2]],
+    ],
+  );
+  assertEquals(
+    rankHotspots(data, { nowMs: NOW, repo: "o/other" }).map((h) => h.file),
+    ["big.ts"],
+  );
+  assertEquals(rankHotspots(data, { nowMs: NOW, limit: 1 }).length, 1);
+});
+
+test("the read-model view groups per file over the window and carries the split issue", async () => {
+  const { db, data } = store();
+  const now = Date.now();
+  const at = (daysAgo: number) => new Date(now - daysAgo * 86_400_000).toISOString();
+  await recordConflictObservation(data, { repo: "o/r", prNumber: 1, headSha: "a", baseRef: "main" }, async () => ["x.ts"], at(1));
+  await recordConflictObservation(data, { repo: "o/r", prNumber: 2, headSha: "b", baseRef: "main" }, async () => ["x.ts"], at(2));
+  await recordConflictObservation(data, { repo: "o/r", prNumber: 3, headSha: "c", baseRef: "main" }, async () => ["x.ts"], at(9));
+  db.prepare("INSERT INTO conflict_hotspot_issues (repo, file, issue_number, issue_url, conflicts, filed_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+    "o/r",
+    "x.ts",
+    42,
+    "https://github.com/o/r/issues/42",
+    2,
+    at(0),
+  );
+  const rows = db.prepare("SELECT hotspot_key, conflicts, pr_count, split_issue_number, split_issue_url FROM conflict_hotspots__read_model").all();
+  assertEquals(JSON.parse(JSON.stringify(rows)), [
+    { hotspot_key: "o/r:x.ts", conflicts: 2, pr_count: 2, split_issue_number: 42, split_issue_url: "https://github.com/o/r/issues/42" },
+  ]);
+});
+
+test("a file crossing the threshold gets ONE split issue with the evidence; below it, none", async () => {
+  const { data } = store();
+  for (const [pr, files] of [
+    [1, ["hot.ts", "warm.ts"]],
+    [2, ["hot.ts"]],
+    [3, ["hot.ts"]],
+  ] as const) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => [...files], iso(1));
+  }
+  const created: Array<{ repo: string; title: string; body: string }> = [];
+  const create = async (repo: string, title: string, body: string) => {
+    created.push({ repo, title, body });
+    return { number: 100 + created.length, url: `https://github.com/${repo}/issues/${100 + created.length}` };
+  };
+  assertEquals(await fileHotspotIssues(data, create, { nowMs: NOW, threshold: 3 }), ["o/r:hot.ts"]);
+  assertEquals(await fileHotspotIssues(data, create, { nowMs: NOW, threshold: 3 }), []);
+  assertEquals(created.length, 1);
+  assertEquals(created[0].repo, "o/r");
+  assertEquals(created[0].title.includes("hot.ts"), true);
+  for (const n of ["#1", "#2", "#3"]) assertEquals(created[0].body.includes(n), true);
+  assertEquals(rankHotspots(data, { nowMs: NOW })[0].splitIssueUrl, "https://github.com/o/r/issues/101");
+});
+
+test("a failed issue create releases the claim so the next pass retries; threshold 0 disables filing", async () => {
+  const { data } = store();
+  for (const pr of [1, 2]) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  }
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    if (calls === 1) throw new Error("boom");
+    return { number: 9, url: "https://github.com/o/r/issues/9" };
+  };
+  assertEquals(await fileHotspotIssues(data, flaky, { nowMs: NOW, threshold: 0 }), []);
+  assertEquals(calls, 0);
+  assertEquals(await fileHotspotIssues(data, flaky, { nowMs: NOW, threshold: 2 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, { nowMs: NOW, threshold: 2 }), ["o/r:hot.ts"]);
+  assertEquals(calls, 2);
+});
+
+test("splitIssueText names the file, the count and the threshold", () => {
+  const { title, body } = splitIssueText(
+    { repo: "o/r", file: "app/service.ts", conflicts: 6, prs: [3, 4], lastConflictAt: iso(0), splitIssueUrl: null },
+    5,
+  );
+  assertEquals(title, "refactor: split app/service.ts along its natural seams (merge-conflict hot spot)");
+  assertEquals(body.includes("**6** merge-loop rebase conflicts in the last 7 days (threshold: 5)"), true);
+});
