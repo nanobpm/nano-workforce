@@ -2034,7 +2034,8 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
       // a sibling finding overlaps this issue) — fenced by the live lease (issue #1382 review).
       if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
       await deps.recordIssueSignals?.(match.number, fps);
-      result.created.push(matchUrl);
+      // Dedupe: a sibling finding overlapping an issue this sweep already counted must not count it twice.
+      if (!result.created.includes(matchUrl)) result.created.push(matchUrl);
       continue;
     }
     if (match) {

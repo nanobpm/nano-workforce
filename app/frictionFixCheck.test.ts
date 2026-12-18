@@ -481,6 +481,31 @@ test("an issue created earlier in a batch is matched by a later finding with ove
   });
 });
 
+test("with a sweepKey, an overlapping finding on an issue this sweep created is not double-counted as created", async () => {
+  await withData(async (data) => {
+    await insertSignal(data, "s1", "fp", "2026-12-17T05:00:00.000Z");
+    const { github } = githubStub();
+    const res = await fileFindings(
+      {
+        github,
+        config: CONFIG,
+        window: { start: "a", end: "b" },
+        observed: (f) => observedSignalCounts(data, "S1", f),
+        leaseHeld: HELD,
+        evidenceLinks: () => [],
+        sweepKey: "S1",
+        issuesForSignals: (fps) => issuesCoveringSignals(data, CONFIG.repo, fps),
+        recordIssueSignals: (n, fps) => recordIssueSignals(data, CONFIG.repo, n, fps),
+      },
+      parseFindings([
+        { fingerprint: "slug-a", title: "A", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp"] },
+        { fingerprint: "slug-b", title: "B", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp"] },
+      ]).findings,
+    );
+    assertEquals(res.created.length, 1);
+  });
+});
+
 test("a re-mark during an in-flight check fences the stale verdict (no close, new revision stays pending)", async () => {
   await withData(async (data) => {
     await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
