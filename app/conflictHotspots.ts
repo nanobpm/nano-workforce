@@ -25,7 +25,9 @@ export const HOTSPOT_WINDOW_DAYS = 7;
 const WINDOW_MS = HOTSPOT_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 
 /** Files a PR conflicts on against its base; `null` when they could not be determined. */
-export type ConflictFilesReader = (repo: string, prNumber: number, baseRef: string) => Promise<string[] | null>;
+/** Files PR `prNumber` at exactly `headSha` conflicts on against its base; `null` when they could not
+ * be determined (including when `headSha` itself could not be fetched/verified). */
+export type ConflictFilesReader = (repo: string, prNumber: number, baseRef: string, headSha: string) => Promise<string[] | null>;
 
 export interface ConflictObservation {
   repo: string;
@@ -71,7 +73,7 @@ export async function recordConflictObservation(
       ]);
     if (seen.length > 0) return false;
     inFlight.add(key);
-    const files = obs.baseRef ? await readFiles(obs.repo, obs.prNumber, obs.baseRef).catch(() => null) : null;
+    const files = obs.baseRef ? await readFiles(obs.repo, obs.prNumber, obs.baseRef, obs.headSha).catch(() => null) : null;
     const list = files ?? [];
     const db = data.open();
     const res = await db.exec(
@@ -154,28 +156,40 @@ export function splitIssueText(h: Hotspot, threshold: number): { title: string; 
     `Last conflict: ${h.lastConflictAt}`,
     "",
     "_Filed automatically by the merge-conflict hot-spot tracker (issue nanobpm/nano-workforce#1498). It is filed once per file._",
+    "",
+    hotspotIssueMarker(h.repo, h.file),
   ].join("\n");
   return { title, body };
 }
 
+/** The deterministic, hidden marker every split issue carries: the ONE key a stale claim is reconciled
+ * against on GitHub, so a crash between the create and the ledger write never files a duplicate. */
+export function hotspotIssueMarker(repo: string, file: string): string {
+  return `<!-- nwf-conflict-hotspot: ${repo}:${file.replace(/-->/g, "")} -->`;
+}
+
+/** Look up an already-filed split issue by its marker: `null` = confirmed none; throws = unknown. */
+export type IssueFinder = (repo: string, marker: string) => Promise<{ number: number; url: string } | null>;
+
 export type IssueCreator = (repo: string, title: string, body: string) => Promise<{ number: number; url: string }>;
 
 /** File ONE refactor issue per file that crossed the threshold in the window and has none yet.
- * Deduplicated by the `conflict_hotspot_issues` ledger (claimed before the GitHub write, released on
- * failure so the next pass retries). Returns the files filed. Never throws. */
+ * Deduplicated by the `conflict_hotspot_issues` ledger, claimed before the GitHub write. A claim left
+ * without a URL (a failed or interrupted create — the write may or may not have reached GitHub) is
+ * never blindly released: once stale it is reconciled against GitHub by the issue's deterministic
+ * marker, adopting the issue if it exists and releasing the claim only when GitHub confirms none.
+ * Runs as its own idempotent poller pass. Returns the files filed. Never throws. */
 export async function fileHotspotIssues(
   data: HotspotStore,
   createIssue: IssueCreator,
+  findIssue: IssueFinder,
   opts: { nowMs: number; threshold?: number },
 ): Promise<string[]> {
   const threshold = opts.threshold ?? hotspotThreshold();
   if (threshold <= 0) return [];
   const filed: string[] = [];
   const db = data.open();
-  // Heal a claim orphaned by a crash between the claim and the GitHub write (no URL after an hour).
-  await db
-    .exec("DELETE FROM conflict_hotspot_issues WHERE issue_url IS NULL AND filed_at < ?", [new Date(opts.nowMs - 60 * 60 * 1000).toISOString()])
-    .catch(() => undefined);
+  await reconcileStaleClaims(data, findIssue, opts.nowMs);
   for (const h of rankHotspots(data, { nowMs: opts.nowMs })) {
     if (h.conflicts < threshold) break; // ranked descending
     if (h.splitIssueUrl !== null) continue;
@@ -185,14 +199,14 @@ export async function fileHotspotIssues(
         "INSERT OR IGNORE INTO conflict_hotspot_issues (repo, file, issue_number, issue_url, conflicts, filed_at) VALUES (?, ?, NULL, NULL, ?, ?)",
         [h.repo, h.file, h.conflicts, at],
       );
-      if (claim.changed !== 1) continue; // already filed (or being filed)
+      if (claim.changed !== 1) continue; // already filed (or being filed / awaiting reconciliation)
       const { title, body } = splitIssueText(h, threshold);
       let created: { number: number; url: string };
       try {
         created = await createIssue(h.repo, title, body);
       } catch (err) {
-        await db.exec("DELETE FROM conflict_hotspot_issues WHERE repo = ? AND file = ? AND issue_url IS NULL", [h.repo, h.file]);
-        console.warn(`[hotspots] filing split issue for ${h.repo}:${h.file} failed: ${err}`);
+        // Keep the claim: the write may have landed. The stale-claim reconcile decides later.
+        console.warn(`[hotspots] filing split issue for ${h.repo}:${h.file} failed (claim kept for reconcile): ${err}`);
         continue;
       }
       await db.exec("UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ?", [
@@ -208,4 +222,41 @@ export async function fileHotspotIssues(
     }
   }
   return filed;
+}
+
+/** How long a URL-less claim must age before it is reconciled (lets the search index catch up). */
+export const STALE_CLAIM_MS = 60 * 60 * 1000;
+
+async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, nowMs: number): Promise<void> {
+  let stale: Array<{ repo: string; file: string }>;
+  try {
+    stale = data
+      .source()
+      .db.all<{ repo: string; file: string }>("SELECT repo, file FROM conflict_hotspot_issues WHERE issue_url IS NULL AND filed_at < ?", [
+        new Date(nowMs - STALE_CLAIM_MS).toISOString(),
+      ]);
+  } catch (err) {
+    console.warn(`[hotspots] stale-claim scan failed: ${err}`);
+    return;
+  }
+  const db = data.open();
+  for (const c of stale) {
+    try {
+      const found = await findIssue(c.repo, hotspotIssueMarker(c.repo, c.file));
+      if (found) {
+        await db.exec("UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ? AND issue_url IS NULL", [
+          found.number,
+          found.url,
+          c.repo,
+          c.file,
+        ]);
+        console.log(`[hotspots] adopted existing split issue ${found.url} for ${c.repo}:${c.file}`);
+      } else {
+        await db.exec("DELETE FROM conflict_hotspot_issues WHERE repo = ? AND file = ? AND issue_url IS NULL", [c.repo, c.file]);
+      }
+    } catch (err) {
+      // Unknown: keep the claim (never risk a duplicate); retry next pass.
+      console.warn(`[hotspots] reconcile ${c.repo}:${c.file} deferred: ${err}`);
+    }
+  }
 }

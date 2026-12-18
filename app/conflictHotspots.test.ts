@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { assertEquals } from "#test-assert";
 import {
   fileHotspotIssues,
+  hotspotIssueMarker,
+  STALE_CLAIM_MS,
   type HotspotStore,
   parseHotspotThreshold,
   rankHotspots,
@@ -45,6 +47,8 @@ function store(): { db: DatabaseSync; data: HotspotStore } {
 
 const NOW = Date.parse("2026-12-18T12:00:00.000Z");
 const iso = (daysAgo: number) => new Date(NOW - daysAgo * 86_400_000).toISOString();
+
+const none = async () => null;
 
 test("parseMergeTreeConflicts reads the conflicted paths after the tree OID", () => {
   assertEquals(parseMergeTreeConflicts("abc123\napp/service.ts\nopenapi.yaml\napp/service.ts\n"), ["app/service.ts", "openapi.yaml"]);
@@ -147,8 +151,8 @@ test("a file crossing the threshold gets ONE split issue with the evidence; belo
     created.push({ repo, title, body });
     return { number: 100 + created.length, url: `https://github.com/${repo}/issues/${100 + created.length}` };
   };
-  assertEquals(await fileHotspotIssues(data, create, { nowMs: NOW, threshold: 3 }), ["o/r:hot.ts"]);
-  assertEquals(await fileHotspotIssues(data, create, { nowMs: NOW, threshold: 3 }), []);
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 3 }), ["o/r:hot.ts"]);
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 3 }), []);
   assertEquals(created.length, 1);
   assertEquals(created[0].repo, "o/r");
   assertEquals(created[0].title.includes("hot.ts"), true);
@@ -156,7 +160,46 @@ test("a file crossing the threshold gets ONE split issue with the evidence; belo
   assertEquals(rankHotspots(data, { nowMs: NOW })[0].splitIssueUrl, "https://github.com/o/r/issues/101");
 });
 
-test("a failed issue create releases the claim so the next pass retries; threshold 0 disables filing", async () => {
+test("a failed issue create keeps its claim; a stale claim is reconciled by marker, never blindly re-filed", async () => {
+  const { data } = store();
+  for (const pr of [1, 2]) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  }
+  let calls = 0;
+  const bodies: string[] = [];
+  const flaky = async (_r: string, _t: string, body: string) => {
+    calls++;
+    bodies.push(body);
+    if (calls === 1) throw new Error("boom");
+    return { number: 9, url: "https://github.com/o/r/issues/9" };
+  };
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 0 }), []);
+  assertEquals(calls, 0);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2 }), []);
+  // Claim kept: an immediate retry does not create again (the first write may have landed).
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2 }), []);
+  assertEquals(calls, 1);
+  assertEquals(bodies[0].includes(hotspotIssueMarker("o/r", "hot.ts")), true);
+  // Stale + search unknown → still kept.
+  const later = NOW + STALE_CLAIM_MS + 1;
+  const broken = async () => {
+    throw new Error("search down");
+  };
+  assertEquals(await fileHotspotIssues(data, flaky, broken, { nowMs: later, threshold: 2 }), []);
+  assertEquals(calls, 1);
+  // Stale + GitHub has the issue → adopted, no duplicate created.
+  const seen: string[] = [];
+  const found = async (_r: string, marker: string) => {
+    seen.push(marker);
+    return { number: 7, url: "https://github.com/o/r/issues/7" };
+  };
+  assertEquals(await fileHotspotIssues(data, flaky, found, { nowMs: later, threshold: 2 }), []);
+  assertEquals(calls, 1);
+  assertEquals(seen, [hotspotIssueMarker("o/r", "hot.ts")]);
+  assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, "https://github.com/o/r/issues/7");
+});
+
+test("a stale claim GitHub confirms was never filed is released and re-filed", async () => {
   const { data } = store();
   for (const pr of [1, 2]) {
     await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
@@ -167,11 +210,24 @@ test("a failed issue create releases the claim so the next pass retries; thresho
     if (calls === 1) throw new Error("boom");
     return { number: 9, url: "https://github.com/o/r/issues/9" };
   };
-  assertEquals(await fileHotspotIssues(data, flaky, { nowMs: NOW, threshold: 0 }), []);
-  assertEquals(calls, 0);
-  assertEquals(await fileHotspotIssues(data, flaky, { nowMs: NOW, threshold: 2 }), []);
-  assertEquals(await fileHotspotIssues(data, flaky, { nowMs: NOW, threshold: 2 }), ["o/r:hot.ts"]);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW + STALE_CLAIM_MS + 1, threshold: 2 }), ["o/r:hot.ts"]);
   assertEquals(calls, 2);
+});
+
+test("the files reader is asked for the exact observed head", async () => {
+  const { data } = store();
+  const asked: string[] = [];
+  await recordConflictObservation(
+    data,
+    { repo: "o/r", prNumber: 1, headSha: "abc", baseRef: "main" },
+    async (_r, _n, _b, sha) => {
+      asked.push(sha);
+      return ["x.ts"];
+    },
+    iso(0),
+  );
+  assertEquals(asked, ["abc"]);
 });
 
 test("splitIssueText names the file, the count and the threshold", () => {
