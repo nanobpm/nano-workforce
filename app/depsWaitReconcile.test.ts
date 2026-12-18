@@ -165,6 +165,18 @@ test("a waiter with no remaining dependency rows and no read-model row is woken 
   );
 });
 
+test("a waiting_deps row with no pr_dependencies rows is woken on the next pass (#1489 ada#116 shape)", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "waiting_deps")];
+  await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+  assertEquals(
+    messages.filter((m) => m.name === "deps-cleared").map((m) => m.correlationKey),
+    ["o/r#100"],
+  );
+  assertEquals(stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100")?.status, "merging");
+});
+
 test("a waiter whose row left waiting_deps is woken once its last dependency merged", async () => {
   const { data, stores } = memData();
   const { engine, messages } = recordingEngine();
