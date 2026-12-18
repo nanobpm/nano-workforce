@@ -270,13 +270,23 @@ const TINY_BPMN =
 test("#1469 a worker that delivered its layout is pooled and reused, not respawned per call", async () => {
   await shutdownLayoutPool();
   assert(idleLayoutWorkerCount() === 0, "pool starts empty");
-  const first = await layoutBpmnOffThread(TINY_BPMN, 60_000);
-  assertStringIncludes(first, "BPMNDiagram");
-  assert(idleLayoutWorkerCount() === 1, "the finished worker is parked idle for reuse");
-  const second = await layoutBpmnOffThread(TINY_BPMN, 60_000);
-  assertStringIncludes(second, "BPMNDiagram");
-  assert(idleLayoutWorkerCount() === 1, "the second layout reused the idle worker instead of spawning another");
-  await shutdownLayoutPool();
+  let spawned = 0;
+  setPooledLayoutWorkerFactory(() => {
+    spawned += 1;
+    return new Worker(new URL("./layoutWorker.ts", import.meta.url));
+  });
+  try {
+    const first = await layoutBpmnOffThread(TINY_BPMN, 60_000);
+    assertStringIncludes(first, "BPMNDiagram");
+    assert(idleLayoutWorkerCount() === 1, "the finished worker is parked idle for reuse");
+    const second = await layoutBpmnOffThread(TINY_BPMN, 60_000);
+    assertStringIncludes(second, "BPMNDiagram");
+    assert(spawned === 1, `the second layout reused the idle worker instead of spawning another (spawned ${spawned})`);
+    assert(idleLayoutWorkerCount() === 1, "exactly one worker remains pooled");
+  } finally {
+    setPooledLayoutWorkerFactory();
+    await shutdownLayoutPool();
+  }
   assert(idleLayoutWorkerCount() === 0, "shutdown terminates idle workers");
 });
 
