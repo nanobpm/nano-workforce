@@ -2155,6 +2155,7 @@ export async function enrichRollupEvents(
   number: number | string,
   rollup: RollupEntry[],
   headSha?: string,
+  deadline?: number,
 ): Promise<void> {
   if (rollup.length === 0) return;
   const [owner, name] = repo.split("/");
@@ -2168,7 +2169,11 @@ export async function enrichRollupEvents(
       const query = CHECK_EVENTS_QUERY;
       const args = ["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-f", `after=${after}`);
-      const out = await runGh(args, { site: "github.enrich-rollup-events" });
+      // PR #1307 review: a caller-supplied deadline bounds EVERY page (gh child killed on expiry); an
+      // exhausted budget leaves the rollup event-less, the same conservative fallback as a hiccup.
+      const remaining = deadline === undefined ? undefined : deadline - Date.now();
+      if (remaining !== undefined && remaining <= 0) return;
+      const out = await runGh(args, { site: "github.enrich-rollup-events", ...(remaining === undefined ? {} : { timeoutMs: remaining }) });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const payload = JSON.parse(out) as CheckEventsResponse;
       const commit = payload.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
@@ -2337,7 +2342,29 @@ export async function fetchPrState(
   repo: string,
   number: number | string,
   token: string,
-  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost },
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost; timeoutMs?: number },
+): Promise<PrState | null> {
+  // PR #1307 review: `opts.timeoutMs` (absent = unbounded, the historical behaviour) is ONE deadline
+  // over the whole read (snapshot, paged gh fallback and rollup enrichment), so a hung gh child /
+  // fetch rejects instead of stalling the serial poller.
+  const timeoutMs = opts?.timeoutMs;
+  if (timeoutMs === undefined) return await fetchPrStateUnbounded(repo, number, token, opts);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`fetchPrState ${repo}#${number} timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([fetchPrStateUnbounded(repo, number, token, opts), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPrStateUnbounded(
+  repo: string,
+  number: number | string,
+  token: string,
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost; timeoutMs?: number },
 ): Promise<PrState | null> {
   if (opts?.post || (await useGh())) {
     const n = Number(number);
@@ -2356,8 +2383,10 @@ async function fetchPrStateGhPaged(
   repo: string,
   number: number | string,
   token: string,
-  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; timeoutMs?: number },
 ): Promise<PrState | null> {
+  const timeoutMs = opts?.timeoutMs;
+  const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
   {
     const out = await runGh([
       "pr",
@@ -2367,7 +2396,7 @@ async function fetchPrStateGhPaged(
       repo,
       "--json",
       "state,mergedAt,mergeStateStatus,statusCheckRollup,isDraft,headRefOid,baseRefName",
-    ], { site: "github.fetch-pr-state" });
+    ], { site: "github.fetch-pr-state", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as {
       state?: string;
@@ -2384,7 +2413,7 @@ async function fetchPrStateGhPaged(
     // raw rollup would take the name-only fallback and a green `push` run would still hide a red
     // `pull_request` run of the same name — leaving #955 unfixed on the real transport. Enrich each
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
-    await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
+    await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined, deadline);
     const names = failingCheckNames(rollup);
     // A partial/contradictory merge signal is an UNKNOWN read, never a closed/open liveness verdict.
     if (isAmbiguousMergeSignal({ state: j.state ?? null, mergedAt: j.mergedAt ?? null })) return null;
@@ -2419,11 +2448,13 @@ async function fetchPrStateToken(
   repo: string,
   number: number | string,
   token: string,
-  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+  opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; timeoutMs?: number },
 ): Promise<PrState | null> {
   if (!token) return null;
+  const timeoutMs = opts?.timeoutMs;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-state",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -3340,37 +3371,216 @@ export function isNotFoundMessage(msg: string): boolean {
   return /\(HTTP 404\)/.test(msg);
 }
 
-/** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
- * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
- * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
- * (the poller then simply keeps waiting, i.e. today's behaviour). Best-effort: resolves even on
- * failure so a transient error never wedges the merge-loop. */
+/** Outcome of {@link ensureFreshHeadRun}: `ok` = the fresh head run was requested and the PR is back
+ * in its pre-nudge open state; `failed` = nothing destructive happened (or the PR was left merely a
+ * draft, which the draft arm self-heals); `left-closed` = nwf CLOSED the PR and every reopen attempt
+ * failed (issue #1257) — the caller MUST record that nwf closed it so the merge path reopens it
+ * instead of abandoning it as "closed by a human". */
+export type FreshHeadRunOutcome = "ok" | "failed" | "left-closed";
+
+/** Delays between reopen attempts after nwf's own close (issue #1257). A reopen right after a
+ * close can hit a transient API error / rate limit / timeout; one failure must never leave the PR
+ * closed. ~15s total so a poll pass is not held for long; the merge path retries on later passes. */
+export const REOPEN_RETRY_DELAYS_MS: readonly number[] = [1000, 2000, 4000, 8000];
+
+/** Per-subprocess bound on every nudge/reopen `gh` call (issue #1257 review): `runGh` defaults to no
+ * timeout, and these helpers are awaited inside the serial poll pass, so one hung `gh` would stall
+ * reconciliation for every run and never reach the retry/escalation logic. */
+export const NUDGE_GH_TIMEOUT_MS = 30_000;
+const boundedGh = (a: string[]) => runGh(a, { site: "github.ensure-fresh-head-run", timeoutMs: NUDGE_GH_TIMEOUT_MS });
+
+/** Injectable transport for {@link ensureFreshHeadRun} / {@link reopenPullRequest} (tests). */
+export interface FreshHeadRunDeps {
+  run?: (args: string[]) => Promise<string>;
+  sleep?: (ms: number) => Promise<void>;
+  gh?: () => Promise<boolean>;
+  delays?: readonly number[];
+  /** Head commit the nudge must produce a fresh run for. When set, the `reopen` nudge VERIFIES a new
+   * `pull_request` run appeared for it and falls back to the non-destructive toggle if none did. */
+  headSha?: string | null;
+  /** Count of the head's RELEVANT runs (e.g. the declared-required checks), `null` when unreadable.
+   * When set it replaces the raw `pull_request` workflow-run count for run verification, so an
+   * ancillary workflow started by the reopen can't masquerade as the required run (PR #1307 review). */
+  countHeadRuns?: (sha: string) => Promise<number | null>;
+  /** Delays between "did a new run start?" polls after a reopen nudge. */
+  runCheckDelays?: readonly number[];
+}
+
+/** Polls (after the nudge) waiting for GitHub to register the fresh run before falling back. */
+export const RUN_CHECK_DELAYS_MS: readonly number[] = [2000, 4000, 8000];
+
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+type LivePrState = "OPEN" | "CLOSED" | "MERGED" | null;
+
+/** Re-read the PR's state from GitHub (issue #1257 review). A close/reopen call's own result is NOT
+ * authoritative — a timeout or lost response may still have applied it, and a "success" may race a
+ * concurrent actor — so every destructive step is followed by this read. `null` = unknown. */
+async function readLivePrState(run: (a: string[]) => Promise<string>, repo: string, n: string): Promise<LivePrState> {
+  try {
+    const s = (await run(["pr", "view", n, "--repo", repo, "--json", "state", "--jq", ".state"])).trim().toUpperCase();
+    return s === "OPEN" || s === "CLOSED" || s === "MERGED" ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Count the head's `pull_request` workflow runs; `null` when unreadable (verification unavailable). */
+async function countHeadRuns(run: (a: string[]) => Promise<string>, repo: string, sha: string): Promise<number | null> {
+  try {
+    const out = await run([
+      "api",
+      `repos/${repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&event=pull_request&per_page=1`,
+      "--jq",
+      ".total_count",
+    ]);
+    const v = Number(out.trim());
+    return out.trim() !== "" && Number.isInteger(v) && v >= 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reopen a PR with retry + backoff (issue #1257). Returns whether the PR is CONFIRMED open. Never
+ * throws. Every reopen attempt — success, error or timeout — is treated as "possibly done": the PR
+ * state is re-read from GitHub before deciding to retry, so a reopen is never trusted blindly and a
+ * lost response that did reopen is recognised. Used right after nwf's own close and by the merge
+ * path to heal a PR nwf left closed. */
+export async function reopenPullRequest(
+  repo: string,
+  number: number | string,
+  deps: FreshHeadRunDeps = {},
+): Promise<boolean> {
+  if (!(await (deps.gh ?? useGh)())) return false;
+  const run = deps.run ?? boundedGh;
+  const sleep = deps.sleep ?? defaultSleep;
+  const delays = deps.delays ?? REOPEN_RETRY_DELAYS_MS;
+  const n = String(number);
+  for (let attempt = 0; ; attempt++) {
+    let msg = "";
+    try {
+      await run(["pr", "reopen", n, "--repo", repo]);
+    } catch (err) {
+      msg = err instanceof Error ? err.message : String(err);
+    }
+    const state = await readLivePrState(run, repo, n);
+    if (state === "OPEN") return true;
+    if (state === "MERGED") return false; // cannot be reopened; never retry
+    if (attempt >= delays.length) {
+      console.error(
+        `[github] reopen ${repo}#${n} not confirmed open after ${attempt + 1} attempt(s) (state ${state ?? "unknown"})${msg ? `: ${msg}` : ""}`,
+      );
+      return false;
+    }
+    await sleep(delays[attempt] ?? 0);
+  }
+}
+
+/** Non-destructive draft→ready toggle (fires `ready_for_review`). Never closes the PR. */
+async function toggleDraft(
+  run: (a: string[]) => Promise<string>,
+  repo: string,
+  n: string,
+  deps: FreshHeadRunDeps,
+): Promise<FreshHeadRunOutcome> {
+  // PR #1307 review: the `--undo` outcome is UNCERTAIN — a timeout / lost response can arrive after
+  // GitHub already converted the PR to draft. So a failed undo still runs the ready-restoration
+  // retries below (marking an already-ready PR ready is harmless); it just never reports `ok`.
+  let undone = true;
+  try {
+    await run(["pr", "ready", n, "--undo", "--repo", repo]);
+  } catch {
+    undone = false;
+  }
+  // Un-draft with the same retry budget as a reopen. If that still fails the PR is only a draft
+  // (non-destructive) — the merge loop's draft arm marks it ready.
+  const sleep = deps.sleep ?? defaultSleep;
+  const delays = deps.delays ?? REOPEN_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await run(["pr", "ready", n, "--repo", repo]);
+      return undone ? "ok" : "failed";
+    } catch {
+      if (attempt >= delays.length) return "failed";
+      await sleep(delays[attempt] ?? 0);
+    }
+  }
+}
+
+/** Produce a fresh head `pull_request` run so branch protection has a run to count.
+ * - `ready` marks a draft ready (`gh pr ready`).
+ * - `toggle` is the NON-DESTRUCTIVE nudge (issue #1257): convert to draft then mark ready again
+ *   (`gh pr ready --undo` + `gh pr ready`), firing `ready_for_review` without ever closing the PR.
+ * - `reopen` closes then reopens the PR (the `reopened` event fires a fresh run). Every close/reopen
+ *   outcome is treated as UNCERTAIN: the PR state is re-read from GitHub after each call before
+ *   acting again, and a second close is NEVER issued. A close that did not land (PR still open)
+ *   falls back to the toggle; a close whose outcome cannot be read is reconciled by a reopen (never
+ *   a re-close). A failed reopen is retried with backoff; if the PR is still not confirmed open the
+ *   outcome is `left-closed` (never a silent `false`), so the caller records it and the merge path
+ *   reopens/escalates instead of abandoning the PR. With `deps.headSha` the nudge is IDEMPOTENT: it
+ *   verifies a new run started for the head and falls back to the toggle if none did.
+ * gh transport only — headless token mode can't reliably drive these, so it no-ops (`failed`).
+ * Never throws. */
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+  action: "ready" | "reopen" | "toggle",
+  deps: FreshHeadRunDeps = {},
+): Promise<FreshHeadRunOutcome> {
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, deps));
 }
 
 async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
-  if (!(await useGh())) return false;
+  action: "ready" | "reopen" | "toggle",
+  deps: FreshHeadRunDeps,
+): Promise<FreshHeadRunOutcome> {
+  if (!(await (deps.gh ?? useGh)())) return "failed";
+  const run = deps.run ?? boundedGh;
   const n = String(number);
-  try {
-    if (action === "ready") {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
-    } else {
-      await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
-      await runGh(["pr", "reopen", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+  if (action === "ready") {
+    try {
+      await run(["pr", "ready", n, "--repo", repo]);
+      return "ok";
+    } catch {
+      return "failed";
     }
-    return true;
-  } catch {
-    return false;
   }
+  if (action === "toggle") return toggleDraft(run, repo, n, deps);
+  const reopenDeps = { ...deps, run, gh: async () => true };
+  const sha = deps.headSha ?? null;
+  const count = (h: string) => (deps.countHeadRuns ? deps.countHeadRuns(h).catch(() => null) : countHeadRuns(run, repo, h));
+  const baseline = sha ? await count(sha) : null;
+  let closeErr = false;
+  try {
+    await run(["pr", "close", n, "--repo", repo]);
+  } catch {
+    closeErr = true;
+  }
+  if (closeErr) {
+    // The close outcome is UNCERTAIN (a lost response / timeout may still have closed it). Re-read;
+    // never issue a second close while the first outcome is unknown.
+    const state = await readLivePrState(run, repo, n);
+    if (state === "MERGED") return "failed";
+    if (state === "OPEN") return toggleDraft(run, repo, n, deps); // close never landed: non-destructive nudge
+    // CLOSED (the close landed despite the error) or unknown: reconcile by reopening (idempotent).
+    if (!(await reopenPullRequest(repo, n, reopenDeps))) return "left-closed";
+    if (state === null) return "failed"; // can't tell if the close fired an event; next pass decides
+  } else if (!(await reopenPullRequest(repo, n, reopenDeps))) {
+    return "left-closed";
+  }
+  // Reopened and confirmed open. Verify the nudge actually started a run (idempotent nudge).
+  if (sha == null || baseline === null) return "ok"; // verification unavailable
+  const sleep = deps.sleep ?? defaultSleep;
+  for (const delay of deps.runCheckDelays ?? RUN_CHECK_DELAYS_MS) {
+    await sleep(delay);
+    const c = await count(sha);
+    if (c === null) return "ok"; // verification became unavailable; don't double-nudge blind
+    if (c > baseline) return "ok";
+  }
+  console.error(`[github] reopen nudge ${repo}#${n} started no new run for ${sha} -> falling back to draft toggle`);
+  return toggleDraft(run, repo, n, deps);
 }
 
 /** Mark a DRAFT pull request ready for review (un-draft it). Dual-transport: gh shells out to

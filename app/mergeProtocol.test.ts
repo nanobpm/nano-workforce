@@ -450,3 +450,11 @@ test("loadMergeProtocolChecked: every descriptor read (AGENTS.md AND the .json f
   assertEquals(seen.every((s) => s === ac.signal), true);
   _clearMergeProtocolCache();
 });
+
+test("freshHeadRunAction: toggle = non-destructive draft toggle for a ready PR, mark-ready for a draft (#1257)", () => {
+  const TOGGLE = parseMergeProtocol({ freshHeadRun: "toggle", land: { method: "gh-merge" } });
+  assertEquals(TOGGLE.freshHeadRun, "toggle");
+  assertEquals(freshHeadRunAction(TOGGLE, "waiting", 0, false), "toggle");
+  assertEquals(freshHeadRunAction(TOGGLE, "draft", 0, true), "ready");
+  assertEquals(freshHeadRunAction(TOGGLE, "waiting", 1, false), null);
+});

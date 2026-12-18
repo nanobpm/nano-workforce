@@ -243,3 +243,48 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
   const again = (await handler({ ...job, jobKey: "12" }, app)) as Record<string, unknown>;
   assertEquals(again.mergeState, "ready");
 });
+
+// PR #1307 review: the poller's bounded fresh-head-run nudges can exhaust AFTER the mergeable-wait
+// timer withdrew the `merge-ready` subscription. The probe (the live token) must escalate
+// `no-head-run` itself from the shared exhaustion predicate, and reset the budget once it does.
+const REOPEN: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, freshHeadRun: "reopen", requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] };
+async function runWithRow(row: Record<string, unknown> | null, parked = true): Promise<{ out: Record<string, unknown>; resets: string[] }> {
+  const resets: string[] = [];
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => row as never,
+    resetFreshHeadRun: async (_d, k) => {
+      resets.push(k);
+      return parked;
+    },
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  return { out: (await handler(job, app)) as Record<string, unknown>, resets };
+}
+
+test("merge-stall-probe: exhausted fresh-head-run budget on this head escalates no-head-run and resets (PR #1307)", async () => {
+  const { out, resets } = await runWithRow({ fresh_head_run_head: "abc", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z" });
+  assertEquals(out.mergeState, "no-head-run");
+  assertEquals(resets, ["o/r#1"]);
+});
+
+test("merge-stall-probe: a lost park (row already left waiting_merge, e.g. a concurrent poll) never routes no-head-run (PR #1307)", async () => {
+  const { out, resets } = await runWithRow({ fresh_head_run_head: "abc", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z" }, false);
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(resets, ["o/r#1"]);
+});
+
+test("merge-stall-probe: a budget for an OLD head (late head change) is not exhausted — keeps waiting (PR #1307)", async () => {
+  const { out, resets } = await runWithRow({ fresh_head_run_head: "old", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z" });
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(resets, []);
+});
+
+test("merge-stall-probe: an unreadable PR row never fabricates no-head-run (PR #1307)", async () => {
+  const { out } = await runWithRow(null);
+  assertEquals(out.mergeState, "waiting");
+});

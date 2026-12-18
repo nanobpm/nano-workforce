@@ -74,6 +74,7 @@ import {
   enqueueViaComment,
   ensureFreshHeadRun,
   ensurePromotionPr,
+  type FreshHeadRunOutcome,
   fetchBranchHead,
   fetchDefaultBranch,
   fetchDraftHold,
@@ -92,10 +93,12 @@ import {
   isNotAPullRequestError,
   type MergeMethod,
   markPullRequestReady,
+  NUDGE_GH_TIMEOUT_MS,
   nativeMergeArmed,
   type PrState,
   prefetchPrSnapshots,
   removeCopilotReviewer,
+  reopenPullRequest,
   requestCopilotReview,
   runGh,
   runInPollPass,
@@ -137,6 +140,7 @@ import {
   type MergeProtocol,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { holdsNwfCloseOwnership, isNwfRecoveryRunTerminal } from "./nwfCloseOwnership.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
@@ -538,6 +542,14 @@ export interface PullRequest {
   // Merge-protocol liveness (012_merge_protocol_attempt.sql): head commit last nudged by the
   // frugal-CI fresh-head-run remedy. A rebase changes the head and therefore permits a new nudge.
   fresh_head_run_head: string | null;
+  // Issue #1257 (174_pr_nwf_closed_at.sql): set when nwf's own close+reopen nudge CLOSED the PR and
+  // every reopen attempt failed. The merge path reopens such a PR (escalating if it can't) instead of
+  // abandoning it as closed-by-a-human. NULL/absent = nwf did not leave it closed.
+  nwf_closed_at?: string | null;
+  // PR #1307 review (176_pr_fresh_head_run_retry.sql): nudges attempted for `fresh_head_run_head` and
+  // when the last one fired — the bounded, backed-off retry state of the fresh-head-run remedy.
+  fresh_head_run_attempts?: number | null;
+  fresh_head_run_at?: string | null;
   // Cooperative abandon check (015_pr_abandon_token.sql, issue #76): the per-PR capability token a
   // running agent curls (GET /app/api/hooks/abandon?token=…) to learn whether this run was cancelled before
   // it performs a side effect. Minted at submit, reused across the convergence + merge instances.
@@ -3567,7 +3579,14 @@ async function classifyWaveTarget(
   }
   const liveness = classifyPrLiveness(st);
   if (liveness === "merged") return "cleared";
-  if (liveness === "closed") return "closed";
+  if (liveness === "closed") {
+    // Issue #1257: a PR nwf ITSELF closed (the frugal-CI reopen nudge, `nwf_closed_at` set) is not
+    // abandoned — the merge stage's {@link healNwfClosedPr} owns reopening/escalating it. Keep it
+    // blocking the wave so this pass can never abandon it (and release the next wave) first.
+    // Ownership is released when its run ends: a stale marker on a terminal run never pins the wave.
+    if (tracked != null && holdsNwfCloseOwnership(tracked)) return "pending";
+    return "closed";
+  }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }
 
@@ -3733,10 +3752,30 @@ async function advanceIfTerminalOutOfBand(
   pr: { repo: string; number: number | string; pr_key: string; status: string },
   token: string,
   st?: PrState | null,
+  observation?: NwfCloseObservation,
 ): Promise<boolean> {
+  // The observation token must be taken BEFORE the live read it vouches for (PR #1307 review).
+  const obs = st !== undefined ? (observation ?? null) : beginNwfCloseObservation(pr.pr_key);
   const state = st !== undefined ? st : await fetchPrState(pr.repo, pr.number, token);
-  const liveness = classifyPrLiveness(state);
-  if (liveness !== "merged" && liveness !== "closed") return false;
+  const live = classifyPrLiveness(state);
+  await clearNwfClosedMarkerIfOpen(data, pr.pr_key, live, obs);
+  if (live !== "merged" && live !== "closed") return false;
+  // Issue #1257: a PR nwf ITSELF left closed (a failed reopen after the frugal-CI close) is not a
+  // human close — reopen it and re-poll next pass instead of routing it to abandonment. If it still
+  // won't reopen, fall through: `attempt-merge` sees the same marker and raises the actionable
+  // "nwf closed this PR and could not reopen it" escalation (never a silent abandon).
+  let liveness = live;
+  if (liveness === "closed") {
+    const healed = await healNwfClosedPr(data, pr.pr_key, pr.repo, pr.number, reopenPullRequest, {
+      readLiveness: async () =>
+        classifyPrLiveness(
+          await fetchPrState(pr.repo, pr.number, token, { timeoutMs: NWF_RECOVERY_PROBE_TIMEOUT_MS }).catch(() => null),
+        ),
+    });
+    if (healed === "reopened") return true;
+    // PR #1307 review: merged concurrently during recovery — merged wins over the stale closed read.
+    if (healed === "merged") liveness = "merged";
+  }
   const fromStatus = pr.status; // capture before flip: flipToMergingThenPublish mutates it to `merging`
   await flipToMergingThenPublish(
     data,
@@ -3769,17 +3808,209 @@ export async function promoteDraftUnlessHeld(
   return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
 }
 
+/** The ONE canonical handler for a closed PR that nwf itself closed (issue #1257). The frugal-CI
+ * `reopen` nudge closes then reopens; when every reopen failed, {@link maybeEnsureFreshHeadRun}
+ * records `nwf_closed_at`. Shared by the poller's out-of-band pre-check and the `pr.merge` worker's
+ * closed short-circuit so both treat such a PR as "needs a reopen", never as abandoned:
+ *   • `not-ours`     — no marker: a genuine out-of-band close; the caller abandons as before.
+ *   • `reopened`     — reopened (with retry) and the marker cleared; the caller re-polls.
+ *   • `still-closed` — nwf closed it and still cannot reopen it; the caller must ESCALATE.
+ * `reopen` is injectable for tests. */
+export async function healNwfClosedPr(
+  data: DataLayer,
+  prKey: string,
+  repo: string,
+  number: number | string,
+  reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequest,
+  opts: { readLiveness?: () => Promise<ReturnType<typeof classifyPrLiveness>>; probeTimeoutMs?: number } = {},
+): Promise<"not-ours" | "reopened" | "still-closed" | "run-terminal" | "merged"> {
+  const row = await prs(data).get(prKey);
+  if (row?.nwf_closed_at == null || row.nwf_closed_at === "") return "not-ours";
+  // PR #1307 review (1): recovery must never reopen a PR whose owning run is terminal/cancelled. A
+  // cancel derives `abandoned` on the tracking VIEW (the base row may still be a live transient), so
+  // read BOTH; any terminal edge drops the marker and leaves the PR closed (no side effect).
+  const tracked = await prsTracking(data).get(prKey).catch(() => null);
+  if (isNwfRecoveryRunTerminal(row.status, tracked?.derived_status)) {
+    await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
+    console.log(`[poller] skip reopen: owning run is terminal (${tracked?.derived_status ?? row.status}) -> ${prKey}`);
+    return "run-terminal";
+  }
+  const readLiveness =
+    opts.readLiveness ??
+    (async () =>
+      classifyPrLiveness(
+        await fetchPrState(repo, number, process.env.GITHUB_TOKEN ?? "", { timeoutMs: NWF_RECOVERY_PROBE_TIMEOUT_MS }).catch(
+          () => null,
+        ),
+      ));
+  // PR #1307 review (2): a PR merged concurrently is MERGED, never failed/orphaned. Re-read the live
+  // state before the reopen and again after a failed reopen (the race window); merged wins.
+  // PR #1307 review: EVERY probe (default or caller-supplied) is bounded here — a hung read is
+  // `unknown`, so recovery proceeds and the poller is never stalled by one PR.
+  const probeTimeoutMs = opts.probeTimeoutMs ?? NWF_RECOVERY_PROBE_TIMEOUT_MS;
+  const mergedNow = async () => (await boundedLiveness(readLiveness, probeTimeoutMs)) === "merged";
+  if (await mergedNow()) {
+    await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
+    return "merged";
+  }
+  // PR #1307 review: take the observation BEFORE reopening, and clear only via the generation-checked
+  // helper — a delayed OPEN confirmation must never erase a NEWER nudge's marker (persisted after
+  // this reopen started), or a restart before that nudge finishes strands an unmarked closed PR.
+  const observation = beginNwfCloseObservation(prKey);
+  if (!(await reopen(repo, number).catch(() => false))) {
+    if (await mergedNow()) {
+      await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
+      return "merged";
+    }
+    return "still-closed";
+  }
+  await clearNwfClosedMarkerIfOpen(data, prKey, "open", observation);
+  console.log(`[poller] reopened PR nwf had left closed (fresh-head-run nudge) -> ${prKey}`);
+  return "reopened";
+}
+
+/** Deadline for one nwf-close recovery liveness probe (PR #1307 review). */
+export const NWF_RECOVERY_PROBE_TIMEOUT_MS = 15_000;
+
+/** Run a liveness probe under an enforced deadline; expiry or failure reads as `unknown`. */
+async function boundedLiveness(
+  read: () => Promise<ReturnType<typeof classifyPrLiveness>>,
+  timeoutMs: number,
+): Promise<ReturnType<typeof classifyPrLiveness> | "unknown"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<"unknown">((resolve) => {
+    timer = setTimeout(() => resolve("unknown"), timeoutMs);
+  });
+  try {
+    return await Promise.race([read().catch(() => "unknown" as const), expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export { isNwfRecoveryRunTerminal } from "./nwfCloseOwnership.ts";
+
+/** PR keys with a close+reopen nudge currently in flight in this process (PR #1307 review). While a
+ * key is present, {@link maybeEnsureFreshHeadRun} owns its `nwf_closed_at` marker and
+ * {@link clearNwfClosedMarkerIfOpen} leaves it alone. Exported for tests. */
+export const nwfCloseNudgesInFlight = new Set<string>();
+
+/** Per-PR nudge generation, bumped when a close+reopen nudge STARTS and when it ENDS (PR #1307
+ * review). A live-state observation is only trusted to clear `nwf_closed_at` when it was begun with
+ * no nudge in flight and no nudge has started or finished since — otherwise the OPEN it saw may
+ * predate the nudge's close (read started before the nudge, or overlapped a nudge that has since
+ * ended), and clearing would drop recovery ownership of a PR that is now closed. */
+const nwfCloseNudgeGeneration = new Map<string, number>();
+function bumpNwfCloseNudgeGeneration(prKey: string): void {
+  nwfCloseNudgeGeneration.set(prKey, (nwfCloseNudgeGeneration.get(prKey) ?? 0) + 1);
+}
+
+/** Opaque token for one live-state read; `null` means "untrusted, never clear". */
+export type NwfCloseObservation = number | null;
+
+/** Take an observation token. Call it BEFORE issuing the live GitHub read it will vouch for. */
+export function beginNwfCloseObservation(prKey: string): NwfCloseObservation {
+  if (nwfCloseNudgesInFlight.has(prKey)) return null;
+  return nwfCloseNudgeGeneration.get(prKey) ?? 0;
+}
+
+function nwfCloseObservationStillValid(prKey: string, observation: NwfCloseObservation): boolean {
+  return (
+    observation !== null &&
+    !nwfCloseNudgesInFlight.has(prKey) &&
+    (nwfCloseNudgeGeneration.get(prKey) ?? 0) === observation
+  );
+}
+
+/** Clear a stale `nwf_closed_at` marker once the PR is seen OPEN by anyone's hand (issue #1257). The
+ * marker means "nwf closed this PR and it is still closed"; once the PR is open again — whether nwf's
+ * own reopen succeeded or a human ran `gh pr reopen` after the escalation — it no longer holds, and
+ * leaving it set would misclassify a LATER deliberate human close as nwf's and override the human's
+ * abandon intent. Every live-state read on the merge path (poller pre-check, `pr.merge` worker) calls
+ * this, so the marker's lifetime is bounded by the observed close. Idempotent; a no-op off `open`. */
+export async function clearNwfClosedMarkerIfOpen(
+  data: DataLayer,
+  prKey: string,
+  liveness: ReturnType<typeof classifyPrLiveness>,
+  observation: NwfCloseObservation,
+): Promise<boolean> {
+  if (liveness !== "open") return false;
+  // PR #1307 review: an OPEN read that races an in-flight close+reopen nudge (marker persisted, close
+  // not yet landed) must NOT clear the intent — a restart after the close would otherwise leave an
+  // unmarked CLOSED PR that recovery abandons as human-closed. The nudge owns the marker while active.
+  // The generation check also rejects a stale read delivered after a nudge started OR finished.
+  if (!nwfCloseObservationStillValid(prKey, observation)) return false;
+  const row = await prs(data).get(prKey);
+  if (row?.nwf_closed_at == null || row.nwf_closed_at === "") return false;
+  // Re-validate after the await: a nudge may have started while `.get()` was pending. No await
+  // separates this check from issuing the update, so a nudge's own marker write queues after it.
+  if (!nwfCloseObservationStillValid(prKey, observation)) return false;
+  await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
+  console.log(`[poller] PR seen open again -> cleared stale nwf_closed_at marker ${prKey}`);
+  return true;
+}
+
+/** The actionable escalation question for a PR nwf closed and could not reopen (issue #1257). */
+export function nwfClosedEscalationQuestion(
+  repo: string,
+  number: number | string,
+  closedAt: string | null | undefined,
+): string {
+  return (
+    `nano-workforce closed ${repo}#${number}${closedAt ? ` at ${closedAt}` : ""} to trigger a fresh CI run ` +
+    "(the merge protocol's close+reopen nudge) and could NOT reopen it — every reopen attempt failed. " +
+    "The PR was not closed by a human and has NOT been abandoned. Reopen it on GitHub " +
+    `(gh pr reopen ${number} --repo ${repo}), then reply to retry the merge.`
+  );
+}
+
+/** Max fresh-head-run nudges per head before the merge loop escalates (PR #1307 review). */
+export const FRESH_HEAD_RUN_MAX_ATTEMPTS = 5;
+/** Backoff before retry `n` (1-based count of attempts already made): 1m, 2m, 4m, 4m (capped 4m).
+ * After the FINAL attempt the same window is a verification window: exhaustion is reported only once
+ * it elapses, so the last nudge (bounded by `NUDGE_GH_TIMEOUT_MS` per GitHub call) has finished and
+ * been re-verified before anyone escalates `no-head-run` (PR #1307 review).
+ * PR #1307 review: the WHOLE schedule (sum over attempts 1..MAX incl. the final window = 15m) must finish well inside
+ * the merge loop's mergeable-wait timer (`DEFAULT_MERGEABLE_WAIT_TIMEOUT`, 30m), so the exhaustion
+ * escalation is published while the `merge-ready` subscription is still live — never after the
+ * timer has withdrawn it (which would strand the row at unscanned `merging`). Guarded by a test. */
+export function freshHeadRunBackoffMs(attempts: number): number {
+  return Math.min(60_000 * 2 ** Math.max(0, attempts - 1), 4 * 60_000);
+}
+
+/** The retry gate for a fresh-head-run nudge on `head` (PR #1307 review). The nudge is NOT one-shot:
+ * the caller only reaches it while the head still has NO required run (verified on every pass by
+ * {@link freshHeadRunAction}'s presence count), so a recorded attempt means "the last recovery did not
+ * produce a run". `fresh` = first attempt on this head; `retry` = backoff elapsed, nudge again;
+ * `backoff` = wait; `exhausted` = {@link FRESH_HEAD_RUN_MAX_ATTEMPTS} reached → escalate. Pure. */
+export function freshHeadRunRetryGate(
+  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+  head: string | null,
+  nowMs: number,
+): "fresh" | "retry" | "backoff" | "exhausted" {
+  if (!head || pr.fresh_head_run_head !== head) return "fresh";
+  const attempts = Math.max(1, Number(pr.fresh_head_run_attempts ?? 1) || 1); // legacy one-shot row = 1
+  const last = Date.parse(String(pr.fresh_head_run_at ?? ""));
+  // The final attempt's window doubles as its verification window: never "exhausted" while the last
+  // nudge may still be in flight / unverified (PR #1307 review).
+  if (Number.isFinite(last) && nowMs - last < freshHeadRunBackoffMs(attempts)) return "backoff";
+  return attempts >= FRESH_HEAD_RUN_MAX_ATTEMPTS ? "exhausted" : "retry";
+}
+
+/** Outcome of {@link maybeEnsureFreshHeadRun}: `none` — no remedy applies; `applied` — a nudge was
+ * performed (re-poll; the next pass re-verifies a run exists); `attempted` — a nudge was selected but
+ * failed (recorded, retried after backoff); `backoff` — waiting out the retry window; `exhausted` —
+ * every bounded retry failed to produce a run → the caller escalates. */
+export type FreshHeadRunResult = "none" | "applied" | "attempted" | "backoff" | "exhausted";
+
 /** Frugal-CI fresh-head-run self-heal, shared by the `"waiting"` and `"draft"` merge verdicts
  * (issue #454). Both verdicts feed the same {@link freshHeadRunAction} decision — when the repo's
- * merge protocol wants a fresh head run and this head has not been nudged yet, produce one
- * (mark-ready / reopen) and record the head so we fire at most once per landing attempt. Returns
- * `true` only when the self-heal was **actually applied** (the caller should re-poll); returns
- * `false` when no self-heal applies **or** the action was selected but failed (`ok === false`, e.g.
- * missing permission / repo policy) — so a caller that gates escalation on this (the `"draft"`
- * branch) falls through to the actionable escalation instead of `continue`-looping forever on a
- * self-heal that can never succeed. One implementation so the two verdicts can never drift (attempt
- * de-dupe, persistence, logging). `ensure` is injectable for tests; production uses the real
- * {@link ensureFreshHeadRun}. */
+ * merge protocol wants a fresh head run and the head has NO required run, produce one (mark-ready /
+ * reopen). Recovery is VERIFIED, never assumed (PR #1307 review): every pass re-reads the required-run
+ * presence for the head, and while it is still missing the nudge is retried — as the non-destructive
+ * draft/ready toggle — with exponential backoff, escalating (`exhausted`) only after
+ * {@link FRESH_HEAD_RUN_MAX_ATTEMPTS} attempts. A rebase changes the head and resets the budget.
+ * `ensure`/`readState`/`nowMs` are injectable for tests. */
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -3790,26 +4021,245 @@ export async function maybeEnsureFreshHeadRun(
   st: PrState,
   pr: PullRequest,
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
-  readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
-): Promise<boolean> {
-  const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
-    headRefOid: st.headRefOid,
-    lastActionHeadRefOid: pr.fresh_head_run_head,
-  });
-  if (!action) return false;
+  token = "",
+  readState: typeof fetchPrState = fetchPrState,
+  nowMs: () => number = Date.now,
+  readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, token || (process.env.GITHUB_TOKEN ?? "")),
+): Promise<FreshHeadRunResult> {
+  const selected = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft);
+  if (!selected) return "none";
   // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
   // promotion like any other and must honour the hold on EVERY caller, not only the ones that checked
   // first. Fails closed: an unreadable timeline (`null`) counts as held.
-  if (action === "ready" && st.isDraft && (await readDraftHold(repo, number)) !== false) {
+  if (selected === "ready" && st.isDraft && (await readDraftHold(repo, number)) !== false) {
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
+    return "none";
+  }
+  const head = st.headRefOid ?? null;
+  const gate = freshHeadRunRetryGate(pr, head, nowMs());
+  if (gate === "exhausted") {
+    console.error(`[poller] ${verdict} -> fresh head run: no run for ${head} after ${FRESH_HEAD_RUN_MAX_ATTEMPTS} nudges -> escalate ${prKey}`);
+    return "exhausted";
+  }
+  if (gate === "backoff") return "backoff";
+  // A retry means the previous recovery produced no run: use the non-destructive draft/ready toggle
+  // (never a second close), which fires a fresh `pull_request` event on the same head.
+  const action = gate === "retry" && selected === "reopen" ? "toggle" : selected;
+  const attempts = gate === "retry" ? Math.max(1, Number(pr.fresh_head_run_attempts ?? 1) || 1) + 1 : 1;
+  // Record the attempt BEFORE acting, so a crash mid-nudge still counts it (bounded, never a hot loop).
+  // PR #1307 review: the record is a durable CLAIM — a compare-and-set on the row still being
+  // `waiting_merge` with the exact budget this (possibly stale) snapshot saw. A concurrent
+  // `parkForNoHeadRunEscalation` (status → `merging`, budget reset) or another pass's claim makes it
+  // lose, and a lost claim performs NO side effect (no close/reopen racing the escalation).
+  // A destructive nudge owns the close-intent marker from this point (synchronously, before any
+  // await), so a racing OPEN read can never clear the intent mid-claim; a lost claim releases it.
+  const destructive = action === "reopen";
+  if (destructive) {
+    nwfCloseNudgesInFlight.add(prKey);
+    bumpNwfCloseNudgeGeneration(prKey);
+  }
+  const claimed = await claimFreshHeadRunAttempt(data, prKey, pr, head, attempts, new Date(nowMs()).toISOString()).catch(
+    (err: unknown) => {
+      if (destructive) {
+        nwfCloseNudgesInFlight.delete(prKey);
+        bumpNwfCloseNudgeGeneration(prKey);
+      }
+      throw err;
+    },
+  );
+  if (!claimed) {
+    if (destructive) {
+      nwfCloseNudgesInFlight.delete(prKey);
+      bumpNwfCloseNudgeGeneration(prKey);
+    }
+    console.log(`[poller] ${verdict} -> fresh head run: claim lost (row left waiting_merge or budget moved) -> skip ${prKey}`);
+    return "backoff";
+  }
+  // Issue #1257 review: persist the close INTENT before the destructive `reopen` nudge, so a restart
+  // mid-retry (or a lost close response) can never leave an UNMARKED closed PR the merge path would
+  // abandon as human-closed. Cleared only once the PR is confirmed open (`ok`, or a reconciled
+  // `failed`); kept on `left-closed`/throw — `clearNwfClosedMarkerIfOpen` drops it if seen open.
+  if (destructive) {
+    await prs(data).update(prKey, { nwf_closed_at: now(), updated_at: now() });
+  }
+  // PR #1307 review: verify the nudge by the SAME required-check-aware presence count that selected
+  // the action — a raw workflow-run count would accept an ancillary run while the required one is
+  // still missing.
+  const countHeadRuns = async (sha: string): Promise<number | null> => {
+    // PR #1307 review: bounded like the close/reopen commands — a hung read rejects → null (unknown).
+    const live = await readState(repo, number, token, { timeoutMs: NUDGE_GH_TIMEOUT_MS }).catch(() => null);
+    if (live == null || live.headRefOid !== sha) return null;
+    const c = headRunPresenceCount(protocol, live);
+    return c < 0 ? null : c;
+  };
+  // PR #1307 review: hold the in-flight guard (and generation ownership) through EVERY outcome-marker
+  // write, not just the GitHub calls — releasing it first lets a racing OPEN read clear the marker
+  // before the `left-closed` branch writes it back, mislabelling a later human close as nwf's.
+  let outcome: FreshHeadRunOutcome;
+  try {
+    outcome = await ensure(repo, number, action, { headSha: head, countHeadRuns }).catch(
+      (): FreshHeadRunOutcome => (destructive ? "left-closed" : "failed"),
+    );
+    if (destructive && outcome !== "left-closed") {
+      await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
+    }
+    if (outcome === "left-closed") {
+      // Issue #1257: nwf closed the PR and could not reopen it. Keep the marker — the merge path's
+      // closed-PR handling reopens instead of abandoning (escalating if the reopen still fails); once
+      // reopened, the next pass re-verifies the head run and retries the (non-destructive) nudge.
+      await prs(data).update(prKey, { nwf_closed_at: now(), updated_at: now() });
+    }
+  } finally {
+    if (destructive) {
+      nwfCloseNudgesInFlight.delete(prKey);
+      bumpNwfCloseNudgeGeneration(prKey);
+    }
+  }
+  if (outcome === "left-closed") {
+    console.error(`[poller] ${verdict} -> fresh head run (${action}) LEFT THE PR CLOSED (reopen failed) -> ${prKey}`);
+    return "attempted";
+  }
+  const ok = outcome === "ok";
+  console.log(`[poller] ${verdict} -> fresh head run (${action}, attempt ${attempts}) ${ok ? "requested" : "failed"} -> ${prKey}`);
+  return ok ? "applied" : "attempted";
+}
+
+/** Durably claim fresh-head-run attempt `attempts` on `head` (PR #1307 review): ONE conditional
+ * UPDATE that only succeeds while the row is still `waiting_merge` AND its budget columns still equal
+ * the snapshot `prev` the caller decided on. Returns false (nothing written) on a lost race. */
+export async function claimFreshHeadRunAttempt(
+  data: DataLayer,
+  prKey: string,
+  prev: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+  head: string | null,
+  attempts: number,
+  at: string,
+): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      "UPDATE pull_requests SET fresh_head_run_head = ?, fresh_head_run_attempts = ?, fresh_head_run_at = ?, updated_at = ? " +
+        "WHERE pr_key = ? AND status = ? AND fresh_head_run_head IS ? AND fresh_head_run_attempts IS ? AND fresh_head_run_at IS ?",
+      [
+        head,
+        attempts,
+        at,
+        now(),
+        prKey,
+        "waiting_merge",
+        prev.fresh_head_run_head ?? null,
+        prev.fresh_head_run_attempts ?? null,
+        prev.fresh_head_run_at ?? null,
+      ],
+    );
+  return res.changed > 0;
+}
+
+/** PR #1307 review: the merge-stall-probe's `no-head-run` handoff, as ONE durable compare-and-set —
+ * park the row on the non-pollable `merging` (only if it is still `waiting_merge`) AND reset the
+ * budget in the same statement, so a concurrent poll can never start another destructive nudge in
+ * the window before `pr.persist-escalation` writes `escalated`. Returns false (nothing written) when
+ * the row left `waiting_merge` or its budget moved concurrently. */
+export async function parkForNoHeadRunEscalation(
+  data: DataLayer,
+  prKey: string,
+  prev: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+): Promise<boolean> {
+  // PR #1307 review: compare the budget the probe JUDGED exhausted too — a concurrent claim for a new
+  // head changes these columns, so the park loses instead of clearing that head's live claim.
+  const res = await data
+    .open()
+    .exec(
+      "UPDATE pull_requests SET status = ?, fresh_head_run_head = NULL, fresh_head_run_attempts = 0, fresh_head_run_at = NULL, updated_at = ? " +
+        "WHERE pr_key = ? AND status = ? AND fresh_head_run_head IS ? AND fresh_head_run_attempts IS ? AND fresh_head_run_at IS ?",
+      [
+        "merging",
+        now(),
+        prKey,
+        "waiting_merge",
+        prev.fresh_head_run_head ?? null,
+        prev.fresh_head_run_attempts ?? null,
+        prev.fresh_head_run_at ?? null,
+      ],
+    );
+  return res.changed > 0;
+}
+
+/** Reset the fresh-head-run retry budget (after the exhausted escalation is raised), so a human's
+ * "retry" reply re-arms the bounded nudge loop instead of re-escalating immediately. */
+export async function resetFreshHeadRunAttempts(data: DataLayer, prKey: string): Promise<void> {
+  await prs(data).update(prKey, { fresh_head_run_head: null, fresh_head_run_attempts: 0, fresh_head_run_at: null, updated_at: now() });
+}
+
+/** Publish a `merge-ready` escalation from `waiting_merge` and — only when `resetBudget` and the
+ * handoff SUCCEEDED — reset the fresh-head-run retry budget (PR #1307 review). A failed publish
+ * (throws; the helper restores `waiting_merge`) or a lost compare-and-set (`false`) keeps the
+ * exhausted state, so the next pass re-escalates instead of starting a new budget. */
+export async function escalateThenResetFreshHeadRun(
+  data: DataLayer,
+  engine: EngineClient,
+  prKey: string,
+  resetBudget: boolean,
+  message: Parameters<EngineClient["publishMessage"]>[0],
+  processKey: string | null = null,
+): Promise<boolean> {
+  // PR #1307 review: the bounded nudge retries (and a late head change resetting them) can outlast the
+  // `merge-ready` subscription — once `wait-mergeable-timeout` fires, the token is in the
+  // stall-probe/re-poll loop and a publish is silently dropped, stranding the row at unscanned
+  // `merging` with its budget cleared. Confirm the subscription is LIVE before flipping; when it is
+  // not, keep `waiting_merge` + the exhausted budget and let `merge-stall-probe` (which reads the same
+  // budget via {@link freshHeadRunExhaustedFor}) route the escalation through the active token.
+  if (processKey && (await mergeReadySubscription(engine, processKey)) === false) {
+    console.log(`[poller] ${prKey} merge-ready subscription not active — deferring ${message.name} to merge-stall-probe`);
     return false;
   }
-  const ok = await ensure(repo, number, action).catch(() => false);
-  if (ok && st.headRefOid) {
-    await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+  const handedOff = await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", message);
+  if (handedOff && resetBudget) await resetFreshHeadRunAttempts(data, prKey);
+  return handedOff;
+}
+
+/** Is the merge instance parked on the `wait-mergeable` message catch (PR #1307 review)? `true`/`false`
+ * when the engine answers; `null` when it cannot (no search seam / read error) — the caller then keeps
+ * the legacy publish path rather than wedging on an unknown. */
+export async function mergeReadySubscription(
+  engine: Partial<Pick<EngineClient, "searchElementInstances">>,
+  processKey: string,
+): Promise<boolean | null> {
+  if (typeof engine.searchElementInstances !== "function") return null;
+  try {
+    // The waiting token sits ACTIVE on the `gw-merge-wait` event-based gateway on engine-wasm 0.22
+    // (the `wait-mergeable` catch is only activated once its message fires — issue #1247), while
+    // other engines activate the catch itself: either one means the `merge-ready` subscription is live.
+    for (const elementId of ["gw-merge-wait", "wait-mergeable"]) {
+      const rows = await engine.searchElementInstances({ processInstanceKey: processKey, elementId, state: "ACTIVE" });
+      if (rows.length > 0) return true;
+    }
+    return false;
+  } catch {
+    return null;
   }
-  console.log(`[poller] ${verdict} -> fresh head run (${action}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
-  return ok;
+}
+
+/** The shared "every bounded fresh-head-run nudge failed for this head" predicate — ONE derivation used
+ * by the poller (via {@link maybeEnsureFreshHeadRun}) and by `merge-stall-probe`, so the stall-probe
+ * path escalates `no-head-run` when the mergeable-wait timer has already withdrawn the subscription. */
+export function freshHeadRunExhaustedFor(
+  protocol: MergeProtocol,
+  verdict: "ready" | "waiting" | "conflict" | "blocked" | "draft",
+  st: PrState,
+  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+  nowMs: number,
+): boolean {
+  if (!freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft)) return false;
+  return freshHeadRunRetryGate(pr, st.headRefOid ?? null, nowMs) === "exhausted";
+}
+
+/** Reset the module-level close-nudge tracking (in-flight set + generations). Test isolation only:
+ * every test touching that state calls it in `beforeEach` so a leaked generation from one test can
+ * never mask (or fake) another's generation-check result. */
+export function resetNwfCloseNudgeStateForTests(): void {
+  nwfCloseNudgesInFlight.clear();
+  nwfCloseNudgeGeneration.clear();
 }
 
 /** How long a TERMINAL (`converged`/`abandoned`) held row stays eligible for the held-queue withdrawal
@@ -4653,6 +5103,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // `required_conversation_resolution`) surface as the `review-threads` verdict below instead
       // of polling as "waiting" until the mergeable-wait timer escalates the misleading
       // "mergeability never settled". One extra GraphQL read per pass per waiting PR.
+      const obs = beginNwfCloseObservation(prKey);
       const st = await fetchPrState(repo, number, token, { withReviewThreads: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal (merged/closed) → the shared pre-check publishes `merge-ready {ready}`,
@@ -4660,7 +5111,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // the loop (`mark-merged`) and whose closed short-circuit abandons a PR closed without merging
       // (#342/#350). Reuse the `st` we just read so we don't double-fetch. This is the proven terminal
       // path the whole class (#368) now shares.
-      if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st)) continue;
+      if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st, obs)) continue;
       // DEAD-OWNER guard (PR #922 review, round 5): a `waiting_merge` row with `process_key === null`
       // has NO live owner — the unfinished-handoff shape {@link handoffWaitingMergeToConvergence}
       // leaves when its `submitPr` failed after the merge instance was retired (the restore nulls the
@@ -4759,13 +5210,17 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         }
         // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
         // actionable escalation rather than looping forever.
+        let exhaustedDraft = false;
         if (protocol) {
-          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)) {
-            continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
-          }
+          const heal = await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, token, undefined, undefined, readDraftHold);
+          // applied → re-poll; attempted/backoff → keep retrying (bounded); none/exhausted → escalate.
+          if (heal === "applied" || heal === "attempted" || heal === "backoff") continue;
+          exhaustedDraft = heal === "exhausted";
         }
         // No applicable (or successful) promotion/self-heal → escalate so a human marks it ready.
-        await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
+        // PR #1307 review: reset the retry budget only AFTER a successful handoff — a failed publish
+        // (throws) or a lost compare-and-set (false) must keep the exhausted state for the next pass.
+        await escalateThenResetFreshHeadRun(data, engine, prKey, exhaustedDraft, {
           name: "merge-ready",
           correlationKey: prKey,
           variables: {
@@ -4773,7 +5228,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             failingChecks: st.failingChecks,
             failingChecksList: st.failingCheckNames.join("\n"),
           },
-        });
+        }, pr.process_key != null ? String(pr.process_key) : null);
         console.log(`[poller] draft (not validated / no self-heal) -> escalate mark-ready -> ${prKey}`);
         continue;
       }
@@ -4796,7 +5251,23 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
         }
         if (protocol) {
-          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token));
+          const heal = await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, token, undefined, undefined, (r, n) => fetchDraftHold(r, n, token));
+          if (heal === "exhausted") {
+            // PR #1307 review: every bounded, backed-off nudge failed to produce the required run for
+            // this head — escalate (never sit in `waiting` forever, never suppress the retries).
+            // Reset the budget only after a successful handoff (PR #1307 review) — see the draft arm.
+            await escalateThenResetFreshHeadRun(data, engine, prKey, true, {
+              name: "merge-ready",
+              correlationKey: prKey,
+              variables: {
+                mergeState: "no-head-run", // gw-mergeable → merge-esc-conflict (no-head-run FEEL question)
+                failingChecks: st.failingChecks,
+                failingChecksList: st.failingCheckNames.join("\n"),
+              },
+            }, pr.process_key != null ? String(pr.process_key) : null);
+            console.log(`[poller] waiting -> no required head run after bounded nudges -> escalate -> ${prKey}`);
+            continue;
+          }
         }
         continue; // GitHub still computing / checks pending
       }
@@ -4980,6 +5451,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // landing/mergeability timer re-arming meanwhile) is never cleared by this stale withdrawal.
       // No outstanding entry → an explicit empty-generation sentinel, never legacy unscoped semantics.
       const observedGeneration = queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
+      const obs = beginNwfCloseObservation(prKey);
       const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal FIRST (reusing `st`): a queued PR merged out-of-band lands
@@ -4987,7 +5459,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // pre-check re-arms it (`merge-evicted` → arm-merge) and block 2 abandons it — a closed queued
       // PR would otherwise wedge, since `queuedVerdict` calls a non-DIRTY closed PR merely "waiting"
       // (#368). The eviction check below still handles a live queue drop (conflict or CI-on-merge_group).
-      if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st)) continue;
+      if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st, obs)) continue;
       // MERGE-INTENT HOLD on an already-QUEUED run (issue #1140, PR #1314 review): withdrawing intent
       // must also withdraw the outstanding landing-queue entry, or the queue merges it while `/status`
       // says merge is disabled. Evict via the repo's landing protocol and keep reconciling this row
