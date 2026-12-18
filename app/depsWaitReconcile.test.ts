@@ -45,9 +45,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
           let changed = 0;
           for (const r of stores["pull_requests"] ?? []) {
             const owner = r.process_key == null ? "" : String(r.process_key);
-            if (r.pr_key === params[2] && r.status === params[3] && owner === params[4]) {
+            if (r.pr_key === params[3] && r.status === params[4] && owner === params[5]) {
               r.process_key = params[0];
               r.updated_at = params[1];
+              r.converged_at ??= params[2];
               changed++;
             }
           }
@@ -207,6 +208,8 @@ test("a missing row is restored (owned by the waiter) before the wake, so arm-me
   const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
   assertEquals([row?.repo, row?.number, row?.process_key, row?.status], ["o/r", 100, "PI-1", "merging"]);
   assertEquals(row?.abandon_token, "orig-tok", "the live instance's abandon token is preserved");
+  // Merge-stage marker: autoMerge=false adoption (submitPrCritical) keys merge-stage on converged_at.
+  assertEquals(typeof row?.converged_at === "string" && row.converged_at.length > 0, true, "converged_at restored");
   // arm-merge updates the existing row; the next pass's waiting_merge scan now sees it.
   await data.table("pull_requests", "pr_key").update("o/r#100", { status: "waiting_merge" });
   assertEquals((await data.table("pull_requests", "pr_key").find({ status: "waiting_merge" })).length, 1);
@@ -245,6 +248,7 @@ for (const processKey of [null, "PI-stale"]) {
     );
     const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
     assertEquals([row?.process_key, row?.status], ["PI-1", "merging"]);
+    assertEquals(typeof row?.converged_at === "string" && row.converged_at.length > 0, true, "converged_at stamped");
     // arm-merge updates only the status; the next waiting_merge pass must see the live owner and
     // must not start a convergence handoff (a null owner) or skip it as cancelled (a retired owner).
     await data.table("pull_requests", "pr_key").update("o/r#100", { status: "waiting_merge" });

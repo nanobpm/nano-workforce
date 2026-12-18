@@ -4715,11 +4715,15 @@ async function repairDepsWaiterOwner(
   const owner = recorded == null ? "" : String(recorded);
   if (owner === liveKey) return true;
   if (owner !== "" && (await engineInstanceActive(base, headers, owner)) !== false) return false;
+  const ts = now();
   const res = await data
     .open()
     .exec(
-      "UPDATE pull_requests SET process_key = ?, updated_at = ? WHERE pr_key = ? AND status = ? AND COALESCE(CAST(process_key AS TEXT), '') = ?",
-      [liveKey, now(), prKey, status, owner],
+      // Also stamp the merge-stage marker if it is missing (PR #1492 review): `submitPrCritical`
+      // recognises a merge-stage owner by `converged_at`, so a NULL one would make an operator's
+      // `autoMerge=false` hold exhaust its retries against this live merge loop.
+      "UPDATE pull_requests SET process_key = ?, updated_at = ?, converged_at = COALESCE(converged_at, ?) WHERE pr_key = ? AND status = ? AND COALESCE(CAST(process_key AS TEXT), '') = ?",
+      [liveKey, ts, ts, prKey, status, owner],
     );
   if (res.changed === 0) return false;
   console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
@@ -4777,6 +4781,9 @@ export async function reconcileStrandedDepsWaiters(
           status: "waiting_deps",
           current_round: 0,
           process_key: processKey,
+          // The waiter is a merge-stage owner: stamp the convergence marker `submitPrCritical`
+          // uses to recognise merge-stage adoption (PR #1492 review).
+          converged_at: ts,
           abandon_token: recovered ?? mintAbandonToken(),
           created_at: ts,
           updated_at: ts,
