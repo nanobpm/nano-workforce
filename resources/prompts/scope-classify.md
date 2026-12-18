@@ -80,7 +80,10 @@ the worker fence says held), and do not bother writing a result.
    repo's merge settings:
    `gh api repos/<owner>/<repo> --jq '{squash_merge_commit_title, squash_merge_commit_message, allow_merge_commit, allow_rebase_merge}'`.
    Commit bodies only matter when they survive the merge:
-   - `squash_merge_commit_message` is `COMMIT_MESSAGES` → scan commit bodies (below).
+   - `squash_merge_commit_message` is `COMMIT_MESSAGES` → scan every commit's **full
+     message — subject AND body** (below): the squash commit's body concatenates each
+     original commit's subject and body, so a `Closes #N` in **any** commit subject closes
+     #N on merge, even on a multi-commit PR.
    - `squash_merge_commit_message` is `PR_BODY` or `BLANK` → the squash commit does
      not carry the commit bodies, so a commit-body `Closes #N` **cannot** close
      anything via a squash merge. **Skip the commit-body scan** — unless
@@ -94,10 +97,13 @@ the worker fence says held), and do not bother writing a result.
      commit-body scan, for a single-commit PR still check that commit **subject** for closing
      keywords (cheap: `git log --format='%H %s' origin/<base>..<head>`) and treat a hit like
      one in the PR body. A **multi-commit** PR's squash subject is the PR title (already
-     checked above), so its commit subjects cannot reach the base branch — do **not** block
-     on them or ask for a history rewrite. Only check every commit subject when
-     `allow_merge_commit` or `allow_rebase_merge` is true (the original commits land), or
-     when the settings are unreadable (fail safe). When `squash_merge_commit_title` is
+     checked above); when `squash_merge_commit_message` is `PR_BODY` or `BLANK` **and**
+     neither `allow_merge_commit` nor `allow_rebase_merge` is true, its commit subjects
+     cannot reach the base branch — do **not** block on them or ask for a history rewrite.
+     This exemption does **not** apply under `COMMIT_MESSAGES` (the squash body carries
+     every subject). Check every commit subject when `squash_merge_commit_message` is
+     `COMMIT_MESSAGES`, when `allow_merge_commit` or `allow_rebase_merge` is true (the
+     original commits land), or when the settings are unreadable (fail safe). When `squash_merge_commit_title` is
      `PR_TITLE` (and no merge/rebase merge is allowed) commit subjects can be ignored.
 
    **Then, when the rules above call for it, scan the PR's commit messages for the same closing keywords.** Use the

@@ -171,8 +171,18 @@ test("scope-classify.md: commit bodies are scanned only when the repo's squash m
   );
   // A multi-commit squash takes the PR title as its subject: commit subjects must NOT block.
   assert(
-    /multi-commit\*\* pr's squash subject is the pr title[\s\S]{0,300}do \*\*not\*\* block/.test(lower),
+    /multi-commit\*\* pr's squash subject is the pr title[\s\S]{0,400}do \*\*not\*\* block/.test(lower),
     "multi-commit squash PRs must not be blocked on commit subjects",
   );
   assert(!lower.includes("still check every commit **subject**"), "must not regress to checking every subject");
+  // …but that exemption is limited to PR_BODY/BLANK: under COMMIT_MESSAGES the squash BODY carries every
+  // original subject, so a `Closes #N` in any subject closes #N (PR #1448 review).
+  assert(
+    /commit_messages` → scan every commit's \*\*full\s+message — subject and body\*\*/.test(lower),
+    "COMMIT_MESSAGES must scan every commit subject as well as body",
+  );
+  assert(
+    /exemption does \*\*not\*\* apply under `commit_messages`/.test(lower),
+    "the multi-commit subject exemption must not apply under COMMIT_MESSAGES",
+  );
 });
