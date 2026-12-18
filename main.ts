@@ -23,14 +23,15 @@ import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/ch
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
+import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
-import { beginGithubQuotaPass, endGithubQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, scheduleNextGithubPass } from "./app/githubTransient.ts";
+import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, reviewPassAllowed, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce, sampleGithubUsage } from "./app/service.ts";
+import { MAX_ROUNDS, pollOnce, pollReviews, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
 
 // Issue #959: register the app-owned, merge-aware `pull_requests__tracking` read model BEFORE the
@@ -245,10 +246,46 @@ async function pollLoop(): Promise<void> {
 // stored projection is required.
 if (app.data) void pollLoop();
 
+// Issue #1390: the review-wait pass also runs on its own faster cadence. A full `pollOnce` pass can
+// take ~10 minutes across many tracked PRs, so a PR that parked just after its slot was first visited
+// 15–20 minutes later and its review-wait timer could beat the poller to a landed review. This loop
+// visits every waiting_review PR every NANO_REVIEW_POLL_MS (quota-paced like the GitHub stages;
+// `pollReviews` skips itself while another review pass is in flight, so the two never overlap).
+const REVIEW_POLL_MS = Number(readEnvOr("NANO_REVIEW_POLL_MS"));
+let reviewTimer: ReturnType<typeof setTimeout> | null = null;
+async function reviewLoop(): Promise<void> {
+  try {
+    // Independent, quota-accounted schedule: NOT gated on the full pass being idle or due (a slow
+    // unrelated full-pass stage must not starve review checks), only on the shared quota pools.
+    // `pollReviews` still skips itself while another review pass is in flight (no overlap).
+    // gh mode hides response headers (review reads go through `runGh`), so refresh the quota
+    // observation here before the guard — otherwise this loop reuses the full loop's stale
+    // `remaining` and keeps spending after exhaustion. No-op on the token transport.
+    if (app.data) await sampleGhQuota();
+    // Budget on the REVIEW-sweep cost (measured around this call), not the full-poll cost.
+    if (app.data && reviewPassAllowed(REVIEW_POLL_MS)) {
+      beginGithubReviewQuotaPass();
+      try {
+        await pollReviews(app.data, engine, GITHUB_TOKEN);
+        // gh-transport review reads never refresh the tracker: re-sample before ending the
+        // measurement, or the delta reads 0 and under-budgets the sweep (as the full loop does).
+        await sampleGhQuota();
+      } finally {
+        endGithubReviewQuotaPass();
+      }
+    }
+  } catch (err) {
+    console.error("review poll error:", err);
+  }
+  if (!shuttingDown) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
+}
+if (app.data && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
+
 async function drainAndExit(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (pollTimer) clearTimeout(pollTimer);
+  if (reviewTimer) clearTimeout(reviewTimer);
   // Restore the original request listener set (drops the /console redirect wrapper).
   if (consoleRedirectTeardown) {
     try {

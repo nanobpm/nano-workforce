@@ -42,6 +42,18 @@ function memTable(rows: any[], key: string) {
   };
 }
 
+/** Emulates consumeReview's conditional UPDATE (params: id, ts, key, id, owner, since, status). */
+function memExec(rows: any[]) {
+  return {
+    exec: (_sql: string, p: unknown[]) => {
+      const r = rows.find((x) => x.pr_key === p[2]);
+      const ok = r !== undefined && (r.last_review_id ?? 0) < Number(p[3]) && (r.process_key ?? null) === p[4] && (r.waiting_since ?? null) === p[5] && r.status === p[6];
+      if (ok) Object.assign(r, { last_review_id: p[0], updated_at: p[1], status: r.status === "waiting_review" ? "converging" : r.status });
+      return Promise.resolve({ changed: ok ? 1 : 0 });
+    },
+  };
+}
+
 const REPO = "owner/repo";
 const NUMBER = 7;
 const HEAD_REF = "feat/x";
@@ -323,4 +335,108 @@ test("isFreshReview #920: notBefore compares instants, not strings (ms-precision
   assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:12Z" }, 1, "2026-11-04T21:38:11.500Z"), true);
   assertEquals(isFreshReview({ id: 2, submitted_at: "not-a-date" }, 1, "2026-11-04T21:38:11.500Z"), false);
   assertEquals(isFreshReview({ id: 2, submitted_at: "2026-11-04T21:38:11Z" }, 1, null), true);
+});
+
+test("#1390 pollReviews: a hung GitHub read is bounded per PR, cancelled at the deadline, and never pins the pass guard", async () => {
+  const row = prRow();
+  const data = { table: withTrackingViews((_n: string, key: string) => memTable([row], key)) } as any;
+  const { engine } = makeEngine();
+  let calls = 0;
+  let aborted = 0;
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = ((_u: unknown, init?: RequestInit) => {
+      calls++;
+      // Hang until aborted: only the poller's deadline cancellation can settle it.
+      return new Promise<Response>((_res, rej) => {
+        const done = () => {
+          aborted++;
+          rej(new Error("aborted"));
+        };
+        if (init?.signal?.aborted) done();
+        else init?.signal?.addEventListener("abort", done);
+      });
+    }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token", { perPrDeadlineMs: 30, log: () => {} });
+      assertEquals(calls > 0, true, "the first pass issued a read");
+      assertEquals(aborted, calls, "the deadline cancelled every hung read");
+      // The cancelled attempt released its slot: the next pass re-attempts the PR.
+      const first = calls;
+      await pollReviews(data, engine, "test-token", { perPrDeadlineMs: 30, log: () => {} });
+      assertEquals(calls > first, true, "the PR is polled again once its cancelled attempt settled");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+test("#1390 pollReviews: outstanding reads never exceed the cap, and a saturated timeout does not block a later healthy PR", async () => {
+  const rows = Array.from({ length: 4 }, (_, i) => ({ ...prRow(), pr_key: `${REPO}#${100 + i}`, number: 100 + i }));
+  const data = { table: withTrackingViews((_n: string, key: string) => memTable(rows, key)) } as any;
+  const { engine } = makeEngine();
+  let outstanding = 0;
+  let peak = 0;
+  const touched = new Set<string>();
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = ((u: unknown, init?: RequestInit) => {
+      const m = /pulls\/(\d+)/.exec(String(u));
+      if (m) touched.add(m[1]);
+      outstanding++;
+      peak = Math.max(peak, outstanding);
+      return new Promise<Response>((_res, rej) => {
+        const done = () => {
+          outstanding--;
+          rej(new Error("aborted"));
+        };
+        if (init?.signal?.aborted) done();
+        else init?.signal?.addEventListener("abort", done);
+      });
+    }) as typeof fetch;
+    try {
+      // Saturate: every PR's read hangs past its deadline.
+      await pollReviews(data, engine, "test-token", { concurrency: 2, perPrDeadlineMs: 20, log: () => {} });
+      assertEquals(peak <= 2, true, `outstanding reads ${peak} exceed the cap of 2`);
+      assertEquals(outstanding, 0, "timed-out reads were cancelled, not leaked");
+      // A healthy PR added later is still visited (the slots were released, no restart needed).
+      rows.length = 0;
+      rows.push({ ...prRow(), pr_key: `${REPO}#200`, number: 200 });
+      touched.clear();
+      await pollReviews(data, engine, "test-token", { concurrency: 2, perPrDeadlineMs: 20, log: () => {} });
+      assertEquals(touched.has("200"), true, "the later healthy PR was polled");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+});
+
+test("#1390 pollReviews: a head read cancelled at the deadline never consumes or publishes the (stale) review", async () => {
+  const row = prRow();
+  const data = { table: withTrackingViews((_n: string, key: string) => memTable([row], key)), open: () => memExec([row]) } as any;
+  const { engine, published } = makeEngine();
+  const posts: string[] = [];
+  const base = reviewFetch({ reviewCommitId: "SHA_OLD", branchHead: "SHA_NEW", posts });
+  const prevFetch = globalThis.fetch;
+  await withTokenTransport(async () => {
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      // The terminal-state + review reads answer; only the atomic branch-ref head read hangs.
+      if (!u.includes(`/git/ref/heads/`)) return base(url, init);
+      // The head read hangs until the deadline aborts it.
+      return new Promise<Response>((_res, rej) => {
+        if (init?.signal?.aborted) rej(new Error("aborted"));
+        else init?.signal?.addEventListener("abort", () => rej(new Error("aborted")));
+      });
+    }) as typeof fetch;
+    try {
+      await pollReviews(data, engine, "test-token", { perPrDeadlineMs: 30, log: () => {} });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+  assertEquals(published.length, 0, "a cancelled attempt publishes nothing");
+  assertEquals(row.last_review_id ?? 0, 0, "a cancelled attempt does not consume the review");
+  assertEquals(row.status, "waiting_review");
+  assertEquals(posts.length, 0, "a cancelled attempt does not nudge");
 });
