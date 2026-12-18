@@ -552,6 +552,9 @@ export interface PullRequest {
   fresh_head_run_at?: string | null;
   /** PR #1307 review: the merge-stall-probe job key whose park recorded a `no-head-run` verdict. */
   no_head_run_job_key?: string | null;
+  /** PR #1307 review (213): when the nudge claimed at `fresh_head_run_at` durably FINISHED (every
+   * GitHub call and outcome-marker write done). NULL = in flight, or its process died mid-nudge. */
+  fresh_head_run_done_at?: string | null;
   // Cooperative abandon check (015_pr_abandon_token.sql, issue #76): the per-PR capability token a
   // running agent curls (GET /app/api/hooks/abandon?token=…) to learn whether this run was cancelled before
   // it performs a side effect. Minted at submit, reused across the convergence + merge instances.
@@ -3834,8 +3837,11 @@ export async function healNwfClosedPr(
   // PR #1307 review: re-run before EVERY reopen too — a cancel can land while the liveness probe is
   // pending, so the pre-probe check alone would still reopen a cancelled run's PR.
   const runTerminal = async (): Promise<boolean> => {
-    const cur = await prs(data).get(prKey).catch(() => null);
-    const tracked = await prsTracking(data).get(prKey).catch(() => null);
+    // PR #1307 review: a failed read PROPAGATES (never `.catch(() => null)`): a cancelled run may show
+    // `abandoned` only on the tracking view, so treating an unreadable view as "live" could reopen a
+    // cancelled run's PR. The throw aborts this recovery pass with no GitHub mutation; the next retries.
+    const cur = await prs(data).get(prKey);
+    const tracked = await prsTracking(data).get(prKey);
     if (!isNwfRecoveryRunTerminal(cur?.status, tracked?.derived_status)) return false;
     await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
     console.log(`[poller] skip reopen: owning run is terminal (${tracked?.derived_status ?? cur?.status}) -> ${prKey}`);
@@ -3992,7 +3998,7 @@ export function freshHeadRunBackoffMs(attempts: number): number {
  * produce a run". `fresh` = first attempt on this head; `retry` = backoff elapsed, nudge again;
  * `backoff` = wait; `exhausted` = {@link FRESH_HEAD_RUN_MAX_ATTEMPTS} reached → escalate. Pure. */
 export function freshHeadRunRetryGate(
-  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at" | "fresh_head_run_done_at">,
   head: string | null,
   nowMs: number,
 ): "fresh" | "retry" | "backoff" | "exhausted" {
@@ -4002,7 +4008,24 @@ export function freshHeadRunRetryGate(
   // The final attempt's window doubles as its verification window: never "exhausted" while the last
   // nudge may still be in flight / unverified (PR #1307 review).
   if (Number.isFinite(last) && nowMs - last < freshHeadRunBackoffMs(attempts)) return "backoff";
-  return attempts >= FRESH_HEAD_RUN_MAX_ATTEMPTS ? "exhausted" : "retry";
+  if (attempts < FRESH_HEAD_RUN_MAX_ATTEMPTS) return "retry";
+  // PR #1307 review: exhaustion is gated on the DURABLY RECORDED completion of the final nudge, never on
+  // a wall-clock estimate of how long it can take — a slow final toggle that later starts CI must not be
+  // escalated over. Only a claim whose process DIED mid-nudge (no completion ever recorded) falls back to
+  // the crash-recovery ceiling, which is far above any live nudge's worst case.
+  if (Number.isFinite(last) && !freshHeadRunNudgeDone(pr, last) && nowMs - last < FRESH_HEAD_RUN_STALE_CLAIM_MS) return "backoff";
+  return "exhausted";
+}
+
+/** Crash-recovery ceiling for a fresh-head-run claim that never recorded completion (its process died
+ * mid-nudge): well above a live nudge's worst case (each GitHub call is bounded by `NUDGE_GH_TIMEOUT_MS`),
+ * and — added to the retry schedule — still inside the mergeable-wait timer (guarded by a test). */
+export const FRESH_HEAD_RUN_STALE_CLAIM_MS = 10 * 60_000;
+
+/** True when the nudge claimed at `claimedMs` has durably recorded its completion. */
+function freshHeadRunNudgeDone(pr: Pick<PullRequest, "fresh_head_run_done_at">, claimedMs: number): boolean {
+  const done = Date.parse(String(pr.fresh_head_run_done_at ?? ""));
+  return Number.isFinite(done) && done >= claimedMs;
 }
 
 /** Outcome of {@link maybeEnsureFreshHeadRun}: `none` — no remedy applies; `applied` — a nudge was
@@ -4066,7 +4089,8 @@ export async function maybeEnsureFreshHeadRun(
     nwfCloseNudgesInFlight.add(prKey);
     bumpNwfCloseNudgeGeneration(prKey);
   }
-  const claimed = await claimFreshHeadRunAttempt(data, prKey, pr, head, attempts, new Date(nowMs()).toISOString()).catch(
+  const claimedAt = new Date(nowMs()).toISOString();
+  const claimed = await claimFreshHeadRunAttempt(data, prKey, pr, head, attempts, claimedAt).catch(
     (err: unknown) => {
       if (destructive) {
         nwfCloseNudgesInFlight.delete(prKey);
@@ -4117,6 +4141,12 @@ export async function maybeEnsureFreshHeadRun(
       // reopened, the next pass re-verifies the head run and retries the (non-destructive) nudge.
       await prs(data).update(prKey, { nwf_closed_at: now(), updated_at: now() });
     }
+    // PR #1307 review: durably record that THIS claim's nudge finished (GitHub calls + marker writes),
+    // so exhaustion waits for it rather than a wall-clock estimate. Scoped to the claim we hold.
+    // A failed write leaves the claim "unfinished" → the crash-recovery ceiling still bounds it.
+    await recordFreshHeadRunDone(data, prKey, head, attempts, claimedAt).catch((err: unknown) =>
+      console.error(`[poller] fresh head run: could not record nudge completion -> ${prKey}: ${String(err)}`),
+    );
   } finally {
     if (destructive) {
       nwfCloseNudgesInFlight.delete(prKey);
@@ -4146,7 +4176,7 @@ export async function claimFreshHeadRunAttempt(
   const res = await data
     .open()
     .exec(
-      "UPDATE pull_requests SET fresh_head_run_head = ?, fresh_head_run_attempts = ?, fresh_head_run_at = ?, updated_at = ? " +
+      "UPDATE pull_requests SET fresh_head_run_head = ?, fresh_head_run_attempts = ?, fresh_head_run_at = ?, fresh_head_run_done_at = NULL, updated_at = ? " +
         "WHERE pr_key = ? AND status = ? AND fresh_head_run_head IS ? AND fresh_head_run_attempts IS ? AND fresh_head_run_at IS ?",
       [
         head,
@@ -4182,7 +4212,7 @@ export async function parkForNoHeadRunEscalation(
   const res = await data
     .open()
     .exec(
-      "UPDATE pull_requests SET status = ?, no_head_run_job_key = ?, fresh_head_run_head = NULL, fresh_head_run_attempts = 0, fresh_head_run_at = NULL, updated_at = ? " +
+      "UPDATE pull_requests SET status = ?, no_head_run_job_key = ?, fresh_head_run_head = NULL, fresh_head_run_attempts = 0, fresh_head_run_at = NULL, fresh_head_run_done_at = NULL, updated_at = ? " +
         "WHERE pr_key = ? AND status = ? AND fresh_head_run_head IS ? AND fresh_head_run_attempts IS ? AND fresh_head_run_at IS ?",
       [
         "merging",
@@ -4196,6 +4226,25 @@ export async function parkForNoHeadRunEscalation(
       ],
     );
   return res.changed > 0;
+}
+
+/** Record completion of the fresh-head-run nudge claimed as (`head`, `attempts`, `at`) — PR #1307
+ * review. Conditional on the claim still being the row's current one, so a late finish never marks a
+ * newer claim (or a parked/reset budget) done. */
+export async function recordFreshHeadRunDone(
+  data: DataLayer,
+  prKey: string,
+  head: string | null,
+  attempts: number,
+  at: string,
+): Promise<void> {
+  await data
+    .open()
+    .exec(
+      "UPDATE pull_requests SET fresh_head_run_done_at = ?, updated_at = ? " +
+        "WHERE pr_key = ? AND fresh_head_run_head IS ? AND fresh_head_run_attempts IS ? AND fresh_head_run_at IS ?",
+      [now(), now(), prKey, head, attempts, at],
+    );
 }
 
 /** PR #1307 review: true when `jobKey` is the probe job whose park recorded the `no-head-run` verdict
@@ -4266,7 +4315,7 @@ export function freshHeadRunExhaustedFor(
   protocol: MergeProtocol,
   verdict: "ready" | "waiting" | "conflict" | "blocked" | "draft",
   st: PrState,
-  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at" | "fresh_head_run_done_at">,
   nowMs: number,
 ): boolean {
   if (!freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft)) return false;

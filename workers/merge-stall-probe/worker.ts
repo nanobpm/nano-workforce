@@ -179,6 +179,28 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // `review-threads` verdict and route to their own arm instead of re-polling until the budget
   // exhausts into the misleading "mergeability never settled" escalation.
   const st = await deps.readState(repo, prNumber, token).catch(() => null);
+  // PR #1307 review: a redelivery of the job whose park already recorded `no-head-run` (its completion
+  // failed after the park) replays that verdict — the parked `merging` row would otherwise read as
+  // `waiting`, losing the escalation while no poll pass scans the row any more. Checked BEFORE the
+  // unreadable-GitHub fallback (a redelivery during an outage must still replay), and a failed read of
+  // the verdict row PROPAGATES (the job fails and is retried) rather than completing without it.
+  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  if (deps.readPrRow && jobKey !== "") {
+    const prKey = String(job.variables.prKey ?? "");
+    const parkedRow = prKey ? await deps.readPrRow(app.data, prKey) : null;
+    if (replaysNoHeadRunVerdict(parkedRow, jobKey)) {
+      app.log.info("merge-stall-probe: replaying the parked no-head-run verdict on redelivery", { prKey, jobKey });
+      return {
+        mergeState: "no-head-run",
+        updatePending: false,
+        failingChecks: st?.failingChecks ?? 0,
+        failingChecksList: st ? st.failingCheckNames.join("\n") : "",
+        reviewThreads: st?.unresolvedThreads ?? -1,
+        pendingChecks: st?.pendingCheckNames.length ?? 0,
+        ...account(st?.headRefOid || null, "no-head-run", [], st === null),
+      };
+    }
+  }
   if (st === null) {
     // Explicitly clear `updatePending` (PR #953 review): a failed/null read returns `waiting`
     // WITHOUT recomputing the hold, and an omitted field would leave any earlier `true` standing —
@@ -200,26 +222,6 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // `updatePending: false` here too: a terminal PR short-circuits the merge, so a stale hold
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
-  }
-  // PR #1307 review: a redelivery of the job whose park already recorded `no-head-run` (its completion
-  // failed after the park) replays that verdict — the parked `merging` row would otherwise read as
-  // `waiting`, losing the escalation while no poll pass scans the row any more.
-  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
-  if (deps.readPrRow && jobKey !== "") {
-    const prKey = String(job.variables.prKey ?? "");
-    const parkedRow = prKey ? await deps.readPrRow(app.data, prKey).catch(() => null) : null;
-    if (replaysNoHeadRunVerdict(parkedRow, jobKey)) {
-      app.log.info("merge-stall-probe: replaying the parked no-head-run verdict on redelivery", { prKey, jobKey });
-      return {
-        mergeState: "no-head-run",
-        updatePending: false,
-        failingChecks: st.failingChecks,
-        failingChecksList: st.failingCheckNames.join("\n"),
-        reviewThreads: st.unresolvedThreads,
-        pendingChecks: st.pendingCheckNames.length,
-        ...account(st.headRefOid || null, "no-head-run", []),
-      };
-    }
   }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
   let mergeState: ReturnType<typeof classifyMergeability> | "no-head-run" = classifyMergeability(st, protocol ?? undefined);

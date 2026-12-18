@@ -11,7 +11,7 @@
 import { DEFAULT_MERGEABLE_WAIT_TIMEOUT } from "./mergeableWait.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import { beforeEach, test } from "node:test";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { NUDGE_GH_TIMEOUT_MS, type PrState } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
@@ -21,6 +21,7 @@ import {
   clearNwfClosedMarkerIfOpen,
   escalateThenResetFreshHeadRun,
   FRESH_HEAD_RUN_MAX_ATTEMPTS,
+  FRESH_HEAD_RUN_STALE_CLAIM_MS,
   freshHeadRunBackoffMs,
   freshHeadRunRetryGate,
   healNwfClosedPr,
@@ -53,12 +54,18 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
   };
   // The CAS claim (`claimFreshHeadRunAttempt`) is the only raw statement on this path; emulate it.
   const exec = async (sql: string, p: unknown[]) => {
+    if (sql.includes("SET fresh_head_run_done_at = ?")) {
+      const d = rows.find((x) => x.pr_key === p[2]);
+      if (!d || (d.fresh_head_run_head ?? null) !== p[3] || (d.fresh_head_run_attempts ?? null) !== p[4] || (d.fresh_head_run_at ?? null) !== p[5]) return { changed: 0 };
+      d.fresh_head_run_done_at = String(p[0]);
+      return { changed: 1 };
+    }
     const r = rows.find((x) => x.pr_key === p[4]);
     if (!sql.includes("fresh_head_run_at IS ?") || !r) return { changed: 0 };
     const same = r.status === p[5] && (r.fresh_head_run_head ?? null) === p[6] &&
       (r.fresh_head_run_attempts ?? null) === p[7] && (r.fresh_head_run_at ?? null) === p[8];
     if (!same) return { changed: 0 };
-    Object.assign(r, { fresh_head_run_head: p[0], fresh_head_run_attempts: p[1], fresh_head_run_at: p[2] });
+    Object.assign(r, { fresh_head_run_head: p[0], fresh_head_run_attempts: p[1], fresh_head_run_at: p[2], fresh_head_run_done_at: null });
     return { changed: 1 };
   };
   const data = { table: () => table, open: () => ({ exec }) } as unknown as DataLayer;
@@ -612,8 +619,41 @@ test("freshHeadRunRetryGate: the final attempt is not exhausted until its verifi
   const max = FRESH_HEAD_RUN_MAX_ATTEMPTS;
   const justNow = { fresh_head_run_head: "h", fresh_head_run_attempts: max, fresh_head_run_at: new Date(NOW - 1000).toISOString() };
   assertEquals(freshHeadRunRetryGate(justNow, "h", NOW), "backoff");
-  const done = { ...justNow, fresh_head_run_at: new Date(NOW - freshHeadRunBackoffMs(max)).toISOString() };
+  const at = NOW - freshHeadRunBackoffMs(max);
+  const done = { ...justNow, fresh_head_run_at: new Date(at).toISOString(), fresh_head_run_done_at: new Date(at + 1000).toISOString() };
   assertEquals(freshHeadRunRetryGate(done, "h", NOW), "exhausted");
+});
+
+// PR #1307 review: exhaustion is gated on the DURABLY RECORDED completion of the final nudge, not a
+// wall-clock estimate — a final toggle still running past the window (worst case > the 4m window)
+// keeps the gate in backoff; only a claim whose process died falls back to the crash ceiling.
+test("freshHeadRunRetryGate: the final attempt is never exhausted until its nudge has recorded completion", () => {
+  const max = FRESH_HEAD_RUN_MAX_ATTEMPTS;
+  const at = NOW - freshHeadRunBackoffMs(max) - 75_000; // past the window, the nudge still in flight
+  const inFlight = { fresh_head_run_head: "h", fresh_head_run_attempts: max, fresh_head_run_at: new Date(at).toISOString(), fresh_head_run_done_at: null };
+  assertEquals(freshHeadRunRetryGate(inFlight, "h", NOW), "backoff");
+  // A completion recorded for an EARLIER claim does not count for this one.
+  assertEquals(freshHeadRunRetryGate({ ...inFlight, fresh_head_run_done_at: new Date(at - 1).toISOString() }, "h", NOW), "backoff");
+  assertEquals(freshHeadRunRetryGate({ ...inFlight, fresh_head_run_done_at: new Date(at + 5000).toISOString() }, "h", NOW), "exhausted");
+  // Crash recovery: a claim that never recorded completion is bounded by the stale-claim ceiling.
+  assertEquals(freshHeadRunRetryGate(inFlight, "h", at + FRESH_HEAD_RUN_STALE_CLAIM_MS), "exhausted");
+});
+
+test("maybeEnsureFreshHeadRun: a finished nudge durably records completion for its own claim (PR #1307 review)", async () => {
+  const seed = prRow();
+  const { data, row } = memData(seed);
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", nonDraft(), seed, async () => "ok", "", undefined, () => NOW);
+  assertEquals(row().fresh_head_run_attempts, 1);
+  assert(row().fresh_head_run_done_at != null, "completion recorded");
+  // While the nudge is still running, no completion is visible.
+  const seed2 = prRow();
+  const m2 = memData(seed2);
+  let seenDone: unknown = "unset";
+  await maybeEnsureFreshHeadRun(m2.data, "o/r", 1, "o/r#1", REOPEN, "waiting", nonDraft(), seed2, async () => {
+    seenDone = m2.row().fresh_head_run_done_at ?? null;
+    return "ok";
+  }, "", undefined, () => NOW);
+  assertEquals(seenDone, null);
 });
 
 // PR #1307 review: a poll holding a STALE `waiting_merge` snapshot must not start a destructive nudge
@@ -654,6 +694,9 @@ test("freshHeadRunBackoffMs: the full retry schedule finishes well inside the me
   for (let a = 1; a <= FRESH_HEAD_RUN_MAX_ATTEMPTS; a++) total += freshHeadRunBackoffMs(a);
   const window = isoDurationToMs(DEFAULT_MERGEABLE_WAIT_TIMEOUT, DEFAULT_MERGEABLE_WAIT_TIMEOUT);
   assert(total <= window / 2, `retry schedule ${total}ms must be <= half the ${window}ms mergeable wait`);
+  // Crash recovery: the schedule up to the final claim plus the stale-claim ceiling also fits.
+  const crash = total - freshHeadRunBackoffMs(FRESH_HEAD_RUN_MAX_ATTEMPTS) + FRESH_HEAD_RUN_STALE_CLAIM_MS;
+  assert(crash < window, `crash-recovery schedule ${crash}ms must fit the ${window}ms mergeable wait`);
 });
 
 // Test-state isolation guard: the first test leaks an in-flight nudge (never resolves) and a bumped
@@ -850,4 +893,25 @@ test("healNwfClosedPr: a cancel landing while the liveness probe is pending neve
   assertEquals(r, "run-terminal");
   assertEquals(reopened, false);
   assertEquals(row().nwf_closed_at, null);
+});
+
+test("healNwfClosedPr: an unreadable tracking view propagates and never reopens (PR #1307 review)", async () => {
+  const { data: base, row } = memData(prRow({ nwf_closed_at: "2026-12-14T09:37:52Z" }));
+  const failing = { get: async () => { throw new Error("view unavailable"); }, update: async () => undefined };
+  const data = {
+    ...base,
+    table: (name: string) => (name === "pull_requests" ? base.table("pull_requests") : failing),
+  } as unknown as DataLayer;
+  let reopened = false;
+  await assertRejects(
+    () =>
+      healNwfClosedPr(data, "o/r#1", "o/r", 1, async () => {
+        reopened = true;
+        return true;
+      }, CLOSED_LIVE),
+    Error,
+    "view unavailable",
+  );
+  assertEquals(reopened, false);
+  assertEquals(row().nwf_closed_at, "2026-12-14T09:37:52Z"); // marker kept: the next pass retries
 });

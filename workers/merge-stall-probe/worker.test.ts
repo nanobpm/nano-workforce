@@ -3,7 +3,7 @@
 // so `gw-merge-stall` routes it to `attempt-merge` (whose already-merged short-circuit ends the loop
 // as merged) instead of exhausting the stall budget into a "merge-blocked" escalation.
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assertEquals, assertRejects } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
@@ -311,4 +311,35 @@ test("merge-stall-probe: a redelivery after a failed completion replays the park
   assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
   // A different job never replays another job's verdict.
   assertEquals(((await handler({ ...job, jobKey: "42" }, app)) as Record<string, unknown>).mergeState, "waiting");
+});
+
+test("merge-stall-probe: a redelivery while GitHub is unreadable still replays the parked no-head-run verdict (PR #1307)", async () => {
+  const row = { status: "merging", no_head_run_job_key: "41" };
+  const handler = makeHandler({
+    readState: () => Promise.reject(new Error("github down")),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => ({ ...row }) as never,
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
+  // Another job during the outage still falls back to `waiting`.
+  assertEquals(((await handler({ ...job, jobKey: "42" }, app)) as Record<string, unknown>).mergeState, "waiting");
+});
+
+test("merge-stall-probe: a failed read of the verdict row propagates instead of completing without it (PR #1307)", async () => {
+  const handler = makeHandler({
+    readState: () => Promise.reject(new Error("github down")),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => {
+      throw new Error("db unavailable");
+    },
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  await assertRejects(() => handler(job, app), Error, "db unavailable");
 });
