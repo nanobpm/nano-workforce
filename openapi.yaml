@@ -10237,6 +10237,7 @@ paths:
       x-cli:
         command: [release, gate]
         positional: [repo]
+        audience: operator
       # x-mcp exclusion (ADR 0067 §2): operator-only release door — the release decision is a human
       # approval, so agents never start a release gate; keeps the MCP tool count within budget.
       x-mcp:

@@ -6,6 +6,7 @@
 import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { githubHttpErrorFrom } from "./githubTransient.ts";
+import { parsePr } from "./prParse.ts";
 
 /** The label every deferred follow-up carries (created on demand in the target repo). */
 export const DEFERRED_LABEL = "deferred-from-review";
@@ -28,9 +29,18 @@ export function deferredFollowUpBody(args: { prUrl: string; head: string; summar
 
 /** Pure: the source PR backlink out of a deferred follow-up body (first matching line), else null. */
 export function parseDeferredSource(body: string): { prUrl: string; repo: string; number: number; sha7: string } | null {
-  const m = /^Deferred from (https:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+))\S* at ([0-9a-f]{7,40})\b/im.exec(body);
+  const m = /^Deferred from (https:\/\/github\.com\/\S+) at ([0-9a-f]{7,40})\b/im.exec(body);
   if (!m) return null;
-  return { prUrl: m[1], repo: m[2], number: Number(m[3]), sha7: m[4].slice(0, 7) };
+  // The PR grammar is parsePr's alone (app/prParse.ts): strip a query/fragment, then any trailing
+  // sub-path (`/files`, `/commits/…`) until the canonical PR URL parses.
+  let candidate = m[1].split(/[?#]/)[0].replace(/\/+$/, "");
+  let pr = parsePr(candidate);
+  while (pr === null && candidate.lastIndexOf("/") > "https://github.com/".length) {
+    candidate = candidate.slice(0, candidate.lastIndexOf("/"));
+    pr = parsePr(candidate);
+  }
+  if (pr === null) return null;
+  return { prUrl: candidate, repo: pr.repo, number: pr.number, sha7: m[2].slice(0, 7) };
 }
 
 /** The GitHub surface filing needs (injectable for tests). */
@@ -159,7 +169,7 @@ async function ghApi(token: string, method: string, path: string, body?: Record<
       else args.push("-f", `${k}=${String(v)}`);
     }
     try {
-      const out = await runGh(args, { timeoutMs: 60_000 });
+      const out = await runGh(args, { site: "deferred-followup.api", timeoutMs: 60_000 });
       return out.trim() === "" ? null : JSON.parse(out);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
