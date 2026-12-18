@@ -8,6 +8,7 @@
 // routes GET to this operation, so a wrong method is a 404 from the router (no explicit 405 needed).
 
 import { buildVersionInfo, envVar } from "../app/version.ts";
+import { selectedWorkerTransport } from "../app/workerTransport.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 // The optional shared-secret guard: when NANO_PR_WEBHOOK_SECRET is set, callers must present it via
@@ -19,5 +20,7 @@ export default defineOperation("getVersion", ({ req }, app) => {
     app.log.warn("getVersion rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  return { status: 200, body: buildVersionInfo() };
+  // `workerTransport` (issue #1486): the job-worker transport the engine client ACTUALLY selected,
+  // so a REST fallback under CAMUNDA_TRANSPORT=auto is visible.
+  return { status: 200, body: { ...buildVersionInfo(), workerTransport: selectedWorkerTransport() } };
 });

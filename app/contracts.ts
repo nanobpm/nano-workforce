@@ -599,8 +599,9 @@ export const ENV_CONTRACTS = {
   CAMUNDA_TRANSPORT: {
     category: "env",
     name: "CAMUNDA_TRANSPORT",
-    owner: "app/agentGuide.ts",
-    semantics: "Engine transport selector.",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Engine job-worker transport: auto (default — Falcon when the engine offers it, else REST) | falcon | rest. Mapped by app/engineAuth.ts onto oca-js's CAMUNDA_WORKER_TRANSPORT for EVERY auth strategy (issue #1486); the transport the workers actually selected is logged at boot and reported as `workerTransport` on /app/api/version.",
   },
   NANO_WORKFORCE_PERMISSION_ESCALATION: {
     category: "env",

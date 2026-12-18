@@ -32,6 +32,7 @@ import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { MAX_ROUNDS, pollOnce, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
+import { trackWorkerTransports, watchWorkerTransport } from "./app/workerTransport.ts";
 
 // Issue #959: register the app-owned, merge-aware `pull_requests__tracking` read model BEFORE the
 // runtime mounts workers/instance-tracking, so the framework provisions THIS derivation (a landed PR
@@ -77,12 +78,17 @@ try {
 // (`app/engineAuth.ts`), so the preflight, reconcile probes, pollers, demand reader and operations
 // authenticate exactly like the engine client (and share its OAuth token cache).
 const engineAddress = resolveEngineAddress();
+// The client is oca-js directly (issue #1486): its native Falcon authenticates the WebSocket upgrade
+// with the same auth headers, so every strategy runs the workers on `auto` (Falcon when offered).
+const requestedTransport = process.env.CAMUNDA_TRANSPORT ?? "auto";
 const engineSdk = createAuthenticatedEngineClient({
   restAddress: engineAddress.restAddress,
-  transport: process.env.CAMUNDA_TRANSPORT ?? "auto",
+  transport: requestedTransport,
 });
 setEngineAuth(engineSdk.auth);
-const engineSdkClient: unknown = engineSdk.client;
+// Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
+// reported on /app/api/version — a REST fallback must be visible.
+const engineSdkClient: unknown = trackWorkerTransports(engineSdk.client);
 if (!isNanoSdkClient(engineSdkClient)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
@@ -97,6 +103,7 @@ const engine = await createNanoSdkEngineClient({
 // Manage our own shutdown so the poller is stopped and the process exits (the runtime
 // signal handler would only stop the HTTP server, leaving the poller keeping us alive).
 const app = await runFromEnv({ engine, host, port: PORT, handleSignals: false });
+const stopTransportWatch = watchWorkerTransport((msg) => host.log("info", msg), { requested: requestedTransport });
 
 // Agentic visibility channel (ADR 0056, epic #142). Ride the app's OWN HTTP server so the channel
 // shares the app port (no sidecar). This is the ONLY main.ts wiring for the whole epic — sibling
@@ -267,6 +274,7 @@ async function drainAndExit(): Promise<void> {
       await agentic.teardown();
     } catch { /* best-effort channel shutdown */ }
   }
+  stopTransportWatch();
   try {
     await app.stop();
   } catch { /* already stopped */ }
