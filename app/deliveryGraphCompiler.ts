@@ -2916,6 +2916,9 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
     ...agentLockInputLines(el, "            "),
+    // A subprocess-LOCAL `lockGranted`: the acquire worker's raw result (and the `lock-granted`
+    // message payload) land here, never in an agent emit of the same name (PR #1363 review).
+    '            <zeebe:input source="=null" target="lockGranted" />',
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:startEvent id="${id("Start")}"><bpmn:outgoing>${id("F0")}</bpmn:outgoing></bpmn:startEvent>`,

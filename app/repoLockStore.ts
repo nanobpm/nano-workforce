@@ -215,7 +215,10 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
       [owner.key],
     );
   const row = rows[0];
-  if (!row) return owner.table === "feature_runs" ? isLiveGraphIncarnation(data, runKey, processKey) : true;
+  // No owner-table row (either table): fall back to the graph-step fence. A graph run key may itself
+  // start with `plan:` (e.g. graph `plan:deploy` → `plan:deploy:n0:lock`), so a missing `plans` row must
+  // not skip the graph fence (PR #1363 review).
+  if (!row) return isLiveGraphIncarnation(data, runKey, processKey);
   if (!new Set(activeStatusesFor(owner.table)).has(row.derived_status)) return false;
   // A plan publishes its `process_key` only AFTER `createInstance` returns (startPlan), while its
   // lock-acquire runs at the very start of the instance — so an ACTIVE plan whose key is not yet
@@ -410,7 +413,7 @@ export async function releaseGraphRunLocksConfirmed(
   const live = async () =>
     (
       await data.open().query<{ repo: string; run_key: string; process_key: string | null }>(
-        `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND "run_key" LIKE '%:lock'`,
+        `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
         [],
       )
     ).filter(
@@ -490,7 +493,7 @@ export async function releaseRepoLocksConfirmed(
 export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
-    `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND "run_key" LIKE '%:lock'`,
+    `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
     [],
   );
   if (rows.length === 0) return 0;

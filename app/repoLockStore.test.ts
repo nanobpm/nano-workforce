@@ -14,6 +14,7 @@ function world() {
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
   raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
   const published: { name: string; correlationKey?: string }[] = [];
   // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
   const engine: any = { publishMessage: async (m: { name: string; correlationKey?: string }) => void published.push(m) };

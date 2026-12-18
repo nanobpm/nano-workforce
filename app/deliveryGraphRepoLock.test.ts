@@ -12,7 +12,7 @@ import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_AC
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./service.ts";
 import { agentStepLockRunKey, agentsFeedingConvergeConnector, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
-import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
+import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const REPO = "o/r";
@@ -346,3 +346,59 @@ function graphRow(runKey: string, processKey: string | null) {
     processKey,
   });
 }
+
+test("PR #1363: a superseded acquire for a `plan:`-prefixed GRAPH key is still graph-fenced (no plans row)", async () => {
+  await withApp(async (app) => {
+    await deliveryGraphRuns(app.db).insert({ ...graphRow("plan:deploy", "PK-new") });
+    const key = agentStepLockRunKey("plan:deploy", "n0");
+    const stale = await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: key, mode: "shared", processKey: "PK-old" });
+    assertEquals(stale.granted, false, "the superseded instance's delayed acquire is refused");
+    assertEquals(lockRows(app).length, 0);
+    const live = await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: key, mode: "shared", processKey: "PK-new" });
+    assertEquals(live.granted, true, "the replacement still acquires");
+  });
+});
+
+test("PR #1363: graph-run cleanup and the sweep find a lock whose run key embeds a NUL", async () => {
+  await withApp(async (app) => {
+    const runKey = "release\u0000one";
+    const key = agentStepLockRunKey(runKey, "n0");
+    await app.db.open().exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', 't', 't', 'PK')`, [REPO, key]);
+    assertEquals((await releaseGraphRunLocksConfirmed(app.db, app.engine, runKey)).confirmed, true);
+    assertEquals(rowOf(app, key)?.state, "released", "the NUL-bearing key is not skipped by a SQL LIKE");
+  });
+});
+
+test("PR #1363: the lock subprocess declares a LOCAL lockGranted, so acquisition never fills an agent emit of that name", async () => {
+  const graph: DeliveryGraph = {
+    name: "emit clash",
+    nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "p" }, emits: [{ name: "lockGranted", type: "string" }] }],
+    edges: [],
+  };
+  const semantic = await compileDeliveryGraphSemantic(graph);
+  assert(semantic.ok, JSON.stringify(semantic));
+  const sub = /<bpmn:subProcess id="(\w+)_lock"[\s\S]*?<\/zeebe:ioMapping>/.exec(semantic.semanticBpmn)?.[0] ?? "";
+  assert(sub.includes('<zeebe:input source="=null" target="lockGranted" />'), sub);
+});
+
+test("PR #1363: an agent → converge connector handoff keeps the shared lock held (exclusive stays queued) until terminal cleanup", async () => {
+  await withApp(async (app) => {
+    await app.engine.registerWorker("senior:feature", async () => ({ status: "done", pr: "https://github.com/o/r/pull/1" }));
+    const graph: DeliveryGraph = {
+      name: "handoff",
+      nodes: [
+        { id: "open", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open.pr" } } },
+      ],
+      edges: [{ from: "open.pr", to: "cm" }],
+    };
+    const run = await runDeliveryGraph(app.engine, graph, { repository: REPO, baseBranch: "main", runKey: "handoff-run" });
+    assert(run.ok, JSON.stringify(run));
+    await app.engine.drain();
+    const step = lockRows(app).filter((r) => r.run_key.startsWith(`${run.handle.runKey}:`));
+    assertEquals(step.length, 1, "the agent step took one node-qualified lock");
+    assertEquals(step[0]?.state, "held", "the agent's shared hold survives its own end (handoff)");
+    assertEquals((await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl", mode: "exclusive" })).granted, false);
+    assertEquals(rowOf(app, "excl")?.state, "queued", "an exclusive request cannot start during the handoff");
+  });
+});
