@@ -7411,19 +7411,14 @@ export async function pollTasklessPlanTermination(
  * a graph that ends normally would otherwise stay `running` forever). Generalises the `epic_phase`
  * derived-phase machinery to a graph whose element ids aren't known ahead of time: the parked-node
  * label is derived from the run row's stamped `human_labels` + the instance's live USER_TASK parks.
- * The parked node is read via `searchUserTasks({ state: "CREATED" })` rather than the unified
- * element-instance wait-state channel (`searchElementInstanceWaitStates({ waitStateType: "USER_TASK" })`,
- * S8, #542/nano-ide#473): the deployed engine's wait-state read model only accepts `JOB | MESSAGE`, so
- * a `USER_TASK` filter 422s on a live gateway, rejecting the whole `Promise.all` and skipping this pass's
- * reconciliation entirely (the parked label never updates and the COMPLETED → `done` transition this pass
- * OWNS never fires, leaving a finished graph `running` forever). `deriveDeliveryPhase` consumes only
- * `elementId` from the park rows, which `searchUserTasks` supplies the same way.
- * TODO(Magikcraft/nano-bpm#1042): re-fold onto `searchElementInstanceWaitStates({ waitStateType:
- * "USER_TASK" })` once the engine projects `USER_TASK` wait states and that engine is deployed.
+ * The parked node is read from the unified element-instance wait-state channel
+ * (`searchElementInstanceWaitStates({ waitStateType: "USER_TASK" })`, S8, #542/nano-ide#473) — the
+ * Zeebe-parity source of truth now that the engine projects USER_TASK wait states (Magikcraft/nano-bpm#1042;
+ * #596 reverts the #594 interim `searchUserTasks` fallback). `deriveDeliveryPhase` consumes only `elementId`.
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchUserTasks" | "searchVariables" | "cancelInstance">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchVariables" | "cancelInstance">,
 ) {
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
@@ -7479,7 +7474,7 @@ export async function pollDeliveryGraphPhase(
     try {
       const [snapshots, parks] = await Promise.all([
         engine.searchProcessInstances({ processInstanceKeys: [processKey] }),
-        engine.searchUserTasks({ processInstanceKey: processKey, state: "CREATED" }),
+        engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "USER_TASK" }),
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
       const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
