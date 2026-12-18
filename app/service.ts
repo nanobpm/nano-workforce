@@ -4160,27 +4160,32 @@ export async function promoteDraftUnlessHeld(
  * self-heal that can never succeed. One implementation so the two verdicts can never drift (attempt
  * de-dupe, persistence, logging). `ensure` is injectable for tests; production uses the real
  * {@link ensureFreshHeadRun}. */
-/** Prefix of the `fresh_head_run_head` value recording an in-flight, app-owned draft toggle for a head
- * (PR #1480 review). */
+/** Prefix of the `fresh_head_run_head` value recording an app-owned draft toggle INTENT for a head,
+ * persisted BEFORE converting (PR #1480 review). It proves nothing about who converted the PR. */
 export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
+/** Prefix recording that the app's convert-to-draft for a head actually HAPPENED (persisted right after
+ * the convert succeeds, before the mark-ready). Only this phase may bypass the human-hold read. */
+export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
 
 /** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
 export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
 
-/** The persisted restore intent: `toggle-pending:<head>@<transitions before the convert>`. */
-export function togglePendingMarker(head: string, transitionsBefore: number): string {
-  return `${TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
+/** The persisted restore marker: `toggle-pending:<head>@<before>` (intent) or
+ * `toggle-converted:<head>@<before>` (the app's convert is confirmed). */
+export function togglePendingMarker(head: string, transitionsBefore: number, converted = false): string {
+  return `${converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
 }
 
-/** Pure: parse a restore intent. A marker without a valid snapshot (`before: null`) can never prove the
+/** Pure: parse a restore marker. A marker without a valid snapshot (`before: null`) can never prove the
  * current draft is the app's own convert, so its restore fails CLOSED into the hold-aware path. */
-export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null } | null {
-  if (!value?.startsWith(TOGGLE_PENDING_PREFIX)) return null;
-  const rest = value.slice(TOGGLE_PENDING_PREFIX.length);
+export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null; converted: boolean } | null {
+  const converted = value?.startsWith(TOGGLE_CONVERTED_PREFIX) === true;
+  if (!converted && !value?.startsWith(TOGGLE_PENDING_PREFIX)) return null;
+  const rest = (value ?? "").slice((converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX).length);
   const at = rest.lastIndexOf("@");
-  if (at < 0) return { head: rest, before: null };
+  if (at < 0) return { head: rest, before: null, converted };
   const n = Number(rest.slice(at + 1));
-  return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null };
+  return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null, converted };
 }
 
 export async function maybeEnsureFreshHeadRun(
@@ -4199,28 +4204,46 @@ export async function maybeEnsureFreshHeadRun(
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
   // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
-  const lastAction = pr.fresh_head_run_head;
+  let lastAction = pr.fresh_head_run_head;
   const pending = parseTogglePending(lastAction);
   if (pending) {
     const pendingHead = pending.head;
     if (!st.isDraft) {
-      // Restored (by us or a human): settle the intent; the head's nudge already fired.
-      await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
-      return false;
+      if (!pending.converted) {
+        // Intent only: the poller may have stopped BEFORE converting, so the nudge may never have
+        // happened. Settle only on proof the toggle ran (transitions moved); an untouched count means
+        // the toggle never happened → drop the intent and retry the nudge below; unreadable → retry later.
+        const count = pending.before === null ? null : await readTransitionCount(repo, number).catch(() => null);
+        if (count === null) return false;
+        if (count === pending.before) {
+          await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+          lastAction = null;
+        } else {
+          await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+          return false;
+        }
+      } else {
+        // The app's convert happened and the PR is ready again (by us or a human): the nudge fired.
+        await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        return false;
+      }
+    } else {
+      // Bind the bypass to the app's OWN, CONFIRMED convert: the marker must record that our convert
+      // happened AND the timeline must hold exactly one more transition than before it. An intent-only
+      // marker (interrupted before/around the convert — a person may have made this draft), a later
+      // human convert, or an unreadable count → the hold-aware path, never override it.
+      const ownConvert =
+        pending.converted &&
+        pending.before !== null &&
+        pendingHead === st.headRefOid &&
+        (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
+      if (ownConvert) {
+        const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
+        if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
+        return restored;
+      }
     }
-    // Bind the bypass to the app's OWN transition: the timeline must hold exactly one more draft
-    // transition than before our convert. Any later human convert (or unreadable count) means the
-    // current draft may be a person's hold → fall through to the hold-aware path, never override it.
-    const ownConvert =
-      pending.before !== null && pendingHead === st.headRefOid && (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
-    if (ownConvert) {
-      const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
-      if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
-      console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
-      return restored;
-    }
-    // A pending intent for an OLD head (or an intervening transition) never bypasses the hold:
-    // fall through to the normal (hold-aware) path.
   }
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
@@ -4235,6 +4258,7 @@ export async function maybeEnsureFreshHeadRun(
     return false;
   }
   let toggleUnprovable = false;
+  let onConverted: (() => Promise<void>) | undefined;
   if (action === "toggle" && st.headRefOid) {
     // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
     // be proven app-owned later), fall back below like a refused toggle.
@@ -4243,10 +4267,14 @@ export async function maybeEnsureFreshHeadRun(
       toggleUnprovable = true;
       console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: draft transitions unreadable -> ${prKey}`);
     } else {
-      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(st.headRefOid, before), updated_at: now() });
+      const head = st.headRefOid;
+      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before), updated_at: now() });
+      onConverted = async () => {
+        await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
+      };
     }
   }
-  const first = toggleUnprovable ? false : await ensure(repo, number, action).catch((): FreshHeadRunResult => false);
+  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted).catch((): FreshHeadRunResult => false);
   if (first === "stranded") {
     console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
     return false;
@@ -4260,7 +4288,7 @@ export async function maybeEnsureFreshHeadRun(
   }
   if (st.headRefOid && (ok || action === "toggle")) {
     // Success records the head; a refused toggle (nothing converted) clears the pending intent.
-    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (pr.fresh_head_run_head ?? null), updated_at: now() });
+    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
   }
   console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;

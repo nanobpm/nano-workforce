@@ -277,17 +277,19 @@ test("maybeEnsureFreshHeadRun: a ready-only protocol does not fall back to reope
 test("maybeEnsureFreshHeadRun: a stranded toggle persists restore intent and does not reopen", async () => {
   const { data, row } = memData(prRow());
   const actions: string[] = [];
-  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act, onConverted) => {
     actions.push(act);
+    assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3)); // intent persisted BEFORE converting
+    await onConverted?.();
     return act === "toggle" ? "stranded" : true;
   }, async () => false, COUNT);
   assertEquals(ret, false);
   assertEquals(actions, ["toggle"]);
-  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3, true));
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle on a now-draft PR is restored next pass despite the hold read", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2) };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2, true) };
   const { data, row } = memData(pending);
   const actions: string[] = [];
   let holdRead = false;
@@ -305,15 +307,15 @@ test("maybeEnsureFreshHeadRun: a pending toggle on a now-draft PR is restored ne
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle whose restore fails again stays pending", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2) };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2, true) };
   const { data, row } = memData(pending);
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async () => false, async () => true, COUNT);
   assertEquals(ret, false);
-  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 2));
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 2, true));
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle on a PR already ready is settled without acting", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2) };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2, true) };
   const { data, row } = memData(pending);
   const actions: string[] = [];
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
@@ -340,8 +342,11 @@ test("maybeEnsureFreshHeadRun: a pending toggle for an OLD head never un-drafts 
 // same head back to draft after our toggle (count moved past before+1), a stale count, or a legacy marker
 // with no snapshot must fall through to the hold-aware path and never mark the PR ready.
 for (const [label, marker, count] of [
-  ["an intervening human convert", togglePendingMarker("h1", 2), 5],
-  ["an unreadable transition count", togglePendingMarker("h1", 2), null],
+  ["an intervening human convert", togglePendingMarker("h1", 2, true), 5],
+  ["an unreadable transition count", togglePendingMarker("h1", 2, true), null],
+  // Interrupted after persisting the intent but before (or around) the convert: a person's convert of the
+  // same head yields exactly before+1 too, so an unconfirmed intent can never prove ownership.
+  ["an intent-only marker (interrupted before the convert)", togglePendingMarker("h1", 2), 3],
   ["a marker without a snapshot", "toggle-pending:h1", 3],
   ["a malformed snapshot", "toggle-pending:h1@x", 3],
 ] as const) {
@@ -369,4 +374,46 @@ test("maybeEnsureFreshHeadRun: an unreadable transition count skips the toggle (
   assertEquals(ret, true);
   assertEquals(actions, ["reopen"]);
   assertEquals(row().fresh_head_run_head, "h1");
+});
+
+// PR #1480 review: a restart after the intent is persisted but BEFORE the convert leaves a ready PR whose
+// nudge never happened. The untouched transition count proves it: the intent is dropped and the toggle
+// retried, never settled as done.
+test("maybeEnsureFreshHeadRun: an intent-only marker with an untouched count retries the toggle", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 3) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: an intent-only marker on a ready PR whose count moved is settled", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 1) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: an intent-only marker on a ready PR with an unreadable count stays pending", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 3) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, async () => null);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
 });

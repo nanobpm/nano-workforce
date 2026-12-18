@@ -3396,14 +3396,16 @@ export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
   action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted));
 }
 
 async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
   action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3415,6 +3417,10 @@ async function ensureFreshHeadRunUnfenced(
       // so the caller can fall back. Once converted, the PR MUST come back ready (a dangling draft would
       // read as a human hold), so the mark-ready is retried once before reporting failure.
       await runGh(["pr", "ready", n, "--repo", repo, "--undo"], { site: "github.ensure-fresh-head-run" });
+      // PR #1480 review: record that THIS convert happened (proof of app ownership for a later restore)
+      // before attempting the mark-ready. Best-effort: a failed write leaves the intent-only marker,
+      // whose draft restore fails closed into the hold-aware path.
+      await onConverted?.().catch(() => undefined);
       try {
         await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
       } catch {
