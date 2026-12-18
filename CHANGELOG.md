@@ -1,3 +1,24 @@
+## [0.279.0](https://github.com/nanobpm/nano-workforce/compare/v0.278.1...v0.279.0) (2026-12-18)
+
+### Features
+
+* **overlap:** areas and edit-anywhere files in the merge-protocol descriptor ([#1455](https://github.com/nanobpm/nano-workforce/issues/1455)) ([631f642](https://github.com/nanobpm/nano-workforce/commit/631f6425d969502fb8ff0cb4acb9a6794b42bcde)), closes [#1293](https://github.com/nanobpm/nano-workforce/issues/1293)
+* **retro:** emit typed process-observation feed-forward to the domain-signal plane ([#1447](https://github.com/nanobpm/nano-workforce/issues/1447)) ([43543a8](https://github.com/nanobpm/nano-workforce/commit/43543a8b62c6b06d58882d6098aed45745bba3be)), closes [#85](https://github.com/nanobpm/nano-workforce/issues/85)
+
+### Bug Fixes
+
+* **convergence:** retry failed Copilot review requests and re-request on a review-wait timeout with no request ([#1471](https://github.com/nanobpm/nano-workforce/issues/1471)) ([36b07d3](https://github.com/nanobpm/nano-workforce/commit/36b07d369dd63c40f8d9af41592c9f3bc307e629)), closes [#1470](https://github.com/nanobpm/nano-workforce/issues/1470)
+* **escalations:** project orphaned merge-loop wait-merge-answer onto its PR ([#1451](https://github.com/nanobpm/nano-workforce/issues/1451)) ([30cf136](https://github.com/nanobpm/nano-workforce/commit/30cf13697f7beb295f694905f218a444502740db)), closes [#940](https://github.com/nanobpm/nano-workforce/issues/940)
+* **friction:** group equivalent errors across home-directory worktrees ([#1490](https://github.com/nanobpm/nano-workforce/issues/1490)) ([09f77ab](https://github.com/nanobpm/nano-workforce/commit/09f77ab11186d3ae3a936c528921f5561bc59ded)), closes [#1420](https://github.com/nanobpm/nano-workforce/issues/1420)
+* **orphan-sweep:** don't re-raise PRs an operator deliberately took out of nwf ([#1388](https://github.com/nanobpm/nano-workforce/issues/1388)) ([b681638](https://github.com/nanobpm/nano-workforce/commit/b6816382d97a304b528d8bef76b8b38b95e1fe1b)), closes [#1379](https://github.com/nanobpm/nano-workforce/issues/1379)
+* **poller:** bound every GitHub transport call with a cancellable deadline ([#1453](https://github.com/nanobpm/nano-workforce/issues/1453)) ([547ae43](https://github.com/nanobpm/nano-workforce/commit/547ae438520751e8133f18ac38a58930884faf20)), closes [#1406](https://github.com/nanobpm/nano-workforce/issues/1406)
+* **reconcile:** report clamped round budgets and discarded dependency references ([#1487](https://github.com/nanobpm/nano-workforce/issues/1487)) ([e512d76](https://github.com/nanobpm/nano-workforce/commit/e512d76f6b308350d0a95496225b12d15c2a0f96)), closes [#1426](https://github.com/nanobpm/nano-workforce/issues/1426)
+* **scope-integrity:** skip commit-body scan when the repo squash-merges with PR_BODY ([#1448](https://github.com/nanobpm/nano-workforce/issues/1448)) ([a7169ef](https://github.com/nanobpm/nano-workforce/commit/a7169ef3d7807cd764ccf16bb751838c060ce0db)), closes [#1425](https://github.com/nanobpm/nano-workforce/issues/1425)
+
+### Code Refactoring
+
+* **delivery-graph:** re-fold parked-node read onto USER_TASK wait states ([#1462](https://github.com/nanobpm/nano-workforce/issues/1462)) ([c0e5001](https://github.com/nanobpm/nano-workforce/commit/c0e5001d5022b5f25edb996a7e014ff6d679751c)), closes [#594](https://github.com/nanobpm/nano-workforce/issues/594) [#596](https://github.com/nanobpm/nano-workforce/issues/596)
+
 ## [0.278.1](https://github.com/nanobpm/nano-workforce/compare/v0.278.0...v0.278.1) (2026-12-18)
 
 ### Bug Fixes

@@ -279,3 +279,79 @@ test("#791 reconcile: an unreadable head (null, blank, or thrown) escalates inst
     assertEquals(rows[0].status, "waiting_review", label);
   }
 });
+
+// Issue #1470: a review-wait timeout with NO request on record (no pending reviewer, nothing running)
+// must re-request the Copilot review and wait again, never escalate a wait for a review that was
+// never requested.
+test("#1470 reconcile: no request on record → re-requests the review and extends the wait", async () => {
+  const { data } = memData(waiting());
+  let asked = 0;
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    reviewPending: async () => false,
+    requestReview: async () => { asked++; return "requested"; },
+  }));
+  assertEquals(asked, 1);
+  assertEquals(v.reviewPending, true);
+  assert(v.detail.includes("re-requested"), v.detail);
+});
+
+test("#1470 reconcile: an unknown pending state or an in-flight review never re-requests", async () => {
+  for (const pending of [null, true]) {
+    const { data } = memData(waiting());
+    let asked = 0;
+    await reconcileReviewTimeout(data, "o/r#1", reads({
+      reviewPending: async () => pending,
+      requestReview: async () => { asked++; return "requested"; },
+    }));
+    assertEquals(asked, 0, String(pending));
+  }
+});
+
+test("#1470 reconcile: a failed or unavailable re-request still escalates", async () => {
+  for (const req of [async () => { throw new Error("i/o timeout"); }, async () => "unavailable" as const, async () => null]) {
+    const { data } = memData(waiting());
+    const v = await reconcileReviewTimeout(data, "o/r#1", reads({ reviewPending: async () => false, requestReview: req }));
+    assertEquals(v.reviewPending, false);
+  }
+});
+
+test("#1470 reconcile: a row consumed, finished, or superseded during the reads is never re-requested", async () => {
+  const mutations: Array<(row: Record<string, unknown>) => void> = [
+    (r) => { r.status = "converging"; },
+    (r) => { r.status = "merged"; },
+    (r) => { r.process_key = "999"; },
+  ];
+  for (const mutate of mutations) {
+    const { data, rows } = memData({ ...waiting(), process_key: "111" });
+    let asked = 0;
+    await reconcileReviewTimeout(data, "o/r#1", reads({
+      reviewPending: async () => { mutate(rows[0]); return false; },
+      requestReview: async () => { asked++; return "requested"; },
+    }), { processInstanceKey: 111 });
+    assertEquals(asked, 0);
+  }
+});
+
+test("#1470 reconcile: no re-request when the extension budget is exhausted", async () => {
+  const { data } = memData(waiting());
+  let asked = 0;
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    reviewPending: async () => false,
+    requestReview: async () => { asked++; return "requested"; },
+  }), { canExtend: false });
+  assertEquals(asked, 0);
+  assertEquals(v.reviewPending, false);
+});
+
+test("#1470 reconcile: the re-request transport gets only the remaining shared budget", async () => {
+  const { data } = memData(waiting());
+  let got = -1;
+  // A mocked clock (no real sleep): the reads "take" 60 ms of a 200 ms budget deterministically.
+  let t = 1_000;
+  await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => { t += 60; return []; },
+    reviewPending: async () => false,
+    requestReview: async (_r, _n, timeoutMs) => { got = timeoutMs; return "requested"; },
+  }), { deadlineMs: 200, nowMs: () => t });
+  assertEquals(got, 140);
+});
