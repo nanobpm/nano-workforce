@@ -231,7 +231,9 @@ async function ignoredPaths(
       const listed = await git(["ls-tree", "-z", ref, "--", file], dir, t(), undefined, signal);
       if (listed.code !== 0) return null;
       if (listed.stdout === "") continue;
-      if (!/^\d+ blob [0-9a-f]+\t/.test(listed.stdout)) return null;
+      // Regular files only (100644/100755): Git never reads a symlinked (120000) .gitignore, so its
+      // link target must not become ignore rules — fail closed (#1427 review).
+      if (!/^100(644|755) blob [0-9a-f]+\t/.test(listed.stdout)) return null;
       const shown = await git(["show", `${ref}:${file}`], dir, t(), undefined, signal);
       if (shown.code !== 0) return null;
       await mkdir(join(tree, d), { recursive: true });

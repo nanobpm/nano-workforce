@@ -1,6 +1,6 @@
 // Issue #1279: readiness-first overlap leaders, real-collision check, ignored globs, head-of-line cap.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -220,6 +220,17 @@ test("mergeTreeClean: a conflict confined to gitignored files is not a real coll
     // info/exclude matching a source conflict must NOT waive it (only committed rules count).
     writeFileSync(join(dir, ".git", "info", "exclude"), "src.txt\n");
     assertEquals(await mergeTreeClean(dir, "r", "s"), false);
+    // A symlinked .gitignore is never read by Git: its link target must not become ignore rules.
+    for (const n of ["l1", "l2"]) {
+      g("checkout", "-q", "main");
+      g("checkout", "-qb", n);
+      mkdirSync(join(dir, "ln"), { recursive: true });
+      symlinkSync("t.txt", join(dir, "ln", ".gitignore"));
+      writeFileSync(join(dir, "ln", "t.txt"), `${n}\n`);
+      g("add", "-f", ".");
+      g("commit", "-qm", n);
+    }
+    assertEquals(await mergeTreeClean(dir, "l1", "l2"), false, "symlinked .gitignore fails closed");
     // An unreadable nested .gitignore (missing blob) that would un-ignore a file keeps the conflict.
     branch("k1", { "sub/keep.lock": "k1\n", "sub/.gitignore": "!keep.lock\n# k\n" });
     branch("k2", { "sub/keep.lock": "k2\n", "sub/.gitignore": "!keep.lock\n# k\n" });
