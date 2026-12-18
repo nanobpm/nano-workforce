@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readdirSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -982,4 +983,68 @@ test("PR #1331 review: a successor rebind onto a target-only live hold moves its
   const { engine } = fakeEngine();
   assert.equal(await releaseRepoLocksForProcess(data, engine, "old1"), 0);
   assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
+});
+
+// PR #1331 review (service.ts startMerge): the exclusive-hold rebind and the PR owner update commit in
+// ONE transaction under the repo mutex, so a reconciliation pass run between the two writes can never
+// observe the successor-bound hold paired with the old (terminated) owner.
+test("startMerge: a reconcile pass between the rebind and the owner update sees neither half", async () => {
+  const { startMerge } = await import("./service.ts");
+  const { data, db } = fresh();
+  const outside = AsyncLocalStorage.snapshot();
+  seedPr(db, "o/r#82", "merging", "p1");
+  // The OLD owner has terminated and the PR carries an audit-only landing: paired with that owner the
+  // hold reads as ended, so a pass that saw the rebound hold before the owner moved would release it.
+  db.prepare(`INSERT INTO merges(pr_key,outcome,method,detail,at) VALUES('o/r#82','merged','queue','d',?)`).run(NOW);
+  db.prepare(`INSERT INTO _urban_instance_state(process_instance_key,state,waiting_on_human,updated_at) VALUES('p1','TERMINATED',0,'t')`).run();
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  seedLock(db, "o/r", "o/r#9", "exclusive", "queued", "2");
+  const { engine: lockEngine } = fakeEngine();
+  const midPass: Promise<Awaited<ReturnType<typeof reconcileRepoLocks>>>[] = [];
+  const hooked = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop !== "open") return Reflect.get(target, prop, recv);
+      return () => {
+        const h = target.open();
+        return new Proxy(h, {
+          get(t, p, r) {
+            if (p !== "tx") return Reflect.get(t, p, r);
+            return (fn: (q: { exec: (sql: string, params: unknown[]) => unknown }) => unknown) =>
+              t.tx((q) =>
+                fn({
+                  ...q,
+                  exec: async (sql: string, params: unknown[]) => {
+                    const out = await q.exec(sql, params);
+                    // Right after the rebind write, before the owner update: run a reconcile pass.
+                    if (/repo_locks/.test(sql) && midPass.length === 0) {
+                      // From OUTSIDE startMerge's async context (the repo mutex is re-entrant within it).
+                      const pass = outside(() => reconcileRepoLocks(repoLockDeps(data, lockEngine)));
+                      midPass.push(pass);
+                      await pass;
+                    }
+                    return out;
+                  },
+                }),
+              );
+          },
+        });
+      };
+    },
+  });
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: "m2" }),
+    cancelInstance: async () => {},
+  } as unknown as EngineClient;
+  await withHermeticGithub(async () => {
+    await startMerge(hooked, engine, { repo: "o/r", number: 82, url: "https://github.com/o/r/pull/82", prKey: "o/r#82", round: 1 });
+  });
+  assert.equal(midPass.length, 1, "the hook fired between the two writes");
+  const mid = await midPass[0];
+  assert.deepEqual(mid?.released ?? [], []);
+  assert.deepEqual(mid?.granted ?? [], []);
+  assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#82'`).get()?.process_key, "m2");
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [
+    { run_key: "o/r#82", state: "held" },
+    { run_key: "o/r#9", state: "queued" },
+  ]);
 });

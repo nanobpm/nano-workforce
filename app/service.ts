@@ -2354,8 +2354,13 @@ export async function startMerge(
     // A failed handoff must not leave an untracked merge instance running (PR #1331 review): the
     // caller marks the PR `converged`, so reconciliation would release its lock under it. Cancel it.
     try {
+      // The rebind and the owner update commit in ONE transaction under the repo mutex (PR #1331
+      // review): reconciliation (which decides each repo under the same mutex) can never observe the
+      // successor-bound hold with the old, terminated owner still on the PR row.
+      await withRepoLock(pr.repo, () =>
+        serialTx(data.open(), async (q) => {
       const prior = (await prs(data).get(pr.prKey))?.process_key;
-      if (prior) await rebindRepoLocks(data, String(prior), pr.prKey, String(processInstanceKey));
+      if (prior) await rebindRepoLocksIn(q, String(prior), pr.prKey, String(processInstanceKey));
       await prs(data).update(pr.prKey, {
         process_key: String(processInstanceKey),
         // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
@@ -2367,6 +2372,8 @@ export async function startMerge(
         merge_human_approval: 0,
         updated_at: now(),
       });
+        }),
+      );
     } catch (err) {
       try {
         await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
