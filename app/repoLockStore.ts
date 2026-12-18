@@ -8,6 +8,7 @@
 // release racing in this process can never both read the same snapshot and over-grant.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { withKeyLock } from "./autoAccept.ts";
+import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 
@@ -237,11 +238,13 @@ async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKe
   // projection, not the base `status`, so the base column still says `running` after a cancel.
   const gv = trackingTargetFor("delivery_graph_runs");
   const active = new Set(activeStatusesFor("delivery_graph_runs"));
-  const bound = await db.query<{ run_key: string; status: string }>(
-    `SELECT "run_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "process_key" = ?`,
+  // Mismatch-aware (issue #1494 review): a flagged `running` row whose instance reads terminal while its
+  // elements are still ACTIVE is live, so its steps can still acquire.
+  const bound = await db.query<{ run_key: string; status: string; derived_status: string; engine_mismatch: string | null }>(
+    `SELECT "run_key", "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "process_key" = ?`,
     [processKey],
   );
-  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(r.status));
+  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(effectiveDeliveryRunStatus(r)));
   const ownerKey = graphRunKeyOfLock(runKey);
   if (ownerKey === null) return true;
   const owners = await db.query<{ run_key: string }>(`SELECT "run_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [ownerKey]);
@@ -505,11 +508,12 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
   const runs = new Map<string, { process_key: string | null; status: string }>();
   for (let i = 0; i < ownerKeys.length; i += 500) {
     const chunk = ownerKeys.slice(i, i + 500);
-    const found = await db.query<{ run_key: string; process_key: string | null; status: string }>(
-      `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
+    const found = await db.query<{ run_key: string; process_key: string | null; status: string; derived_status: string; engine_mismatch: string | null }>(
+      `SELECT "run_key", "process_key", "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
       chunk,
     );
-    for (const r of found) runs.set(r.run_key, r);
+    // Mismatch-aware (issue #1494 review): see isLiveGraphIncarnation.
+    for (const r of found) runs.set(r.run_key, { process_key: r.process_key, status: effectiveDeliveryRunStatus(r) });
   }
   let released = 0;
   for (const row of rows) {

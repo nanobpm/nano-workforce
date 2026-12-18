@@ -140,7 +140,7 @@ export const deliveryGraphRunsTracking = (data: DataLayer) =>
  *  terminal-folded `derived_status`, EXCEPT a run flagged with an engine state/element mismatch, which
  *  stays `running` (its gates are still live) while its base row is `running`. The TS twin of the read model's `effectiveStatus` expr
  *  (app/deliveryGraphReadModel.ts) — keep them on this one rule. */
-export function effectiveDeliveryRunStatus(run: Pick<TrackedDeliveryGraphRun, "status" | "derived_status" | "engine_mismatch">): string {
+export function effectiveDeliveryRunStatus(run: { status: string; derived_status: string; engine_mismatch?: string | null }): string {
   // Gated on the base row still being `running`: a stale flag on a row some other writer moved to a
   // terminal status never resurrects it.
   return run.status === "running" && run.engine_mismatch ? "running" : run.derived_status;

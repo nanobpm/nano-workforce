@@ -8077,13 +8077,6 @@ export async function pollDeliveryGraphPhase(
     const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey, 3, processKey);
     if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
   };
-  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
-  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
-  try {
-    await sweepStrandedGraphLocks(data, engine);
-  } catch (err) {
-    console.error(`[poller] delivery graph lock sweep: ${err}`);
-  }
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
       // #852: a launch claim that never got an instance key within the TTL died mid-launch (the dispatch
@@ -8192,6 +8185,15 @@ export async function pollDeliveryGraphPhase(
         console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
       }
     }
+  }
+  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
+  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
+  // Runs LAST (issue #1494 review): the passes above flag/reopen engine-state mismatches first, so the
+  // sweep's mismatch-aware liveness never reclaims the locks of a run whose gates are still ACTIVE.
+  try {
+    await sweepStrandedGraphLocks(data, engine);
+  } catch (err) {
+    console.error(`[poller] delivery graph lock sweep: ${err}`);
   }
 }
 

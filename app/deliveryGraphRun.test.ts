@@ -775,6 +775,9 @@ test("#1494 pollDeliveryGraphPhase: an inconclusive instance read (no snapshot) 
       searchElementInstances: async () => [],
       searchProcessInstances: async () => [],
       searchUserTasks: async () => [],
+      // Stubbed so the poller reaches the projection (a throw here would be swallowed and leave the row
+      // untouched, passing vacuously — issue #1494 review).
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     const row = await runs.get("rk");
