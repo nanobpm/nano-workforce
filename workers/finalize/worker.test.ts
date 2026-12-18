@@ -22,6 +22,9 @@ function fakeApp() {
     stores,
     app: {
       data: {
+        // startMerge commits the lock rebind + owner update in one `serialTx` (PR #1331); this double
+        // has no SQL, so the transaction handle is inert (no prior owner → no rebind query runs).
+        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({}) }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
