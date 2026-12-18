@@ -1658,3 +1658,60 @@ test("commandErrorSummary redacts the whole stderr before taking its first line 
   assert(!s.includes(`user:${pw.slice(0, 2)}`), s);
   assertEquals(commandErrorSummary({ code: 3, stdout: "", stderr: "\n  \n" }), "exit 3");
 });
+
+// ── #1493: `pr` `released` — bind a release gate to the EMITTED PR, never the issue's closer ────────
+
+function releasedExec(opts: { merged: boolean; mergeSha: string | null; tags: string[]; compare: string }): { exec: ProbeExec; calls: string[] } {
+  const calls: string[] = [];
+  const prView = {
+    state: opts.merged ? "MERGED" : "OPEN",
+    mergedAt: opts.merged ? "2026-12-17T07:10:00Z" : null,
+    mergeStateStatus: "UNKNOWN",
+    isDraft: false,
+    headRefOid: "head",
+    mergeCommit: opts.mergeSha ? { oid: opts.mergeSha } : null,
+    statusCheckRollup: [],
+  };
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 0, body: "" };
+    },
+    async run(command) {
+      calls.push(command);
+      if (command.includes("/releases")) return { code: 0, stdout: JSON.stringify([opts.tags.map((t) => ({ tag_name: t, body: "" }))]), stderr: "" };
+      if (command.includes("/compare/")) return { code: 0, stdout: `${opts.compare}\n`, stderr: "" };
+      return { code: 0, stdout: JSON.stringify(prView), stderr: "" };
+    },
+  };
+  return { exec, calls };
+}
+
+test("#1493 pr released: ready when the newest package release contains the PR's merge commit (no issue closer involved)", async () => {
+  const { exec, calls } = releasedExec({ merged: true, mergeSha: "65ee8d25", tags: ["@nanobpm/urban@0.104.0", "@nanobpm/other@9.0.0", "@nanobpm/urban@0.103.0"], compare: "ahead" });
+  const p = parseProbe({ kind: "pr", target: "nanobpm/nano-ide#700", match: { prState: "released", package: "@nanobpm/urban" } });
+  const res = await probeOnce(p, exec, {});
+  assertEquals(res.ready, true);
+  assertEquals(res.bind, { mergedSha: "65ee8d25", releasedTag: "@nanobpm/urban@0.104.0" });
+  assert(calls.some((c) => c.includes("compare/65ee8d25...%40nanobpm%2Furban%400.104.0")), "compares the merge commit to the newest package tag");
+  assert(!calls.some((c) => c.includes("issue")), "never reads an issue closer");
+});
+
+test("#1493 pr released: not ready while the newest release is behind/diverged, or the PR is unmerged", async () => {
+  const behind = releasedExec({ merged: true, mergeSha: "abc", tags: ["@nanobpm/urban@0.103.0"], compare: "behind" });
+  const p = parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released", package: "@nanobpm/urban" } });
+  assertEquals((await probeOnce(p, behind.exec, {})).ready, false);
+  const open = releasedExec({ merged: false, mergeSha: null, tags: [], compare: "" });
+  assertEquals((await probeOnce(p, open.exec, {})).ready, false);
+  const none = releasedExec({ merged: true, mergeSha: "abc", tags: [], compare: "" });
+  assertEquals((await probeOnce(p, none.exec, {})).ready, false);
+});
+
+test("#1493 pr released requires match.package at parse time", () => {
+  assertThrows(() => parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released" } }), Error, "match.package");
+});
+
+test("#1493 a pr probe whose target never resolved (blank/fact-ref) raises at once instead of waiting out the timeout", async () => {
+  const { exec } = releasedExec({ merged: true, mergeSha: "abc", tags: [], compare: "" });
+  const p = parseProbe({ kind: "pr", target: "open-1.pr", match: { prState: "merged" } }, { allowLateBoundTarget: true });
+  await assertRejects(() => probeOnce(p, exec, {}), ProbeUnobservableError, "not a PR reference");
+});

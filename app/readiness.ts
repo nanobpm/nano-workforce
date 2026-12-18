@@ -40,8 +40,13 @@ export type ProbeKind = "http" | "command" | "npm" | "github-check" | "capabilit
  *   • `merged`       — the PR has landed; binds `mergedSha` (the merge commit) as an output.
  *   • `mergeable`    — GitHub reports the PR as landable now ({@link classifyMergeability} `ready`:
  *                      CLEAN/HAS_HOOKS/UNSTABLE/BEHIND — required review + checks satisfied).
- *   • `checks-green` — every head check run is complete with none failing (required checks green). */
-export type PrCondition = "ready" | "merged" | "mergeable" | "checks-green";
+ *   • `checks-green` — every head check run is complete with none failing (required checks green).
+ *   • `released`     — the PR has landed AND a published `match.package` release tag of the PR's repo
+ *                      contains its merge commit (issue #1493). Binds `mergedSha` + `releasedTag`. It is
+ *                      bound to the PR an upstream node EMITTED (`<node>.pr`), never to whatever closed
+ *                      an issue — a hand-closed issue has no closing PR, so a probe keyed off the
+ *                      issue's closer could never open. */
+export type PrCondition = "ready" | "merged" | "mergeable" | "checks-green" | "released";
 
 /** The declared epic (plan-fanout) state an `epic` probe waits for (issue #568). An nwf epic fans out
  * many slice PRs across waves whose numbers are unknown at compose time, so this kind gates on the
@@ -82,7 +87,7 @@ export const ON_TIMEOUTS: readonly OnTimeout[] = ["escalate", "fail", "continue"
 // graph; issue #778 review — thread deliveryGraphCompiler.ts:1398).
 export const DEFAULT_ON_TIMEOUT: OnTimeout = "escalate";
 export const BACKOFFS: readonly Backoff[] = ["fixed", "exponential"];
-export const PR_CONDITIONS: readonly PrCondition[] = ["ready", "merged", "mergeable", "checks-green"];
+export const PR_CONDITIONS: readonly PrCondition[] = ["ready", "merged", "mergeable", "checks-green", "released"];
 export const EPIC_CONDITIONS: readonly EpicCondition[] = ["merged", "done"];
 export const ISSUE_CONDITIONS: readonly IssueCondition[] = ["closed", "completed", "closed-by-pr-merged"];
 
@@ -106,7 +111,7 @@ export interface ProbeMatch {
   /** capability: the upstream issue/PR handle the resolved version must carry in its publish
    * provenance — `nano-ide#274` or the bare `#274`. Required for the `capability` kind. */
   readonly capabilityRef?: string;
-  /** capability: the package whose releases are scanned (e.g. `@nanobpm/urban`). Provenance is
+  /** capability / pr(`released`): the package whose releases are scanned (e.g. `@nanobpm/urban`). Provenance is
    * per-package scoped — the same `#C` may appear in two packages — so this is required. */
   readonly package?: string;
   /** capability: an OPTIONAL empirical verifier command for the gated fallback (decision 5). Run
@@ -346,6 +351,9 @@ export function parseProbe(raw: unknown, opts?: { allowLateBoundTarget?: boolean
   // genuinely malformed literal (dot-free, e.g. `foo`) is not fact-ref-shaped, so it still fails. The
   // exemption is gated on `allowLateBoundTarget`: a non-delivery-graph caller (default OFF) has no
   // compiler rewrite, so a fact-ref target there can never resolve — it must fail loudly at submit.
+  if (kind === "pr" && match?.prState === "released" && !match.package) {
+    throw new Error("readiness probe (pr): match.prState 'released' requires 'match.package' (the released package, e.g. '@nanobpm/urban')");
+  }
   if (kind === "pr" && !(allowLateBoundTarget && isFactRefTarget(target)) && !parsePrTarget(target)) {
     throw new Error(
       `readiness probe (pr): 'target' ('${target}') must be an 'owner/repo#<number>' PR reference or a GitHub PR URL (e.g. 'nanobpm/nano-workforce#377')`,
@@ -915,7 +923,47 @@ export function matchPr(match: ProbeMatch | undefined, pr: PrObservation): Probe
                 : "pr checks green";
       return { ready, detail };
     }
+    case "released":
+      // Needs a release read on top of the PR view — {@link probeReleased} owns it; the pure matcher
+      // alone can only say whether the precondition (merged) holds.
+      return { ready: false, detail: pr.merged ? "pr merged; release containment not checked (not ready)" : "pr not merged yet (released)" };
   }
+}
+
+/** The `gh api` compare command: is `head` (a release tag) ahead of / identical to `base` (a commit)? */
+export function compareCommand(repo: string, base: string, head: string): string {
+  return `gh api ${shellQuote(`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`)} --jq .status`;
+}
+
+/** pr `released` readiness (issue #1493): the PR merged AND the NEWEST `match.package` release tag of
+ * the PR's repo contains the merge commit (`compare` status `ahead`/`identical`). A merged PR with no
+ * merge commit, or a probe with no `match.package`, can never become ready, so it raises
+ * {@link ProbeUnobservableError} at once rather than waiting out the timeout. A transient read failure
+ * is not-ready. */
+export async function probeReleased(
+  match: ProbeMatch,
+  pr: PrObservation,
+  repo: string,
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+): Promise<ProbeResult> {
+  const pkg = (match.package ?? "").trim();
+  if (pkg === "") throw new ProbeUnobservableError("pr: cannot observe target — prState 'released' needs match.package");
+  if (!pr.merged) return { ready: false, detail: "pr not merged yet (released)" };
+  if (!pr.mergedSha) throw new ProbeUnobservableError("pr: cannot observe target — merged PR has no merge commit");
+  const out = await exec.run(githubReleasesCommand(repo), env);
+  if (out.code !== 0) return ghReadFailure("pr", out);
+  const releases = parseReleases(parseJson(out.stdout));
+  const version = newestPublishedVersion(pkg, releases);
+  const tag = version === undefined ? undefined : releases.find((r) => versionForPackage(r.tag, pkg, repoIsSinglePackage(releases)) === version)?.tag;
+  if (tag === undefined) return { ready: false, detail: `pr merged (${pr.mergedSha}); no ${pkg} release yet (not ready)` };
+  const cmp = await exec.run(compareCommand(repo, pr.mergedSha, tag), env);
+  if (cmp.code !== 0) return ghReadFailure("pr", cmp);
+  const status = cmp.stdout.trim().replace(/^"|"$/g, "");
+  const ready = status === "ahead" || status === "identical";
+  return ready
+    ? { ready, detail: `pr released in ${tag}`, bind: { mergedSha: pr.mergedSha, releasedTag: tag } }
+    : { ready, detail: `pr merged (${pr.mergedSha}); newest ${pkg} release ${tag} is ${status || "unknown"} (not ready)` };
 }
 
 /** Split a PR reference into its repo + numeric PR number, or `null` when it is not one (so
@@ -1364,7 +1412,10 @@ export async function probeOnce(
     }
     case "pr": {
       const ref = parsePrTarget(probe.target);
-      if (!ref) return { ready: false, detail: "pr: unparseable target (not ready)" };
+      // By the time a wait runs, its upstream fact has been emitted (or not): a blank or still-unresolved
+      // `<node>.<fact>` target can never become observable, so raise it now (issue #1493) instead of
+      // reporting not-ready until the multi-day timeout.
+      if (!ref) throw new ProbeUnobservableError(`pr: cannot observe target — '${probe.target.trim() || "<empty>"}' is not a PR reference (unresolved upstream fact?)`);
       const out = await exec.run(prViewCommand(ref.repo, ref.number), env);
       if (out.code !== 0) return { ready: false, detail: "pr: gh pr view failed (not ready)" };
       const payload = parseJson(out.stdout);
@@ -1375,7 +1426,9 @@ export async function probeOnce(
       // ready while the PR run is red. Shared transport logic with the merge loop, over the
       // injected executor.
       await enrichPrViewEvents(exec, env, ref.repo, ref.number, payload);
-      return matchPr(probe.match, parsePrView(payload));
+      const pr = parsePrView(payload);
+      if (probe.match?.prState === "released") return probeReleased(probe.match, pr, ref.repo, exec, env);
+      return matchPr(probe.match, pr);
     }
     case "issue": {
       // GitHub truth only (never nwf lineage) — the gate opens however the issue landed (nwf,
