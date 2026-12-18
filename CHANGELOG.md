@@ -1,3 +1,9 @@
+## [0.281.0](https://github.com/nanobpm/nano-workforce/compare/v0.280.0...v0.281.0) (2026-12-18)
+
+### Features
+
+* **readiness:** let start-feature set the readiness probe timeout ([#1387](https://github.com/nanobpm/nano-workforce/issues/1387)) ([7748cc6](https://github.com/nanobpm/nano-workforce/commit/7748cc6ba987ab3d2fc9a95ffce52474096b6633)), closes [#1375](https://github.com/nanobpm/nano-workforce/issues/1375) [#1375](https://github.com/nanobpm/nano-workforce/issues/1375)
+
 ## [0.280.0](https://github.com/nanobpm/nano-workforce/compare/v0.279.0...v0.280.0) (2026-12-18)
 
 ### Features
