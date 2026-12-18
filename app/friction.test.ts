@@ -16,8 +16,9 @@ import { renderFrictionNotes } from "./frictionNotes.ts";
 import { serialTx } from "./serialTx.ts";
 import {
   AGENT_INSTANCE_PAGE_SIZE,
-  listAllAgentInstances,
+  AGENT_INSTANCE_MAX_PAGES,
   githubRestApi,
+  listWindowAgentInstances,
   acquireLease,
   buildDigest,
   captureFrictionFromJob,
@@ -1539,6 +1540,7 @@ test("a replayed filing job reports the issue it already created instead of comm
 });
 
 test("collect pages agent instances past the first server page (#1076)", async () => {
+  const at = "2026-01-01T12:00:00.000Z";
   const pages: Record<string, { keys: string[]; next?: string }> = {
     first: { keys: ["A1", "A2"], next: "c1" },
     c1: { keys: ["A2", "A3"], next: "c2" },
@@ -1549,15 +1551,87 @@ test("collect pages agent instances past the first server page (#1076)", async (
     searchAgentInstancesPage: async (q: { page?: { after?: string; limit?: number } }) => {
       requests.push(q.page);
       const p = pages[q.page?.after ?? "first"];
-      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED" })), page: { endCursor: p.next } };
+      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED", lastUpdatedDate: at })), page: { endCursor: p.next } };
     },
   } as any;
-  const all = await listAllAgentInstances(engine);
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
   assertEquals(
-    all.map((r) => r.agentInstanceKey),
+    listed.runs.map((r) => r.agentInstanceKey),
     ["A1", "A2", "A3", "A4"],
   );
+  assertEquals(listed.truncated, false);
   assertEquals(requests, [{ limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c1", limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c2", limit: AGENT_INSTANCE_PAGE_SIZE }]);
+});
+
+/** A fake engine holding `total` agent instances, one per minute from `base`, that honours the
+ *  `lastUpdatedDate` window filter, the ASC sort and the cursor (issue #1491). */
+function bigEngine(total: number, base: number, opts: { honourFilter?: boolean; stepMs?: number } = {}) {
+  const all = Array.from({ length: total }, (_, i) => ({
+    agentInstanceKey: `K${i}`,
+    processInstanceKey: `P${i}`,
+    status: "COMPLETED",
+    elementId: "implement-task",
+    lastUpdatedDate: new Date(base + i * (opts.stepMs ?? 60_000)).toISOString(),
+  }));
+  const requests: { filter?: unknown; sort?: unknown; page?: { after?: string; limit?: number } }[] = [];
+  const engine = {
+    searchAgentInstancesPage: async (q: { filter?: { lastUpdatedDate?: { $gt: string; $lte: string } }; page?: { after?: string; limit?: number } }) => {
+      requests.push(q);
+      const w = q.filter?.lastUpdatedDate;
+      const matching = opts.honourFilter === false || !w ? all : all.filter((r) => r.lastUpdatedDate > w.$gt && r.lastUpdatedDate <= w.$lte);
+      const from = q.page?.after ? Number(q.page.after) : 0;
+      const limit = q.page?.limit ?? 100;
+      const items = matching.slice(from, from + limit);
+      return { items, page: { totalItems: matching.length, endCursor: from + limit < matching.length ? String(from + limit) : undefined } };
+    },
+    searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+    searchJobs: async () => [],
+    searchIncidents: async () => [],
+  } as any;
+  return { engine, requests };
+}
+
+test("issue #1491: collect over a 22k-instance engine reads only the in-window pages", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-20T00:00:00.000Z");
+    // 22,000 runs, one per minute, ending at `now`: the first-sweep lookback holds only the newest ones.
+    const total = 22_000;
+    const { engine, requests } = bigEngine(total, now.getTime() - (total - 1) * 60_000);
+    const res = await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    const inWindow = 24 * 60; // FIRST_SWEEP_LOOKBACK is one day
+    assert(res.runsSwept <= inWindow + 1, `swept ${res.runsSwept}`);
+    assert(requests.length <= Math.ceil(inWindow / AGENT_INSTANCE_PAGE_SIZE) + 1, `read ${requests.length} pages`);
+    for (const q of requests) assert(q.filter, "every agent-instance page carries a server-side filter");
+    // A re-activated job for the same sweep does not re-walk.
+    const before = requests.length;
+    await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(requests.length, before, "a re-activated collect returns the stored result");
+  });
+});
+
+test("issue #1491: an engine that ignores the filter is still bounded by the page ceiling", async () => {
+  const base = Date.parse("2020-01-01T00:00:00.000Z");
+  const { engine, requests } = bigEngine(22_000, base, { honourFilter: false });
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(requests.length, AGENT_INSTANCE_MAX_PAGES);
+  assertEquals(listed.truncated, true);
+  assertEquals(listed.runs, []);
+});
+
+test("issue #1491: a window over the page ceiling clamps the watermark to the last listed run", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
+    // Every run inside the one-day first-sweep window, one per second.
+    const start = Date.parse("2026-01-01T00:00:00.000Z") + 1000;
+    const all = bigEngine(total, start, { stepMs: 1000 });
+    const engine = all.engine;
+    const res = await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(all.requests.length, AGENT_INSTANCE_MAX_PAGES);
+    const last = new Date(start + (AGENT_INSTANCE_MAX_PAGES * AGENT_INSTANCE_PAGE_SIZE - 1) * 1000).toISOString();
+    assertEquals(res.windowEnd, last);
+    assertEquals(readWatermark(data), last);
+  });
 });
 
 test("issue #1078: a failed filing keeps its findings and the next sweep's replay re-files them once", async () => {
