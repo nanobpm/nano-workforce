@@ -182,6 +182,43 @@ test("mountCapacity keeps an open data table open and its summary focused across
   }
 });
 
+test("mountCapacity: a poll landing before `toggle` keeps the live open state; toggles never rebuild; cleanup unregisters (issue #1327)", async () => {
+  let n = 0;
+  const summary = seededSummary();
+  const fakeFetch = async () => ({ ok: true, json: async () => ({ ...summary, tiles: { ...summary.tiles, deepestQueue: ++n } }) });
+  const listeners: Record<string, ((ev: unknown) => void) | undefined> = {};
+  let writes = 0;
+  let html = "";
+  // The browser already flipped `open` on this mounted disclosure, but its `toggle` is not delivered yet.
+  const live = { open: true, dataset: { chart: "slots" } };
+  const host = {
+    get innerHTML() { return html; },
+    set innerHTML(v: string) { html = v; writes++; },
+    querySelectorAll: (sel: string) => (sel === "details[data-chart]" ? [live] : []),
+    addEventListener: (type: string, fn: (ev: unknown) => void) => { listeners[type] = fn; },
+    removeEventListener: (type: string, fn: (ev: unknown) => void, capture?: boolean) => {
+      if (listeners[type] === fn && (type !== "toggle" || capture === true)) listeners[type] = undefined;
+    },
+  };
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 5, dataUrl: "http://x/app/api/capacity" });
+  let stopped = false;
+  try {
+  await new Promise((r) => setTimeout(r, 3));
+  assert(html.includes('data-chart="slots" open><summary>'), "the live open state survived the re-render");
+  const before = writes;
+  const d = { open: true, dataset: { chart: "queue-depth" }, querySelector: () => ({}), insertAdjacentHTML() {} };
+  listeners.toggle?.({ target: d });
+  listeners.toggle?.({ target: { ...d, open: false, querySelector: () => null } });
+  assertEquals(writes, before, "a toggle never rebuilds the whole section");
+  stop();
+  stopped = true;
+  assertEquals(listeners.toggle, undefined, "toggle listener unregistered with its capture flag");
+  assertEquals(listeners.change, undefined, "change listener unregistered");
+  } finally {
+    if (!stopped) stop();
+  }
+});
+
 test("latest-sample lookup is an indexed key walk with no full scan (issue #1327)", () => {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
@@ -208,9 +245,22 @@ test("latest-sample lookup is an indexed key walk with no full scan (issue #1327
   // Behaviour: the walk returns exactly the latest row per key (an unchanged state writes nothing).
   assertEquals(recordCapacitySamples(db, st(0), "2026-12-15T10:10:00.000Z"), 0);
   assertEquals(selects.length, 6);
+  // Exact plan shape: every sample-table access is a seek on the migration-204 index — the next-key
+  // step (key>?) AND the per-key latest step (key=?) — with no sample-table scan and no temp sort.
+  // (The pre-#1327 correlated query plans as `SCAN s`; the walk without 204 needs a TEMP B-TREE.)
+  const index: Record<string, [string, string]> = {
+    capacity_samples: ["ix_capacity_samples_type_id", "job_type"],
+    capacity_host_samples: ["ix_capacity_host_samples_host_id", "host"],
+  };
   for (const sql of selects) {
+    const table = /FROM (capacity_\w+)/.exec(sql)?.[1] ?? "";
+    const [ix, key] = index[table] ?? ["?", "?"];
     const plan = (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
-    assert(!plan.some((d) => /^SCAN capacity_/.test(d)), `full scan in plan of ${sql}:\n${plan.join("\n")}`);
-    assert(plan.some((d) => /SEARCH capacity_\w+ USING COVERING INDEX ix_capacity_\w+ \(\w+=\?\)/.test(d)), `no key seek in plan of ${sql}`);
+    const why = `${sql}:\n${plan.join("\n")}`;
+    assert(!plan.some((d) => /^SCAN /.test(d) && !/^SCAN (k|CONSTANT ROW)$/.test(d)), `table scan in plan of ${why}`);
+    assert(!plan.some((d) => /TEMP B-TREE/.test(d)), `temporary sort in plan of ${why}`);
+    for (const op of [">", "="]) {
+      assert(plan.includes(`SEARCH ${table} USING COVERING INDEX ${ix} (${key}${op}?)`), `no ${key}${op}? seek on ${ix} in plan of ${why}`);
+    }
   }
 });

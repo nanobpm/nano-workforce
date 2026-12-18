@@ -174,9 +174,23 @@ export function mountCapacity(host, opts = {}) {
   let body = null;
   // Expanded data tables, by stable chart id: carried across every re-render (issue #1327).
   const openTables = new Set();
-  function render(html) {
-    if (disposed || html === last) return;
-    last = html;
+  // Fold the mounted disclosures' LIVE `open` state in before replacing them: the browser flips
+  // `details.open` before it delivers `toggle`, so a poll landing in between must not lose it.
+  function syncOpen() {
+    for (const d of host.querySelectorAll?.("details[data-chart]") ?? []) {
+      const id = d.dataset?.chart;
+      if (!id) continue;
+      if (d.open) openTables.add(id);
+      else openTables.delete(id);
+    }
+  }
+  // Dedupe on the data (the response / error), not the disclosure-dependent markup, so a toggle
+  // never forces a rebuild and an unchanged poll leaves the DOM alone.
+  function render(key, make) {
+    if (disposed || key === last) return;
+    last = key;
+    syncOpen();
+    const html = make();
     // Replacing the markup drops keyboard focus; restore it to the same filter control or the same
     // chart's data-table summary.
     const active = host.ownerDocument?.activeElement;
@@ -188,7 +202,7 @@ export function mountCapacity(host, opts = {}) {
     if (focusedChart) host.querySelector?.(`details[data-chart="${focusedChart}"] > summary`)?.focus?.();
   }
   function draw() {
-    if (body) render(renderCapacity(body, openTables));
+    if (body) render(`ok:${JSON.stringify(body)}`, () => renderCapacity(body, openTables));
   }
   async function refresh() {
     const mine = ++seq;
@@ -203,7 +217,8 @@ export function mountCapacity(host, opts = {}) {
     } catch (e) {
       if (mine === seq) {
         body = null;
-        render(`<div class="velocity capacity"><p class="err">Could not load capacity: ${esc(e?.message ?? e)}</p></div>`);
+        const msg = esc(e?.message ?? e);
+        render(`err:${msg}`, () => `<div class="velocity capacity"><p class="err">Could not load capacity: ${msg}</p></div>`);
       }
     }
   }
@@ -211,35 +226,35 @@ export function mountCapacity(host, opts = {}) {
     await refresh();
     if (!disposed) timer = setTimeout(loop, pollMs);
   }
-  host.addEventListener?.("change", (ev) => {
+  const onChange = (ev) => {
+    if (disposed) return;
     const key = ev?.target?.dataset?.filter;
     if (!key) return;
     sel[key === "range" ? "since" : key] = ev.target.value;
     refresh();
-  });
+  };
+  host.addEventListener?.("change", onChange);
   // `toggle` does not bubble: listen in the capture phase. Opening fills just that table in place
   // (no full re-render, so focus stays put); closing drops its rows again.
-  host.addEventListener?.(
-    "toggle",
-    (ev) => {
-      const d = ev?.target;
-      const id = d?.dataset?.chart;
-      if (!id) return;
-      if (d.open) {
-        openTables.add(id);
-        if (body && !d.querySelector?.("table")) d.insertAdjacentHTML?.("beforeend", capacityChartTable(body, id));
-      } else {
-        openTables.delete(id);
-        d.querySelector?.("table")?.remove?.();
-      }
-      // Keep the dedupe key in step with the DOM, so an unchanged poll still leaves it alone.
-      if (body) last = renderCapacity(body, openTables);
-    },
-    true,
-  );
+  const onToggle = (ev) => {
+    if (disposed) return;
+    const d = ev?.target;
+    const id = d?.dataset?.chart;
+    if (!id) return;
+    if (d.open) {
+      openTables.add(id);
+      if (body && !d.querySelector?.("table")) d.insertAdjacentHTML?.("beforeend", capacityChartTable(body, id));
+    } else {
+      openTables.delete(id);
+      d.querySelector?.("table")?.remove?.();
+    }
+  };
+  host.addEventListener?.("toggle", onToggle, true);
   loop();
   return () => {
     disposed = true;
     clearTimeout(timer);
+    host.removeEventListener?.("change", onChange);
+    host.removeEventListener?.("toggle", onToggle, true);
   };
 }
