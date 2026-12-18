@@ -123,6 +123,48 @@ export function capacityChartTable(s, id) {
   return spec ? renderChartTable(spec.title, series.map((p) => p.t), spec.lines) : "";
 }
 
+function seriesTimes(s) {
+  return (s?.series ?? []).map((p) => p.t);
+}
+
+/** The displayed markup's identity (head + every chart SVG), from parts already built. Pure. */
+export function partsKey(parts) {
+  return JSON.stringify([parts.shape, parts.head, parts.charts.map((c) => [c.id, c.svg])]);
+}
+
+/**
+ * Patch a mounted `<tbody>` from `before` rows to `after` rows, matched by hour timestamp (`data-t`):
+ * expired hours are removed, new hours inserted in order, changed hours replaced, and unchanged
+ * hours — even when a rolling window shifted their position — keep their DOM nodes.
+ */
+export function patchRows(tbody, prevTimes, before, nextTimes, after) {
+  const prevHtml = new Map(prevTimes.map((t, i) => [t, before[i]]));
+  const live = new Map();
+  for (const tr of [...(tbody.children ?? [])]) {
+    const t = tr.getAttribute?.("data-t");
+    if (t == null || live.has(t) || !nextTimes.includes(t)) tr.remove();
+    else live.set(t, tr);
+  }
+  let anchor = null;
+  for (let i = 0; i < nextTimes.length; i++) {
+    const t = nextTimes[i];
+    let tr = live.get(t);
+    if (tr && prevHtml.get(t) !== after[i]) {
+      tr.remove();
+      tr = null;
+    }
+    if (!tr) {
+      if (anchor) anchor.insertAdjacentHTML("afterend", after[i]);
+      else tbody.insertAdjacentHTML("afterbegin", after[i]);
+      tr = anchor ? anchor.nextElementSibling : tbody.firstElementChild;
+    } else if ((anchor ? anchor.nextElementSibling : tbody.firstElementChild) !== tr) {
+      if (anchor) anchor.after(tr);
+      else tbody.prepend(tr);
+    }
+    anchor = tr;
+  }
+}
+
 /** Chart id → its data-table rows (see chartTableRows). Pure. */
 export function capacityChartRows(s, id) {
   const series = s?.series ?? [];
@@ -248,22 +290,21 @@ export function mountCapacity(host, opts = {}) {
       headEl.innerHTML = next.parts.head;
       if (f.filter) restoreFocus({ filter: f.filter });
     }
+    // Timestamps are shared across every open table; each table's rows come from the lines the
+    // parts already projected, so a poll never re-derives the chart specs.
+    let times;
     for (let i = 0; i < next.parts.charts.length; i++) {
       const c = next.parts.charts[i];
-      if (prev.parts.charts[i]?.svg !== c.svg) {
+      const p = prev.parts.charts[i];
+      if (p?.svg !== c.svg) {
         const svgEl = host.querySelector(`[data-svg="${c.id}"]`);
         if (svgEl) svgEl.innerHTML = c.svg;
       }
       const tbody = host.querySelector(`details[data-chart="${c.id}"] tbody`);
       if (!tbody) continue;
-      const before = capacityChartRows(prev.body, c.id);
-      const after = capacityChartRows(next.body, c.id);
-      const trs = tbody.children ?? [];
-      if (before.length === after.length && trs.length === after.length) {
-        for (let r = 0; r < after.length; r++) if (before[r] !== after[r]) trs[r].outerHTML = after[r];
-      } else {
-        tbody.innerHTML = after.join("");
-      }
+      times ??= { prev: seriesTimes(prev.body), next: seriesTimes(next.body) };
+      const before = p?.id === c.id ? chartTableRows(times.prev, p.lines) : [];
+      patchRows(tbody, times.prev, before, times.next, chartTableRows(times.next, c.lines));
     }
     return true;
   }
@@ -273,10 +314,12 @@ export function mountCapacity(host, opts = {}) {
     const next = { body, parts };
     if (shown && shown.parts.shape === parts.shape && typeof host.querySelector === "function" && patch(shown, next)) {
       shown = next;
-      last = `ok:${renderCapacity(body)}`;
+      // The DOM now matches `body` but no full-render key was built for it: clear the key so a
+      // later full render is never wrongly deduped against a stale one.
+      last = undefined;
       return;
     }
-    render(`ok:${renderCapacity(body)}`, () => renderCapacity(body, openTables));
+    render(`ok:${partsKey(parts)}`, () => renderCapacity(body, openTables));
     shown = next;
   }
   async function refresh() {

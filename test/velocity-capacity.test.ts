@@ -219,6 +219,38 @@ test("mountCapacity patches parts in place: an open table keeps its element, foc
   }
 });
 
+test("mountCapacity matches rows by timestamp on a window rollover: unchanged hours keep their nodes (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const summary = seededSummary();
+  let next = summary;
+  const fakeFetch = async () => ({ ok: true, json: async () => next });
+  const { host, counter, toggle } = domHost();
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    const details = host.querySelector('details[data-chart="slots"]');
+    details?.setAttribute("open", "");
+    Object.assign(details ?? {}, { open: true });
+    toggle(details);
+    const sel = 'details[data-chart="slots"] tbody tr';
+    const rows = [...host.querySelectorAll(sel)];
+    assert(rows.length >= 2, "seeded summary has at least two hours");
+    // The window rolls forward one hour: the oldest drops off, a new hour lands at the end.
+    const last = summary.series[summary.series.length - 1];
+    const newT = new Date(Date.parse(last.t) + 3600_000).toISOString();
+    next = { ...summary, series: [...summary.series.slice(1), { ...last, t: newT }] };
+    await pollOnce(1000);
+    const after = [...host.querySelectorAll(sel)];
+    assertEquals(after.map((r) => r.outerHTML), capacityChartRows(next, "slots"));
+    assert(after.slice(0, -1).every((r, i) => r === rows[i + 1]), "shifted but unchanged hours keep their DOM nodes");
+    assert(!after.includes(rows[0]), "the expired hour is removed");
+    assertEquals(counter.writes, 1, "no full rebuild");
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
 test("mountCapacity keeps an open data table open and its summary focused across a rebuild (issue #1327)", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   let n = 0;
