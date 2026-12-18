@@ -243,6 +243,35 @@ test("issue #1491: cachedAgentHistoryReader shares reads and caps concurrent eng
   assert.ok(peak <= 2, `peak concurrency ${peak}`);
 });
 
+test("#1499 review: a released slot is handed to a queued read, never stolen by a new arrival", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const releases: (() => void)[] = [];
+  const gated: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistory: async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise<void>((r) => releases.push(r));
+      inFlight -= 1;
+      return [];
+    },
+    getAgentInstance: async () => null,
+  };
+  const read = cachedAgentHistoryReader(1000, 1, () => 0);
+  const all = [read(gated, "a"), read(gated, "b")];
+  while (releases.length < 1) await new Promise((r) => setImmediate(r));
+  // Release "a" and, in the same tick, start "c": it must queue behind "b", not run beside it.
+  releases.shift()?.();
+  all.push(read(gated, "c"));
+  for (let i = 0; i < 50 && all.length; i++) {
+    await new Promise((r) => setImmediate(r));
+    releases.shift()?.();
+  }
+  await Promise.all(all);
+  assert.equal(peak, 1, `peak concurrency ${peak}`);
+});
+
 test("#1499 review: a pending read is shared past the TTL until it settles; the TTL starts on success", async () => {
   let reads = 0;
   let release: () => void = () => {};

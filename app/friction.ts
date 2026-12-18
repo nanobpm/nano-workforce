@@ -1052,6 +1052,10 @@ export const AGENT_INSTANCE_BYTE_CAP = 32 * 1024 * 1024;
 /** Page ceiling for the late-visible overlap listing behind the watermark (budgeted apart from the
  *  new region so already-swept overlap rows can never starve forward progress — #1499 review). */
 export const AGENT_INSTANCE_OVERLAP_MAX_PAGES = 5;
+/** Absolute page limit for one listing, counting pages whose every in-window row is already swept
+ *  (those do not consume {@link AGENT_INSTANCE_MAX_PAGES}, so a large timestamp tie keeps making
+ *  progress across sweeps instead of being re-listed from its start forever — #1499 review). */
+export const AGENT_INSTANCE_HARD_MAX_PAGES = AGENT_INSTANCE_MAX_PAGES * 10;
 
 /** The result of {@link listWindowAgentInstances}. */
 export interface WindowAgentInstances {
@@ -1076,10 +1080,15 @@ export interface WindowAgentInstances {
 export async function listWindowAgentInstances(
   engine: Pick<EngineClient, "searchAgentInstancesPage">,
   window: { readStart: string; windowEnd: string },
-  limits: { maxPages?: number; maxBytes?: number } = {},
+  limits: { maxPages?: number; maxBytes?: number; hardMaxPages?: number } = {},
+  /** Rows already swept (per the run ledger). A page holding only such rows is free of the page/byte
+   *  ceiling (bounded by `hardMaxPages`), so a re-listed timestamp tie continues past its swept prefix. */
+  isSwept: (run: AgentInstanceSummary) => boolean = () => false,
 ): Promise<WindowAgentInstances> {
   const maxPages = limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES;
   const maxBytes = limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP;
+  const hardMaxPages = Math.max(maxPages, limits.hardMaxPages ?? AGENT_INSTANCE_HARD_MAX_PAGES);
+  let budgetPages = 0;
   const endMs = Date.parse(window.windowEnd);
   const byKey = new Map<string, AgentInstanceSummary>();
   let pages = 0;
@@ -1088,7 +1097,7 @@ export async function listWindowAgentInstances(
   let lastInstant: string | null = null;
   let after: string | undefined;
   for (;;) {
-    if (pages >= maxPages || bytes >= maxBytes) {
+    if (budgetPages >= maxPages || bytes >= maxBytes || pages >= hardMaxPages) {
       truncated = true;
       break;
     }
@@ -1098,14 +1107,23 @@ export async function listWindowAgentInstances(
       page: after === undefined ? { limit: AGENT_INSTANCE_PAGE_SIZE } : { limit: AGENT_INSTANCE_PAGE_SIZE, after },
     });
     pages += 1;
-    bytes += Buffer.byteLength(JSON.stringify(res.items), "utf8");
     let pastWindow = false;
+    let inWindowRows = 0;
+    let sweptRows = 0;
     for (const run of res.items) {
       const instant = runInstant(run);
       if (instant !== null && Date.parse(instant) > endMs) pastWindow = true;
       if (!inWindow(instant, window.readStart, window.windowEnd)) continue;
       byKey.set(run.agentInstanceKey, run);
+      inWindowRows += 1;
+      if (isSwept(run)) sweptRows += 1;
       if (instant !== null && (lastInstant === null || Date.parse(instant) > Date.parse(lastInstant))) lastInstant = instant;
+    }
+    // Only a page of in-window rows ALL already swept is free; an empty or off-window page still
+    // consumes the ceiling (an engine ignoring the filter stays bounded).
+    if (inWindowRows === 0 || sweptRows < inWindowRows) {
+      budgetPages += 1;
+      bytes += Buffer.byteLength(JSON.stringify(res.items), "utf8");
     }
     const next = res.page.endCursor;
     if (pastWindow || res.items.length === 0 || typeof next !== "string" || next === "" || next === after) break;
@@ -1141,7 +1159,11 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   // Two separately-budgeted listings (#1499 review): the NEW region (watermark, windowEnd] and the
   // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
   // region's page budget, so a window over the ceiling always makes forward progress next sweep.
-  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd });
+  // A row is "already swept" exactly when the ledger holds it at its current instant (the same test
+  // the candidate filter below applies).
+  const isSwept = (run: AgentInstanceSummary) =>
+    sweptRunKeys(data, [run.agentInstanceKey]).get(run.agentInstanceKey) === (runInstant(run) ?? windowEnd);
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, {}, isSwept);
   const overlap =
     readStart === windowStart
       ? null

@@ -1628,9 +1628,25 @@ test("issue #1491: a window over the page ceiling clamps the watermark to the la
     const engine = all.engine;
     const res = await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
     assertEquals(all.requests.length, AGENT_INSTANCE_MAX_PAGES);
-    const last = new Date(start + (AGENT_INSTANCE_MAX_PAGES * AGENT_INSTANCE_PAGE_SIZE - 1) * 1000).toISOString();
-    assertEquals(res.windowEnd, last);
-    assertEquals(readWatermark(data), last);
+    // Tie-safe: the watermark sits strictly before the last listed instant, so a tie split by the
+    // page ceiling is re-listed next sweep.
+    const last = start + (AGENT_INSTANCE_MAX_PAGES * AGENT_INSTANCE_PAGE_SIZE - 1) * 1000;
+    const expected = new Date(last - 1).toISOString();
+    assertEquals(res.windowEnd, expected);
+    assertEquals(readWatermark(data), expected);
+  });
+});
+
+test("#1499 review: a timestamp tie larger than the page ceiling is fully collected across sweeps", async () => {
+  await withData(async (data) => {
+    const tie = Date.parse("2026-01-01T12:00:00.000Z");
+    const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
+    const { engine } = bigEngine(total, tie, { stepMs: 0 });
+    const first = await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(first.runsSwept, AGENT_INSTANCE_MAX_PAGES * AGENT_INSTANCE_PAGE_SIZE);
+    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-02T01:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(second.runsSwept, 2 * AGENT_INSTANCE_PAGE_SIZE, "the sweep reaches the tie's unread tail");
+    assert(Date.parse(readWatermark(data) ?? "") >= tie, "the watermark advances past the fully-read tie");
   });
 });
 

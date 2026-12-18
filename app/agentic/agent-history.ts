@@ -256,13 +256,16 @@ export function cachedAgentHistoryReader(
   let active = 0;
   const waiting: (() => void)[] = [];
   const limited = async <T>(fn: () => Promise<T>): Promise<T> => {
+    // A queued waiter inherits the releasing read's slot directly (`active` is unchanged across the
+    // hand-off), so no read arriving in an intervening microtask can take it and exceed the cap.
     if (active >= maxConcurrent) await new Promise<void>((resolve) => waiting.push(resolve));
-    active += 1;
+    else active += 1;
     try {
       return await fn();
     } finally {
-      active -= 1;
-      waiting.shift()?.();
+      const next = waiting.shift();
+      if (next) next();
+      else active -= 1;
     }
   };
   return (reader, agentInstanceKey, query = {}) =>
