@@ -1855,6 +1855,10 @@ test("pr.merge #1430: a hung live draft re-check before landing is cancelled and
 const OLD_HEAD = "aaaaaaa111111111111111111111111111111111";
 const NEW_HEAD = "bbbbbbb222222222222222222222222222222222";
 
+const NO_OPEN_THREADS = {
+  data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } },
+};
+
 function carryReader(newDiff: Map<string, string | null>, posts: string[]) {
   return {
     reader: () => ({
@@ -1872,6 +1876,7 @@ test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
       if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
+      if (/\/graphql$/.test(url)) return new Response(JSON.stringify(NO_OPEN_THREADS));
       return backstopRoutes(url);
     },
     async (calls) => {
@@ -1894,6 +1899,9 @@ test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with
       assertEquals(posts.length, 1);
       assertEquals(posts[0].startsWith("nano-review: carried bbbbbbb from aaaaaaa"), true);
       assertEquals(calls.some((c) => /\/merge$/.test(c.url)), true);
+      // PR #1502 review: the carry's state read PROBES review threads, so protocol-aware readiness can
+      // classify a `BLOCKED` state (e.g. Mergify pre-enqueue) instead of reading `unresolvedThreads: -1`.
+      assertEquals(calls.some((c) => /\/graphql$/.test(c.url)), true);
     },
   );
 });

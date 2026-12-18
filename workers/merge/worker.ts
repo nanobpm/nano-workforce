@@ -367,7 +367,7 @@ export function makeHandler(deps: {
     let carryCiGreen = false;
     if (decision.kind === "carried") {
       const [carryState, carryProtocol] = await Promise.all([
-        fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null),
+        fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }).catch(() => null),
         boundedRead((signal) => loadProtocol(repo, token, signal), lockIoMs),
       ]);
       carryCiGreen = headCiGreen(carryState, headTrimmed, carryProtocol);
