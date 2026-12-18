@@ -135,6 +135,8 @@ import {
   loadMergeProtocol,
   loadMergeProtocolChecked,
   type MergeProtocol,
+  mergeProtocolWarnings,
+  refreshMergeProtocolDiagnostics,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
@@ -2403,6 +2405,9 @@ export interface ActivePr {
     /** `waits-on` only: since when this PR has waited in `waiting_deps`. */
     waitingSince: string | null;
   }[];
+  /** The repo's merge-protocol descriptor warnings (issue #1293: invalid area/editAnywhere globs,
+   * ignored). Present only when non-empty. */
+  overlapPolicyWarnings?: string[];
 }
 
 /** Every tracked PR not in a terminal state (converged/abandoned), newest-updated first. Backs
@@ -2582,8 +2587,15 @@ export async function projectPrRows(
           waitingSince: o.waitingSince ?? null,
         };
       }),
+      ...policyWarningsField(p.repo),
     };
   });
+}
+
+/** `/status` field carrying the repo's descriptor warnings (#1293), only when there are any. */
+function policyWarningsField(repo: string): { overlapPolicyWarnings?: string[] } {
+  const w = mergeProtocolWarnings(repo);
+  return w.length > 0 ? { overlapPolicyWarnings: [...w] } : {};
 }
 
 /** `/status` overlay for an ORPHANED PR (issue #943): its loop instance ended (derived tracking edge
@@ -8539,6 +8551,12 @@ async function pollOncePass(
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
     await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merge-protocol-diagnostics", () =>
+      refreshMergeProtocolDiagnostics(
+        trackedPrRefs(data).map((r) => r.repo),
+        (repo) => loadMergeProtocolChecked(repo, token),
+      ),
+    );
   }
   await pollWaitGate(data);
   if (github) {
