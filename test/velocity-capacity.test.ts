@@ -2,11 +2,12 @@
 // by the SAME shared line-chart module, reading the canonical `getCapacitySummary` endpoint.
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { parseHTML } from "linkedom";
 import type { SqliteDb } from "@nanobpm/agentic/presence";
 import { assert, assertEquals } from "#test-assert";
 import { capacitySummary, recordCapacitySamples } from "../app/capacity.ts";
-import { capacityChartTable, capacityUrl, mountCapacity, renderCapacity } from "../pages/velocity/capacity.js";
+import { capacityChartRows, capacityChartTable, capacityUrl, mountCapacity, renderCapacity } from "../pages/velocity/capacity.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
@@ -152,7 +153,74 @@ test("each capacity chart carries a distinctly named, lazily filled data-table d
   assertEquals(capacityChartTable(seededSummary(), "queue-depth").startsWith("<table><caption>Queue depth</caption>"), true);
 });
 
-test("mountCapacity keeps an open data table open and its summary focused across a changed poll (issue #1327)", async () => {
+// Polls run on mocked timers: each one is advanced explicitly and its fetch settled before the next,
+// so the poll count never depends on how fast the event loop happens to run.
+const settle = () => new Promise((r) => setImmediate(r));
+async function pollOnce(pollMs: number) {
+  mock.timers.tick(pollMs);
+  await settle();
+}
+
+function domHost() {
+  const { document, Event } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  // Count whole-section rebuilds: writes to the HOST's innerHTML (part patches write to descendants).
+  let proto = Object.getPrototypeOf(host);
+  let desc: PropertyDescriptor | undefined;
+  while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, "innerHTML"))) proto = Object.getPrototypeOf(proto);
+  const counter = { writes: 0 };
+  Object.defineProperty(host, "innerHTML", {
+    get() { return desc?.get?.call(this); },
+    set(v) { counter.writes++; desc?.set?.call(this, v); },
+  });
+  // linkedom delivers a non-bubbling event to no ancestor, even in the capture phase; let it bubble.
+  const toggle = (el: { dispatchEvent(e: unknown): unknown } | null) => el?.dispatchEvent(new Event("toggle", { bubbles: true }));
+  return { host, counter, toggle };
+}
+
+test("mountCapacity patches parts in place: an open table keeps its element, focus and unchanged rows (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const summary = seededSummary();
+  let next = summary;
+  const fakeFetch = async () => ({ ok: true, json: async () => next });
+  const { host, counter, toggle } = domHost();
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    assertEquals(counter.writes, 1);
+    const details = host.querySelector('details[data-chart="utilisation"]');
+    // linkedom has no `HTMLDetailsElement.open`; mirror what the browser does on a click.
+    details?.setAttribute("open", "");
+    Object.assign(details ?? {}, { open: true });
+    toggle(details);
+    const table = host.querySelector('details[data-chart="utilisation"] table');
+    assert(table, "opening fills the table");
+    const rows = [...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')];
+    // Tile-only change: the open table (and every row) is the same element afterwards.
+    next = { ...summary, tiles: { ...summary.tiles, deepestQueue: 99 } };
+    await pollOnce(1000);
+    assertEquals(counter.writes, 1, "no full rebuild");
+    assert(host.innerHTML.includes("99"), "tile updated");
+    assert(host.querySelector('details[data-chart="utilisation"] table') === table, "table not replaced by a tile-only change");
+    assert([...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')].every((r, i) => r === rows[i]), "rows untouched");
+    // A value change too small to matter on the chart still reaches its row, and only that row.
+    const series = summary.series.map((p: { utilisationPct: number | null }, i: number) => (i === 0 ? { ...p, utilisationPct: (p.utilisationPct ?? 0) + 0.01 } : p));
+    next = { ...summary, tiles: { ...summary.tiles, deepestQueue: 99 }, series };
+    await pollOnce(1000);
+    const after = [...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')];
+    assertEquals(after[0].outerHTML, capacityChartRows(next, "utilisation")[0]);
+    assert(after.slice(1).every((r, i) => r === rows[i + 1]), "unchanged rows keep their elements");
+    assert(host.querySelector('details[data-chart="utilisation"] table') === table);
+    assertEquals(counter.writes, 1);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("mountCapacity keeps an open data table open and its summary focused across a rebuild (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
   let n = 0;
   const summary = seededSummary();
   const fakeFetch = async () => ({ ok: true, json: async () => ({ ...summary, tiles: { ...summary.tiles, deepestQueue: ++n } }) });
@@ -160,29 +228,33 @@ test("mountCapacity keeps an open data table open and its summary focused across
   let focusedSel: string | undefined;
   const summaryEl = { tagName: "SUMMARY", parentElement: { dataset: { chart: "slots" } } };
   const details = { open: true, dataset: { chart: "slots" }, inserted: "", querySelector: () => null, insertAdjacentHTML(_: string, h: string) { this.inserted = h; } };
+  // No querySelector for parts: this host can only be rebuilt whole.
   const host = {
     innerHTML: "",
     ownerDocument: { activeElement: null as unknown },
     contains: (el: unknown) => el === summaryEl,
-    querySelector: (sel: string) => ({ focus: () => { focusedSel = sel; } }),
+    querySelector: undefined as unknown,
     addEventListener: (type: string, fn: (ev: unknown) => void) => { listeners[type] = fn; },
   };
   const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 5, dataUrl: "http://x/app/api/capacity" });
   try {
-    await new Promise((r) => setTimeout(r, 3));
+    await settle();
     listeners.toggle({ target: details });
     assert(details.inserted.startsWith("<table><caption>Idle vs busy slots</caption>"));
     host.ownerDocument.activeElement = summaryEl;
-    await new Promise((r) => setTimeout(r, 30));
-    assert(n >= 2);
+    host.querySelector = (sel: string) => (sel.startsWith("details") || sel.startsWith("[data-filter") ? { focus: () => { focusedSel = sel; } } : null);
+    await pollOnce(5);
+    assertEquals(n, 2);
     assert(host.innerHTML.includes('data-chart="slots" open><summary>Data table: Idle vs busy slots</summary><table>'));
     assertEquals(focusedSel, 'details[data-chart="slots"] > summary');
   } finally {
     stop();
+    mock.timers.reset();
   }
 });
 
 test("mountCapacity: a poll landing before `toggle` keeps the live open state; toggles never rebuild; cleanup unregisters (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
   let n = 0;
   const summary = seededSummary();
   const fakeFetch = async () => ({ ok: true, json: async () => ({ ...summary, tiles: { ...summary.tiles, deepestQueue: ++n } }) });
@@ -203,23 +275,25 @@ test("mountCapacity: a poll landing before `toggle` keeps the live open state; t
   const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 5, dataUrl: "http://x/app/api/capacity" });
   let stopped = false;
   try {
-  await new Promise((r) => setTimeout(r, 3));
-  assert(html.includes('data-chart="slots" open><summary>'), "the live open state survived the re-render");
-  const before = writes;
-  const d = { open: true, dataset: { chart: "queue-depth" }, querySelector: () => ({}), insertAdjacentHTML() {} };
-  listeners.toggle?.({ target: d });
-  listeners.toggle?.({ target: { ...d, open: false, querySelector: () => null } });
-  assertEquals(writes, before, "a toggle never rebuilds the whole section");
-  stop();
-  stopped = true;
-  assertEquals(listeners.toggle, undefined, "toggle listener unregistered with its capture flag");
-  assertEquals(listeners.change, undefined, "change listener unregistered");
+    await settle();
+    assert(html.includes('data-chart="slots" open><summary>'), "the live open state survived the re-render");
+    const before = writes;
+    const d = { open: true, dataset: { chart: "queue-depth" }, querySelector: () => ({}), insertAdjacentHTML() {} };
+    listeners.toggle?.({ target: d });
+    listeners.toggle?.({ target: { ...d, open: false, querySelector: () => null } });
+    assertEquals(writes, before, "a toggle never rebuilds the whole section");
+    stop();
+    stopped = true;
+    assertEquals(listeners.toggle, undefined, "toggle listener unregistered with its capture flag");
+    assertEquals(listeners.change, undefined, "change listener unregistered");
   } finally {
     if (!stopped) stop();
+    mock.timers.reset();
   }
 });
 
 test("mountCapacity: a poll that changes only undisplayed fields does not rebuild the section (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
   const summary = seededSummary();
   let n = 0;
   const fakeFetch = async () => ({ ok: true, json: async () => ({ ...summary, until: `2026-12-15T12:00:${String(++n).padStart(2, "0")}.000Z`, unused: n }) });
@@ -231,11 +305,14 @@ test("mountCapacity: a poll that changes only undisplayed fields does not rebuil
   };
   const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 2, dataUrl: "http://x/app/api/capacity" });
   try {
-    await new Promise((r) => setTimeout(r, 40));
-    assert(n >= 3, "polled several times");
+    await settle();
+    await pollOnce(2);
+    await pollOnce(2);
+    assertEquals(n, 3, "polled exactly three times");
     assertEquals(writes, 1, "only the first poll writes the DOM");
   } finally {
     stop();
+    mock.timers.reset();
   }
 });
 

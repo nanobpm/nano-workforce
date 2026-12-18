@@ -73,10 +73,12 @@ function select(name, value, options, allLabel) {
  */
 export function renderChartTable(title, times, lines) {
   const head = lines.map((l) => `<th scope="col">${esc(l.name)}</th>`).join("");
-  const rows = times
-    .map((t, i) => `<tr><th scope="row">${esc(t)}</th>${lines.map((l) => `<td>${esc(l.values[i] ?? "—")}</td>`).join("")}</tr>`)
-    .join("");
-  return `<table><caption>${esc(title)}</caption><thead><tr><th scope="col">Hour</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+  return `<table><caption>${esc(title)}</caption><thead><tr><th scope="col">Hour</th>${head}</tr></thead><tbody>${chartTableRows(times, lines).join("")}</tbody></table>`;
+}
+
+/** One `<tr>` per hour, keyed by its timestamp, so a poll can patch only the rows that changed. Pure. */
+export function chartTableRows(times, lines) {
+  return times.map((t, i) => `<tr data-t="${esc(t)}"><th scope="row">${esc(t)}</th>${lines.map((l) => `<td>${esc(l.values[i] ?? "—")}</td>`).join("")}</tr>`);
 }
 
 /**
@@ -121,12 +123,18 @@ export function capacityChartTable(s, id) {
   return spec ? renderChartTable(spec.title, series.map((p) => p.t), spec.lines) : "";
 }
 
+/** Chart id → its data-table rows (see chartTableRows). Pure. */
+export function capacityChartRows(s, id) {
+  const series = s?.series ?? [];
+  const spec = chartSpecs(series).find((c) => c.id === id);
+  return spec ? chartTableRows(series.map((p) => p.t), spec.lines) : [];
+}
+
 /**
- * The summary → the capacity section HTML (filters, tiles, charts). Pure.
- * @param {any} s the getCapacitySummary body
- * @param {Set<string>} [openTables] chart ids whose data table is expanded (rendered with rows)
+ * The summary → its independently updatable parts: the head (filters, tiles, row count) and each
+ * chart's SVG. `shape` changes only when the section's structure does (samples vs none). Pure.
  */
-export function renderCapacity(s, openTables = new Set()) {
+export function capacityParts(s) {
   const since = s.since ?? "24h";
   const filters = `<div class="capacity-filters">${select("range", since, RANGES, null)}${select("jobType", s.jobType ?? "", s.jobTypes ?? [], "all job types")}${select("host", s.host ?? "", s.hosts ?? [], "all hosts")}</div>`;
   const t = s.tiles ?? {};
@@ -142,18 +150,35 @@ export function renderCapacity(s, openTables = new Set()) {
   ].join("")}</div>${coverageNote(since, t)}`;
   const series = s.series ?? [];
   if (!series.length) {
-    return `<div class="velocity capacity">${filters}${tiles}<p class="muted">No capacity samples recorded for this range yet.</p></div>`;
+    return { shape: "empty", head: `${filters}${tiles}<p class="muted">No capacity samples recorded for this range yet.</p>`, charts: [] };
   }
   const labels = series.map((p) => hourLabel(p.t, since));
-  const times = series.map((p) => p.t);
-  const charts = chartSpecs(series)
-    .map(({ id, title, lines, extra }) => {
+  const charts = chartSpecs(series).map(({ id, title, lines, extra }) => ({
+    id,
+    title,
+    lines,
+    svg: renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra }),
+  }));
+  const head = `${filters}${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>`;
+  return { shape: `charts:${charts.map((c) => c.id).join(",")}`, head, charts };
+}
+
+/**
+ * The summary → the capacity section HTML (filters, tiles, charts). Pure.
+ * @param {any} s the getCapacitySummary body
+ * @param {Set<string>} [openTables] chart ids whose data table is expanded (rendered with rows)
+ */
+export function renderCapacity(s, openTables = new Set()) {
+  const { head, charts } = capacityParts(s);
+  const times = (s.series ?? []).map((p) => p.t);
+  const body = charts
+    .map(({ id, title, lines, svg }) => {
       const open = openTables.has(id);
       const table = open ? renderChartTable(title, times, lines) : "";
-      return `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}${renderChartDisclosure(id, title, table, open)}</section>`;
+      return `<section class="capacity-chart"><h3>${esc(title)}</h3><div data-svg="${esc(id)}">${svg}</div>${renderChartDisclosure(id, title, table, open)}</section>`;
     })
     .join("");
-  return `<div class="velocity capacity">${filters}${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>${charts}</div>`;
+  return `<div class="velocity capacity"><div data-part="head">${head}</div>${body}</div>`;
 }
 
 /**
@@ -172,6 +197,8 @@ export function mountCapacity(host, opts = {}) {
   let last;
   let seq = 0;
   let body = null;
+  // The body currently mounted with its parts, when the DOM can be patched in place.
+  let shown = null;
   // Expanded data tables, by stable chart id: carried across every re-render (issue #1327).
   const openTables = new Set();
   // Fold the mounted disclosures' LIVE `open` state in before replacing them: the browser flips
@@ -184,26 +211,73 @@ export function mountCapacity(host, opts = {}) {
       else openTables.delete(id);
     }
   }
-  // Dedupe on what is DISPLAYED: the markup with every table closed. It is independent of the
-  // disclosure state (a toggle never forces a rebuild) and of response fields that never render
-  // (e.g. the window's end timestamp, which moves every poll), so an unchanged view leaves the DOM alone.
+  // Focus survives a markup replacement: capture the focused filter control or chart-table summary.
+  function captureFocus() {
+    const active = host.ownerDocument?.activeElement;
+    const inside = active && host.contains?.(active);
+    return {
+      filter: inside ? active.dataset?.filter : undefined,
+      chart: inside && active.tagName === "SUMMARY" ? active.parentElement?.dataset?.chart : undefined,
+    };
+  }
+  function restoreFocus(f) {
+    if (f.filter) host.querySelector?.(`[data-filter="${f.filter}"]`)?.focus?.();
+    if (f.chart) host.querySelector?.(`details[data-chart="${f.chart}"] > summary`)?.focus?.();
+  }
+  // Full replacement, deduped on what is DISPLAYED (the markup with every table closed): independent
+  // of the disclosure state and of response fields that never render, so an unchanged view is left alone.
   function render(key, make) {
     if (disposed || key === last) return;
     last = key;
+    shown = null;
     syncOpen();
     const html = make();
-    // Replacing the markup drops keyboard focus; restore it to the same filter control or the same
-    // chart's data-table summary.
-    const active = host.ownerDocument?.activeElement;
-    const inside = active && host.contains?.(active);
-    const focused = inside ? active.dataset?.filter : undefined;
-    const focusedChart = inside && active.tagName === "SUMMARY" ? active.parentElement?.dataset?.chart : undefined;
+    const f = captureFocus();
     host.innerHTML = html;
-    if (focused) host.querySelector?.(`[data-filter="${focused}"]`)?.focus?.();
-    if (focusedChart) host.querySelector?.(`details[data-chart="${focusedChart}"] > summary`)?.focus?.();
+    restoreFocus(f);
+  }
+  // Same structure as what is mounted: patch each part on its own (issue #1327). The head (filters,
+  // tiles) and each chart SVG are replaced only when their own markup changed; an open data table is
+  // never replaced — only the rows whose timestamp or values changed are, so a value change too small
+  // to move the chart line still reaches the table, and a tile-only change leaves the table untouched.
+  function patch(prev, next) {
+    const headEl = host.querySelector(`[data-part="head"]`);
+    if (!headEl) return false;
+    if (prev.parts.head !== next.parts.head) {
+      const f = captureFocus();
+      headEl.innerHTML = next.parts.head;
+      if (f.filter) restoreFocus({ filter: f.filter });
+    }
+    for (let i = 0; i < next.parts.charts.length; i++) {
+      const c = next.parts.charts[i];
+      if (prev.parts.charts[i]?.svg !== c.svg) {
+        const svgEl = host.querySelector(`[data-svg="${c.id}"]`);
+        if (svgEl) svgEl.innerHTML = c.svg;
+      }
+      const tbody = host.querySelector(`details[data-chart="${c.id}"] tbody`);
+      if (!tbody) continue;
+      const before = capacityChartRows(prev.body, c.id);
+      const after = capacityChartRows(next.body, c.id);
+      const trs = tbody.children ?? [];
+      if (before.length === after.length && trs.length === after.length) {
+        for (let r = 0; r < after.length; r++) if (before[r] !== after[r]) trs[r].outerHTML = after[r];
+      } else {
+        tbody.innerHTML = after.join("");
+      }
+    }
+    return true;
   }
   function draw() {
-    if (body) render(`ok:${renderCapacity(body)}`, () => renderCapacity(body, openTables));
+    if (disposed || !body) return;
+    const parts = capacityParts(body);
+    const next = { body, parts };
+    if (shown && shown.parts.shape === parts.shape && typeof host.querySelector === "function" && patch(shown, next)) {
+      shown = next;
+      last = `ok:${renderCapacity(body)}`;
+      return;
+    }
+    render(`ok:${renderCapacity(body)}`, () => renderCapacity(body, openTables));
+    shown = next;
   }
   async function refresh() {
     const mine = ++seq;
