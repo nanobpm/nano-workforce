@@ -301,7 +301,7 @@ test("recordMergeGroupEviction: one removal keeps one identity whether or not it
   assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, true);
   readable = true;
   assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, false);
-  assertEquals(rows.length, 1);
+  assertEquals(rows.filter((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME).length, 1);
   // Readable first, then a ref-only observation (no removal identity) of the same drop: deduped via `ref`.
   const rows2: typeof rows = [];
   const p2 = { ...ports, lockKey: "stable2", readRows: async () => rows2, insert: async (r: { outcome: string; method: string; detail: string }) => void rows2.push({ id: rows2.length + 1, outcome: r.outcome, detail: r.detail }) };

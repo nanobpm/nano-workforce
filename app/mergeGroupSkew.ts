@@ -27,6 +27,8 @@
 export const MERGE_GROUP_FAILED_OUTCOME = "merge-group-failed";
 /** Audit outcome: a skew/cap decision was routed to the fix arm (consumes the decision). */
 export const MERGE_GROUP_ROUTED_OUTCOME = "merge-group-routed";
+/** Audit outcome: a later-learned alias (`ref`) of an already-recorded removal (`group`). Not counted. */
+export const MERGE_GROUP_ALIAS_OUTCOME = "merge-group-alias";
 /** The `mergeState` the merge loop routes to a human escalation when a person removed the PR from
  *  the merge queue (issue #1465) — matched by `gw-mergeable` in `merge-loop.bpmn`. */
 export const MANUAL_DEQUEUE_STATE = "dequeued-manual";
@@ -111,6 +113,44 @@ function byIdDesc(rows: readonly AuditRow[]): AuditRow[] {
   return [...rows].sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0));
 }
 
+const GROUP_TAG = /\[group ([^\]]+)\]/;
+
+/** Pure: the id up to which routing markers have consumed eviction records. A marker tagged with the
+ *  group of the decision it consumed consumes THAT record and everything older — never a record that
+ *  landed between the decision being read and the marker being written (e.g. a person's removal,
+ *  issue #1465 review). An untagged (legacy) or unmatched marker consumes everything before itself. */
+function consumedBoundary(rows: readonly AuditRow[]): number {
+  let boundary = Number.NEGATIVE_INFINITY;
+  for (const r of rows) {
+    if (r.outcome !== MERGE_GROUP_ROUTED_OUTCOME) continue;
+    const markerId = Number(r.id ?? 0);
+    const tag = typeof r.detail === "string" ? GROUP_TAG.exec(r.detail)?.[1] : undefined;
+    let at = markerId;
+    if (tag !== undefined) {
+      const hit = rows.find((x) => {
+        if (x.outcome !== MERGE_GROUP_FAILED_OUTCOME) return false;
+        const rec = parseEvictionRecord(x.detail);
+        return rec !== null && (rec.group === tag || rec.ref === tag);
+      });
+      if (hit !== undefined) at = Math.min(markerId, Number(hit.id ?? 0));
+    }
+    if (at > boundary) boundary = at;
+  }
+  return boundary;
+}
+
+/** Pure: the eviction records NOT yet consumed by a routing marker, newest first. */
+function unconsumedRecords(rows: readonly AuditRow[]): EvictionRecord[] {
+  const boundary = consumedBoundary(rows);
+  const out: EvictionRecord[] = [];
+  for (const r of byIdDesc(rows)) {
+    if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME || Number(r.id ?? 0) <= boundary) continue;
+    const rec = parseEvictionRecord(r.detail);
+    if (rec !== null) out.push(rec);
+  }
+  return out;
+}
+
 /** Pure: does a log excerpt name one of `files` (by path, or by a distinctive basename)? */
 export function namesAnyFile(excerpt: string, files: readonly string[]): boolean {
   if (excerpt === "") return false;
@@ -169,14 +209,7 @@ export function decideEviction(
   // reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh. EVERY
   // re-queue — innocent ones included — spends the retry budget, so repeated unrelated failures can
   // never re-queue indefinitely; only `manual` rows (never re-queued) are excluded.
-  const prior: EvictionRecord[] = [];
-  for (const r of byIdDesc(rows)) {
-    if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
-    if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
-    const rec = parseEvictionRecord(r.detail);
-    if (rec === null || rec.decision === "manual") continue;
-    prior.push(rec);
-  }
+  const prior = unconsumedRecords(rows).filter((rec) => rec.decision !== "manual");
   if (prior.length + 1 >= cap) return "cap";
   if (current.attribution === "innocent") return "innocent";
   // Skew compares against the last eviction charged to THIS PR (a batch-mate's failure is no evidence).
@@ -216,11 +249,8 @@ export function pendingSkewRoute(rows: readonly AuditRow[], head: string | null)
   // record after it, must never silently re-queue behind them. So scan the WHOLE unconsumed window
   // for a manual decision first; only then does the newest check-failure record decide.
   let newest: EvictionRecord | null = null;
-  for (const r of byIdDesc(rows)) {
-    if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
-    if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
-    const rec = parseEvictionRecord(r.detail);
-    if (rec === null || rec.decision === "innocent") continue;
+  for (const rec of unconsumedRecords(rows)) {
+    if (rec.decision === "innocent") continue;
     if (rec.decision === "manual") return rec;
     newest ??= rec;
   }
@@ -232,12 +262,32 @@ export function pendingSkewRoute(rows: readonly AuditRow[], head: string | null)
  *  the same queue drop must not append a second counted eviction)? */
 export function evictionAlreadyRecorded(rows: readonly AuditRow[], group: string): EvictionRecord | null {
   if (group === "") return null;
+  const ids = new Set([group]);
+  for (const r of rows) {
+    if (r.outcome !== MERGE_GROUP_ALIAS_OUTCOME) continue;
+    const a = parseAlias(r.detail);
+    if (a !== null && a.ref === group) ids.add(a.group);
+  }
   for (const r of rows) {
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
-    if (rec !== null && (rec.group === group || rec.ref === group)) return rec;
+    if (rec !== null && ((rec.group !== undefined && ids.has(rec.group)) || (rec.ref !== undefined && ids.has(rec.ref)))) return rec;
   }
   return null;
+}
+
+function parseAlias(detail: unknown): { group: string; ref: string } | null {
+  if (typeof detail !== "string") return null;
+  try {
+    const j: unknown = JSON.parse(detail);
+    if (typeof j !== "object" || j === null) return null;
+    const o = new Map(Object.entries(j));
+    const group = o.get("group");
+    const ref = o.get("ref");
+    return typeof group === "string" && group !== "" && typeof ref === "string" && ref !== "" ? { group, ref } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The ONE audit-aware override shared by the poller and the mergeable-wait timer probe: a CLEAN
@@ -255,7 +305,8 @@ export function skewRouteOverride(
 /** The routing-marker audit row that consumes a decision — insert only AFTER a confirmed handoff. */
 export function routedRow(head: string | null, route: EvictionRecord, jobKey?: string): { outcome: string; method: string; detail: string } {
   const job = jobKey ? `${routedJobTag(jobKey)} ` : "";
-  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `${job}[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
+  const consumed = route.group !== undefined && !route.group.includes("]") ? `[group ${route.group}] ` : "";
+  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `${job}${consumed}[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
 }
 
 function routedJobTag(jobKey: string): string {
@@ -304,11 +355,7 @@ export function skewFixBrief(rec: EvictionRecord, base: string): string {
 
 /** Pure: the /status wait reason for a queued / re-arming PR from its merge audit rows. */
 export function mergeGroupWaitReason(rows: readonly AuditRow[], head: string | null = null): string | null {
-  for (const r of byIdDesc(rows)) {
-    if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) return null;
-    if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
-    const rec = parseEvictionRecord(r.detail);
-    if (rec === null) continue;
+  for (const rec of unconsumedRecords(rows)) {
     if (head !== null && rec.head !== head) return null;
     const checks = rec.checks.join(",") || "?";
     if (rec.decision === "skew") return `merge_group_skew(${checks})`;
@@ -333,6 +380,9 @@ export interface EvictionPorts {
   fetchFailures(since: string | null): Promise<{ failures: MergeGroupFailure[]; group: string } | null>;
   /** This PR's changed files (null: unreadable). */
   prFiles(): Promise<string[] | null>;
+  /** The PR head's failing check names when the PR read could not enumerate them (token transport:
+   *  `failingChecks < 0`). Null / absent / throwing: unknown — never treated as a green head. */
+  headFailingChecks?(head: string): Promise<string[] | null>;
   /** Changed files of the other in-flight PRs of the repo (possible batch-mates). */
   otherPrFiles(): Promise<string[][]>;
   /** Append an audit row. */
@@ -343,7 +393,7 @@ export interface EvictionPorts {
  *  null when no merge-group failure could be read (nothing recorded: the eviction re-arms as before). */
 export function recordMergeGroupEviction(
   ports: EvictionPorts,
-  st: { headRefOid: string | null; failingCheckNames: readonly string[] },
+  st: { headRefOid: string | null; failingCheckNames: readonly string[]; failingChecks?: number },
   since: string | null,
   cap: number = EVICTION_CYCLE_CAP,
   removalGroup: string | null = null,
@@ -405,7 +455,7 @@ function withEvictionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 
 async function recordMergeGroupEvictionLocked(
   ports: EvictionPorts,
-  st: { headRefOid: string | null; failingCheckNames: readonly string[] },
+  st: { headRefOid: string | null; failingCheckNames: readonly string[]; failingChecks?: number },
   since: string | null,
   cap: number,
   removalGroup: string | null,
@@ -434,15 +484,43 @@ async function recordMergeGroupEvictionLocked(
   const rows = await ports.readRows();
   // Idempotent per enqueue: a retried pass over the same queue drop re-reports, never re-counts.
   const seen = evictionAlreadyRecorded(rows, group) ?? (ref !== undefined ? evictionAlreadyRecorded(rows, ref) : null);
-  if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: got.failures };
-  const prFiles = (await ports.prFiles()) ?? [];
+  if (seen !== null) {
+    // Persist every identity of this removal learned now (e.g. the readable merge-group ref on a
+    // replay of a removal first recorded without one), so a later read exposing ONLY that alias
+    // still deduplicates instead of counting the same removal twice (issue #1465 review).
+    const canonical = seen.group;
+    if (canonical !== undefined) {
+      const known = new Set([canonical, ...(seen.ref !== undefined ? [seen.ref] : [])]);
+      for (const r of rows) {
+        const a = r.outcome === MERGE_GROUP_ALIAS_OUTCOME ? parseAlias(r.detail) : null;
+        if (a !== null && a.group === canonical) known.add(a.ref);
+      }
+      for (const id of [group, ref]) {
+        if (id === undefined || id === "" || known.has(id)) continue;
+        known.add(id);
+        await ports.insert({ outcome: MERGE_GROUP_ALIAS_OUTCOME, method: "queue", detail: JSON.stringify({ group: canonical, ref: id }) });
+      }
+    }
+    return { decision: seen.decision, record: seen, fresh: false, failures: got.failures };
+  }
+  // A failed attribution lookup (transport error, paging cap) is UNKNOWN attribution — it must never
+  // abort recording a confirmed removal, or the retry budget is never spent (issue #1465 review).
+  const prFiles = (await ports.prFiles().catch(() => null)) ?? [];
   const attribution = attributeFailure({
     failures: got.failures,
     prFiles,
-    otherPrFiles: prFiles.length > 0 ? await ports.otherPrFiles() : [],
+    otherPrFiles: prFiles.length > 0 ? await ports.otherPrFiles().catch(() => []) : [],
   });
-  const headGreen = st.failingCheckNames.length === 0;
-  const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution, ownFailing: st.failingCheckNames }, cap);
+  // The head's own check results: a transport that could not enumerate them (`failingChecks < 0`)
+  // is asked directly; still unknown → not green (no skew) and no own-failure evidence.
+  let ownFailing: readonly string[] = st.failingCheckNames;
+  let headGreen = st.failingCheckNames.length === 0;
+  if ((st.failingChecks ?? 0) < 0) {
+    const read = ports.headFailingChecks === undefined ? null : await ports.headFailingChecks(head).catch(() => null);
+    ownFailing = read ?? [];
+    headGreen = read !== null && read.length === 0;
+  }
+  const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution, ownFailing }, cap);
   const record: EvictionRecord = { ...evictionRecord(head, got.failures, attribution, decision, got.group), ...(ref !== undefined ? { ref } : {}) };
   await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
   return { decision, record, fresh: true, failures: got.failures };

@@ -75,6 +75,7 @@ import {
   ensureFreshHeadRun,
   ensurePromotionPr,
   fetchBranchHead,
+  fetchCommitFailingChecks,
   fetchDefaultBranch,
   fetchDraftHold,
   fetchIssueState,
@@ -5155,6 +5156,7 @@ export async function classifyMergeGroupEviction(
       readRows: () => merges.find({ pr_key: prKey }),
       fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
+      headFailingChecks: (sha) => fetchCommitFailingChecks(repo, sha, token),
       otherPrFiles: async () => {
         const out: string[][] = [];
         for (const status of ["queued", "merging", "waiting_merge"]) {

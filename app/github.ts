@@ -2507,6 +2507,25 @@ export function classifyPrLiveness(pre: PrState | null): "open" | "merged" | "cl
   return "open";
 }
 
+/** The failing check-run names of commit `sha` via REST (for the token transport, whose PR read
+ *  cannot enumerate checks — issue #1465 eviction classification). Null when unreadable or when the
+ *  list is truncated (more than 100 runs): an incomplete list is unknown, never "green". */
+export async function fetchCommitFailingChecks(repo: string, sha: string, token: string, timeoutMs = 15_000): Promise<string[] | null> {
+  if (!token || sha === "") return null;
+  const r = await githubFetch(`https://api.github.com/repos/${repo}/commits/${sha}/check-runs?per_page=100`, {
+    site: "github.fetch-commit-checks",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!r.ok) throw await githubHttpErrorFrom(r);
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const j = (await r.json()) as { total_count?: number; check_runs?: { name?: string; conclusion?: string | null }[] };
+  const runs = j.check_runs ?? [];
+  if (typeof j.total_count === "number" && j.total_count > runs.length) return null;
+  const failing = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+  return [...new Set(runs.filter((c) => failing.has(c.conclusion ?? "") && (c.name ?? "") !== "").map((c) => c.name ?? ""))];
+}
+
 /** The changed file paths of a PR (for the D2 conflict-scan, #58). `gh` returns them directly;
  * the token transport pages `/pulls/{n}/files` (100/page, capped). Returns `null` when no
  * transport is usable (idle), an empty array for a PR with no files. */

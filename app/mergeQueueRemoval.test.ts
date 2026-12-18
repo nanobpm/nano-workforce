@@ -16,6 +16,7 @@ import {
   pendingSkewRoute,
   recordManualRemoval,
   recordMergeGroupEviction,
+  routedRow,
   skewRouteOverride,
 } from "./mergeGroupSkew.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, normaliseRemovalReason } from "./mergeQueueRemoval.ts";
@@ -167,4 +168,71 @@ test("applyEvictionEffects: a known removal reason with no recorded eviction kee
   const { applyEvictionEffects } = await import("./service.ts");
   const post = async () => undefined;
   assertEquals((await applyEvictionEffects("o/r", 1, "", {}, { decision: null, removal: "base_changed" }, post)).dequeuedAs, "base_changed");
+});
+
+const auditPorts = (over: Record<string, unknown> = {}) => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: `o/r#${Math.random()}`,
+    readRows: async () => rows,
+    fetchFailures: async (): Promise<{ failures: MergeGroupFailure[]; group: string } | null> => ({ failures: [flaky], group: "" }),
+    prFiles: async (): Promise<string[] | null> => ["app/x.ts"],
+    otherPrFiles: async (): Promise<string[][]> => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+    ...over,
+  };
+  return { rows, ports };
+};
+
+test("a routing marker for an older decision never consumes a newer manual removal (#1465 review)", async () => {
+  const skew = { ...evictionRecord(HEAD, [flaky], "unattributed", "skew"), group: "gh-readonly-queue/main/pr-1-g1" };
+  const manual = { ...evictionRecord(HEAD, [], "unattributed", "manual"), group: "removal:2026-12-01T00:10:00Z" };
+  const rows = [
+    { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(skew) },
+    { id: 2, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(manual) },
+    { id: 3, ...routedRow(HEAD, skew) },
+  ];
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "manual");
+  assertEquals(mergeGroupWaitReason(rows, HEAD), "merge_queue_removed_manually");
+  // Routing the manual decision itself consumes it.
+  assertEquals(pendingSkewRoute([...rows, { id: 4, ...routedRow(HEAD, manual) }], HEAD), null);
+});
+
+test("a recovered alias of an already-recorded removal is persisted, so it never counts twice (#1465 review)", async () => {
+  let read: { failures: MergeGroupFailure[]; group: string } | null = null;
+  const { rows, ports } = auditPorts({ fetchFailures: async () => read });
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  await recordMergeGroupEviction(ports, st, null, 9, "removal:t1"); // unreadable jobs
+  read = { failures: [flaky], group: "gh-readonly-queue/main/pr-1-G" };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 9, "removal:t1"))?.fresh, false);
+  // Timeline now unreadable: only the alias G is available.
+  const again = await recordMergeGroupEviction(ports, st, null, 9, null);
+  assertEquals([again?.fresh, rows.filter((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME).length], [false, 1]);
+});
+
+test("a failed file-attribution lookup still records the confirmed removal (#1465 review)", async () => {
+  const boom = async () => {
+    throw new Error("github pr files truncated");
+  };
+  const { rows, ports } = auditPorts({ prFiles: boom });
+  const out = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [] }, null, 1, "removal:t2");
+  assertEquals([out?.decision, rows.length], ["cap", 1]);
+  const other = auditPorts({ otherPrFiles: boom });
+  assertEquals((await recordMergeGroupEviction(other.ports, { headRefOid: HEAD, failingCheckNames: [] }, null, 9, "removal:t3"))?.fresh, true);
+});
+
+test("token transport: unknown head checks are read directly, and unknown is never green (#1465 review)", async () => {
+  const st = { headRefOid: HEAD, failingCheckNames: [], failingChecks: -1 };
+  const own = auditPorts({ headFailingChecks: async () => [flaky.name] });
+  assertEquals((await recordMergeGroupEviction(own.ports, st, null, 9))?.decision, "own-failure");
+  // Unreadable head: a repeat same-check failure is NOT skew (head not known green).
+  const prior = { ...evictionRecord(HEAD, [flaky], "unattributed", "transient"), group: "g0" };
+  const unk = auditPorts({ headFailingChecks: async () => null, fetchFailures: async () => ({ failures: [flaky], group: "g1" }) });
+  unk.rows.push({ id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(prior) });
+  assertEquals((await recordMergeGroupEviction(unk.ports, st, null, 9))?.decision, "transient");
+  const green = auditPorts({ headFailingChecks: async () => [], fetchFailures: async () => ({ failures: [flaky], group: "g1" }) });
+  green.rows.push({ id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(prior) });
+  assertEquals((await recordMergeGroupEviction(green.ports, st, null, 9))?.decision, "skew");
 });
