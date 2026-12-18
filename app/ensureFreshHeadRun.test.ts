@@ -11,7 +11,7 @@ import { ensureFreshHeadRun, fetchDraftTransitionCount, parseDraftTransitionCoun
 async function withFakeGh(
   isDraft: boolean,
   run: (log: () => string[]) => Promise<void>,
-  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean } = {},
+  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
   const logFile = join(dir, "calls.log");
@@ -23,6 +23,7 @@ async function withFakeGh(
     ...(fail.view ? ['if [ "$1" = "pr" ] && [ "$2" = "view" ]; then echo boom >&2; exit 1; fi'] : []),
     `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then if grep -q -- '--undo' '${logFile}'; then echo '{"isDraft":${fail.draftAfterUndo ?? isDraft}}'; else echo '{"isDraft":${isDraft}}'; fi; exit 0; fi`,
     ...(fail.undo ? ['case "$*" in *--undo*) echo boom >&2; exit 1 ;; esac'] : []),
+    ...(fail.undoNoop ? ['case "$*" in *--undo*) echo \'! Pull request acme/widgets#7 is already "in draft"\' >&2; exit 0 ;; esac'] : []),
     "exit 0",
   ].join("\n");
   writeFileSync(join(dir, "gh"), script);
@@ -132,3 +133,26 @@ for (const [name, fail, expected] of [
     }, fail);
   });
 }
+
+test("ensureFreshHeadRun toggle: an operator convert racing the pre-read (undo is a no-op) is held even when the count verifies", async () => {
+  await withFakeGh(
+    false,
+    async (log) => {
+      let owned = false;
+      const res = await ensureFreshHeadRun(
+        "acme/widgets",
+        7,
+        "toggle",
+        async () => {
+          owned = true;
+        },
+        // The operator's own transition satisfies `before + 1` — the aggregate count alone would adopt it.
+        async () => true,
+      );
+      assertEquals(res, "held");
+      assertEquals(owned, false);
+      assertEquals(log().filter((l) => l.startsWith("pr ready")), ["pr ready 7 --repo acme/widgets --undo"]);
+    },
+    { undoNoop: true },
+  );
+});

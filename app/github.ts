@@ -3442,11 +3442,16 @@ async function ensureFreshHeadRunUnfenced(
         }
       };
       if ((await readIsDraft()) !== false) return "held";
-      try {
-        await gh(["pr", "ready", n, "--repo", repo, "--undo"]);
-      } catch {
-        return (await readIsDraft()) === false ? false : "held";
-      }
+      // PR #1480 review: operation-specific evidence. `gh pr ready --undo` on a PR that became draft
+      // between the pre-read and the call exits 0 WITHOUT converting, reporting `is already "in draft"`
+      // on stderr. That draft is someone else's (an aggregate transition count cannot tell the two
+      // apart), so a no-op undo is "held" — never adopted, recorded as ours, or un-drafted.
+      const undo = await runGhIncluding(["pr", "ready", n, "--repo", repo, "--undo"], {
+        site: "github.ensure-fresh-head-run",
+        timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS,
+      });
+      if (!undo.ok) return (await readIsDraft()) === false ? false : "held";
+      if (/already/i.test(`${undo.stdout}\n${undo.stderr}`)) return "held";
       if (verifyConverted && !(await verifyConverted().catch(() => false))) return "held";
       // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
       // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
