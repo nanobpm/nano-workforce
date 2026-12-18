@@ -333,6 +333,44 @@ test("two parked PRs never ping-pong: a parked follower does not take the lead f
   db.close();
 });
 
+test("fan-in: a follower held only by several PARKED overlap leaders takes the lead on each (PR #1513 review)", async () => {
+  const { data, db, edges } = realDb({
+    "o/r#1": "waiting_deps",
+    "o/r#2": "waiting_deps",
+    "o/r#3": "waiting_deps",
+    "o/r#8": "converging",
+    "o/r#9": "converging",
+  });
+  await addOverlapDependency(data, "o/r#3", "o/r#1", [], rows("o/r#3", "o/r#1"));
+  await addOverlapDependency(data, "o/r#3", "o/r#2", [], rows("o/r#3", "o/r#2"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
+  const changed = await reevaluateOverlapOrdering(data, "", noIo);
+  assertEquals(changed.map((c) => `${c.pr_key}->${c.depends_on_key}:${c.action}`).sort(), ["o/r#3->o/r#1:swapped", "o/r#3->o/r#2:swapped"]);
+  assertEquals(edges(), ["o/r#1->o/r#3", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#3", "o/r#2->o/r#8 (hard)"]);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  db.close();
+});
+
+test("fan-in: a follower with its own pending HARD prerequisite stays behind its parked overlap leaders", async () => {
+  const { data, db, edges } = realDb({
+    "o/r#1": "waiting_deps",
+    "o/r#2": "waiting_deps",
+    "o/r#3": "waiting_deps",
+    "o/r#7": "converging",
+    "o/r#8": "converging",
+    "o/r#9": "converging",
+  });
+  await addOverlapDependency(data, "o/r#3", "o/r#1", [], rows("o/r#3", "o/r#1"));
+  await addOverlapDependency(data, "o/r#3", "o/r#2", [], rows("o/r#3", "o/r#2"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
+  await unionDependencies(data, "o/r#3", ["o/r#7"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#8 (hard)", "o/r#3->o/r#1", "o/r#3->o/r#2", "o/r#3->o/r#7 (hard)"]);
+  db.close();
+});
+
 test("an untracked prerequisite already merged on GitHub does not park a follower (read once per pass)", async () => {
   const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
   await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));

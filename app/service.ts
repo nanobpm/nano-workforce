@@ -4555,11 +4555,12 @@ export async function reevaluateOverlapOrdering(
   // Tracking rows memoised per pass: a PR on many edges is read once.
   // Prerequisites grouped by PR once per pass: a parked check inspects only that PR's own edges, never
   // the whole table (PR #1513 review — no N² scan when many followers share a leader).
-  const depsOf = new Map<string, string[]>();
+  const depsOf = new Map<string, { key: string; overlap: boolean }[]>();
   for (const d of allDeps) {
+    const item = { key: d.depends_on_key, overlap: d.source === "overlap" };
     const list = depsOf.get(d.pr_key);
-    if (list) list.push(d.depends_on_key);
-    else depsOf.set(d.pr_key, [d.depends_on_key]);
+    if (list) list.push(item);
+    else depsOf.set(d.pr_key, [item]);
   }
   const depMergedRaw = io.depMerged ?? ((k: string) => isDepMerged(data, k, token));
   const rowMemo = new Map<string, Promise<{ status: string | null; merged: boolean }>>();
@@ -4581,11 +4582,17 @@ export async function reevaluateOverlapOrdering(
   // Parked (issue #1416): `k` waits in `waiting_deps` on a dependency other than `peer` that has not
   // merged per its tracking row (an untracked prerequisite asks the canonical verdict once per pass; an
   // unknown read counts as pending — fail closed). From the pass's dependency snapshot.
-  const parkedBeside = async (k: string, status: string | null, peer: string): Promise<boolean> => {
+  // `skipYieldable` (PR #1513 review — fan-in): an AUTOMATIC overlap hold on a leader that is itself
+  // parked is yieldable, not a real prerequisite — it will swap in turn — so it does not park `k`.
+  // Otherwise a follower with several parked overlap leaders would never take the lead on any of them.
+  const parkedBeside = async (k: string, status: string | null, peer: string, skipYieldable = false): Promise<boolean> => {
     if (status !== "waiting_deps") return false;
     for (const dep of depsOf.get(k) ?? []) {
-      if (dep === peer) continue;
-      if (!(await rowOf(dep)).merged) return isParked(status, true);
+      if (dep.key === peer) continue;
+      const row = await rowOf(dep.key);
+      if (row.merged) continue;
+      if (skipYieldable && dep.overlap && !isEnrolling(dep.key) && (await parkedBeside(dep.key, row.status, k))) continue;
+      return isParked(status, true);
     }
     return false;
   };
@@ -4599,7 +4606,7 @@ export async function reevaluateOverlapOrdering(
       const leaderParked = await parkedBeside(e.depends_on_key, lStatus, e.pr_key);
       // Only consulted against a parked leader (two parked PRs must not ping-pong); against a plainly
       // not-ready leader the pre-#1416 swap stands, so its order is settled before either can land.
-      const followerParked = leaderParked && (await parkedBeside(e.pr_key, fStatus, e.depends_on_key));
+      const followerParked = leaderParked && (await parkedBeside(e.pr_key, fStatus, e.depends_on_key, true));
       const parked = { leaderParked, followerParked };
       // Cheap status-only pre-check first; read GitHub only for an ambiguous side of a candidate swap.
       if (overlapHold(fStatus, lStatus, { follower: true, leader: false, ...parked }) !== "swap") continue;
