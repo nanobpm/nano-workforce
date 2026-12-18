@@ -32,6 +32,7 @@ import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-te
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "../app/escalationSteward.ts";
 import { pollUserTasks } from "../app/service.ts";
+import { settleFully } from "./support/time.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-steward-e2e-"));
@@ -66,7 +67,10 @@ function takenFlows(app: TestApp): string[] {
 // raises an incident on a NULL boundary-timer duration instead of silently not arming it.
 async function runStewardTick(app: TestApp): Promise<void> {
   await app.engine.createInstance({ processDefinitionId: ESCALATION_STEWARD_PROCESS_ID, variables: { minAgeMs: 0, agentSlaTimeout: AGENT_SLA_TIMEOUT } });
-  await app.settle();
+  // The record worker completes `wait-answer` from INSIDE its handler, resuming the convergence loop
+  // through re-entrant host work (capture-head … lock-release); a single `settle()` can observe the
+  // record job still ACTIVATED, so drive the harness to true quiescence (see `settleFully`).
+  await settleFully(app);
 }
 
 describe("escalation-steward orchestration (engine-level)", () => {
