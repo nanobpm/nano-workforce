@@ -616,7 +616,7 @@
           <zeebe:output source="=(guardHumanApproval = true) or (humanApproval = true)" target="humanApproval" />
           <zeebe:output source="=guardConvergeOnly" target="convergeOnly" />
           <zeebe:output source="=guardAutoMerge" target="autoMerge" />
-          <zeebe:output source="=(if (trim((if adversarialFindings = null then &#34;&#34; else if adversarialFindings instance of list then string join(for f in adversarialFindings return (if f instance of string then f else to json(f)), &#34;\n&#34;) else (if adversarialFindings instance of string then adversarialFindings else to json(adversarialFindings)))) != &#34;&#34;) then false else guardReviewStale)" target="reviewStale" />
+          <zeebe:output source="=guardReviewStale" target="reviewStale" />
           <zeebe:output source="=guardRoundEntryHead" target="roundEntryHead" />
           <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
@@ -642,6 +642,7 @@
         <zeebe:ioMapping>
           <zeebe:output source="=adversarialFindings" target="adversarialFindings" />
           <zeebe:output source="=adversarialMinorCount" target="adversarialMinorCount" />
+          <zeebe:output source="=(if trim(if adversarialFindings = null then &#34;&#34; else adversarialFindings) != &#34;&#34; then false else reviewStale)" target="reviewStale" />
           <zeebe:output source="=(if trim(if adversarialFindings = null then &#34;&#34; else adversarialFindings) != &#34;&#34; then null else status)" target="status" />
           <zeebe:output source="=(if trim(if adversarialFindings = null then &#34;&#34; else adversarialFindings) != &#34;&#34; then null else summary)" target="summary" />
           <zeebe:output source="=(if trim(if adversarialFindings = null then &#34;&#34; else adversarialFindings) != &#34;&#34; then null else question)" target="question" />

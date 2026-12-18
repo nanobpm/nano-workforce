@@ -372,6 +372,32 @@ test("#923: a stale converge-gate verdict persists the round as review-stale and
   assert(completions(engine, "wait-review") === 0, "must be parked waiting for a fresh review");
 });
 
+// Issue #1361 review: on the round-1 stale-review path the adversarial pass still runs. When triage
+// filters EVERY raw finding out (minor-only), the raw findings must not clear `reviewStale` — only
+// blocking findings that survive triage may. Otherwise the round is recorded as converged and, at
+// maxRounds=1, escalates instead of waiting for a fresh review.
+test("#1361 review: a stale review with minor-only adversarial findings still waits for a fresh review", async () => {
+  const { engine, seen } = await boot({
+    responses: {
+      "senior:pr-review": [{ status: "converged", summary: "done" }, { status: "waiting", summary: "awaiting" }],
+      "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true },
+      "senior:adversarial-review": {
+        adversarialFindings: "src/a.ts:3: naming could be clearer (minor)",
+        adversarialSummary: "minor only",
+      },
+    },
+    vars: { advMax: 1, maxRounds: 1 },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(engine, "adversarial-triage") === 1, runs(engine));
+  assert(completions(engine, "review-round") === 1, `minor findings must not re-dispatch: ${runs(engine)}`);
+  assert(completions(engine, "persist-converged") === 0, `must not converge on a stale review: ${runs(engine)}`);
+  assert(seen["pr.persist-escalation"].length === 0, "must not escalate on a stale review at maxRounds=1");
+  const recorded = seen["pr.persist-round"][0];
+  assert(recorded?.status === "review-stale", `persist-round status: ${JSON.stringify(recorded?.status)}`);
+  assert(instanceVars(engine).reviewStale === true, "reviewStale survives a filtered-out adversarial pass");
+});
+
 // Issue #923 review ("previously missed", behavioural): the arrival-window cutoff the converge-gate
 // emits on a stale verdict must PROPAGATE through the process to the check-progress park — the
 // variable crosses persist-round untouched, so check-progress can stamp `waiting_since` at the
