@@ -1142,10 +1142,16 @@ export async function startPlan(
     // it to `failed` (re-admittable) unless a concurrent launch already bound a key. If the create in
     // fact landed engine-side, that orphan stays fenced: it never gets a bound key, so its lock acquire
     // (exact incarnation match) and its process_key-CAS folds cannot touch the row.
-    const row = await table.get(parsed.planKey);
-    if (row && row.process_key == null && row.status === "planning") {
-      await table.update(parsed.planKey, { status: "failed", updated_at: now() });
-    }
+    // ONE conditional UPDATE (not read-then-write): a concurrent start that binds its key between a
+    // read and a write would otherwise be clobbered to `failed`.
+    await data
+      .open()
+      .exec(`UPDATE "plans" SET "status" = ?, "updated_at" = ? WHERE "plan_key" = ? AND "process_key" IS NULL AND "status" = ?`, [
+        "failed",
+        now(),
+        parsed.planKey,
+        "planning",
+      ]);
     throw err;
   }
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);

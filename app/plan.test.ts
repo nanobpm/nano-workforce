@@ -225,8 +225,53 @@ test("a failed createInstance leaves the plan re-admittable, and a retry starts 
   assertEquals(stores.plans.rows[0].process_key, "RETRY-PI");
 });
 
-function memData(stores: Record<string, { rows: any[]; key: string }>) {
+test("dispatch-failure recovery preserves a concurrently bound plan", async () => {
+  const PLAN_KEY = "owner/repo#12";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const engine = { createInstance: () => Promise.reject(new Error("engine down")) } as any;
+  // A concurrent start binds its key right before the recovery write lands.
+  const bind = () => {
+    stores.plans.rows[0].process_key = "LIVE-PI";
+  };
+  const issue = { repo: "owner/repo", number: 12, url: "https://github.com/owner/repo/issues/12", planKey: PLAN_KEY };
+  let threw = false;
+  try {
+    await startPlan(memData(stores, bind), engine, issue, "epic/x");
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(stores.plans.rows[0].status, "planning");
+  assertEquals(stores.plans.rows[0].process_key, "LIVE-PI");
+});
+
+function memData(stores: Record<string, { rows: any[]; key: string }>, beforeExec?: () => void) {
   return {
+    // Models only the dispatch-failure recovery CAS: UPDATE plans SET status, updated_at
+    // WHERE plan_key = ? AND process_key IS NULL AND status = ?.
+    open: () => ({
+      exec: (sql: string, params: unknown[]) => {
+        beforeExec?.();
+        if (!/UPDATE "plans" SET "status" = \?, "updated_at" = \? WHERE "plan_key" = \? AND "process_key" IS NULL AND "status" = \?/.test(sql)) {
+          throw new Error(`memData: unexpected SQL ${sql}`);
+        }
+        const [status, updatedAt, planKey, base] = params;
+        let changed = 0;
+        for (const r of stores.plans.rows) {
+          if (r.plan_key === planKey && r.process_key == null && r.status === base) {
+            r.status = status;
+            r.updated_at = updatedAt;
+            changed++;
+          }
+        }
+        return Promise.resolve({ changed });
+      },
+    }),
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
   } as any;
