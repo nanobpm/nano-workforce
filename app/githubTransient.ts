@@ -489,6 +489,7 @@ export function resetGithubBudgetForTests(): void {
   reviewPassStart = null;
   reviewPassOverlapped = false;
   nextGithubPassAt = null;
+  lastReviewSweepAt = null;
   etagCache.clear();
 }
 
@@ -646,4 +647,36 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
   }
   return r;
+}
+
+/** Issue #1421: the quota slice reserved for review sweeps. Full GitHub passes are paced against
+ * `remaining - reserve`, so a pool a full pass can no longer fund still funds the cheap review sweep
+ * that detects newly parked PRs / landed reviews — quota pacing never suppresses review detection. */
+export function reviewSweepReserve(q: Pick<GithubQuota, "limit">): number {
+  return Math.max(REVIEW_SWEEP_MIN_RESERVE, Math.ceil((q.limit ?? 5000) * REVIEW_SWEEP_RESERVE_FRACTION));
+}
+export const REVIEW_SWEEP_RESERVE_FRACTION = 0.05;
+export const REVIEW_SWEEP_MIN_RESERVE = 50;
+
+/** The full-pass poll delay with the review-sweep reserve carved out of every pool (issue #1421). */
+export function fullPassDelayForQuotas(baseMs: number, qs: GithubQuota[], now: Date = new Date()): number {
+  const carved = qs.map((q) => (q.remaining === null ? q : { ...q, remaining: Math.max(0, q.remaining - reviewSweepReserve(q)) }));
+  return pollDelayForQuotas(baseMs, carved, now);
+}
+
+let lastReviewSweepAt: number | null = null;
+
+/** True when a review-only sweep should run on a tick where the full GitHub pass is NOT due (issue
+ * #1421): at most once per `minIntervalMs`, and only while no consumed pool is actually exhausted in
+ * its current window (the reserve is spendable; an empty pool is not). */
+export function reviewSweepDue(qs: GithubQuota[], minIntervalMs: number, now: Date = new Date()): boolean {
+  if (lastReviewSweepAt !== null && now.getTime() - lastReviewSweepAt < minIntervalMs) return false;
+  return !qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Record that a review sweep (full or review-only) ran at `now`. */
+export function markReviewSweep(now: Date = new Date()): void {
+  lastReviewSweepAt = now.getTime();
 }

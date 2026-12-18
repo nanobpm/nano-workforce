@@ -28,7 +28,7 @@ import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
-import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, reviewPassAllowed, scheduleNextGithubPass } from "./app/githubTransient.ts";
+import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
@@ -230,6 +230,9 @@ async function pollLoop(): Promise<void> {
   // the GitHub-consuming stages are paced by the token's quota (issue #1183), so an exhausted pool
   // never delays surfacing new human tasks or incidents.
   const github = githubPassDue();
+  // Issue #1421: review sweeps draw on a reserved budget, so pacing never suppresses them.
+  const reviews = github || reviewSweepDue(githubQuotaPools(), POLL_MS);
+  if (reviews) markReviewSweep();
   if (github) {
     // Measure what this pass spends from each quota pool so pacing derives from the real cost.
     await sampleGhQuota();
@@ -238,7 +241,7 @@ async function pollLoop(): Promise<void> {
   try {
     if (app.data) {
       const data = app.data;
-      await withGithubStage("poller", () => pollOnce(data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github }));
+      await withGithubStage("poller", () => pollOnce(data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github, reviews }));
     }
   } catch (err) {
     console.error("poll error:", err);
@@ -250,7 +253,7 @@ async function pollLoop(): Promise<void> {
     // gh mode hides response headers, so sample the quota explicitly there.
     await sampleGhQuota();
     endGithubQuotaPass();
-    scheduleNextGithubPass(pollDelayForQuotas(POLL_MS, githubQuotaPools()));
+    scheduleNextGithubPass(fullPassDelayForQuotas(POLL_MS, githubQuotaPools()));
   }
   if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), POLL_MS);
 }

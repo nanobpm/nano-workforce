@@ -364,3 +364,26 @@ test("pacing: the GitHub-stage gate defers only GitHub passes to the quota deadl
   resetGithubBudgetForTests();
   assertEquals(githubPassDue(new Date(NOW.getTime() + 60_000)), true);
 });
+
+test("review reserve (#1421): a pool too low to fund a full pass still funds the review sweep", async () => {
+  const { fullPassDelayForQuotas, reviewSweepDue, markReviewSweep, reviewSweepReserve } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "500", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "300", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(reviewSweepReserve({ limit: 5000 }), 250);
+  // 300 remaining minus the 250 reserve cannot fund a 200-cost full pass → full passes wait for reset…
+  assertEquals(fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW), 1_805_000);
+  // …but the review sweep is still due every base tick from the reserve.
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, NOW), true);
+  markReviewSweep(NOW);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 30_000)), false);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 60_000)), true);
+  // A genuinely exhausted pool funds nothing until its reset.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 60_000)), false);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 1_801_000)), true);
+  resetGithubBudgetForTests();
+});
