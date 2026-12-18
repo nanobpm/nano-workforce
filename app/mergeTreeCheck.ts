@@ -210,8 +210,8 @@ export function gitignoreDirs(paths: string[]): string[] {
   return [...dirs];
 }
 
-/** Which of `paths` the .gitignore files committed at `ref` ignore (host global excludes are NOT
- * consulted — only the repo's own rules). null when the check could not run (caller keeps the conflict). */
+/** Which of `paths` the .gitignore files committed at `ref` ignore (host global excludes and the
+ * cached repo's info/exclude are NOT consulted — only the repo's own committed rules). null when the check could not run (caller keeps the conflict). */
 async function ignoredPaths(
   dir: string,
   ref: string,
@@ -221,19 +221,32 @@ async function ignoredPaths(
 ): Promise<Set<string> | null> {
   const work = await mkdtemp(join(tmpdir(), "nwf-ignore-"));
   try {
+    const tree = join(work, "tree");
     let any = false;
     for (const d of gitignoreDirs(paths)) {
-      const spec = `${ref}:${d === "" ? "" : `${d}/`}.gitignore`;
-      const shown = await git(["show", spec], dir, t(), undefined, signal);
-      if (shown.code !== 0) continue;
-      await mkdir(join(work, d), { recursive: true });
-      await writeFile(join(work, d, ".gitignore"), shown.stdout);
+      const file = `${d === "" ? "" : `${d}/`}.gitignore`;
+      // Absent vs unreadable (#1427 review): only a path ls-tree positively reports as missing is an
+      // absent .gitignore. Any failure, a non-blob entry, or an unreadable blob means the ignore
+      // rules are incomplete — return null so the conflict is kept (fail closed).
+      const listed = await git(["ls-tree", "-z", ref, "--", file], dir, t(), undefined, signal);
+      if (listed.code !== 0) return null;
+      if (listed.stdout === "") continue;
+      if (!/^\d+ blob [0-9a-f]+\t/.test(listed.stdout)) return null;
+      const shown = await git(["show", `${ref}:${file}`], dir, t(), undefined, signal);
+      if (shown.code !== 0) return null;
+      await mkdir(join(tree, d), { recursive: true });
+      await writeFile(join(tree, d, ".gitignore"), shown.stdout);
       any = true;
     }
     if (!any) return new Set();
+    // Run check-ignore in an ISOLATED repository with an empty template (#1427 review): the cached
+    // repo's info/exclude (possibly inherited from a host init template) and host global excludes
+    // must never waive a conflict — only the .gitignore files committed at `ref` count.
+    const gitDir = join(work, "git");
+    if ((await git(["init", "--quiet", "--bare", "--template=", gitDir], undefined, t(), undefined, signal)).code !== 0) return null;
     const res = await git(
-      ["-c", "core.excludesFile=/dev/null", `--work-tree=${work}`, "check-ignore", "--no-index", "--stdin", "-z"],
-      dir,
+      ["-c", "core.excludesFile=/dev/null", `--git-dir=${gitDir}`, `--work-tree=${tree}`, "check-ignore", "--no-index", "--stdin", "-z"],
+      tree,
       t(),
       undefined,
       signal,

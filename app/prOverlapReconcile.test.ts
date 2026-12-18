@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -180,7 +180,10 @@ test("mergeTreeClean: a conflict confined to gitignored files is not a real coll
   const branch = (name: string, files: Record<string, string>) => {
     g("checkout", "-q", "main");
     g("checkout", "-qb", name);
-    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, f), c);
+    for (const [f, c] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), c);
+    }
     g("add", "-f", ".");
     g("commit", "-qm", name);
   };
@@ -214,6 +217,16 @@ test("mergeTreeClean: a conflict confined to gitignored files is not a real coll
       ]),
       [true, false, true, true, false, false],
     );
+    // info/exclude matching a source conflict must NOT waive it (only committed rules count).
+    writeFileSync(join(dir, ".git", "info", "exclude"), "src.txt\n");
+    assertEquals(await mergeTreeClean(dir, "r", "s"), false);
+    // An unreadable nested .gitignore (missing blob) that would un-ignore a file keeps the conflict.
+    branch("k1", { "sub/keep.lock": "k1\n", "sub/.gitignore": "!keep.lock\n# k\n" });
+    branch("k2", { "sub/keep.lock": "k2\n", "sub/.gitignore": "!keep.lock\n# k\n" });
+    assertEquals(await mergeTreeClean(dir, "k1", "k2"), false, "un-ignored at both heads");
+    const oid = execFileSync("git", ["rev-parse", "k1:sub/.gitignore"], { cwd: dir }).toString().trim();
+    rmSync(join(dir, ".git", "objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+    assertEquals(await mergeTreeClean(dir, "k1", "k2"), false, "unreadable rules fail closed");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
