@@ -4706,10 +4706,20 @@ async function repairDepsWaiterOwner(
   status: string,
   recorded: unknown,
   liveKey: string,
+  retirePending: unknown = null,
 ): Promise<boolean> {
   const owner = recorded == null ? "" : String(recorded);
   if (owner === liveKey) return true;
+  // Never re-adopt a predecessor that is pending retirement while the row names a different owner
+  // (PR #1492 review): its successor took over, and re-owning it would also make
+  // `process_key === retire_pending_key`, so later retirement retries would skip it.
+  if (retirePending != null && String(retirePending) === liveKey) return false;
   if (owner !== "" && (await engineInstanceActive(base, headers, owner)) !== false) return false;
+  // Recover the live instance's abandon token too (PR #1492 review): a row rebuilt by `ensurePr`
+  // carries a freshly-minted token, which would 404 the live agents' abort checks. An unreadable
+  // variable defers the repair; an instance without `abandonUrl` keeps the row's token.
+  const recovered = await instanceAbandonToken(base, headers, liveKey);
+  if (recovered === null) return false;
   const ts = now();
   const res = await data
     .open()
@@ -4717,8 +4727,8 @@ async function repairDepsWaiterOwner(
       // Also stamp the merge-stage marker if it is missing (PR #1492 review): `submitPrCritical`
       // recognises a merge-stage owner by `converged_at`, so a NULL one would make an operator's
       // `autoMerge=false` hold exhaust its retries against this live merge loop.
-      "UPDATE pull_requests SET process_key = ?, updated_at = ?, converged_at = COALESCE(converged_at, ?) WHERE pr_key = ? AND status = ? AND COALESCE(CAST(process_key AS TEXT), '') = ?",
-      [liveKey, ts, ts, prKey, status, owner],
+      "UPDATE pull_requests SET process_key = ?, updated_at = ?, converged_at = COALESCE(converged_at, ?), abandon_token = COALESCE(?, abandon_token) WHERE pr_key = ? AND status = ? AND COALESCE(CAST(process_key AS TEXT), '') = ?",
+      [liveKey, ts, ts, recovered ?? null, prKey, status, owner],
     );
   if (res.changed === 0) return false;
   console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
@@ -4755,7 +4765,7 @@ export async function reconcileStrandedDepsWaiters(
           // only the status, so a row left naming a null/terminated owner would make the next
           // `waiting_merge` pass start a spurious convergence handoff (null) or skip the PR as
           // cancelled (terminated). The live subscription's instance is the real owner.
-          if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey))) return false;
+          if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey, row.retire_pending_key))) return false;
           return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
         }
         // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,

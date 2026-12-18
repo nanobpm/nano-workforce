@@ -45,10 +45,11 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
           let changed = 0;
           for (const r of stores["pull_requests"] ?? []) {
             const owner = r.process_key == null ? "" : String(r.process_key);
-            if (r.pr_key === params[3] && r.status === params[4] && owner === params[5]) {
+            if (r.pr_key === params[4] && r.status === params[5] && owner === params[6]) {
               r.process_key = params[0];
               r.updated_at = params[1];
               r.converged_at ??= params[2];
+              if (params[3] != null) r.abandon_token = params[3];
               changed++;
             }
           }
@@ -280,6 +281,35 @@ for (const [label, ownerState] of [
     assertEquals([row?.process_key, row?.status], ["PI-other", "waiting_deps"]);
   });
 }
+
+test("re-owning a merge-stage row restores the live instance's abandon token", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: null, abandon_token: "fresh-tok" }];
+  await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+  assertEquals(messages.length, 1);
+  assertEquals(stores["pull_requests"]?.[0]?.abandon_token, "orig-tok");
+});
+
+test("re-owning a merge-stage row is deferred while the live instance's abandonUrl cannot be read", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: null, abandon_token: "fresh-tok" }];
+  await pass(data, engine, stub(new Map(), new Set(), "fail") as typeof fetch);
+  assertEquals(messages.length, 0);
+  assertEquals([stores["pull_requests"]?.[0]?.process_key, stores["pull_requests"]?.[0]?.abandon_token], [null, "fresh-tok"]);
+});
+
+test("a predecessor pending retirement is never re-adopted from a retired successor's row", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [
+    { ...prRow("o/r#100", 100, "waiting_merge"), process_key: "PI-succ", retire_pending_key: "PI-1" },
+  ];
+  await pass(data, engine, stub(new Map(), new Set(), "ok", { "PI-1": "ACTIVE", "PI-succ": "TERMINATED" }) as typeof fetch);
+  assertEquals(messages.filter((m) => m.name === "deps-cleared").length, 0);
+  assertEquals(stores["pull_requests"]?.[0]?.process_key, "PI-succ");
+});
 
 /** A deps-cleared listing split over two pages: 100 items + endCursor "c1", then a short page.
  * `secondPage` controls the second listing read; every other request is delegated to `inner`. */
