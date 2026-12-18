@@ -3024,7 +3024,7 @@ export interface ReviewTimeoutReads {
   reviewPending(repo: string, number: number): Promise<boolean | null>;
   /** Issue #1470: (re-)request the Copilot review. Called only when `reviewPending` is a definite
    * `false` — the loop is waiting on a review that was never (successfully) requested. */
-  requestReview?(repo: string, number: number): Promise<"requested" | "unavailable" | null>;
+  requestReview?(repo: string, number: number, timeoutMs: number): Promise<"requested" | "unavailable" | null>;
 }
 
 export interface ReviewTimeoutVerdict {
@@ -3048,7 +3048,8 @@ export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
       if (pending === true || inFlight === true) return true;
       return pending === false && inFlight === false ? false : null;
     },
-    requestReview: (repo, number) => requestCopilotReview(repo, number, token, { timeoutMs: REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS }),
+    // `timeoutMs` is the REMAINING shared reconcile budget (issue #1470 review), never a fresh one.
+    requestReview: (repo, number, timeoutMs) => requestCopilotReview(repo, number, token, { timeoutMs }),
   };
 }
 
@@ -3088,7 +3089,7 @@ export async function reconcileReviewTimeout(
   data: DataLayer,
   prKey: string,
   reads: ReviewTimeoutReads,
-  opts: { processInstanceKey?: string | number | null; deadlineMs?: number } = {},
+  opts: { processInstanceKey?: string | number | null; deadlineMs?: number; canExtend?: boolean } = {},
 ): Promise<ReviewTimeoutVerdict> {
   const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
   const jobOwner = opts.processInstanceKey ?? null;
@@ -3104,6 +3105,7 @@ export async function reconcileReviewTimeout(
   // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
   const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
+  const startedAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"deadline">((resolve) => {
     timer = setTimeout(() => resolve("deadline"), deadlineMs);
@@ -3157,12 +3159,17 @@ export async function reconcileReviewTimeout(
     // never registered (e.g. a timed-out request during a GitHub API outage). Re-request it and wait
     // again instead of escalating; the bounded extension budget keeps this from looping forever.
     let rerequested: "requested" | "unavailable" | null = null;
-    if (pending === false && reads.requestReview) {
+    // No re-request when the wait cannot be re-armed (issue #1470 review): the worker would escalate
+    // anyway, so a request would only be an orphaned side effect racing the human escalation.
+    if (pending === false && reads.requestReview && opts.canExtend !== false) {
       // Re-check ownership/status IMMEDIATELY before the side effect (issue #1470 review): a review the
       // poller consumed, or a wait superseded, during the reads above must not trigger another request.
       const beforeRequest = await recheck();
       if (beforeRequest !== "held") return beforeRequest;
-      rerequested = await bounded(reads.requestReview(repo, number)).catch(() => null);
+      // Bound the transport by the REMAINING shared budget (issue #1470 review), so a request started
+      // near the deadline is cancelled with it instead of completing after the reconcile escalated.
+      const remainingMs = deadlineMs - (Date.now() - startedAt);
+      if (remainingMs > 0) rerequested = await bounded(reads.requestReview(repo, number, remainingMs)).catch(() => null);
     }
     const held = await recheck();
     if (held !== "held") return held;

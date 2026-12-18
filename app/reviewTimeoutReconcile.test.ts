@@ -331,3 +331,25 @@ test("#1470 reconcile: a row consumed, finished, or superseded during the reads 
     assertEquals(asked, 0);
   }
 });
+
+test("#1470 reconcile: no re-request when the extension budget is exhausted", async () => {
+  const { data } = memData(waiting());
+  let asked = 0;
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    reviewPending: async () => false,
+    requestReview: async () => { asked++; return "requested"; },
+  }), { canExtend: false });
+  assertEquals(asked, 0);
+  assertEquals(v.reviewPending, false);
+});
+
+test("#1470 reconcile: the re-request transport gets only the remaining shared budget", async () => {
+  const { data } = memData(waiting());
+  let got = -1;
+  await reconcileReviewTimeout(data, "o/r#1", reads({
+    fetchReviews: async () => { await new Promise((r) => setTimeout(r, 60)); return []; },
+    reviewPending: async () => false,
+    requestReview: async (_r, _n, timeoutMs) => { got = timeoutMs; return "requested"; },
+  }), { deadlineMs: 200 });
+  assert(got > 0 && got <= 150, String(got));
+});
