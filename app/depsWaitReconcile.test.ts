@@ -41,6 +41,18 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async () => [],
       exec: async (sql: string, params: any[] = []) => {
+        if (sql.includes("SET process_key = ?") && sql.includes("COALESCE(CAST(process_key AS TEXT), '') = ?")) {
+          let changed = 0;
+          for (const r of stores["pull_requests"] ?? []) {
+            const owner = r.process_key == null ? "" : String(r.process_key);
+            if (r.pr_key === params[2] && r.status === params[3] && owner === params[4]) {
+              r.process_key = params[0];
+              r.updated_at = params[1];
+              changed++;
+            }
+          }
+          return { changed };
+        }
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`unsupported statement: ${sql}`);
         return res;
@@ -68,9 +80,20 @@ type Live = "merged" | "open";
 
 /** Engine + GitHub stub: one open `deps-cleared` subscription for o/r#100 on PI-1. `failing` PR
  * numbers answer 500 (a transient GitHub read failure). */
-function stub(states: Map<number, Live>, failing: Set<number>, abandonVar: "ok" | "fail" | "absent" = "ok") {
+function stub(
+  states: Map<number, Live>,
+  failing: Set<number>,
+  abandonVar: "ok" | "fail" | "absent" = "ok",
+  instanceStates: Record<string, string> = { "PI-1": "ACTIVE" },
+) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const json = (obj: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(obj), { status }));
+    if (String(url).endsWith("/process-instances/search")) {
+      const key = String(JSON.parse(String(init?.body)).filter?.processInstanceKey);
+      const state = instanceStates[key];
+      if (state === "ERROR") return json({ message: "unavailable" }, 503);
+      return json({ items: state ? [{ processInstanceKey: key, state }] : [] });
+    }
     if (String(url).endsWith("/message-subscriptions/search")) {
       const filter = JSON.parse(String(init?.body)).filter ?? {};
       if (filter.correlationKey !== undefined && filter.correlationKey !== "o/r#100") return json({ items: [] });
@@ -209,15 +232,47 @@ test("a missing row for an instance without abandonUrl is restored with a fresh 
 });
 
 for (const processKey of [null, "PI-stale"]) {
-  test(`a waiting_deps row with process_key ${processKey} is left eligible for the engine reconcile`, async () => {
+  test(`a waiting_deps row with process_key ${processKey} is re-owned by the live waiter, woken, and stays owned through re-arm`, async () => {
     const { data, stores } = memData();
     const { engine, messages } = recordingEngine();
     // e.g. a row rebuilt by `ensurePr` (no process_key) or pointing at a retired instance.
     stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: processKey }];
-    await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+    const fetchStub = stub(new Map(), new Set(), "ok", { "PI-1": "ACTIVE", "PI-stale": "TERMINATED" }) as typeof fetch;
+    await pass(data, engine, fetchStub);
     assertEquals(
       messages.filter((m) => m.name === "deps-cleared").map((m) => m.correlationKey),
       ["o/r#100"],
     );
+    const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
+    assertEquals([row?.process_key, row?.status], ["PI-1", "merging"]);
+    // arm-merge updates only the status; the next waiting_merge pass must see the live owner and
+    // must not start a convergence handoff (a null owner) or skip it as cancelled (a retired owner).
+    await data.table("pull_requests", "pr_key").update("o/r#100", { status: "waiting_merge" });
+    // `deps-cleared` correlated, so its subscription is gone on the next pass.
+    const afterWake = ((url: string | URL | Request, init?: RequestInit) =>
+      String(url).endsWith("/message-subscriptions/search")
+        ? Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }))
+        : fetchStub(url, init)) as typeof fetch;
+    messages.length = 0;
+    await pass(data, engine, afterWake);
+    const after = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
+    assertEquals(after?.process_key, "PI-1");
+    assertEquals(after?.status === "waiting_merge" || after?.status === "merging", true, `status ${after?.status}`);
+    assertEquals(messages.filter((m) => m.name === "deps-cleared").length, 0);
+  });
+}
+
+for (const [label, ownerState] of [
+  ["still ACTIVE (a live owner)", "ACTIVE"],
+  ["of unknown state", "ERROR"],
+] as const) {
+  test(`a merge-stage row whose different owner is ${label} is never re-owned or woken`, async () => {
+    const { data, stores } = memData();
+    const { engine, messages } = recordingEngine();
+    stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-other" }];
+    await pass(data, engine, stub(new Map(), new Set(), "ok", { "PI-1": "ACTIVE", "PI-other": ownerState }) as typeof fetch);
+    assertEquals(messages.length, 0);
+    const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
+    assertEquals([row?.process_key, row?.status], ["PI-other", "waiting_deps"]);
   });
 }

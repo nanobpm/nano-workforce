@@ -4676,6 +4676,56 @@ async function instanceAbandonToken(
   }
 }
 
+/** Whether the engine still runs `processKey`: `true` ACTIVE, `false` a known terminal state or
+ * absent, `null` unknown (transport failure / uninterpretable state — callers defer). */
+async function engineInstanceActive(base: string, headers: EngineHeaderSource, processKey: string): Promise<boolean | null> {
+  try {
+    const res = await fetch(`${base}/process-instances/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { processInstanceKey: processKey }, page: { limit: 10 } }),
+    });
+    if (!res.ok) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const body = (await res.json()) as { items?: { processInstanceKey?: string | number; state?: string }[] };
+    const match = (body.items ?? []).find((it) => it.processInstanceKey != null && String(it.processInstanceKey) === processKey);
+    if (!match) return false;
+    const state = String(match.state ?? "").trim().toUpperCase();
+    if (state === "ACTIVE") return true;
+    return ENGINE_TERMINAL_STATES.has(state) ? false : null;
+  } catch (err) {
+    console.error(`[poller] instance state ${processKey}: ${err}`);
+    return null;
+  }
+}
+
+/** Point a merge-stage row at the live `wait-deps` owner when its recorded owner is missing or
+ * verifiably retired. Owner- and status-fenced: a row whose owner is still ACTIVE (a live successor
+ * or any other live instance), or whose owner/status moved since it was read, is never rewritten.
+ * Returns whether the row is now owned by `liveKey` (callers skip the wake otherwise). */
+async function repairDepsWaiterOwner(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+  prKey: string,
+  status: string,
+  recorded: unknown,
+  liveKey: string,
+): Promise<boolean> {
+  const owner = recorded == null ? "" : String(recorded);
+  if (owner === liveKey) return true;
+  if (owner !== "" && (await engineInstanceActive(base, headers, owner)) !== false) return false;
+  const res = await data
+    .open()
+    .exec(
+      "UPDATE pull_requests SET process_key = ?, updated_at = ? WHERE pr_key = ? AND status = ? AND COALESCE(CAST(process_key AS TEXT), '') = ?",
+      [liveKey, now(), prKey, status, owner],
+    );
+  if (res.changed === 0) return false;
+  console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
+  return true;
+}
+
 export async function reconcileStrandedDepsWaiters(
   data: DataLayer,
   engine: EngineClient,
@@ -4701,7 +4751,14 @@ export async function reconcileStrandedDepsWaiters(
         if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
         const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
-        if (row) return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
+        if (row) {
+          // Repair a missing or retired owner BEFORE the wake (PR #1492 review): `arm-merge` updates
+          // only the status, so a row left naming a null/terminated owner would make the next
+          // `waiting_merge` pass start a spurious convergence handoff (null) or skip the PR as
+          // cancelled (terminated). The live subscription's instance is the real owner.
+          if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey))) return false;
+          return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
+        }
         // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
         // so `arm-merge` (which only updates an existing row) moves it into the `waiting_merge` scan.
         if (parsed === null || (await prs(data).get(prKey))) return false;
