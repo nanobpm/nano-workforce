@@ -283,16 +283,16 @@ async function isBare(dir: string, timeoutMs: number, signal?: AbortSignal): Pro
   return r.code === 0 && r.stdout.trim() === "true";
 }
 
-/** Pure: the conflicted paths from `git merge-tree --write-tree --name-only --no-messages` stdout. The
- * first line is the result tree OID; on a conflict (exit 1) every following non-blank line is one
- * conflicted path (issue #1498). Deduplicated, order kept. */
+/** Pure: the conflicted paths from `git merge-tree -z --write-tree --name-only --no-messages` stdout.
+ * NUL-delimited (issue #1498): the first field is the result tree OID; on a conflict (exit 1) every
+ * following non-empty field is one conflicted path, verbatim (no C-quoting, no trimming — a path may
+ * contain spaces, tabs, newlines or non-ASCII). An empty field ends the list. Deduplicated, order kept. */
 export function parseMergeTreeConflicts(stdout: string): string[] {
-  const lines = stdout.split("\n").slice(1);
+  const fields = stdout.split("\0").slice(1);
   const out: string[] = [];
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (line === "") break; // --no-messages: the informational section is suppressed; stop at any blank
-    if (!out.includes(line)) out.push(line);
+  for (const path of fields) {
+    if (path === "") break;
+    if (!out.includes(path)) out.push(path);
   }
   return out;
 }
@@ -364,7 +364,7 @@ async function conflictingFilesUnlocked(
       await git(["fetch", "--quiet", "--no-tags", `https://github.com/${repo}.git`, headSha], dir, left(), authEnv(token), ctl.signal);
       if (!(await have())) return null;
     }
-    const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", base, headSha], dir, left(), undefined, ctl.signal);
+    const res = await git(["merge-tree", "-z", "--write-tree", "--name-only", "--no-messages", base, headSha], dir, left(), undefined, ctl.signal);
     const verdict = mergeTreeVerdict(res.code);
     if (verdict === null) return null;
     return verdict ? [] : parseMergeTreeConflicts(res.stdout);
