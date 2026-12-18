@@ -17,6 +17,7 @@ import { serialTx } from "./serialTx.ts";
 import {
   AGENT_INSTANCE_PAGE_SIZE,
   AGENT_INSTANCE_MAX_PAGES,
+  AGENT_INSTANCE_OVERLAP_MAX_PAGES,
   githubRestApi,
   listWindowAgentInstances,
   acquireLease,
@@ -1655,17 +1656,30 @@ test("issue #1491: a window over the page ceiling clamps the watermark to the la
   });
 });
 
-test("#1499 review: a timestamp tie larger than the page ceiling is fully collected across sweeps", async () => {
+test("#1499 review: every page — already swept or not — is charged against the page/byte budget", async () => {
   await withData(async (data) => {
     const tie = Date.parse("2026-01-01T12:00:00.000Z");
     const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
-    const { engine } = bigEngine(total, tie, { stepMs: 0 });
-    const first = await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
-    assertEquals(first.runsSwept, AGENT_INSTANCE_MAX_PAGES * AGENT_INSTANCE_PAGE_SIZE);
-    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-02T01:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
-    assertEquals(second.runsSwept, 2 * AGENT_INSTANCE_PAGE_SIZE, "the sweep reaches the tie's unread tail");
-    assert(Date.parse(readWatermark(data) ?? "") >= tie, "the watermark advances past the fully-read tie");
+    const { engine, requests } = bigEngine(total, tie, { stepMs: 0 });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    const before = requests.length;
+    const warns: { msg: string; meta?: Record<string, unknown> }[] = [];
+    const log = { warn: (msg: string, meta?: Record<string, unknown>) => warns.push({ msg, meta }) };
+    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-02T01:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    // The re-listed, already-swept tie pages are NOT free: the whole sweep stays within the ceiling.
+    assert(requests.length - before <= AGENT_INSTANCE_MAX_PAGES + AGENT_INSTANCE_OVERLAP_MAX_PAGES, `read ${requests.length - before} pages`);
+    assertEquals(second.runsSwept, 0);
+    // A tie filling the whole ceiling is logged loudly (durable continuation is out of scope).
+    assert(warns.some((w) => /STALLED/.test(w.msg) && w.meta?.tieInstant === new Date(tie).toISOString()), JSON.stringify(warns));
   });
+});
+
+test("#1499 review: a truncated listing spanning distinct instants is not reported as a tie stall", async () => {
+  const { engine } = bigEngine((AGENT_INSTANCE_MAX_PAGES + 1) * AGENT_INSTANCE_PAGE_SIZE, Date.parse("2026-01-01T00:00:01.000Z"), { stepMs: 1 });
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(listed.truncated, true);
+  assertEquals(listed.tieStall, false);
+  assertEquals(listed.pages, AGENT_INSTANCE_MAX_PAGES);
 });
 
 test("issue #1078: a failed filing keeps its findings and the next sweep's replay re-files them once", async () => {
@@ -2087,7 +2101,7 @@ test("file:// URLs from different home-directory worktrees share a fingerprint (
 
 // ── #1499 review round 4: overlap listing starved by already-swept rows ─────────────────────────
 
-test("a late-visible run behind 500+ already-swept overlap rows is still collected (#1499 review)", async () => {
+test("already-swept overlap rows are charged against the overlap budget and a truncated overlap is logged (#1499 review)", async () => {
   await withData(async (data) => {
     const t0 = new Date("2026-01-02T00:00:00.000Z");
     type Row = { agentInstanceKey: string; processInstanceKey: string; status: string; elementId: string; lastUpdatedDate: string };
@@ -2113,11 +2127,19 @@ test("a late-visible run behind 500+ already-swept overlap rows is still collect
     for (let i = 0; i < 5; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
     // Visible only now, AFTER every swept row in the overlap hour.
     rows.push(row("LATE", t0.getTime() - 30_000));
-    let found = 0;
-    for (let i = 0; i < 3; i++) {
-      const s = await collectFriction({ data, engine, sweepKey: `S1-${i}`, now: new Date(t0.getTime() + (i + 1) * 6 * 3600_000), config: CONFIG, baseUrl: "http://h" });
-      found += s.signalCount;
-    }
-    assertEquals(found, 1, "the late run behind the swept overlap rows is collected");
+    // Operator decision (#1499): every page counts, so 600 swept overlap rows exhaust the five-page
+    // overlap budget; durable continuation past them is out of scope. The cost stays bounded and the
+    // truncation is surfaced instead of silently re-reading unbounded swept pages.
+    const warns: string[] = [];
+    const listed = await listWindowAgentInstances(
+      engine,
+      { readStart: new Date(t0.getTime() - 3600_000).toISOString(), windowEnd: t0.toISOString() },
+      { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES },
+    );
+    assertEquals(listed.pages, AGENT_INSTANCE_OVERLAP_MAX_PAGES);
+    assertEquals(listed.truncated, true);
+    assert(listed.bytes > 0, "swept pages are charged bytes too");
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date(t0.getTime() + 60_000), config: CONFIG, baseUrl: "http://h", log: { warn: (m) => warns.push(m) } });
+    assert(warns.some((m) => /overlap listing ceiling reached/.test(m)), JSON.stringify(warns));
   });
 });

@@ -1052,11 +1052,6 @@ export const AGENT_INSTANCE_BYTE_CAP = 32 * 1024 * 1024;
 /** Page ceiling for the late-visible overlap listing behind the watermark (budgeted apart from the
  *  new region so already-swept overlap rows can never starve forward progress — #1499 review). */
 export const AGENT_INSTANCE_OVERLAP_MAX_PAGES = 5;
-/** Absolute page limit for one listing, counting pages whose every in-window row is already swept
- *  (those do not consume {@link AGENT_INSTANCE_MAX_PAGES}, so a large timestamp tie keeps making
- *  progress across sweeps instead of being re-listed from its start forever — #1499 review). */
-export const AGENT_INSTANCE_HARD_MAX_PAGES = AGENT_INSTANCE_MAX_PAGES * 10;
-
 /** The result of {@link listWindowAgentInstances}. */
 export interface WindowAgentInstances {
   runs: AgentInstanceSummary[];
@@ -1069,6 +1064,11 @@ export interface WindowAgentInstances {
   truncated: boolean;
   /** The newest in-window run instant read (null when none). */
   lastInstant: string | null;
+  /** True when the listing was truncated while every in-window row read shares ONE timestamp: a
+   *  tie at least as large as the ceiling. Every page is charged against the budget (#1499 review,
+   *  operator decision), so such a tie cannot be paged past without a durable cursor (out of scope);
+   *  the caller logs it loudly so an operator sees the stall. */
+  tieStall: boolean;
 }
 
 /** The agent instances whose run instant falls in `(readStart, windowEnd]` — ONLY that window, never
@@ -1080,24 +1080,22 @@ export interface WindowAgentInstances {
 export async function listWindowAgentInstances(
   engine: Pick<EngineClient, "searchAgentInstancesPage">,
   window: { readStart: string; windowEnd: string },
-  limits: { maxPages?: number; maxBytes?: number; hardMaxPages?: number } = {},
-  /** Rows already swept (per the run ledger). A page holding only such rows is free of the page/byte
-   *  ceiling (bounded by `hardMaxPages`), so a re-listed timestamp tie continues past its swept prefix. */
-  isSwept: (run: AgentInstanceSummary) => boolean = () => false,
+  limits: { maxPages?: number; maxBytes?: number } = {},
 ): Promise<WindowAgentInstances> {
   const maxPages = limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES;
   const maxBytes = limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP;
-  const hardMaxPages = Math.max(maxPages, limits.hardMaxPages ?? AGENT_INSTANCE_HARD_MAX_PAGES);
-  let budgetPages = 0;
   const endMs = Date.parse(window.windowEnd);
   const byKey = new Map<string, AgentInstanceSummary>();
   let pages = 0;
   let bytes = 0;
   let truncated = false;
   let lastInstant: string | null = null;
+  let firstInstant: string | null = null;
   let after: string | undefined;
   for (;;) {
-    if (budgetPages >= maxPages || bytes >= maxBytes || pages >= hardMaxPages) {
+    // EVERY page read is charged against the page and byte budget, already-swept or not: the engine
+    // read is the cost this ceiling bounds (#1499 review).
+    if (pages >= maxPages || bytes >= maxBytes) {
       truncated = true;
       break;
     }
@@ -1107,29 +1105,22 @@ export async function listWindowAgentInstances(
       page: after === undefined ? { limit: AGENT_INSTANCE_PAGE_SIZE } : { limit: AGENT_INSTANCE_PAGE_SIZE, after },
     });
     pages += 1;
+    bytes += Buffer.byteLength(JSON.stringify(res.items), "utf8");
     let pastWindow = false;
-    let inWindowRows = 0;
-    let sweptRows = 0;
     for (const run of res.items) {
       const instant = runInstant(run);
       if (instant !== null && Date.parse(instant) > endMs) pastWindow = true;
       if (!inWindow(instant, window.readStart, window.windowEnd)) continue;
       byKey.set(run.agentInstanceKey, run);
-      inWindowRows += 1;
-      if (isSwept(run)) sweptRows += 1;
+      if (instant !== null && firstInstant === null) firstInstant = instant;
       if (instant !== null && (lastInstant === null || Date.parse(instant) > Date.parse(lastInstant))) lastInstant = instant;
-    }
-    // Only a page of in-window rows ALL already swept is free; an empty or off-window page still
-    // consumes the ceiling (an engine ignoring the filter stays bounded).
-    if (inWindowRows === 0 || sweptRows < inWindowRows) {
-      budgetPages += 1;
-      bytes += Buffer.byteLength(JSON.stringify(res.items), "utf8");
     }
     const next = res.page.endCursor;
     if (pastWindow || typeof next !== "string" || next === "" || next === after) break;
     after = next;
   }
-  return { runs: [...byKey.values()], pages, bytes, truncated, lastInstant };
+  const tieStall = truncated && firstInstant !== null && lastInstant !== null && Date.parse(firstInstant) === Date.parse(lastInstant);
+  return { runs: [...byKey.values()], pages, bytes, truncated, lastInstant, tieStall };
 }
 
 export async function collectFriction(deps: CollectDeps): Promise<CollectResult> {
@@ -1159,15 +1150,11 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   // Two separately-budgeted listings (#1499 review): the NEW region (watermark, windowEnd] and the
   // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
   // region's page budget, so a window over the ceiling always makes forward progress next sweep.
-  // A row is "already swept" exactly when the ledger holds it at its current instant (the same test
-  // the candidate filter below applies).
-  const isSwept = (run: AgentInstanceSummary) =>
-    sweptRunKeys(data, [run.agentInstanceKey]).get(run.agentInstanceKey) === (runInstant(run) ?? windowEnd);
-  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, {}, isSwept);
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd });
   const overlap =
     readStart === windowStart
       ? null
-      : await listWindowAgentInstances(engine, { readStart, windowEnd: windowStart }, { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES }, isSwept);
+      : await listWindowAgentInstances(engine, { readStart, windowEnd: windowStart }, { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES });
   deps.log?.info?.("friction collect: agent instances read", {
     pages: listed.pages + (overlap?.pages ?? 0),
     bytes: listed.bytes + (overlap?.bytes ?? 0),
@@ -1179,6 +1166,18 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
       pages: listed.pages,
       bytes: listed.bytes,
       lastInstant: listed.lastInstant,
+    });
+  }
+  for (const [region, l] of [["new", listed], ["overlap", overlap]] as const) {
+    if (!l?.tieStall) continue;
+    // Loud by design (#1499 operator decision): a single-timestamp tie at least as large as the page
+    // ceiling cannot be paged past without a durable cursor, which is out of scope. Every page is
+    // still charged against the budget, so the cost stays bounded; this flags the stall.
+    deps.log?.warn("friction collect: STALLED — a timestamp tie fills the whole page ceiling; runs past it are not swept until it clears", {
+      region,
+      tieInstant: l.lastInstant,
+      pages: l.pages,
+      runs: l.runs.length,
     });
   }
   if (overlap?.truncated) {
@@ -1238,6 +1237,18 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
       ceiling = new Date(Date.parse(listed.lastInstant) + 1).toISOString();
     }
     if (firstUnread === null || Date.parse(ceiling) < Date.parse(firstUnread)) firstUnread = ceiling;
+  }
+  for (const [region, l] of [["new", listed], ["overlap", overlap]] as const) {
+    if (!l?.tieStall) continue;
+    // Loud by design (#1499 operator decision): a single-timestamp tie at least as large as the page
+    // ceiling cannot be paged past without a durable cursor, which is out of scope. Every page is
+    // still charged against the budget, so the cost stays bounded; this flags the stall.
+    deps.log?.warn("friction collect: STALLED — a timestamp tie fills the whole page ceiling; runs past it are not swept until it clears", {
+      region,
+      tieInstant: l.lastInstant,
+      pages: l.pages,
+      runs: l.runs.length,
+    });
   }
   if (overlap?.truncated) {
     // The overlap ceiling left late-visible runs behind the watermark unread: hold the watermark so the
