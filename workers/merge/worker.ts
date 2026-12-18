@@ -378,10 +378,25 @@ export function makeHandler(deps: {
       const detail = rebaseDecisionDetail(decision);
       // Record the path once per head in the PR timeline (the merge audit + one PR comment); a re-poll
       // of the same head re-derives the same decision without re-posting.
-      const prior = await app.data.table("merges", "id").find({ pr_key: prKey }).catch(() => null);
+      // The audit row is the dedupe key, so it is written only AFTER the comment posts: a failed post
+      // leaves no row and the next poll of the same head retries it.
+      const prior = await app.data
+        .table("merges", "id")
+        .find({ pr_key: prKey })
+        .catch((err: unknown) => {
+          app.log("warn", `merge: ${prKey} rebase-carry audit read failed — not recording ${outcome} this poll`, { prKey, error: String(err) });
+          return null;
+        });
       if (prior !== null && !prior.some((r) => r.outcome === outcome && r.detail === detail)) {
-        await app.data.table("merges", "id").insert({ pr_key: prKey, outcome, method: REBASE_REVIEW_METHOD, detail, at: now });
-        await carry.post(repo, prNumber, decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision));
+        const body = decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision);
+        const posted = await carry.post(repo, prNumber, body).then(
+          () => true,
+          (err: unknown) => {
+            app.log("warn", `merge: ${prKey} rebase-carry comment post failed — retrying next poll`, { prKey, error: String(err) });
+            return false;
+          },
+        );
+        if (posted) await app.data.table("merges", "id").insert({ pr_key: prKey, outcome, method: REBASE_REVIEW_METHOD, detail, at: now });
       }
     }
   }

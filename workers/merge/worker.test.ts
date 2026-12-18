@@ -1958,6 +1958,37 @@ test("pr.merge #1497: a hand-resolved rebase runs a review round scoped to the c
   });
 });
 
+test("pr.merge #1502 closer-look: a failed carry post writes no audit row and is retried on the next poll", async () => {
+  await withGithub(backstopRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const base = carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), posts);
+    let attempts = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: {
+        reader: base.reader,
+        post: async (r: string, n: number, body: string) => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("github 502");
+          await base.post(r, n, body);
+        },
+      },
+    });
+    const vars = { variables: { prKey: "acme/widgets#36", repo: "acme/widgets", prNumber: 36 } } as any;
+    // The post failure must not throw out of the merge pass.
+    const out = (await h(vars, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 0);
+    assertEquals(posts.length, 0);
+    // Re-poll the same head: the comment is posted exactly once and the audit row written once.
+    await h(vars, app);
+    assertEquals(posts.length, 1);
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);
+  });
+});
+
 test("pr.merge #1497: a clean rebase of a review WITH open findings does not carry", async () => {
   await withGithub(backstopRoutes, async () => {
     const { app, stores } = fakeApp();
