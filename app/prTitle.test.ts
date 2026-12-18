@@ -70,3 +70,13 @@ test("healPrTitle rewrites a non-conventional title and leaves a good one alone"
   };
   assert.equal(await healPrTitle("o/r", 2, "S5 · port x", "", failing), "S5 · port x");
 });
+
+test("healPrTitle bounds a stalled title write and falls back to the original title", async () => {
+  let seenTimeout: number | undefined;
+  const stalled = (_r: string, _n: number, _t: string, _tok: string, ms: number) => {
+    seenTimeout = ms;
+    return new Promise<never>(() => {});
+  };
+  assert.equal(await healPrTitle("o/r", 3, "S5 · port x", "", stalled, 20), "S5 · port x");
+  assert.equal(seenTimeout, 20, "the timeout is threaded through to the writer");
+});

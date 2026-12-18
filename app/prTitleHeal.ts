@@ -8,7 +8,10 @@
 import { updatePrTitle } from "./github.ts";
 import { isConventionalPrTitle, normalizePrTitle } from "./prTitle.ts";
 
-export type PrTitleWriter = (repo: string, number: number, title: string, token: string) => Promise<unknown>;
+export type PrTitleWriter = (repo: string, number: number, title: string, token: string, timeoutMs: number) => Promise<unknown>;
+
+/** Default bound on the best-effort title write: a stalled PATCH must never hold `submitPr`'s lock. */
+export const PR_TITLE_HEAL_TIMEOUT_MS = 30_000;
 
 /** Returns the title to record: the healed title when it was rewritten, else the original. */
 export async function healPrTitle(
@@ -16,12 +19,23 @@ export async function healPrTitle(
   number: number,
   title: string | null,
   token: string,
-  write: PrTitleWriter = (r, n, t, tok) => updatePrTitle(r, n, t, tok),
+  write: PrTitleWriter = (r, n, t, tok, ms) => updatePrTitle(r, n, t, tok, ms),
+  timeoutMs: number = PR_TITLE_HEAL_TIMEOUT_MS,
 ): Promise<string | null> {
   if (title == null || title.trim() === "" || isConventionalPrTitle(title)) return title;
   const healed = normalizePrTitle(title);
   try {
-    await write(repo, number, healed, token);
+    // The writer gets the bound (transport-level abort), and the healer enforces it too, so even a
+    // writer that ignores it cannot stall the caller past the deadline.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`title write timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
+    try {
+      await Promise.race([write(repo, number, healed, token, timeoutMs), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
     console.warn(`[pr-title] ${repo}#${number} retitled to a Conventional title: "${title}" → "${healed}"`);
     return healed;
   } catch (err) {

@@ -1763,7 +1763,7 @@ async function submitPrCritical(
   try {
     const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
     if (meta) {
-      title = await healPrTitle(parsed.repo, parsed.number, meta.title, token);
+      title = await healPrTitle(parsed.repo, parsed.number, meta.title, token, undefined, SUBMIT_META_TIMEOUT_MS);
       headRef = meta.headRef;
       baseRef = meta.baseRef;
       for (const k of parseDependsOn(meta.body)) depKeys.add(k);
