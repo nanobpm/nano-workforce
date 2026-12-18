@@ -1,0 +1,29 @@
+{
+  "id": "issue-open-after-delivery",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "text": "Every PR this feature run opened has merged, but its issue is still open, and the scope classifier did not judge the delivery complete. Readiness gates waiting on the issue stay blocked until it is closed. Close it, or name the remaining scope.",
+      "label": "Issue still open after delivery"
+    },
+    {
+      "type": "select",
+      "key": "resolution",
+      "label": "Resolution",
+      "values": [
+        { "label": "Close — the delivery is complete", "value": "close" },
+        { "label": "Keep open — name the remaining scope below", "value": "remaining" }
+      ],
+      "validate": {
+        "required": true
+      }
+    },
+    {
+      "type": "textarea",
+      "key": "note",
+      "label": "Remaining scope (required to keep it open) or a closing note"
+    }
+  ]
+}

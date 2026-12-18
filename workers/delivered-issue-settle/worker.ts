@@ -1,0 +1,62 @@
+// pr.delivered-issue-settle — settle an issue left open after its feature run delivered (issue #1511).
+//
+// Entered after the scope classifier judged the delivery, and again after an operator answered the
+// `issue-open-after-delivery` escalation. An operator answer wins; otherwise a classifier "complete"
+// closes the issue with an evidence comment linking the PRs. Anything else records the escalation
+// question on the run and reports `issueSettled = false`, parking the run on the human task.
+import type { AppJobHandler } from "@nanobpm/urban";
+import { closeDeliveredIssue, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import type { Rest } from "../../app/deliveryPrecheck.ts";
+import { recordFeatureEscalation } from "../../app/feature.ts";
+import { githubRest } from "../../app/github.ts";
+import { classifyGithubError } from "../../app/githubTransient.ts";
+import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
+
+type In = WorkerInputs["pr.delivered-issue-settle"];
+type Out = WorkerOutputs["pr.delivered-issue-settle"];
+
+export interface SettleDeps {
+  rest: Rest;
+  recordQuestion: (question: string) => Promise<void>;
+}
+
+/** The settle step over injected seams (unit-testable). */
+export async function runDeliveredIssueSettle(
+  deps: SettleDeps,
+  v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: boolean | null; issueDeliveryReason?: string | null; issueOpenResolution?: string | null; issueOpenNote?: string | null },
+): Promise<Out> {
+  const prUrls = splitDeliveredPrs(v.deliveredPrs);
+  const action = decideSettle({ complete: v.issueDeliveryComplete, resolution: v.issueOpenResolution, note: v.issueOpenNote });
+  switch (action.kind) {
+    case "close":
+      await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by);
+      return { issueSettled: true };
+    case "remaining":
+      await noteRemainingScope(deps.rest, v.repo, v.issueNumber, prUrls, action.note);
+      return { issueSettled: true };
+    case "escalate":
+      await deps.recordQuestion(issueOpenAfterDeliveryQuestion(`${v.repo}#${v.issueNumber}`, prUrls));
+      return { issueSettled: false };
+  }
+}
+
+const handler: AppJobHandler<In, Out> = async (job, app) => {
+  const rest = githubRest("delivered-issue-settle.rest", process.env.GITHUB_TOKEN ?? "");
+  const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: job.jobKey });
+  let out: Out;
+  try {
+    out = await runDeliveredIssueSettle({ rest, recordQuestion }, job.variables);
+  } catch (err) {
+    // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
+    // the same decision, with the failure, instead of parking on an incident.
+    const failure = classifyGithubError(err);
+    if (failure.transient) throw err;
+    const base = issueOpenAfterDeliveryQuestion(`${job.variables.repo}#${job.variables.issueNumber}`, splitDeliveredPrs(job.variables.deliveredPrs));
+    await recordQuestion(`${base} (The app could not settle it itself: ${failure.detail})`);
+    out = { issueSettled: false };
+  }
+  app.log.info("delivered-issue-settle", { featureKey: job.variables.featureKey, settled: out.issueSettled });
+  return out;
+};
+
+export default handler;

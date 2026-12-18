@@ -55,12 +55,13 @@ import {
 import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
+import { claimIssueSettle, gateTargetsFromProbesVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueHandlesInText, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, releaseIssueSettle, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
-import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
+import { DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
@@ -127,7 +128,7 @@ import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAV
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
-import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
+import { type DeliveryOwnerReaders, isLiveDeliveryOwner, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
@@ -8038,6 +8039,21 @@ export async function writeFeatureDeliveryGuarded(
   return res.changed > 0;
 }
 
+/** The ONE set of tracking-view readers {@link isLiveDeliveryOwner} consults (issues #1254, #1511). */
+function deliveryOwnerReaders(data: DataLayer): DeliveryOwnerReaders {
+  return {
+    plan: async (k) => {
+      const p = await plansTracking(data).get(k);
+      return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
+    },
+    run: (k) => featureRunsTracking(data).get(k),
+    pr: (k) => prsTracking(data).get(k),
+    planActive: PLAN_ACTIVE_STATUSES,
+    runActive: FEATURE_ACTIVE_STATUSES,
+    prActive: PR_ACTIVE_STATUSES,
+  };
+}
+
 /** Reconcile each in-flight FEATURE run against ENGINE truth (fix: Feature history stuck at
  * `converging`; issue #808: raise-only runs wedge in Active). Two idempotent, best-effort edges over
  * the canonical feature reconciliation — no parallel reconciler:
@@ -9137,9 +9153,15 @@ async function reconcileEscalationInboxPass(
     followUpQuestion?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
+  // Issue #1511: a run's post-merge `issue-delivery-settle` instance escalates ON the run.
+  const settleKeysByFeature = new Map<string, string[]>();
+  for (const [settleKey, featureKey] of await issueSettleSubjects(data)) settleKeysByFeature.set(featureKey, [...(settleKeysByFeature.get(featureKey) ?? []), settleKey]);
   for (const run of await featureRuns(data).all()) {
     if (run.process_key) {
       subjectByInstance.set(run.process_key, { type: "feature", key: run.feature_key, title: run.title, url: run.issue_url, deliveryLabel: run.delivery_label, waitGateLabel: run.delivery_label });
+    }
+    for (const settleKey of settleKeysByFeature.get(run.feature_key) ?? []) {
+      subjectByInstance.set(settleKey, { type: "feature", key: run.feature_key, title: run.title, url: run.issue_url, deliveryLabel: run.delivery_label });
     }
   }
   for (const plan of await plans(data).all()) {
@@ -9195,6 +9217,7 @@ async function reconcileEscalationInboxPass(
     [FEATURE_ESCALATION_ELEMENT]: "feature",
     [HUMAN_ESCALATION_ELEMENT]: "feature",
     [FEATURE_BLOCKED_ELEMENT]: "feature",
+    [ISSUE_OPEN_AFTER_DELIVERY_ELEMENT]: "feature",
     [PLAN_REVIEW_ELEMENT]: "plan",
     [TRIAL_MERGE_ELEMENT]: "plan",
     [CONFORMANCE_ESCALATION_ELEMENT]: "plan",
@@ -9267,6 +9290,40 @@ async function reconcileEscalationInboxPass(
   const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
   const configuredLabelsByInstance = new Map<string, Promise<string | null>>();
   const configuredProbesByInstance = new Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>();
+  // Issue #1511: what the app knows about a readiness/delivery gate's target issue — is a run still live
+  // for it, and does its run carry an open "issue still open after delivery" escalation? Read through the
+  // tracking views (the same owner predicate the unowned-skip pass uses); an UNKNOWN liveness reads as
+  // live, so a gate is never called unsatisfiable on a guess.
+  const openDeliveredIssueTasks = new Map<string, string>();
+  for (const t of await userTasks(data).find({ element_id: ISSUE_OPEN_AFTER_DELIVERY_ELEMENT })) openDeliveredIssueTasks.set(t.subject_key, t.user_task_key);
+  const ownerReaders = deliveryOwnerReaders(data);
+  const targetNoteCache = new Map<string, string | null>();
+  const withGateTargetNotes = async (base: string, handles: readonly string[]): Promise<string> => {
+    const notes: (string | null)[] = [];
+    for (const handle of handles) {
+      if (!targetNoteCache.has(handle)) {
+        const escKey = openDeliveredIssueTasks.get(handle);
+        let liveRun = true;
+        try {
+          liveRun = (await isLiveDeliveryOwner(handle, ownerReaders)) !== false;
+        } catch (err) {
+          console.error(`[poller] gate target ${handle}: ${err}`);
+        }
+        targetNoteCache.set(handle, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? { userTaskKey: escKey } : null }));
+      }
+      notes.push(targetNoteCache.get(handle) ?? null);
+    }
+    return withReadinessTargetNotes(base, notes);
+  };
+  const readinessGateTargets = async (processInstanceKey: string): Promise<string[]> => {
+    try {
+      const [row] = await engine.searchVariables({ scopeKey: processInstanceKey, name: "readinessProbes" });
+      return gateTargetsFromProbesVar(row);
+    } catch (err) {
+      console.error(`[poller] readiness gate targets (${processInstanceKey}): ${err}`);
+      return [];
+    }
+  };
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
@@ -9304,6 +9361,12 @@ async function reconcileEscalationInboxPass(
           latestFeatureEscalationQuestion(await featureEscalations(data).find({ feature_key: subjectKey })) ??
           subj?.deliveryLabel ??
           blockedFeatureQuestion({});
+        break;
+      case ISSUE_OPEN_AFTER_DELIVERY_ELEMENT:
+        // Issue #1511: `delivered-issue-settle` appends the question (naming the merged PRs) before parking.
+        question =
+          latestFeatureEscalationQuestion(await featureEscalations(data).find({ feature_key: subjectKey })) ??
+          issueOpenAfterDeliveryQuestion(subjectKey, []);
         break;
       case PLAN_REVIEW_ELEMENT:
         question = latestPlanReviewFindings(await planReviews(data).find({ plan_key: subjectKey }));
@@ -9362,6 +9425,9 @@ async function reconcileEscalationInboxPass(
         } else {
           question = readinessEscalationQuestion(subj?.waitGateLabel ?? null, "readiness-gate");
         }
+        // Issue #1511: say when a target issue has no live run (unsatisfiable until someone acts), and
+        // link the target run's open "issue still open after delivery" escalation.
+        question = await withGateTargetNotes(question, await readinessGateTargets(processInstanceKey));
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
@@ -9395,6 +9461,9 @@ async function reconcileEscalationInboxPass(
         }
       }
       question = deliveryHumanContextQuestion(subj?.humanLabels, elementId, livePrompt);
+      if (elementId.endsWith(DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX) && question) {
+        question = await withGateTargetNotes(question, issueHandlesInText(livePrompt ?? question));
+      }
       deliverySubjectUrl = deliveryHumanContextUrl(subj?.humanLabels, elementId);
     }
     return { userTaskKey, elementId, subjectType, subjectKey, subjectTitle: subj?.title ?? null, subjectUrl: subj?.url ?? deliverySubjectUrl, question, processKey: processInstanceKey, formKey: resolvedFormKey };
@@ -10325,6 +10394,25 @@ async function pollOncePass(
   await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
   await pollRepoLocks(data, engine, engineRest);
+  // Issue #1511: a merged run whose issue is still open is closed (classifier) or escalated on the run.
+  try {
+    await pollDeliveredIssueSettle({
+      listMerged: () => listUnsettledMergedRuns(data),
+      claim: (run) => claimIssueSettle(data, run),
+      start: async (v) => {
+        const { processInstanceKey } = await engine.createInstance({
+          processDefinitionId: ISSUE_DELIVERY_SETTLE_PROCESS_ID,
+          variables: { featureKey: v.featureKey, repo: v.repo, issue: v.issue, issueNumber: v.issueNumber, prKey: v.prKey, agentSlaTimeout: v.agentSlaTimeout },
+        });
+        return String(processInstanceKey);
+      },
+      install: (run, key) => installIssueSettle(data, run, key),
+      release: (run) => releaseIssueSettle(data, run),
+      agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    });
+  } catch (err) {
+    console.error(`[poller] issue-delivery settle: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
     try {
@@ -10335,17 +10423,7 @@ async function pollOncePass(
           // A live epic plan for the issue itself, or a live run/plan on any open sub-issue (#1254),
           // read through the TRACKING views (a cancelled instance is `abandoned`) — and a converging
           // run is live only while its PR is (isLiveDeliveryOwner).
-          const readers: DeliveryOwnerReaders = {
-            plan: async (k) => {
-              const p = await plansTracking(data).get(k);
-              return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
-            },
-            run: (k) => featureRunsTracking(data).get(k),
-            pr: (k) => prsTracking(data).get(k),
-            planActive: PLAN_ACTIVE_STATUSES,
-            runActive: FEATURE_ACTIVE_STATUSES,
-            prActive: PR_ACTIVE_STATUSES,
-          };
+          const readers = deliveryOwnerReaders(data);
           return parentLiveOwner(`${repo}#${n}`, readers, () =>
             fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n),
           );
