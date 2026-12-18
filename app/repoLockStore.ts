@@ -794,7 +794,7 @@ export async function reacquireParkedPrRunLock(data: DataLayer, engine: EngineCl
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
   const ts = now ?? new Date().toISOString();
-  const tracked = await scanTrackedRuns(data, repo); // outside the mutex (issue #1338)
+  const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
   return withKeyLock(lockKey(repo), () => reacquireUnderMutex(data, engine, repo, prKey, ts, tracked));
 }
 
@@ -808,7 +808,7 @@ export async function claimMergeWorkLock(data: DataLayer, engine: EngineClient |
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
   const ts = now ?? new Date().toISOString();
-  const tracked = await scanTrackedRuns(data, repo); // outside the mutex (issue #1338)
+  const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
   return withKeyLock(lockKey(repo), async () => {
     const cur = (await data.open().query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
     if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
@@ -848,7 +848,7 @@ export async function commitMergeWork(
     return cur.status === "waiting_merge" || cur.status === "merging";
   };
   if (!(await fenced())) return false;
-  const tracked = await scanTrackedRuns(data, repo); // outside the mutex (issue #1338)
+  const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
   return withKeyLock(lockKey(repo), async () => {
     const ts = now ?? new Date().toISOString();
     const db = data.open();
@@ -861,13 +861,28 @@ export async function commitMergeWork(
   });
 }
 
+/** The repository-history scan a reacquire needs, taken ONLY when PR run `prKey`'s own row or a
+ *  covering parent hold is parked or queued (issue #1364 review): a PR whose holds are already held (or
+ *  that has none) regrants nothing, so the per-pass history scan is skipped. Read outside the mutex; a
+ *  row that turns parked/queued after this read makes {@link reacquireUnderMutex} report "not yet" and
+ *  the caller retries on its next pass, which then scans. */
+async function scanIfReacquireNeeded(data: DataLayer, repo: string, prKey: string): Promise<TrackedRuns | null> {
+  const pending = await data
+    .open()
+    .query<{ n: number }>(
+      `SELECT COUNT(*) AS "n" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "state" IN ('queued','${PARKED}')`,
+      [repo, prKey, prKey],
+    );
+  return Number(pending[0]?.n ?? 0) > 0 ? scanTrackedRuns(data, repo) : null;
+}
+
 async function reacquireUnderMutex(
   data: DataLayer,
   engine: EngineClient | null,
   repo: string,
   prKey: string,
   ts: string,
-  tracked: TrackedRuns,
+  tracked: TrackedRuns | null,
 ): Promise<boolean> {
   const db = data.open();
   await db.exec(`UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ? WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "state" = '${PARKED}'`, [
@@ -880,7 +895,11 @@ async function reacquireUnderMutex(
   keys.add(prKey);
   const mine = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
   if (mine.length === 0) return true;
-  if (mine.some((r) => r.state === "queued")) await regrant(data, engine, repo, ts, tracked, prKey);
+  if (mine.some((r) => r.state === "queued")) {
+    // No pre-mutex snapshot: the row turned parked/queued after the cheap pre-check — retry next pass.
+    if (!tracked) return false;
+    await regrant(data, engine, repo, ts, tracked, prKey);
+  }
   return (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state)).every((r) => r.state === "held");
 }
 

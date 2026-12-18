@@ -677,3 +677,30 @@ test("review #13: a merge-work claim is fenced on the PR owner and stage; a zero
   assertEquals(status(), "merging");
   assertEquals(await commitMergeWork(full, engine, "o/r#1", undefined, undefined, "mA"), true, "an idempotent re-claim by the owner");
 });
+
+test("review #1364: reacquiring an already-held PR hold skips the repository-history scan", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_merge", "mA");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+  let scans = 0;
+  const open = full.open;
+  full.open = () => {
+    const db = open();
+    return {
+      ...db,
+      exec: db.exec.bind(db),
+      query: (sql: string, args?: unknown[]) => {
+        if (sql.includes("__tracking")) scans++;
+        return db.query(sql, args);
+      },
+    };
+  };
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#7"), true); // no row at all
+  assertEquals(scans, 0, "nothing parked or queued → no tracking-view scan");
+  assertEquals(await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_merge", processKey: "mA" }), "parked");
+  scans = 0;
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
+  assertEquals(scans > 0, true, "a parked hold still scans before regranting");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+});
