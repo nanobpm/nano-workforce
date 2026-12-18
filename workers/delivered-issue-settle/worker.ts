@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
@@ -18,6 +18,9 @@ type Out = WorkerOutputs["pr.delivered-issue-settle"];
 export interface SettleDeps {
   rest: Rest;
   recordQuestion: (question: string) => Promise<void>;
+  /** Does the originating run incarnation still own the feature? A re-dispatched successor owns the
+   *  remaining scope, so an automated (classifier) close is skipped once it lost ownership. */
+  stillOwns: () => Promise<boolean>;
 }
 
 /** The settle step over injected seams (unit-testable). */
@@ -27,6 +30,11 @@ export async function runDeliveredIssueSettle(
 ): Promise<Out> {
   const prUrls = splitDeliveredPrs(v.deliveredPrs);
   const action = decideSettle({ complete: v.issueDeliveryComplete, resolution: v.issueOpenResolution, note: v.issueOpenNote });
+  // Only an AUTOMATED settlement is fenced on ownership: an operator's answer is a human decision on the
+  // issue itself. A superseded incarnation does nothing — its successor run settles the issue.
+  if (action.kind === "escalate" || (action.kind === "close" && action.by === "classifier")) {
+    if (!(await deps.stillOwns())) return { issueSettled: true };
+  }
   switch (action.kind) {
     case "close":
       await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by);
@@ -43,9 +51,12 @@ export async function runDeliveredIssueSettle(
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest("delivered-issue-settle.rest", process.env.GITHUB_TOKEN ?? "");
   const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: job.jobKey });
+  const runProcessKey = job.variables.runProcessKey ?? "";
+  // An instance started before the incarnation was carried has no key to compare: treat it as owning.
+  const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey) : Promise.resolve(true));
   let out: Out;
   try {
-    out = await runDeliveredIssueSettle({ rest, recordQuestion }, job.variables);
+    out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns }, job.variables);
   } catch (err) {
     // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
     // the same decision, with the failure, instead of parking on an incident.

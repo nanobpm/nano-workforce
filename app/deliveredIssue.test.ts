@@ -10,8 +10,10 @@ import {
   closeDeliveredIssue,
   DELIVERED_ISSUE_CLOSE_MARKER,
   decideSettle,
-  gateTargetsFromProbesVar,
-  issueHandlesInText,
+  gateTargetHandle,
+  gateTargetsFromProbeTargetVar,
+  gateTargetsFromProbeVar,
+  ISSUE_SETTLE_STALE_MS,
   issueOpenAfterDeliveryQuestion,
   type MergedRunRow,
   pollDeliveredIssueSettle,
@@ -96,52 +98,122 @@ test("gate wording: links the target run's open issue-open-after-delivery escala
   assert.equal(withReadinessTargetNotes("base", ["a", null, "b"]), "base\n\na\n\nb");
 });
 
-test("gate targets: issue-state probes from the readinessProbes variable; text handles", () => {
-  const probes = [
-    { kind: "command", target: issueStateCommand("o/r", 7) },
-    { kind: "command", target: issueStateCommand("o/r", 7) },
-    { kind: "http", target: "https://example.com" },
-  ];
-  assert.deepEqual(gateTargetsFromProbesVar({ value: JSON.stringify(probes) }), ["o/r#7"]);
-  assert.deepEqual(gateTargetsFromProbesVar({ value: "nope" }), []);
-  assert.deepEqual(gateTargetsFromProbesVar({ value: "[]", isTruncated: true }), []);
-  assert.deepEqual(issueHandlesInText("waiting on o/r#7 and x/y.z#12, again o/r#7"), ["o/r#7", "x/y.z#12"]);
+test("gate targets: the task's OWN scoped probe — legacy issue-state command and native issue probes", () => {
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "command", target: issueStateCommand("o/r", 7) }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "https://github.com/o/r/issues/7" }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "http", target: "https://example.com" }) }), []);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: "nope" }), []);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: "{}", isTruncated: true }), []);
+  assert.deepEqual(gateTargetsFromProbeVar(undefined), []);
+  assert.equal(gateTargetHandle({ kind: "issue", target: "https://github.com/o/r/pull/7" }), null, "a PR URL is not an issue target");
 });
 
-test("poll pass: starts one settle instance per unstarted merged run, and un-claims on failure", async () => {
+test("gate targets: a delivery-graph wait's structured probeTarget, not its prompt prose", () => {
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("o/r#7") }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify(issueStateCommand("o/r", 7)) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://example.com/x") }), []);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: "null" }), []);
+});
+
+test("close: the settlement marker is found past the first 100 comments (paginated, no duplicate post)", async () => {
+  const calls: string[] = [];
+  const rest: Rest = async (method, path) => {
+    calls.push(`${method} ${path}`);
+    if (method !== "GET") return {};
+    const page = Number(new URL(`https://x/${path}`).searchParams.get("page"));
+    if (page === 1) return Array.from({ length: 100 }, () => ({ body: "noise" }));
+    return [{ body: `${DELIVERED_ISSUE_CLOSE_MARKER} done` }];
+  };
+  await closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier");
+  assert.ok(!calls.some((c) => c.startsWith("POST")), "marker on page 2 → no duplicate comment");
+  assert.ok(calls.some((c) => c.includes("page=2")));
+});
+
+const passDeps = (over: Partial<Parameters<typeof pollDeliveredIssueSettle>[0]>, log: string[]) => ({
+  listMerged: async () => [],
+  claim: async (r: MergedRunRow, t: string) => (log.push(`claim ${r.feature_key} ${t}`), true),
+  adopt: async () => null,
+  start: async () => "900",
+  install: async (r: MergedRunRow, t: string, k: string) => void log.push(`install ${r.feature_key} ${t} ${k}`),
+  release: async (r: MergedRunRow, t: string) => void log.push(`release ${r.feature_key} ${t}`),
+  newToken: () => "tok",
+  agentSlaTimeout: "PT1H",
+  ...over,
+});
+
+test("poll pass: starts one settle instance per unstarted merged run, and un-claims when nothing was created", async () => {
   const rows: MergedRunRow[] = [
     { feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" },
     { feature_key: "o/r#3", repo: "o/r", issue_number: 3, pr_key: null, process_key: "p3" },
     { feature_key: "o/r#4", repo: "o/r", issue_number: 4, pr_key: "o/r#14", process_key: "p4" },
   ];
   const log: string[] = [];
-  const started = await pollDeliveredIssueSettle({
-    listMerged: async () => rows,
-    claim: async (r) => (log.push(`claim ${r.feature_key}`), true),
-    start: async (v) => {
-      if (v.featureKey === "o/r#4") throw new Error("engine down");
-      assert.equal(v.issue, "o/r#1");
-      assert.equal(v.prKey, "o/r#11");
-      return "900";
-    },
-    install: async (r, k) => void log.push(`install ${r.feature_key} ${k}`),
-    release: async (r) => void log.push(`release ${r.feature_key}`),
-    agentSlaTimeout: "PT1H",
-  });
+  const started = await pollDeliveredIssueSettle(
+    passDeps(
+      {
+        listMerged: async () => rows,
+        start: async (v) => {
+          if (v.featureKey === "o/r#4") throw new Error("engine down");
+          assert.equal(v.issue, "o/r#1");
+          assert.equal(v.prKey, "o/r#11");
+          assert.equal(v.runProcessKey, "p1", "the originating incarnation rides into the settle");
+          assert.equal(v.settleClaim, "tok", "the claim token rides in so an interrupted start can be adopted");
+          return "900";
+        },
+      },
+      log,
+    ),
+  );
   assert.deepEqual(started, ["o/r#1"]);
-  assert.deepEqual(log, ["claim o/r#1", "install o/r#1 900", "claim o/r#4", "release o/r#4"]);
+  assert.deepEqual(log, ["claim o/r#1 tok", "install o/r#1 tok 900", "claim o/r#4 tok", "release o/r#4 tok"]);
+});
+
+test("poll pass: a failed install after a successful start KEEPS the claim (no duplicate settlement)", async () => {
+  const log: string[] = [];
+  await pollDeliveredIssueSettle(
+    passDeps(
+      {
+        listMerged: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" }],
+        install: async () => {
+          throw new Error("db busy");
+        },
+      },
+      log,
+    ),
+  );
+  assert.deepEqual(log, ["claim o/r#1 tok"], "never released once the instance exists");
+});
+
+test("poll pass: a stale claim adopts the instance its token created, else re-claims, else waits when unknown", async () => {
+  const stale = { feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1", stale_claim: "starting:old" };
+  let log: string[] = [];
+  let starts = 0;
+  await pollDeliveredIssueSettle(passDeps({ listMerged: async () => [stale], adopt: async (t) => (t === "old" ? "777" : null), start: async () => (starts++, "1") }, log));
+  assert.deepEqual(log, ["install o/r#1 old 777"]);
+  assert.equal(starts, 0, "adopted, never re-created");
+  log = [];
+  await pollDeliveredIssueSettle(passDeps({ listMerged: async () => [stale], adopt: async () => null }, log));
+  assert.deepEqual(log, ["claim o/r#1 tok", "install o/r#1 tok 900"], "no instance → re-claim and start");
+  log = [];
+  await pollDeliveredIssueSettle(passDeps({ listMerged: async () => [stale], adopt: async () => undefined, start: async () => (starts++, "1") }, log));
+  assert.deepEqual(log, []);
+  assert.equal(starts, 0, "an unknown engine answer never re-creates");
 });
 
 test("poll pass: a lost claim CAS never starts an instance", async () => {
   let starts = 0;
-  await pollDeliveredIssueSettle({
-    listMerged: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" }],
-    claim: async () => false,
-    start: async () => (starts++, "1"),
-    install: async () => {},
-    release: async () => {},
-    agentSlaTimeout: "PT1H",
-  });
+  await pollDeliveredIssueSettle(
+    passDeps(
+      {
+        listMerged: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" }],
+        claim: async () => false,
+        start: async () => (starts++, "1"),
+      },
+      [],
+    ),
+  );
   assert.equal(starts, 0);
 });
 
@@ -162,13 +234,22 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
     ["o/r#1"],
   );
   const [run] = listed;
-  assert.equal(await claimIssueSettle(data, run), true);
-  assert.equal(await claimIssueSettle(data, run), false, "a second pass never double-claims");
+  assert.equal(await claimIssueSettle(data, run, "t1"), true);
+  assert.equal(await claimIssueSettle(data, run, "t2"), false, "a second pass never double-claims");
   assert.deepEqual(await listUnsettledMergedRuns(data), []);
   assert.deepEqual([...(await issueSettleSubjects(data))], [], "a bare claim is not a subject link");
-  await installIssueSettle(data, run, "900");
+  // An interrupted start: once the claim is stale it is listed again for recovery.
+  const later = Date.now() + ISSUE_SETTLE_STALE_MS + 60_000;
+  const [staleRun] = await listUnsettledMergedRuns(data, later);
+  assert.equal(staleRun?.stale_claim, "starting:t1");
+  assert.equal(await claimIssueSettle(data, staleRun, "t3"), true, "a stale claim is taken over by CAS");
+  assert.equal(await claimIssueSettle(data, staleRun, "t4"), false, "only one pass wins the takeover");
+  await installIssueSettle(data, run, "t1", "800");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [], "a superseded claim token cannot install");
+  await installIssueSettle(data, run, "t3", "900");
   assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]]);
-  await releaseIssueSettle(data, run);
+  assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "an installed key is never stale");
+  await releaseIssueSettle(data, run, "t3");
   assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]], "release only drops a claim");
   // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
   db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();

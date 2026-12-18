@@ -16,6 +16,7 @@
 //     target run's open escalation when there is one (`readinessTargetNote`).
 import type { DataLayer } from "@nanobpm/urban";
 import type { Rest } from "./deliveryPrecheck.ts";
+import { parseIssue } from "./issueParse.ts";
 import { parsePr } from "./prParse.ts";
 import { handleOfIssueStateCommand } from "./readiness.ts";
 
@@ -71,9 +72,20 @@ export function issueOpenAfterDeliveryQuestion(issueKey: string, prUrls: readonl
   return `Issue ${issueKey} is still open after its run delivered PRs ${prs}; close it or name the remaining scope.`;
 }
 
+/** Upper bound on comment pages scanned for a marker (100 per page), so a runaway thread cannot spin. */
+const COMMENT_PAGE_LIMIT = 50;
+
+/** Is `marker` in any comment on the issue? Pages through EVERY comment (a settlement comment can land
+ *  past the first 100), stopping at the first match or a short page. A thread longer than the page cap
+ *  throws (the job retries) rather than answering "absent" and posting a duplicate. */
 async function hasComment(rest: Rest, repo: string, n: number, marker: string): Promise<boolean> {
-  const list = await rest("GET", `repos/${repo}/issues/${n}/comments?per_page=100`);
-  return Array.isArray(list) && list.some((c) => str(rec(c)?.body).includes(marker));
+  for (let page = 1; page <= COMMENT_PAGE_LIMIT; page++) {
+    const list = await rest("GET", `repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+    if (!Array.isArray(list)) return false;
+    if (list.some((c) => str(rec(c)?.body).includes(marker))) return true;
+    if (list.length < 100) return false;
+  }
+  throw new Error(`${repo}#${n} has more than ${COMMENT_PAGE_LIMIT * 100} comments; cannot prove the settlement marker is absent`);
 }
 
 async function postOnce(rest: Rest, repo: string, n: number, marker: string, body: string): Promise<void> {
@@ -132,9 +144,19 @@ export function decideSettle(input: { complete?: unknown; resolution?: unknown; 
 
 // ── Readiness-gate wording (issue #1511) ─────────────────────────────────────────────────────────
 
-/** The `owner/repo#N` issue handle a readiness probe waits on to close, or null for any other probe. */
+/** The `owner/repo#N` handle of an issue probe TARGET string: the legacy issue-state command, or a
+ *  native issue reference (`owner/repo#N` / issue URL, via the ONE `parseIssue` grammar). */
+export function issueHandleOfTarget(target: unknown): string | null {
+  const t = str(target).trim();
+  if (!t) return null;
+  return handleOfIssueStateCommand(t) ?? parseIssue(t)?.planKey ?? null;
+}
+
+/** The `owner/repo#N` issue handle a readiness probe waits on to close, or null for any other probe:
+ *  the native `{ kind: "issue" }` probe, or the legacy issue-state `command` probe. */
 export function gateTargetHandle(probe: unknown): string | null {
   const p = rec(probe);
+  if (p?.kind === "issue") return issueHandleOfTarget(p.target);
   if (p?.kind !== "command") return null;
   return handleOfIssueStateCommand(str(p.target));
 }
@@ -169,8 +191,16 @@ export function withReadinessTargetNotes(base: string, notes: readonly (string |
 
 /** The BPMN process id the poller starts (resources/processes/issue-delivery-settle.bpmn). */
 export const ISSUE_DELIVERY_SETTLE_PROCESS_ID = "issue-delivery-settle";
-/** Transient claim held between the CAS and `createInstance`, so a concurrent pass never double-starts. */
+/** Prefix of the transient claim (`starting:<token>`) held between the CAS and installing the started
+ *  instance key, so a concurrent pass never double-starts. The token rides into the instance as the
+ *  `settleClaim` variable, so an interrupted start can be ADOPTED from the engine instead of re-created. */
 export const ISSUE_SETTLE_CLAIM = "starting";
+/** A claim older than this is an interrupted start (crash/restart between claim and install). */
+export const ISSUE_SETTLE_STALE_MS = 15 * 60_000;
+/** Is this `settle_key` a claim (not an installed instance key)? */
+export const isSettleClaim = (settleKey: string): boolean => settleKey === ISSUE_SETTLE_CLAIM || settleKey.startsWith(`${ISSUE_SETTLE_CLAIM}:`);
+/** The claim token of a `starting:<token>` settle key ("" for a legacy bare claim). */
+export const settleClaimToken = (settleKey: string): string => (settleKey.startsWith(`${ISSUE_SETTLE_CLAIM}:`) ? settleKey.slice(ISSUE_SETTLE_CLAIM.length + 1) : "");
 
 export interface MergedRunRow {
   feature_key: string;
@@ -179,6 +209,8 @@ export interface MergedRunRow {
   pr_key: string | null;
   /** The run incarnation's engine key — the settle is once per incarnation. */
   process_key: string;
+  /** Set only for an interrupted (stale) claim being recovered: the claim's current settle key. */
+  stale_claim?: string | null;
 }
 
 /** The `issue-delivery-settle` start variables (the `IssueDeliverySettleStartIn` envelope). */
@@ -189,48 +221,91 @@ export interface IssueSettleStart {
   issueNumber: number;
   prKey: string;
   agentSlaTimeout: string;
+  /** The originating run incarnation; the settle step closes the issue only while it still owns it. */
+  runProcessKey: string;
+  /** This start's claim token, so an interrupted start can be adopted (see {@link ISSUE_SETTLE_CLAIM}). */
+  settleClaim: string;
 }
 
-/** Seams for {@link pollDeliveredIssueSettle} (unit-testable). `listMerged` returns only incarnations with
- *  no `feature_issue_settles` row; `claim` inserts that row (false when another pass won). */
+/** Seams for {@link pollDeliveredIssueSettle} (unit-testable). `listMerged` returns incarnations with no
+ *  `feature_issue_settles` row, plus stale (interrupted) claims marked by `stale_claim`; `claim` inserts —
+ *  or, for a stale claim, CAS-replaces — the row with the fresh claim `token` (false when another pass won). */
 export interface DeliveredIssuePassDeps {
   listMerged: () => Promise<readonly MergedRunRow[]>;
-  claim: (run: MergedRunRow) => Promise<boolean>;
+  claim: (run: MergedRunRow, token: string) => Promise<boolean>;
+  /** The settle instance a previous (interrupted) start created under `token`, if any: `undefined` when the
+   *  engine cannot answer (the claim is then left alone — never re-created on a guess). */
+  adopt: (token: string) => Promise<string | null | undefined>;
   start: (variables: IssueSettleStart) => Promise<string>;
-  install: (run: MergedRunRow, key: string) => Promise<void>;
-  release: (run: MergedRunRow) => Promise<void>;
+  install: (run: MergedRunRow, token: string, key: string) => Promise<void>;
+  release: (run: MergedRunRow, token: string) => Promise<void>;
+  newToken: () => string;
   agentSlaTimeout: string;
 }
 
 /** For every `merged` feature-run incarnation with no settle instance yet, start `issue-delivery-settle` (which reads
- *  GitHub and does nothing when the issue is already closed). Returns the feature keys started. */
+ *  GitHub and does nothing when the issue is already closed). Returns the feature keys started (or adopted).
+ *
+ *  Crash safety: the claim carries a token that rides into the instance as `settleClaim`. A claim left by an
+ *  interrupted start (restart between claim and install) is listed again once stale, and recovered by ADOPTING
+ *  the instance its token created, before ever re-creating one. Once `start` succeeded the claim is never
+ *  released (only an install retry can follow), so a failed install cannot cause a duplicate settlement. */
 export async function pollDeliveredIssueSettle(deps: DeliveredIssuePassDeps): Promise<string[]> {
   const started: string[] = [];
   for (const run of await deps.listMerged()) {
-    if (!run.pr_key || !(await deps.claim(run))) continue;
+    if (!run.pr_key) continue;
+    if (run.stale_claim) {
+      const prior = settleClaimToken(run.stale_claim);
+      let adopted: string | null | undefined = null;
+      try {
+        adopted = prior ? await deps.adopt(prior) : null;
+      } catch (err) {
+        adopted = undefined;
+        console.error(`[poller] issue-delivery settle adopt ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (adopted === undefined) continue;
+      if (adopted) {
+        await deps.install(run, prior, adopted);
+        started.push(run.feature_key);
+        continue;
+      }
+    }
+    const token = deps.newToken();
+    if (!(await deps.claim(run, token))) continue;
+    let key: string;
     try {
-      const key = await deps.start({
+      key = await deps.start({
         featureKey: run.feature_key,
         repo: run.repo,
         issue: `${run.repo}#${run.issue_number}`,
         issueNumber: run.issue_number,
         prKey: run.pr_key,
         agentSlaTimeout: deps.agentSlaTimeout,
+        runProcessKey: run.process_key,
+        settleClaim: token,
       });
-      await deps.install(run, key);
+    } catch (err) {
+      // Nothing was created: un-claim so the next pass retries instead of waiting out the stale window.
+      await deps.release(run, token);
+      console.error(`[poller] issue-delivery settle ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    try {
+      await deps.install(run, token, key);
       started.push(run.feature_key);
     } catch (err) {
-      // Un-claim so the next pass retries instead of leaving the row parked on the claim forever.
-      await deps.release(run);
-      console.error(`[poller] issue-delivery settle ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
+      // The instance EXISTS: keep the claim (a release would let the next pass create a duplicate). The
+      // stale-claim recovery adopts it by its token.
+      console.error(`[poller] issue-delivery settle install ${run.feature_key} (${key}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return started;
 }
 
-/** Issue handles a readiness gate waits on, from its engine `readinessProbes` variable (raw JSON value as
- *  the variable search returns it). Unreadable/truncated → []. */
-export function gateTargetsFromProbesVar(row: { value: string; isTruncated?: boolean } | undefined): string[] {
+/** Issue handles a parked readiness escalation waits on, from its OWN scoped `probe` variable (the raw JSON
+ *  value the task's effective-variable search returns — the MI child's `probe`, or a standalone gate's).
+ *  Unreadable/truncated → []. A list value is tolerated (each element is a probe). */
+export function gateTargetsFromProbeVar(row: { value: string; isTruncated?: boolean } | undefined): string[] {
   if (!row || row.isTruncated) return [];
   let v: unknown;
   try {
@@ -238,52 +313,77 @@ export function gateTargetsFromProbesVar(row: { value: string; isTruncated?: boo
   } catch {
     return [];
   }
-  if (!Array.isArray(v)) return [];
-  return [...new Set(v.map(gateTargetHandle).filter((h): h is string => h !== null))];
+  const probes = Array.isArray(v) ? v : [v];
+  return [...new Set(probes.map(gateTargetHandle).filter((h): h is string => h !== null))];
 }
 
-/** Issue handles (`owner/repo#N`) named in a delivery-graph wait escalation's rendered prompt. */
-export function issueHandlesInText(text: string | null | undefined): string[] {
-  if (!text) return [];
-  return [...new Set(text.match(/\b[A-Za-z0-9][\w.-]*\/[\w.-]+#\d+\b/g) ?? [])];
+/** Issue handle of a delivery-graph wait escalation's structured `probeTarget` variable (raw JSON value). */
+export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?: boolean } | undefined): string[] {
+  if (!row || row.isTruncated) return [];
+  let v: unknown;
+  try {
+    v = JSON.parse(row.value);
+  } catch {
+    return [];
+  }
+  const h = issueHandleOfTarget(v);
+  return h ? [h] : [];
 }
 
-// ── `feature_issue_settles` store (db/migrations/212) ────────────────────────────────────────────
+// ── `feature_issue_settles` store (db/migrations/213) ────────────────────────────────────────────
 
-/** Merged run incarnations with no settle row yet (an indexed anti-join, so the pass stays cheap). */
-export function listUnsettledMergedRuns(data: DataLayer): Promise<MergedRunRow[]> {
-  return data
-    .open()
-    .query<MergedRunRow>(
-      `SELECT fr.feature_key, fr.repo, fr.issue_number, fr.pr_key, fr.process_key FROM feature_runs fr LEFT JOIN feature_issue_settles s ON s.feature_key = fr.feature_key AND s.run_process_key = fr.process_key WHERE fr.status = 'merged' AND fr.process_key IS NOT NULL AND s.feature_key IS NULL`,
-      [],
-    );
+/** Merged run incarnations with no settle row yet (an indexed anti-join, so the pass stays cheap), plus
+ *  incarnations whose claim went stale (an interrupted start), marked by `stale_claim`. */
+export async function listUnsettledMergedRuns(data: DataLayer, now = Date.now()): Promise<MergedRunRow[]> {
+  const db = data.open();
+  const fresh = await db.query<MergedRunRow>(
+    `SELECT fr.feature_key, fr.repo, fr.issue_number, fr.pr_key, fr.process_key FROM feature_runs fr LEFT JOIN feature_issue_settles s ON s.feature_key = fr.feature_key AND s.run_process_key = fr.process_key WHERE fr.status = 'merged' AND fr.process_key IS NOT NULL AND s.feature_key IS NULL`,
+    [],
+  );
+  const cutoff = new Date(now - ISSUE_SETTLE_STALE_MS).toISOString();
+  const stale = await db.query<MergedRunRow>(
+    `SELECT fr.feature_key, fr.repo, fr.issue_number, fr.pr_key, fr.process_key, s.settle_key AS stale_claim FROM feature_runs fr JOIN feature_issue_settles s ON s.feature_key = fr.feature_key AND s.run_process_key = fr.process_key WHERE fr.status = 'merged' AND (s.settle_key = ? OR s.settle_key LIKE ?) AND s.created_at < ?`,
+    [ISSUE_SETTLE_CLAIM, `${ISSUE_SETTLE_CLAIM}:%`, cutoff],
+  );
+  return [...fresh, ...stale];
 }
 
-/** Claim an incarnation's settle once (INSERT OR IGNORE on the primary key). */
-export async function claimIssueSettle(data: DataLayer, run: MergedRunRow, now = new Date().toISOString()): Promise<boolean> {
-  const res = await data
-    .open()
-    .exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, ?, ?, ?)`, [run.feature_key, run.process_key, ISSUE_SETTLE_CLAIM, now]);
+/** Claim an incarnation's settle once (INSERT OR IGNORE on the primary key), or — for a stale claim —
+ *  take it over with a CAS on its current claim key. */
+export async function claimIssueSettle(data: DataLayer, run: MergedRunRow, token: string, now = new Date().toISOString()): Promise<boolean> {
+  const claim = `${ISSUE_SETTLE_CLAIM}:${token}`;
+  const db = data.open();
+  if (run.stale_claim) {
+    const res = await db.exec(`UPDATE feature_issue_settles SET settle_key = ?, created_at = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [claim, now, run.feature_key, run.process_key, run.stale_claim]);
+    return res.changed > 0;
+  }
+  const res = await db.exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, ?, ?, ?)`, [run.feature_key, run.process_key, claim, now]);
   return res.changed > 0;
 }
 
-/** Install the started instance key over this pass's claim. */
-export async function installIssueSettle(data: DataLayer, run: MergedRunRow, key: string): Promise<void> {
+/** Install the started instance key over the claim holding `token`. */
+export async function installIssueSettle(data: DataLayer, run: MergedRunRow, token: string, key: string): Promise<void> {
   await data
     .open()
-    .exec(`UPDATE feature_issue_settles SET settle_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [key, run.feature_key, run.process_key, ISSUE_SETTLE_CLAIM]);
+    .exec(`UPDATE feature_issue_settles SET settle_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [key, run.feature_key, run.process_key, `${ISSUE_SETTLE_CLAIM}:${token}`]);
 }
 
-/** Drop this pass's claim after a failed start so the next pass retries. */
-export async function releaseIssueSettle(data: DataLayer, run: MergedRunRow): Promise<void> {
+/** Drop the claim holding `token` after a start that created nothing, so the next pass retries. */
+export async function releaseIssueSettle(data: DataLayer, run: MergedRunRow, token: string): Promise<void> {
   await data
     .open()
-    .exec(`DELETE FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [run.feature_key, run.process_key, ISSUE_SETTLE_CLAIM]);
+    .exec(`DELETE FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [run.feature_key, run.process_key, `${ISSUE_SETTLE_CLAIM}:${token}`]);
 }
 
 /** Settle instance key → feature key, for the Tasks-inbox subject link (claims and sentinels excluded). */
 export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, string>> {
   const rows = await data.table<{ feature_key: string; settle_key: string }>("feature_issue_settles", "settle_key").find({});
-  return new Map(rows.filter((r) => r.settle_key !== ISSUE_SETTLE_CLAIM && r.settle_key !== "pre-1511").map((r) => [r.settle_key, r.feature_key]));
+  return new Map(rows.filter((r) => !isSettleClaim(r.settle_key) && r.settle_key !== "pre-1511").map((r) => [r.settle_key, r.feature_key]));
+}
+
+/** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
+ *  re-dispatched successor run owns the remaining scope, so a delayed classifier verdict must not close it. */
+export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string): Promise<boolean> {
+  const [row] = await data.open().query<{ process_key: string | null; status: string }>(`SELECT process_key, status FROM feature_runs WHERE feature_key = ?`, [featureKey]);
+  return !!row && row.process_key === runProcessKey && row.status === "merged";
 }

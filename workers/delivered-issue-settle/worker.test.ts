@@ -17,7 +17,7 @@ const base = { repo: "o/r", issueNumber: 7, deliveredPrs: "https://github.com/o/
 test("settle: classifier judged complete → issue closed with a comment linking the PRs", async () => {
   const { rest, calls } = fakeRest();
   const questions: string[] = [];
-  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q) }, { ...base, issueDeliveryComplete: true, issueDeliveryReason: "done" });
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: true, issueDeliveryReason: "done" });
   assert.deepEqual(out, { issueSettled: true });
   assert.ok(calls.some((c) => c.startsWith("POST repos/o/r/issues/7/comments") && c.includes("pull/9")));
   assert.ok(calls.includes('PATCH repos/o/r/issues/7 {"state":"closed","state_reason":"completed"}'));
@@ -27,7 +27,7 @@ test("settle: classifier judged complete → issue closed with a comment linking
 test("settle: not judged complete → one escalation question on the run, issue untouched", async () => {
   const { rest, calls } = fakeRest();
   const questions: string[] = [];
-  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q) }, { ...base, issueDeliveryComplete: false });
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: false });
   assert.deepEqual(out, { issueSettled: false });
   assert.deepEqual(calls, []);
   assert.deepEqual(questions, ["Issue o/r#7 is still open after its run delivered PRs https://github.com/o/r/pull/9; close it or name the remaining scope."]);
@@ -35,7 +35,7 @@ test("settle: not judged complete → one escalation question on the run, issue 
 
 test("settle: operator names the remaining scope → noted on the issue, kept open", async () => {
   const { rest, calls } = fakeRest();
-  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async () => {} }, { ...base, issueDeliveryComplete: false, issueOpenResolution: "remaining", issueOpenNote: "the docs page" });
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => true }, { ...base, issueDeliveryComplete: false, issueOpenResolution: "remaining", issueOpenNote: "the docs page" });
   assert.deepEqual(out, { issueSettled: true });
   assert.ok(calls.some((c) => c.startsWith("POST") && c.includes("the docs page")));
   assert.ok(!calls.some((c) => c.startsWith("PATCH")));
@@ -43,7 +43,24 @@ test("settle: operator names the remaining scope → noted on the issue, kept op
 
 test("settle: operator says close → closed even though the classifier said incomplete", async () => {
   const { rest, calls } = fakeRest();
-  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async () => {} }, { ...base, issueDeliveryComplete: false, issueOpenResolution: "close" });
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => true }, { ...base, issueDeliveryComplete: false, issueOpenResolution: "close" });
   assert.deepEqual(out, { issueSettled: true });
+  assert.ok(calls.some((c) => c.startsWith("PATCH")));
+});
+
+test("settle: a superseded incarnation never auto-closes or escalates (the successor run owns the issue)", async () => {
+  for (const v of [{ issueDeliveryComplete: true }, { issueDeliveryComplete: false }]) {
+    const { rest, calls } = fakeRest();
+    const questions: string[] = [];
+    const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => false }, { ...base, ...v });
+    assert.deepEqual(out, { issueSettled: true });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(questions, []);
+  }
+});
+
+test("settle: an operator answer is honoured even after the incarnation was superseded", async () => {
+  const { rest, calls } = fakeRest();
+  await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => false }, { ...base, issueOpenResolution: "close" });
   assert.ok(calls.some((c) => c.startsWith("PATCH")));
 });

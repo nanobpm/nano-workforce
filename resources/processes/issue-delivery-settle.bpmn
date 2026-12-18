@@ -11,6 +11,8 @@
           <nano:extend name="issueNumber" type="integer" />
           <nano:extend name="prKey" type="string" />
           <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="runProcessKey" type="string" />
+          <nano:extend name="settleClaim" type="string" />
         </nano:shape>
         <nano:shape id="DeliveredIssueCheckIn" name="Delivered-issue check — input">
           <nano:extend name="featureKey" type="string" />
@@ -34,6 +36,7 @@
         </nano:shape>
         <nano:shape id="DeliveredIssueSettleIn" name="Delivered-issue settle — input">
           <nano:extend name="featureKey" type="string" />
+          <nano:extend name="runProcessKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="issueNumber" type="integer" />
           <nano:extend name="deliveredPrs" type="string" optional="true" />

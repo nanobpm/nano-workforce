@@ -8,6 +8,7 @@
 // Data access goes through the record-oriented gateway (`data.table<T>(name, pk)` — the RAD
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
+import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
 import { ABANDONED_STATUS, abandonTokenFromUrl, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
@@ -55,7 +56,7 @@ import {
 import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
-import { claimIssueSettle, gateTargetsFromProbesVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueHandlesInText, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, releaseIssueSettle, withReadinessTargetNotes } from "./deliveredIssue.ts";
+import { claimIssueSettle, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, releaseIssueSettle, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
@@ -9315,12 +9316,15 @@ async function reconcileEscalationInboxPass(
     }
     return withReadinessTargetNotes(base, notes);
   };
-  const readinessGateTargets = async (processInstanceKey: string): Promise<string[]> => {
+  // The parked task's OWN scoped variable (its effective-variable chain: the MI child's `probe`, or a
+  // standalone gate's root `probe`) — never the run's whole probe list, which would also name siblings
+  // that are already satisfied.
+  const taskScopedTargets = async (userTaskKey: string, name: string, parse: (row: { value: string; isTruncated?: boolean } | undefined) => string[]): Promise<string[]> => {
     try {
-      const [row] = await engine.searchVariables({ scopeKey: processInstanceKey, name: "readinessProbes" });
-      return gateTargetsFromProbesVar(row);
+      const rows = await engine.searchVariables({ userTaskKey, name });
+      return parse(rows.find((r) => r.name === name));
     } catch (err) {
-      console.error(`[poller] readiness gate targets (${processInstanceKey}): ${err}`);
+      console.error(`[poller] gate targets (${userTaskKey}/${name}): ${err}`);
       return [];
     }
   };
@@ -9427,7 +9431,7 @@ async function reconcileEscalationInboxPass(
         }
         // Issue #1511: say when a target issue has no live run (unsatisfiable until someone acts), and
         // link the target run's open "issue still open after delivery" escalation.
-        question = await withGateTargetNotes(question, await readinessGateTargets(processInstanceKey));
+        question = await withGateTargetNotes(question, await taskScopedTargets(userTaskKey, "probe", gateTargetsFromProbeVar));
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
@@ -9462,7 +9466,9 @@ async function reconcileEscalationInboxPass(
       }
       question = deliveryHumanContextQuestion(subj?.humanLabels, elementId, livePrompt);
       if (elementId.endsWith(DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX) && question) {
-        question = await withGateTargetNotes(question, issueHandlesInText(livePrompt ?? question));
+        // The structured `probeTarget` the compiler seeds on the escalation task — not the prompt prose,
+        // which carries only diagnostics (no target) for an ordinary issue wait.
+        question = await withGateTargetNotes(question, await taskScopedTargets(userTaskKey, "probeTarget", gateTargetsFromProbeTargetVar));
       }
       deliverySubjectUrl = deliveryHumanContextUrl(subj?.humanLabels, elementId);
     }
@@ -9656,6 +9662,9 @@ async function reconcileEscalationInboxPass(
     for (const status of PLAN_ACTIVE_STATUSES) for (const plan of await plans(data).find({ status })) await scanInstance(plan.process_key);
     for (const status of PR_ACTIVE_STATUSES) for (const pr of await prs(data).find({ status })) await scanInstance(pr.process_key);
     for (const review of await activeConformanceReviews(data)) await scanInstance(review.process_key);
+    // Issue #1511: a merged run's post-merge settle is its OWN top-level instance (the run row is already
+    // `merged`, so the active-run scan above never reaches it) — scan every recorded settle instance.
+    for (const settleKey of (await issueSettleSubjects(data)).keys()) await scanInstance(settleKey);
     // A delivery-graph `human` node parks on its RUNNING run's engine instance (an awaiting-approval run
     // has no instance yet — mirrors `pollDeliveryGraphPhase`). Scan it too so the inlined
     // `delivery-human-task__<node>` gate surfaces on this reduced-capability path exactly as it does on
@@ -10398,16 +10407,25 @@ async function pollOncePass(
   try {
     await pollDeliveredIssueSettle({
       listMerged: () => listUnsettledMergedRuns(data),
-      claim: (run) => claimIssueSettle(data, run),
+      claim: (run, token) => claimIssueSettle(data, run, token),
+      adopt: async (token) => {
+        // The instance an interrupted start created carries its claim token as `settleClaim`. A full page
+        // cannot prove absence: answer "unknown" so the claim is left alone rather than re-created.
+        const rows = await engine.searchVariables({ name: "settleClaim" });
+        const hit = rows.find((r) => r.name === "settleClaim" && r.value === JSON.stringify(token));
+        if (hit) return String(hit.processInstanceKey);
+        return rows.length >= 100 ? undefined : null;
+      },
       start: async (v) => {
         const { processInstanceKey } = await engine.createInstance({
           processDefinitionId: ISSUE_DELIVERY_SETTLE_PROCESS_ID,
-          variables: { featureKey: v.featureKey, repo: v.repo, issue: v.issue, issueNumber: v.issueNumber, prKey: v.prKey, agentSlaTimeout: v.agentSlaTimeout },
+          variables: { featureKey: v.featureKey, repo: v.repo, issue: v.issue, issueNumber: v.issueNumber, prKey: v.prKey, agentSlaTimeout: v.agentSlaTimeout, runProcessKey: v.runProcessKey, settleClaim: v.settleClaim },
         });
         return String(processInstanceKey);
       },
-      install: (run, key) => installIssueSettle(data, run, key),
-      release: (run) => releaseIssueSettle(data, run),
+      install: (run, token, key) => installIssueSettle(data, run, token, key),
+      release: (run, token) => releaseIssueSettle(data, run, token),
+      newToken: () => randomUUID(),
       agentSlaTimeout: AGENT_SLA_TIMEOUT,
     });
   } catch (err) {
