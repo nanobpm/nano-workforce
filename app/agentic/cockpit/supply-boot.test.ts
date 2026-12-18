@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { FakeDocument, FakeElement, FakeSocket } from "../../../test/agentic-cockpit-doubles.ts";
-import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "../transcript-events.ts";
+import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "@nanobpm/agentic/transcript";
 import { bootSupplyCockpit, type SupplyCockpitEnv } from "./supply-boot.ts";
 import type { SupplyReport } from "./supply-view.ts";
 import type { TranscriptDataReport } from "./transcript-render.ts";
