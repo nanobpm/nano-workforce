@@ -61,7 +61,14 @@ export interface EvictionRecord {
   excerpt: string;
   /** The merge-group ref of the failed enqueue — the dedupe key across retried classifications. */
   group?: string;
+  /** The merge-group ref, when the record's `group` is a removal-event identity (issue #1465 review):
+   *  lets a later ref-only observation of the same removal dedupe against it. */
+  ref?: string;
 }
+
+/** Placeholder check name for a confirmed removal whose failed jobs were unreadable. It counts toward
+ *  the retry cap but is never evidence of same-check skew. */
+export const EVIDENCE_FREE_CHECK = "merge group";
 
 interface AuditRow {
   id?: unknown;
@@ -82,6 +89,7 @@ export function parseEvictionRecord(detail: unknown): EvictionRecord | null {
     const decision = o.get("decision");
     const excerpt = o.get("excerpt");
     const group = o.get("group");
+    const ref = o.get("ref");
     if (typeof head !== "string" || !Array.isArray(checks)) return null;
     if (attribution !== "culprit" && attribution !== "innocent" && attribution !== "unattributed") return null;
     if (!isDecision(decision)) return null;
@@ -92,6 +100,7 @@ export function parseEvictionRecord(detail: unknown): EvictionRecord | null {
       decision,
       excerpt: typeof excerpt === "string" ? excerpt : "",
       ...(typeof group === "string" && group !== "" ? { group } : {}),
+      ...(typeof ref === "string" && ref !== "" ? { ref } : {}),
     };
   } catch {
     return null;
@@ -172,7 +181,7 @@ export function decideEviction(
   if (current.attribution === "innocent") return "innocent";
   // Skew compares against the last eviction charged to THIS PR (a batch-mate's failure is no evidence).
   const last = prior.find((p) => p.decision !== "innocent");
-  if (current.headGreen && last !== undefined && last.head === current.head && current.failures.some((f) => last.checks.includes(f.name))) return "skew";
+  if (current.headGreen && last !== undefined && last.head === current.head && current.failures.some((f) => f.name !== EVIDENCE_FREE_CHECK && last.checks.includes(f.name))) return "skew";
   return "transient";
 }
 
@@ -226,7 +235,7 @@ export function evictionAlreadyRecorded(rows: readonly AuditRow[], group: string
   for (const r of rows) {
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
-    if (rec?.group === group) return rec;
+    if (rec !== null && (rec.group === group || rec.ref === group)) return rec;
   }
   return null;
 }
@@ -403,20 +412,28 @@ async function recordMergeGroupEvictionLocked(
 ): Promise<EvictionOutcome | null> {
   const head = st.headRefOid;
   if (head === null || head === "") return null;
-  const read = await ports.fetchFailures(since);
-  // A CONFIRMED check-failure removal (`removalGroup`, keyed by the timeline event) is recorded and
-  // counted toward the retry cap even when no failed job is readable — otherwise an unreadable run
-  // would re-queue without limit (issue #1465 review).
-  const got =
-    read !== null && read.failures.length > 0
-      ? read
-      : removalGroup !== null && removalGroup !== ""
-        ? { failures: [{ name: "merge group", excerpt: "" }], group: removalGroup }
-        : null;
-  if (got === null) return null;
+  const confirmed = removalGroup !== null && removalGroup !== "" ? removalGroup : null;
+  // A CONFIRMED check-failure removal (`confirmed`, keyed by the timeline event) is recorded and
+  // counted toward the retry cap even when no failed job is readable — including when the diagnostic
+  // read REJECTS (API error / timeout) — otherwise an unreadable run would re-queue without limit
+  // (issue #1465 review). Its identity is the removal event regardless of evidence availability, so a
+  // later readable lookup of the same removal never counts it twice.
+  let read: { failures: MergeGroupFailure[]; group: string } | null;
+  try {
+    read = await ports.fetchFailures(since);
+  } catch (e) {
+    if (confirmed === null) throw e;
+    read = null;
+  }
+  const evidence = read !== null && read.failures.length > 0 ? read : null;
+  if (evidence === null && confirmed === null) return null;
+  const failures: readonly MergeGroupFailure[] = evidence?.failures ?? [{ name: EVIDENCE_FREE_CHECK, excerpt: "" }];
+  const group = confirmed ?? evidence?.group ?? "";
+  const ref = read !== null && read.group !== "" && read.group !== group ? read.group : undefined;
+  const got = { failures, group };
   const rows = await ports.readRows();
   // Idempotent per enqueue: a retried pass over the same queue drop re-reports, never re-counts.
-  const seen = evictionAlreadyRecorded(rows, got.group);
+  const seen = evictionAlreadyRecorded(rows, group) ?? (ref !== undefined ? evictionAlreadyRecorded(rows, ref) : null);
   if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: got.failures };
   const prFiles = (await ports.prFiles()) ?? [];
   const attribution = attributeFailure({
@@ -426,7 +443,7 @@ async function recordMergeGroupEvictionLocked(
   });
   const headGreen = st.failingCheckNames.length === 0;
   const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution, ownFailing: st.failingCheckNames }, cap);
-  const record = evictionRecord(head, got.failures, attribution, decision, got.group);
+  const record: EvictionRecord = { ...evictionRecord(head, got.failures, attribution, decision, got.group), ...(ref !== undefined ? { ref } : {}) };
   await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
   return { decision, record, fresh: true, failures: got.failures };
 }

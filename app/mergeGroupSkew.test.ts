@@ -1,4 +1,5 @@
 // Issue #1391: a deterministic merge-group failure (skew vs main) must route to a fix round instead
+import assert from "node:assert/strict";
 // of re-enqueueing forever; a transient one still re-enqueues; an innocent batch-mate re-enqueues
 // but still spends the retry budget (issue #1465).
 import { test } from "node:test";
@@ -260,4 +261,68 @@ test("recordMergeGroupEviction: a confirmed check-failure removal with no readab
   // Zero retry budget: the first unreadable check-failure removal already caps.
   rows.length = 0;
   assertEquals((await recordMergeGroupEviction(ports, st, null, 1, "removal:t3"))?.decision, "cap");
+});
+
+test("recordMergeGroupEviction: a confirmed removal whose diagnostic read REJECTS is still counted (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "rej",
+    readRows: async () => rows,
+    fetchFailures: async (): Promise<null> => {
+      throw new Error("Actions API timeout");
+    },
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 1, "removal:t1"))?.decision, "cap");
+  assertEquals(rows.length, 1);
+  // Without a confirmed removal the rejection still propagates (nothing to count).
+  await assert.rejects(recordMergeGroupEviction({ ...ports, lockKey: "rej2" }, st, null));
+});
+
+test("recordMergeGroupEviction: one removal keeps one identity whether or not its jobs are readable (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const ports = {
+    lockKey: "stable",
+    readRows: async () => rows,
+    fetchFailures: async () => (readable ? { failures: [mig], group: "gh-readonly-queue/main/pr-1-x" } : null),
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, true);
+  readable = true;
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, false);
+  assertEquals(rows.length, 1);
+  // Readable first, then a ref-only observation (no removal identity) of the same drop: deduped via `ref`.
+  const rows2: typeof rows = [];
+  const p2 = { ...ports, lockKey: "stable2", readRows: async () => rows2, insert: async (r: { outcome: string; method: string; detail: string }) => void rows2.push({ id: rows2.length + 1, outcome: r.outcome, detail: r.detail }) };
+  assertEquals((await recordMergeGroupEviction(p2, st, null, 10, "removal:t2"))?.fresh, true);
+  assertEquals((await recordMergeGroupEviction(p2, st, null, 10))?.fresh, false);
+  assertEquals(rows2.length, 1);
+});
+
+test("decideEviction: the evidence-free placeholder is never same-check skew evidence (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "placeholder",
+    readRows: async () => rows,
+    fetchFailures: async () => null,
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:a"))?.decision, "transient");
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:b"))?.decision, "transient");
 });
