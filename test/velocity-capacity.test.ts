@@ -432,3 +432,113 @@ test("latest-sample lookup is an indexed key walk with no full scan (issue #1327
     }
   }
 });
+
+// 49 consecutive hourly points: past the 48-point marker cutoff, so the SVG carries no per-point
+// tooltip and a small value change moves the table without changing the chart markup.
+function hourlySummary(n = 49) {
+  const base = seededSummary();
+  const p0 = base.series[0];
+  const t0 = Date.parse("2026-12-10T00:00:00.000Z");
+  const series = Array.from({ length: n }, (_, i) => ({ ...p0, t: new Date(t0 + i * 3_600_000).toISOString(), utilisationPct: 50 }));
+  return { ...base, series };
+}
+
+function openTable(host: ReturnType<typeof domHost>["host"], toggle: ReturnType<typeof domHost>["toggle"], id: string) {
+  const details = host.querySelector(`details[data-chart="${id}"]`);
+  details?.setAttribute("open", "");
+  Object.assign(details ?? {}, { open: true });
+  toggle(details);
+}
+
+test("mountCapacity: a table-only value change updates the row while the SVG stays unchanged (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const summary = hourlySummary();
+  let next = summary;
+  const { host, counter, toggle } = domHost();
+  const stop = mountCapacity(host, { fetch: async () => ({ ok: true, json: async () => next }), pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    openTable(host, toggle, "utilisation");
+    const svgBefore = host.querySelector('[data-svg="utilisation"]')?.innerHTML;
+    const rows = [...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')];
+    assertEquals(rows.length, 49);
+    next = { ...summary, series: summary.series.map((p: { utilisationPct: number }, i: number) => (i === 0 ? { ...p, utilisationPct: 50.01 } : p)) };
+    await pollOnce(1000);
+    assertEquals(host.querySelector('[data-svg="utilisation"]')?.innerHTML, svgBefore, "SVG unchanged");
+    const after = [...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')];
+    assertEquals(after[0].outerHTML, capacityChartRows(next, "utilisation")[0]);
+    assert(after[0] !== rows[0], "changed row replaced");
+    assert(after.slice(1).every((r, i) => r === rows[i + 1]), "other rows kept");
+    assertEquals(counter.writes, 1);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("mountCapacity: an unchanged poll and a resize-only redraw rebuild no table rows (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const observers: Array<() => void> = [];
+  const prevRO = globalThis.ResizeObserver;
+  // biome-ignore lint/suspicious/noExplicitAny: minimal test double
+  (globalThis as any).ResizeObserver = class {
+    cb: () => void;
+    constructor(cb: () => void) { this.cb = cb; observers.push(() => this.cb()); }
+    observe() {}
+    disconnect() {}
+  };
+  const summary = hourlySummary();
+  const { host, toggle } = domHost();
+  let w = 900;
+  Object.defineProperty(host, "clientWidth", { get: () => w });
+  // A fresh, equal body every poll: identity differs, displayed values do not.
+  const stop = mountCapacity(host, { fetch: async () => ({ ok: true, json: async () => structuredClone(summary) }), pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    openTable(host, toggle, "utilisation");
+    const tbody = host.querySelector('details[data-chart="utilisation"] tbody');
+    let inserts = 0;
+    const orig = tbody?.insertAdjacentHTML;
+    Object.assign(tbody ?? {}, { insertAdjacentHTML(...a: [InsertPosition, string]) { inserts++; return orig?.apply(this, a); } });
+    const rows = [...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')];
+    await pollOnce(1000);
+    w = 1400;
+    for (const o of observers) o();
+    assert(host.innerHTML.includes('viewBox="0 0 1400 220"'));
+    assertEquals(inserts, 0, "no row HTML inserted");
+    assert([...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')].every((r, i) => r === rows[i]));
+  } finally {
+    stop();
+    globalThis.ResizeObserver = prevRO;
+    mock.timers.reset();
+  }
+});
+
+test("mountCapacity: a transient refresh failure keeps the last view mounted, flags it stale, and clears on success (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const summary = seededSummary();
+  let fail = false;
+  const fakeFetch = async () => (fail ? { ok: false, status: 503, json: async () => ({}) } : { ok: true, json: async () => summary });
+  const { host, counter, toggle } = domHost();
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    openTable(host, toggle, "utilisation");
+    const table = host.querySelector('details[data-chart="utilisation"] table');
+    fail = true;
+    await pollOnce(1000);
+    await pollOnce(1000);
+    assertEquals(counter.writes, 1, "view not replaced");
+    assert(host.querySelector('details[data-chart="utilisation"] table') === table, "open table kept");
+    assertEquals(host.querySelectorAll('[data-part="stale"]').length, 1, "one stale notice");
+    assert(host.querySelector('[data-part="stale"]')?.textContent?.includes("HTTP 503"));
+    assertEquals(host.querySelector('[data-part="stale"]')?.getAttribute("role"), "status");
+    fail = false;
+    await pollOnce(1000);
+    assertEquals(host.querySelector('[data-part="stale"]'), null, "notice cleared");
+    assertEquals(counter.writes, 1);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});

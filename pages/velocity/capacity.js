@@ -78,7 +78,24 @@ export function renderChartTable(title, times, lines) {
 
 /** One `<tr>` per hour, keyed by its timestamp, so a poll can patch only the rows that changed. Pure. */
 export function chartTableRows(times, lines) {
-  return times.map((t, i) => `<tr data-t="${esc(t)}"><th scope="row">${esc(t)}</th>${lines.map((l) => `<td>${esc(l.values[i] ?? "—")}</td>`).join("")}</tr>`);
+  return times.map((t, i) => chartTableRow(t, lines, i));
+}
+
+/** One data-table row: the hour and each line's displayed value at index `i`. Pure. */
+function chartTableRow(t, lines, i) {
+  return `<tr data-t="${esc(t)}"><th scope="row">${esc(t)}</th>${lines.map((l) => `<td>${esc(cellText(l.values[i]))}</td>`).join("")}</tr>`;
+}
+
+/** A table cell's displayed text: the one projection rows are built from AND compared on. */
+function cellText(v) {
+  return String(v ?? "—");
+}
+
+/** Whether the row at `i` of `a` displays the same values as the row at `j` of `b`. Builds no HTML. */
+function sameRow(a, i, b, j) {
+  if (a.length !== b.length) return false;
+  for (let k = 0; k < a.length; k++) if (a[k].name !== b[k].name || cellText(a[k].values[i]) !== cellText(b[k].values[j])) return false;
+  return true;
 }
 
 /**
@@ -133,12 +150,14 @@ export function partsKey(parts) {
 }
 
 /**
- * Patch a mounted `<tbody>` from `before` rows to `after` rows, matched by hour timestamp (`data-t`):
- * expired hours are removed, new hours inserted in order, changed hours replaced, and unchanged
- * hours — even when a rolling window shifted their position — keep their DOM nodes.
+ * Patch a mounted `<tbody>` from the rows of (`prevTimes`, `prevLines`) to those of (`nextTimes`,
+ * `nextLines`), matched by hour timestamp (`data-t`): expired hours are removed, new hours inserted in
+ * order, changed hours replaced, and unchanged hours — even when a rolling window shifted their
+ * position — keep their DOM nodes. Rows are compared on their displayed VALUES, so row HTML is built
+ * only for an hour that is new or changed: an unchanged poll builds no row strings at all.
  */
-export function patchRows(tbody, prevTimes, before, nextTimes, after) {
-  const prevHtml = new Map(prevTimes.map((t, i) => [t, before[i]]));
+export function patchRows(tbody, prevTimes, prevLines, nextTimes, nextLines) {
+  const prevIdx = new Map(prevTimes.map((t, i) => [t, i]));
   const wanted = new Set(nextTimes);
   const live = new Map();
   for (const tr of [...(tbody.children ?? [])]) {
@@ -150,13 +169,15 @@ export function patchRows(tbody, prevTimes, before, nextTimes, after) {
   for (let i = 0; i < nextTimes.length; i++) {
     const t = nextTimes[i];
     let tr = live.get(t);
-    if (tr && prevHtml.get(t) !== after[i]) {
+    const j = prevIdx.get(t);
+    if (tr && (j === undefined || !prevLines || !sameRow(prevLines, j, nextLines, i))) {
       tr.remove();
       tr = null;
     }
     if (!tr) {
-      if (anchor) anchor.insertAdjacentHTML("afterend", after[i]);
-      else tbody.insertAdjacentHTML("afterbegin", after[i]);
+      const html = chartTableRow(t, nextLines, i);
+      if (anchor) anchor.insertAdjacentHTML("afterend", html);
+      else tbody.insertAdjacentHTML("afterbegin", html);
       tr = anchor ? anchor.nextElementSibling : tbody.firstElementChild;
     } else if ((anchor ? anchor.nextElementSibling : tbody.firstElementChild) !== tr) {
       if (anchor) anchor.after(tr);
@@ -305,12 +326,22 @@ export function mountCapacity(host, opts = {}) {
         const svgEl = host.querySelector(`[data-svg="${c.id}"]`);
         if (svgEl) svgEl.innerHTML = c.svg;
       }
+      // A resize-only redraw (same body) changes no table value: skip the table work entirely.
+      if (prev.body === next.body) continue;
       const tbody = host.querySelector(`details[data-chart="${c.id}"] tbody`);
       if (!tbody) continue;
       times ??= { prev: seriesTimes(prev.body), next: seriesTimes(next.body) };
-      const before = p?.id === c.id ? chartTableRows(times.prev, p.lines) : [];
-      patchRows(tbody, times.prev, before, times.next, chartTableRows(times.next, c.lines));
+      patchRows(tbody, times.prev, p?.id === c.id ? p.lines : null, times.next, c.lines);
     }
+    return true;
+  }
+  function markStale(msg) {
+    const root = host.querySelector?.(".velocity.capacity");
+    if (!root) return false;
+    const text = `Could not refresh capacity (${msg}); showing the last loaded data.`;
+    const el = root.querySelector(`[data-part="stale"]`);
+    if (el) el.innerHTML = text;
+    else root.insertAdjacentHTML("afterbegin", `<p class="err" data-part="stale" role="status">${text}</p>`);
     return true;
   }
   function draw() {
@@ -336,12 +367,16 @@ export function mountCapacity(host, opts = {}) {
       if (mine === seq) {
         body = json;
         width = chartWidthFor(host);
+        host.querySelector?.(`[data-part="stale"]`)?.remove?.();
         draw();
       }
     } catch (e) {
       if (mine === seq) {
-        body = null;
         const msg = esc(e?.message ?? e);
+        // A transient failure keeps the last successful view (and the focus/open tables in it)
+        // mounted, announcing that it is stale; the next successful refresh clears the notice.
+        if (body && shown && markStale(msg)) return;
+        body = null;
         render(`err:${msg}`, () => `<div class="velocity capacity"><p class="err">Could not load capacity: ${msg}</p></div>`);
       }
     }
