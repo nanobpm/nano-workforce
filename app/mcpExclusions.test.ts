@@ -57,6 +57,8 @@ const EXPECTED_EXCLUDED = [
   "waitRun",
   // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
   "ingestGithubAgentCalls",
+  // #1359: the release gate is a human release decision — operator-only, kept off MCP (tool budget).
+  "startReleaseGate",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

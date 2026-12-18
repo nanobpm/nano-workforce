@@ -62,6 +62,18 @@
       { "label": "Cockpit", "page": "cockpit" },
       { "label": "Board", "page": "board" },
       { "label": "Velocity", "page": "velocity" },
+      {
+        "label": "Deferred",
+        "page": "deferred",
+        "badge": {
+          "source": "app",
+          "table": "deferred_followups",
+          "filter": [{ "field": "state", "eq": "open" }],
+          "tone": "warn",
+          "refreshMs": 30000,
+          "hideWhenZero": true
+        }
+      },
       { "label": "Friction", "page": "friction" },
       { "label": "Triage", "page": "triage" }
     ],

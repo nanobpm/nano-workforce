@@ -202,6 +202,13 @@ export const ENV_CONTRACTS = {
       "How often the escalation-steward timer fires (FEEL/ISO-8601 duration or `R/PT…` cycle), pacing the steward tick (issue #889).",
     default: "R/PT30M",
   },
+  NANO_RELEASE_GATE_MODES: {
+    category: "env",
+    name: "NANO_RELEASE_GATE_MODES",
+    owner: "app/deferredFollowUp.ts",
+    semantics:
+      "Per-repo release-gate mode for open `deferred-from-review` follow-ups (issue #1359): a comma-separated `owner/repo=mode` list, mode `approval` (block the release on a release-approval human task listing them) or `notes` (list them under 'Known limitations' in the release notes). Unlisted repos default to `approval`. Read by `releaseGateMode` when the release-gate process starts.",
+  },
   NANO_FRICTION_REPO: {
     category: "env",
     name: "NANO_FRICTION_REPO",

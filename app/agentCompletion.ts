@@ -29,6 +29,7 @@ import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
+import { RELEASE_APPROVAL_ELEMENT } from "./releaseGate.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
 import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
@@ -154,6 +155,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   // Human-only (issue #896): approving low-confidence label proposals is exactly the call the
   // confidence gate held back from the agent, so it stays OUT of ESCALATION_TASK_ELEMENTS.
   ISSUE_LABELLING_REVIEW_ELEMENT,
+  // Human-only (issue #1359): approving a release past open deferred follow-ups is an operator call.
+  RELEASE_APPROVAL_ELEMENT,
 ]);
 
 /** Each escalation `elementId` → the `.form` whose contract governs its completion variables (the
@@ -175,6 +178,7 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [FRICTION_SUMMARY_ELEMENT]: FRICTION_SUMMARY_FORM,
   [TRIAGE_REVIEW_ELEMENT]: TRIAGE_REVIEW_FORM,
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "issue-labelling-review",
+  [RELEASE_APPROVAL_ELEMENT]: "release-approval",
   // NOTE: the delivery-graph `human` node (`DELIVERY_HUMAN_ELEMENT`, ADR 0005 S3) is intentionally
   // ABSENT here. Unlike the fixed-form escalations above, ONE `delivery-human-task` element is DESIGNED
   // to render DIFFERENT forms per node (explicit → category → generic → agent-router, `app/deliveryHuman.ts`

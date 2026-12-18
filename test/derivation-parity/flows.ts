@@ -313,4 +313,8 @@ export const PORTS: readonly PortEntry[] = [
       "option, an agent-marker option on task() and an explicit-join builder upstream in " +
       "@nanobpm/workflow (nano-ide).",
   },
+  {
+    model: "release-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
+  },
 ];

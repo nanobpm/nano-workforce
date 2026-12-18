@@ -1,0 +1,29 @@
+{
+  "id": "release-approval",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "label": "Release approval",
+      "text": "Open deferred-from-review follow-ups whose source PR merged since the last release are listed in the Decision context above (also on the [Deferred page](./deferred)). Triage each one as fixed, waived (with a reason) or carried forward, then approve or block the release."
+    },
+    {
+      "type": "textarea",
+      "key": "releaseTriage",
+      "label": "Triage (one line per follow-up)",
+      "description": "e.g. `#123 fixed by #130`, `#124 waived: cosmetic only`, `#125 carried forward`.",
+      "validate": { "required": true }
+    },
+    {
+      "type": "select",
+      "key": "releaseDecision",
+      "label": "Decision",
+      "values": [
+        { "label": "Approve the release", "value": "approve" },
+        { "label": "Block the release", "value": "block" }
+      ],
+      "validate": { "required": true }
+    }
+  ]
+}
