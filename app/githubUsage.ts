@@ -94,8 +94,9 @@ const REST_GROUPS: ReadonlySet<string> = new Set([
 const REST_COMMANDS: ReadonlySet<string> = new Set(["pr diff"]);
 
 /** Individual `<group> <verb>` classes that run on GraphQL although their group is otherwise REST-backed:
- * `release list` (`RepositoryReleaseList`) and `gist list` (`GistList`) query GraphQL in gh. */
-const GRAPHQL_COMMANDS: ReadonlySet<string> = new Set(["release list", "gist list"]);
+ * `release list` (`RepositoryReleaseList`), `gist list` (`GistList`) and `ruleset list` (its ruleset
+ * listing query) query GraphQL in gh. Every `list` verb of a REST_GROUPS group was audited against gh. */
+const GRAPHQL_COMMANDS: ReadonlySet<string> = new Set(["release list", "gist list", "ruleset list"]);
 
 /** The quota pool a `gh` command class spends — the ONE per-command-class pool table (issue #1429).
  * `api rest` and the REST-backed porcelain above → core; everything else gh does (pr/issue/repo verbs,
