@@ -86,22 +86,29 @@ const UNMERGED_PREREQUISITE =
  *  - The structured channel wins: `status: "waiting"` with a parseable `blockedOnPr`.
  *  - Otherwise an `escalated` (or `waiting` without a key) result whose question/summary names EXACTLY
  *    ONE PR and says it is unmerged. Ambiguous text (several PRs, no unmerged wording) returns null, so
- *    a genuine design question still reaches a human. */
+ *    a genuine design question still reaches a human.
+ *  - A candidate equal to the attempt's own reported `pr` is never a prerequisite (returns null). */
 export function detectPrerequisite(input: {
   status?: unknown;
   blockedOnPr?: unknown;
   question?: unknown;
   summary?: unknown;
   repo?: unknown;
+  /** The attempt's OWN reported PR (e.g. a preserved draft) — never its own prerequisite. */
+  pr?: unknown;
 }): string | null {
   const status = str(input.status)?.toLowerCase() ?? null;
+  const ownPr = parsePr(str(input.pr) ?? "")?.prKey ?? null;
+  const notSelf = (key: string | null): string | null => (key !== null && key === ownPr ? null : key);
   const explicit = parsePr(str(input.blockedOnPr) ?? "");
-  if (explicit && (status === WAITING_STATUS || status === "escalated")) return explicit.prKey;
+  if (explicit && (status === WAITING_STATUS || status === "escalated")) return notSelf(explicit.prKey);
   if (status !== WAITING_STATUS && status !== "escalated") return null;
   const text = [str(input.question), str(input.summary)].filter((s): s is string => s !== null).join("\n");
   if (!text || !UNMERGED_PREREQUISITE.test(text)) return null;
   const refs = prRefsIn(text, str(input.repo));
-  return refs.length === 1 ? refs[0] : null;
+  // A self-prerequisite (the attempt's own draft PR) is rejected BEFORE parking, so its question
+  // still reaches a human instead of the run waiting on its own unfinished PR.
+  return refs.length === 1 ? notSelf(refs[0]) : null;
 }
 
 const table = (data: DataLayer) => data.source().db;

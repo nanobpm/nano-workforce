@@ -15,7 +15,7 @@ const model = (name: string) => ({ name: `${name}.bpmn`, content: readFileSync(`
 const vars = (job: unknown): Record<string, unknown> => (job as { variables: Record<string, unknown> }).variables;
 const settle = () => new Promise((r) => setTimeout(r, 300));
 
-async function boot(parentStates: string[]) {
+async function boot(parentStates: string[], extra: Record<string, unknown> = {}) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
@@ -47,7 +47,7 @@ async function boot(parentStates: string[]) {
   await engine.createInstance({
     processDefinitionId: "implement-cell",
     awaitCompletion: false,
-    variables: { task: { id: "t1", prompt: "Build it." }, subjectKey: "o/r#100", agentSlaTimeout: "PT1H", escalationSlaTimeout: "PT1H", status: null, answer: null, question: null },
+    variables: { task: { id: "t1", prompt: "Build it." }, subjectKey: "o/r#100", agentSlaTimeout: "PT1H", escalationSlaTimeout: "PT1H", status: null, answer: null, question: null, ...extra },
   });
   await settle();
   return { engine, agentRuns, probes, lastAttempts };
@@ -102,6 +102,18 @@ test("the parent closing unmerged escalates exactly once", async () => {
   assertEquals(open.length, 1, "one escalation for the closed parent");
   assertEquals(probes, ["closed"]);
   assertEquals(agentRuns.length, 1);
+});
+
+test("review #1392: an epic slice (noPark) never parks under the plan's repo lock — it escalates as before", async () => {
+  const { engine, agentRuns, probes } = await boot(["open"], { noPark: true });
+  assertEquals(probes, [], "no prerequisite-wait park for an epic slice");
+  assertEquals(agentRuns.length, 1);
+  assertEquals((await escalations(engine)).length, 1, "the prerequisite question reaches a human");
+});
+
+test("plan-fanout's implement-cell call opts epic slices out of parking", () => {
+  const xml = readFileSync("resources/processes/plan-fanout.bpmn", "utf8");
+  assert(xml.includes('<zeebe:input source="=true" target="noPark" />'), "plan-fanout must pass noPark=true");
 });
 
 test("an ordinary escalation without a prerequisite PR still reaches a human", async () => {

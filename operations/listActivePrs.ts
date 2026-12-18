@@ -8,7 +8,7 @@
 // callers must present it via the x-hook-secret header. Unset → open (unchanged default).
 
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
-import { readParkedPrerequisites } from "../app/featurePrerequisite.ts";
+import { type ParkedFeature, readParkedPrerequisites } from "../app/featurePrerequisite.ts";
 import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } from "../app/listFilters.ts";
 import { activeDeliveries, activePrs } from "../app/service.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
@@ -68,7 +68,7 @@ export function activePrsBody<P extends Filterable, D extends Filterable, V>(
   deliveries: readonly D[],
   version: V,
   filter?: StatusFilter,
-  parked: readonly ParkedRow[] = [],
+  parked: readonly ParkedFeature[] = [],
 ) {
   const prRows = prs.map(withProcessInstanceKey);
   const deliveryRows = deliveries.map(withProcessInstanceKey);
@@ -81,19 +81,10 @@ export function activePrsBody<P extends Filterable, D extends Filterable, V>(
   return { ...listEnvelope(filter ? applyStatusFilter(items, filter) : items), version };
 }
 
-/** A parked follow-up as read from the prerequisite store. */
-export interface ParkedRow {
-  subjectKey: string;
-  waitsOnPr: string;
-  processInstanceKey: string | null;
-  runKey: string | null;
-  since: string;
-}
-
 /** A parked follow-up as a `kind: parked` /status item. `repo` is the SUBJECT's repository (its
  *  prerequisite PR may live in another repo); null when underivable, so a repo filter excludes it
  *  (fail closed). `status` is always `parked` and `updatedAt` is when it parked. */
-export function parkedItem(p: ParkedRow) {
+export function parkedItem(p: ParkedFeature) {
   return {
     kind: "parked" as const,
     ...p,

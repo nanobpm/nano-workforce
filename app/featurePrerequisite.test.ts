@@ -49,3 +49,16 @@ test("the closed-parent question names the closed PR", () => {
   const q = prerequisiteQuestion("closed", "o/r#7", "o/r#100");
   assertEquals(q.includes("https://github.com/o/r/pull/7") && q.includes("CLOSED"), true);
 });
+
+test("review #1392: the attempt's own draft PR is never its prerequisite", () => {
+  const own = {
+    status: "escalated",
+    pr: "o/r#7",
+    question: "Which API should I implement?",
+    summary: "Work preserved in the unmerged draft PR o/r#7",
+  };
+  assertEquals(detectPrerequisite(own), null);
+  assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "o/r#7", pr: "https://github.com/o/r/pull/7" }), null);
+  // A different parent is still detected alongside the attempt's own PR.
+  assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "o/r#3", pr: "o/r#7" }), "o/r#3");
+});

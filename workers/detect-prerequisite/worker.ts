@@ -16,6 +16,7 @@ interface In {
   question?: unknown;
   summary?: unknown;
   repo?: unknown;
+  pr?: unknown;
   subjectKey?: unknown;
 }
 

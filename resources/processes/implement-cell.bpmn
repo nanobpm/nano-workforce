@@ -27,6 +27,7 @@
           <nano:extend name="resolvedDepsBrief" type="string" optional="true" />
           <nano:extend name="answer" type="string" optional="true" />
           <nano:extend name="parkInCaller" type="boolean" optional="true" />
+          <nano:extend name="noPark" type="boolean" optional="true" />
           <nano:extend name="prerequisiteQuestion" type="string" optional="true" />
           <nano:extend name="retryNudge" type="string" optional="true" />
         </nano:shape>
@@ -365,10 +366,10 @@
     <bpmn:sequenceFlow id="ic_toPrereqGw" sourceRef="detect-prerequisite" targetRef="ic_prereq_gw" />
     <bpmn:sequenceFlow id="ic_noPrereq" name="reconcile" sourceRef="ic_prereq_gw" targetRef="reconcile-implement" />
     <bpmn:sequenceFlow id="ic_park" name="blocked on unmerged PR" sourceRef="ic_prereq_gw" targetRef="prerequisite-wait">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null and (is defined(parkInCaller) = false or parkInCaller != true)</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null and (is defined(parkInCaller) = false or parkInCaller != true) and (is defined(noPark) = false or noPark != true)</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="ic_parkInCaller" name="blocked on unmerged PR: the caller parks (it holds a lock)" sourceRef="ic_prereq_gw" targetRef="ic_parked_end">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null and is defined(parkInCaller) and parkInCaller = true</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null and is defined(parkInCaller) and parkInCaller = true and (is defined(noPark) = false or noPark != true)</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="ic_toPrereqOutGw" sourceRef="prerequisite-wait" targetRef="ic_prereq_out_gw" />
     <bpmn:sequenceFlow id="ic_prereqMerged" name="parent merged: resume" sourceRef="ic_prereq_out_gw" targetRef="record-implementing">
