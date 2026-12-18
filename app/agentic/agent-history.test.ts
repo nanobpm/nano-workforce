@@ -242,3 +242,35 @@ test("issue #1491: cachedAgentHistoryReader shares reads and caps concurrent eng
   assert.equal(reads, 5, "identical keys share one read");
   assert.ok(peak <= 2, `peak concurrency ${peak}`);
 });
+
+test("#1499 review: a pending read is shared past the TTL until it settles; the TTL starts on success", async () => {
+  let reads = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const slow: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => {
+      reads += 1;
+      await gate;
+      return { items: [], page: {} };
+    },
+    searchAgentInstanceHistory: async () => [],
+    getAgentInstance: async () => null,
+  };
+  let now = 0;
+  const list = cachedAgentInstanceLister(1000, () => now);
+  const first = list(slow);
+  now = 5000;
+  const second = list(slow);
+  assert.equal(reads, 1, "an unresolved read is never duplicated, however slow");
+  release();
+  await Promise.all([first, second]);
+  await new Promise((r) => setImmediate(r));
+  now = 5999;
+  await list(slow);
+  assert.equal(reads, 1, "the TTL runs from settlement");
+  now = 6000;
+  await list(slow);
+  assert.equal(reads, 2);
+});

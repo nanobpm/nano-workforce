@@ -196,7 +196,10 @@ export const AGENT_INSTANCE_LIST_TTL_MS = 15_000;
 /** A per-reader, single-flight, TTL-bounded read cache: concurrent and repeated reads of the same
  *  `key` on the same reader within `ttlMs` share ONE engine read. A failed read is not cached. */
 function sharedReads<T>(ttlMs: number, clock: () => number): (reader: AgentHistoryReader, key: string, read: () => Promise<T>) => Promise<T> {
-  const caches = new WeakMap<AgentHistoryReader, Map<string, { at: number; value: Promise<T> }>>();
+  // `at === null` marks a PENDING read: it is shared until it settles, however long it takes (a slow
+  // engine or a queued concurrency slot must never spawn a duplicate read). The TTL starts on success;
+  // a failure is evicted (#1499 review).
+  const caches = new WeakMap<AgentHistoryReader, Map<string, { at: number | null; value: Promise<T> }>>();
   return (reader, key, read) => {
     let cache = caches.get(reader);
     if (cache === undefined) {
@@ -205,14 +208,20 @@ function sharedReads<T>(ttlMs: number, clock: () => number): (reader: AgentHisto
     }
     const now = clock();
     const hit = cache.get(key);
-    if (hit && now - hit.at < ttlMs) return hit.value;
-    for (const [k, v] of cache) if (now - v.at >= ttlMs) cache.delete(k);
+    if (hit && (hit.at === null || now - hit.at < ttlMs)) return hit.value;
+    for (const [k, v] of cache) if (v.at !== null && now - v.at >= ttlMs) cache.delete(k);
     const value = read();
-    cache.set(key, { at: now, value });
+    const entry: { at: number | null; value: Promise<T> } = { at: null, value };
+    cache.set(key, entry);
     const own = cache;
-    value.catch(() => {
-      if (own.get(key)?.value === value) own.delete(key);
-    });
+    value.then(
+      () => {
+        if (own.get(key) === entry) entry.at = clock();
+      },
+      () => {
+        if (own.get(key) === entry) own.delete(key);
+      },
+    );
     return value;
   };
 }

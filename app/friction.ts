@@ -1049,6 +1049,9 @@ export const AGENT_INSTANCE_PAGE_SIZE = 100;
 export const AGENT_INSTANCE_MAX_PAGES = 20;
 /** Hard ceiling on agent-instance summary bytes one collect may read (issue #1491). */
 export const AGENT_INSTANCE_BYTE_CAP = 32 * 1024 * 1024;
+/** Page ceiling for the late-visible overlap listing behind the watermark (budgeted apart from the
+ *  new region so already-swept overlap rows can never starve forward progress — #1499 review). */
+export const AGENT_INSTANCE_OVERLAP_MAX_PAGES = 5;
 
 /** The result of {@link listWindowAgentInstances}. */
 export interface WindowAgentInstances {
@@ -1135,11 +1138,18 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const signals: FrictionSignal[] = [];
   const runs: RunSummary[] = [];
   const budget = historyBudget(deps.historyByteCap);
-  const listed = await listWindowAgentInstances(engine, { readStart, windowEnd });
+  // Two separately-budgeted listings (#1499 review): the NEW region (watermark, windowEnd] and the
+  // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
+  // region's page budget, so a window over the ceiling always makes forward progress next sweep.
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd });
+  const overlap =
+    readStart === windowStart
+      ? null
+      : await listWindowAgentInstances(engine, { readStart, windowEnd: windowStart }, { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES });
   deps.log?.info?.("friction collect: agent instances read", {
-    pages: listed.pages,
-    bytes: listed.bytes,
-    runs: listed.runs.length,
+    pages: listed.pages + (overlap?.pages ?? 0),
+    bytes: listed.bytes + (overlap?.bytes ?? 0),
+    runs: listed.runs.length + (overlap?.runs.length ?? 0),
     truncated: listed.truncated,
   });
   if (listed.truncated) {
@@ -1149,7 +1159,13 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
       lastInstant: listed.lastInstant,
     });
   }
-  const allRuns = listed.runs;
+  if (overlap?.truncated) {
+    deps.log?.warn("friction collect: overlap listing ceiling reached — some late-visible runs may be missed", {
+      pages: overlap.pages,
+      lastInstant: overlap.lastInstant,
+    });
+  }
+  const allRuns = [...new Map([...(overlap?.runs ?? []), ...listed.runs].map((r) => [r.agentInstanceKey, r])).values()];
   // Read every run in (readStart, windowEnd] that the per-run ledger (`friction_swept_runs`) does not
   // already hold, OLDEST-FIRST. Already-swept runs cost no budget (no overlap starvation), and a
   // late-visible overlap run or a timestamp tie left unread by the byte cap stays a candidate: it is
@@ -1190,9 +1206,15 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
     fullyRead.push({ key: run.agentInstanceKey, instant });
   }
   if (listed.truncated) {
-    // The listing ceiling left runs after the last listed instant unread: never advance past it.
-    // (Runs AT that instant were listed; the ledger keeps them from being re-counted.)
-    const ceiling = listed.lastInstant === null ? windowStart : new Date(Date.parse(listed.lastInstant) + 1).toISOString();
+    // The listing ceiling left runs after (and possibly AT — a page can split a timestamp tie) the
+    // last listed instant unread: clamp strictly before it so the tie is re-listed next sweep (the
+    // ledger skips the already-swept ones). Degenerate: a single instant filling the whole ceiling
+    // can only progress by passing it.
+    let ceiling = listed.lastInstant === null ? windowStart : listed.lastInstant;
+    if (listed.lastInstant !== null && Date.parse(listed.lastInstant) - 1 <= Date.parse(windowStart)) {
+      deps.log?.warn("friction collect: one instant fills the listing ceiling — advancing past it", { lastInstant: listed.lastInstant });
+      ceiling = new Date(Date.parse(listed.lastInstant) + 1).toISOString();
+    }
     if (firstUnread === null || Date.parse(ceiling) < Date.parse(firstUnread)) firstUnread = ceiling;
   }
   if (firstUnread !== null) {
