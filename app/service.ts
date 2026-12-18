@@ -4780,7 +4780,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         if (owner === "") return false;
         return (await messageSubscriptionOpen(rest.base, rest.headers, owner, "deps-cleared", prKey)) === true;
       };
-      if (!(await depsWaitOpen())) continue;
+      // A failed owner/subscription check (null or stale `process_key`, e.g. a row rebuilt by
+      // `ensurePr`) is NOT a decision: leave the row to the engine-derived reconcile below, which
+      // keys on the live subscription instead of the read model (PR #1492 review).
+      if (!(await depsWaitOpen())) {
+        depsVisited.delete(prKey);
+        continue;
+      }
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       // Readiness-first leaders + head-of-line cap (issue #1279): re-evaluate this PR's automatic
       // overlap edges now that it is ready, before the dependency check below reads them.
@@ -4792,7 +4798,10 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // strand the row at `merging`. The timeout's restoration holds this same lock, so it and this
       // publish are serialised — whichever runs second sees the other's effect.
       const cleared = await withDependencyLock(prKey, async () => {
-        if (!(await depsWaitOpen())) return false;
+        if (!(await depsWaitOpen())) {
+          depsVisited.delete(prKey);
+          return false;
+        }
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",

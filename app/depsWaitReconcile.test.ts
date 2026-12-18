@@ -74,6 +74,7 @@ function stub(states: Map<number, Live>, failing: Set<number>, abandonVar: "ok" 
     if (String(url).endsWith("/message-subscriptions/search")) {
       const filter = JSON.parse(String(init?.body)).filter ?? {};
       if (filter.correlationKey !== undefined && filter.correlationKey !== "o/r#100") return json({ items: [] });
+      if (filter.processInstanceKey !== undefined && String(filter.processInstanceKey) !== "PI-1") return json({ items: [] });
       return json({
         items: [
           { processInstanceKey: "PI-1", messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" },
@@ -206,3 +207,17 @@ test("a missing row for an instance without abandonUrl is restored with a fresh 
   const tok = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100")?.abandon_token;
   assertEquals(typeof tok === "string" && tok.length > 0, true);
 });
+
+for (const processKey of [null, "PI-stale"]) {
+  test(`a waiting_deps row with process_key ${processKey} is left eligible for the engine reconcile`, async () => {
+    const { data, stores } = memData();
+    const { engine, messages } = recordingEngine();
+    // e.g. a row rebuilt by `ensurePr` (no process_key) or pointing at a retired instance.
+    stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: processKey }];
+    await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+    assertEquals(
+      messages.filter((m) => m.name === "deps-cleared").map((m) => m.correlationKey),
+      ["o/r#100"],
+    );
+  });
+}
