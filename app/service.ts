@@ -282,6 +282,7 @@ const AGENT_JOB_TYPES_BY_STATUS: Readonly<Record<string, readonly string[]>> = {
  * coercion + ceiling live in the pure `./rounds.ts` module (re-exported for callers). */
 export { clampCiFixBudget, clampRounds, MAX_CI_FIX_CEILING, MAX_ROUNDS_CEILING } from "./rounds.ts";
 
+import { healPrTitle } from "./prTitleHeal.ts";
 import { clampCiFixBudget, clampRounds } from "./rounds.ts";
 export const MAX_ROUNDS = clampRounds(process.env.NANO_PR_MAX_ROUNDS, 20);
 
@@ -1775,7 +1776,7 @@ async function submitPrCritical(
   try {
     const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
     if (meta) {
-      title = meta.title;
+      title = await healPrTitle(parsed.repo, parsed.number, meta.title, token, undefined, SUBMIT_META_TIMEOUT_MS);
       headRef = meta.headRef;
       baseRef = meta.baseRef;
       for (const k of parseDependsOn(meta.body)) depKeys.add(k);

@@ -26,6 +26,7 @@ export { isConfirmedMerged };
 import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
+import { normalizePrTitle } from "./prTitle.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -2597,6 +2598,34 @@ export async function updatePrBody(
   throw await githubHttpErrorFrom(r);
 }
 
+/** Replace a PR's title (issue #363: the conventional-title heal). `null` when no transport is usable. */
+export async function updatePrTitle(
+  repo: string,
+  number: number | string,
+  title: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  const path = `repos/${repo}/pulls/${number}`;
+  if (await useGh()) {
+    await runGh(["api", path, "-X", "PATCH", "-f", `title=${title}`], { site: "github.update-pr-title", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    return "updated";
+  }
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.update-pr-title",
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ title }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+  });
+  if (r.ok) return "updated";
+  throw await githubHttpErrorFrom(r);
+}
+
 /** The PR head ref/sha for D3's trial-merge gate. `null` when no transport is usable. `headRepo` is
  * the head branch's OWNING repository as `owner/repo` — the FORK for a cross-repo PR, else the base
  * repo — so a caller that resolves the head ref (e.g. the no-progress head reader, #786) queries the
@@ -3894,6 +3923,8 @@ export async function createPullRequest(
   opts?: { draft?: boolean },
 ): Promise<CreatedPr | null> {
   const draft = opts?.draft === true;
+  // Enforce the Conventional-Commits title at birth (issue #363) — the ONE grammar in prTitle.ts.
+  title = normalizePrTitle(title);
   if (await useGh()) {
     const args = [
       "pr",
