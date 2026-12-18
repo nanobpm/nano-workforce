@@ -463,3 +463,32 @@ test("lock sweep: PR settledness is read from the canonical tracking view (proje
   assertEquals(lockState(raw, "o/r#2"), "released");
   assertEquals(lockState(raw, "o/r#3"), "held");
 });
+
+test("lock sweep: a PR resubmitted between the sweep's settled read and its release keeps its lock and parent cover (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  pr(raw, "o/r#1", "merged");
+  lockRow(raw, "o/r#1", "p1");
+  feature(raw, "o/r#10", "running", "pf", "o/r#11");
+  pr(raw, "o/r#11", "merged");
+  lockRow(raw, "o/r#10", "pf");
+  // Resubmit lands right after the sweep reads settledness from the tracking view (before the mutex).
+  let armed = false;
+  const db = data.open();
+  const wrapped = {
+    ...db,
+    exec: db.exec.bind(db),
+    query: async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+      if (armed) {
+        armed = false;
+        raw.exec(`UPDATE pull_requests SET status = 'waiting_review'`);
+      }
+      const out = await db.query<T>(sql, params);
+      if (sql.includes("pull_requests__tracking") && sql.includes(" IN (")) armed = true;
+      return out;
+    },
+  };
+  const racy = { ...data, open: () => wrapped };
+  assertEquals(await sweepStrandedGraphLocks(racy, engine), 0);
+  assertEquals(lockState(raw, "o/r#1"), "held");
+  assertEquals(lockState(raw, "o/r#10"), "held");
+});

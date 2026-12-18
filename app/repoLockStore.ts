@@ -433,7 +433,7 @@ export async function acquireRepoLock(
 export async function releaseRepoLock(
   data: DataLayer,
   engine: LockEngine | null,
-  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean },
+  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean },
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
@@ -446,6 +446,9 @@ export async function releaseRepoLock(
       const owner = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.runKey]))[0];
       if (owner && owner.process_key != null && String(owner.process_key) !== input.processKey) return { released: false, granted: [] };
     }
+    // Settled fence, UNDER the mutex (issue #1364 review): a sweep that read the PR as settled before the
+    // mutex must not free a lock (own row or retained parent cover) a resubmitted, now-live successor holds.
+    if (input.onlyIfPrSettled && (await isPrRunLive(data, input.runKey))) return { released: false, granted: [] };
     if (input.retainWhileChildPrLive) {
       const child = await childPrOf(data, input.runKey);
       if (child && child !== input.runKey && prInRepo(child, input.repo) && (await isPrRunLive(data, child))) return { released: false, granted: [], retained: true };
@@ -948,7 +951,7 @@ async function sweepTerminalPrRunLocks(
   for (const { repo, prKey } of pairs.values()) {
     if (!settled.has(prKey)) continue;
     // releaseRepoLock frees the PR's own row and (the PR now reading settled) any parent hold retained for it.
-    if ((await releaseRepoLock(data, engine, { repo, runKey: prKey })).released) released++;
+    if ((await releaseRepoLock(data, engine, { repo, runKey: prKey, onlyIfPrSettled: true })).released) released++;
   }
   return released;
 }
