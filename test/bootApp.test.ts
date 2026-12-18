@@ -132,6 +132,29 @@ test("a pre-migrated boot applies no migrations and leaves the engine draining",
   }
 });
 
+test("a seed hook registering on an already-booted app never defers that app's drains", async () => {
+  const a = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(scratch(), "a.db")}` } });
+  try {
+    let deferredDuringSeed: boolean | undefined;
+    const b = await bootPreMigrated(APP_ROOT, {
+      env: { NANO_APP_DB_URL: `file:${join(scratch(), "b.db")}` },
+      seed: () => {
+        a.engine.registerWorker("test.cross-boot", async () => ({}));
+        deferredDuringSeed = isDrainDeferred(a.engine);
+      },
+    });
+    try {
+      assertEquals(deferredDuringSeed, false);
+      assertEquals(isDrainDeferred(a.engine), false);
+      assertEquals(isDrainDeferred(b.engine), false);
+    } finally {
+      await b.stop();
+    }
+  } finally {
+    await a.stop();
+  }
+});
+
 test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", () => {
   const res = spawnSync("git", ["grep", "-l", "-E", "\\bbootTestApp\\b[^;]*from \"@nanobpm/urban-testkit\"", "--", "*.ts"], {
     cwd: APP_ROOT,

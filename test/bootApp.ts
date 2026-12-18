@@ -38,8 +38,13 @@ type BootOptions = NonNullable<Parameters<typeof bootTestApp>[1]>;
 /** The upstream issue for the per-registration drain in `@nanobpm/urban-testkit`. */
 export const UPSTREAM_DRAIN_ISSUE = "https://github.com/nanobpm/nano-ide/issues/720";
 
-const inBoot = new AsyncLocalStorage<true>();
+/** Per-boot context: the engines whose drains THIS boot deferred, so it can release all of them. */
+const inBoot = new AsyncLocalStorage<Set<object>>();
 const deferred = new WeakSet<object>();
+/** Engines a completed boot already owns. A registration on one of these (e.g. from another boot's
+ *  `seed` hook, which runs inside that boot's async context) is never deferred — deferral is scoped
+ *  to the engine being booted, so it can never disable an already-booted app's drains. */
+const booted = new WeakSet<object>();
 let patched = false;
 
 /** Install (once) the boot-scoped drain deferral on the testkit's WASM engine client. Fails loudly if
@@ -53,7 +58,11 @@ export function installBootDrainDeferral(): void {
     throw new Error("test/bootApp.ts: WasmEngineClient.registerWorker/drain changed — revisit the boot drain deferral");
   }
   proto.registerWorker = function (this: WasmEngineClient, ...args: Parameters<typeof register>) {
-    if (inBoot.getStore()) deferred.add(this);
+    const boot = inBoot.getStore();
+    if (boot && !booted.has(this)) {
+      deferred.add(this);
+      boot.add(this);
+    }
     return register.apply(this, args);
   };
   proto.drain = function (this: WasmEngineClient) {
@@ -124,8 +133,15 @@ export function seedMigratedDb(env: Record<string, string | undefined> | undefin
 export async function bootPreMigrated(root: string, opts: BootOptions = {}): Promise<TestApp> {
   seedMigratedDb(opts.env);
   installBootDrainDeferral();
-  const app = await inBoot.run(true, () => bootTestApp(root, opts));
-  deferred.delete(app.engine);
-  await app.engine.drain();
-  return app;
+  const mine = new Set<object>();
+  try {
+    const app = await inBoot.run(mine, () => bootTestApp(root, opts));
+    booted.add(app.engine);
+    for (const e of mine) deferred.delete(e);
+    await app.engine.drain();
+    return app;
+  } finally {
+    // A failed boot (or an engine other than app.engine) must never stay deferred.
+    for (const e of mine) deferred.delete(e);
+  }
 }
