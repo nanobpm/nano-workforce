@@ -78,8 +78,43 @@ type IdemOp = {
 	operationId?: string;
 	"x-idempotency-key"?: { field?: unknown; lookup?: unknown; lookupParam?: unknown };
 	parameters?: Array<{ name?: string; in?: string }>;
+	requestBody?: { content?: Record<string, { schema?: Schema }> };
 };
-type IdemSpec = { paths?: Record<string, Record<string, IdemOp>> };
+type Schema = { $ref?: string; oneOf?: Schema[]; allOf?: Schema[]; properties?: Record<string, Schema> };
+type IdemSpec = { paths?: Record<string, Record<string, IdemOp>>; components?: { schemas?: Record<string, Schema> } };
+
+/** Expand a request schema into its concrete body variants (`$ref` followed, `oneOf` split, `allOf`
+ *  merged), so a selector is checked against EVERY shape a client may send. */
+function bodyVariants(spec: IdemSpec, schema: Schema | undefined): Schema[] {
+	if (schema === undefined) return [];
+	if (schema.$ref !== undefined) {
+		const name = schema.$ref.replace("#/components/schemas/", "");
+		return bodyVariants(spec, spec.components?.schemas?.[name]);
+	}
+	if (schema.oneOf !== undefined) return schema.oneOf.flatMap((v) => bodyVariants(spec, v));
+	if (schema.allOf !== undefined) {
+		const properties: Record<string, Schema> = { ...schema.properties };
+		for (const part of schema.allOf) for (const v of bodyVariants(spec, part)) Object.assign(properties, v.properties);
+		return [{ properties }];
+	}
+	return [schema];
+}
+
+/** Does the dot-separated `path` resolve to a property in this (single-variant) schema? */
+function selectorResolves(spec: IdemSpec, schema: Schema, path: string): boolean {
+	const [head, ...rest] = path.split(".");
+	const prop = head === undefined ? undefined : schema.properties?.[head];
+	if (prop === undefined) return false;
+	if (rest.length === 0) return true;
+	return bodyVariants(spec, prop).some((v) => selectorResolves(spec, v, rest.join(".")));
+}
+
+/** The idempotency-key selectors: one dot-path, or a list of alternatives for a `oneOf` body. */
+function selectorsOf(field: unknown): string[] | null {
+	const list = Array.isArray(field) ? field : [field];
+	if (list.length === 0 || !list.every((f) => typeof f === "string" && f !== "")) return null;
+	return list.map(String);
+}
 const START_DOOR_EXEMPT: Record<string, string> = {
 	// Content-addressed staging (re-submit re-stages the same digest, never dispatches): a blind
 	// retry is already safe, and the digest is server-derived so no request field carries it.
@@ -110,7 +145,21 @@ test("every start door declares x-idempotency-key resolving to a real lookup ope
 			problems.push(`${id}: missing x-idempotency-key`);
 			continue;
 		}
-		if (typeof ext.field !== "string" || ext.field === "") problems.push(`${id}: field must be a string`);
+		const selectors = selectorsOf(ext.field);
+		if (selectors === null) {
+			problems.push(`${id}: field must be a non-empty string or list of strings`);
+		} else {
+			const variants = bodyVariants(spec, op.requestBody?.content?.["application/json"]?.schema);
+			if (variants.length === 0) problems.push(`${id}: no JSON request body to resolve field against`);
+			for (const sel of selectors) {
+				if (!variants.some((v) => selectorResolves(spec, v, sel))) problems.push(`${id}: field ${sel} is not in the request body`);
+			}
+			variants.forEach((v, i) => {
+				if (!selectors.some((sel) => selectorResolves(spec, v, sel))) {
+					problems.push(`${id}: request-body variant ${i} carries none of ${selectors.join(", ")}`);
+				}
+			});
+		}
 		const lookup = typeof ext.lookup === "string" ? byId.get(ext.lookup) : undefined;
 		if (lookup === undefined) {
 			problems.push(`${id}: lookup ${String(ext.lookup)} is not an operationId`);

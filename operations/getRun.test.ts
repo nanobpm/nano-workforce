@@ -608,3 +608,15 @@ test("issue #1147: a full page of active preflight children is incomplete — re
   const res = (await handler(input("o/r#5"), app)) as Row;
   assertEquals(res.body.waitingOn.length, 101);
 });
+
+test("issue #1062: a PR or issue URL resolves to the canonical owner/repo#N run (idempotency recovery)", async () => {
+  const app = memApp({ feature_runs: [feature()], pull_requests: [pr()] }, PKS);
+  const byIssueUrl = (await handler(input("https://github.com/o/r/issues/5"), app)) as Row;
+  assertEquals(byIssueUrl.status, 200);
+  assertEquals(byIssueUrl.body.kind, "feature");
+  const byPrUrl = (await handler(input("https://github.com/o/r/pull/9"), app)) as Row;
+  assertEquals(byPrUrl.status, 200);
+  assertEquals(byPrUrl.body.kind, "pr");
+  const spoofed = (await handler(input("https://notgithub.com/o/r/pull/9"), app)) as Row;
+  assertEquals(spoofed.status, 404);
+});

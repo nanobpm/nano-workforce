@@ -3,18 +3,29 @@
 // caller no longer filters the whole `/status` list client-side (and can see a feature run before its
 // PR exists). The projection lives in app/runLookup.ts and reuses the `/status` row projections.
 // Read-only. The optional shared-secret guard mirrors `listActivePrs`.
+import { parseIssue } from "../app/issueParse.ts";
+import { parsePr } from "../app/prParse.ts";
 import { lookupRun } from "../app/runLookup.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 
+/** Canonicalize a GitHub PR/issue URL to the stored `owner/repo#N` key (issue #1062): the start doors
+ *  admit a URL and store the canonical reference, so a client recovering by the raw submitted value
+ *  must still resolve. Only a `github.com/` URL is rewritten — any other value (an `owner/repo#N` key, a
+ *  delivery-graph runKey) is looked up verbatim, through the ONE canonical grammars. */
+export function canonicalRunKey(key: string): string {
+  if (!/github\.com\//i.test(key)) return key;
+  return parsePr(key)?.prKey ?? parseIssue(key)?.planKey ?? key;
+}
+
 export default defineOperation("getRun", async ({ req, query }, app) => {
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
     app.log.warn("getRun rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  const key = typeof query.key === "string" ? query.key.trim() : "";
+  const key = typeof query.key === "string" ? canonicalRunKey(query.key.trim()) : "";
   const run = key === "" ? null : await lookupRun(app.data, app.engine, key);
   if (!run) return { status: 404, body: { error: `nwf has never tracked a run with key ${key}` } };
   return { status: 200, body: run };
