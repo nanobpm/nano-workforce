@@ -9,7 +9,7 @@
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
+import { ABANDONED_STATUS, abandonTokenFromUrl, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
 import {
   AGENT_SLA_JOB_TYPES,
@@ -4642,6 +4642,40 @@ function parsePrKey(prKey: string): { repo: string; number: number } | null {
   return m?.[1] && m[2] ? { repo: m[1], number: Number(m[2]) } : null;
 }
 
+/** The abandon token carried by a process instance's `abandonUrl` variable. `undefined` when the
+ * instance has no (parseable) `abandonUrl`; `null` when the engine read failed (caller defers). */
+async function instanceAbandonToken(
+  base: string,
+  headers: EngineHeaderSource,
+  processKey: string,
+): Promise<string | undefined | null> {
+  try {
+    const res = await fetch(`${base}/variables/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { processInstanceKey: processKey, name: "abandonUrl" }, page: { limit: 10 } }),
+    });
+    if (!res.ok) return null;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const body = (await res.json()) as { items?: { name?: string; value?: unknown }[] };
+    for (const it of body.items ?? []) {
+      if (it.name !== "abandonUrl" || typeof it.value !== "string") continue;
+      let url: unknown = it.value;
+      try {
+        url = JSON.parse(it.value);
+      } catch {
+        // already a raw string
+      }
+      const t = typeof url === "string" ? abandonTokenFromUrl(url) : undefined;
+      if (t) return t;
+    }
+    return undefined;
+  } catch (err) {
+    console.error(`[poller] abandonUrl read for ${processKey}: ${err}`);
+    return null;
+  }
+}
+
 export async function reconcileStrandedDepsWaiters(
   data: DataLayer,
   engine: EngineClient,
@@ -4671,6 +4705,12 @@ export async function reconcileStrandedDepsWaiters(
         // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
         // so `arm-merge` (which only updates an existing row) moves it into the `waiting_merge` scan.
         if (parsed === null || (await prs(data).get(prKey))) return false;
+        // Keep the abandon token the live instance's agents were handed (its `abandonUrl` var):
+        // a freshly-minted one would 404 their abort check, which reads as a cancellation. An
+        // unreadable variable defers the restore to a later pass; an instance with no `abandonUrl`
+        // at all (predates the variable) gets a fresh token, as `ensurePr` does.
+        const recovered = await instanceAbandonToken(base, headers, processKey);
+        if (recovered === null) return false;
         const ts = now();
         await prs(data).insert({
           pr_key: prKey,
@@ -4680,6 +4720,7 @@ export async function reconcileStrandedDepsWaiters(
           status: "waiting_deps",
           current_round: 0,
           process_key: processKey,
+          abandon_token: recovered ?? mintAbandonToken(),
           created_at: ts,
           updated_at: ts,
         });

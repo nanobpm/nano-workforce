@@ -68,7 +68,7 @@ type Live = "merged" | "open";
 
 /** Engine + GitHub stub: one open `deps-cleared` subscription for o/r#100 on PI-1. `failing` PR
  * numbers answer 500 (a transient GitHub read failure). */
-function stub(states: Map<number, Live>, failing: Set<number>) {
+function stub(states: Map<number, Live>, failing: Set<number>, abandonVar: "ok" | "fail" | "absent" = "ok") {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const json = (obj: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(obj), { status }));
     if (String(url).endsWith("/message-subscriptions/search")) {
@@ -79,6 +79,12 @@ function stub(states: Map<number, Live>, failing: Set<number>) {
           { processInstanceKey: "PI-1", messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" },
         ],
       });
+    }
+    if (String(url).endsWith("/variables/search")) {
+      if (abandonVar === "fail") return json({ message: "unavailable" }, 503);
+      if (abandonVar === "absent") return json({ items: [] });
+      const value = JSON.stringify("https://example.com/app/api/hooks/abandon?token=orig-tok");
+      return json({ items: [{ name: "abandonUrl", value }] });
     }
     const u = new URL(String(url));
     const m = u.pathname.match(/\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/);
@@ -176,7 +182,27 @@ test("a missing row is restored (owned by the waiter) before the wake, so arm-me
   assertEquals(messages.length, 1);
   const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
   assertEquals([row?.repo, row?.number, row?.process_key, row?.status], ["o/r", 100, "PI-1", "merging"]);
+  assertEquals(row?.abandon_token, "orig-tok", "the live instance's abandon token is preserved");
   // arm-merge updates the existing row; the next pass's waiting_merge scan now sees it.
   await data.table("pull_requests", "pr_key").update("o/r#100", { status: "waiting_merge" });
   assertEquals((await data.table("pull_requests", "pr_key").find({ status: "waiting_merge" })).length, 1);
+});
+
+test("a missing row's restore is deferred while the instance's abandonUrl cannot be read", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  await pass(data, engine, stub(new Map(), new Set(), "fail") as typeof fetch);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100"), undefined);
+  await pass(data, engine, stub(new Map(), new Set(), "ok") as typeof fetch);
+  assertEquals(messages.length, 1);
+});
+
+test("a missing row for an instance without abandonUrl is restored with a fresh token", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  await pass(data, engine, stub(new Map(), new Set(), "absent") as typeof fetch);
+  assertEquals(messages.length, 1);
+  const tok = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100")?.abandon_token;
+  assertEquals(typeof tok === "string" && tok.length > 0, true);
 });
