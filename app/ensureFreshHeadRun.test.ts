@@ -212,7 +212,7 @@ test("reopenPullRequest: a standalone reopen is fenced by withPrWrite (epoch bum
 
 // PR #1307 review (2): `--undo` landed but every ready restoration failed → nwf records ownership of
 // exactly that trailing ConvertToDraftEvent so it is not misread as a human hold.
-function toggleFake(opts: { undoLands: boolean }) {
+function toggleFake(opts: { undoLands: boolean; countFails?: boolean; readyFails?: boolean }) {
   let transitions = 4;
   const calls: string[] = [];
   let edited: string | null = null;
@@ -221,14 +221,22 @@ function toggleFake(opts: { undoLands: boolean }) {
     sleep: async () => {},
     delays: [0, 0],
     run: async (args) => {
-      if (args[0] === "api") return `${transitions}\n`;
+      if (args[0] === "api") {
+        calls.push("count");
+        if (opts.countFails) throw new Error("HTTP 502");
+        return `${transitions}\n`;
+      }
       const verb = args.includes("--undo") ? "undo" : (args[1] ?? "");
       calls.push(verb);
       if (verb === "undo") {
         if (opts.undoLands) transitions++;
         return "";
       }
-      if (verb === "ready") throw new Error("HTTP 502");
+      if (verb === "ready") {
+        if (opts.readyFails !== false) throw new Error("HTTP 502");
+        transitions++;
+        return "";
+      }
       if (verb === "view") return "Original body\n";
       if (verb === "edit") edited = args[args.indexOf("--body") + 1] ?? null;
       return "";
@@ -255,4 +263,19 @@ test("toggle nudge: no marker when the --undo did not land (never claims a human
   assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
   assert.equal(f.edited, null);
   assert.equal(count(f.calls, "edit"), 0);
+});
+
+test("toggle nudge: an unreadable transition-count probe skips the toggle entirely (PR #1307 review)", async () => {
+  const f = toggleFake({ undoLands: true, countFails: true });
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
+  assert.equal(count(f.calls, "undo"), 0, "never converts to draft without a baseline");
+  assert.equal(count(f.calls, "ready"), 0);
+  assert.equal(f.edited, null);
+});
+
+test("toggle nudge: ownership is recorded BEFORE the ready restoration (PR #1307 review)", async () => {
+  const f = toggleFake({ undoLands: true, readyFails: false });
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "ok");
+  const edit = f.calls.indexOf("edit");
+  assert.ok(edit >= 0 && edit < f.calls.indexOf("ready"), `marker written before ready: ${f.calls}`);
 });

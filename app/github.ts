@@ -3533,8 +3533,7 @@ async function readDraftTransitionCount(run: (a: string[]) => Promise<string>, r
  * body ({@link nwfDraftToggleMarker}, keyed by the transition count) so the classifier treats it as
  * nwf-owned while a later human conversion (count moves on) is still a hold. Recorded only when the
  * count proves exactly one new transition (our convert) landed. Best-effort, never throws. */
-async function recordNwfDraftToggle(run: (a: string[]) => Promise<string>, repo: string, n: string, before: number | null): Promise<void> {
-  if (before === null) return;
+async function recordNwfDraftToggle(run: (a: string[]) => Promise<string>, repo: string, n: string, before: number): Promise<void> {
   const after = await readDraftTransitionCount(run, repo, n);
   if (after !== before + 1) return;
   try {
@@ -3570,11 +3569,18 @@ async function toggleDraft(
   // retries below (marking an already-ready PR ready is harmless); it just never reports `ok`.
   let undone = true;
   const before = await readDraftTransitionCount(run, repo, n);
+  // PR #1307 review: with no baseline, nwf could never prove (and record) ownership of its own
+  // convert, so a failed restoration would read as a HUMAN hold forever. Skip the toggle entirely.
+  if (before === null) return "failed";
   try {
     await run(["pr", "ready", n, "--undo", "--repo", repo]);
   } catch {
     undone = false;
   }
+  // PR #1307 review: record ownership of the convert BEFORE restoring ready, so whatever happens to
+  // the restoration (fails, or the process dies mid-retry) the trailing convert is never misread as a
+  // human hold. A successful restoration adds a transition, so the stale marker no longer matches.
+  await recordNwfDraftToggle(run, repo, n, before);
   // Un-draft with the same retry budget as a reopen. If that still fails the PR is only a draft
   // (non-destructive) — the merge loop's draft arm marks it ready.
   const sleep = deps.sleep ?? defaultSleep;
@@ -3584,10 +3590,7 @@ async function toggleDraft(
       await run(["pr", "ready", n, "--repo", repo]);
       return undone ? "ok" : "failed";
     } catch {
-      if (attempt >= delays.length) {
-        await recordNwfDraftToggle(run, repo, n, before);
-        return "failed";
-      }
+      if (attempt >= delays.length) return "failed";
       await sleep(delays[attempt] ?? 0);
     }
   }
