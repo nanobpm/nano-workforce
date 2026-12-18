@@ -1,3 +1,20 @@
+## [0.276.0](https://github.com/nanobpm/nano-workforce/compare/v0.275.0...v0.276.0) (2026-12-18)
+
+### Features
+
+* **capacity:** true all-types hourly aggregate, mergeable wait distribution, host-filtered idle-while-queued ([#1452](https://github.com/nanobpm/nano-workforce/issues/1452)) ([252a5c8](https://github.com/nanobpm/nano-workforce/commit/252a5c8f7f74d1d25e171705076fe6a6aa9a4706)), closes [#1265](https://github.com/nanobpm/nano-workforce/issues/1265)
+* **pages:** make delivery-graphs Compose/Staged/Library panels collapsible ([#1458](https://github.com/nanobpm/nano-workforce/issues/1458)) ([5fb7b5c](https://github.com/nanobpm/nano-workforce/commit/5fb7b5cfbff58b0edc4d313e3dd4aa05d166061d)), closes [#538](https://github.com/nanobpm/nano-workforce/issues/538)
+
+### Bug Fixes
+
+* **delivery-graph:** order proposal supersede by stage_seq, not wall clock ([#1446](https://github.com/nanobpm/nano-workforce/issues/1446)) ([0bb9d2c](https://github.com/nanobpm/nano-workforce/commit/0bb9d2c3ee44464d7d32688a666eda44c8efe1a6)), closes [#795](https://github.com/nanobpm/nano-workforce/issues/795)
+* **friction:** page agent instances in collect via the Urban paged seam ([#1461](https://github.com/nanobpm/nano-workforce/issues/1461)) ([d0dc3f7](https://github.com/nanobpm/nano-workforce/commit/d0dc3f71e0b762cc8097826ca8db50e288a65e2c)), closes [#1460](https://github.com/nanobpm/nano-workforce/issues/1460)
+
+### Documentation
+
+* **api:** add examples to free-form OpenAPI parameters ([#1268](https://github.com/nanobpm/nano-workforce/issues/1268)) ([22a9dee](https://github.com/nanobpm/nano-workforce/commit/22a9deeef5832a4104140f8a6279773a5dba20eb)), closes [#1053](https://github.com/nanobpm/nano-workforce/issues/1053) [#1053](https://github.com/nanobpm/nano-workforce/issues/1053) [#1360](https://github.com/nanobpm/nano-workforce/issues/1360)
+* **lineage:** record the lineage projection audit conclusion ([#1459](https://github.com/nanobpm/nano-workforce/issues/1459)) ([4cb545e](https://github.com/nanobpm/nano-workforce/commit/4cb545ef13bafef0534ec7b38fd4cb877f9844ed)), closes [#412](https://github.com/nanobpm/nano-workforce/issues/412) [#412](https://github.com/nanobpm/nano-workforce/issues/412) [#412](https://github.com/nanobpm/nano-workforce/issues/412)
+
 ## [0.275.0](https://github.com/nanobpm/nano-workforce/compare/v0.274.2...v0.275.0) (2026-12-18)
 
 ### Features
