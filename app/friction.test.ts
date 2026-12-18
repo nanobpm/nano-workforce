@@ -1563,6 +1563,24 @@ test("collect pages agent instances past the first server page (#1076)", async (
   assertEquals(requests, [{ limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c1", limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c2", limit: AGENT_INSTANCE_PAGE_SIZE }]);
 });
 
+test("an empty mapped page with a continuation cursor does not end the listing (#1499 review)", async () => {
+  const at = "2026-01-01T12:00:00.000Z";
+  const pages: Record<string, { keys: string[]; next?: string }> = {
+    first: { keys: ["A1"], next: "c1" },
+    c1: { keys: [], next: "c2" },
+    c2: { keys: ["A2"] },
+  };
+  const engine = {
+    searchAgentInstancesPage: async (q: { page?: { after?: string } }) => {
+      const p = pages[q.page?.after ?? "first"];
+      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED", lastUpdatedDate: at })), page: { endCursor: p.next } };
+    },
+  } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(listed.runs.map((r) => r.agentInstanceKey), ["A1", "A2"]);
+  assertEquals(listed.truncated, false);
+});
+
 /** A fake engine holding `total` agent instances, one per minute from `base`, that honours the
  *  `lastUpdatedDate` window filter, the ASC sort and the cursor (issue #1491). */
 function bigEngine(total: number, base: number, opts: { honourFilter?: boolean; stepMs?: number } = {}) {

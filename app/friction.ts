@@ -1126,7 +1126,7 @@ export async function listWindowAgentInstances(
       bytes += Buffer.byteLength(JSON.stringify(res.items), "utf8");
     }
     const next = res.page.endCursor;
-    if (pastWindow || res.items.length === 0 || typeof next !== "string" || next === "" || next === after) break;
+    if (pastWindow || typeof next !== "string" || next === "" || next === after) break;
     after = next;
   }
   return { runs: [...byKey.values()], pages, bytes, truncated, lastInstant };
