@@ -14,6 +14,8 @@ import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraphSemantic } from "./deliv
 import { prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
 import {
+  AGENT_INSTANCE_PAGE_SIZE,
+  listAllAgentInstances,
   acquireLease,
   buildDigest,
   captureFrictionFromJob,
@@ -151,10 +153,13 @@ test("buildDigest stays within its character bound", () => {
 function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; records: AgentHistoryRecord[] }[] } = {}) {
   let reads = 0;
   const engine = {
-    searchAgentInstances: async () => {
+    searchAgentInstancesPage: async () => {
       reads += 1;
       if (opts.fail) throw new Error("engine down");
-      return (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" }));
+      return {
+        items: (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" })),
+        page: {},
+      };
     },
     searchAgentInstanceHistoryPage: async (key: string) => ({ items: (opts.runs ?? []).find((r) => r.key === key)?.records ?? [], page: {} }),
     searchJobs: async () => [],
@@ -423,7 +428,7 @@ test("an agent swept while IDLE and completed in a later window is counted once"
     const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const run = { agentInstanceKey: "R1", status: "IDLE", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "implement-task" } as Record<string, unknown>;
     const engine = {
-      searchAgentInstances: async () => [run],
+      searchAgentInstancesPage: async () => ({ items: [run], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -443,7 +448,7 @@ test("a swept active run that gains new history is re-read, its new signal colle
     const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const run = { agentInstanceKey: "R1", status: "IDLE", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "implement-task" } as Record<string, unknown>;
     const engine = {
-      searchAgentInstances: async () => [run],
+      searchAgentInstancesPage: async () => ({ items: [run], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -698,7 +703,7 @@ test("different repeated commands never share a fingerprint", () => {
 test("run links are browser-facing cockpit links, never the protected history JSON", async () => {
   await withData(async (data) => {
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "A9", processInstanceKey: "P9", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A9", processInstanceKey: "P9", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -712,7 +717,7 @@ test("run links are browser-facing cockpit links, never the protected history JS
 test("failed-job and incident signals carry cockpit run links for their process instance", async () => {
   await withData(async (data) => {
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async ({ state }: { state: string }) => (state === "FAILED" ? [{ jobKey: "J7", type: "t", processInstanceKey: "P7", retries: 0 }] : []),
       searchIncidents: async () => [{ incidentKey: "I7", processInstanceKey: "P8", errorType: "E", errorMessage: "m" }],
@@ -743,7 +748,7 @@ test("a fingerprint survives the digest's redaction pass and recounts (digest-to
 test("a tool error, failed job and incident of ONE process instance count as one run", async () => {
   await withData(async (data) => {
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
       searchJobs: async ({ state }: { state: string }) => (state === "FAILED" ? [{ jobKey: "J1", type: "t", processInstanceKey: "P1", retries: 0 }] : []),
       searchIncidents: async () => [{ incidentKey: "I1", processInstanceKey: "P1", errorType: "E", errorMessage: "m" }],
@@ -868,7 +873,7 @@ test("an escalation and the transcript signals of one execution count as ONE run
     );
     db.run("INSERT INTO escalations (pr_key, round_no, kind, question, status, asked_at) VALUES ('o/r#9', 1, 'question', 'Blocker', 'open', '2026-01-01T06:00:00.000Z')");
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Error: one"), rec("TOOL_RESULT", "Error: two")], page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -898,7 +903,7 @@ test("a still-THINKING run is collected by lastUpdatedDate, not deferred until i
   await withData(async (data) => {
     const records = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
     const engine = {
-      searchAgentInstances: async () => [{ agentInstanceKey: "R1", status: "THINKING", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "x" }],
+      searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "R1", status: "THINKING", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
       searchJobs: async () => [],
       searchIncidents: async () => [],
@@ -926,7 +931,7 @@ test("an incident created AND resolved between two sweeps is still collected", a
     // Sweep 1 sees nothing; the incident is raised and resolved before sweep 2 runs.
     let incidents: { incidentKey: string; processInstanceKey: string; errorType: string; errorMessage: string; state: string }[] = [];
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async () => [],
       searchIncidents: async (f?: { state?: string }) => incidents.filter((i) => !f?.state || i.state === f.state),
@@ -950,7 +955,7 @@ test("a job whose lease expired (TIMED_OUT) is collected as a lease-expiry signa
     const leaseMs = 5 * 60 * 1000;
     const clock = { now: activatedAt };
     const engine = {
-      searchAgentInstances: async () => [],
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
       searchJobs: async ({ state }: { state: string }) =>
         state === "TIMED_OUT" && clock.now > activatedAt + leaseMs ? [{ jobKey: "J5", type: "senior:implement", processInstanceKey: "P5", elementId: "impl" }] : [],
@@ -1499,4 +1504,26 @@ test("a replayed filing job reports the issue it already created instead of comm
   assertEquals(calls, ["list"]);
   assertEquals(replay.created, first.created);
   assertEquals(replay.updated, []);
+});
+
+test("collect pages agent instances past the first server page (#1076)", async () => {
+  const pages: Record<string, { keys: string[]; next?: string }> = {
+    first: { keys: ["A1", "A2"], next: "c1" },
+    c1: { keys: ["A2", "A3"], next: "c2" },
+    c2: { keys: ["A4"] },
+  };
+  const requests: unknown[] = [];
+  const engine = {
+    searchAgentInstancesPage: async (q: { page?: { after?: string; limit?: number } }) => {
+      requests.push(q.page);
+      const p = pages[q.page?.after ?? "first"];
+      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED" })), page: { endCursor: p.next } };
+    },
+  } as any;
+  const all = await listAllAgentInstances(engine);
+  assertEquals(
+    all.map((r) => r.agentInstanceKey),
+    ["A1", "A2", "A3", "A4"],
+  );
+  assertEquals(requests, [{ limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c1", limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c2", limit: AGENT_INSTANCE_PAGE_SIZE }]);
 });
