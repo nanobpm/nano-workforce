@@ -29,7 +29,12 @@ export async function inboxContext(
 }
 
 /** The form keys that would open PREFILLED (present with a non-null, non-empty value). */
-export async function prefilledKeys(engine: WasmEngineClient, processInstanceKey: string, keys: readonly string[]): Promise<string[]> {
-  const ctx = await inboxContext(engine, processInstanceKey);
+export async function prefilledKeys(
+  engine: WasmEngineClient,
+  processInstanceKey: string,
+  keys: readonly string[],
+  userTaskKey?: string,
+): Promise<string[]> {
+  const ctx = await inboxContext(engine, processInstanceKey, userTaskKey);
   return keys.filter((k) => ctx[k] !== undefined && ctx[k] !== null && ctx[k] !== "");
 }
