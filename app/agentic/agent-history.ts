@@ -193,25 +193,21 @@ export async function listAgentInstances(
  *  tabs are open. */
 export const AGENT_INSTANCE_LIST_TTL_MS = 15_000;
 
-/** A shared, single-flight, TTL-bounded {@link listAgentInstances}: concurrent and repeated calls with
- *  the same reader and query within `ttlMs` share ONE engine read. A failed read is not cached. */
-export function cachedAgentInstanceLister(
-  ttlMs: number = AGENT_INSTANCE_LIST_TTL_MS,
-  clock: () => number = Date.now,
-): (reader: AgentHistoryReader, query?: AgentInstanceQuery) => Promise<WireAgentInstanceList> {
-  const caches = new WeakMap<AgentHistoryReader, Map<string, { at: number; value: Promise<WireAgentInstanceList> }>>();
-  return (reader, query = {}) => {
+/** A per-reader, single-flight, TTL-bounded read cache: concurrent and repeated reads of the same
+ *  `key` on the same reader within `ttlMs` share ONE engine read. A failed read is not cached. */
+function sharedReads<T>(ttlMs: number, clock: () => number): (reader: AgentHistoryReader, key: string, read: () => Promise<T>) => Promise<T> {
+  const caches = new WeakMap<AgentHistoryReader, Map<string, { at: number; value: Promise<T> }>>();
+  return (reader, key, read) => {
     let cache = caches.get(reader);
     if (cache === undefined) {
       cache = new Map();
       caches.set(reader, cache);
     }
-    const key = JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId]);
     const now = clock();
     const hit = cache.get(key);
     if (hit && now - hit.at < ttlMs) return hit.value;
     for (const [k, v] of cache) if (now - v.at >= ttlMs) cache.delete(k);
-    const value = listAgentInstances(reader, query);
+    const value = read();
     cache.set(key, { at: now, value });
     const own = cache;
     value.catch(() => {
@@ -219,6 +215,51 @@ export function cachedAgentInstanceLister(
     });
     return value;
   };
+}
+
+/** A shared, single-flight, TTL-bounded {@link listAgentInstances}: concurrent and repeated calls with
+ *  the same reader and query within `ttlMs` share ONE engine read. A failed read is not cached. */
+export function cachedAgentInstanceLister(
+  ttlMs: number = AGENT_INSTANCE_LIST_TTL_MS,
+  clock: () => number = Date.now,
+): (reader: AgentHistoryReader, query?: AgentInstanceQuery) => Promise<WireAgentInstanceList> {
+  const shared = sharedReads<WireAgentInstanceList>(ttlMs, clock);
+  return (reader, query = {}) =>
+    shared(reader, JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId]), () =>
+      listAgentInstances(reader, query),
+    );
+}
+
+/** How long one agent instance's history read is shared between callers (issue #1491). */
+export const AGENT_HISTORY_READ_TTL_MS = 5_000;
+/** At most this many distinct history reads hit the engine at once (issue #1491); the rest queue. */
+export const AGENT_HISTORY_MAX_CONCURRENT_READS = 4;
+
+/** A shared {@link readAgentHistory}: identical reads within `ttlMs` share ONE engine read, and at most
+ *  `maxConcurrent` distinct reads are in flight against the engine at once, however many Cockpit tabs
+ *  poll. */
+export function cachedAgentHistoryReader(
+  ttlMs: number = AGENT_HISTORY_READ_TTL_MS,
+  maxConcurrent: number = AGENT_HISTORY_MAX_CONCURRENT_READS,
+  clock: () => number = Date.now,
+): (reader: AgentHistoryReader, agentInstanceKey: string, query?: AgentHistoryQuery) => Promise<WireAgentHistory> {
+  const shared = sharedReads<WireAgentHistory>(ttlMs, clock);
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  const limited = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= maxConcurrent) await new Promise<void>((resolve) => waiting.push(resolve));
+    active += 1;
+    try {
+      return await fn();
+    } finally {
+      active -= 1;
+      waiting.shift()?.();
+    }
+  };
+  return (reader, agentInstanceKey, query = {}) =>
+    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey]), () =>
+      limited(() => readAgentHistory(reader, agentInstanceKey, query)),
+    );
 }
 
 /**
