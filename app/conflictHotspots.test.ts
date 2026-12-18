@@ -39,16 +39,25 @@ function store(): { db: DatabaseSync; data: HotspotStore } {
       },
     }),
     open: () => {
+      let inTx = false;
       const exec = async (sql: string, params?: unknown[]) => ({ changed: Number(db.prepare(sql).run(...sqlArgs(params)).changes) });
       return {
-        exec,
+        // A bare write outside `serialTx` could join another handler's open transaction on the shared
+        // connection and be rolled back with it; every write must be its own queued transaction.
+        exec: async () => {
+          throw new Error("unserialized write: use serialTx");
+        },
         async tx<T>(fn: (t: { exec: typeof exec }) => Promise<T>): Promise<T> {
+          if (inTx) throw new Error("nested tx");
+          inTx = true;
           db.exec("BEGIN");
           try {
             const out = await fn({ exec });
+            inTx = false;
             db.exec("COMMIT");
             return out;
           } catch (err) {
+            inTx = false;
             db.exec("ROLLBACK");
             throw err;
           }

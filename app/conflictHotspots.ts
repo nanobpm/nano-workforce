@@ -198,14 +198,14 @@ export async function fileHotspotIssues(
   const threshold = opts.threshold ?? hotspotThreshold();
   if (threshold <= 0) return [];
   const filed: string[] = [];
-  const db = data.open();
   await reconcileStaleClaims(data, findIssue, opts.nowMs);
   for (const h of rankHotspots(data, { nowMs: opts.nowMs })) {
     if (h.conflicts < threshold) break; // ranked descending
     if (h.splitIssueUrl !== null) continue;
     const at = new Date(opts.nowMs).toISOString();
     try {
-      const claim = await db.exec(
+      const claim = await ledgerWrite(
+        data,
         "INSERT OR IGNORE INTO conflict_hotspot_issues (repo, file, issue_number, issue_url, conflicts, filed_at) VALUES (?, ?, NULL, NULL, ?, ?)",
         [h.repo, h.file, h.conflicts, at],
       );
@@ -219,7 +219,7 @@ export async function fileHotspotIssues(
         console.warn(`[hotspots] filing split issue for ${h.repo}:${h.file} failed (claim kept for reconcile): ${err}`);
         continue;
       }
-      await db.exec("UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ?", [
+      await ledgerWrite(data, "UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ?", [
         created.number,
         created.url,
         h.repo,
@@ -232,6 +232,13 @@ export async function fileHotspotIssues(
     }
   }
   return filed;
+}
+
+/** The ONE way the issue ledger is mutated: each write is its own committed transaction queued on the
+ * process-wide `serialTx`, so it can never join (and be rolled back with) another handler's open
+ * transaction on the shared connection. Network I/O always happens between writes, never inside one. */
+function ledgerWrite(data: HotspotStore, sql: string, params: unknown[]): Promise<{ changed: number }> {
+  return serialTx(data.open(), (t) => t.exec(sql, params));
 }
 
 /** How long a URL-less claim must age before it is reconciled (lets the search index catch up). */
@@ -249,12 +256,11 @@ async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, 
     console.warn(`[hotspots] stale-claim scan failed: ${err}`);
     return;
   }
-  const db = data.open();
   for (const c of stale) {
     try {
       const found = await findIssue(c.repo, hotspotIssueMarker(c.repo, c.file));
       if (found) {
-        await db.exec("UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ? AND issue_url IS NULL", [
+        await ledgerWrite(data, "UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ? AND issue_url IS NULL", [
           found.number,
           found.url,
           c.repo,
@@ -262,7 +268,7 @@ async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, 
         ]);
         console.log(`[hotspots] adopted existing split issue ${found.url} for ${c.repo}:${c.file}`);
       } else {
-        await db.exec("DELETE FROM conflict_hotspot_issues WHERE repo = ? AND file = ? AND issue_url IS NULL", [c.repo, c.file]);
+        await ledgerWrite(data, "DELETE FROM conflict_hotspot_issues WHERE repo = ? AND file = ? AND issue_url IS NULL", [c.repo, c.file]);
       }
     } catch (err) {
       // Unknown: keep the claim (never risk a duplicate); retry next pass.
