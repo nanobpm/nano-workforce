@@ -91,10 +91,14 @@ the worker fence says held), and do not bother writing a result.
    - **Commit SUBJECTS are a separate decision from the body scan.** When
      `squash_merge_commit_title` is `COMMIT_OR_PR_TITLE`, a **single-commit** PR's squash
      subject is that commit's subject, not the PR title — so even when you skip the
-     commit-body scan, still check every commit **subject** for closing keywords (cheap:
-     `git log --format='%H %s' origin/<base>..<head>`) and treat a hit like one in the PR
-     body. Only when `squash_merge_commit_title` is `PR_TITLE` (and no merge/rebase merge is
-     allowed) can commit subjects be ignored; if the title setting is unreadable, check them.
+     commit-body scan, for a single-commit PR still check that commit **subject** for closing
+     keywords (cheap: `git log --format='%H %s' origin/<base>..<head>`) and treat a hit like
+     one in the PR body. A **multi-commit** PR's squash subject is the PR title (already
+     checked above), so its commit subjects cannot reach the base branch — do **not** block
+     on them or ask for a history rewrite. Only check every commit subject when
+     `allow_merge_commit` or `allow_rebase_merge` is true (the original commits land), or
+     when the settings are unreadable (fail safe). When `squash_merge_commit_title` is
+     `PR_TITLE` (and no merge/rebase merge is allowed) commit subjects can be ignored.
 
    **Then, when the rules above call for it, scan the PR's commit messages for the same closing keywords.** Use the
    **full commit history** — fetch base and head, then

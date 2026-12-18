@@ -166,7 +166,13 @@ test("scope-classify.md: commit bodies are scanned only when the repo's squash m
   // Commit SUBJECTS survive a single-commit squash under COMMIT_OR_PR_TITLE even when bodies don't.
   assert(lower.includes("squash_merge_commit_title"), "must read squash_merge_commit_title");
   assert(
-    /commit_or_pr_title[\s\S]{0,400}still check every commit \*\*subject\*\*/.test(lower),
-    "commit subjects must be checked independently of the body-scan skip",
+    /commit_or_pr_title[\s\S]{0,400}single-commit pr still check that commit \*\*subject\*\*/.test(lower),
+    "a single-commit PR's subject must be checked independently of the body-scan skip",
   );
+  // A multi-commit squash takes the PR title as its subject: commit subjects must NOT block.
+  assert(
+    /multi-commit\*\* pr's squash subject is the pr title[\s\S]{0,300}do \*\*not\*\* block/.test(lower),
+    "multi-commit squash PRs must not be blocked on commit subjects",
+  );
+  assert(!lower.includes("still check every commit **subject**"), "must not regress to checking every subject");
 });
