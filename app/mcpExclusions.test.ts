@@ -57,6 +57,8 @@ const EXPECTED_EXCLUDED = [
   "waitRun",
   // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
   "ingestGithubAgentCalls",
+  // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
+  "getMergesPerDay",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

@@ -6625,6 +6625,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /merges-per-day:
+    get:
+      operationId: getMergesPerDay
+      x-cli:
+        exclude: true
+      # x-mcp exclusion: the Velocity chart's browser read, bucketed by the viewer's zone header.
+      x-mcp:
+        exclude: true
+      summary: PRs merged per calendar day with a burn-up total (issue 364), bucketed by the viewer's IANA timezone (the x-nano-timezone header the browser runtime sends; the host zone when it is absent or invalid).
+      responses:
+        "200":
+          description: The merged-per-day series in the viewer's zone.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [timeZone, rows]
+                properties:
+                  timeZone:
+                    type: string
+                    description: The IANA zone the days are bucketed in.
+                  rows:
+                    type: array
+                    items:
+                      type: object
+                      required: [day, merged, cumulative, bar]
+                      properties:
+                        day:
+                          type: string
+                        merged:
+                          type: integer
+                        cumulative:
+                          type: integer
+                        bar:
+                          type: string
   /github-usage:
     get:
       operationId: getGithubUsage
