@@ -4133,8 +4133,16 @@ export async function promoteDraftUnlessHeld(
   number: number,
   st: PrState,
   protocol: MergeProtocol | undefined,
-  deps: { readDraftHold: DraftHoldReader; markReady: (repo: string, number: number) => Promise<boolean> },
+  deps: {
+    readDraftHold: DraftHoldReader;
+    markReady: (repo: string, number: number) => Promise<boolean>;
+    /** PR #1480 review: an app-owned, same-head pending draft toggle is reconciled BEFORE the hold
+     * guard — the app's own ConvertToDraftEvent must never read as a human hold that strands the PR in
+     * draft. Returns `true` when the restore was applied. Absent/`false` → the normal hold-aware path. */
+    reconcilePendingToggle?: () => Promise<boolean>;
+  },
 ): Promise<"held" | "promoted" | "unpromoted"> {
+  if (deps.reconcilePendingToggle && (await deps.reconcilePendingToggle())) return "promoted";
   if ((await deps.readDraftHold(repo, number)) !== false) return "held";
   if (!draftPromotionReady(st, protocol)) return "unpromoted";
   return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
@@ -5673,6 +5681,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
           readDraftHold,
           markReady: (r, n) => markPullRequestReady(r, n, token),
+          // Only a SAME-head app-owned pending toggle bypasses the hold; any other draft keeps the guard.
+          reconcilePendingToggle: async () =>
+            protocol !== null &&
+            pr.fresh_head_run_head === `${TOGGLE_PENDING_PREFIX}${st.headRefOid}` &&
+            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)),
         });
         if (promotion === "held") {
           console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
