@@ -137,3 +137,16 @@ test("all three prompts document the closing-keyword SYNTAX for every verb famil
     );
   }
 });
+
+test("scope-classify.md: commit bodies are scanned only when the repo's squash message carries them (issue #1425)", () => {
+  const lower = read("scope-classify.md").toLowerCase();
+  // The gate must read the repo's squash-merge message setting instead of assuming COMMIT_MESSAGES:
+  // with PR_BODY, commit bodies never reach the default branch, so demanding a reword is a false block.
+  assert(lower.includes("squash_merge_commit_message"), "scope-classify.md must read squash_merge_commit_message");
+  assert(lower.includes("pr_body"), "scope-classify.md must name the PR_BODY setting that skips commit bodies");
+  assert(
+    /gh api\s+repos\/<?[a-z]*/.test(lower),
+    "scope-classify.md must prescribe a `gh api repos/...` read of the repo merge settings",
+  );
+  assert(lower.includes("blank"), "scope-classify.md must cover the BLANK setting");
+});

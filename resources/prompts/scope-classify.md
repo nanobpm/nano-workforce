@@ -76,7 +76,20 @@ the worker fence says held), and do not bother writing a result.
    body — add its `#N` to the set of closed issues you judge below (and if the slice is
    partial, tell the human to reword the title to a non-closing form).
 
-   **Then scan the PR's commit messages for the same closing keywords.** Use the
+   **First check whether commit bodies can reach the base branch at all.** Read the
+   repo's merge settings:
+   `gh api repos/<owner>/<repo> --jq '{squash_merge_commit_message, allow_merge_commit, allow_rebase_merge}'`.
+   Commit bodies only matter when they survive the merge:
+   - `squash_merge_commit_message` is `COMMIT_MESSAGES` → scan commit bodies (below).
+   - `squash_merge_commit_message` is `PR_BODY` or `BLANK` → the squash commit does
+     not carry the commit bodies, so a commit-body `Closes #N` **cannot** close
+     anything via a squash merge. **Skip the commit-body scan** — unless
+     `allow_merge_commit` or `allow_rebase_merge` is true (those land the original
+     commits, so scan them). Never block on, or ask for a reword/force-push of,
+     commit bodies that cannot reach the base branch.
+   - The settings cannot be read → scan commit bodies (fail safe).
+
+   **Then, when the rules above call for it, scan the PR's commit messages for the same closing keywords.** Use the
    **full commit history** — fetch base and head, then
    `git log --format='%H%n%B' origin/<base>..<head>` (or `git log origin/<base>..<head>`).
    **Do NOT rely on `gh pr view <prNumber> --repo <repo> --json commits` for this:**
@@ -86,8 +99,8 @@ the worker fence says held), and do not bother writing a result.
    page it explicitly (`gh api --paginate .../pulls/<prNumber>/commits`) rather than
    the capped `--json commits`. Likewise do **not** use `gh pr diff` here — it returns
    only the patch, not the commit subjects/bodies, so it cannot detect a closing
-   keyword and would incorrectly clear the PR. This matters because this repo
-   family **squash-merges with `COMMIT_MESSAGES`**: the squash commit concatenates
+   keyword and would incorrectly clear the PR. This matters when the repo
+   **squash-merges with `COMMIT_MESSAGES`**: the squash commit concatenates
    every commit body, so a `Closes #N` left in **any commit body closes #N on
    merge** even when the PR body was later corrected to `Part of #N`. Treat a
    closing keyword found in a commit body **exactly** like one in the PR body — add
