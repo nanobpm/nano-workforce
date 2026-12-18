@@ -34,6 +34,9 @@ export interface EffectiveSettings {
    * shows `<redacted>`, an `http` URL has its credentials stripped) — the raw target lives only in the
    * execution seed, never in this public echo. */
   blockedOn: string[] | null;
+  /** The readiness gate's timing (issue #1375): the seeded `probeTimeout` bound before the gate escalates
+   * and the `probePollEvery` re-probe cadence. `null` when the run is ungated. */
+  readiness: { timeout: string; pollEvery: string | null } | null;
   /** Steward auto-resolution opt-in. */
   autoResolveEscalations: boolean;
   /** Whether operator custom instructions were seeded, and their (trimmed) length — not the text. */
@@ -78,6 +81,14 @@ export function blockedOnOf(probes: unknown): string[] | null {
   return targets;
 }
 
+/** The ONE display rule for the readiness gate's timing (issue #1375), read off the seeded variables. */
+export function readinessOf(seeded: Readonly<Record<string, unknown>>): EffectiveSettings["readiness"] {
+  const timeout = seeded.probeTimeout;
+  if (typeof timeout !== "string" || timeout.trim() === "") return null;
+  const every = seeded.probePollEvery;
+  return { timeout, pollEvery: typeof every === "string" && every.trim() !== "" ? every : null };
+}
+
 /** Derive the effective settings from the variable map seeded on the instance. */
 export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>>): EffectiveSettings {
   const ci = seeded.customInstructions;
@@ -90,6 +101,7 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     convergeOnly: boolOrNull(seeded.convergeOnly),
     maxRounds: typeof maxRounds === "number" ? maxRounds : null,
     blockedOn: blockedOnOf(seeded.readinessProbes),
+    readiness: readinessOf(seeded),
     autoResolveEscalations: seeded.autoResolveEscalations === true,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
@@ -258,6 +270,7 @@ export function adoptedEffectiveSettings(
     maxRoundsSource: s.maxRoundsSource,
     ...(s.maxRoundsError !== undefined ? { maxRoundsError: s.maxRoundsError } : {}),
     blockedOn: null,
+    readiness: null,
     autoResolveEscalations: s.autoResolveEscalations,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
     baseBranch: null,

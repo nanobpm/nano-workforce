@@ -34,7 +34,7 @@ import {
   readinessPollEvery,
   readinessTimeout,
 } from "./readiness.ts";
-import { isoDurationToMs } from "./reviewWait.ts";
+import { isoDurationToMs, isValidIsoDuration } from "./reviewWait.ts";
 
 // Re-exported: the builder/recogniser live with the probe executor (which reads the dependency over
 // the token transport when `gh` is absent), the desugaring consumes them here.
@@ -48,6 +48,56 @@ export interface FeatureReadinessInput {
   readonly readiness?: unknown;
   readonly blockedOn?: unknown;
   readonly consumerPackage?: unknown;
+  /** Issue #1375: an OPTIONAL run-level ISO-8601 bound applied to EVERY probe (from `readiness` and
+   * `blockedOn`) — the same meaning as `probeTimeout` on delivery-graph dispatch. A probe's own
+   * `poll.timeoutMs` overrides it. Absent/blank ⇒ the per-kind default ({@link featureProbeDefaultTimeout}). */
+  readonly probeTimeout?: unknown;
+}
+
+/** Issue #1375: the default bound for a probe that waits on an issue/PR to land (a `blockedOn` handle,
+ * or an `issue`/`pr`/`epic`/`capability` probe). Real upstreams take hours or days, so a 30-minute bound
+ * escalates a run that is working as intended. Short probes (`http`, `command`, `npm`, `github-check`)
+ * keep the short {@link readinessTimeout} default. */
+export const BLOCKED_ON_DEFAULT_TIMEOUT = "P3D";
+
+/** The probe kinds that wait on upstream WORK landing (long default) rather than on a quick external check. */
+const LONG_WAIT_KINDS: ReadonlySet<string> = new Set(["issue", "pr", "epic", "capability"]);
+
+/** The longest accepted `probeTimeout` string (defence in depth when the OpenAPI edge check is bypassed). */
+const MAX_PROBE_TIMEOUT_LEN = 64;
+
+/** A malformed intake `probeTimeout` — the door maps it to a 400 naming the field. */
+export class InvalidProbeTimeoutError extends Error {
+  readonly field = "probeTimeout";
+  constructor(value: unknown) {
+    const shown = String(value).slice(0, MAX_PROBE_TIMEOUT_LEN);
+    super(`\`probeTimeout\` must be a positive ISO-8601 duration (e.g. \`P2D\`, \`PT12H\`); got \`${shown}\``);
+    this.name = "InvalidProbeTimeoutError";
+  }
+}
+
+/** Parse the optional intake `probeTimeout`: absent/null/blank ⇒ undefined; otherwise a positive ISO-8601
+ * duration (normalised upper-case) or {@link InvalidProbeTimeoutError}. Uses the canonical
+ * `reviewWait` grammar so accept/reject never drifts from the timer's own parse. */
+export function parseProbeTimeoutOverride(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") throw new InvalidProbeTimeoutError(raw);
+  const trimmed = raw.trim().toUpperCase();
+  if (trimmed === "") return undefined;
+  if (trimmed.length > MAX_PROBE_TIMEOUT_LEN || !isValidIsoDuration(trimmed) || isoDurationToMs(trimmed, "PT0S") <= 0) {
+    throw new InvalidProbeTimeoutError(raw);
+  }
+  return trimmed;
+}
+
+/** The default bound for one intake probe when neither the probe nor the request sets one (issue #1375). */
+export function featureProbeDefaultTimeout(
+  probe: ReadinessProbe,
+  fromBlockedOn: boolean,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  if (fromBlockedOn || LONG_WAIT_KINDS.has(probe.kind)) return BLOCKED_ON_DEFAULT_TIMEOUT;
+  return readinessTimeout(probe, env);
 }
 
 /** The desugared gate: the probes the feature must satisfy before it implements, and the single
@@ -121,6 +171,9 @@ export function parseFeatureReadiness(
   env: Record<string, string | undefined> = process.env,
 ): FeatureReadiness {
   const probes: ReadinessProbe[] = [];
+  // Track which probes came from the `blockedOn` shorthand: they wait on an issue/PR landing (long default).
+  const fromBlockedOn: boolean[] = [];
+  const requested = parseProbeTimeoutOverride(input?.probeTimeout);
   if (input && input.consumerPackage !== undefined && !isNonEmptyString(input.consumerPackage)) {
     throw new Error("feature readiness: 'consumerPackage' must be a non-blank package name when supplied");
   }
@@ -130,7 +183,10 @@ export function parseFeatureReadiness(
     if (!Array.isArray(input.readiness)) {
       throw new Error("feature readiness: 'readiness' must be an array of probe descriptors");
     }
-    for (const raw of input.readiness) probes.push(parseProbe(raw));
+    for (const raw of input.readiness) {
+      probes.push(parseProbe(raw));
+      fromBlockedOn.push(false);
+    }
   }
 
   if (input?.blockedOn !== undefined && input.blockedOn !== null) {
@@ -142,17 +198,35 @@ export function parseFeatureReadiness(
         throw new Error("feature readiness: each 'blockedOn' entry must be a non-blank 'owner/repo#123' handle");
       }
       probes.push(desugarHandle(raw, consumerPackage));
+      fromBlockedOn.push(true);
     }
   }
 
   if (probes.length === 0) return { probes: [], probeTimeout: null, probePollEvery: null };
 
-  // One bound governs the whole preflight's escalation timers — the LONGEST of the probes' derived
-  // timeouts (via the canonical `readinessTimeout`), so no probe is cut short. Mirrors the epic
-  // lowering (app/planLowering.ts) so the feature and epic gates derive the bound identically.
-  const probeTimeout = probes
-    .map((p) => readinessTimeout(p, env))
-    .reduce((a, b) => (isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) > isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a));
+  // Issue #1375: stamp every probe with its EFFECTIVE bound (`poll.timeoutMs`) so each compiled probe
+  // carries it: the probe's own `poll.timeoutMs` wins, else the request's `probeTimeout`, else the
+  // per-kind default (long for an issue/PR wait, short for http/command).
+  const bounds: string[] = [];
+  const stamped = probes.map((p, i): ReadinessProbe => {
+    const declared = p.poll?.timeoutMs;
+    if (typeof declared === "number" && declared >= 1) {
+      bounds.push(readinessTimeout(p, env));
+      return p;
+    }
+    const bound = requested ?? featureProbeDefaultTimeout(p, fromBlockedOn[i] === true, env);
+    bounds.push(bound);
+    return { ...p, poll: { ...p.poll, timeoutMs: isoDurationToMs(bound, DEFAULT_READINESS_TIMEOUT) } };
+  });
+  probes.splice(0, probes.length, ...stamped);
+
+  // Each preflight child's escalation timer reads its OWN stamped `poll.timeoutMs` (feature.bpmn
+  // `be_pf_probe_timeout`). The run-level `probeTimeout` is the LONGEST effective bound — the aggregate
+  // reported in effective settings and the timer's fallback for an unstamped probe. Kept as the authored
+  // ISO string (e.g. `P3D`), not the ms stamp.
+  const probeTimeout = bounds.reduce((a, b) =>
+    isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) > isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a,
+  );
   const probePollEvery = probes
     .map((p) => readinessPollEvery(p, env))
     .reduce((a, b) => (isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) < isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a));

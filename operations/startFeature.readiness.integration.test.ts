@@ -196,6 +196,55 @@ test("malformed readiness descriptor → 400 at the edge (never a 500)", async (
   });
 });
 
+// ── issue #1375: start-feature sets the readiness probe timeout ────────────────────────────────
+
+test("probeTimeout P2D → every compiled probe carries it, the run is bounded by it, and it is echoed", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeature(
+      input({
+        issue: `${REPO}#577`,
+        ...GATED_BASE,
+        probeTimeout: "P2D",
+        blockedOn: [`${REPO}#578`, `${REPO}#579`],
+        readiness: [{ kind: "http", target: "https://example.com/health" }],
+      }),
+      app,
+    )) as any;
+    assertEquals(res.status, 202);
+    const v = started[0].variables as Record<string, unknown>;
+    assertEquals(v.probeTimeout, "P2D");
+    const probes = v.readinessProbes as { poll?: { timeoutMs?: number } }[];
+    assertEquals(probes.length, 3);
+    for (const p of probes) assertEquals(p.poll?.timeoutMs, 2 * 86_400_000);
+    assertEquals(res.body.effective.readiness, { timeout: "P2D", pollEvery: v.probePollEvery });
+  });
+});
+
+test("blockedOn without probeTimeout → the long issue/PR default (P3D), not 30 minutes", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeature(input({ issue: `${REPO}#577`, ...GATED_BASE, blockedOn: [`${REPO}#578`] }), app)) as any;
+    assertEquals(res.status, 202);
+    assertEquals(started[0].variables?.probeTimeout, "P3D");
+    assertEquals(res.body.effective.readiness.timeout, "P3D");
+  });
+});
+
+test("invalid probeTimeout → 400 with a field error, nothing started", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeature(
+      input({ issue: `${REPO}#577`, ...GATED_BASE, probeTimeout: "two days", blockedOn: [`${REPO}#578`] }),
+      app,
+    )) as any;
+    assertEquals(res.status, 400);
+    assertEquals(res.body.field, "probeTimeout");
+    assertEquals((res.body.error as string).includes("probeTimeout"), true);
+    assertEquals(started.length, 0);
+  });
+});
+
 // ── human approval before merge (issue #826): threaded through the edge; issue #1041: an explicit
 // `autoMerge: false` alongside `humanApproval: true` is a contradiction → 400, never a silent drop ─
 
