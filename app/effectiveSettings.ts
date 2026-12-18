@@ -262,6 +262,7 @@ export function adoptedEffectiveSettings(
     maxRoundsSource: s.maxRoundsSource,
     ...(s.maxRoundsError !== undefined ? { maxRoundsError: s.maxRoundsError } : {}),
     blockedOn: null,
+    readiness: null,
     autoResolveEscalations: s.autoResolveEscalations,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
     baseBranch: null,
