@@ -48,6 +48,9 @@ export interface OpenPr {
 export interface TrackedIndex {
   managed: ReadonlySet<string>;
   known: ReadonlySet<string>;
+  /** Issue #1379: keys an operator deliberately removed (a `leave:` release or a committed cancel).
+   *  Never auto-adopted — only an explicit operator Adopt/converge re-enters them. */
+  released?: ReadonlySet<string>;
 }
 
 /** Bot logins: any GitHub App actor (`…[bot]`) or one of the EXACT well-known bot handles. Exact match,
@@ -442,7 +445,8 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
         for (const pr of prs) {
           const cls = classifyOpenPr(repo, pr, idx);
           if (cls === "tracked") continue;
-          const decision = discoveryOnly ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
+          const released = idx.released?.has(identityOf(prKeyOf(repo, pr.number))) === true;
+          const decision = discoveryOnly || released ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
           if (decision) {
             try {
               await deps.adopt(prKeyOf(repo, pr.number), decision.autoMerge);
