@@ -184,8 +184,12 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // `waiting`, losing the escalation while no poll pass scans the row any more. Checked BEFORE the
   // unreadable-GitHub fallback (a redelivery during an outage must still replay), and a failed read of
   // the verdict row PROPAGATES (the job fails and is retried) rather than completing without it.
+  // A confirmed MERGED/CLOSED read takes precedence over the replay: the PR may have landed between
+  // the failed completion and this redelivery, and the liveness short-circuit below must confirm it
+  // rather than escalate an already-terminal PR. Replay stays the fallback when GitHub is unreadable.
   const jobKey = job.jobKey == null ? "" : String(job.jobKey);
-  if (deps.readPrRow && jobKey !== "") {
+  const confirmedTerminal = st !== null && ["merged", "closed"].includes(classifyPrLiveness(st));
+  if (deps.readPrRow && jobKey !== "" && !confirmedTerminal) {
     const prKey = String(job.variables.prKey ?? "");
     const parkedRow = prKey ? await deps.readPrRow(app.data, prKey) : null;
     if (replaysNoHeadRunVerdict(parkedRow, jobKey)) {

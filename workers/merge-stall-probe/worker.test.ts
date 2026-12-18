@@ -329,6 +329,21 @@ test("merge-stall-probe: a redelivery while GitHub is unreadable still replays t
   assertEquals(((await handler({ ...job, jobKey: "42" }, app)) as Record<string, unknown>).mergeState, "waiting");
 });
 
+for (const terminal of ["merged", "closed"] as const) {
+  test(`merge-stall-probe: a redelivery that reads a ${terminal} PR confirms the terminal state instead of replaying no-head-run (PR #1307)`, async () => {
+    const handler = makeHandler({
+      readState: () => Promise.resolve(state({ state: terminal, merged: terminal === "merged" })),
+      readProtocol: () => Promise.resolve(REOPEN),
+      isUpdatePending: () => false,
+      now: () => Date.parse("2026-01-01T01:00:00Z"),
+      readPrRow: async () => ({ status: "merging", no_head_run_job_key: "41" }) as never,
+    });
+    const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+    const app: any = { log: noopLog(), data: {} };
+    assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "ready");
+  });
+}
+
 test("merge-stall-probe: a failed read of the verdict row propagates instead of completing without it (PR #1307)", async () => {
   const handler = makeHandler({
     readState: () => Promise.reject(new Error("github down")),
