@@ -220,9 +220,19 @@ export function reconcileAdoption(req: AdoptionRequest, report: AdoptionReport):
   }
   if (req.dependsOn !== undefined) {
     const prior = new Set(report.dependsOnBefore);
-    if (report.dependsOnAfter.some((k) => !prior.has(k))) {
+    const discarded = report.dependsOnDiscarded ?? [];
+    const added = report.dependsOnAfter.some((k) => !prior.has(k));
+    if (added) {
       out.applied.push({ field: "dependsOn", from: report.dependsOnBefore, to: report.dependsOnAfter });
-    } else out.unchanged.push("dependsOn");
+    }
+    // A discarded reference is reported as ignored WITH its reason, never folded into "unchanged"
+    // (issue #1328): the caller asked for it and it did not take effect.
+    if (discarded.length > 0) {
+      out.ignored.push({
+        field: "dependsOn",
+        reason: `discarded ${discarded.map((d) => `"${d.ref}" (${d.reason})`).join(", ")}`,
+      });
+    } else if (!added) out.unchanged.push("dependsOn");
   }
   return out;
 }

@@ -114,3 +114,23 @@ test("reconcileAdoption: an unreadable live budget is never unchanged — the re
   assertEquals(r.ignored.map((i) => i.field), ["maxRounds"]);
   assertEquals(/could not be read: engine down/.test(r.ignored[0]?.reason ?? ""), true);
 });
+
+test("reconcileAdoption: discarded dependency references are ignored with a reason, not unchanged (issue #1328)", () => {
+  const snap = { autoMerge: true, autoResolveEscalations: false, maxRounds: 10, maxRoundsSource: "explicit" as const, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const r = reconcileAdoption(
+    { dependsOn: ["garbage"] },
+    { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: [], dependsOnDiscarded: [{ ref: "garbage", reason: "not a PR reference" }] },
+  );
+  assertEquals(r.unchanged, []);
+  assertEquals(r.ignored.length, 1);
+  assertEquals(r.ignored[0]?.field, "dependsOn");
+  assertEquals(/garbage.*not a PR reference/.test(r.ignored[0]?.reason ?? ""), true);
+  const mixed = reconcileAdoption(
+    { dependsOn: ["o/r#2", "o/r#1"] },
+    { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: ["o/r#2"], dependsOnDiscarded: [{ ref: "o/r#1", reason: "a PR cannot depend on itself" }] },
+  );
+  assertEquals(mixed.applied.map((a) => a.field), ["dependsOn"]);
+  assertEquals(mixed.ignored.map((a) => a.field), ["dependsOn"]);
+  const none = reconcileAdoption({ dependsOn: [] }, { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(none.unchanged, ["dependsOn"]);
+});
