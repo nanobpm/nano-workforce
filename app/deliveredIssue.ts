@@ -284,8 +284,6 @@ export async function releaseIssueSettle(data: DataLayer, run: MergedRunRow): Pr
 
 /** Settle instance key → feature key, for the Tasks-inbox subject link (claims and sentinels excluded). */
 export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, string>> {
-  const rows = await data
-    .open()
-    .query<{ feature_key: string; settle_key: string }>(`SELECT feature_key, settle_key FROM feature_issue_settles WHERE settle_key NOT IN (?, 'pre-1511')`, [ISSUE_SETTLE_CLAIM]);
-  return new Map(rows.map((r) => [r.settle_key, r.feature_key]));
+  const rows = await data.table<{ feature_key: string; settle_key: string }>("feature_issue_settles", "settle_key").find({});
+  return new Map(rows.filter((r) => r.settle_key !== ISSUE_SETTLE_CLAIM && r.settle_key !== "pre-1511").map((r) => [r.settle_key, r.feature_key]));
 }
