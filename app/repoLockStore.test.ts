@@ -318,3 +318,20 @@ test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnatio
   const row = raw.prepare(`SELECT state, mode, process_key FROM repo_locks WHERE run_key = ?`).get(restarted) as Record<string, string>;
   assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
 });
+
+test("PR #1504 review: while a restarted plan's key is unbound, a delayed OLD acquire cannot take the lock", async () => {
+  const { data, raw, engine } = world();
+  raw
+    .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES (?, ?, 9, 'u', 'planning', NULL, 't', 't')`)
+    .run("o/r#7", REPO);
+  const runKey = lockRunKeyOf({ planKey: "o/r#7" }) ?? "";
+  // Keyless window: neither the stale old instance nor the not-yet-bound new one may acquire.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-old" })).granted, false);
+  assertEquals((raw.prepare(`SELECT COUNT(*) AS n FROM repo_locks WHERE run_key = ?`).get(runKey) as { n: number }).n, 0);
+  // Once startPlan binds the new key, the (woken) new incarnation's acquire is granted and owns the row.
+  raw.prepare(`UPDATE plans SET process_key = 'p-new' WHERE plan_key = 'o/r#7'`).run();
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-new" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-old" })).granted, false);
+  const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = ?`).get(runKey) as Record<string, string>;
+  assertEquals({ ...row }, { state: "held", process_key: "p-new" });
+});

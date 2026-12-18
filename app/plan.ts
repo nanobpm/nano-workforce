@@ -37,6 +37,7 @@ import { clearExclusions } from "./mergeExclusion.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
+import { lockRunKeyOf, wakeLockWaiter } from "./repoLockStore.ts";
 import { clearTaskDeltas } from "./taskDelta.ts";
 
 /** The BPMN process this module drives (resources/processes/plan-fanout.bpmn). */
@@ -1132,10 +1133,29 @@ export async function startPlan(
     // launch failure rather than a silent `{}` that would degrade every slice to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base),
   };
-  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PLAN_PROCESS_ID, variables: seeded });
+  let processInstanceKey: unknown;
+  try {
+    ({ processInstanceKey } = await engine.createInstance({ processDefinitionId: PLAN_PROCESS_ID, variables: seeded }));
+  } catch (err) {
+    // Dispatch-failure recovery (PR #1504 review): a failed create must not leave the row `planning`
+    // with no key — `alreadyRunning` would refuse every retry and the keyless-plan poller skips it. Fold
+    // it to `failed` (re-admittable) unless a concurrent launch already bound a key. If the create in
+    // fact landed engine-side, that orphan stays fenced: it never gets a bound key, so its lock acquire
+    // (exact incarnation match) and its process_key-CAS folds cannot touch the row.
+    const row = await table.get(parsed.planKey);
+    if (row && row.process_key == null && row.status === "planning") {
+      await table.update(parsed.planKey, { status: "failed", updated_at: now() });
+    }
+    throw err;
+  }
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    // The instance may already have reached `lock-acquire` and been refused by the exact incarnation
+    // fence while its key was unbound: wake it now that the key is bound (a lost wake falls back to
+    // the lock-recheck timer).
+    const runKey = lockRunKeyOf({ planKey: parsed.planKey });
+    if (runKey) await wakeLockWaiter(engine, runKey);
   }
   return { planKey: parsed.planKey, processKey, effective: deriveEffectiveSettings(seeded) };
 }

@@ -173,6 +173,58 @@ test("re-plan clears the stale process_key before createInstance returns", async
   assertEquals(stores.plans.rows[0].process_key, "NEW-PI");
 });
 
+// PR #1504 review: binding the new key wakes the lock waiter, and a failed createInstance leaves a
+// re-admittable (terminal) row instead of a keyless `planning` row that refuses every retry.
+test("re-plan wakes the plan's lock waiter once the new key is bound", async () => {
+  const PLAN_KEY = "owner/repo#10";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const published: any[] = [];
+  const engine = {
+    createInstance: () => Promise.resolve({ processInstanceKey: "NEW-PI" }),
+    publishMessage: (m: any) => {
+      published.push({ ...m, keyAtWake: stores.plans.rows[0].process_key });
+      return Promise.resolve();
+    },
+  } as any;
+  const issue = { repo: "owner/repo", number: 10, url: "https://github.com/owner/repo/issues/10", planKey: PLAN_KEY };
+  await startPlan(memData(stores), engine, issue, "epic/x");
+  assertEquals(published, [{ name: "lock-granted", correlationKey: `plan:${PLAN_KEY}`, variables: {}, keyAtWake: "NEW-PI" }]);
+});
+
+test("a failed createInstance leaves the plan re-admittable, and a retry starts it", async () => {
+  const PLAN_KEY = "owner/repo#11";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  let fail = true;
+  const engine = {
+    createInstance: () => (fail ? Promise.reject(new Error("engine down")) : Promise.resolve({ processInstanceKey: "RETRY-PI" })),
+  } as any;
+  const issue = { repo: "owner/repo", number: 11, url: "https://github.com/owner/repo/issues/11", planKey: PLAN_KEY };
+  let threw = false;
+  try {
+    await startPlan(memData(stores), engine, issue, "epic/x");
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(stores.plans.rows[0].status, "failed");
+  assertEquals(stores.plans.rows[0].process_key, null);
+  fail = false;
+  const res = await startPlan(memData(stores), engine, issue, "epic/x");
+  assertEquals(res.processKey, "RETRY-PI");
+  assertEquals(stores.plans.rows[0].status, "planning");
+  assertEquals(stores.plans.rows[0].process_key, "RETRY-PI");
+});
+
 function memData(stores: Record<string, { rows: any[]; key: string }>) {
   return {
     table: withTrackingViews((name: string, key: string) =>
