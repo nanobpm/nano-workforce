@@ -104,7 +104,9 @@ the worker fence says held), and do not bother writing a result.
      every subject). Check every commit subject when `squash_merge_commit_message` is
      `COMMIT_MESSAGES`, when `allow_merge_commit` or `allow_rebase_merge` is true (the
      original commits land), or when the settings are unreadable (fail safe). When `squash_merge_commit_title` is
-     `PR_TITLE` (and no merge/rebase merge is allowed) commit subjects can be ignored.
+     `PR_TITLE`, commit subjects can be ignored **only** when `squash_merge_commit_message`
+     is also `PR_BODY` or `BLANK` and no merge/rebase merge is allowed (under
+     `COMMIT_MESSAGES` the subjects ride in the squash body, so check them).
 
    **Then, when the rules above call for it, scan the PR's commit messages for the same closing keywords.** Use the
    **full commit history** — fetch base and head, then

@@ -185,4 +185,10 @@ test("scope-classify.md: commit bodies are scanned only when the repo's squash m
     /exemption does \*\*not\*\* apply under `commit_messages`/.test(lower),
     "the multi-commit subject exemption must not apply under COMMIT_MESSAGES",
   );
+  // The PR_TITLE exemption is limited the same way: subjects ride in a COMMIT_MESSAGES squash body.
+  assert(
+    /`pr_title`, commit subjects can be ignored \*\*only\*\* when `squash_merge_commit_message`\s+is also `pr_body` or `blank`/.test(lower),
+    "the PR_TITLE subject exemption must be restricted to PR_BODY/BLANK",
+  );
+  assert(!/`pr_title` \(and no merge\/rebase merge is allowed\) commit subjects can be ignored/.test(lower), "must not regress to an unconditional PR_TITLE exemption");
 });
