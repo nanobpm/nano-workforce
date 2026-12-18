@@ -1,4 +1,8 @@
+<<<<<<<< HEAD:db/migrations/180_feature_prerequisites.sql
 -- 180_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
+========
+-- 214_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
+>>>>>>>> 1d5d45f (chore: renumber #1384 migrations to 214-216 after main took 211):db/migrations/214_feature_prerequisites.sql
 --
 -- When an implement agent reports that its subject code exists only on an unmerged PR
 -- (`status: "waiting"` + `blockedOnPr`, or an escalation that names one), the implement cell records
