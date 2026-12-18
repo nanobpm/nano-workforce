@@ -47,6 +47,16 @@ for (const file of ["feature.bpmn", "plan-fanout.bpmn"]) {
     assert.ok(end);
     assert.ok(into("EndLockAbandoned").length === 1);
   });
+
+  // PR #1504 review: an abandon that only releases the lock ends COMPLETED with a live row, which the
+  // completion reconcilers fold to a success outcome. Every lock abandon must PERSIST the abandon.
+  test(`${file}: the abandon edge records the abandonment before ending`, () => {
+    const recorder = file === "feature.bpmn" ? "pr.record-feature-abandoned" : "pr.record-plan-abandoned";
+    const [src] = into("EndLockAbandoned");
+    const task = new RegExp(`<bpmn:serviceTask id="${src}"[^>]*>\\s*<bpmn:extensionElements>\\s*<zeebe:taskDefinition type="([^"]+)"`).exec(proc);
+    assert.equal(task?.[1], recorder);
+    assert.deepEqual(into(src ?? ""), ["lock-release-abandoned"]);
+  });
 }
 
 test("the lock-drain escalation is a registered, human-only decision with a deployed form", () => {

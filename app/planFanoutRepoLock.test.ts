@@ -32,7 +32,11 @@ test("every top-level end event of the started plan is reached only through lock
   const ends = [...proc.matchAll(/<bpmn:endEvent id="([^"]+)"/g)].map((m) => m[1]);
   for (const end of ["End", "EndTasklessDone", "EndLockAbandoned"]) {
     assertEquals(ends.includes(end), true);
-    for (const src of into(end)) assertEquals(taskType(src), "lock.release", `${end} via ${src}`);
+    for (let src of into(end)) {
+      // The lock-abandon edge records the abandonment AFTER releasing the lock (PR #1504 review).
+      if (taskType(src) === "pr.record-plan-abandoned") [src] = into(src);
+      assertEquals(taskType(src), "lock.release", `${end} via ${src}`);
+    }
   }
 });
 

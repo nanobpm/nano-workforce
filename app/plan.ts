@@ -1138,3 +1138,22 @@ export async function startPlan(
 
 /** The implement-cell's per-type SLA seed (issue #1336) for a plan run on the global default. */
 const IMPLEMENT_SLA = agentSlaForJobType({ timeout: AGENT_SLA_TIMEOUT, source: "default" }, "senior:feature");
+
+/** The `outcome` a plan carries when a human abandons it after its repo-lock wait timed out
+ *  (plan-fanout.bpmn `lock-drain-escalation`, issue #1318). */
+export const PLAN_LOCK_ABANDONED_OUTCOME = "repo lock never drained (abandoned)";
+
+/** Persist a human's lock-drain abandon on the EXACT plan incarnation the instance owns: a guarded CAS
+ * on plan_key + process_key + a live base status, so a resubmitted plan is never clobbered and a
+ * retried job is idempotent. Without it the instance ends COMPLETED with a taskless `planning` row,
+ * and {@link pollTasklessPlanTermination} (app/service.ts) would fold it to `done` / "planner emitted
+ * no tasks", losing the operator's decision. Returns whether a row was changed. */
+export async function foldAbandonedPlan(data: DataLayer, planKey: string, processKey: string, outcome: string): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "plans" SET "status" = ?, "outcome" = ?, "updated_at" = ? WHERE "plan_key" = ? AND "process_key" = ? AND "status" IN (?, ?)`,
+      ["abandoned", outcome, new Date().toISOString(), planKey, processKey, "planning", "dispatched"],
+    );
+  return res.changed > 0;
+}
