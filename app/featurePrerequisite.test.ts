@@ -62,3 +62,13 @@ test("review #1392: the attempt's own draft PR is never its prerequisite", () =>
   // A different parent is still detected alongside the attempt's own PR.
   assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "o/r#3", pr: "o/r#7" }), "o/r#3");
 });
+
+test("stacking on a PR alone is not a prerequisite wait (a decision question still escalates)", () => {
+  assertEquals(
+    detectPrerequisite({
+      status: "escalated",
+      question: "I followed the operator instruction to stack on o/r#7, but need a decision: keep v1 or v2 of the API?",
+    }),
+    null,
+  );
+});

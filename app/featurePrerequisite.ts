@@ -79,7 +79,7 @@ export function prRefsIn(text: string, repo?: string | null): string[] {
 
 /** Wording that says the work is blocked on a PR that has not merged yet (the "wait or stack?" shape). */
 const UNMERGED_PREREQUISITE =
-  /\b(unmerged|not (?:yet )?merged|hasn'?t (?:been )?merged|has not (?:been )?merged|until .{0,80}\bmerge[sd]?\b|wait(?:ing)? (?:for|on|until) .{0,80}\bmerge|only exists? (?:on|in) .{0,80}\b(?:PR|pull request|branch)|stack(?:ed)? on)\b/i;
+  /\b(unmerged|not (?:yet )?merged|hasn'?t (?:been )?merged|has not (?:been )?merged|until .{0,80}\bmerge[sd]?\b|wait(?:ing)? (?:for|on|until) .{0,80}\bmerge|only exists? (?:on|in) .{0,80}\b(?:PR|pull request|branch))\b/i;
 
 /** The prerequisite PR a finished implement attempt is blocked on, or null. Pure.
  *
