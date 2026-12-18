@@ -23,7 +23,7 @@ import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
-import { freshHeadRunExhaustedFor, type PullRequest, parkForNoHeadRunEscalation } from "../../app/service.ts";
+import { freshHeadRunExhaustedFor, type PullRequest, parkForNoHeadRunEscalation, replaysNoHeadRunVerdict } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -75,7 +75,7 @@ export interface StallProbeDeps {
   readPrRow?: (data: DataLayer, prKey: string) => Promise<PullRequest | null>;
   /** Atomically park the row non-pollable (`waiting_merge` → `merging`) AND reset the fresh-head-run
    * budget before routing `no-head-run`; false when the row already left `waiting_merge`. */
-  resetFreshHeadRun?: (data: DataLayer, prKey: string, prev: PullRequest) => Promise<boolean>;
+  resetFreshHeadRun?: (data: DataLayer, prKey: string, prev: PullRequest, jobKey: string) => Promise<boolean>;
 }
 
 /** Per-head stall accounting carried across probes in process variables (issue #1215). */
@@ -201,6 +201,26 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
   }
+  // PR #1307 review: a redelivery of the job whose park already recorded `no-head-run` (its completion
+  // failed after the park) replays that verdict — the parked `merging` row would otherwise read as
+  // `waiting`, losing the escalation while no poll pass scans the row any more.
+  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  if (deps.readPrRow && jobKey !== "") {
+    const prKey = String(job.variables.prKey ?? "");
+    const parkedRow = prKey ? await deps.readPrRow(app.data, prKey).catch(() => null) : null;
+    if (replaysNoHeadRunVerdict(parkedRow, jobKey)) {
+      app.log.info("merge-stall-probe: replaying the parked no-head-run verdict on redelivery", { prKey, jobKey });
+      return {
+        mergeState: "no-head-run",
+        updatePending: false,
+        failingChecks: st.failingChecks,
+        failingChecksList: st.failingCheckNames.join("\n"),
+        reviewThreads: st.unresolvedThreads,
+        pendingChecks: st.pendingCheckNames.length,
+        ...account(st.headRefOid || null, "no-head-run", []),
+      };
+    }
+  }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
   let mergeState: ReturnType<typeof classifyMergeability> | "no-head-run" = classifyMergeability(st, protocol ?? undefined);
 
@@ -246,7 +266,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       // One CAS write parks the row non-pollable and resets the budget together, so no concurrent
       // poll can start another destructive nudge before `pr.persist-escalation` lands. Only route the
       // escalation when WE won the park; a row that already left `waiting_merge` was handled elsewhere.
-      const parked = deps.resetFreshHeadRun ? await deps.resetFreshHeadRun(app.data, prKey, row) : true;
+      const parked = deps.resetFreshHeadRun ? await deps.resetFreshHeadRun(app.data, prKey, row, jobKey) : true;
       if (parked) {
         app.log.info("merge-stall-probe: fresh-head-run nudges exhausted — escalating no-head-run", { prKey, head: st.headRefOid });
         mergeState = "no-head-run";

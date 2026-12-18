@@ -267,10 +267,10 @@ for (const outcome of ["left-closed", "ok", "failed"] as const) {
 // claim for a NEW head makes the park lose instead of clearing that head's live claim.
 function parkData(row: PullRequest): { data: DataLayer; row: PullRequest } {
   const exec = async (_sql: string, p: unknown[]) => {
-    const same = row.pr_key === p[2] && row.status === p[3] && (row.fresh_head_run_head ?? null) === p[4] &&
-      (row.fresh_head_run_attempts ?? null) === p[5] && (row.fresh_head_run_at ?? null) === p[6];
+    const same = row.pr_key === p[3] && row.status === p[4] && (row.fresh_head_run_head ?? null) === p[5] &&
+      (row.fresh_head_run_attempts ?? null) === p[6] && (row.fresh_head_run_at ?? null) === p[7];
     if (!same) return { changed: 0 };
-    Object.assign(row, { status: p[0], fresh_head_run_head: null, fresh_head_run_attempts: 0, fresh_head_run_at: null });
+    Object.assign(row, { status: p[0], no_head_run_job_key: p[1], fresh_head_run_head: null, fresh_head_run_attempts: 0, fresh_head_run_at: null });
     return { changed: 1 };
   };
   return { data: { open: () => ({ exec }) } as unknown as DataLayer, row };
@@ -287,8 +287,9 @@ test("parkForNoHeadRunEscalation: a budget claimed for a new head since the prob
 test("parkForNoHeadRunEscalation: an unchanged exhausted budget parks and resets (PR #1307)", async () => {
   const seen = { fresh_head_run_head: "old", fresh_head_run_attempts: 5, fresh_head_run_at: "2026-01-01T00:00:00Z" };
   const { data, row } = parkData({ ...prRow(), status: "waiting_merge", ...seen });
-  assertEquals(await parkForNoHeadRunEscalation(data, "o/r#1", seen), true);
+  assertEquals(await parkForNoHeadRunEscalation(data, "o/r#1", seen, "77"), true);
   assertEquals(row.status, "merging");
+  assertEquals(row.no_head_run_job_key, "77"); // the verdict is persisted with the park, keyed by job
   assertEquals(row.fresh_head_run_head, null);
 });
 

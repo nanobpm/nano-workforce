@@ -550,6 +550,8 @@ export interface PullRequest {
   // when the last one fired — the bounded, backed-off retry state of the fresh-head-run remedy.
   fresh_head_run_attempts?: number | null;
   fresh_head_run_at?: string | null;
+  /** PR #1307 review: the merge-stall-probe job key whose park recorded a `no-head-run` verdict. */
+  no_head_run_job_key?: string | null;
   // Cooperative abandon check (015_pr_abandon_token.sql, issue #76): the per-PR capability token a
   // running agent curls (GET /app/api/hooks/abandon?token=…) to learn whether this run was cancelled before
   // it performs a side effect. Minted at submit, reused across the convergence + merge instances.
@@ -4164,16 +4166,21 @@ export async function parkForNoHeadRunEscalation(
   data: DataLayer,
   prKey: string,
   prev: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_attempts" | "fresh_head_run_at">,
+  jobKey: string | null = null,
 ): Promise<boolean> {
+  // PR #1307 review: the `no-head-run` verdict is persisted keyed by the probing job IN THE SAME
+  // statement as the park, so a redelivery after a failed job completion replays it
+  // ({@link replaysNoHeadRunVerdict}) instead of reading the parked `merging` row as `waiting`.
   // PR #1307 review: compare the budget the probe JUDGED exhausted too — a concurrent claim for a new
   // head changes these columns, so the park loses instead of clearing that head's live claim.
   const res = await data
     .open()
     .exec(
-      "UPDATE pull_requests SET status = ?, fresh_head_run_head = NULL, fresh_head_run_attempts = 0, fresh_head_run_at = NULL, updated_at = ? " +
+      "UPDATE pull_requests SET status = ?, no_head_run_job_key = ?, fresh_head_run_head = NULL, fresh_head_run_attempts = 0, fresh_head_run_at = NULL, updated_at = ? " +
         "WHERE pr_key = ? AND status = ? AND fresh_head_run_head IS ? AND fresh_head_run_attempts IS ? AND fresh_head_run_at IS ?",
       [
         "merging",
+        jobKey,
         now(),
         prKey,
         "waiting_merge",
@@ -4183,6 +4190,12 @@ export async function parkForNoHeadRunEscalation(
       ],
     );
   return res.changed > 0;
+}
+
+/** PR #1307 review: true when `jobKey` is the probe job whose park recorded the `no-head-run` verdict
+ * and the row is still parked on `merging` — a redelivered job must replay that verdict. */
+export function replaysNoHeadRunVerdict(row: Pick<PullRequest, "status" | "no_head_run_job_key"> | null, jobKey: string): boolean {
+  return row != null && jobKey !== "" && row.status === "merging" && row.no_head_run_job_key === jobKey;
 }
 
 /** Reset the fresh-head-run retry budget (after the exhausted escalation is raised), so a human's

@@ -288,3 +288,27 @@ test("merge-stall-probe: an unreadable PR row never fabricates no-head-run (PR #
   const { out } = await runWithRow(null);
   assertEquals(out.mergeState, "waiting");
 });
+
+test("merge-stall-probe: a redelivery after a failed completion replays the parked no-head-run verdict (PR #1307)", async () => {
+  // The row as the first delivery's park left it: `merging`, budget reset, verdict keyed by job.
+  const row: Record<string, unknown> = { fresh_head_run_head: "abc", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z", status: "waiting_merge" };
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => ({ ...row }) as never,
+    resetFreshHeadRun: async (_d, _k, _prev, jobKey) => {
+      if (row.status !== "waiting_merge") return false;
+      Object.assign(row, { status: "merging", no_head_run_job_key: jobKey, fresh_head_run_head: null, fresh_head_run_attempts: 0, fresh_head_run_at: null });
+      return true;
+    },
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
+  // Job completion failed; the engine redelivers the SAME job against the parked row.
+  assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
+  // A different job never replays another job's verdict.
+  assertEquals(((await handler({ ...job, jobKey: "42" }, app)) as Record<string, unknown>).mergeState, "waiting");
+});
