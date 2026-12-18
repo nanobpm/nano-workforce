@@ -523,6 +523,7 @@ test("mountCapacity: a transient refresh failure keeps the last view mounted, fl
   const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
   try {
     await settle();
+    assertEquals(host.querySelector('[data-part="stale"]')?.textContent, "", "empty live region mounted with the view");
     openTable(host, toggle, "utilisation");
     const table = host.querySelector('details[data-chart="utilisation"] table');
     fail = true;
@@ -533,9 +534,10 @@ test("mountCapacity: a transient refresh failure keeps the last view mounted, fl
     assertEquals(host.querySelectorAll('[data-part="stale"]').length, 1, "one stale notice");
     assert(host.querySelector('[data-part="stale"]')?.textContent?.includes("HTTP 503"));
     assertEquals(host.querySelector('[data-part="stale"]')?.getAttribute("role"), "status");
+    assert(host.querySelector('[data-part="stale"]')?.textContent?.includes("range 24h, job type all, host all"), "names the shown filters");
     fail = false;
     await pollOnce(1000);
-    assertEquals(host.querySelector('[data-part="stale"]'), null, "notice cleared");
+    assertEquals(host.querySelector('[data-part="stale"]')?.textContent, "", "notice cleared, region kept mounted");
     assertEquals(counter.writes, 1);
   } finally {
     stop();

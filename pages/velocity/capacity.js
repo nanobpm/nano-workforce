@@ -244,7 +244,9 @@ export function renderCapacity(s, opts = {}) {
       return `<section class="capacity-chart"><h3>${esc(title)}</h3><div data-svg="${esc(id)}">${svg}</div>${renderChartDisclosure(id, title, table, open)}</section>`;
     })
     .join("");
-  return `<div class="velocity capacity"><div data-part="head">${head}</div>${body}</div>`;
+  // An EMPTY live region is mounted with the view so a later stale notice is announced when its
+  // text changes (a region inserted already populated may not be read out).
+  return `<div class="velocity capacity"><p data-part="stale" role="status"></p><div data-part="head">${head}</div>${body}</div>`;
 }
 
 /**
@@ -335,14 +337,19 @@ export function mountCapacity(host, opts = {}) {
     }
     return true;
   }
-  function markStale(msg) {
-    const root = host.querySelector?.(".velocity.capacity");
-    if (!root) return false;
-    const text = `Could not refresh capacity (${msg}); showing the last loaded data.`;
-    const el = root.querySelector(`[data-part="stale"]`);
-    if (el) el.innerHTML = text;
-    else root.insertAdjacentHTML("afterbegin", `<p class="err" data-part="stale" role="status">${text}</p>`);
+  // The filters the DISPLAYED values were loaded with: a failed filter change leaves the select on
+  // the new choice while the view still shows these, so the stale notice names them.
+  let shownSel = null;
+  function setStale(text) {
+    const el = host.querySelector?.(`[data-part="stale"]`);
+    if (!el) return false;
+    if (el.textContent !== text) el.textContent = text; // identical update: no re-announcement
     return true;
+  }
+  function markStale(msg) {
+    const s = shownSel ?? sel;
+    const filters = `range ${s.since}, job type ${s.jobType || "all"}, host ${s.host || "all"}`;
+    return setStale(`Could not refresh capacity (${msg}); showing the last loaded data (${filters}).`);
   }
   function draw() {
     if (disposed || !body) return;
@@ -367,15 +374,17 @@ export function mountCapacity(host, opts = {}) {
       if (mine === seq) {
         body = json;
         width = chartWidthFor(host);
-        host.querySelector?.(`[data-part="stale"]`)?.remove?.();
+        shownSel = { ...sel };
         draw();
+        setStale("");
       }
     } catch (e) {
       if (mine === seq) {
-        const msg = esc(e?.message ?? e);
+        const raw = String(e?.message ?? e);
+        const msg = esc(raw);
         // A transient failure keeps the last successful view (and the focus/open tables in it)
         // mounted, announcing that it is stale; the next successful refresh clears the notice.
-        if (body && shown && markStale(msg)) return;
+        if (body && shown && markStale(raw)) return;
         body = null;
         render(`err:${msg}`, () => `<div class="velocity capacity"><p class="err">Could not load capacity: ${msg}</p></div>`);
       }

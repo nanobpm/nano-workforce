@@ -14,7 +14,8 @@
   margin: 0 0 8px;
 }
 
-.velocity .err {
+.velocity .err,
+.velocity [data-part="stale"] {
   color: #ff6b6b;
 }
 
@@ -183,4 +184,8 @@
 .quota-table td {
   padding: 2px 12px 2px 0;
   text-align: left;
+}
+/* The stale live region is mounted empty with the view (issue #1327); hide it until it has text. */
+.velocity [data-part="stale"]:empty {
+  display: none;
 }
