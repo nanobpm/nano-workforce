@@ -7,6 +7,41 @@ export function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 }
 
+/** The fallback chart width (viewBox units) when the container can't be measured (e.g. under Node). */
+export const DEFAULT_CHART_WIDTH = 800;
+/** The narrowest chart we draw; below it the axis labels collide. */
+export const MIN_CHART_WIDTH = 320;
+
+/**
+ * The chart width for a container: its measured CSS width (so one viewBox unit is one CSS pixel and a
+ * wider page draws a wider chart at the same height — issue #1340), floored at MIN_CHART_WIDTH.
+ * Falls back to DEFAULT_CHART_WIDTH when the container has no measurable width. Pure.
+ * @param {{ clientWidth?: number } | null | undefined} host
+ */
+export function chartWidthFor(host) {
+  const w = Math.round(Number(host?.clientWidth ?? 0));
+  if (!Number.isFinite(w) || w <= 0) return DEFAULT_CHART_WIDTH;
+  return Math.max(MIN_CHART_WIDTH, w);
+}
+
+/**
+ * Call `onResize` whenever `host`'s chart width changes. Returns a cleanup. A no-op where
+ * ResizeObserver is unavailable (Node tests).
+ */
+export function observeChartWidth(host, onResize) {
+  const RO = globalThis.ResizeObserver;
+  if (typeof RO !== "function" || !host) return () => {};
+  let width = chartWidthFor(host);
+  const ro = new RO(() => {
+    const next = chartWidthFor(host);
+    if (next === width) return;
+    width = next;
+    onResize(next);
+  });
+  ro.observe(host);
+  return () => ro.disconnect();
+}
+
 /** A "nice" y-axis ceiling and tick step for a max value. */
 export function yScale(max, integer = false) {
   if (max <= 0) return { top: 1, step: 1 };
@@ -30,7 +65,7 @@ function fmtTick(v) {
  * @param {{ width?: number, height?: number, label?: string, className?: string, points?: boolean, yMax?: number, integer?: boolean }} [opts]
  */
 export function renderLineChartSvg(labels, lines, opts = {}) {
-  const W = opts.width ?? 800;
+  const W = opts.width ?? DEFAULT_CHART_WIDTH;
   const H = opts.height ?? 320;
   const pad = { l: 48, r: 16, t: 16, b: 32 };
   const iw = W - pad.l - pad.r;

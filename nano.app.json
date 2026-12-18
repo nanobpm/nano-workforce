@@ -434,6 +434,7 @@
     "pages": {
       "enabled": true,
       "pagesDir": "pages",
+      "pageWidth": "wide",
       "homePage": "overview",
       "sourceName": "app",
       "gridLayout": "cards"
