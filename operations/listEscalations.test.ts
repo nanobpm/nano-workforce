@@ -423,7 +423,60 @@ test("listEscalations: one task's failing enrichment never blocks ingesting the 
   try {
     const res = await callList(faulty);
     assertEquals(res.status, 200);
-    assertEquals(res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(), ["ut-a", "ut-b"]);
+    // ut-b is ingested despite ut-a's failure. ut-a is a PR answer task: un-enriched, it might be a
+    // human-only assessment, so it fails CLOSED (left unprojected) rather than projected bare.
+    assertEquals(res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(), ["ut-b"]);
+  } finally {
+    resetEngine();
+  }
+});
+
+test("listEscalations: failed enrichment preserves an already-enriched row (its human-only question survives) (issue #1479 review)", async () => {
+  const question = "Needs a closer look: human assessment for head 68de21c0aaaa";
+  const { app, stores } = memApp([utRow({ user_task_key: "ut-keep", process_key: "pi-k", element_id: "wait-answer", question })], []);
+  const base = app.data;
+  const data = {
+    table: (n: string, pk: string) => {
+      const t = base.table(n, pk);
+      if (n !== "escalations") return t;
+      return {
+        ...t,
+        find: async () => {
+          throw new Error("read model unavailable");
+        },
+      };
+    },
+  };
+  // biome-ignore lint/suspicious/noExplicitAny: test harness cast, mirrors sibling op tests
+  const faulty = { ...app, data } as any as AppApi;
+  engineFetch = engineReportingTasks([
+    { userTaskKey: "ut-keep", elementId: "wait-answer", processInstanceKey: "pi-k" },
+    { userTaskKey: "ut-new", elementId: "feature-blocked", processInstanceKey: "pi-n" },
+  ]);
+  try {
+    const res = await callList(faulty);
+    assertEquals(res.status, 200);
+    const kept = stores.user_tasks.find((r: { user_task_key: string }) => r.user_task_key === "ut-keep");
+    assertEquals(kept?.question, question);
+  } finally {
+    resetEngine();
+  }
+});
+
+test("listEscalations: a task adopted after the open snapshot is kept, not hidden or deleted (issue #1479 review)", async () => {
+  const { app, stores } = memApp([], []);
+  let calls = 0;
+  const first = engineReportingTasks([{ userTaskKey: "ut-1", elementId: "feature-blocked", processInstanceKey: "pi-1" }]);
+  const later = engineReportingTasks([
+    { userTaskKey: "ut-1", elementId: "feature-blocked", processInstanceKey: "pi-1" },
+    { userTaskKey: "ut-2", elementId: "feature-blocked", processInstanceKey: "pi-2" },
+  ]);
+  engineFetch = (async (...args: Parameters<typeof fetch>) => (calls++ === 0 ? first(...args) : later(...args))) as typeof fetch;
+  try {
+    const res = await callList(app);
+    assertEquals(res.status, 200);
+    assertEquals(res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(), ["ut-1", "ut-2"]);
+    assertEquals(stores.user_tasks.map((r: { user_task_key: string }) => r.user_task_key).sort(), ["ut-1", "ut-2"]);
   } finally {
     resetEngine();
   }
