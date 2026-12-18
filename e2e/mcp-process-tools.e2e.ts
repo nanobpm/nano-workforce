@@ -111,6 +111,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       consumerPackage: opt("string"),
       agentSlaTimeout: opt("string"),
       exclusive: opt("boolean"),
+      probeTimeout: opt("string"),
     },
   },
   {

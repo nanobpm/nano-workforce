@@ -212,7 +212,12 @@ export const MCP_TOOL_COUNT_BUDGET = 68;
  * RAISE PROVENANCE — 102_000 → 102_800 (issue 1345): the read-only `getGithubUsage` door (see
  * MCP_TOOL_COUNT_BUDGET). Measured 102,306 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 102_800;
+/*
+ * RAISE PROVENANCE — 102_800 → 103_600 (issue 1375): the optional `probeTimeout` input on the
+ * `start_feature` door (an operator-set bound for every readiness probe). Measured 103,405 bytes
+ * serialized. Deliberate, documented growth of an existing door's contract.
+ */
+export const MCP_SURFACE_BYTES_BUDGET = 103_600;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
