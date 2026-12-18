@@ -11,7 +11,7 @@ import { ensureFreshHeadRun, fetchDraftTransitionCount, parseDraftTransitionCoun
 async function withFakeGh(
   isDraft: boolean,
   run: (log: () => string[]) => Promise<void>,
-  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean } = {},
+  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean; undoMsg?: string; readyFail?: boolean } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
   const logFile = join(dir, "calls.log");
@@ -24,6 +24,8 @@ async function withFakeGh(
     `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then if grep -q -- '--undo' '${logFile}'; then echo '{"isDraft":${fail.draftAfterUndo ?? isDraft}}'; else echo '{"isDraft":${isDraft}}'; fi; exit 0; fi`,
     ...(fail.undo ? ['case "$*" in *--undo*) echo boom >&2; exit 1 ;; esac'] : []),
     ...(fail.undoNoop ? ['case "$*" in *--undo*) echo \'! Pull request acme/widgets#7 is already "in draft"\' >&2; exit 0 ;; esac'] : []),
+    ...(fail.undoMsg ? [`case "$*" in *--undo*) echo '${fail.undoMsg}'; exit 0 ;; esac`] : []),
+    ...(fail.readyFail ? ['case "$*" in *--undo*) ;; "pr ready"*) echo boom >&2; exit 1 ;; esac'] : []),
     "exit 0",
   ].join("\n");
   writeFileSync(join(dir, "gh"), script);
@@ -155,4 +157,43 @@ test("ensureFreshHeadRun toggle: an operator convert racing the pre-read (undo i
     },
     { undoNoop: true },
   );
+});
+
+test("ensureFreshHeadRun toggle: a successful convert of a repo whose NAME contains 'already' is not misread as a no-op", async () => {
+  await withFakeGh(
+    false,
+    async (log) => {
+      const res = await ensureFreshHeadRun("acme/already-reviewed", 7, "toggle", async () => {}, async () => true);
+      assertEquals(res, true);
+      assertEquals(log().filter((l) => l.startsWith("pr ready")).length, 2);
+    },
+    { undoMsg: "✓ Pull request acme/already-reviewed#7 is converted to \"draft\"" },
+  );
+});
+
+test("ensureFreshHeadRun toggle: an unreadable count after a real convert persists conversion evidence and leaves the draft (stranded)", async () => {
+  await withFakeGh(false, async (log) => {
+    let owned = false;
+    const res = await ensureFreshHeadRun("acme/widgets", 7, "toggle", async () => {
+      owned = true;
+    }, async () => null);
+    assertEquals(res, "stranded");
+    assertEquals(owned, true);
+    assertEquals(log().filter((l) => l.startsWith("pr ready")), ["pr ready 7 --repo acme/widgets --undo"]);
+  });
+});
+
+test("ensureFreshHeadRun toggle: a failed mark-ready is retried only while ownership still verifies", async () => {
+  for (const [second, readies] of [[false, 1], [null, 1], [true, 2]] as const) {
+    await withFakeGh(
+      false,
+      async (log) => {
+        const proofs: (boolean | null)[] = [true, second];
+        const res = await ensureFreshHeadRun("acme/widgets", 7, "toggle", async () => {}, async () => proofs.shift() ?? null);
+        assertEquals(res, "stranded");
+        assertEquals(log().filter((l) => l === "pr ready 7 --repo acme/widgets").length, readies);
+      },
+      { readyFail: true },
+    );
+  }
 });

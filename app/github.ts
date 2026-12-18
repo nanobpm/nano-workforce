@@ -3403,7 +3403,7 @@ export async function ensureFreshHeadRun(
   number: number | string,
   action: FreshHeadRunAction,
   onConverted?: () => Promise<void>,
-  verifyConverted?: () => Promise<boolean>,
+  verifyConverted?: () => Promise<boolean | null>,
 ): Promise<FreshHeadRunResult> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
 }
@@ -3415,7 +3415,8 @@ async function ensureFreshHeadRunUnfenced(
   onConverted?: () => Promise<void>,
   // Toggle only (PR #1480 review): proves, AFTER the convert, that the PR's draft is the app's own
   // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
-  verifyConverted?: () => Promise<boolean>,
+  // `null` = the proof is UNREADABLE right now (not disproven).
+  verifyConverted?: () => Promise<boolean | null>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3451,8 +3452,18 @@ async function ensureFreshHeadRunUnfenced(
         timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS,
       });
       if (!undo.ok) return (await readIsDraft()) === false ? false : "held";
-      if (/already/i.test(`${undo.stdout}\n${undo.stderr}`)) return "held";
-      if (verifyConverted && !(await verifyConverted().catch(() => false))) return "held";
+      // Match gh's specific no-op diagnostic only — the success message names the repo, which may
+      // itself contain "already" (PR #1480 review).
+      if (/is already\s+["\u201c]?in draft/i.test(`${undo.stdout}\n${undo.stderr}`)) return "held";
+      const proof = verifyConverted ? await verifyConverted().catch(() => null) : true;
+      if (proof === false) return "held";
+      if (proof === null) {
+        // The undo itself converted (exit 0, not the no-op diagnostic) but the count is unreadable: persist
+        // the conversion evidence and leave the PR draft. The restore pass re-verifies the count later
+        // (count === before + 1) before un-drafting, so an unverified hold is never removed.
+        await onConverted?.().catch(() => undefined);
+        return "stranded";
+      }
       // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
       // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
       // fails closed into the hold-aware path.
@@ -3460,6 +3471,9 @@ async function ensureFreshHeadRunUnfenced(
       try {
         await gh(["pr", "ready", n, "--repo", repo]);
       } catch {
+        // The first request may have landed (lost response) and a person may have re-drafted since:
+        // re-prove ownership before retrying, else leave it to the hold-aware restore pass.
+        if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
         try {
           await gh(["pr", "ready", n, "--repo", repo]);
         } catch {

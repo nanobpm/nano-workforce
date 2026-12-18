@@ -4259,7 +4259,7 @@ export async function maybeEnsureFreshHeadRun(
   }
   let toggleUnprovable = false;
   let onConverted: (() => Promise<void>) | undefined;
-  let verifyConverted: (() => Promise<boolean>) | undefined;
+  let verifyConverted: (() => Promise<boolean | null>) | undefined;
   if (action === "toggle" && st.headRefOid) {
     // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
     // be proven app-owned later), fall back below like a refused toggle.
@@ -4274,7 +4274,11 @@ export async function maybeEnsureFreshHeadRun(
         await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
       };
       // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
-      verifyConverted = async () => (await readTransitionCount(repo, number).catch(() => null)) === before + 1;
+      // Unreadable → `null` (unknown, not disproven) so the convert evidence is still persisted.
+      verifyConverted = async () => {
+        const count = await readTransitionCount(repo, number).catch(() => null);
+        return count === null ? null : count === before + 1;
+      };
     }
   }
   const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
