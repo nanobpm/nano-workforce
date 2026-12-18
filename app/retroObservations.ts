@@ -5,6 +5,7 @@
 // unmeasured prior, never measured evidence. Additive and absent-safe: absent / malformed input
 // yields no observations and the retro records exactly as before.
 import type { DataLayer } from "@nanobpm/urban";
+import { isUniqueViolation } from "./blackboard.ts";
 
 /** ProcessOS D1's closed `Role` vocabulary. */
 export const PROCESS_ROLES = ["knowledge", "claim", "constraint", "defect", "handoff", "decision", "note"] as const;
@@ -128,7 +129,6 @@ export async function recordRetroObservations(
 ): Promise<void> {
   const ts = new Date().toISOString();
   const existing = await obsTbl(data).find({ plan_key: planKey });
-  const seen = new Set(existing.map((r) => r.observation_key));
   for (const [idx, o] of observations.entries()) {
     const key = `${planKey}#${idx}`;
     const fields = {
@@ -143,8 +143,15 @@ export async function recordRetroObservations(
       confidence: o.confidence,
       origin: o.origin,
     };
-    if (seen.has(key)) await obsTbl(data).update(key, fields);
-    else await obsTbl(data).insert({ observation_key: key, created_at: ts, ...fields });
+    // Insert-first, falling back to update only on a verified UNIQUE/PK violation (mirrors
+    // `recordRetro`): a find-then-insert races when two deliveries for one plan overlap (both see
+    // no row; one insert wins, the other must update, not fail). Any other failure propagates.
+    try {
+      await obsTbl(data).insert({ observation_key: key, created_at: ts, ...fields });
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+      await obsTbl(data).update(key, fields);
+    }
   }
   for (const r of existing) {
     if (typeof r.idx === "number" && r.idx >= observations.length) await obsTbl(data).delete(r.observation_key);

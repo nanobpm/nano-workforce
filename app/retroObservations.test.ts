@@ -50,7 +50,12 @@ function fakeData() {
   const rows: any[] = [];
   const t = {
     async find(where: any) { return rows.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v)); },
-    async insert(row: any) { rows.push({ ...row }); },
+    async insert(row: any) {
+      if (rows.some((r) => r.observation_key === row.observation_key)) {
+        throw Object.assign(new Error("UNIQUE constraint failed"), { code: "SQLITE_CONSTRAINT_PRIMARYKEY" });
+      }
+      rows.push({ ...row });
+    },
     async update(id: string, patch: any) { Object.assign(rows.find((r) => r.observation_key === id), patch); },
     async delete(id: string) { rows.splice(rows.findIndex((r) => r.observation_key === id), 1); },
   };
@@ -65,4 +70,45 @@ test("record: idempotent on retry and drops stale higher-index rows", async () =
   assertEquals(rows.length, 2);
   await recordRetroObservations(data, "o/r#1", parseProcessObservations([{ observation: "a2" }]));
   assertEquals(rows.map((r) => [r.observation_key, r.observation]), [["o/r#1#0", "a2"]]);
+});
+
+test("record: overlapping deliveries for one plan both complete (PK race is idempotent)", async () => {
+  // A uniqueness-enforcing store whose find() yields before returning, so two overlapping calls both
+  // observe an empty set and race to insert the same primary key.
+  const rows: any[] = [];
+  const t = {
+    async find(where: any) {
+      const snap = rows.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v));
+      await new Promise((r) => setTimeout(r, 5));
+      return snap;
+    },
+    async insert(row: any) {
+      if (rows.some((r) => r.observation_key === row.observation_key)) {
+        throw Object.assign(new Error("UNIQUE constraint failed: plan_retro_observations.observation_key"), {
+          code: "SQLITE_CONSTRAINT_PRIMARYKEY",
+        });
+      }
+      rows.push({ ...row });
+    },
+    async update(id: string, patch: any) { Object.assign(rows.find((r) => r.observation_key === id), patch); },
+    async delete(id: string) { const i = rows.findIndex((r) => r.observation_key === id); if (i >= 0) rows.splice(i, 1); },
+  };
+  const data = { table: () => t } as any;
+  const obs = parseProcessObservations([{ observation: "a" }, { observation: "b" }]);
+  await Promise.all([recordRetroObservations(data, "o/r#1", obs), recordRetroObservations(data, "o/r#1", obs)]);
+  assertEquals(rows.map((r) => r.observation_key).sort(), ["o/r#1#0", "o/r#1#1"]);
+});
+
+test("record: a non-unique insert failure (e.g. FOREIGN KEY) propagates", async () => {
+  const t = {
+    async find() { return []; },
+    async insert() { throw Object.assign(new Error("FOREIGN KEY constraint failed"), { code: "SQLITE_CONSTRAINT_FOREIGNKEY" }); },
+    async update() { throw new Error("must not update"); },
+    async delete() {},
+  };
+  let threw = false;
+  try {
+    await recordRetroObservations({ table: () => t } as any, "o/r#1", parseProcessObservations([{ observation: "a" }]));
+  } catch { threw = true; }
+  assertEquals(threw, true);
 });
