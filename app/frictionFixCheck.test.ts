@@ -26,6 +26,8 @@ import {
   observedSignalCounts,
   parseFindings,
   recordIssueSignals,
+  replayFailedFilings,
+  sweepMarker,
   signalTimeRange,
 } from "./friction.ts";
 
@@ -663,4 +665,50 @@ test("a recovered fix check updates its marked comment instead of posting a dupl
 test("normaliseMessage treats quoted temp and non-temp paths identically", () => {
   assertEquals(normaliseMessage("ENOENT: open '/tmp/work/file'"), normaliseMessage("ENOENT: open '/srv/work/file'"));
   assertEquals(normaliseMessage('ENOENT: open "/var/folders/x/file"'), normaliseMessage('ENOENT: open "/srv/work/file"'));
+});
+
+// ── Review follow-ups: coverage on the sweep-marker branch, replay uses the same filing deps ───
+
+test("a replayed create (sweep marker already on the issue) still persists the issue's coverage", async () => {
+  await withData(async (data) => {
+    await insertSignal(data, "a", "fp", "2026-12-17T05:00:00.000Z");
+    const open = [{ number: 9, url: "u", title: "t", body: `${fingerprintMarker("slug")}\n${sweepMarker("S1")}`, state: "open", stateReason: null }];
+    const { github, calls } = githubStub(open);
+    const res = await fileFindings(
+      {
+        github,
+        config: CONFIG,
+        window: { start: "a", end: "b" },
+        observed: (f) => observedSignalCounts(data, "S1", f),
+        leaseHeld: HELD,
+        evidenceLinks: () => [],
+        recordIssueSignals: (n, f) => recordIssueSignals(data, CONFIG.repo, n, f),
+        sweepKey: "S1",
+      },
+      parseFindings([{ fingerprint: "slug", title: "T", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp"] }]).findings,
+    );
+    assertEquals(res.created, ["u"]);
+    assertEquals(calls, []);
+    assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp"]), [9]);
+  });
+});
+
+test("replaying a failed filing never comments on or reopens a fixed issue, and records coverage", async () => {
+  await withData(async (data) => {
+    await data
+      .open()
+      .exec(
+        "INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, findings, created_at, updated_at) VALUES ('S1', 'a', 'b', 'failed', 1, 1, '', ?, '2026-12-17T05:00:00Z', '2026-12-17T05:00:00Z')",
+        [JSON.stringify([{ fingerprint: "slug", title: "T", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp"] }])],
+      );
+    await insertSignal(data, "old", "fp", "2026-12-17T05:00:00.000Z");
+    await recordIssueSignals(data, CONFIG.repo, 9, ["other"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    const closed = [{ number: 9, url: "u", title: "t", body: fingerprintMarker("slug"), state: "closed", stateReason: "completed" }];
+    const { github, calls } = githubStub(closed);
+    const res = await replayFailedFilings(data, { github, config: CONFIG, leaseHeld: HELD }, new Date("2026-12-17T07:00:00Z"), "S2");
+    assertEquals(res, { replayed: ["S1"], failed: [] });
+    assertEquals(calls, []);
+    assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp"]), [9]);
+  });
 });

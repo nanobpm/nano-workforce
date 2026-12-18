@@ -2028,6 +2028,10 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     const matchUrl = match ? match.url || `https://github.com/${deps.config.repo}/issues/${match.number}` : "";
     // Write-replay reconcile (issue #1077): this sweep already opened the issue on an earlier attempt.
     if (match && marker && match.body.includes(marker)) {
+      // Persist coverage before returning (the original create's coverage write may have failed, or
+      // a sibling finding overlaps this issue) — fenced by the live lease (issue #1382 review).
+      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
+      await deps.recordIssueSignals?.(match.number, fps);
       result.created.push(matchUrl);
       continue;
     }
@@ -2302,7 +2306,7 @@ export async function replayAndRelease(
   if (holder === "") return false;
   if (leaseHeldBy(data, holder, now())) {
     try {
-      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder);
+      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder, holder, now);
       if (r.replayed.length + r.failed.length > 0) onReplay(r);
     } catch (err) {
       onReplay({ error: String(err) });
@@ -2324,7 +2328,7 @@ function recordReplayFiled(db: SyncTx, sweepKey: string, res: FileResult, at: st
   }
 }
 
-export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = ""): Promise<ReplayResult> {
+export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = "", holder?: string, clock: () => Date = () => now): Promise<ReplayResult> {
   const out: ReplayResult = { replayed: [], failed: [] };
   // One dedupe scan per pass, not per replayed sweep (kept current with every create/reopen).
   const issueIndex: { value?: FrictionIssueIndex } = {};
@@ -2341,6 +2345,11 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
           observed: (fps) => observedSignalCounts(data, key, fps),
           leaseHeld: deps.leaseHeld,
           evidenceLinks: (fps) => signalRunUrls(data, key, fps),
+          occurredRange: (fps) => signalTimeRange(data, key, fps),
+          issuesForSignals: (fps) => issuesCoveringSignals(data, deps.config.repo, fps),
+          // Fence coverage writes with the REPLAYING holder, not the failed sweep's key.
+          recordIssueSignals: (n, fps) => recordIssueSignals(data, deps.config.repo, n, fps, clock, holder),
+          hasFix: (n) => fixFor(data, deps.config.repo, n) !== null,
           sweepKey: key,
           issueIndex,
         },
