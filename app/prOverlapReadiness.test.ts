@@ -299,3 +299,42 @@ test("a deps-timeout rewait restores waiting_deps after a stale deps-cleared pub
   assertEquals(st, ["o/r#1:waiting_deps", "o/r#2:merging", "o/r#3:merged"]);
   db.close();
 });
+
+// Issue #1416: a PARKED leader (waiting_deps, held on another pending prerequisite) has no readiness
+// signal of its own — it reads merge-ready by status yet cannot land. It must yield to a ready follower.
+test("a parked leader (waiting_deps on another pending prerequisite) yields to a ready follower", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  const changed = await reevaluateOverlapOrdering(data, "", noIo);
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)"]);
+  // Stable: the new leader is not parked, so the order holds on the next pass.
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  db.close();
+});
+
+test("a waiting_deps leader whose other prerequisites have merged is ready (not parked) and keeps its follower", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "merged" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("two parked PRs never ping-pong: a parked follower does not take the lead from a parked leader", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#8": "converging", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1", "o/r#2->o/r#8 (hard)"]);
+  db.close();
+});
+
+test("overlapHold: parked flags make a side not ready", () => {
+  assertEquals(overlapHold("waiting_deps", "waiting_deps"), "leader-ready");
+  assertEquals(overlapHold("waiting_deps", "waiting_deps", { leaderParked: true }), "swap");
+  assertEquals(overlapHold("waiting_deps", "waiting_deps", { leaderParked: true, followerParked: true }), "follower-not-ready");
+});

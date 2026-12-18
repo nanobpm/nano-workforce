@@ -564,3 +564,59 @@ test("detectPrOverlaps aborts the merge-tree check's signal when its budget expi
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   assertEquals(seen?.aborted, true);
 });
+
+// Issue #1416: the policy descriptor and the whole-table overlap projection are read ONCE per poll
+// pass, not once per waiting_deps PR.
+test("a shared pass cache reads the policy and the overlap projection once across PRs", async () => {
+  const { newOverlapPassCache } = await import("./service.ts");
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 1],
+    ["o/r#2", "waiting_deps", 1],
+    ["o/r#3", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  edge("o/r#3", "o/r#1");
+  let policyReads = 0;
+  let projectionReads = 0;
+  const pass = newOverlapPassCache();
+  const counted = {
+    ...io,
+    pass,
+    policy: async () => {
+      policyReads++;
+      return DEFAULT_OVERLAP_POLICY;
+    },
+    readProjection: async () => {
+      projectionReads++;
+      return readOverlapsByPr(data);
+    },
+  };
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", counted), []);
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#3", "", counted), []);
+  assertEquals(policyReads, 1);
+  assertEquals(projectionReads, 1);
+  db.close();
+});
+
+test("a release invalidates the pass's projection so later PRs never render stale overlaps", async () => {
+  const { newOverlapPassCache } = await import("./service.ts");
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 9],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  let projectionReads = 0;
+  const pass = newOverlapPassCache();
+  pass.projection = Promise.resolve(new Map());
+  const counted = {
+    ...io,
+    pass,
+    readProjection: async () => {
+      projectionReads++;
+      return readOverlapsByPr(data);
+    },
+  };
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", counted), [{ leader: "o/r#1", action: "release" }]);
+  assertEquals(projectionReads, 1);
+  db.close();
+});

@@ -158,6 +158,7 @@ import {
   defaultOverlapIo,
   detectPrOverlaps,
   isOverlapEdgeMoot,
+  isParked,
   needsLiveReadiness,
   OVERLAP_IO_TIMEOUT_MS,
   type OverlapRelation,
@@ -936,6 +937,25 @@ export interface OverlapReconcileIo {
   nowMs?: () => number;
   /** Refresh the given PR bodies; resolves to the keys actually refreshed (a failed one is retried). */
   refreshBodies?: (keys: string[]) => Promise<string[] | undefined>;
+  /** Per-poll-pass cache (issue #1416): shared across every `waiting_deps` PR of one pass. */
+  pass?: OverlapPassCache;
+  /** Read the overlap projection (default {@link readOverlapsByPr}); injectable for tests. */
+  readProjection?: () => Promise<Map<string, PrOverlap[]>>;
+}
+
+/** Per-poll-pass memo for {@link reconcileOverlapLeaders} (issue #1416). The overlap projection is a
+ * whole-table read over every overlap record (historical released/informational rows included) and
+ * the policy is a repo descriptor read; without this cache each `waiting_deps` PR re-read both on
+ * every pass, so the overhead grew with the waiting set and delayed eligible merges behind it. The
+ * projection is invalidated whenever a reconcile changes an edge, so a later PR never renders stale
+ * state. Create one per pass with {@link newOverlapPassCache}. */
+export interface OverlapPassCache {
+  policies: Map<string, Promise<OverlapPolicy>>;
+  projection: Promise<Map<string, PrOverlap[]> | null> | null;
+}
+
+export function newOverlapPassCache(): OverlapPassCache {
+  return { policies: new Map(), projection: null };
 }
 
 /** The head-of-line cap on `prKey`'s AUTOMATIC overlap edges while it waits in the merge stage
@@ -959,16 +979,22 @@ export async function reconcileOverlapLeaders(
   const self = await prsTracking(data).get(prKey);
   if (!self) return done;
   const parsed = parsePr(prKey);
-  const policy = parsed
-    ? // Bounded (#1279 review): a stalled descriptor read must not wedge the serial merge poller.
-      await withOverlapDeadline(
-        (io.policy ?? (async (repo: string) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY))(
-          parsed.repo,
-        ),
-        OVERLAP_IO_TIMEOUT_MS,
-        `${prKey} overlap policy`,
-      ).catch(() => DEFAULT_OVERLAP_POLICY)
-    : DEFAULT_OVERLAP_POLICY;
+  const readPolicy = (repo: string): Promise<OverlapPolicy> =>
+    // Bounded (#1279 review): a stalled descriptor read must not wedge the serial merge poller.
+    withOverlapDeadline(
+      (io.policy ?? (async (r: string) => (await loadMergeProtocol(r, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY))(repo),
+      OVERLAP_IO_TIMEOUT_MS,
+      `${prKey} overlap policy`,
+    ).catch(() => DEFAULT_OVERLAP_POLICY);
+  let policy: OverlapPolicy = DEFAULT_OVERLAP_POLICY;
+  if (parsed) {
+    let p = io.pass?.policies.get(parsed.repo);
+    if (!p) {
+      p = readPolicy(parsed.repo);
+      io.pass?.policies.set(parsed.repo, p);
+    }
+    policy = await p;
+  }
   const nowMs = (io.nowMs ?? Date.now)();
   for (const d of edges) {
     const leaderKey = d.depends_on_key;
@@ -1032,12 +1058,15 @@ export async function reconcileOverlapLeaders(
   // moved while the order stayed put (the follower entered `waiting_deps`, a leader's status/round
   // changed) — a `keep` pass must not leave a stale "why it waits" in the body (#1279 review).
   const keys = new Set([prKey, ...edges.map((d) => d.depends_on_key)]);
-  let projection: Map<string, PrOverlap[]> | null = null;
-  try {
-    projection = await readOverlapsByPr(data);
-  } catch {
-    projection = null;
+  const readProjection = () => (io.readProjection ?? (() => readOverlapsByPr(data)))().catch(() => null);
+  // An edge released here changes the projection: drop the pass's copy so this and later PRs re-read.
+  if (io.pass && done.length > 0) io.pass.projection = null;
+  let projectionP = io.pass?.projection ?? null;
+  if (!projectionP) {
+    projectionP = readProjection();
+    if (io.pass) io.pass.projection = projectionP;
   }
+  const projection = await projectionP;
   const changed = [...keys].filter((k) => {
     if (done.some((x) => x.leader === k) || (k === prKey && done.length > 0)) return true;
     if (!projection) return false;
@@ -4518,13 +4547,34 @@ export async function reevaluateOverlapOrdering(
     return p;
   };
   const out: { pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[] = [];
-  const edges = (await deps(data).all()).filter((d) => d.source === "overlap");
+  const allDeps = await deps(data).all();
+  const edges = allDeps.filter((d) => d.source === "overlap");
   if (edges.length === 0) return out;
-  const rowOf = async (k: string): Promise<{ status: string | null; merged: boolean }> => {
-    const row = await prsTracking(data).get(k);
-    if (!row) return { status: null, merged: false };
-    const merged = row.status === "merged" || row.derived_status === "merged";
-    return { status: TERMINAL_STATUSES.includes(row.derived_status) ? null : row.status, merged };
+  // Tracking rows memoised per pass: a PR on many edges is read once.
+  const rowMemo = new Map<string, Promise<{ status: string | null; merged: boolean }>>();
+  const rowOf = (k: string): Promise<{ status: string | null; merged: boolean }> => {
+    let p = rowMemo.get(k);
+    if (!p) {
+      p = (async () => {
+        const row = await prsTracking(data).get(k);
+        if (!row) return { status: null, merged: false };
+        const merged = row.status === "merged" || row.derived_status === "merged";
+        return { status: TERMINAL_STATUSES.includes(row.derived_status) ? null : row.status, merged };
+      })();
+      rowMemo.set(k, p);
+    }
+    return p;
+  };
+  // Parked (issue #1416): `k` waits in `waiting_deps` on a dependency other than `peer` that has not
+  // merged per its tracking row (an untracked prerequisite counts as pending — fail closed). From the
+  // pass's dependency snapshot; no GitHub read.
+  const parkedBeside = async (k: string, status: string | null, peer: string): Promise<boolean> => {
+    if (status !== "waiting_deps") return false;
+    for (const d of allDeps) {
+      if (d.pr_key !== k || d.depends_on_key === peer) continue;
+      if (!(await rowOf(d.depends_on_key)).merged) return isParked(status, true);
+    }
+    return false;
   };
   for (const e of edges) {
     try {
@@ -4532,8 +4582,14 @@ export async function reevaluateOverlapOrdering(
       if (isEnrolling(e.pr_key) || isEnrolling(e.depends_on_key)) continue;
       const { status: fStatus } = await rowOf(e.pr_key);
       const { status: lStatus, merged: leaderMerged } = await rowOf(e.depends_on_key);
+      // A parked side (issue #1416) is not ready: a parked leader yields, a parked follower never takes the lead.
+      const leaderParked = await parkedBeside(e.depends_on_key, lStatus, e.pr_key);
+      // Only consulted against a parked leader (two parked PRs must not ping-pong); against a plainly
+      // not-ready leader the pre-#1416 swap stands, so its order is settled before either can land.
+      const followerParked = leaderParked && (await parkedBeside(e.pr_key, fStatus, e.depends_on_key));
+      const parked = { leaderParked, followerParked };
       // Cheap status-only pre-check first; read GitHub only for an ambiguous side of a candidate swap.
-      if (overlapHold(fStatus, lStatus, { follower: true, leader: false }) !== "swap") continue;
+      if (overlapHold(fStatus, lStatus, { follower: true, leader: false, ...parked }) !== "swap") continue;
       const dropOnly = leaderMerged;
       if (!leaderMerged) {
         const live = {
@@ -4543,7 +4599,8 @@ export async function reevaluateOverlapOrdering(
           follower: await liveLandable(e.pr_key),
         };
         if (live.follower === false) continue;
-        if (overlapHold(fStatus, lStatus, needsLiveReadiness(fStatus) ? live : { ...live, follower: true }) !== "swap") continue;
+        if (overlapHold(fStatus, lStatus, { ...(needsLiveReadiness(fStatus) ? live : { ...live, follower: true }), ...parked }) !== "swap")
+          continue;
       }
       // Lane waits are real waits: the reversal must not close a cycle through them either.
       const lane = dropOnly ? [] : [...(await laneEdgesOf(e.pr_key)), ...(await laneEdgesOf(e.depends_on_key))];
@@ -4708,6 +4765,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   } catch (err) {
     console.error(`[poller] overlap re-evaluate: ${err}`);
   }
+  // One overlap cache for the whole pass (issue #1416): policy + projection read once, not per PR.
+  const overlapPass = newOverlapPassCache();
   // 1) Dependencies merged?
   for (const pr of await prs(data).find({ status: "waiting_deps" })) {
     const prKey = pr.pr_key;
@@ -4731,7 +4790,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       // Readiness-first leaders + head-of-line cap (issue #1279): re-evaluate this PR's automatic
       // overlap edges now that it is ready, before the dependency check below reads them.
-      await reconcileOverlapLeaders(data, prKey, token).catch((err) => console.warn(`[overlap] ${prKey}: ${err}`));
+      await reconcileOverlapLeaders(data, prKey, token, { pass: overlapPass }).catch((err) => console.warn(`[overlap] ${prKey}: ${err}`));
       // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
       // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
       // Re-check the subscription INSIDE the lock (PR #1400 review): a dependency-wait timeout that
