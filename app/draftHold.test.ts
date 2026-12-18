@@ -82,8 +82,14 @@ test("promoteFirstPushDraft (#846 review): ownership is re-checked before the mu
     }
     seen.push(q.includes("mutation") ? "mutation" : "id");
     // A stalled ready request: only the caller's abort signal can end it.
+    // Keep a REFERENCED handle alive until the abort fires: AbortSignal.timeout() is
+    // unreferenced, so without this Node could exit before the abort settles the promise.
     return await new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      const keepAlive = setInterval(() => {}, 1_000);
+      init?.signal?.addEventListener("abort", () => {
+        clearInterval(keepAlive);
+        reject(new Error("aborted"));
+      });
     });
   }) as typeof fetch;
   try {
