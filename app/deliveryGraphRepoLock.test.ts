@@ -11,7 +11,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./service.ts";
-import { agentStepLockRunKey, agentsFeedingConvergeConnector, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { agentStepLockRunKey, agentsFeedingConvergeConnector, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -251,6 +251,21 @@ test("issue #1372: A → converge-merge → wait(merged) → B on one repo is re
   // A repoless run takes no locks, so the same shape cannot deadlock and is accepted.
   const repoless = await prepareDeliveryGraph(graph, { repoless: true, runKey: "rk" });
   assert(repoless.ok, JSON.stringify(repoless));
+});
+
+test("PR #1363: the hold-to-end deadlock guard compares repositories case-insensitively, like the lock store", () => {
+  const graph = {
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } },
+      { id: "b", kind: "agent", agent: { jobType: "senior:feature", prompt: "follow up" } },
+    ],
+    edges: [{ from: "a.pr", to: "cm" }, { from: "cm", to: "b" }],
+  } as DeliveryGraph;
+  const mixed = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", " O/R "]]));
+  assertEquals(mixed.map((e) => e.path), ["nodes.b"], "o/r and O/R are the same runtime lock");
+  const distinct = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/other"]]));
+  assertEquals(distinct, [], "a different repository is not a deadlock (control)");
 });
 
 test("PR #1363: a hold-to-end step keeps its lock after completing; the terminal poll releases it", async () => {

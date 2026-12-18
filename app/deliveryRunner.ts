@@ -30,6 +30,7 @@ import { renderFrictionNotes } from "./frictionNotes.ts";
 import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
+import { normaliseRepo } from "./repoLockStore.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
@@ -187,13 +188,16 @@ export function holdToEndDeadlocks(
   for (const a of holdToEnd) {
     const repo = lockRepoByNodeId.get(a) ?? null;
     if (repo === null) continue;
+    // Compare on the SAME canonical key `acquireRepoLock` uses, so `o/r` and `O/R` count as one lock.
+    const lockKey = normaliseRepo(repo);
     const seen = new Set<string>();
     const stack = [...(next.get(a) ?? [])];
     while (stack.length > 0) {
       const id = stack.pop();
       if (id === undefined || seen.has(id)) continue;
       seen.add(id);
-      if (id !== a && lockRepoByNodeId.get(id) === repo) {
+      const other = lockRepoByNodeId.get(id) ?? null;
+      if (id !== a && other !== null && normaliseRepo(other) === lockKey) {
         errors.push({
           path: `nodes.${id}`,
           message:
