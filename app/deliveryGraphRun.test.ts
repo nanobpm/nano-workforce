@@ -740,6 +740,7 @@ test("#1494 pollDeliveryGraphPhase: an engine-COMPLETED instance whose gates are
         f?.processInstanceKey === "PI-9" && f.state === "ACTIVE" ? [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" }] : [],
       searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" }],
       searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     const row = await runs.get("rk");
@@ -757,6 +758,7 @@ test("#1494 pollDeliveryGraphPhase: once the elements finish, the mismatch flag 
       searchElementInstances: async () => [],
       searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "TERMINATED" }],
       searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     const row = await runs.get("rk");

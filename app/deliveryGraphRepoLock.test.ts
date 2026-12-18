@@ -347,7 +347,7 @@ test("PR #1363: dispatch-side settlement of an ended run releases its step locks
     const runs = deliveryGraphRuns(app.db);
     await runs.insert({ ...graphRow("rk", "PI-done") });
     await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: agentStepLockRunKey("rk", "n0"), mode: "shared", processKey: "PI-done" });
-    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "PI-done", state: "COMPLETED" }], publishMessage: async () => {} };
+    const engine = { searchElementInstances: async () => [], searchProcessInstances: async () => [{ processInstanceKey: "PI-done", state: "COMPLETED" }], publishMessage: async () => {} };
     const row = await runs.get("rk");
     assert(row);
     assertEquals(await settleEndedRunningRun(app.db, engine as never, row), "done");
