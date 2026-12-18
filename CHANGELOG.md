@@ -1,3 +1,13 @@
+## [0.284.0](https://github.com/nanobpm/nano-workforce/compare/v0.283.2...v0.284.0) (2026-12-18)
+
+### Features
+
+* **velocity:** bucket merged-per-day by the viewer's timezone ([#1532](https://github.com/nanobpm/nano-workforce/issues/1532)) ([4de029b](https://github.com/nanobpm/nano-workforce/commit/4de029be2defb05026fbf1ffe4d8541768fa8e4b)), closes [nanobpm/nano-ide#705](https://github.com/nanobpm/nano-ide/issues/705) [#364](https://github.com/nanobpm/nano-workforce/issues/364)
+
+### Bug Fixes
+
+* **overlap:** authenticate merge-tree fetch correctly and ignore gitignored conflicts ([#1530](https://github.com/nanobpm/nano-workforce/issues/1530)) ([22becbe](https://github.com/nanobpm/nano-workforce/commit/22becbea9676bb621279b12d4da03eba73461d38)), closes [#1427](https://github.com/nanobpm/nano-workforce/issues/1427)
+
 ## [0.283.2](https://github.com/nanobpm/nano-workforce/compare/v0.283.1...v0.283.2) (2026-12-18)
 
 ### Performance Improvements
