@@ -8208,6 +8208,10 @@ export interface AssessmentCandidate {
 /** Upper bound on the shared reconcile's engine sweep (issue #1479 review). */
 export const ESCALATION_RECONCILE_SWEEP_TIMEOUT_MS = 60_000;
 
+/** Upper bound on ONE task's enrichment inside the shared reconcile (issue #1479 review). Mutable only so
+ * tests can shorten it; a timed-out enrichment is treated exactly like a failed one. */
+export const escalationEnrichmentTimeout = { ms: 15_000 };
+
 let escalationInboxInflight: Promise<EscalationInboxReconcile> | null = null;
 
 /** Reconcile the `user_tasks` escalation read model against the ENGINE's open user tasks (issue #1479).
@@ -8526,12 +8530,15 @@ async function reconcileEscalationInboxPass(
   // one-shot and out of the inbox.
   const resumedByKey = new Set<string>();
   const assessmentCandidates: AssessmentCandidate[] = [];
-  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string) => {
+  // `live()` turns false once the per-task enrichment bound fires: a timed-out enrichment that later
+  // resumes must not apply late mutations (project a row, record a resume, queue an assessment, or
+  // auto-complete a task) on top of the fallback decision already taken for it.
+  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, live: () => boolean) => {
     if (!elementId) return;
     const rowKey = userTaskKey.trim();
     if (!rowKey || desiredByKey.has(rowKey) || resumedByKey.has(rowKey)) return;
     const ctx = await contextFor(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey);
-    if (!ctx) return;
+    if (!ctx || !live()) return;
     // Durable adjudication auto-resume (issue #806): before surfacing a NEW convergence `wait-answer`
     // to a human, check whether THIS PR already has a settled adjudication for the SAME question
     // (canonical `questionFingerprint`). If it does, resume the loop with the recorded answer through
@@ -8574,6 +8581,7 @@ async function reconcileEscalationInboxPass(
         // manufactured into a synthetic `human` actor — that would audit an unknown-provenance replay as
         // a first-hand human decision. Fail open to a fresh human task instead (Copilot review of #806).
         const adjudicatedBy = adjudication?.adjudicated_by?.trim();
+        if (!live()) return;
         if (adjudication && adjudicatedBy) {
           const resumed = await completeEscalationAutoApplied(data, engine, {
             userTaskKey: rowKey,
@@ -8593,7 +8601,7 @@ async function reconcileEscalationInboxPass(
             // resulting completion invalidates this exact decision instead of it being silently re-applied.
             adjudicationId: adjudication.id,
           });
-          if (resumed.ok) {
+          if (resumed.ok && live()) {
             resumedByKey.add(rowKey);
             return;
           }
@@ -8602,6 +8610,7 @@ async function reconcileEscalationInboxPass(
         console.error(`[poller] adjudication auto-resume (${ctx.subjectKey}): ${err}`);
       }
     }
+    if (!live()) return;
     const row = buildUserTaskRow(ctx, at);
     if (row) desiredByKey.set(rowKey, row);
   };
@@ -8613,9 +8622,20 @@ async function reconcileEscalationInboxPass(
   // open escalation un-ingested. Fall back to the bare engine-derived row (kind + instance) so the task
   // is still listed and answerable, and treat the pass as incomplete so no delete is decided on it.
   const projectIsolated = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string) => {
+    // Bounded per task (issue #1479 review): a stalled enrichment read (engine variable/element search,
+    // read-model query) must not hold the shared single flight and starve every later healthy task.
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        alive = false;
+        reject(new Error(`enrichment timed out after ${escalationEnrichmentTimeout.ms}ms`));
+      }, escalationEnrichmentTimeout.ms);
+    });
     try {
-      await project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey);
+      await Promise.race([project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, () => alive), bound]);
     } catch (err) {
+      alive = false;
       console.error(`[poller] user task ${userTaskKey}: enrichment failed, projecting the bare engine row: ${err}`);
       sweepComplete = false;
       if (!elementId || desiredByKey.has(userTaskKey) || resumedByKey.has(userTaskKey)) return;
@@ -8633,6 +8653,8 @@ async function reconcileEscalationInboxPass(
       const subjectType = DEFAULT_SUBJECT_TYPE[elementId] ?? (isDeliveryHumanElement(elementId) ? "delivery" : "plan");
       const row = buildUserTaskRow({ userTaskKey, elementId, subjectType, subjectKey: processInstanceKey, processKey: processInstanceKey || null, formKey: formKey.trim() || escalationFormId(elementId) || null }, at);
       if (row) desiredByKey.set(userTaskKey, row);
+    } finally {
+      clearTimeout(timer);
     }
   };
   if (rest) {

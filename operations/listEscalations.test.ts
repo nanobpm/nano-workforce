@@ -10,7 +10,7 @@
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
-import { engineOpenEscalationKeys } from "../app/service.ts";
+import { engineOpenEscalationKeys, escalationEnrichmentTimeout } from "../app/service.ts";
 import { noopLog } from "../test/log.ts";
 import completeHandler from "./completeUserTask.ts";
 import listHandler from "./listEscalations.ts";
@@ -427,6 +427,43 @@ test("listEscalations: one task's failing enrichment never blocks ingesting the 
     // human-only assessment, so it fails CLOSED (left unprojected) rather than projected bare.
     assertEquals(res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(), ["ut-b"]);
   } finally {
+    resetEngine();
+  }
+});
+
+test("listEscalations: a STALLED enrichment is bounded and never applies late (issue #1479 review)", async () => {
+  const { app, stores } = memApp([], []);
+  const base = app.data;
+  let release: (rows: unknown[]) => void = () => {};
+  const stalled = new Promise<unknown[]>((resolve) => {
+    release = resolve;
+  });
+  const data = {
+    table: (n: string, pk: string) => {
+      const t = base.table(n, pk);
+      if (n !== "escalations") return t;
+      return { ...t, find: () => stalled };
+    },
+  };
+  // biome-ignore lint/suspicious/noExplicitAny: test harness cast, mirrors sibling op tests
+  const faulty = { ...app, data } as any as AppApi;
+  engineFetch = engineReportingTasks([
+    { userTaskKey: "ut-stall", elementId: "wait-answer", processInstanceKey: "pi-s" },
+    { userTaskKey: "ut-ok", elementId: "feature-blocked", processInstanceKey: "pi-o" },
+  ]);
+  const prev = escalationEnrichmentTimeout.ms;
+  escalationEnrichmentTimeout.ms = 20;
+  try {
+    const res = await callList(faulty);
+    assertEquals(res.status, 200);
+    // The healthy task behind the stalled one is ingested; the stalled PR answer task fails closed.
+    assertEquals(res.body.items.map((e: { userTaskKey: string }) => e.userTaskKey).sort(), ["ut-ok"]);
+    // Releasing the stalled read later must not mutate the (already decided) projection.
+    release([]);
+    await new Promise((r) => setTimeout(r, 20));
+    assertEquals(stores.user_tasks.map((r: { user_task_key: string }) => r.user_task_key).sort(), ["ut-ok"]);
+  } finally {
+    escalationEnrichmentTimeout.ms = prev;
     resetEngine();
   }
 });
