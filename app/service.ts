@@ -4259,6 +4259,7 @@ export async function maybeEnsureFreshHeadRun(
   }
   let toggleUnprovable = false;
   let onConverted: (() => Promise<void>) | undefined;
+  let verifyConverted: (() => Promise<boolean>) | undefined;
   if (action === "toggle" && st.headRefOid) {
     // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
     // be proven app-owned later), fall back below like a refused toggle.
@@ -4272,9 +4273,18 @@ export async function maybeEnsureFreshHeadRun(
       onConverted = async () => {
         await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
       };
+      // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
+      verifyConverted = async () => (await readTransitionCount(repo, number).catch(() => null)) === before + 1;
     }
   }
-  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted).catch((): FreshHeadRunResult => false);
+  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
+  if (first === "held") {
+    // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
+    // Drop the intent and never un-draft or reopen it; the hold-aware draft path owns it now.
+    await prs(data).update(prKey, { fresh_head_run_head: lastAction ?? null, updated_at: now() });
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) left a draft alone: not provably the app's own convert -> ${prKey}`);
+    return false;
+  }
   if (first === "stranded") {
     console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
     return false;

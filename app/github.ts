@@ -3384,8 +3384,14 @@ export function isNotFoundMessage(msg: string): boolean {
 }
 
 /** Outcome of {@link ensureFreshHeadRun}: `true` applied, `false` nothing changed (refused / no
- * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again. */
-export type FreshHeadRunResult = boolean | "stranded";
+ * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
+ * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
+ * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
+export type FreshHeadRunResult = boolean | "stranded" | "held";
+
+/** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
+ * these, so an unbounded hung `gh` would block reconciliation for every PR. */
+export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
 
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
  * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
@@ -3397,8 +3403,9 @@ export async function ensureFreshHeadRun(
   number: number | string,
   action: FreshHeadRunAction,
   onConverted?: () => Promise<void>,
+  verifyConverted?: () => Promise<boolean>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -3406,26 +3413,36 @@ async function ensureFreshHeadRunUnfenced(
   number: number | string,
   action: FreshHeadRunAction,
   onConverted?: () => Promise<void>,
+  // Toggle only (PR #1480 review): proves, AFTER the convert, that the PR's draft is the app's own
+  // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
+  verifyConverted?: () => Promise<boolean>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
+  const gh = (args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
   try {
     if (action === "ready") {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "ready", n, "--repo", repo]);
     } else if (action === "toggle") {
       // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
       // so the caller can fall back. Once converted, the PR MUST come back ready (a dangling draft would
       // read as a human hold), so the mark-ready is retried once before reporting failure.
-      await runGh(["pr", "ready", n, "--repo", repo, "--undo"], { site: "github.ensure-fresh-head-run" });
-      // PR #1480 review: record that THIS convert happened (proof of app ownership for a later restore)
-      // before attempting the mark-ready. Best-effort: a failed write leaves the intent-only marker,
-      // whose draft restore fails closed into the hold-aware path.
+      // PR #1480 review: `--undo` succeeds on an ALREADY-draft PR, so a person's convert landing after the
+      // caller's snapshot would be silently adopted and un-drafted. Re-read the draft state right before
+      // converting (draft or unreadable → hands off), and after it require proof the convert was ours.
+      const view = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "isDraft"]));
+      if (view === null || typeof view !== "object" || Reflect.get(view, "isDraft") !== false) return "held";
+      await gh(["pr", "ready", n, "--repo", repo, "--undo"]);
+      if (verifyConverted && !(await verifyConverted().catch(() => false))) return "held";
+      // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
+      // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
+      // fails closed into the hold-aware path.
       await onConverted?.().catch(() => undefined);
       try {
-        await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+        await gh(["pr", "ready", n, "--repo", repo]);
       } catch {
         try {
-          await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+          await gh(["pr", "ready", n, "--repo", repo]);
         } catch {
           // Converted but not restored (PR #1480 review): report it distinctly so the caller neither
           // falls back to reopen nor records success; its persisted restore intent heals a later pass.
@@ -3433,8 +3450,8 @@ async function ensureFreshHeadRunUnfenced(
         }
       }
     } else {
-      await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
-      await runGh(["pr", "reopen", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "close", n, "--repo", repo]);
+      await gh(["pr", "reopen", n, "--repo", repo]);
     }
     return true;
   } catch {
@@ -4583,6 +4600,18 @@ export async function fetchIsDraft(
   } catch {
     return null;
   }
+}
+
+/** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when
+ * unreadable. Reads `filteredCount` — on a PR timeline `totalCount` IGNORES `itemTypes` and counts every
+ * event (comments, reviews…), so it is not the draft-transition count (PR #1480 review). */
+export function parseDraftTransitionCount(raw: unknown): number | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const errors = Reflect.get(raw, "errors");
+  if (Array.isArray(errors) && errors.length > 0) return null;
+  const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+  const count = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "filteredCount");
+  return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : null;
 }
 
 /** Total number of draft-state transitions (`ConvertToDraftEvent` + `ReadyForReviewEvent`) on a PR's

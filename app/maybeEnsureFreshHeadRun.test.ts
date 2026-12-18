@@ -417,3 +417,29 @@ test("maybeEnsureFreshHeadRun: an intent-only marker on a ready PR with an unrea
   assertEquals(actions, []);
   assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
 });
+
+// PR #1480 review: `gh pr ready --undo` exits 0 on an already-draft PR, so a person's convert landing
+// between the poller's snapshot and the toggle must never be adopted: a "held" toggle neither records
+// ownership, nor falls back to reopen, nor keeps the restore intent.
+test("maybeEnsureFreshHeadRun: a toggle that finds a person's draft (held) leaves it alone", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return act === "toggle" ? "held" : true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, null);
+});
+
+test("maybeEnsureFreshHeadRun: the toggle's convert proof requires exactly one new transition", async () => {
+  const counts = [3, 5]; // snapshot 3; after the "convert" an unrelated human convert+ready pushed it to 5
+  const { data } = memData(prRow());
+  let verified: boolean | undefined;
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act, _on, verify) => {
+    if (act === "toggle") verified = await verify?.();
+    return act === "toggle" ? (verified ? true : "held") : true;
+  }, async () => false, async () => counts.shift() ?? null);
+  assertEquals(verified, false);
+});
