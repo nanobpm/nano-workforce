@@ -33,7 +33,7 @@ function row(id: number, failures: MergeGroupFailure[], decision: EvictionDecisi
 }
 
 test("first deterministic eviction re-enqueues; the second with the same check on a green, unchanged head is skew", () => {
-  const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "culprit" as const };
+  const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" as const };
   assertEquals(decideEviction([], cur), "transient");
   assertEquals(decideEviction([row(1, [mig], "transient")], cur), "skew");
 });
@@ -98,7 +98,7 @@ test("recordMergeGroupEviction: two deterministic evictions of a green head reco
     lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: `gh-readonly-queue/main/pr-1-g${rows.length}` }),
-    prFiles: async () => ["db/migrations/175_foo.sql"],
+    prFiles: async () => ["app/x.ts"],
     otherPrFiles: async () => [],
     insert: async (r: { outcome: string; method: string; detail: string }) => {
       rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
@@ -137,7 +137,7 @@ test("recordMergeGroupEviction: a retried classification of the SAME merge group
     lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-abc" }),
-    prFiles: async () => ["db/migrations/175_foo.sql"],
+    prFiles: async () => ["app/x.ts"],
     otherPrFiles: async () => [],
     insert: async (r: { outcome: string; method: string; detail: string }) => {
       rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
@@ -199,7 +199,8 @@ test("recordMergeGroupEviction: concurrent classifiers of one merge group (polle
   const st = { headRefOid: HEAD, failingCheckNames: [] };
   const [a, b] = await Promise.all([recordMergeGroupEviction(ports, st, null), recordMergeGroupEviction(ports, st, null)]);
   assertEquals(rows.length, 1);
-  assertEquals([a?.decision, b?.decision], ["transient", "transient"]);
+  // The log names the PR's own file → its own failure (issue #1465), recorded once.
+  assertEquals([a?.decision, b?.decision], ["own-failure", "own-failure"]);
 });
 
 test("attribution: a batch-mate's unattributed failure is never charged to an evicted PR (#1395 answer)", () => {

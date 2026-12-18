@@ -24,6 +24,7 @@ export { isConfirmedMerged };
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
 import type { MergeProtocol } from "./mergeProtocol.ts";
+import type { QueueRemovalEvent } from "./mergeQueueRemoval.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 
@@ -4280,6 +4281,64 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   }
 }
 
+/** Read the PR's `RemovedFromMergeQueueEvent`s (issue #1465) so a queue drop is handled by its REASON
+ * (failed checks / conflict / base change / a person). Null when unreadable — the caller then falls
+ * back to the reason-agnostic eviction path (never a false "manual" escalation). */
+export async function fetchMergeQueueRemovals(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<QueueRemovalEvent[] | null> {
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on RemovedFromMergeQueueEvent{createdAt reason actor{__typename login}}}}}}}",
+  );
+  const parse = (raw: unknown): QueueRemovalEvent[] | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
+    if (!Array.isArray(nodes)) return null;
+    return parseQueueRemovalNodes(nodes);
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-merge-queue-removals" });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-merge-queue-removals",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
+  } catch {
+    return null;
+  }
+}
+
+/** Pure: parse `RemovedFromMergeQueueEvent` timeline nodes (non-matching nodes are skipped). */
+export function parseQueueRemovalNodes(nodes: readonly unknown[]): QueueRemovalEvent[] {
+  const out: QueueRemovalEvent[] = [];
+  for (const n of nodes) {
+    if (n === null || typeof n !== "object" || Reflect.get(n, "__typename") !== "RemovedFromMergeQueueEvent") continue;
+    const createdAt = Reflect.get(n, "createdAt");
+    if (typeof createdAt !== "string") continue;
+    const reason = Reflect.get(n, "reason");
+    const actor = Reflect.get(n, "actor");
+    const login = actor !== null && typeof actor === "object" ? Reflect.get(actor, "login") : null;
+    const type = actor !== null && typeof actor === "object" ? Reflect.get(actor, "__typename") : null;
+    out.push({
+      createdAt,
+      reason: typeof reason === "string" ? reason : "",
+      actorLogin: typeof login === "string" ? login : "",
+      actorType: typeof type === "string" ? type : "",
+    });
+  }
+  return out;
+}
+
+
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
 
@@ -4298,7 +4357,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; url?: string }[]; group: string } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -4336,12 +4395,12 @@ export async function fetchMergeGroupFailures(
   const chosen = own;
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
-  const failures: { name: string; excerpt: string }[] = [];
+  const failures: { name: string; excerpt: string; url?: string }[] = [];
   for (const run of chosen.filter((r) => r.head_branch === group)) {
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
     if (jobsText === null) continue;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
+    const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null; html_url?: string }[] }).jobs ?? [];
     for (const job of jobs) {
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
       let excerpt = "";
@@ -4351,7 +4410,7 @@ export async function fetchMergeGroupFailures(
       } catch {
         // best-effort: the check name alone still drives the decision
       }
-      failures.push({ name: job.name, excerpt });
+      failures.push({ name: job.name, excerpt, ...(typeof job.html_url === "string" && job.html_url !== "" ? { url: job.html_url } : {}) });
     }
   }
   return { failures, group };

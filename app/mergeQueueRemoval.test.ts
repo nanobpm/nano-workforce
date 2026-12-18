@@ -1,0 +1,148 @@
+// Issue #1465: a merge-queue removal is handled by its REASON — failed checks (fix round when the
+// failure is the PR's own, else re-queue against `mergeRetryMax`), conflict / base change (re-arm →
+// rebase → re-queue), or a person (escalate, never re-queue) — and `mergeStatus` reports
+// `dequeued:<reason>` instead of a stale `queued`.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { parseQueueRemovalNodes } from "./github.ts";
+import {
+  decideEviction,
+  MERGE_GROUP_FAILED_OUTCOME,
+  MERGE_GROUP_ROUTED_OUTCOME,
+  type EvictionDecision,
+  evictionRecord,
+  mergeGroupWaitReason,
+  type MergeGroupFailure,
+  pendingSkewRoute,
+  recordManualRemoval,
+  recordMergeGroupEviction,
+  skewRouteOverride,
+} from "./mergeGroupSkew.ts";
+import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, normaliseRemovalReason } from "./mergeQueueRemoval.ts";
+import { requeueComment } from "./service.ts";
+
+const HEAD = "a".repeat(40);
+const ev = (reason: string, actorLogin = "", actorType = "", createdAt = "2026-12-01T00:04:00Z") => ({ reason, actorLogin, actorType, createdAt });
+
+test("classifyQueueRemoval: each removal reason maps to its handling kind", () => {
+  assertEquals(classifyQueueRemoval(ev("failed_checks")), "failed_checks");
+  assertEquals(classifyQueueRemoval(ev("FAILED_CHECKS", "octocat", "User")), "failed_checks");
+  assertEquals(classifyQueueRemoval(ev("Merge conflict")), "conflict");
+  assertEquals(classifyQueueRemoval(ev("base branch changed")), "base_changed");
+  assertEquals(classifyQueueRemoval(ev("manually removed", "octocat", "User")), "manual");
+  // A person with no recognised reason is a deliberate human dequeue …
+  assertEquals(classifyQueueRemoval(ev("", "octocat", "User")), "manual");
+  // … but the queue itself / a bot is not.
+  assertEquals(classifyQueueRemoval(ev("", "", "")), "other");
+  assertEquals(classifyQueueRemoval(ev("", "mergify[bot]", "Bot")), "other");
+  assertEquals(normaliseRemovalReason("  Failed checks! "), "failed_checks");
+});
+
+test("latestRemovalSince ignores a removal from an earlier enqueue", () => {
+  const old = ev("failed_checks", "", "", "2026-12-01T00:04:00Z");
+  const cur = ev("", "octocat", "User", "2026-12-01T00:55:00Z");
+  assertEquals(latestRemovalSince([cur, old], "2026-12-01T00:39:00Z"), cur);
+  assertEquals(latestRemovalSince([old], "2026-12-01T00:39:00Z"), null);
+  assertEquals(latestRemovalSince([old, cur], null), cur);
+});
+
+test("parseQueueRemovalNodes reads RemovedFromMergeQueueEvent nodes only", () => {
+  const parsed = parseQueueRemovalNodes([
+    { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-01T00:04:00Z", reason: "failed_checks", actor: { __typename: "User", login: "octocat" } },
+    { __typename: "RemovedFromMergeQueueEvent", createdAt: "2026-12-01T00:05:00Z", reason: null, actor: null },
+    { __typename: "SomethingElse" },
+    null,
+  ]);
+  assertEquals(parsed, [
+    { createdAt: "2026-12-01T00:04:00Z", reason: "failed_checks", actorLogin: "octocat", actorType: "User" },
+    { createdAt: "2026-12-01T00:05:00Z", reason: "", actorLogin: "", actorType: "" },
+  ]);
+});
+
+test("mergeStatus reflects reality after a removal", () => {
+  assertEquals(dequeuedMergeStatus("failed_checks"), "dequeued:failed_checks");
+  assertEquals(dequeuedMergeStatus("manual"), "dequeued:manual");
+});
+
+const flaky: MergeGroupFailure = { name: "test (macos)", excerpt: "runner hung in setup", url: "https://github.com/o/r/actions/runs/1/job/2" };
+
+test("failed_checks: a failure the PR's own head also has routes to a fix round at once", () => {
+  const cur = { head: HEAD, headGreen: false, failures: [flaky], attribution: "unattributed" as const, ownFailing: ["test (macos)"] };
+  assertEquals(decideEviction([], cur), "own-failure");
+});
+
+test("failed_checks: a failure in code the PR touches routes to a fix round at once", () => {
+  assertEquals(decideEviction([], { head: HEAD, headGreen: true, failures: [flaky], attribution: "culprit" }), "own-failure");
+});
+
+test("failed_checks: an unrelated / runner failure re-queues, and the comment links the failing job", () => {
+  assertEquals(decideEviction([], { head: HEAD, headGreen: true, failures: [flaky], attribution: "unattributed", ownFailing: [] }), "transient");
+  const body = requeueComment([flaky], "transient");
+  assertEquals(body.includes("[test (macos)](https://github.com/o/r/actions/runs/1/job/2)"), true);
+  assertEquals(body.includes("<!-- nano-agent -->"), true);
+});
+
+test("own-failure is routed (never re-queued) through the shared skew override", () => {
+  const rows = [{ id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(evictionRecord(HEAD, [flaky], "culprit", "own-failure")) }];
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "own-failure");
+  assertEquals(skewRouteOverride(rows, HEAD, "main")?.failingChecksList.includes("this PR's own"), true);
+  assertEquals(mergeGroupWaitReason(rows, HEAD), "merge_group_own_failure(test (macos))");
+});
+
+test("mergeRetryMax stops a PR that keeps failing: re-queues up to the budget, then caps", () => {
+  const mergeRetryMax = 5;
+  const cap = mergeRetryMax + 1;
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const decisions: EvictionDecision[] = [];
+  for (let i = 0; i < mergeRetryMax + 1; i++) {
+    // A different failing job each time: never a deterministic skew, so only the budget stops it.
+    const f: MergeGroupFailure = { name: `job-${i}`, excerpt: "" };
+    const d = decideEviction(rows, { head: HEAD, headGreen: true, failures: [f], attribution: "unattributed", ownFailing: [] }, cap);
+    decisions.push(d);
+    rows.push({ id: i + 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(evictionRecord(HEAD, [f], "unattributed", d)) });
+  }
+  assertEquals(decisions.slice(0, mergeRetryMax), Array(mergeRetryMax).fill("transient"));
+  assertEquals(decisions[mergeRetryMax], "cap");
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "cap");
+});
+
+test("recordMergeGroupEviction honours the passed retry budget and reports fresh vs. replayed", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "o/r#9",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [{ ...flaky, name: `j${rows.length}` }], group: `gh-readonly-queue/main/pr-9-g${rows.length}` }),
+    prFiles: async () => ["app/x.ts"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  const first = await recordMergeGroupEviction(ports, st, null, 2);
+  assertEquals([first?.decision, first?.fresh, first?.failures[0]?.url], ["transient", true, flaky.url]);
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2))?.decision, "cap");
+});
+
+test("manual: a person's removal records a `manual` decision once, escalates, and never re-queues", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "o/r#7",
+    readRows: async () => rows,
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const removal = { createdAt: "2026-12-01T00:55:00Z", actorLogin: "octocat", reason: "" };
+  const a = await recordManualRemoval(ports, HEAD, removal);
+  const b = await recordManualRemoval(ports, HEAD, removal);
+  assertEquals([a?.decision, a?.fresh, b?.fresh, rows.length], ["manual", true, false, 1]);
+  const route = skewRouteOverride(rows, HEAD, "main");
+  assertEquals(route?.route.decision, "manual");
+  assertEquals(route?.failingChecksList.includes("@octocat"), true);
+  assertEquals(mergeGroupWaitReason(rows, HEAD), "merge_queue_removed_manually");
+  // A manual removal never counts against the retry budget …
+  assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [flaky], attribution: "unattributed" }, 2), "transient");
+  // … and once routed (escalated), it is consumed.
+  assertEquals(pendingSkewRoute([...rows, { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], HEAD), null);
+});

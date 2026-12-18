@@ -1034,6 +1034,16 @@ test("an evicted queued merge re-arms the poller rather than completing", async 
   assert(!completedElementIds(engine).has("mark-merged"), "an evicted merge must not mark-merged");
 });
 
+test("an eviction reports the truthful mergeStatus (dequeued:<reason>), never a stale `queued` (#1465)", async () => {
+  const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  assertEquals(instanceVars(engine).mergeStatus, "queued");
+  await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1", variables: { mergeStatus: "dequeued:failed_checks" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  assertEquals(instanceVars(engine).mergeStatus, "dequeued:failed_checks");
+});
+
 // ---------------------------------------------------------------------------
 // Transient-retry arm (mergeRetryArm, #334)
 // ---------------------------------------------------------------------------
@@ -1533,6 +1543,20 @@ test("a not-landable gate verdict gives a draft PR an actionable 'mark it ready'
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-conflict");
   assertStringIncludes(String(escalation(engine).question ?? ""), "draft", "a draft PR must get a mark-it-ready question");
+});
+
+test("a person's merge-queue removal escalates to a human instead of re-queueing (#1465)", async () => {
+  const engine = await boot();
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({
+    name: "merge-ready",
+    correlationKey: "pr-1",
+    variables: { mergeState: "dequeued-manual", failingChecksList: "A person removed this PR from the merge queue (removed by @octocat)." },
+  });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-conflict");
+  assert(!completedElementIds(engine).has("attempt-merge"), "a manually dequeued PR must not be re-queued");
+  assertStringIncludes(String(escalation(engine).question ?? ""), "@octocat", "the question names who removed it");
 });
 
 // ---------------------------------------------------------------------------
