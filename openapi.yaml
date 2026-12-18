@@ -837,6 +837,20 @@ components:
       additionalProperties: true
       description: "Answer variables for an escalation whose form is `friction-summary` (see Escalation.formKey / expectedFields). Acknowledge-only: the friction-sweep summary carries no fields."
       properties: {}
+    EscalationAnswerLockDrainEscalation:
+      title: lock-drain-escalation
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `lock-drain-escalation` (see Escalation.formKey / expectedFields)."
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          enum: [wait, abandon]
+          description: "Resolution"
+        answer:
+          type: string
+          description: "Notes for the operator"
     EscalationAnswerIssueLabellingReview:
       title: issue-labelling-review
       type: object
@@ -4290,6 +4304,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerFeatureEscalation"
             - $ref: "#/components/schemas/EscalationAnswerFrictionSummary"
             - $ref: "#/components/schemas/EscalationAnswerIssueLabellingReview"
+            - $ref: "#/components/schemas/EscalationAnswerLockDrainEscalation"
             - $ref: "#/components/schemas/EscalationAnswerMergeApproval"
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
@@ -10048,6 +10063,18 @@ paths:
                             - apply
                             - skip
                         note:
+                          type: string
+                    - title: lock-drain-escalation
+                      type: object
+                      required:
+                        - resolution
+                      properties:
+                        resolution:
+                          type: string
+                          enum:
+                            - wait
+                            - abandon
+                        answer:
                           type: string
                     - title: merge-approval
                       type: object

@@ -220,10 +220,12 @@ import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } 
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
+  LOCK_DRAIN_ESCALATION_ELEMENT,
   latestFeatureEscalationQuestion,
   latestOpenEscalationQuestion,
   latestPlanReviewFindings,
   latestTrialMergeQuestion,
+  lockDrainEscalationQuestion,
   type OpenEscalation,
   PLAN_REVIEW_ELEMENT,
   PR_ESCALATION_PRODUCER_ELEMENTS,
@@ -7645,11 +7647,15 @@ export async function pollTasklessPlanTermination(
         const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
         const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
         if (state === "COMPLETED") {
-          await plans(data).update(plan.plan_key, {
-            status: "done",
-            outcome: plan.outcome ?? "planner emitted no tasks",
-            updated_at: now(),
-          });
+          // Guarded CAS, never a blind update: the engine read is async, so an operator decision (e.g.
+          // the lock-drain abandon, `foldAbandonedPlan`) or a resubmitted incarnation can land between
+          // the scan and this write. Fold only the EXACT incarnation observed, still taskless and live.
+          await data
+            .open()
+            .exec(
+              `UPDATE "plans" SET "status" = ?, "outcome" = COALESCE("outcome", ?), "updated_at" = ? WHERE "plan_key" = ? AND "process_key" = ? AND "task_count" = 0 AND "status" IN (${EPIC_LIVE_STATUSES.map(() => "?").join(", ")})`,
+              ["done", "planner emitted no tasks", now(), plan.plan_key, processKey, ...EPIC_LIVE_STATUSES],
+            );
         }
       } catch (err) {
         console.error(`[poller] taskless plan termination ${plan.plan_key}: ${err}`);
@@ -7890,6 +7896,7 @@ export async function pollUserTasks(
     [CONFORMANCE_ESCALATION_ELEMENT]: "plan",
     [READINESS_ESCALATION_PF_ELEMENT]: "feature",
     [READINESS_ESCALATION_ELEMENT]: "plan",
+    [LOCK_DRAIN_ESCALATION_ELEMENT]: "feature",
     [PR_WAIT_ANSWER_ELEMENT]: "pr",
     [PR_WAIT_MERGE_ANSWER_ELEMENT]: "pr",
     [PR_MERGE_APPROVAL_ELEMENT]: "pr",
@@ -8023,6 +8030,9 @@ export async function pollUserTasks(
         // projection already rendered that clause on the subject row (`plans.wait_gate_label`, or the
         // feature preflight's `delivery_label`), with a static readiness-stalled fallback (#674).
         question = readinessEscalationQuestion(subj?.waitGateLabel ?? null);
+        break;
+      case LOCK_DRAIN_ESCALATION_ELEMENT:
+        question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.

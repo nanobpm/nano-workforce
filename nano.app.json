@@ -315,6 +315,10 @@
       "handler": "workers/record-feature-abandoned/worker.ts"
     },
     {
+      "taskType": "pr.record-plan-abandoned",
+      "handler": "workers/record-plan-abandoned/worker.ts"
+    },
+    {
       "taskType": "lock.acquire",
       "handler": "workers/lock-acquire/worker.ts"
     },

@@ -186,3 +186,35 @@ test("pollTasklessPlanTermination skips a derive-only-terminal (TERMINATED) task
   assertEquals(called, false);
   assertEquals((await plans(data).get("owner/repo#7"))?.status, "planning");
 });
+
+test("pollTasklessPlanTermination never overwrites an abandonment recorded during its engine read (#1318 review)", async () => {
+  await withData(async (data) => {
+    await seedPlan(data, { status: "planning", task_count: 0, outcome: null });
+    const engine = {
+      searchProcessInstances: async () => {
+        // The operator's lock-drain abandon lands while the pass awaits the engine.
+        await plans(data).update("owner/repo#7", { status: "abandoned", outcome: "abandoned by operator", updated_at: now() });
+        return [{ processInstanceKey: "pi-1", state: "COMPLETED" }];
+      },
+    };
+    await pollTasklessPlanTermination(data, engine as never);
+    const row = await plans(data).get("owner/repo#7");
+    assertEquals(row?.status, "abandoned");
+    assertEquals(row?.outcome, "abandoned by operator");
+  });
+});
+
+test("pollTasklessPlanTermination never folds a resubmitted plan incarnation (process_key changed mid-read)", async () => {
+  await withData(async (data) => {
+    await seedPlan(data, { status: "planning", task_count: 0, outcome: null });
+    const engine = {
+      searchProcessInstances: async () => {
+        await plans(data).update("owner/repo#7", { process_key: "pi-2", updated_at: now() });
+        return [{ processInstanceKey: "pi-1", state: "COMPLETED" }];
+      },
+    };
+    await pollTasklessPlanTermination(data, engine as never);
+    const row = await plans(data).get("owner/repo#7");
+    assertEquals(row?.status, "planning");
+  });
+});

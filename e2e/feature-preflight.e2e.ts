@@ -8,7 +8,7 @@
 //     reaches `ensure-base-branch` and `implement-task` — it never implements before the gate is
 //     green, and never escalates.
 //   • UNGATED — a feature seeded with `readinessProbes = null` skips the gate entirely
-//     (`gw-readiness → lock-acquire → ensure-base-branch`), implementing immediately as today's ungated features do.
+//     (`gw-readiness → lock-wait → ensure-base-branch`), implementing immediately as today's ungated features do.
 //
 // The probe is a deterministic shell builtin (`true`) with a bound artifact, so the gate itself is
 // hermetic (no network, no GitHub). The fan-out head (`pr.ensure-base-branch`) that follows a green
@@ -154,7 +154,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       // Only AFTER the gate does it reach ensure-base-branch and then implement-task — the gate is a
       // true PREFLIGHT, not a parallel afterthought.
       assert.ok(
-        flows.includes("readiness-preflight->lock-acquire"),
+        flows.includes("readiness-preflight->gw-lock-join"),
         "the green gate leads into the fan-out head",
       );
       assert.ok(
@@ -209,7 +209,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       let flows = takenFlows(app);
       assert.ok(flows.includes("gw-readiness->readiness-preflight"), "the gated feature enters the preflight");
       assert.ok(
-        !flows.includes("readiness-preflight->lock-acquire") && !flows.some((f) => f.endsWith("->implement-task")),
+        !flows.includes("readiness-preflight->gw-lock-join") && !flows.some((f) => f.endsWith("->implement-task")),
         `an unmet probe must never dispatch the implement agent (flows: ${flows.join(", ")})`,
       );
       const tasks = await app.engine.searchUserTasks({ processInstanceKey });
@@ -223,7 +223,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), "the probe goes green once the dependency lands");
       assert.ok(
-        flows.includes("readiness-preflight->lock-acquire") && flows.includes("slice-branch->implement-sla-arm"),
+        flows.includes("readiness-preflight->gw-lock-join") && flows.includes("slice-branch->implement-sla-arm"),
         `the run dispatches after the dependency lands (flows: ${flows.join(", ")})`,
       );
     } finally {
@@ -262,7 +262,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       let flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
       assert.ok(
-        !flows.includes("readiness-preflight->lock-acquire"),
+        !flows.includes("readiness-preflight->gw-lock-join"),
         `an escalated, unmet probe must never dispatch (flows: ${flows.join(", ")})`,
       );
       const tasks = await app.engine.searchUserTasks({ processInstanceKey });
@@ -276,7 +276,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.settle();
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
-      assert.ok(!flows.includes("readiness-preflight->lock-acquire"), "acknowledging never dispatches an unmet gate");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "acknowledging never dispatches an unmet gate");
 
       // The dependency lands → green → dispatch.
       upstreamLanded = true;
@@ -284,7 +284,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.advanceTime(16_000);
       await app.settle();
       flows = takenFlows(app);
-      assert.ok(flows.includes("readiness-preflight->lock-acquire"), `dispatches once green (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("readiness-preflight->gw-lock-join"), `dispatches once green (flows: ${flows.join(", ")})`);
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
@@ -323,7 +323,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.settle();
       const flows = takenFlows(app);
       assert.ok(flows.includes("record-feature-abandoned->EndReadinessAbandoned"), `abandon ends the run (flows: ${flows.join(", ")})`);
-      assert.ok(!flows.includes("readiness-preflight->lock-acquire"), "abandon never dispatches");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "abandon never dispatches");
       assert.ok(flows.includes("be_readiness_abandoned->record-feature-abandoned"), "abandon is recorded before the run ends");
       const row = await runs.findOne({ feature_key: "owner/repo#11" });
       assert.equal(row?.status, "abandoned", "the human's abandon is persisted, never folded to skipped");
@@ -345,7 +345,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
 
       const flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-readiness->lock-acquire"),
+        flows.includes("gw-readiness->gw-lock-join"),
         `an ungated feature skips straight to the fan-out head (flows: ${flows.join(", ")})`,
       );
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "an ungated feature never enters the preflight");
