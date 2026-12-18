@@ -178,6 +178,8 @@ export function mountVelocity(host, opts = {}) {
       rows = (await res.json()).rows ?? [];
       draw();
     } catch (e) {
+      // Drop the cached rows so a resize can't redraw a stale chart over the error.
+      rows = null;
       render(`<div class="velocity"><p class="err">Could not load velocity: ${esc(e?.message ?? e)}</p></div>`);
     }
   }

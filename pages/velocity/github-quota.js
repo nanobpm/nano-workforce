@@ -7,7 +7,7 @@
 //
 // `renderGithubQuota` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM
 // access at load.
-import { esc, renderLineChartSvg } from "./chart.js";
+import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 60_000;
 // Anchored to this module's OWN url, like ./capacity.js (#279/#467).
@@ -61,8 +61,9 @@ function table(title, rows) {
 /**
  * The summary → the GitHub quota section HTML (filters, tiles, chart, breakdowns, alerts). Pure.
  * @param {any} s the getGithubUsage body
+ * @param {{ width?: number }} [opts] chart width (the container's measured width, issue #1340)
  */
-export function renderGithubQuota(s) {
+export function renderGithubQuota(s, opts = {}) {
   const since = s.since ?? "24h";
   const pools = s.pools?.length ? s.pools : [s.pool ?? "graphql"];
   const filters = `<div class="capacity-filters">${select("range", since, RANGES)}${select("pool", s.pool ?? "graphql", pools)}</div>`;
@@ -107,7 +108,7 @@ export function renderGithubQuota(s) {
       // The pool limit is its own series (issue #1345): visible even when point markers are off.
       { name: "limit", values: series.map((p) => p.limit), cls: "limit", title: (i, v) => `${at(i)}: limit ${v}` },
     ],
-    { label: `${s.pool} points per hour`, height: 240, points: series.length <= 48 },
+    { label: `${s.pool} points per hour`, width: opts.width, height: 240, points: series.length <= 48 },
   )}</section>`;
   return `<div class="velocity capacity github-quota">${filters}${tiles}${coverage}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>${chart}${alerts}${tables}</div>`;
 }
@@ -123,6 +124,7 @@ export function mountGithubQuota(host, opts = {}) {
   let timer;
   let last;
   let seq = 0;
+  let lastBody = null;
   function render(html) {
     if (disposed || html === last) return;
     last = html;
@@ -137,8 +139,13 @@ export function mountGithubQuota(host, opts = {}) {
       const res = await fetchFn(githubQuotaUrl(base, sel), init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
-      if (mine === seq) render(renderGithubQuota(body));
+      if (mine === seq) {
+        lastBody = body;
+        render(renderGithubQuota(body, { width: chartWidthFor(host) }));
+      }
     } catch (e) {
+      // Drop the cached body so a resize can't redraw stale data over the error.
+      if (mine === seq) lastBody = null;
       if (mine === seq) render(`<div class="velocity capacity github-quota"><p class="err">Could not load GitHub quota: ${esc(e?.message ?? e)}</p></div>`);
     }
   }
@@ -152,9 +159,14 @@ export function mountGithubQuota(host, opts = {}) {
     sel[key === "range" ? "since" : key] = ev.target.value;
     refresh();
   });
+  // Redraw at the new width when the container resizes, so a wider page draws a wider chart (#1340).
+  const unobserve = observeChartWidth(host, (width) => {
+    if (lastBody !== null) render(renderGithubQuota(lastBody, { width }));
+  });
   loop();
   return () => {
     disposed = true;
     clearTimeout(timer);
+    unobserve();
   };
 }

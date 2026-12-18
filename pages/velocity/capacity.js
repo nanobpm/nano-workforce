@@ -151,6 +151,8 @@ export function mountCapacity(host, opts = {}) {
         render(renderCapacity(body, { width: chartWidthFor(host) }));
       }
     } catch (e) {
+      // Drop the cached body so a resize can't redraw stale data over the error.
+      if (mine === seq) lastBody = null;
       if (mine === seq) render(`<div class="velocity capacity"><p class="err">Could not load capacity: ${esc(e?.message ?? e)}</p></div>`);
     }
   }

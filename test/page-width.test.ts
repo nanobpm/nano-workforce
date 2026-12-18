@@ -4,8 +4,9 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { chartWidthFor, DEFAULT_CHART_WIDTH, MIN_CHART_WIDTH, renderLineChartSvg } from "../pages/velocity/chart.js";
-import { renderCapacity } from "../pages/velocity/capacity.js";
-import { renderChartSvg } from "../pages/velocity/mount.js";
+import { mountCapacity, renderCapacity } from "../pages/velocity/capacity.js";
+import { mountGithubQuota, renderGithubQuota } from "../pages/velocity/github-quota.js";
+import { mountVelocity, renderChartSvg } from "../pages/velocity/mount.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const readJson = (p: string) => JSON.parse(readFileSync(`${ROOT}${p}`, "utf8"));
@@ -59,3 +60,45 @@ test("a wider container draws a wider chart at the same height", () => {
   const cap = renderCapacity({ series: [{ t: "2026-01-01T00:00:00Z", queued: 1, maxQueued: 1, oldestQueuedAgeS: 0, busySlots: 1, idleSlots: 0, utilisationPct: 100, idleWhileQueuedMinutes: 0, waitP50S: null, waitP90S: null }] }, { width: 1400 });
   assert(cap.includes('viewBox="0 0 1400 220"'));
 });
+
+test("the GitHub quota chart is drawn at the container width, same height", () => {
+  const body = { pool: "graphql", since: "24h", series: [{ t: "2026-01-01T00:00:00Z", used: 1, nwf: 1, agent: 0, unattributed: 0, limit: 5000 }] };
+  assert(renderGithubQuota(body, { width: 1600 }).includes('viewBox="0 0 1600 240"'));
+});
+
+// A resize after a failed refresh must keep the error, not redraw the previous (stale) response.
+for (const [name, mount, body] of [
+  ["velocity", mountVelocity, { rows: [{ day: "2026-01-01", merged: 1 }] }],
+  ["capacity", mountCapacity, { series: [] }],
+  ["github-quota", mountGithubQuota, { pool: "graphql", series: [] }],
+] as const) {
+  test(`${name}: a resize after a failed refresh keeps the error`, async () => {
+    const observers: Array<() => void> = [];
+    const prevRO = globalThis.ResizeObserver;
+    // biome-ignore lint/suspicious/noExplicitAny: minimal test double
+    (globalThis as any).ResizeObserver = class {
+      cb: () => void;
+      constructor(cb: () => void) { this.cb = cb; observers.push(() => this.cb()); }
+      observe() {}
+      disconnect() {}
+    };
+    const host = { innerHTML: "", clientWidth: 900, addEventListener() {}, removeEventListener() {}, querySelector: () => null, contains: () => false, ownerDocument: undefined };
+    let fail = false;
+    const fetchFn = async () => (fail ? { ok: false, status: 500, json: async () => ({}) } : { ok: true, status: 200, json: async () => body });
+    // biome-ignore lint/suspicious/noExplicitAny: plain-JS mount signature
+    const stop = (mount as any)(host, { fetch: fetchFn, pollMs: 5, dataUrl: "http://localhost/x", today: () => "2026-01-01" });
+    try {
+      await new Promise((r) => setTimeout(r, 2));
+      assert(!host.innerHTML.includes("err"), "first load succeeded");
+      fail = true;
+      await new Promise((r) => setTimeout(r, 20));
+      assert(host.innerHTML.includes('class="err"'), "refresh failure is shown");
+      host.clientWidth = 1500;
+      for (const o of observers) o();
+      assert(host.innerHTML.includes('class="err"'), "resize kept the error");
+    } finally {
+      stop();
+      globalThis.ResizeObserver = prevRO;
+    }
+  });
+}
