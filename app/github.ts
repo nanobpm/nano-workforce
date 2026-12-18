@@ -126,7 +126,8 @@ async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: b
   return await new Promise((resolve) => {
     execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
-      const timedOut = !!err && "killed" in err && err.killed === true && timeoutMs > 0;
+      // Carry the kill signal (a deadline hit) so ghIncludeError classifies it as a transient timeout.
+      const timedOut = err !== null && "killed" in err && err.killed === true;
       resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")), timedOut });
     });
   });
@@ -149,7 +150,7 @@ export function parseGhIncludeOutput(out: string): { status: number | null; head
 }
 
 /** The structured error for a failed `gh api -i` call: status + Retry-After/rate-limit headers. */
-export function ghIncludeError(stdout: string, stderr: string, now: Date = new Date()): GithubReadError {
+export function ghIncludeError(stdout: string, stderr: string, now: Date = new Date(), timedOut = false): GithubReadError {
   const { status, headers } = parseGhIncludeOutput(stdout);
   const bag = { get: (k: string) => headers.get(k.toLowerCase()) ?? null };
   const remRaw = bag.get("x-ratelimit-remaining");
@@ -158,6 +159,7 @@ export function ghIncludeError(stdout: string, stderr: string, now: Date = new D
     status,
     retryAt: retryAtFromHeaders(bag, now),
     rateLimitRemaining: rem !== null && Number.isFinite(rem) ? rem : null,
+    timedOut,
   });
 }
 
@@ -2245,12 +2247,12 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
       // A non-2xx HTTP response (429/5xx/403 with a REST-style `message` body) is a transport failure:
       // throw it classified (status + Retry-After) rather than handing it on as an empty payload. A
       // HTTP-200 GraphQL error payload (gh exits non-zero for it too) IS returned for batch handling.
-      if (parsed.status !== null ? parsed.status < 200 || parsed.status > 299 : !r.ok) throw ghIncludeError(r.stdout, r.stderr);
+      if (parsed.status !== null ? parsed.status < 200 || parsed.status > 299 : !r.ok) throw ghIncludeError(r.stdout, r.stderr, new Date(), r.timedOut);
       let payload: unknown;
       try {
         payload = JSON.parse(parsed.body);
       } catch {
-        throw r.ok ? new GithubReadError("gh api graphql: unparseable response") : ghIncludeError(r.stdout, r.stderr);
+        throw r.ok ? new GithubReadError("gh api graphql: unparseable response") : ghIncludeError(r.stdout, r.stderr, new Date(), r.timedOut);
       }
       return { payload, headers: bag };
     }
@@ -3529,7 +3531,7 @@ async function enqueueViaCommentUnfenced(
     }
     // A killed (deadline) post is transient + uncertain: the caller reconciles it from the comments.
     if (r.timedOut) return { ok: false, error: new GithubReadError(`comment post exceeded ${timeoutMs} ms`, { timedOut: true }) };
-    return { ok: false, error: ghIncludeError(r.stdout, r.stderr) };
+    return { ok: false, error: ghIncludeError(r.stdout, r.stderr, new Date(), r.timedOut) };
   }
   if (!token) return { ok: false, error: new GithubReadError("no GitHub transport available (configure gh or GITHUB_TOKEN)") };
   let r: Response;
