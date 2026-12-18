@@ -764,6 +764,22 @@ test("#1494 pollDeliveryGraphPhase: once the elements finish, the mismatch flag 
   });
 });
 
+test("#1494 pollDeliveryGraphPhase: an inconclusive instance read (no snapshot) preserves an existing mismatch flag", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9", engine_mismatch: "TERMINATED: n3-probe" });
+    const engine = {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async () => [],
+      searchUserTasks: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "running");
+    assertEquals(row?.engine_mismatch, "TERMINATED: n3-probe");
+  });
+});
+
 test("#1494 pollDeliveryGraphPhase: a row already stored `done`/`abandoned` with live elements is reopened running; an acknowledged one is left filed", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);

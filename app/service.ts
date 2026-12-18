@@ -8146,7 +8146,11 @@ export async function pollDeliveryGraphPhase(
       if (activeElements.length > 0) {
         console.error(`[poller] delivery graph ${run.run_key}: engine reports ${state} for ${processKey} but ${activeElements.length} element(s) are still ACTIVE (${activeElements.join(", ")}) — holding the run running`);
       }
-      const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels), activeElements);
+      const derived = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels), activeElements);
+      // An inconclusive instance read (no snapshot for this key) skips the active-element read, so it
+      // cannot confirm the mismatch has cleared: preserve any stored flag rather than clearing it and
+      // flipping the effective status back to the cached terminal edge (issue #1494 review).
+      const projection = state === null ? { ...derived, engine_mismatch: run.engine_mismatch ?? null } : derived;
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
       if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);
