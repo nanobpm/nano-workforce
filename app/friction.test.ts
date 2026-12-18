@@ -1891,3 +1891,39 @@ test("issue #1078 review: replayFailedFilings scans the friction listing once fo
     assertEquals(calls.filter((c) => c === "list").length, 1);
   });
 });
+
+test("issue #1078 review: a replay whose create commits but loses its response invalidates the pass index — the next replay re-lists and dedupes, no duplicate", async () => {
+  await withData(async (data) => {
+    const blocked = [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")];
+    for (const [key, day] of [["S1", "02"], ["S0", "03"]]) {
+      const { engine } = engineStub({
+        runs: [
+          { key: `${key}a`, at: `2026-01-${day}T11:00:00.000Z`, records: blocked },
+          { key: `${key}b`, at: `2026-01-${day}T11:30:00.000Z`, records: blocked },
+        ],
+      });
+      await collectFriction({ data, engine, sweepKey: key, now: new Date(`2026-01-${day}T12:00:00.000Z`), config: CONFIG, baseUrl: "http://h" });
+      const fp = data.source().db.all<{ fingerprint: string }>("SELECT fingerprint FROM friction_signals WHERE sweep_key = ?", [key])[0]?.fingerprint ?? "";
+      await markFailed(data, key, "boom", new Date(`2026-01-${day}T12:01:00.000Z`), parseFindings([finding({ occurrences: 2, runs: 2, signalFingerprints: [fp] })]).findings);
+    }
+    // A stateful GitHub whose FIRST create commits but loses its response (a 502 after the write).
+    const issues: FrictionIssue[] = [];
+    let creates = 0;
+    const github: FrictionGithub = {
+      ...githubStub().github,
+      listIssuesPage: async () => ({ issues: [...issues], more: false }),
+      createIssue: async (_repo, issue) => {
+        creates += 1;
+        const n = 100 + creates;
+        const url = `https://github.com/acme/friction/issues/${n}`;
+        issues.push({ number: n, url, title: issue.title, body: issue.body });
+        if (creates === 1) throw new Error("GitHub 502 after create");
+        return { number: n, url };
+      },
+    };
+    const res = await replayFailedFilings(data, { github, config: CONFIG, leaseHeld: HELD }, new Date("2026-01-04T00:00:00.000Z"), "S2");
+    assertEquals(res.failed.length, 1);
+    assertEquals(res.replayed.length, 1);
+    assertEquals(creates, 1, "the second replay re-listed GitHub and matched the committed issue — no duplicate");
+  });
+});

@@ -1931,6 +1931,10 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
       // Lease loss is not a filing failure: it must not consume a replay attempt (the successor
       // replays instead), and an expired holder writes nothing.
       if (err instanceof LeaseLostError) break;
+      // A failed replay may have committed a GitHub write whose response was lost (e.g. createIssue
+      // landed, then a 502): the cached index no longer mirrors GitHub, so drop it and let the next
+      // replay re-list and reconcile instead of filing a duplicate.
+      issueIndex.value = undefined;
       const held = await syncTx(data.source().db, (t) => {
         if (!deps.leaseHeld()) return false;
         t.exec("UPDATE friction_sweeps SET error = ?, replay_attempts = replay_attempts + 1, updated_at = ? WHERE sweep_key = ?", [
