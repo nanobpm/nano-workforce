@@ -144,5 +144,5 @@ export async function postAssessmentCarried(repo: string, prNumber: number, mark
  * — swallowing it would record the row (the dedupe key) and the comment would never be retried. */
 export async function postAssessmentCarriedStrict(repo: string, prNumber: number, marker: string, token: string): Promise<void> {
   const r = await enqueueViaComment(repo, prNumber, token, `${marker}\n\n${NANO_AGENT_COMMENT_MARKER}`);
-  if (!r || !r.ok) throw new Error(`carry comment post failed: ${r ? String(r.error) : "no result"}`);
+  if (!r?.ok) throw new Error(`carry comment post failed: ${r ? String(r.error) : "no result"}`);
 }
