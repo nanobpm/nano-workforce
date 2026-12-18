@@ -21,7 +21,7 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { deliveryNodeFacts, redactConnectorValue } from "./deliveryGraph.ts";
-import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
@@ -227,7 +227,7 @@ export async function prepareDeliveryGraph(
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, probePollEveryDefaulted, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS, skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts) });
+    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, probePollEveryDefaulted, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS, skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts), guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts) });
   }
   return {
     ok: true,
@@ -655,7 +655,7 @@ const PRODUCER_STATUS_SEMANTICS: Readonly<Record<string, string>> = {
  * accepted alias silently drops out instead of contradicting the accepted list. */
 const PRODUCER_REJECTED_STATUS_EXAMPLES: readonly string[] = ["in_progress", "failed", "partial", "success"];
 
-export function renderProducerContract(requiredEmits: readonly DeliveryFact[], skipNullable: readonly DeliveryFact[] = []): string {
+export function renderProducerContract(requiredEmits: readonly DeliveryFact[], skipNullable: readonly DeliveryFact[] = [], skipRequiredRouting: readonly DeliveryFact[] = []): string {
   const list = AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => `\`${s}\``).join(", ");
   const semantics = AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => {
     const doc = PRODUCER_STATUS_SEMANTICS[s];
@@ -709,6 +709,20 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
       );
     }
   }
+  // Issue #1402: a routing fact this node's outgoing guards split on is optional on a normal outcome
+  // (omit ⇒ default branch), but the gate REQUIRES it non-null on a `skipped` outcome (a null guard fact
+  // strands a skipped run at the split). Name exactly those facts — derived from the SAME
+  // `producerGuardFacts` source the compiled gate uses — so a skipping agent is never parked on a
+  // producer-contract escalation for a field the prompt never asked for.
+  if (skipRequiredRouting.length > 0) {
+    lines.push(
+      "",
+      `When your \`status\` is \`skipped\`, you MUST still populate these routing facts non-null (a skip`,
+      "does NOT exempt them — the graph cannot route a skipped result without them):",
+      "",
+      ...skipRequiredRouting.map((f) => `- \`${f.name}\``),
+    );
+  }
   return lines.join("\n");
 }
 
@@ -717,7 +731,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; guardFacts?: ReadonlySet<string> },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -751,7 +765,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true)) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
