@@ -1,3 +1,9 @@
+## [0.283.0](https://github.com/nanobpm/nano-workforce/compare/v0.282.1...v0.283.0) (2026-12-18)
+
+### Features
+
+* **ui:** use the full page width and content-sized panels (adopt nano-ide[#699](https://github.com/nanobpm/nano-workforce/issues/699)) ([#1503](https://github.com/nanobpm/nano-workforce/issues/1503)) ([d5d632c](https://github.com/nanobpm/nano-workforce/commit/d5d632ceb6b1f4c9efda7c6c88c80faac542a70e)), closes [#1340](https://github.com/nanobpm/nano-workforce/issues/1340)
+
 ## [0.282.1](https://github.com/nanobpm/nano-workforce/compare/v0.282.0...v0.282.1) (2026-12-18)
 
 ### Performance Improvements
