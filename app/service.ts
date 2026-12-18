@@ -3019,8 +3019,12 @@ export function selectFreshReview<R extends { id: number; submitted_at?: string 
 export interface ReviewTimeoutReads {
   fetchReviews(repo: string, number: number): Promise<readonly { id: number; state?: string; submitted_at?: string | null; commit_id?: string | null }[] | null>;
   readHead(repo: string, number: number): Promise<string | null>;
-  /** Is a Copilot review demonstrably in flight (pending reviewer, or started but not submitted)? */
+  /** Is a Copilot review demonstrably in flight (pending reviewer, or started but not submitted)?
+   * `false` only when BOTH reads positively show no request; `null` when unknown. */
   reviewPending(repo: string, number: number): Promise<boolean | null>;
+  /** Issue #1470: (re-)request the Copilot review. Called only when `reviewPending` is a definite
+   * `false` — the loop is waiting on a review that was never (successfully) requested. */
+  requestReview?(repo: string, number: number): Promise<"requested" | "unavailable" | null>;
 }
 
 export interface ReviewTimeoutVerdict {
@@ -3041,8 +3045,10 @@ export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
         hasPendingCopilotReviewer(repo, number, token).catch(() => null),
         isCopilotReviewInFlight(repo, number, token).catch(() => null),
       ]);
-      return pending === true || inFlight === true;
+      if (pending === true || inFlight === true) return true;
+      return pending === false && inFlight === false ? false : null;
     },
+    requestReview: (repo, number) => requestCopilotReview(repo, number, token),
   };
 }
 
@@ -3147,8 +3153,16 @@ export async function reconcileReviewTimeout(
       }
     }
     const pending = await bounded(reads.reviewPending(repo, number)).catch(() => null);
+    // Issue #1470: no review is pending AND none is running — the loop is waiting on a request that
+    // never registered (e.g. a timed-out request during a GitHub API outage). Re-request it and wait
+    // again instead of escalating; the bounded extension budget keeps this from looping forever.
+    let rerequested: "requested" | "unavailable" | null = null;
+    if (pending === false && reads.requestReview) {
+      rerequested = await bounded(reads.requestReview(repo, number)).catch(() => null);
+    }
     const held = await recheck();
     if (held !== "held") return held;
+    if (rerequested === "requested") return none("no review request on record — re-requested the Copilot review", true);
     return none(pending === true ? "Copilot review in flight" : "no fresh review", pending === true);
   } catch (err) {
     const held = await recheck().catch(() => "held" as const);
@@ -3410,11 +3424,43 @@ export async function retireTerminalReviewWait(
  * process's `wait-review-timeout` timer arm only fires (escalating to a human) when even repeated
  * nudges fail to produce a review. A transport failure logs-and-returns without burning the
  * cooldown, so it retries next tick. */
-async function maybeRerequestReview(data: DataLayer, pr: PullRequest, token: string) {
+/** GitHub operations {@link maybeRerequestReview} needs — injectable so tests never touch the network. */
+export interface ReviewNudgeOps {
+  hasPending(repo: string, number: number): Promise<boolean | null>;
+  inFlight(repo: string, number: number): Promise<boolean | null>;
+  request(repo: string, number: number): Promise<"requested" | "unavailable" | null>;
+}
+
+/** Bound on each GitHub call of a review nudge (issue #1470): a hung request must not stall the poller. */
+export const REVIEW_NUDGE_CALL_TIMEOUT_MS = 60_000;
+
+function defaultReviewNudgeOps(token: string): ReviewNudgeOps {
+  return {
+    hasPending: (repo, n) => hasPendingCopilotReviewer(repo, n, token),
+    inFlight: (repo, n) => isCopilotReviewInFlight(repo, n, token),
+    request: (repo, n) => requestCopilotReview(repo, n, token),
+  };
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const t = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([p, t]).finally(() => clearTimeout(timer));
+}
+
+export async function maybeRerequestReview(
+  data: DataLayer,
+  pr: PullRequest,
+  token: string,
+  ops: ReviewNudgeOps = defaultReviewNudgeOps(token),
+  callTimeoutMs: number = REVIEW_NUDGE_CALL_TIMEOUT_MS,
+): Promise<void> {
   const since = pr.last_nudge_at ? Date.parse(pr.last_nudge_at) : 0;
   if (Number.isFinite(since) && Date.now() - since < REVIEW_NUDGE_MS) return; // within cooldown
   try {
-    const pending = await hasPendingCopilotReviewer(pr.repo, pr.number, token);
+    const pending = await withTimeout(ops.hasPending(pr.repo, pr.number), callTimeoutMs, "pending-reviewer read");
     if (pending === null) return; // no usable transport → don't spend the cooldown
     if (pending) {
       // A review is already in flight — record the check so the cooldown holds and we don't
@@ -3422,7 +3468,21 @@ async function maybeRerequestReview(data: DataLayer, pr: PullRequest, token: str
       await prs(data).update(pr.pr_key, { last_nudge_at: now() });
       return;
     }
-    const res = await requestCopilotReview(pr.repo, pr.number, token);
+    const res = await withTimeout(ops.request(pr.repo, pr.number), callTimeoutMs, "Copilot review request");
+    if (res === null) return; // no usable transport → don't spend the cooldown
+    if (res === "requested") {
+      // Issue #1470: verify the request actually REGISTERED (a pending reviewer, or Copilot already
+      // running) before spending the cooldown. A request that "succeeded" but left no trace — or a
+      // verify read that fails — is retried next tick instead of silently waiting out the timeout.
+      const [p, f] = await Promise.all([
+        withTimeout(ops.hasPending(pr.repo, pr.number), callTimeoutMs, "pending-reviewer read").catch(() => null),
+        withTimeout(ops.inFlight(pr.repo, pr.number), callTimeoutMs, "in-flight read").catch(() => null),
+      ]);
+      if (p !== true && f !== true) {
+        console.warn(`[poller] Copilot review request on ${pr.pr_key} did not register — retrying next pass`);
+        return;
+      }
+    }
     // Burn the cooldown only once the request itself succeeded: a transient transport failure
     // throws past this point, so `last_nudge_at` stays put and we retry on the next tick.
     await prs(data).update(pr.pr_key, { last_nudge_at: now() });

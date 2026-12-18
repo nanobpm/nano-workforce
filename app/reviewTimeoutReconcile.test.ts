@@ -279,3 +279,38 @@ test("#791 reconcile: an unreadable head (null, blank, or thrown) escalates inst
     assertEquals(rows[0].status, "waiting_review", label);
   }
 });
+
+// Issue #1470: a review-wait timeout with NO request on record (no pending reviewer, nothing running)
+// must re-request the Copilot review and wait again, never escalate a wait for a review that was
+// never requested.
+test("#1470 reconcile: no request on record → re-requests the review and extends the wait", async () => {
+  const { data } = memData(waiting());
+  let asked = 0;
+  const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+    reviewPending: async () => false,
+    requestReview: async () => { asked++; return "requested"; },
+  }));
+  assertEquals(asked, 1);
+  assertEquals(v.reviewPending, true);
+  assert(v.detail.includes("re-requested"), v.detail);
+});
+
+test("#1470 reconcile: an unknown pending state or an in-flight review never re-requests", async () => {
+  for (const pending of [null, true]) {
+    const { data } = memData(waiting());
+    let asked = 0;
+    await reconcileReviewTimeout(data, "o/r#1", reads({
+      reviewPending: async () => pending,
+      requestReview: async () => { asked++; return "requested"; },
+    }));
+    assertEquals(asked, 0, String(pending));
+  }
+});
+
+test("#1470 reconcile: a failed or unavailable re-request still escalates", async () => {
+  for (const req of [async () => { throw new Error("i/o timeout"); }, async () => "unavailable" as const, async () => null]) {
+    const { data } = memData(waiting());
+    const v = await reconcileReviewTimeout(data, "o/r#1", reads({ reviewPending: async () => false, requestReview: req }));
+    assertEquals(v.reviewPending, false);
+  }
+});
