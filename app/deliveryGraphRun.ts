@@ -109,6 +109,9 @@ export const DELIVERY_PHASE = {
   FAILED: "Failed",
   /** Terminated in the engine — neutral, never a failure (issue #994; cancel reads `cancelled`). */
   TERMINATED: "Terminated",
+  /** The engine reports the instance ended but still lists ACTIVE element instances (issue #1494):
+   *  the run is held `running` and this phase flags the mismatch instead of showing it done. */
+  ENGINE_STATE_MISMATCH: "Engine state mismatch",
 } as const;
 
 /** The `delivery_graph_runs` aggregate accessor — the durable run store keyed by `run_key`. */
@@ -560,7 +563,19 @@ export function deriveDeliveryPhase(
   state: ProcessInstanceState | null | undefined,
   openUserTasks: readonly { elementId?: string }[],
   humanLabels: Record<string, string>,
+  activeElementIds: readonly string[] = [],
 ): DeliveryPhaseProjection {
+  // Issue #1494: a run follows the engine's LIVE element state. An instance reported COMPLETED/TERMINATED
+  // that still has ACTIVE element instances (e.g. readiness-gate probe loops still polling) is never shown
+  // done — hold it `running` and flag the state/element mismatch in the phase.
+  if ((state === "COMPLETED" || state === "TERMINATED") && activeElementIds.length > 0) {
+    const ids = [...new Set(activeElementIds)].sort();
+    return {
+      status: "running",
+      phase: `${DELIVERY_PHASE.ENGINE_STATE_MISMATCH}: instance ${state} but ${activeElementIds.length} element(s) still active (${ids.join(", ")})`,
+      phase_node_id: null,
+    };
+  }
   if (state === "COMPLETED") return { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null };
   if (state === "TERMINATED") {
     return { status: RUN_TERMINAL_STATUS.outOfBandTerminate, phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null };
@@ -627,6 +642,19 @@ export function buildDeliveryGraphRunRow(input: {
   };
 }
 
+/** The element ids still ACTIVE in a delivery-graph instance, read only when the instance reports a
+ * terminal state (issue #1494) — the cross-check {@link deriveDeliveryPhase} uses so a run is never
+ * projected done/abandoned while gates are still polling. A live instance skips the read (empty). */
+export async function activeElementIdsOf(
+  engine: Pick<EngineClient, "searchElementInstances">,
+  processKey: string,
+  state: ProcessInstanceState | null | undefined,
+): Promise<string[]> {
+  if (state !== "COMPLETED" && state !== "TERMINATED") return [];
+  const active = await engine.searchElementInstances({ processInstanceKey: processKey, state: "ACTIVE" });
+  return active.filter((e) => String(e.processInstanceKey) === processKey && e.state === "ACTIVE").map((e) => e.elementId);
+}
+
 /** Settle a `running` row whose LAUNCHED engine instance has already ended — the dispatch-side
  * reconcile (issue #1111). The poller's {@link deriveDeliveryPhase} pass normally flips a COMPLETED
  * instance's row to `done`, but if that pass is wedged or lagging the row stays `running` and every
@@ -643,7 +671,7 @@ export function buildDeliveryGraphRunRow(input: {
  * ended: closing a live run would let the next dispatch double-launch it. */
 export async function settleEndedRunningRun(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "publishMessage">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstances" | "publishMessage">,
   run: Pick<DeliveryGraphRun, "run_key" | "status" | "process_key">,
 ): Promise<DeliveryGraphRunStatus | null> {
   if (run.status !== "running" || !run.process_key) return null;
@@ -651,6 +679,8 @@ export async function settleEndedRunningRun(
   const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
   const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
   if (state !== "COMPLETED" && state !== "TERMINATED") return null;
+  // Issue #1494: never settle a run whose instance still has active elements.
+  if ((await activeElementIdsOf(engine, processKey, state)).length > 0) return null;
   // Release the ended run's repo locks BEFORE settling (PR #1363 review) — the same confirmed release the
   // poller's terminal reconciliation does. Once settled the row leaves the running-only scan, so a lock
   // still held then (a hold-to-end step) would be stranded. Unconfirmed → leave the row running.

@@ -48,7 +48,7 @@ import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
-import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
+import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
@@ -8066,7 +8066,7 @@ export async function pollTasklessPlanTermination(
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage" | "searchElementInstances">,
 ) {
   // A cancelled graph instance never reaches its steps' lock release: free (and confirm) the repo locks
   // its steps hold or queue (PR #1363 review). Throws when unconfirmed so the caller keeps the cleanup
@@ -8142,7 +8142,11 @@ export async function pollDeliveryGraphPhase(
         engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "USER_TASK" }),
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
-      const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
+      const activeElements = await activeElementIdsOf(engine, processKey, state);
+      if (activeElements.length > 0) {
+        console.error(`[poller] delivery graph ${run.run_key}: engine reports ${state} for ${processKey} but ${activeElements.length} element(s) are still ACTIVE (${activeElements.join(", ")}) — holding the run running`);
+      }
+      const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels), activeElements);
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
       if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);

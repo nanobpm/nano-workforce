@@ -151,6 +151,7 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
       // instance (a dispatch that died after createInstance but before stamping the key) so the test can
       // assert the relaunch cancels it. `liveOriginal.runKey === null` models an instance whose runKey
       // variable is absent/unreadable — it must NOT be cancelled (unproven ownership).
+      searchElementInstances: () => Promise.resolve([]),
       searchProcessInstances: (filter?: { processDefinitionId?: string; state?: string; processInstanceKeys?: string[] }) =>
         filter?.processInstanceKeys !== undefined
           ? Promise.resolve(opts.onInstanceRead?.()).then(() =>

@@ -29,6 +29,7 @@ import {
   ReconcileConflictError,
   reconcileOriginalInstanceBeforeRelaunch,
   reconcileStaleLaunchClaim,
+  settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./service.ts";
 
@@ -195,6 +196,7 @@ test("#852 pollDeliveryGraphPhase: a stale launch claim is reconciled to failed;
     await runs.insert({ ...claimRow("running"), run_key: "stale", updated_at: ago(LAUNCH_CLAIM_TTL_MS + 1000) });
     await runs.insert({ ...claimRow("running"), run_key: "fresh", updated_at: ago(1000) });
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [],
       searchElementInstanceWaitStates: async () => [],
     };
@@ -219,6 +221,7 @@ test("#852 pollDeliveryGraphPhase: retiring a stale claim cancels a still-runnin
     });
     const cancelled: string[] = [];
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async (filter?: { processDefinitionId?: string; state?: string }) =>
         filter?.state === "ACTIVE" ? [{ processInstanceKey: "PI-live", state: "ACTIVE" }] : [],
       searchVariables: async (filter?: { processInstanceKey?: string; name?: string }) =>
@@ -246,6 +249,7 @@ test("#852 pollDeliveryGraphPhase: a reconcile read failure leaves the stale cla
       updated_at: ago(LAUNCH_CLAIM_TTL_MS + 1000),
     });
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => {
         throw new Error("engine read unavailable");
       },
@@ -268,6 +272,7 @@ test("#853 pollDeliveryGraphPhase: a FRESH in-flight claim (within TTL) is never
     await runs.insert({ ...claimRow("running"), run_key: "fresh", digest: "d", updated_at: ago(1000) });
     const cancelled: string[] = [];
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async (filter?: { state?: string }) =>
         filter?.state === "ACTIVE" ? [{ processInstanceKey: "PI-legit", state: "ACTIVE" }] : [],
       searchVariables: async (filter?: { processInstanceKey?: string; name?: string }) =>
@@ -377,6 +382,7 @@ test("#852 reconcileStaleLaunchClaim: a non-stale claim (launched, or within TTL
 function reconcileEngine(instances: { processInstanceKey: string; runKey?: string; childRunKey?: string; truncated?: boolean }[]) {
   const cancelled: string[] = [];
   const engine = {
+    searchElementInstances: async () => [],
     searchProcessInstances: async (filter?: { processDefinitionId?: string; state?: string }) =>
       filter?.state === "ACTIVE" || filter?.state === undefined
         ? instances.map((i) => ({ processInstanceKey: i.processInstanceKey, state: "ACTIVE" }))
@@ -488,6 +494,7 @@ test("pollDeliveryGraphPhase: a numeric engine processInstanceKey still matches 
     await runs.insert({ ...claimRow("running"), process_key: "12345" });
     // The engine can yield a NUMERIC key; the poller compares against the string process_key.
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [{ processInstanceKey: 12345, state: "COMPLETED" }],
       searchElementInstanceWaitStates: async () => [],
     };
@@ -504,6 +511,7 @@ function waitStateEngine(state: { instance: string; parks: { elementId: string }
   return {
     filters,
     engine: {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [{ processInstanceKey: "PI-1", state: state.instance }],
       searchElementInstanceWaitStates: async (filter: Record<string, unknown>) => {
         filters.push(filter);
@@ -682,6 +690,7 @@ test("#1111 pollDeliveryGraphPhase: a delayed COMPLETED projection never overwri
     await runs.insert({ ...claimRow("running"), run_key: "rk", process_key: "PI-old", updated_at: ago(1000) });
     const engine = {
       // While the poller reads the OLD instance, a dispatch settles the row and launches a replacement.
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => {
         await runs.update("rk", { status: "running", process_key: "PI-new", updated_at: new Date().toISOString() });
         return [{ processInstanceKey: "PI-old", state: "COMPLETED" }];
@@ -700,10 +709,51 @@ test("#1111 pollDeliveryGraphPhase: an ended instance still observed on the row 
     const runs = deliveryGraphRuns(data);
     await runs.insert({ ...claimRow("running"), run_key: "rk", process_key: "PI-old", updated_at: ago(1000) });
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [{ processInstanceKey: "PI-old", state: "COMPLETED" }],
       searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");
+  });
+});
+
+// ── #1494: run status follows the engine's LIVE element state ─────────────────
+test("#1494 deriveDeliveryPhase: a COMPLETED/TERMINATED instance with ACTIVE elements is held running and flagged", () => {
+  for (const state of ["COMPLETED", "TERMINATED"] as const) {
+    const p = deriveDeliveryPhase(state, [], {}, ["n9-probe", "n3-probe", "n3-probe"]);
+    assertEquals(p.status, "running");
+    assertStringIncludes(p.phase, DELIVERY_PHASE.ENGINE_STATE_MISMATCH);
+    assertStringIncludes(p.phase, "n3-probe, n9-probe");
+  }
+});
+
+test("#1494 pollDeliveryGraphPhase: an engine-COMPLETED instance whose gates are still ACTIVE is never shown done", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9" });
+    const engine = {
+      searchElementInstances: async (f?: { processInstanceKey?: string; state?: string }) =>
+        f?.processInstanceKey === "PI-9" && f.state === "ACTIVE" ? [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" }] : [],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" }],
+      searchUserTasks: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "running");
+    assertStringIncludes(row?.phase ?? "", DELIVERY_PHASE.ENGINE_STATE_MISMATCH);
+  });
+});
+
+test("#1494 settleEndedRunningRun: does not settle a COMPLETED instance that still has ACTIVE elements", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9" });
+    const engine = {
+      searchElementInstances: async () => [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" as const }],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" as const }],
+    };
+    assertEquals(await settleEndedRunningRun(data, engine as never, { run_key: "rk", status: "running", process_key: "PI-9" }), null);
+    assertEquals((await runs.get("rk"))?.status, "running");
   });
 });
