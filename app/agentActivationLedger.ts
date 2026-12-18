@@ -221,3 +221,23 @@ export function pruneAgentActivationLedger(db: SqliteDb, nowMs: number, liveJobK
     db.run("DELETE FROM agent_job_attempts WHERE updated_at < ? AND job_key NOT IN (SELECT value FROM json_each(?))", [cut, live]).changes
   );
 }
+
+/** The worker that leased the most recent ACTIVATED agent job in a process instance (issue #1424), or
+ *  `undefined` when the poller never saw one activate. An escalation recorder runs in the same instance
+ *  as the agent job it escalates, so this names the host that serviced the round even when the harness
+ *  completed the job without an `agent` variable. Optional `jobTypes` narrows the lookup. */
+export async function lastActivatedWorker(
+  data: DataLayer,
+  processInstanceKey: string,
+  jobTypes?: readonly string[],
+): Promise<string | undefined> {
+  if (processInstanceKey === "") return undefined;
+  const rows = await agentJobAttempts(data).find({ process_instance_key: processInstanceKey });
+  let best: AgentJobAttempt | undefined;
+  for (const r of rows) {
+    if (!r.worker || !r.activated_at) continue;
+    if (jobTypes && !jobTypes.includes(r.job_type)) continue;
+    if (!best || (best.activated_at ?? "") < r.activated_at) best = r;
+  }
+  return best?.worker ?? undefined;
+}

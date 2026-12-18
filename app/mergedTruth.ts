@@ -15,10 +15,12 @@
 // "accepted", "queued", "converged" or a process path. {@link retractFalseMerge} is the ONE repair for
 // a row that was recorded `merged` while GitHub says the PR is still open — used by the reopen of a
 // fresh loop (submitPr) and the poller's self-heal pass ({@link healFalseMerges}).
+
 import type { DataLayer } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import type { PrState } from "./github.ts";
 import { parsePr } from "./prParse.ts";
+import { serialTx } from "./serialTx.ts";
 
 /** Pure: does a live PR read CONFIRM the PR merged — `state === "MERGED"` AND a non-empty
  * `mergedAt` (issues #1221/#1222)? The ONE transport-level predicate: both `readPrState` transports
@@ -78,7 +80,7 @@ export async function retractFalseMerge(
   expectedRevision?: string,
 ): Promise<boolean> {
   const ts = new Date().toISOString();
-  return data.open().tx(async (q) => {
+  return serialTx(data.open(), async (q) => {
     // Optimistic concurrency: the caller captured the landed-state revision BEFORE its (slow) GitHub
     // read. If anything moved since — e.g. `pr.mark-merged` confirmed and recorded a REAL merge — the
     // OPEN observation is stale, so abort the whole repair rather than erase a newer landing.

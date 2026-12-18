@@ -20,7 +20,7 @@
 // The pure `buildAgentSlaEscalationReason` is exhaustively testable; `agentSlaEscalationQuestion` is
 // the thin async wrapper that reads the ledger and calls it.
 import type { DataLayer } from "@nanobpm/urban";
-import { type AgentJobActivation, getAgentJobActivation } from "./agentActivationLedger.ts";
+import { type AgentJobActivation, agentActivations, getAgentJobActivation } from "./agentActivationLedger.ts";
 import { describeAgentSlaSource } from "./agentSla.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
@@ -186,7 +186,7 @@ export async function agentSlaEscalationQuestion(
  * running/queued untouched. A job not yet observed as activated (queued,
  * or leased after the last poll) is NEVER expired — its work SLA has not provably started, and because
  * nothing is cancelled a lease racing this read is harmless (the next cycle sees the activation). Queue
- * time therefore never escalates; queue/capacity alerting is out of scope here (issue #1020). */
+ * time therefore never escalates; queue/capacity alerting is the separate `deliveryNodeQueueWaitCheck` below (issue #1020). */
 export async function deliveryNodeSlaCheck(
   data: DataLayer,
   input: {
@@ -239,4 +239,121 @@ export async function deliveryNodeSlaCheck(
     expired,
     reason: buildAgentSlaEscalationReason({ jobType: input.jobType, sla: input.sla, activation, now, recovery }),
   };
+}
+
+/** Worker capacity for one agent job type (issue #1020), best-effort LOWER BOUNDS: `serving` is how many
+ * distinct workers are on record leasing this job type (the activation ledger keeps only each node's
+ * LATEST attempt, so a queued retry drops the earlier attempt's worker — not full history), `busy` how
+ * many currently hold a live leased job of that type (the engine search returns a single page, so leased
+ * jobs beyond it are not seen). `null` ⇒ unknown. The alert text words both as lower bounds. */
+export interface AgentTypeCapacity {
+  serving: number | null;
+  busy: number | null;
+}
+
+/** Build the capacity-specific queue-wait alert (issue #1020). Pure. It names the job type, how long the
+ * job has waited unclaimed, and the observed worker capacity for the type, so the operator's fix is
+ * obvious (add capacity / reduce concurrent demand) — and it states that the job was NOT cancelled. */
+export function buildQueueWaitAlertReason(input: {
+  jobType: string;
+  /** The queue-wait threshold that elapsed (ISO-8601 duration). */
+  queueWait: string;
+  /** ISO ts the job was first observed queued, or `null` when the poller never observed it. */
+  firstSeenAt: string | null;
+  capacity: AgentTypeCapacity;
+  now: string;
+}): string {
+  const waitedMs = elapsedMs(input.firstSeenAt, input.now);
+  const waited = waitedMs !== null && waitedMs > 0 ? humanizeMs(waitedMs) : humanizeIsoDuration(input.queueWait);
+  const { serving, busy } = input.capacity;
+  const capacity = serving === null
+    ? `worker capacity for ${input.jobType} is unknown`
+    : serving === 0
+      ? `no worker is currently on record serving ${input.jobType}`
+      : `at least ${serving} worker${serving === 1 ? " is" : "s are"} on record serving it, ${busy === null ? "an unknown number" : `at least ${busy}`} ${busy === 1 ? "is" : "are"} busy`;
+  return (
+    `No worker picked up \`${input.jobType}\` for ${waited} (queue-wait threshold ${input.queueWait} ≈ ` +
+    `${humanizeIsoDuration(input.queueWait)}); ${capacity}. The job has NOT been cancelled — it keeps its ` +
+    `queue position and its work SLA only starts once a worker activates it. The likely fix is capacity: ` +
+    `enrol a worker that serves ${input.jobType}, or reduce concurrent demand. Acknowledge this alert to dismiss it.`
+  );
+}
+
+/** The delivery-graph agent-node QUEUE-WAIT check (issue #1020). Runs once on the node's separate,
+ * longer `queueWait` timer inside `<el>_work`. It never cancels the job: it reports `starved: true` only
+ * when the watched job's CURRENT attempt is provably still unclaimed (no activation recorded for that
+ * job key) — then the node raises a non-interrupting capacity alert while the job stays queued. A job
+ * already activated (or already gone, `currentJobKey` null) is never alerted. */
+export async function deliveryNodeQueueWaitCheck(
+  data: DataLayer,
+  input: {
+    processInstanceKey: string;
+    activationJobType: string;
+    jobType: string;
+    queueWait: string;
+    currentJobKey: string | null;
+    /** The worker the engine reports leasing the current attempt, if any — a lease is proof of a claim
+     * even before the poller records the activation in the ledger. */
+    currentWorker?: string | null;
+    capacity: AgentTypeCapacity;
+    now?: string;
+  },
+): Promise<{ starved: boolean; reason: string }> {
+  const now = input.now ?? new Date().toISOString();
+  if (input.currentJobKey === null) return { starved: false, reason: "" };
+  if (typeof input.currentWorker === "string" && input.currentWorker.length > 0) return { starved: false, reason: "" };
+  let row: AgentJobActivation | undefined;
+  try {
+    row = input.processInstanceKey.length > 0
+      ? await getAgentJobActivation(data, input.processInstanceKey, input.activationJobType)
+      : undefined;
+  } catch {
+    row = undefined;
+  }
+  const current = row && row.job_key === input.currentJobKey ? row : undefined;
+  if (current?.activated_at) return { starved: false, reason: "" };
+  return {
+    starved: true,
+    reason: buildQueueWaitAlertReason({
+      jobType: input.jobType,
+      queueWait: input.queueWait,
+      firstSeenAt: current?.first_seen_at ?? null,
+      capacity: input.capacity,
+      now,
+    }),
+  };
+}
+
+/** Observe the worker capacity for a job type (issue #1020), best-effort: distinct workers ever seen
+ * activating it in the ledger (`serving`; a delivery-node row is keyed `<type>@<el>`) and distinct
+ * workers currently leasing a live job of the type (`busy`). Each side degrades to `null` on its OWN
+ * read's failure (a ledger failure leaves `serving` unknown even when `busy` was observed). */
+export async function observeAgentTypeCapacity(
+  data: DataLayer,
+  engine: { searchJobs(filter: { type?: string; state?: string }): Promise<readonly { worker?: string }[]> },
+  jobType: string,
+): Promise<AgentTypeCapacity> {
+  let busyWorkers: Set<string> | null = null;
+  try {
+    const live = await engine.searchJobs({ type: jobType, state: "CREATED" });
+    busyWorkers = new Set(live.map((j) => j.worker ?? "").filter((w) => w.length > 0));
+  } catch {
+    busyWorkers = null;
+  }
+  let serving: number | null = null;
+  try {
+    const rows = await agentActivations(data).find();
+    const workers = new Set(
+      rows
+        .filter((r) => (r.job_type === jobType || r.job_type.startsWith(`${jobType}@`)) && r.worker)
+        .map((r) => r.worker ?? ""),
+    );
+    for (const w of busyWorkers ?? []) workers.add(w);
+    serving = workers.size;
+  } catch {
+    // Without the ledger the historical serving count is unknown — never report it as `busy.size`
+    // (which would claim "no worker has been observed" when the history just could not be read).
+    serving = null;
+  }
+  return { serving, busy: busyWorkers === null ? null : busyWorkers.size };
 }

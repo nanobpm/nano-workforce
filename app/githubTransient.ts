@@ -14,6 +14,8 @@
 // PR head re-read every tick is free), and derives how far to space the poll loop from the remaining
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
+import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
+
 export type GithubFailureCause =
   | "rate-limit"
   | "secondary-rate-limit"
@@ -438,10 +440,84 @@ export function resetGithubBudgetForTests(): void {
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** `RequestInit` plus the REQUIRED call-site label (issue #1345 — no default, so a new reader cannot go
+ * unattributed). */
+/** `deadlineMs` overrides the default cancellable deadline (issue #1406); it never disables it. */
+export type GithubFetchInit = RequestInit & { readonly site: string; readonly deadlineMs?: number };
+
+/** Record one token-transport call for quota attribution (issue #1345). Cost: a GraphQL response's
+ * `rateLimit { cost }` when nwf selected it; else the pool's `x-ratelimit-used` delta; a 304 replay is
+ * free. Never consumes the caller's body (reads a clone) and never throws. */
+async function recordFetchCall(site: string, url: string, r: Response, replayed: boolean, started: number): Promise<void> {
+  const pool = urlPool(url, r.headers.get("x-ratelimit-resource"));
+  const delta = usedDelta(pool, r.headers.get("x-ratelimit-used"), r.headers.get("x-ratelimit-reset"));
+  // `GET /rate_limit` is free (mirrors recordGhCall): the delta above still advances the counter
+  // observation, but another client's spend since the last response must not be billed to the sampler.
+  let cost: number | null = replayed || isRateLimitEndpoint(url) ? 0 : delta;
+  const remaining = r.headers.get("x-ratelimit-remaining");
+  let rateLimited = r.status === 429 || (r.status === 403 && remaining !== null && Number(remaining) === 0);
+  if (!replayed && (!r.ok || pool === "graphql")) {
+    try {
+      const text = await r.clone().text();
+      if (pool === "graphql" && r.ok) {
+        const c = graphqlCostOfText(text);
+        if (c !== null) cost = c;
+        rateLimited ||= graphqlRateLimited(text);
+      }
+      // A secondary limit is a 403 with healthy primary quota whose only marker is the body message.
+      if (!r.ok) rateLimited ||= isRateLimited(r.status, text);
+    } catch {
+      // keep the header-derived cost / classification
+    }
+  }
+  recordGithubCall({
+    ts: new Date(started).toISOString(),
+    site: attributedSite(site),
+    pool,
+    transport: "token",
+    status: r.status,
+    rateLimited,
+    cost,
+    durationMs: Date.now() - started,
+  });
+}
+
+/** Whether `url` is the free `GET /rate_limit` endpoint. */
+function isRateLimitEndpoint(url: string): boolean {
+  try {
+    return new URL(url).pathname.replace(/\/+$/, "") === "/rate_limit";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether an HTTP-200 GraphQL body reports a `RATE_LIMITED` error (GitHub's GraphQL rate limit shape). */
+function graphqlRateLimited(text: string): boolean {
+  try {
+    const errors: unknown = Reflect.get(Object(JSON.parse(text)), "errors");
+    return Array.isArray(errors) && errors.some((e) => e !== null && typeof e === "object" && Reflect.get(e, "type") === "RATE_LIMITED");
+  } catch {
+    return false;
+  }
+}
+
+/** The default cancellable deadline for EVERY GitHub transport call (issue #1406): a `gh` subprocess
+ * is killed and a token-transport fetch is aborted after this long unless the caller passes its own
+ * bound. Without it a stalled request or hung `gh` blocks the self-scheduling poller forever. */
+export const GITHUB_CALL_DEADLINE_MS = 120_000;
+
+/** A gh/fetch deadline: the caller's positive bound, else the default (never "no deadline"). */
+export function githubDeadlineMs(timeoutMs: number | undefined): number {
+  return timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : GITHUB_CALL_DEADLINE_MS;
+}
+
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves
  * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
  * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
-export async function githubFetch(url: string, init: RequestInit = {}, fetchImpl: FetchFn = fetch): Promise<Response> {
+export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
+  const { site: rawSite, deadlineMs, ...init } = opts ?? { site: "" };
+  const site = requireSite(rawSite);
+  const started = Date.now();
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
   const cacheable = method === "GET";
@@ -450,13 +526,19 @@ export async function githubFetch(url: string, init: RequestInit = {}, fetchImpl
   if (cached) headers.set("if-none-match", cached.etag);
   let r: Response;
   try {
-    r = await fetchImpl(url, { ...init, headers });
+    // A read with no caller signal gets the default cancellable deadline (issue #1406), so no
+    // token-transport read can hang forever. A caller's own signal (a per-walk budget shared by every
+    // page) is passed through verbatim.
+    const signal = init.signal ?? AbortSignal.timeout(githubDeadlineMs(deadlineMs));
+    r = await fetchImpl(url, { ...init, headers, signal });
   } catch (err) {
+    recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
     throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
       timedOut: err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
     });
   }
   recordGithubQuota(r.headers);
+  await recordFetchCall(site, url, r, cached !== undefined && r.status === 304, started);
   if (cached && r.status === 304) {
     // A 304 may carry CURRENT pagination metadata (a new page appeared): prefer its Link over the
     // cached one and retain it, so a reader never stops paging early on a stale `rel="next"`.

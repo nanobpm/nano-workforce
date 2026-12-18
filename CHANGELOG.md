@@ -1,3 +1,269 @@
+## [0.279.0](https://github.com/nanobpm/nano-workforce/compare/v0.278.1...v0.279.0) (2026-12-18)
+
+### Features
+
+* **overlap:** areas and edit-anywhere files in the merge-protocol descriptor ([#1455](https://github.com/nanobpm/nano-workforce/issues/1455)) ([631f642](https://github.com/nanobpm/nano-workforce/commit/631f6425d969502fb8ff0cb4acb9a6794b42bcde)), closes [#1293](https://github.com/nanobpm/nano-workforce/issues/1293)
+* **retro:** emit typed process-observation feed-forward to the domain-signal plane ([#1447](https://github.com/nanobpm/nano-workforce/issues/1447)) ([43543a8](https://github.com/nanobpm/nano-workforce/commit/43543a8b62c6b06d58882d6098aed45745bba3be)), closes [#85](https://github.com/nanobpm/nano-workforce/issues/85)
+
+### Bug Fixes
+
+* **convergence:** retry failed Copilot review requests and re-request on a review-wait timeout with no request ([#1471](https://github.com/nanobpm/nano-workforce/issues/1471)) ([36b07d3](https://github.com/nanobpm/nano-workforce/commit/36b07d369dd63c40f8d9af41592c9f3bc307e629)), closes [#1470](https://github.com/nanobpm/nano-workforce/issues/1470)
+* **escalations:** project orphaned merge-loop wait-merge-answer onto its PR ([#1451](https://github.com/nanobpm/nano-workforce/issues/1451)) ([30cf136](https://github.com/nanobpm/nano-workforce/commit/30cf13697f7beb295f694905f218a444502740db)), closes [#940](https://github.com/nanobpm/nano-workforce/issues/940)
+* **friction:** group equivalent errors across home-directory worktrees ([#1490](https://github.com/nanobpm/nano-workforce/issues/1490)) ([09f77ab](https://github.com/nanobpm/nano-workforce/commit/09f77ab11186d3ae3a936c528921f5561bc59ded)), closes [#1420](https://github.com/nanobpm/nano-workforce/issues/1420)
+* **orphan-sweep:** don't re-raise PRs an operator deliberately took out of nwf ([#1388](https://github.com/nanobpm/nano-workforce/issues/1388)) ([b681638](https://github.com/nanobpm/nano-workforce/commit/b6816382d97a304b528d8bef76b8b38b95e1fe1b)), closes [#1379](https://github.com/nanobpm/nano-workforce/issues/1379)
+* **poller:** bound every GitHub transport call with a cancellable deadline ([#1453](https://github.com/nanobpm/nano-workforce/issues/1453)) ([547ae43](https://github.com/nanobpm/nano-workforce/commit/547ae438520751e8133f18ac38a58930884faf20)), closes [#1406](https://github.com/nanobpm/nano-workforce/issues/1406)
+* **reconcile:** report clamped round budgets and discarded dependency references ([#1487](https://github.com/nanobpm/nano-workforce/issues/1487)) ([e512d76](https://github.com/nanobpm/nano-workforce/commit/e512d76f6b308350d0a95496225b12d15c2a0f96)), closes [#1426](https://github.com/nanobpm/nano-workforce/issues/1426)
+* **scope-integrity:** skip commit-body scan when the repo squash-merges with PR_BODY ([#1448](https://github.com/nanobpm/nano-workforce/issues/1448)) ([a7169ef](https://github.com/nanobpm/nano-workforce/commit/a7169ef3d7807cd764ccf16bb751838c060ce0db)), closes [#1425](https://github.com/nanobpm/nano-workforce/issues/1425)
+
+### Code Refactoring
+
+* **delivery-graph:** re-fold parked-node read onto USER_TASK wait states ([#1462](https://github.com/nanobpm/nano-workforce/issues/1462)) ([c0e5001](https://github.com/nanobpm/nano-workforce/commit/c0e5001d5022b5f25edb996a7e014ff6d679751c)), closes [#594](https://github.com/nanobpm/nano-workforce/issues/594) [#596](https://github.com/nanobpm/nano-workforce/issues/596)
+
+## [0.278.1](https://github.com/nanobpm/nano-workforce/compare/v0.278.0...v0.278.1) (2026-12-18)
+
+### Bug Fixes
+
+* **merge-queue:** stop treating present batch-mates as innocence of a merge-group failure ([#1475](https://github.com/nanobpm/nano-workforce/issues/1475)) ([74acfdd](https://github.com/nanobpm/nano-workforce/commit/74acfdd92c21ccabcff5124395de41d72ddae9f6)), closes [#1472](https://github.com/nanobpm/nano-workforce/issues/1472)
+
+## [0.278.0](https://github.com/nanobpm/nano-workforce/compare/v0.277.0...v0.278.0) (2026-12-18)
+
+### Features
+
+* **friction:** durable replay of failed friction filings ([#1414](https://github.com/nanobpm/nano-workforce/issues/1414)) ([6321708](https://github.com/nanobpm/nano-workforce/commit/63217084a31f38ba460ddb207ffcd7d5c6ef7ee0)), closes [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078)
+* **spec:** x-idempotency-key on start doors for d8ctl ([#1445](https://github.com/nanobpm/nano-workforce/issues/1445)) ([975a656](https://github.com/nanobpm/nano-workforce/commit/975a656c1fdd7997055e9be3629766be7c07b7c6)), closes [#1062](https://github.com/nanobpm/nano-workforce/issues/1062)
+
+### Performance Improvements
+
+* **agentic:** read transcript list byteLength/chunkCount from stream metadata ([#1477](https://github.com/nanobpm/nano-workforce/issues/1477)) ([a033ad9](https://github.com/nanobpm/nano-workforce/commit/a033ad99f4fa6231c45f02829f3784efae40e527)), closes [#233](https://github.com/nanobpm/nano-workforce/issues/233)
+
+### Build System
+
+* **deps:** bump @nanobpm/agentic to ^0.16.1 and redact nwf secrets in transcripts ([#1463](https://github.com/nanobpm/nano-workforce/issues/1463)) ([eb45f08](https://github.com/nanobpm/nano-workforce/commit/eb45f08d2d892b9b4ead1313b71b68bf83408753)), closes [#1208](https://github.com/nanobpm/nano-workforce/issues/1208)
+
+## [0.277.0](https://github.com/nanobpm/nano-workforce/compare/v0.276.0...v0.277.0) (2026-12-18)
+
+### Features
+
+* **observability:** map porcelain gh commands to their actual rate-limit pool ([#1440](https://github.com/nanobpm/nano-workforce/issues/1440)) ([035326a](https://github.com/nanobpm/nano-workforce/commit/035326a10d3b9fab1a75f503c6858ce3585375fa)), closes [#1429](https://github.com/nanobpm/nano-workforce/issues/1429)
+
+### Bug Fixes
+
+* close the non-conventional PR-title failure class ([#1439](https://github.com/nanobpm/nano-workforce/issues/1439)) ([4b8216f](https://github.com/nanobpm/nano-workforce/commit/4b8216f211d08ec7eaa10200c476d1030d34f6ba)), closes [#363](https://github.com/nanobpm/nano-workforce/issues/363)
+* **converge:** report discarded dependency references as ignored with a reason ([#1434](https://github.com/nanobpm/nano-workforce/issues/1434)) ([60965d9](https://github.com/nanobpm/nano-workforce/commit/60965d95adf2f80ca8f95d1ac6f73bddef37d2c1)), closes [#1328](https://github.com/nanobpm/nano-workforce/issues/1328)
+* **delivery-graph:** keep skipped-path diagnostics and routing prompts consistent ([#1443](https://github.com/nanobpm/nano-workforce/issues/1443)) ([a3dba36](https://github.com/nanobpm/nano-workforce/commit/a3dba363fff229d1c4a0e7c40ca35428cf253195)), closes [#1335](https://github.com/nanobpm/nano-workforce/issues/1335)
+* read issues with a TTY-independent gh --json command ([#1467](https://github.com/nanobpm/nano-workforce/issues/1467)) ([487e2ed](https://github.com/nanobpm/nano-workforce/commit/487e2ed2e45c43b941694860ab7e6318ffd47cc0)), closes [#1464](https://github.com/nanobpm/nano-workforce/issues/1464)
+* **steward:** link delivery auto-resolutions to their run; fail-closed admitted-epic opt-in ([#1454](https://github.com/nanobpm/nano-workforce/issues/1454)) ([4657389](https://github.com/nanobpm/nano-workforce/commit/46573890071f94d8baa018b8a559b4fa146ef94f)), closes [#895](https://github.com/nanobpm/nano-workforce/issues/895)
+* **unmanaged-prs:** make the adoption scan's multi-row DB writes atomic ([#1270](https://github.com/nanobpm/nano-workforce/issues/1270)) ([e3bbba1](https://github.com/nanobpm/nano-workforce/commit/e3bbba1e1c20f7fb5f0105c9de01946671b7f2f7)), closes [#1234](https://github.com/nanobpm/nano-workforce/issues/1234) [#1210](https://github.com/nanobpm/nano-workforce/issues/1210)
+
+## [0.276.0](https://github.com/nanobpm/nano-workforce/compare/v0.275.0...v0.276.0) (2026-12-18)
+
+### Features
+
+* **capacity:** true all-types hourly aggregate, mergeable wait distribution, host-filtered idle-while-queued ([#1452](https://github.com/nanobpm/nano-workforce/issues/1452)) ([252a5c8](https://github.com/nanobpm/nano-workforce/commit/252a5c8f7f74d1d25e171705076fe6a6aa9a4706)), closes [#1265](https://github.com/nanobpm/nano-workforce/issues/1265)
+* **pages:** make delivery-graphs Compose/Staged/Library panels collapsible ([#1458](https://github.com/nanobpm/nano-workforce/issues/1458)) ([5fb7b5c](https://github.com/nanobpm/nano-workforce/commit/5fb7b5cfbff58b0edc4d313e3dd4aa05d166061d)), closes [#538](https://github.com/nanobpm/nano-workforce/issues/538)
+
+### Bug Fixes
+
+* **delivery-graph:** order proposal supersede by stage_seq, not wall clock ([#1446](https://github.com/nanobpm/nano-workforce/issues/1446)) ([0bb9d2c](https://github.com/nanobpm/nano-workforce/commit/0bb9d2c3ee44464d7d32688a666eda44c8efe1a6)), closes [#795](https://github.com/nanobpm/nano-workforce/issues/795)
+* **friction:** page agent instances in collect via the Urban paged seam ([#1461](https://github.com/nanobpm/nano-workforce/issues/1461)) ([d0dc3f7](https://github.com/nanobpm/nano-workforce/commit/d0dc3f71e0b762cc8097826ca8db50e288a65e2c)), closes [#1460](https://github.com/nanobpm/nano-workforce/issues/1460)
+
+### Documentation
+
+* **api:** add examples to free-form OpenAPI parameters ([#1268](https://github.com/nanobpm/nano-workforce/issues/1268)) ([22a9dee](https://github.com/nanobpm/nano-workforce/commit/22a9deeef5832a4104140f8a6279773a5dba20eb)), closes [#1053](https://github.com/nanobpm/nano-workforce/issues/1053) [#1053](https://github.com/nanobpm/nano-workforce/issues/1053) [#1360](https://github.com/nanobpm/nano-workforce/issues/1360)
+* **lineage:** record the lineage projection audit conclusion ([#1459](https://github.com/nanobpm/nano-workforce/issues/1459)) ([4cb545e](https://github.com/nanobpm/nano-workforce/commit/4cb545ef13bafef0534ec7b38fd4cb877f9844ed)), closes [#412](https://github.com/nanobpm/nano-workforce/issues/412) [#412](https://github.com/nanobpm/nano-workforce/issues/412) [#412](https://github.com/nanobpm/nano-workforce/issues/412)
+
+## [0.275.0](https://github.com/nanobpm/nano-workforce/compare/v0.274.2...v0.275.0) (2026-12-18)
+
+### Features
+
+* **convergence:** open implement PRs as drafts and mark ready after the first-push adversarial pass ([#1417](https://github.com/nanobpm/nano-workforce/issues/1417)) ([c6a25a4](https://github.com/nanobpm/nano-workforce/commit/c6a25a4591535da1ca7c53cff810e9b86ee07e45)), closes [#846](https://github.com/nanobpm/nano-workforce/issues/846)
+
+### Code Refactoring
+
+* **agentic:** import transcript vocab from @nanobpm/agentic/transcript and retire the local fork ([#1456](https://github.com/nanobpm/nano-workforce/issues/1456)) ([8348b62](https://github.com/nanobpm/nano-workforce/commit/8348b6260b950222490caa607d4b8d740fe5ab1e)), closes [#620](https://github.com/nanobpm/nano-workforce/issues/620)
+
+## [0.274.2](https://github.com/nanobpm/nano-workforce/compare/v0.274.1...v0.274.2) (2026-12-18)
+
+### Bug Fixes
+
+* **convergence:** fail fast on a missing PR workspace and record the servicing worker ([#1450](https://github.com/nanobpm/nano-workforce/issues/1450)) ([fc0d824](https://github.com/nanobpm/nano-workforce/commit/fc0d824e74760fcee60f892eaa85b3d758727a36)), closes [#1424](https://github.com/nanobpm/nano-workforce/issues/1424)
+* **convergence:** reject cross-repo (fork) PRs at submit with a 400 ([#1442](https://github.com/nanobpm/nano-workforce/issues/1442)) ([7d5644a](https://github.com/nanobpm/nano-workforce/commit/7d5644abcd462b7b5ab49ba0d1ed0429a3d022d2)), closes [#969](https://github.com/nanobpm/nano-workforce/issues/969)
+* **merge:** harden merge-train eviction — generation-scoped withdrawals, prospective lane order, lock-section deadlines ([#1428](https://github.com/nanobpm/nano-workforce/issues/1428)) ([c945573](https://github.com/nanobpm/nano-workforce/commit/c9455730ac73d978685c05e398a5520d3984d850)), closes [#1246](https://github.com/nanobpm/nano-workforce/issues/1246)
+* **prompt:** name the routing facts a skipped producer must still populate ([#1438](https://github.com/nanobpm/nano-workforce/issues/1438)) ([70f9052](https://github.com/nanobpm/nano-workforce/commit/70f90524228c4530604d838749d31ca225426b0a)), closes [#1402](https://github.com/nanobpm/nano-workforce/issues/1402)
+
+## [0.274.1](https://github.com/nanobpm/nano-workforce/compare/v0.274.0...v0.274.1) (2026-12-18)
+
+### Documentation
+
+* **skill:** make the agent guide CLI-first and point to the instance-served bootstrap ([#1435](https://github.com/nanobpm/nano-workforce/issues/1435)) ([5bb3494](https://github.com/nanobpm/nano-workforce/commit/5bb3494a7d6c0316d3f97dfc38e0d83f586e211f)), closes [#1378](https://github.com/nanobpm/nano-workforce/issues/1378)
+
+## [0.274.0](https://github.com/nanobpm/nano-workforce/compare/v0.273.1...v0.274.0) (2026-12-17)
+
+### Features
+
+* **observability:** measure GitHub quota spend per pool, nwf stage and agent command ([#1360](https://github.com/nanobpm/nano-workforce/issues/1360)) ([ea013ce](https://github.com/nanobpm/nano-workforce/commit/ea013cef86c5adec4c93f34b0ce00fff42adcc9d)), closes [#1345](https://github.com/nanobpm/nano-workforce/issues/1345) [#1354](https://github.com/nanobpm/nano-workforce/issues/1354)
+
+### Documentation
+
+* **skill:** teach the driver skill to hot-reload a worker host's supervisor ([#1432](https://github.com/nanobpm/nano-workforce/issues/1432)) ([8cac853](https://github.com/nanobpm/nano-workforce/commit/8cac8534768458308f25d33a56562cf25402cd75)), closes [#1353](https://github.com/nanobpm/nano-workforce/issues/1353)
+
+## [0.273.1](https://github.com/nanobpm/nano-workforce/compare/v0.273.0...v0.273.1) (2026-12-17)
+
+### Bug Fixes
+
+* **delivery-graph:** create/adopt PR after supervisor push before the required-PR producer gate ([#1312](https://github.com/nanobpm/nano-workforce/issues/1312)) ([a036899](https://github.com/nanobpm/nano-workforce/commit/a036899654ac28acc17939fe08ddd54227842b26)), closes [#1201](https://github.com/nanobpm/nano-workforce/issues/1201)
+
+## [0.273.0](https://github.com/nanobpm/nano-workforce/compare/v0.272.1...v0.273.0) (2026-12-17)
+
+### Features
+
+* **overlap:** readiness-first leaders, real-conflict check, head-of-line cap ([#1324](https://github.com/nanobpm/nano-workforce/issues/1324)) ([45c3117](https://github.com/nanobpm/nano-workforce/commit/45c31171070a06e25d58bce77ff5a611501ed74a)), closes [#1279](https://github.com/nanobpm/nano-workforce/issues/1279) [#1210](https://github.com/nanobpm/nano-workforce/issues/1210)
+
+## [0.272.1](https://github.com/nanobpm/nano-workforce/compare/v0.272.0...v0.272.1) (2026-12-17)
+
+### Bug Fixes
+
+* **converge:** report an adopted loop as 200 with the live key and a structured reconcile report ([#1311](https://github.com/nanobpm/nano-workforce/issues/1311)) ([cbe54f5](https://github.com/nanobpm/nano-workforce/commit/cbe54f598d2ba91618d93c3f259e54e6ed07fc9b)), closes [#1125](https://github.com/nanobpm/nano-workforce/issues/1125) [#1140](https://github.com/nanobpm/nano-workforce/issues/1140)
+
+## [0.272.0](https://github.com/nanobpm/nano-workforce/compare/v0.271.1...v0.272.0) (2026-12-17)
+
+### Features
+
+* **read-models:** render operator-cancel cancelled status on feature, epic and PR read models ([#1288](https://github.com/nanobpm/nano-workforce/issues/1288)) ([8001a54](https://github.com/nanobpm/nano-workforce/commit/8001a54f1dfbf77fbb0f26261f6b6c84441e6ff9)), closes [#995](https://github.com/nanobpm/nano-workforce/issues/995)
+
+## [0.271.1](https://github.com/nanobpm/nano-workforce/compare/v0.271.0...v0.271.1) (2026-12-17)
+
+### Bug Fixes
+
+* **feature:** race-free intake launch claim + engine-completion-gated dismissability ([#1329](https://github.com/nanobpm/nano-workforce/issues/1329)) ([081dd15](https://github.com/nanobpm/nano-workforce/commit/081dd15901f5b7c4600c7e078669951a3ef4fde2)), closes [#810](https://github.com/nanobpm/nano-workforce/issues/810) [#810](https://github.com/nanobpm/nano-workforce/issues/810)
+
+## [0.271.0](https://github.com/nanobpm/nano-workforce/compare/v0.270.0...v0.271.0) (2026-12-17)
+
+### Features
+
+* **converge:** closer-look assessor agent for thread-less verdicts ([#1401](https://github.com/nanobpm/nano-workforce/issues/1401)) ([20419cf](https://github.com/nanobpm/nano-workforce/commit/20419cf6cc37983ec7983607162a54f876b3dd59)), closes [#1398](https://github.com/nanobpm/nano-workforce/issues/1398)
+
+## [0.270.0](https://github.com/nanobpm/nano-workforce/compare/v0.269.0...v0.270.0) (2026-12-17)
+
+### Features
+
+* **overlap:** re-evaluate overlap ordering by readiness on every poll ([#1400](https://github.com/nanobpm/nano-workforce/issues/1400)) ([0a764c9](https://github.com/nanobpm/nano-workforce/commit/0a764c929958f0c11db3ad1341c1434b6d90477c)), closes [#1397](https://github.com/nanobpm/nano-workforce/issues/1397)
+
+## [0.269.0](https://github.com/nanobpm/nano-workforce/compare/v0.268.0...v0.269.0) (2026-12-17)
+
+### Features
+
+* **delivery-graph:** require an explicit completion policy on PR-producing agent nodes ([#1301](https://github.com/nanobpm/nano-workforce/issues/1301)) ([32233dd](https://github.com/nanobpm/nano-workforce/commit/32233dd3ee186aea641b0c923fbbee2d7362b181)), closes [#553](https://github.com/nanobpm/nano-workforce/issues/553)
+
+## [0.268.0](https://github.com/nanobpm/nano-workforce/compare/v0.267.0...v0.268.0) (2026-12-17)
+
+### Features
+
+* **lock:** wire repo lock into plan-fanout.bpmn ([#1405](https://github.com/nanobpm/nano-workforce/issues/1405)) ([e9cca95](https://github.com/nanobpm/nano-workforce/commit/e9cca950a635a2a7872d83d6347c5fb9098f3f05)), closes [#1317](https://github.com/nanobpm/nano-workforce/issues/1317)
+
+### Bug Fixes
+
+* **merge:** route a deterministic merge-group failure to a fix round instead of re-enqueueing forever ([#1395](https://github.com/nanobpm/nano-workforce/issues/1395)) ([228ea84](https://github.com/nanobpm/nano-workforce/commit/228ea8412c88c4485265735ffd021301e3c2fc22)), closes [#1391](https://github.com/nanobpm/nano-workforce/issues/1391)
+
+## [0.267.0](https://github.com/nanobpm/nano-workforce/compare/v0.266.1...v0.267.0) (2026-12-17)
+
+### Features
+
+* **delivery-graph:** non-cancelling queue-wait capacity alert for never-activated agent jobs ([#1283](https://github.com/nanobpm/nano-workforce/issues/1283)) ([b877bdf](https://github.com/nanobpm/nano-workforce/commit/b877bdf364aa477d98c4dfc9abedfee240b27ff7)), closes [#1020](https://github.com/nanobpm/nano-workforce/issues/1020)
+
+## [0.266.1](https://github.com/nanobpm/nano-workforce/compare/v0.266.0...v0.266.1) (2026-12-17)
+
+### Bug Fixes
+
+* **convergence:** reconcile GitHub review state before escalating on review-wait timeout ([#1385](https://github.com/nanobpm/nano-workforce/issues/1385)) ([d44a49f](https://github.com/nanobpm/nano-workforce/commit/d44a49f8e58c73798a21a6e170aefe68383b005a)), closes [#791](https://github.com/nanobpm/nano-workforce/issues/791)
+* **friction:** make friction filing idempotent on job replay ([#1404](https://github.com/nanobpm/nano-workforce/issues/1404)) ([f99a1e4](https://github.com/nanobpm/nano-workforce/commit/f99a1e47305a8c2afd74c40b0fa24ffd1b56b9b4)), closes [#1077](https://github.com/nanobpm/nano-workforce/issues/1077)
+
+## [0.266.0](https://github.com/nanobpm/nano-workforce/compare/v0.265.0...v0.266.0) (2026-12-17)
+
+### Features
+
+* **runs:** surface implementation-agent worker/lease in run lookup before the PR opens ([#1289](https://github.com/nanobpm/nano-workforce/issues/1289)) ([b9fb9ae](https://github.com/nanobpm/nano-workforce/commit/b9fb9aeea3c5819e775398d65ceb0e9036ac3e7a)), closes [#1071](https://github.com/nanobpm/nano-workforce/issues/1071)
+
+### Bug Fixes
+
+* **delivery-graph:** complete nodes downstream of a skipped agent as skipped ([#1302](https://github.com/nanobpm/nano-workforce/issues/1302)) ([bb42a50](https://github.com/nanobpm/nano-workforce/commit/bb42a50467fa1fed0ba23ffbddf5812f49d7b7ce)), closes [#1028](https://github.com/nanobpm/nano-workforce/issues/1028)
+
+## [0.265.0](https://github.com/nanobpm/nano-workforce/compare/v0.264.0...v0.265.0) (2026-12-17)
+
+### Features
+
+* **friction:** fallback high-entropy-string redaction rule ([#1273](https://github.com/nanobpm/nano-workforce/issues/1273)) ([af90e5c](https://github.com/nanobpm/nano-workforce/commit/af90e5c8a370ce07a0e076f94af9e9064414b4f7)), closes [#1082](https://github.com/nanobpm/nano-workforce/issues/1082)
+* **velocity:** configurable window for the merged-per-day chart ([#1285](https://github.com/nanobpm/nano-workforce/issues/1285)) ([935287b](https://github.com/nanobpm/nano-workforce/commit/935287b5b522ecc2ae5f9c935907970c5c565506)), closes [#347](https://github.com/nanobpm/nano-workforce/issues/347)
+
+### Performance Improvements
+
+* **cockpit:** slow, back off and pause agent-history polling; bound the engine search ([#1373](https://github.com/nanobpm/nano-workforce/issues/1373)) ([063ccdd](https://github.com/nanobpm/nano-workforce/commit/063ccdd71a62a6b9f66b52afec5531d37e31adbf)), closes [#1368](https://github.com/nanobpm/nano-workforce/issues/1368)
+
+## [0.264.0](https://github.com/nanobpm/nano-workforce/compare/v0.263.2...v0.264.0) (2026-12-17)
+
+### Features
+
+* **sla:** three-hour (PT3H) agent SLA for senior:feature (implement) jobs ([#1337](https://github.com/nanobpm/nano-workforce/issues/1337)) ([e1f55f5](https://github.com/nanobpm/nano-workforce/commit/e1f55f5e3fda253b00559e61b530bfeb461387ba)), closes [#1336](https://github.com/nanobpm/nano-workforce/issues/1336) [#1336](https://github.com/nanobpm/nano-workforce/issues/1336) [#1336](https://github.com/nanobpm/nano-workforce/issues/1336) [#1336](https://github.com/nanobpm/nano-workforce/issues/1336)
+
+### Bug Fixes
+
+* **friction:** fence sweep writes with the lease holder token ([#1296](https://github.com/nanobpm/nano-workforce/issues/1296)) ([37cd402](https://github.com/nanobpm/nano-workforce/commit/37cd402836f603d5c16554c7d8411e129d74077b)), closes [#1074](https://github.com/nanobpm/nano-workforce/issues/1074) [#1075](https://github.com/nanobpm/nano-workforce/issues/1075)
+
+### Performance Improvements
+
+* **github:** batch PR reads into one tick-scoped GraphQL snapshot ([#1352](https://github.com/nanobpm/nano-workforce/issues/1352)) ([1bf8889](https://github.com/nanobpm/nano-workforce/commit/1bf8889893b3b2f1047c3d33f124d2c993d50840)), closes [#1344](https://github.com/nanobpm/nano-workforce/issues/1344)
+
+## [0.263.2](https://github.com/nanobpm/nano-workforce/compare/v0.263.1...v0.263.2) (2026-12-17)
+
+### Bug Fixes
+
+* **workers:** fail the job on missing required variables (status, prKey) ([#1374](https://github.com/nanobpm/nano-workforce/issues/1374)) ([d5b1666](https://github.com/nanobpm/nano-workforce/commit/d5b1666129d22f51e7183db1cb9c27df9a2c9db5)), closes [#1369](https://github.com/nanobpm/nano-workforce/issues/1369)
+
+## [0.263.1](https://github.com/nanobpm/nano-workforce/compare/v0.263.0...v0.263.1) (2026-12-17)
+
+### Bug Fixes
+
+* **velocity:** capacity tiles report coverage, idle-while-queued and the true deepest queue ([#1354](https://github.com/nanobpm/nano-workforce/issues/1354)) ([626169f](https://github.com/nanobpm/nano-workforce/commit/626169f37dcb61bd73c78fc60589ae3800eda869)), closes [#1343](https://github.com/nanobpm/nano-workforce/issues/1343)
+
+## [0.263.0](https://github.com/nanobpm/nano-workforce/compare/v0.262.0...v0.263.0) (2026-12-17)
+
+### Features
+
+* **agent:** serve a c8ctl-extension bootstrap + generic driver skill ([#1322](https://github.com/nanobpm/nano-workforce/issues/1322)) ([7b2cb12](https://github.com/nanobpm/nano-workforce/commit/7b2cb1227f8397b51dec8e1c5466d698aac87cc1)), closes [#1310](https://github.com/nanobpm/nano-workforce/issues/1310)
+
+## [0.262.0](https://github.com/nanobpm/nano-workforce/compare/v0.261.0...v0.262.0) (2026-12-17)
+
+### Features
+
+* **retro:** create/adopt the promotion PR after the supervisor push ([#1297](https://github.com/nanobpm/nano-workforce/issues/1297)) ([5276b8e](https://github.com/nanobpm/nano-workforce/commit/5276b8e72981627927b1edab09ecf3ae2cf80fdd)), closes [#1199](https://github.com/nanobpm/nano-workforce/issues/1199)
+* **ui:** show staged delivery-graph proposals at the top of the Delivery graphs page ([#1342](https://github.com/nanobpm/nano-workforce/issues/1342)) ([3b913da](https://github.com/nanobpm/nano-workforce/commit/3b913da53a3c4d338f208f9787314118e837326e))
+
+## [0.261.0](https://github.com/nanobpm/nano-workforce/compare/v0.260.2...v0.261.0) (2026-12-17)
+
+### Features
+
+* **delivery-graph:** compile-and-dispatch in one operator call ([#1286](https://github.com/nanobpm/nano-workforce/issues/1286)) ([c55d55c](https://github.com/nanobpm/nano-workforce/commit/c55d55cbe90922cd5af9c0e9fb33672ac9845eb4)), closes [#1061](https://github.com/nanobpm/nano-workforce/issues/1061)
+* **delivery-graph:** mark pre-timeout lastProbe and report default poll cadence ([#1276](https://github.com/nanobpm/nano-workforce/issues/1276)) ([0511e16](https://github.com/nanobpm/nano-workforce/commit/0511e164bb7ffcef65429e80d52ec523e60b426d)), closes [#1080](https://github.com/nanobpm/nano-workforce/issues/1080)
+
+### Bug Fixes
+
+* never merge a PR the operator put on hold (autoMerge=false, human draft) ([#1314](https://github.com/nanobpm/nano-workforce/issues/1314)) ([b0cc565](https://github.com/nanobpm/nano-workforce/commit/b0cc565897bfe7c25b9cdabd35c814254cbec0d0)), closes [#1140](https://github.com/nanobpm/nano-workforce/issues/1140)
+* **poller:** correlate head-current reviews submitted before waiting_since ([#1294](https://github.com/nanobpm/nano-workforce/issues/1294)) ([a22d872](https://github.com/nanobpm/nano-workforce/commit/a22d872b1fd3890b8d633edcb31de0ce4923d614)), closes [#799](https://github.com/nanobpm/nano-workforce/issues/799) [#920](https://github.com/nanobpm/nano-workforce/issues/920) [#920](https://github.com/nanobpm/nano-workforce/issues/920) [#920](https://github.com/nanobpm/nano-workforce/issues/920)
+* **readiness:** raise unobservable capability/epic probes instead of reporting not-ready ([#1284](https://github.com/nanobpm/nano-workforce/issues/1284)) ([43a56a3](https://github.com/nanobpm/nano-workforce/commit/43a56a30f2a3ba89f9a86c32b42a723769c51d63)), closes [#1141](https://github.com/nanobpm/nano-workforce/issues/1141) [#1141](https://github.com/nanobpm/nano-workforce/issues/1141) [#1141](https://github.com/nanobpm/nano-workforce/issues/1141)
+* serialise SQLite write transactions so record-answer never nests BEGIN ([#1313](https://github.com/nanobpm/nano-workforce/issues/1313)) ([c46d88b](https://github.com/nanobpm/nano-workforce/commit/c46d88bb635bcecb768b2eb8a6cac5e6f6d1b550)), closes [#1210](https://github.com/nanobpm/nano-workforce/issues/1210)
+
+## [0.260.2](https://github.com/nanobpm/nano-workforce/compare/v0.260.1...v0.260.2) (2026-12-17)
+
+### Documentation
+
+* keep internal infrastructure details out of public artefacts ([#1355](https://github.com/nanobpm/nano-workforce/issues/1355)) ([dc645da](https://github.com/nanobpm/nano-workforce/commit/dc645da2dcb64ab6ad8fec51f3451e0739f03c66)), closes [#1347](https://github.com/nanobpm/nano-workforce/issues/1347) [#1347](https://github.com/nanobpm/nano-workforce/issues/1347)
+
+## [0.260.1](https://github.com/nanobpm/nano-workforce/compare/v0.260.0...v0.260.1) (2026-12-17)
+
+### Performance Improvements
+
+* **repo-lock:** take the repository-history scan outside the lock mutex ([#1356](https://github.com/nanobpm/nano-workforce/issues/1356)) ([441dfcc](https://github.com/nanobpm/nano-workforce/commit/441dfcc6125749e1002497d351e374ec1802c634)), closes [#1338](https://github.com/nanobpm/nano-workforce/issues/1338)
+
 ## [0.260.0](https://github.com/nanobpm/nano-workforce/compare/v0.259.0...v0.260.0) (2026-12-16)
 
 ### Features

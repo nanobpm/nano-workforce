@@ -78,6 +78,11 @@ export const DELIVERY_WAIT_ESCALATION_KIND_MARKER = "__wait";
  *  marker). */
 export const DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX = `${DELIVERY_ESCALATION_TWIN_SUFFIX}${DELIVERY_WAIT_ESCALATION_KIND_MARKER}`;
 
+/** Issue #1020: the id suffix of an agent node's NON-cancelling queue-wait / capacity alert
+ *  (`delivery-human-task__<el>__esc__queue`). Like the wait twin it has no retry path (the queued job is
+ *  left untouched; the operator only acknowledges), so it renders the select-less GENERIC_HUMAN_FORM. */
+export const DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX = `${DELIVERY_ESCALATION_TWIN_SUFFIX}__queue`;
+
 /** True for a delivery-graph SERVICE-node escalation TWIN user task — the bounded-timeout `__esc` twin
  *  or an agent's producer-contract `__contract` twin — as opposed to a plain per-node human task
  *  (`delivery-human-task__<el>`). Unlike that per-node human task, which renders a DIFFERENT form per
@@ -98,7 +103,7 @@ export const DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX = `${DELIVERY_ESCALATION_TWIN_
 export function isDeliveryEscalationTwin(elementId: string): boolean {
   const prefix = `${DELIVERY_HUMAN_ELEMENT}__`;
   if (!elementId.startsWith(prefix)) return false;
-  for (const suffix of [DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_CONTRACT_TWIN_SUFFIX]) {
+  for (const suffix of [DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_CONTRACT_TWIN_SUFFIX]) {
     if (elementId.endsWith(suffix) && elementId.length > prefix.length + suffix.length) return true;
   }
   return false;
@@ -117,13 +122,24 @@ export function isDeliveryWaitEscalationTwin(elementId: string): boolean {
   );
 }
 
+/** True for an agent node's queue-wait capacity alert twin (`…__esc__queue`, issue #1020) — like the
+ *  wait twin, it renders the select-less {@link GENERIC_HUMAN_FORM}. */
+export function isDeliveryQueueEscalationTwin(elementId: string): boolean {
+  const prefix = `${DELIVERY_HUMAN_ELEMENT}__`;
+  return (
+    elementId.startsWith(prefix) &&
+    elementId.endsWith(DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX) &&
+    elementId.length > prefix.length + DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX.length
+  );
+}
+
 /** Strip the trailing escalation-twin suffix (`__esc`, the wait-gate `__esc__wait`, or `__contract`)
  *  to recover the base per-node element id (`delivery-human-task__<el>`). The `__esc__wait` kind marker
  *  MUST be stripped before the bare `__esc` (it ends in `__esc`, so stripping `__esc` first would leave
  *  a dangling `__wait`). A non-twin id is returned unchanged. Single source of truth for the strip so
  *  every "resolve the twin to its base node" lookup agrees on the suffix set. */
 export function stripDeliveryEscalationTwinSuffix(elementId: string): string {
-  return elementId.replace(/__(esc__wait|esc|contract)$/, "");
+  return elementId.replace(/__(esc__wait|esc__queue|esc|contract)$/, "");
 }
 
 /** The read-model "Decision context" for a parked delivery-graph `human` node (issue #772). The Tasks
@@ -163,7 +179,7 @@ export function deliveryHumanContextQuestion(
  *  static fallback — the "no actionable information" escalations of instance 171774. A real human
  *  node (or its `__esc` twin) keeps its authored instruction label. */
 export function needsLiveDeliveryPrompt(humanLabels: Record<string, string> | undefined, elementId: string): boolean {
-  if (!/__(esc__wait|esc|contract)$/.test(elementId)) return false;
+  if (!/__(esc__wait|esc__queue|esc|contract)$/.test(elementId)) return false;
   const labels = humanLabels ?? {};
   const base = stripDeliveryEscalationTwinSuffix(elementId);
   return !(labels[elementId] ?? labels[base] ?? "").trim();

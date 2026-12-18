@@ -28,6 +28,10 @@ function fakeApp() {
         const r = rows.find((row) => row[pk] === id);
         if (r) Object.assign(r, patch);
       },
+      async delete(id: any) {
+        const i = rows.findIndex((row) => row[pk] === id);
+        if (i >= 0) rows.splice(i, 1);
+      },
     };
   }
   const app = { data: { table: (n: string, pk?: string) => tbl(n, pk) }, log: noopLog() };
@@ -106,4 +110,51 @@ test("retro-record: coerces filed without a PR to skipped", async () => {
   );
   assertEquals(stores.plan_retros[0].status, "skipped");
   assertEquals(stores.plan_retros[0].pr_key, null);
+});
+
+test("retro-record: a filed result with no PR but a promotion branch stays filed (pending PR, #1199)", async () => {
+  const { app, stores } = fakeApp();
+  await handler(
+    { variables: { planKey: "o/r#8", status: "filed", retroBranch: "retro/epic-8", summary: "promoted 1" } } as any,
+    app as any,
+  );
+  assertEquals(stores.plan_retros[0].status, "filed");
+  assertEquals(stores.plan_retros[0].pr_key, null);
+  assertEquals(stores.plan_retros[0].summary, "promoted 1 (promotion PR pending on branch retro/epic-8)");
+});
+
+test("retro-record: a filed claim with neither PR nor branch is still skipped", async () => {
+  const { app, stores } = fakeApp();
+  await handler({ variables: { planKey: "o/r#9", status: "filed" } } as any, app as any);
+  assertEquals(stores.plan_retros[0].status, "skipped");
+});
+
+test("retro-record: persists processObservations stamped origin agent-retro (#85)", async () => {
+  const { app, stores } = fakeApp();
+  await handler(
+    {
+      variables: {
+        planKey: "o/r#9",
+        status: "skipped",
+        processObservations: [
+          { observation: "split into 9 packages", role: "decision", classHint: "redundant-recompute", scope: { wave: 0, actor: "planner" }, evidence: ["o/r#217"], candidateAction: "gate units", confidence: 0.8, origin: "measured" },
+        ],
+      },
+    } as any,
+    app as any,
+  );
+  const rows = stores.plan_retro_observations;
+  assertEquals(rows.length, 1);
+  assertEquals(rows[0].observation_key, "o/r#9#0");
+  assertEquals(rows[0].role, "decision");
+  assertEquals(rows[0].origin, "agent-retro");
+  assertEquals(JSON.parse(rows[0].scope_json), { wave: 0, actor: "planner" });
+  assertEquals(stores.plan_retros[0].status, "skipped");
+});
+
+test("retro-record: absent processObservations writes no observation rows (#85)", async () => {
+  const { app, stores } = fakeApp();
+  await handler({ variables: { planKey: "o/r#10", status: "skipped" } } as any, app as any);
+  assertEquals(stores.plan_retro_observations ?? [], []);
+  assertEquals(stores.plan_retros.length, 1);
 });

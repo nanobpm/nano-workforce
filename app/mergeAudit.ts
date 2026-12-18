@@ -76,9 +76,75 @@ export async function recordUnlessRepeat(data: DataLayer, row: MergeAuditRow): P
  * evicted) — the ledger counterpart of the merge worker's `queued` row. */
 export const DEQUEUED_OUTCOME = "dequeued";
 
-/** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review). */
-export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string): Promise<void> {
-  await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
+/** Detail tag scoping a `dequeued` row to the enqueue GENERATION it observed (issue #1246). */
+// Anchored to the END: `recordDequeued` appends the tag last, and an eviction detail can embed raw
+// check names (e.g. a check literally named `build [gen 2]`) that must never be read as the generation.
+const GENERATION_TAG = /\[gen (\d+)\]$/;
+
+/** Pure: the enqueue generation a `dequeued` row is scoped to — the id of the newest attempt row
+ * (`queued` / `enqueue-posted`) the withdrawal observed — or null for an untagged (legacy) row. */
+export function dequeuedGeneration(detail: unknown): number | null {
+  if (typeof detail !== "string") return null;
+  const m = GENERATION_TAG.exec(detail);
+  return m ? Number(m[1]) : null;
+}
+
+/** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review).
+ *
+ * `generation` (issue #1246) is the {@link outstandingQueueEntry} `generation` read BEFORE the
+ * queue observation/removal. The record then clears ONLY attempts up to that generation: when the
+ * observation is slow and a timer re-arms + re-enqueues meanwhile, the stale withdrawal lands after
+ * the NEW `queued` row but cannot clear it. With no outstanding entry, pass
+ * {@link queueObservationGeneration}'s empty-generation sentinel — never an unscoped row. */
+export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string, generation: number): Promise<void> {
+  // ALWAYS generation-scoped (issue #1246 review): an untagged row would clear every attempt before
+  // it, including a re-enqueue that raced the observation. A non-finite generation fails safe to 0
+  // (clears no attempt at all) rather than to the legacy unscoped semantics.
+  const gen = Number.isFinite(generation) && generation >= 0 ? Math.floor(generation) : 0;
+  const tagged = `${detail} [gen ${gen}]`;
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail: tagged, at });
+}
+
+/** Pure: the enqueue generation a queue OBSERVATION is scoped to (issue #1246 review) — the
+ * outstanding entry's generation when there is one, else an explicit EMPTY-generation sentinel: the
+ * newest ledger row id seen (0 for an empty ledger). Every attempt it could clear is already cleared,
+ * so a re-enqueue recorded after the observation always stays outstanding — never `undefined`, which
+ * would fall back to legacy unscoped semantics and clear that new attempt. */
+export function queueObservationGeneration(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+): number {
+  const entry = outstandingQueueEntry(rows, nowMs, { reclaimExpired: false });
+  if (entry !== null) return entry.generation;
+  let max = 0;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (Number.isFinite(id) && id > max) max = id;
+  }
+  return max;
+}
+
+/** Detail prefix of the merge worker's write-ahead reservation row for a NATIVE merge attempt. */
+export const NATIVE_RESERVATION_PREFIX = "native merge attempt";
+
+/** Detail prefix a KEPT native reservation is rewritten to (queued / uncertain / threw mid-call):
+ * deliberately NOT matching {@link NATIVE_RESERVATION_PREFIX}, so the lease never reclaims it — a
+ * possibly-armed auto-merge stays outstanding until confirmed withdrawal or landing. */
+export const NATIVE_RESERVATION_KEPT_PREFIX = "native merge kept";
+
+/** Lease on a native merge reservation (PR #1314 review). The worker releases it in a `finally`;
+ * this bounds the crash case: a holder that died between the write-ahead insert and its release
+ * must not keep the entry outstanding (blocking dependent runs) forever on a repo with no native
+ * merge queue to confirm absence. An expired reservation is reclaimed — treated as absent — ONLY when
+ * GitHub verifiably reports no armed auto-merge and no merge-queue entry (issue #1140 operator
+ * decision); while a merge is armed (or unknown) it is renewed / kept, see {@link hasOutstandingQueueEntry}. */
+export const NATIVE_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+/** Pure: whether `r` is a native merge reservation whose lease has expired (or whose time is unreadable). */
+export function nativeReservationExpired(r: { outcome?: unknown; at?: unknown; detail?: unknown }, nowMs: number): boolean {
+  if (r.outcome !== "enqueue-posted" || typeof r.detail !== "string" || !r.detail.startsWith(NATIVE_RESERVATION_PREFIX)) return false;
+  const t = typeof r.at === "string" ? Date.parse(r.at) : Number.NaN;
+  return !Number.isFinite(t) || nowMs - t >= NATIVE_RESERVATION_TTL_MS;
 }
 
 /** Pure: the external landing-queue entry an audit trail leaves OUTSTANDING, or null. The newest
@@ -89,15 +155,24 @@ export async function recordDequeued(data: DataLayer, prKey: string, detail: str
  * landing. `since` is that attempt's time: a queue departure reported BEFORE it says nothing about
  * the entry it may have created, so the liveness check anchors on it. */
 export function outstandingQueueEntry(
-  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[],
-): { since?: string } | null {
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+  opts: { reclaimExpired?: boolean } = {},
+): { since?: string; generation: number } | null {
   let lastId = Number.NEGATIVE_INFINITY;
   let lastCleared = Number.NEGATIVE_INFINITY;
+  if (opts.reclaimExpired !== false) rows = rows.filter((r) => !nativeReservationExpired(r, nowMs));
   for (const r of rows) {
     const id = Number(r.id);
     if (!Number.isFinite(id)) continue;
     if (r.outcome === "queued" || r.outcome === "enqueue-posted") lastId = Math.max(lastId, id);
-    else if (r.outcome === DEQUEUED_OUTCOME || r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+    else if (r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+    else if (r.outcome === DEQUEUED_OUTCOME) {
+      // A generation-scoped withdrawal clears only the attempts it observed (issue #1246); a
+      // re-enqueue recorded after that observation stays outstanding even if this row lands later.
+      const gen = dequeuedGeneration(r.detail);
+      lastCleared = Math.max(lastCleared, gen === null ? id : Math.min(gen, id));
+    }
   }
   if (lastId <= lastCleared) return null;
   // Anchor on the LATEST attempt time across every attempt row since the last clear, not the newest
@@ -116,15 +191,42 @@ export function outstandingQueueEntry(
       sinceAt = String(r.at);
     }
   }
-  return sinceAt === undefined ? {} : { since: sinceAt };
+  return sinceAt === undefined ? { generation: lastId } : { since: sinceAt, generation: lastId };
 }
 
 /** Pure: whether {@link outstandingQueueEntry} finds an outstanding entry. */
-export function queueEntryOutstanding(rows: readonly { id?: unknown; outcome?: unknown; at?: unknown }[]): boolean {
-  return outstandingQueueEntry(rows) !== null;
+export function queueEntryOutstanding(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+): boolean {
+  return outstandingQueueEntry(rows, nowMs) !== null;
 }
 
-/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. */
-export async function hasOutstandingQueueEntry(data: DataLayer, prKey: string): Promise<{ since?: string } | null> {
-  return outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }));
+/** Asks GitHub whether the PR's native merge is still armed (auto-merge request or merge-queue
+ * entry): `true` armed, `false` verifiably not, `null` unknown. */
+export type NativeArmProbe = () => Promise<boolean | null>;
+
+/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger.
+ *
+ * An EXPIRED native reservation (a crashed holder's lease) is never reclaimed on time alone (issue
+ * #1140 operator decision): GitHub is asked first. Armed auto-merge or a merge-queue entry RENEWS the
+ * reservation (its lease restarts) and it stays outstanding; only a verified "nothing armed" reclaims
+ * it. An unknown answer — or no probe — keeps it outstanding (fail closed). */
+export async function hasOutstandingQueueEntry(
+  data: DataLayer,
+  prKey: string,
+  probe?: NativeArmProbe,
+  nowMs: number = Date.now(),
+): Promise<{ since?: string; generation: number } | null> {
+  const merges = data.table("merges", "id");
+  const rows = await merges.find({ pr_key: prKey });
+  const expired = rows.filter((r) => nativeReservationExpired(r, nowMs));
+  if (expired.length === 0) return outstandingQueueEntry(rows, nowMs);
+  const armed = probe ? await probe().catch(() => null) : null;
+  if (armed === false) return outstandingQueueEntry(rows, nowMs);
+  if (armed === true) {
+    const at = new Date(nowMs).toISOString();
+    for (const r of expired) await merges.update(Number(r.id), { at });
+  }
+  return outstandingQueueEntry(rows, nowMs, { reclaimExpired: false });
 }

@@ -2,7 +2,7 @@
 //
 // The app-owned, RECORD-AWARE incident-retry door. Before it, unsticking an incident-parked loop
 // meant hand-calling engine REST — `PATCH /v2/jobs/<k> {changeset:{retries:1}}` + `POST
-// /v2/incidents/<k>/resolution` — with no app door at all (the two observed incidents on merlin sat
+// /v2/incidents/<k>/resolution` — with no app door at all (the two observed incidents on the engine host sat
 // dead for 1.3h / 5h partly because nothing surfaced them and nothing offered the retry). This
 // delegate wraps exactly that two-call remedy in one operator action:
 //   1. resolve the ACTIVE incident on the tracked record's instance (404 when no tracked record

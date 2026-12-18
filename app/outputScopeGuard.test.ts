@@ -147,7 +147,11 @@ test("#1045: compiled delivery graphs pass every escalation form answer through 
   const r = await compileDeliveryGraph(graph);
   assert(r.ok, JSON.stringify(r));
   const sources = new Map([["compiled.bpmn", r.bpmn]]);
-  const { violations, checked } = outputScopeViolations(sources, new Map(), formFields());
+  const { violations: all, checked } = outputScopeViolations(sources, new Map(), formFields());
+  // Issue #1020: the queue-wait capacity alert (`…__esc__queue`) is acknowledge-only and DELIBERATELY
+  // keeps its generic form answers task-local — propagated, an ack's `value`/`note` could satisfy a
+  // missing required agent emit of the same name (PR #1283 review). Every other escalation is guarded.
+  const violations = all.filter((v) => !v.where.endsWith("__esc__queue"));
   assert(checked >= 2, `expected the agents' escalation user tasks to be checked, checked ${checked}`);
   assert(violations.length === 0, violations.map((v) => `${v.where}: ${v.missing.join(", ")}`).join("\n"));
 });

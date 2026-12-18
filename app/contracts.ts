@@ -394,7 +394,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_AGENTIC_SECRET",
     owner: "main.ts",
     semantics:
-      "Secret authenticating the agentic supply endpoint; falls back to NANO_PR_WEBHOOK_SECRET when unset.",
+      "Secret authenticating the agentic supply endpoint and the agent GitHub-call ingest (ingestGithubAgentCalls, issue #1345); falls back to NANO_PR_WEBHOOK_SECRET when unset.",
     secret: true,
   },
   NANO_AGENTIC: {
@@ -454,6 +454,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "SLA timeout for an external agent (service) task before its interrupting boundary timer fires and the process escalates for human attention (ISO-8601 duration). Seeded as the `agentSlaTimeout` process variable at every process start that hosts an external agent task (issue #849): convergence-loop (service.ts `submitPr`), merge-loop (service.ts `startMerge`), feature (feature.ts), plan-fanout (plan.ts), retro (retro.ts), and delivery-graph runs (deliveryRunner.ts). A malformed value falls back to the default. This is the GLOBAL default only: a run may override it per start (issue #1160, `agentSlaTimeout` on the start doors, capped at PT8H) or via a size label — resolved by the ONE `resolveAgentSla` (see TYPE_CONTRACTS.ResolvedAgentSla); never read this key to bound a single run directly.",
     default: "PT2H",
+  },
+  NANO_PR_AGENT_SLA_TIMEOUT_FEATURE: {
+    category: "env",
+    name: "NANO_PR_AGENT_SLA_TIMEOUT_FEATURE",
+    owner: "app/agentSla.ts",
+    semantics:
+      "Per-job-type agent SLA default for `senior:feature` (implement-cell) jobs (issue #1336, ISO-8601 duration, capped at PT8H). Beats the global NANO_PR_AGENT_SLA_TIMEOUT for the implement job only; an explicit per-run `agentSlaTimeout` or a size label still wins. Seeded as `implementAgentSlaTimeout` (feature.ts, plan.ts) and mapped into the implement-cell's `agentSlaTimeout`. A malformed value falls back to the default.",
+    default: "PT3H",
   },
   NANO_CAPS_WAIT_TIMEOUT: {
     category: "env",
@@ -692,6 +700,15 @@ export const WIRE_CONTRACTS = {
       "The mind/world checkpoint JOIN shape (issue #324, ADR 0062 Slice 4/5, the WORLD half). At each push the app derives ONE `{commitSha, effectLedger}` and records it in the durable world store (`world_checkpoints`/`world_effects`) AND passes the SAME object to the mind's `session.checkpoint(commitSha, effectLedger)` (Slice 1, `@nanobpm/agentic/session`), so mind + world commit at the SAME per-PR monotonic offset — closing the divergence failure (harness thinks it hasn't pushed but the push landed, or vice-versa). `effectLedger` entries carry a fence idempotency key (push→commit SHA, PR comment→comment id, `gh merge`→merge key); on a re-lease `restoreWorld` inverts the push (`git fetch && git checkout <commitSha>`) then fence-replays the tail so an already-applied effect is skipped, not repeated. Consume this ONE shape from app/world — do not re-declare a synonym.",
     shape: '{ commitSha: string, effectLedger: Array<{ kind: "push"|"pr-comment"|"merge", idempotencyKey: string, description?: string }> }',
   },
+  "githubUsage.agentCalls": {
+    category: "wire",
+    name: "githubUsage.agentCalls",
+    owner: "app/githubUsage.ts (validateAgentCall, consumer); jwulf/c8ctl-plugin-nano gh broker (producer)",
+    semantics:
+      "Batch of agent GitHub-call records the supervisor's `gh` broker POSTs to `/app/api/agentic/github-usage` (operation `ingestGithubAgentCalls`, issue #1345) so the Velocity \"GitHub quota\" panel can attribute the shared user quota to agents by command, job type and host. Authenticated like the other agentic routes: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. `command` is a NORMALISED class (`pr view`, `pr checks`, `issue comment`, `api graphql`, `api rest` — `ghCommandClass` in app/githubUsage.ts is the reference normaliser), never raw args. `pool` is the GitHub rate-limit pool spent, per the ONE per-command-class table `ghCommandPool` in app/githubUsage.ts (`core` for `api rest` and REST-backed porcelain such as `run *`, `workflow *`, `release *` except `release list`, `pr diff`; `graphql` by default, including the GraphQL-backed `release list` / `gist list` / `ruleset list`, issue #1429). `cost` is the points spent when the broker knows it (e.g. a GraphQL `rateLimit { cost }` or an `x-ratelimit-used` delta), omitted otherwise (counted, not costed). Each record is validated on its own: a bad record is rejected by index in the response `{accepted, rejected:[{index, error}]}` without breaking the batch. At most 5000 records per batch. Consume this ONE shape — do not re-declare a synonym.",
+    shape:
+      "{ records: Array<{ ts: string /* ISO */, host: string, worker: string, jobType: string, jobKey?: string, repo?: string, command: string /* normalised class */, pool: string, exitCode: number, rateLimited: boolean, durationMs: number, cost?: number }> } → { accepted: number, rejected: Array<{ index: number, error: string }> }",
+  },
   DeliveryGraph: {
     category: "wire",
     name: "DeliveryGraph",
@@ -736,9 +753,9 @@ export const WIRE_CONTRACTS = {
   "transcript.permission": {
     category: "wire",
     name: "transcript.permission",
-    owner: "app/agentic/transcript-events.ts",
+    owner: "@nanobpm/agentic/transcript",
     semantics:
-      "The `permission` transcript-event envelope (issue #559) modelling ACP's `session/request_permission`, decoded by the ONE parser (`parseTranscriptEvent`) and folded by the ONE fold (`deriveView`) in app/agentic/transcript-events.ts. Two phases share the `kind:\"permission\"` discriminant, distinguished by `phase`. A REQUEST carries a stable `callId` (pairs the resolution back, like tool-call/tool-result), the producer-tagged `policy` (\"escalate\" = must ask a human, \"yolo\" = auto-allowed), the offered `options` (a NON-EMPTY array of ACP `{optionId,name,kind}` where kind is allow-once/allow-always/reject-once/reject-always — the decoder rejects a missing or empty `options`), and optional `toolName`/`title`/`reason`. A RESOLUTION carries the same `callId`, the chosen `optionId`, a boolean `allowed`, and optional `by` provenance (operator/auto). deriveView surfaces these as `DerivedPermission` (paired by callId) on `DerivedView.permissions` and `DerivedTurn.permissions`. The cockpit-render and escalation-bridge slices CONSUME this exact wire shape — do not re-declare a synonym.",
+      "The `permission` transcript-event envelope (issue #559) modelling ACP's `session/request_permission`, decoded by the ONE parser (`parseTranscriptEvent`) and folded by the ONE fold (`deriveView`) in `@nanobpm/agentic/transcript` (the shared package; nano-workforce imports it directly, issue #620). Two phases share the `kind:\"permission\"` discriminant, distinguished by `phase`. A REQUEST carries a stable `callId` (pairs the resolution back, like tool-call/tool-result), the producer-tagged `policy` (\"escalate\" = must ask a human, \"yolo\" = auto-allowed), the offered `options` (a NON-EMPTY array of ACP `{optionId,name,kind}` where kind is allow-once/allow-always/reject-once/reject-always — the decoder rejects a missing or empty `options`), and optional `toolName`/`title`/`reason`. A RESOLUTION carries the same `callId`, the chosen `optionId`, a boolean `allowed`, and optional `by` provenance (operator/auto). deriveView surfaces these as `DerivedPermission` (paired by callId) on `DerivedView.permissions` and `DerivedTurn.permissions`. The cockpit-render and escalation-bridge slices CONSUME this exact wire shape — do not re-declare a synonym.",
     shape:
       '{ nwfTranscriptEvent: 1, kind: "permission", phase: "request", callId: string, policy: "escalate"|"yolo", options: [{ optionId: string, name: string, kind: "allow-once"|"allow-always"|"reject-once"|"reject-always" }, ...Array<{ optionId: string, name: string, kind: "allow-once"|"allow-always"|"reject-once"|"reject-always" }>], toolName?: string, title?: string, reason?: string } | { nwfTranscriptEvent: 1, kind: "permission", phase: "resolution", callId: string, optionId: string, allowed: boolean, by?: "operator"|"auto" }',
   },
@@ -799,7 +816,7 @@ export const TYPE_CONTRACTS = {
     name: "ResolvedAgentSla",
     owner: "app/agentSla.ts",
     semantics:
-      "A run's EFFECTIVE agent SLA `{ timeout, source }` (issue #1160): `timeout` an ISO-8601 duration seeded as `agentSlaTimeout`, `source` an `AgentSlaSource` (`explicit` | `label:<name>` | `default`) seeded as `agentSlaSource`. Produced ONLY by `resolveAgentSla` (precedence explicit > SIZE_LABEL_AGENT_SLA label > NANO_PR_AGENT_SLA_TIMEOUT; explicit values validated by `parseAgentSlaOverride`, capped at MAX_AGENT_SLA_OVERRIDE), persisted per run in `run_agent_sla` (app/runAgentSla.ts), echoed as `EffectiveSettings.agentSla`, and named in the SLA escalation via `describeAgentSlaSource`. Do not add a second SLA resolver or a synonym source vocabulary.",
+      "A run's EFFECTIVE agent SLA `{ timeout, source }` (issue #1160): `timeout` an ISO-8601 duration seeded as `agentSlaTimeout`, `source` an `AgentSlaSource` (`explicit` | `label:<name>` | `type:<jobType>` | `default`) seeded as `agentSlaSource`. Produced ONLY by `resolveAgentSla`/`agentSlaForJobType` (precedence explicit > SIZE_LABEL_AGENT_SLA label > per-job-type default (NANO_PR_AGENT_SLA_TIMEOUT_FEATURE) > NANO_PR_AGENT_SLA_TIMEOUT; explicit values validated by `parseAgentSlaOverride`, capped at MAX_AGENT_SLA_OVERRIDE), persisted per run in `run_agent_sla` (app/runAgentSla.ts), echoed as `EffectiveSettings.agentSla`, and named in the SLA escalation via `describeAgentSlaSource`. Do not add a second SLA resolver or a synonym source vocabulary.",
     module: "app/agentSla.ts",
   },
   AgentFrictionNote: {
@@ -821,10 +838,10 @@ export const TYPE_CONTRACTS = {
   PermissionPolicy: {
     category: "type",
     name: "PermissionPolicy",
-    owner: "app/agentic/transcript-events.ts",
+    owner: "@nanobpm/agentic/transcript",
     semantics:
-      "The role's permission policy a `permission` transcript-event REQUEST is tagged with (issue #559): `\"escalate\"` (a human must be asked — cockpit renders an Allow/Deny prompt, the escalation bridge raises a user task) vs `\"yolo\"` (auto-allowed, never prompts). Exported from app/agentic/transcript-events.ts alongside the shared permission contract types (`PermissionOption`, `PermissionOptionKind`, `PermissionRequestEvent`, `PermissionResolutionEvent`, and the derived `DerivedPermission` surface on `DerivedView`/`DerivedTurn`). The cockpit-render and escalation-bridge siblings IMPORT these — they must not reinvent a divergent permission shape or a synonym policy enum.",
-    module: "app/agentic/transcript-events.ts",
+      "The role's permission policy a `permission` transcript-event REQUEST is tagged with (issue #559): `\"escalate\"` (a human must be asked — cockpit renders an Allow/Deny prompt, the escalation bridge raises a user task) vs `\"yolo\"` (auto-allowed, never prompts). Exported from `@nanobpm/agentic/transcript` alongside the shared permission contract types (`PermissionOption`, `PermissionOptionKind`, `PermissionRequestEvent`, `PermissionResolutionEvent`, and the derived `DerivedPermission` surface on `DerivedView`/`DerivedTurn`). The cockpit-render and escalation-bridge siblings IMPORT these — they must not reinvent a divergent permission shape or a synonym policy enum.",
+    module: "@nanobpm/agentic/transcript",
   },
   BlackboardEntry: {
     category: "type",

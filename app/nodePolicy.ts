@@ -111,3 +111,28 @@ export function mergeBranchForLevel(level: MergeLevel, opts: { baseBranch?: stri
   }
   return base;
 }
+
+/** Issue #553: the explicit OPT-OUT completion policy an `agent` node may declare instead of
+ * `converge`/`merge` — `agent.land: "none"` says "this node's PR is intentionally left for a human"
+ * (no enrollment). The closed set of `land` values; kept here beside {@link NODE_COMPLETION_POLICIES}
+ * so the validator, the vocabulary and the docs share one source. */
+export const NODE_LAND_VALUES = ["none"] as const;
+
+/** A declared `agent.land` value, narrowed to the closed set. */
+export type NodeLandValue = (typeof NODE_LAND_VALUES)[number];
+
+/** True when `value` is a member of {@link NODE_LAND_VALUES}. */
+export function isNodeLandValue(value: unknown): value is NodeLandValue {
+  for (const v of NODE_LAND_VALUES) if (v === value) return true;
+  return false;
+}
+
+/** The authoring-time error message for a PR-producing `agent` node that declares no completion
+ * policy (issue #553). One canonical text, named in the validator and asserted by its tests. */
+export function missingCompletionPolicyMessage(nodeId: string): string {
+  return (
+    `agent node \`${nodeId}\` opens a PR but declares no completion policy: set \`agent.merge: true\` ` +
+    "(with `agent.converge: true` — converge then merge), `agent.converge: true` (review only), or `agent.land: \"none\"` (the PR is " +
+    "intentionally left for a human)"
+  );
+}

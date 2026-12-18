@@ -3,6 +3,7 @@
 // stage (after dependencies clear) and after a human answers a merge escalation (re-check).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { requireVariables } from "../../app/requiredVariables.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -10,6 +11,9 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.arm-merge"];
 
 const handler: AppJobHandler<In> = async (job, app) => {
+  // Issue #1369: the merge loop's waits correlate on `prKey`; a null one fails here, by name, before
+  // the poller is armed for a PR nothing can correlate.
+  requireVariables("pr.arm-merge", job.variables, ["prKey"]);
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   const now = new Date().toISOString();

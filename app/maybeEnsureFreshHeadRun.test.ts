@@ -87,6 +87,7 @@ test("maybeEnsureFreshHeadRun: successful self-heal returns true and records the
     draftState(),
     prRow(),
     async () => true,
+    async () => false, // no human draft hold
   );
   assertEquals(ret, true); // caller re-polls
   assertEquals(row().fresh_head_run_head, "h1"); // one-shot de-dupe recorded
@@ -104,6 +105,7 @@ test("maybeEnsureFreshHeadRun: FAILED self-heal returns false so the draft branc
     draftState(),
     prRow(),
     async () => false, // ensureFreshHeadRun could not perform the action (e.g. permission)
+    async () => false, // no human draft hold
   );
   assertEquals(ret, false); // caller falls through to the actionable escalation
   assertEquals(row().fresh_head_run_head, null); // not recorded → not a wasted one-shot
@@ -123,6 +125,7 @@ test("maybeEnsureFreshHeadRun: a throwing self-heal is caught and returns false"
     async () => {
       throw new Error("boom");
     },
+    async () => false, // no human draft hold
   );
   assertEquals(ret, false);
   assertEquals(row().fresh_head_run_head, null);
@@ -144,6 +147,7 @@ test("maybeEnsureFreshHeadRun: no applicable action never attempts the self-heal
       attempted = true;
       return true;
     },
+    async () => false, // no human draft hold
   );
   assertEquals(ret, false);
   assert(!attempted, "must not attempt a self-heal when no action applies");
@@ -171,8 +175,43 @@ test("maybeEnsureFreshHeadRun: a promoted draft (non-draft, no run, marker untou
       action = act;
       return true;
     },
+    async () => false, // no human draft hold
   );
   assertEquals(ret, true); // the close/reopen CI-start fired (not suppressed)
   assertEquals(action, "reopen");
   assertEquals(row().fresh_head_run_head, "h1"); // the self-heal's own one-shot de-dupe, recorded now
+});
+
+// Issue #1140 / PR #1314 review: the `"ready"` self-heal UN-DRAFTS the PR, so it must honour a human
+// draft hold on its own — not rely on every caller having checked first. Fails closed on `null`.
+for (const hold of [true, null] as const) {
+  test(`maybeEnsureFreshHeadRun: a human draft hold (${hold}) refuses the un-drafting self-heal`, async () => {
+    const { data, row } = memData(prRow());
+    let attempted = false;
+    const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "draft", draftState(), prRow(), async () => {
+      attempted = true;
+      return true;
+    }, async () => hold);
+    assertEquals(ret, false);
+    assertEquals(attempted, false, "the held draft is never marked ready");
+    assertEquals(row().fresh_head_run_head, null);
+  });
+}
+
+test("maybeEnsureFreshHeadRun: a draft with no human hold still self-heals", async () => {
+  const { data } = memData(prRow());
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "draft", draftState(), prRow(), async () => true, async () => false);
+  assertEquals(ret, true);
+});
+
+test("maybeEnsureFreshHeadRun: a non-draft reopen never consults the draft hold", async () => {
+  const { data } = memData(prRow());
+  let read = false;
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, mergeStateStatus: "BLOCKED" }), prRow(), async () => true, async () => {
+    read = true;
+    return true;
+  });
+  assertEquals(ret, true);
+  assertEquals(read, false);
 });

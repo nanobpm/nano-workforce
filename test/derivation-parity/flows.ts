@@ -172,6 +172,7 @@ export const retroFlow: DeclarativeFlow = defineFlow(
       jobType: "senior:retro",
       prompt: { resourceId: "prompts/retro.md", bindingType: "latest", append: "=retroDigest" },
     });
+    w.task("promote-pr", { jobType: "pr.retro-promote-pr" });
     w.task("record", { jobType: "pr.retro-record" });
   },
 );
@@ -227,11 +228,12 @@ export const PORTS: readonly PortEntry[] = [
       "which the published @nanobpm/workflow compiler (a single top-level start/end) cannot " +
       "reproduce; and its topology is not expressible with the published @nanobpm/workflow's " +
       "structured-only builder (loop/switch/branch). Proven in the test suite: " +
-      "the loop head `capture-head` is a serviceTask that merges 7 back-edges " +
-      "directly (in=7: f_start, f_reviewLoop, f_answerLoop, the #786 husk " +
+      "the loop head `capture-head` is a serviceTask that merges 8 back-edges " +
+      "directly (in=8: f_start, f_reviewLoop, f_answerLoop, the #786 husk " +
       "auto-retry f_huskRetry, the #796 bounded auto-ack re-entry " +
       "f_ackRetry, the #826 merge-approval change request f_revise, and the #1252 " +
-      "GitHub-transient retry f_captureRetry), but " +
+      "GitHub-transient retry f_captureRetry, and the #791 review-wait " +
+      "timeout reconcile f_reviewReconciledLoop), but " +
       "loop() always inserts an exclusive-gateway head " +
       "(task stays in=1); `gw-status` is one gateway with 4 heterogeneous-" +
       "condition out-edges (no switch/branch emits that); `gw-escalated` is one " +

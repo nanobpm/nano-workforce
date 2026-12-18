@@ -156,7 +156,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true },
     });
-    assertThatResponse(started).hasStatus(202);
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
     assert.equal(started.body.prKey, prKey, "the response echoes the parsed PR key");
 
     // The operation registered the PR aggregate (instanceTracking table) and started a real engine

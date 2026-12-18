@@ -30,6 +30,24 @@ import { createIncrementalTranscript } from "./generated/transcript-derive.js";
 const DEFAULT_REFRESH_MS = 2000;
 const DEFAULT_STALE_AFTER_MS = 15_000;
 const DEFAULT_PAST_FETCH_TIMEOUT_MS = 15_000;
+// Engine agent-history list cadence (#1368). Each refresh is a full engine agent-instances search,
+// far heavier than the supply poll, so it runs on its OWN slower clock rather than every supply tick
+// (a 2 s unconditional search per tab held the engine read lock most of the time). Focus changes and
+// run selection still refresh it immediately.
+const DEFAULT_AGENT_HISTORY_REFRESH_MS = 20_000;
+// Adaptive backoff: the next agent-history refresh waits max(base, FACTOR × last duration), capped;
+// a failure doubles the previous delay (capped). A fast response restores the base interval.
+const DEFAULT_AGENT_HISTORY_MAX_MS = 120_000;
+const AGENT_HISTORY_BACKOFF_FACTOR = 5;
+
+/**
+ * The delay before the next agent-history refresh (#1368) — pure, so the policy is pinned by tests.
+ * @param {{ baseMs: number, maxMs: number, prevDelayMs: number, durationMs: number, failed: boolean }} p
+ */
+export function nextAgentHistoryDelay({ baseMs, maxMs, prevDelayMs, durationMs, failed }) {
+  const wanted = failed ? Math.max(baseMs, prevDelayMs * 2) : Math.max(baseMs, AGENT_HISTORY_BACKOFF_FACTOR * durationMs);
+  return Math.min(maxMs, wanted);
+}
 
 function isPosInt(value) {
   return Number.isSafeInteger(value) && value > 0;
@@ -776,7 +794,10 @@ function relaySocketFactory(url) {
  *   app's supply endpoint is guarded by NANO_PR_WEBHOOK_SECRET (omit for open deployments).
  * @param {string} [opts.relayToken] — identity token appended to the default relay URL as `?token=…`.
  * @param {string} [opts.relayCapability] — capability credential appended to the default relay URL as `&capability=…`.
- * @param {number} [opts.refreshMs] — poll interval (default 2000).
+ * @param {number} [opts.refreshMs] — supply poll interval (default 2000).
+ * @param {number} [opts.agentHistoryRefreshMs] — base interval of the (heavier) engine agent-history
+ *   list refresh (default 20000); stretched adaptively after a slow/failed refresh (#1368).
+ * @param {number} [opts.agentHistoryMaxMs] — cap on the stretched agent-history interval (default 120000).
  * @param {number} [opts.staleAfterMs] — a worker is rendered "stale" once its last heartbeat is at
  *   least this many ms old (default 15000).
  * @param {number} [opts.pastFetchTimeoutMs] — upper bound (ms) on a single bounded engine JSON fetch:
@@ -824,6 +845,13 @@ export function mountCockpit(host, opts = {}) {
   // Require a positive safe integer up-front (mirroring the TS boot layer) so a bad opt fails loudly.
   if (!isPosInt(refreshMs)) {
     throw new RangeError(`mountCockpit(opts.refreshMs): must be a positive safe integer, got ${refreshMs}.`);
+  }
+  const agentHistoryBaseMs = opts.agentHistoryRefreshMs ?? DEFAULT_AGENT_HISTORY_REFRESH_MS;
+  const agentHistoryMaxMs = opts.agentHistoryMaxMs ?? DEFAULT_AGENT_HISTORY_MAX_MS;
+  if (!isPosInt(agentHistoryBaseMs) || !isPosInt(agentHistoryMaxMs) || agentHistoryMaxMs < agentHistoryBaseMs) {
+    throw new RangeError(
+      `mountCockpit(opts.agentHistoryRefreshMs/agentHistoryMaxMs): must be positive safe integers with max >= base, got ${agentHistoryBaseMs}/${agentHistoryMaxMs}.`,
+    );
   }
   const staleAfterMs = opts.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
   // Upper bound on a single "past sessions" transcripts fetch. refreshPast() is single-flight, so a
@@ -902,6 +930,12 @@ export function mountCockpit(host, opts = {}) {
   // Single-flight latch for the engine agent-history list refresh (mirrors pastRefreshing), and the
   // agent instance whose settled history is currently shown in the detail region.
   let agentRefreshing = false;
+  // When the periodic (supply-tick-driven) agent-history refresh is next due, and the current delay
+  // (#1368). 0 = due now; reset on focus change / tab becoming visible.
+  let agentHistoryDueAt = 0;
+  let agentHistoryDelayMs = agentHistoryBaseMs;
+  // Polling paused because the document is hidden (#1368); resumed on visibilitychange → visible.
+  let pausedHidden = false;
   let agentRefreshPending = false;
   let shownAgentInstanceKey;
   // In-flight guard for an auto-triggered agent-history read, distinct from `shownAgentInstanceKey`.
@@ -1299,6 +1333,9 @@ export function mountCockpit(host, opts = {}) {
       return;
     }
     pastRefreshing = true;
+    // This idle start fetches the current route's transcripts, so it consumes any request queued
+    // behind an earlier run that settled while hidden (#1368) — otherwise it would fetch twice.
+    pastRefreshPending = false;
     try {
       let report;
       try {
@@ -1340,25 +1377,39 @@ export function mountCockpit(host, opts = {}) {
       }
     } finally {
       pastRefreshing = false;
-      if (pastRefreshPending && !disposed) {
+      if (pastRefreshPending && !disposed && !isHidden()) {
         pastRefreshPending = false;
         void refreshPast(routeInstance());
       }
     }
   }
 
+  function isHidden() {
+    return doc.visibilityState === "hidden";
+  }
+
+  // Monotonic supply-fetch sequence (#1368): a visibility resume can start a refresh while an older
+  // one is still in flight, so overlapping fetches may resolve out of order. Only the LATEST-started
+  // fetch may apply its response; an older one resolving late is dropped so it can't overwrite the
+  // newer view / terminal-follow state.
+  let supplySeq = 0;
+
   async function refresh() {
     if (disposed) return;
+    const seq = ++supplySeq;
     let report;
     try {
       const res = await fetch(reportUrl, { headers: jsonHeaders() });
       if (!res.ok) throw new Error(`supply fetch failed: ${res.status}`);
       report = await res.json();
     } catch (err) {
-      onError(err);
+      if (seq === supplySeq) onError(err);
       return;
     }
-    if (disposed) return;
+    if (disposed || seq !== supplySeq) return;
+    // The tab was hidden while the supply fetch was in flight (#1368): render nothing further and
+    // launch no follow-up requests — the visibility resume refreshes everything once on return.
+    if (isHidden()) return;
     try {
       lastReport = report;
       view = supplyView(report, staleAfterMs);
@@ -1369,8 +1420,10 @@ export function mountCockpit(host, opts = {}) {
     // Fire-and-forget: a hung transcripts endpoint must never stall the supply poll's next tick.
     void refreshPast(routeInstance());
     // Same discipline for the engine agent-history list (issue #745): single-flight + bounded. Under a
-    // process focus (#833) the list is focus-filtered and the terminal follows the focus.
-    void focusTick();
+    // process focus (#833) the list is focus-filtered and the terminal follows the focus. The list
+    // itself runs on its own slower, adaptive clock (#1368); the terminal follow runs every tick.
+    if (Date.now() >= agentHistoryDueAt) void focusTick();
+    else void autoFocusTerminal();
   }
 
   // The engine-native SETTLED agent-history endpoints (issue #745/#747), anchored module-relatively
@@ -1426,6 +1479,13 @@ export function mountCockpit(host, opts = {}) {
       return;
     }
     agentRefreshing = true;
+    // An idle start consumes any refresh queued behind an earlier run that settled while hidden
+    // (#1368), so returning to the tab performs one list refresh, not two.
+    agentRefreshPending = false;
+    // Mark the next periodic refresh not-due while this one is in flight; rescheduled on settle.
+    agentHistoryDueAt = Number.POSITIVE_INFINITY;
+    const startedAt = Date.now();
+    let failed = false;
     try {
       let report;
       const key = focusKey;
@@ -1433,6 +1493,7 @@ export function mountCockpit(host, opts = {}) {
       try {
         report = key == null ? await boundedJson(agentInstancesUrl) : await focusedAgentInstances(key, gen);
       } catch (err) {
+        failed = true;
         onError(err);
         return;
       }
@@ -1453,13 +1514,25 @@ export function mountCockpit(host, opts = {}) {
       // leaves `shown` unset and a later poll retries it — while `autoHistoryKey` still stops a second
       // request stacking on the one already outstanding (#834).
       const newest = sessions.sessions[0];
-      if (key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
+      if (!isHidden() && key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
         autoHistoryKey = newest.agentInstanceKey;
         void viewAgentHistory(newest.agentInstanceKey);
       }
     } finally {
       agentRefreshing = false;
-      if (agentRefreshPending && !disposed) {
+      const now = Date.now();
+      agentHistoryDelayMs = nextAgentHistoryDelay({
+        baseMs: agentHistoryBaseMs,
+        maxMs: agentHistoryMaxMs,
+        prevDelayMs: agentHistoryDelayMs,
+        durationMs: now - startedAt,
+        failed,
+      });
+      agentHistoryDueAt = now + agentHistoryDelayMs;
+      // A refresh queued while this one was in flight. Deferred while hidden (#1368): the pending flag
+      // survives, and the visibility resume forces the refresh due immediately.
+      if (agentRefreshPending) agentHistoryDueAt = 0;
+      if (agentRefreshPending && !disposed && !isHidden()) {
         agentRefreshPending = false;
         void refreshAgentHistory();
       }
@@ -1506,6 +1579,11 @@ export function mountCockpit(host, opts = {}) {
 
   function start() {
     if (disposed || running) return;
+    // Never poll a hidden tab (#1368): resume on visibilitychange instead.
+    if (doc.visibilityState === "hidden") {
+      pausedHidden = true;
+      return;
+    }
     running = true;
     tick(++generation);
   }
@@ -1525,7 +1603,29 @@ export function mountCockpit(host, opts = {}) {
     teardownTerminal();
     setMode(undefined, undefined);
     window.removeEventListener("hashchange", onHashChange);
+    doc.removeEventListener("visibilitychange", onVisibilityChange);
   }
+
+  // Pause ALL Cockpit polling while the tab is hidden; on return, refresh once immediately (supply AND
+  // agent history) and resume the normal cadence (#1368).
+  function onVisibilityChange() {
+    if (disposed) return;
+    if (doc.visibilityState === "hidden") {
+      if (running) {
+        stop();
+        pausedHidden = true;
+      }
+      return;
+    }
+    if (!pausedHidden) return;
+    pausedHidden = false;
+    agentHistoryDueAt = 0;
+    // A history refresh still in flight would otherwise overwrite the reset deadline on settle and
+    // delay the visibility-triggered refresh by a full backoff period: queue it instead (#1368).
+    if (agentRefreshing) agentRefreshPending = true;
+    start();
+  }
+  doc.addEventListener("visibilitychange", onVisibilityChange);
 
   const initialFocus = route.kind === "process" ? route.processInstanceKey : hostCockpitParam();
   if (initialFocus != null) {

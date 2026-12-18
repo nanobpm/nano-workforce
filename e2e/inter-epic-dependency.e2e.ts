@@ -141,7 +141,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       assert.ok(!flows.includes("pf_gw->pf_end"), "a never-green probe never releases the gate as ready");
       // …and CRUCIALLY it never fanned out: the head of the fan-out was never reached.
       assert.ok(
-        !flows.includes("readiness-preflight->ensure-base-branch"),
+        !flows.includes("readiness-preflight->lock-acquire"),
         "the gate HOLDS wave 0 — a parked dependent never reaches the fan-out head",
       );
       await app.advanceTime(2_100);
@@ -151,7 +151,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       assert.equal(tasks.length, 0, "the held gate parks without escalating");
       assert.ok(takenFlows(app).includes("pf_gw->preflight-probe-loop"), "a not-ready bound re-parks into the probe loop");
       assert.ok(
-        !takenFlows(app).includes("readiness-preflight->ensure-base-branch"),
+        !takenFlows(app).includes("readiness-preflight->lock-acquire"),
         "still held after the probe bound",
       );
     } finally {
@@ -182,7 +182,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       for (let i = 0; i < 6; i++) await app.advanceTime(1_100);
       await app.settle();
       assert.equal((await app.engine.searchUserTasks({ processInstanceKey })).length, 0, "no escalation across repeated bounds");
-      assert.ok(!takenFlows(app).includes("readiness-preflight->ensure-base-branch"), "held while the producer is unpublished");
+      assert.ok(!takenFlows(app).includes("readiness-preflight->lock-acquire"), "held while the producer is unpublished");
 
       published = true;
       await app.advanceTime(1_100);
@@ -190,7 +190,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       await app.settle();
       const flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), `the gate releases green once the producer publishes (flows: ${flows.join(", ")})`);
-      assert.ok(flows.includes("readiness-preflight->ensure-base-branch"), "the released gate proceeds to the fan-out head");
+      assert.ok(flows.includes("readiness-preflight->lock-acquire"), "the released gate proceeds to the fan-out head");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
@@ -218,7 +218,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
 
       const after = takenFlows(app);
       assert.ok(
-        !after.includes("readiness-preflight->ensure-base-branch") && !after.includes("pf_gw->pf_end"),
+        !after.includes("readiness-preflight->lock-acquire") && !after.includes("pf_gw->pf_end"),
         `an unmet gate never releases, however long it waits (flows: ${after.join(", ")})`,
       );
       assert.equal((await app.engine.searchUserTasks({ processInstanceKey })).length, 0, "and it never escalates");

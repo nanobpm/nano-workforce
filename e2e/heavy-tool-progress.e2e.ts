@@ -26,7 +26,7 @@ function denseGraph(n: number, fan: number): { name: string; nodes: unknown[]; e
   const nodes: unknown[] = [];
   const edges: unknown[] = [];
   for (let i = 0; i < n; i++) {
-    nodes.push({ id: `n${i}`, kind: "agent", agent: { jobType: "senior:feature", prompt: `task ${i}` } });
+    nodes.push({ id: `n${i}`, kind: "agent", agent: { land: "none", jobType: "senior:feature", prompt: `task ${i}` } });
   }
   for (let i = 1; i < n; i++) {
     for (let f = 1; f <= fan && i - f >= 0; f++) edges.push({ from: `n${i - f}`, to: `n${i}` });

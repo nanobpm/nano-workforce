@@ -29,7 +29,9 @@ import type {
   AgentHistoryFilter,
   AgentHistoryRecord,
   AgentInstanceFilter,
+  AgentInstanceSearchQuery,
   AgentInstanceSummary,
+  SearchPage,
 } from "@nanobpm/urban";
 import type {
   AgentHistory as WireAgentHistory,
@@ -46,13 +48,21 @@ import { listEnvelope } from "../apiShape.ts";
  * on a capability, not the engine.
  */
 export interface AgentHistoryReader {
-  searchAgentInstances(filter?: AgentInstanceFilter): Promise<readonly AgentInstanceSummary[]>;
+  searchAgentInstancesPage(query?: AgentInstanceSearchQuery): Promise<SearchPage<AgentInstanceSummary>>;
   searchAgentInstanceHistory(
     agentInstanceKey: string,
     filter?: AgentHistoryFilter,
   ): Promise<readonly AgentHistoryRecord[]>;
   getAgentInstance(agentInstanceKey: string): Promise<AgentInstanceSummary | null>;
 }
+
+/**
+ * The page bound {@link listAgentInstances} sends on every engine agent-instances search (issue #1368).
+ * An unpaged search leaves the result size to the engine default and, on a large read model, made one
+ * Cockpit tab's poll hold the engine read lock most of the time. The Cockpit renders the newest runs,
+ * so it asks for at most this many, newest-created first.
+ */
+export const AGENT_INSTANCES_PAGE_LIMIT = 100;
 
 /** The selectors {@link listAgentInstances} understands (all optional; an empty filter lists all). */
 export interface AgentInstanceQuery {
@@ -163,7 +173,12 @@ export async function listAgentInstances(
     ...(present(query.status) ? { status: query.status } : {}),
     ...(present(query.elementId) ? { elementId: query.elementId } : {}),
   };
-  const summaries = await reader.searchAgentInstances(filter);
+  // Bounded + sorted server-side (#1368): never rely on the engine's default page size.
+  const { items: summaries } = await reader.searchAgentInstancesPage({
+    filter,
+    sort: [{ field: "creationDate", order: "DESC" }],
+    page: { limit: AGENT_INSTANCES_PAGE_LIMIT },
+  });
   const instances = summaries.map(toWireInstance).sort((a, b) => {
     // Newest-created first; a missing creationDate sorts last (oldest), stable on the key.
     const byTime = (b.creationDate ?? "").localeCompare(a.creationDate ?? "");

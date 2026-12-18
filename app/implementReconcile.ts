@@ -22,7 +22,7 @@
 import { isFalseAuthEscalation } from "./authFaultEscalation.ts";
 import { hasAnswerableQuestion } from "./escalationTaxonomy.ts";
 import type { BranchLookup, ComparisonLookup, PrCreator } from "./featureReconcile.ts";
-import type { HeadPr } from "./github.ts";
+import { FIRST_PUSH_DRAFT_MARKER, type HeadPr, RECOVERED_DRAFT_MARKER } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { KEYLESS_OPENED_SUMMARY } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
@@ -154,7 +154,7 @@ export function reconcileBranches(taskId: string, reportedBranch?: unknown): str
  *  instructions in `resources/prompts/feature.md` (check `git ls-remote`, continue from an existing
  *  branch/PR rather than restarting). */
 export function retryNudgeFor(status: string): string {
-  return `\n\n---\n\n**Automatic retry — your previous attempt claimed completion but no adoptable pull request was found.** You reported status "${status}", yet a GitHub lookup confirmed there is no adoptable pull request for this slice on its base branch. Your work may NOT be lost: if you already pushed the \`feat/<task.id>\` branch, recover it — check the remote with \`git ls-remote --heads origin feat/<task.id>\`, and if a pull request exists but targets the WRONG base, retarget it onto this run's base branch with \`gh pr edit --base <base>\`. Otherwise you likely worked OUTSIDE your run workspace (e.g. \`cd /tmp\`), and those edits were discarded on teardown. This is your FINAL automatic retry; the next failure escalates to a human. Work ONLY inside your run workspace, then \`git commit -s\`, push \`feat/<task.id>\`, and open a PR on the correct base with \`gh pr create --head feat/<task.id>\`. Report \`status: "opened"\` with the \`pr\` key — not "${status}".`;
+  return `\n\n---\n\n**Automatic retry — your previous attempt claimed completion but no adoptable pull request was found.** You reported status "${status}", yet a GitHub lookup confirmed there is no adoptable pull request for this slice on its base branch. Your work may NOT be lost: if you already pushed the \`feat/<task.id>\` branch, recover it — check the remote with \`git ls-remote --heads origin feat/<task.id>\`, and if a pull request exists but targets the WRONG base, retarget it onto this run's base branch with \`gh pr edit --base <base>\`. Otherwise you likely worked OUTSIDE your run workspace (e.g. \`cd /tmp\`), and those edits were discarded on teardown. This is your FINAL automatic retry; the next failure escalates to a human. Work ONLY inside your run workspace, then \`git commit -s\`, push \`feat/<task.id>\`, and open a PR on the correct base as a first-push draft with \`gh pr create --draft --head feat/<task.id>\`, ending its body with the \`${FIRST_PUSH_DRAFT_MARKER}\` marker line (never run \`gh pr ready\` yourself). Report \`status: "opened"\` with the \`pr\` key — not "${status}".`;
 }
 
 /** The cell's deterministic implement branch — `feat/<task.id>` (resources/prompts/feature.md).
@@ -270,6 +270,8 @@ export function recoveredPrBody(issueKey: string, branch: string, subjectKey?: s
     `result, or a crash mid-implementation), so the implement-cell reconcile opened this PR from the`,
     `pushed branch (issue #1138) instead of re-running the implementation. Opened as a draft because`,
     `the agent never vouched for it as review-ready.`,
+    "",
+    RECOVERED_DRAFT_MARKER,
   ].join("\n");
 }
 
@@ -500,6 +502,7 @@ export async function openPrFromAheadBranch(
   title: string,
   body: string,
   requireIssueRef?: number,
+  draft = true,
 ): Promise<AheadBranchOutcome> {
   try {
     const cmp = await io.compare(repo, base, branch, token);
@@ -513,7 +516,7 @@ export async function openPrFromAheadBranch(
   }
   if (!io.createPr) return { kind: "unknown" };
   try {
-    const created = await io.createPr(repo, branch, base, title, body, true, token);
+    const created = await io.createPr(repo, branch, base, title, body, draft, token);
     if (!created || !Number.isFinite(created.number) || created.number <= 0) return { kind: "unknown" };
     return { kind: "created", number: created.number };
   } catch {

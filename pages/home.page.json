@@ -349,6 +349,18 @@
             {
               "field": "epic_phase_label",
               "label": "Epic phase"
+            },
+            {
+              "field": "cancelled_by",
+              "label": "Cancelled by"
+            },
+            {
+              "field": "cancelled_at",
+              "label": "Cancelled at"
+            },
+            {
+              "field": "cancel_reason",
+              "label": "Cancel reason"
             }
           ],
           "children": [

@@ -13,6 +13,8 @@ import {
   draftPromotionReady,
   extractProtocolBlock,
   freshHeadRunAction,
+  _clearMergeProtocolCache,
+  loadMergeProtocolChecked,
   headRunPresenceCount,
   type MergeProtocol,
   parseMergeProtocol,
@@ -434,4 +436,17 @@ test("draftPromotionReady: a declared-required check gates promotion (absent / p
     draftPromotionReady(draftState({ presentCheckNames: ["build"], checkGateConclusions: { build: ["SKIPPED"] } }), skipOk),
     true,
   );
+});
+
+test("loadMergeProtocolChecked: every descriptor read (AGENTS.md AND the .json fallback) carries the caller's abort signal", async () => {
+  _clearMergeProtocolCache();
+  const ac = new AbortController();
+  const seen: (AbortSignal | undefined)[] = [];
+  await loadMergeProtocolChecked("o/sig-fallback", "t", async (_r, _p, _t, opts) => {
+    seen.push(opts?.signal);
+    return null;
+  }, { signal: ac.signal });
+  assertEquals(seen.length, 2);
+  assertEquals(seen.every((s) => s === ac.signal), true);
+  _clearMergeProtocolCache();
 });

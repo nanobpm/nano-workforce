@@ -7,6 +7,7 @@
 // step (the single writer of the post-round wait status), NOT persist-round — persist-round runs
 // before the husk decision, so parking here would let the poller fire a spurious review re-request
 // against a husk-retry round before progress-check resolves it (#786).
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import handler from "../workers/persist-round/worker.ts";
@@ -302,3 +303,17 @@ test("persist-round reuses the same-process-instance row on a husk retry", async
   assertEquals(roundUpdate?.patch.summary, "this run husk retry");
   assertEquals((roundsStore.get(400) as any).summary, "other run", "the unrelated run's row is untouched");
 });
+
+// Issue #1369: a null prKey (engine var-spill) fails the job by name — it never reaches the
+// `rounds.pr_key NOT NULL` SQL constraint.
+for (const prKey of [null, undefined, ""]) {
+  test(`persist-round with prKey=${JSON.stringify(prKey)} fails the job, not the SQL constraint`, async () => {
+    const { app, inserts, updates } = fakeApp();
+    await assert.rejects(
+      handler({ variables: { prKey, round: 1, status: "addressed" } } as any, app as any),
+      /pr\.persist-round: required variable `prKey` missing/,
+    );
+    assertEquals(inserts.rounds.length, 0, "no round row written");
+    assertEquals((updates.pull_requests ?? []).length, 0, "no PR row touched");
+  });
+}

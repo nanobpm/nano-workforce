@@ -16,6 +16,7 @@
 // resume itself is owned by the engine (userTask completion), so this worker only reconciles the
 // durable rows; it returns no variables, leaving the submitted `answer` untouched so it flows on to
 // the next review round.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
@@ -23,6 +24,7 @@ import { runGh, useGh } from "../../app/github.ts";
 import { githubFetch, githubHttpError } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
+import { serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 interface Escalation extends Record<string, unknown> {
@@ -71,7 +73,7 @@ const GH_TIMEOUT_MS = 30_000;
 async function tokenApi(path: string, init: { method?: string; body?: string } = {}): Promise<Response> {
   const token = process.env.GITHUB_TOKEN ?? "";
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
-  const r = await githubFetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "answer-escalation.token-api",
     ...init,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     signal: AbortSignal.timeout(GH_TIMEOUT_MS),
@@ -82,8 +84,8 @@ async function tokenApi(path: string, init: { method?: string; body?: string } =
 const ghScopeNoteDeps: ScopeNoteDeps = {
   prReferenceText: async (repo, prNumber) => {
     if (await useGh()) {
-      const head = await runGh(["pr", "view", String(prNumber), "--repo", repo, "--json", "title,body", "--jq", '[.title, (.body // "")] | join("\\n")'], { timeoutMs: GH_TIMEOUT_MS });
-      const commits = await runGh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/commits?per_page=100`, "--jq", ".[].commit.message"], { timeoutMs: GH_TIMEOUT_MS });
+      const head = await runGh(["pr", "view", String(prNumber), "--repo", repo, "--json", "title,body", "--jq", '[.title, (.body // "")] | join("\\n")'], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
+      const commits = await runGh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/commits?per_page=100`, "--jq", ".[].commit.message"], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return `${head.trim()}\n${commits.trim()}`;
     }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -100,14 +102,14 @@ const ghScopeNoteDeps: ScopeNoteDeps = {
   },
   comment: async (repo, number, body) => {
     if (await useGh()) {
-      await runGh(["issue", "comment", String(number), "--repo", repo, "--body", body], { timeoutMs: GH_TIMEOUT_MS });
+      await runGh(["issue", "comment", String(number), "--repo", repo, "--body", body], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return;
     }
     await tokenApi(`repos/${repo}/issues/${number}/comments`, { method: "POST", body: JSON.stringify({ body }) });
   },
   isOpenIssue: async (repo, number) => {
     if (await useGh()) {
-      const out = await runGh(["api", `repos/${repo}/issues/${number}`, "--jq", '(.state == "open") and (.pull_request == null)'], { timeoutMs: GH_TIMEOUT_MS });
+      const out = await runGh(["api", `repos/${repo}/issues/${number}`, "--jq", '(.state == "open") and (.pull_request == null)'], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return out.trim() === "true";
     }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -116,7 +118,7 @@ const ghScopeNoteDeps: ScopeNoteDeps = {
   },
   hasNote: async (repo, number, key) => {
     if (await useGh()) {
-      const out = await runGh(["api", "--paginate", `repos/${repo}/issues/${number}/comments?per_page=100`, "--jq", ".[].body"], { timeoutMs: GH_TIMEOUT_MS });
+      const out = await runGh(["api", "--paginate", `repos/${repo}/issues/${number}/comments?per_page=100`, "--jq", ".[].body"], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return out.includes(key);
     }
     for (let page = 1; page <= 50; page++) {
@@ -251,7 +253,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // moving the PR status and (for a merge answer) closing the audit wait commit together or not at
     // all, so a failure mid-way can never leave the escalation answered with a stale status/wait. A
     // redelivery after a rollback re-finds the still-open row and redoes the whole unit.
-    retiredNow = await app.data.open().tx(async (db) => {
+    retiredNow = await serialTx(app.data.open(), async (db) => {
       const res = await db.exec(
         `UPDATE "escalations" SET "answer" = ?, "status" = 'answered', "answered_at" = ? WHERE "id" = ? AND "status" = 'open' AND ${guard.sql}`,
         [answer ?? null, ts, target.id, ...guard.params],

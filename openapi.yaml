@@ -144,21 +144,47 @@ components:
           type: array
           description: >-
             Other in-flight PRs in the same repo that change the same files (issue #1134). `waits-on`:
-            this PR merges after that one; `leads`: that PR waits on this one.
+            this PR merges after that one; `leads`: that PR waits on this one; `informational`: the two
+            merge cleanly together, so neither waits; `released`: the head-of-line cap dropped the wait
+            (issue #1279).
           items:
             type: object
             additionalProperties: false
-            required: [prKey, relation, files]
+            required: [prKey, relation, files, reason, otherStatus, otherRound, waitingSince]
             properties:
               prKey:
                 type: string
               relation:
                 type: string
-                enum: [waits-on, leads]
+                enum: [waits-on, leads, informational, released]
+              reason:
+                type: string
+                description: >-
+                  Why the overlap edge currently holds (issue #1397): `leader ready`, `follower not
+                  ready`, or a pending swap.
               files:
                 type: array
                 items:
                   type: string
+              otherStatus:
+                type: string
+                nullable: true
+                description: "The other PR's status, when tracked (issue #1279)."
+              otherRound:
+                type: integer
+                nullable: true
+                description: "The other PR's convergence round, when tracked (issue #1279)."
+              waitingSince:
+                type: string
+                nullable: true
+                description: "`waits-on` only: since when this PR has waited in `waiting_deps` (issue #1279)."
+        overlapPolicyWarnings:
+          type: array
+          description: >-
+            The repo's merge-protocol descriptor warnings (issue #1293) — invalid `areas` /
+            `editAnywhere` globs, which are ignored. Present only when non-empty.
+          items:
+            type: string
         waitReason:
           type: string
           nullable: true
@@ -433,6 +459,19 @@ components:
           type: integer
           nullable: true
           description: Epic only — the number of planned slices (children lists only slices whose PR exists). Null for other kinds.
+        closerLookAssessments:
+          type: array
+          description: "PR runs only — every closer-look assessor decision (issue #1398), oldest first."
+          items:
+            type: object
+            properties:
+              head: { type: string }
+              decision: { type: string, enum: [accept, send-back, escalate] }
+              category: { type: string, nullable: true }
+              reason: { type: string }
+              instruction: { type: string, nullable: true }
+              followUpUrl: { type: string, nullable: true }
+              at: { type: string }
         activeWorker:
           type: string
           nullable: true
@@ -1380,13 +1419,19 @@ components:
         waitP90S: { type: [integer, "null"] }
     CapacityTiles:
       type: object
-      required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, waitP90S, deepestQueue]
+      description: Every tile covers the SAME span, coveredFrom → to (issue 1343); the p90 wait is clamped to it.
+      required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, utilisationPct, waitP90S, waitP90Approx, deepestQueue, deepestQueueApprox, coveredFrom, coveredMinutes]
       properties:
-        pctTimeIdle: { type: [number, "null"] }
+        pctTimeIdle: { type: [number, "null"], description: "Time with ANY fleet slot idle (secondary)." }
         pctTimeQueued: { type: [number, "null"] }
-        pctTimeIdleWhileQueued: { type: [number, "null"] }
-        waitP90S: { type: [integer, "null"] }
-        deepestQueue: { type: integer }
+        pctTimeIdleWhileQueued: { type: [number, "null"], description: Time with work queued AND an idle slot. }
+        utilisationPct: { type: [number, "null"], description: Busy slot-minutes / total slot-minutes over the coverage. }
+        waitP90S: { type: [integer, "null"], description: p90 queue wait of jobs activated within the coverage. }
+        deepestQueue: { type: integer, description: Max total queued across job types at one sample instant. }
+        waitP90Approx: { type: boolean, description: "True when part of the span predates the 30-day activation ledger, so older hours contribute their hourly p90 (max), not exact waits." }
+        deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
+        coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
+        coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }
     CapacitySummary:
       type: object
       description: Worker capacity and queue depth for a range (issue 1262).
@@ -1402,6 +1447,104 @@ components:
         hosts: { type: array, items: { type: string } }
         tiles: { $ref: "#/components/schemas/CapacityTiles" }
         series: { type: array, items: { $ref: "#/components/schemas/CapacityPoint" } }
+    GithubUsageKeyTotal:
+      type: object
+      description: Attributed GitHub spend for one key (nwf site, agent command, job type or host) over the range (issue 1345).
+      required: [key, calls, uncostedCalls, cost, rateLimitedCalls]
+      properties:
+        key: { type: string }
+        calls: { type: integer }
+        uncostedCalls: { type: integer, description: "Calls counted but not costed (the transport hid the cost)." }
+        cost: { type: number, description: "Points spent by the costed calls." }
+        rateLimitedCalls: { type: integer }
+    GithubUsagePoint:
+      type: object
+      description: One hour of one pool's GitHub spend (issue 1345). `used` is the whole pool's burn (every client) from GET /rate_limit samples; null when the hour has no samples.
+      required: [t, coveredMinutes, used, limit, nwf, agent, unattributed, calls, uncostedCalls]
+      properties:
+        t: { type: string, description: "Hour start (ISO, UTC)." }
+        coveredMinutes: { type: number, description: "Minutes of the hour the pool samples cover." }
+        used: { type: [number, "null"] }
+        limit: { type: [integer, "null"] }
+        nwf: { type: number, description: "Points attributed to nwf's own calls." }
+        agent: { type: number, description: "Points attributed to agent calls reported by the broker." }
+        unattributed: { type: [number, "null"], description: "used minus attributed (the operator's own gh, other tools, uncosted calls)." }
+        calls: { type: integer }
+        uncostedCalls: { type: integer }
+    GithubUsageAlert:
+      type: object
+      description: An hour in which a pool hit 0 remaining or rate-limited calls occurred (issue 1345).
+      required: [t, pool, exhausted, rateLimitedCalls]
+      properties:
+        t: { type: string }
+        pool: { type: string }
+        exhausted: { type: boolean }
+        rateLimitedCalls: { type: integer }
+    GithubUsageTotals:
+      type: object
+      required: [used, nwf, agent, unattributed, calls, uncostedCalls]
+      properties:
+        used: { type: [number, "null"] }
+        nwf: { type: number }
+        agent: { type: number }
+        unattributed: { type: [number, "null"] }
+        calls: { type: integer }
+        uncostedCalls: { type: integer }
+    GithubUsageCoverage:
+      type: object
+      description: The time the figures cover — sampled minutes against the range, and the first pool sample.
+      required: [sampledMinutes, rangeMinutes, firstSampleAt]
+      properties:
+        sampledMinutes: { type: number }
+        rangeMinutes: { type: number }
+        firstSampleAt: { type: [string, "null"] }
+    GithubUsageBreakdown:
+      type: object
+      required: [nwfBySite, agentByCommand, agentByJobType, agentByHost]
+      properties:
+        nwfBySite: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        agentByCommand: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        agentByJobType: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        agentByHost: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+    GithubUsageSummary:
+      type: object
+      description: GitHub quota spend for one pool over a range (issue 1345) — pool burn against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; exhausted / rate-limited hours.
+      required: [since, from, to, source, pool, pools, totals, coverage, series, breakdown, topSpenders, alerts]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        source: { type: string, enum: [raw, hourly] }
+        pool: { type: string }
+        pools: { type: array, items: { type: string } }
+        totals: { $ref: "#/components/schemas/GithubUsageTotals" }
+        coverage: { $ref: "#/components/schemas/GithubUsageCoverage" }
+        series: { type: array, items: { $ref: "#/components/schemas/GithubUsagePoint" } }
+        breakdown: { $ref: "#/components/schemas/GithubUsageBreakdown" }
+        topSpenders: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+        alerts: { type: array, items: { $ref: "#/components/schemas/GithubUsageAlert" } }
+    GithubAgentCallBatch:
+      type: object
+      description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
+      required: [records]
+      properties:
+        records:
+          type: array
+          maxItems: 5000
+          items:
+            description: "{ts, host, worker, jobType, jobKey?, repo?, command, pool, exitCode, rateLimited, durationMs, cost?} — command is a normalised class (pr view, api graphql, api rest), never raw args."
+    GithubAgentCallRejection:
+      type: object
+      required: [index, error]
+      properties:
+        index: { type: integer }
+        error: { type: string }
+    GithubAgentCallIngestResult:
+      type: object
+      required: [accepted, rejected]
+      properties:
+        accepted: { type: integer }
+        rejected: { type: array, items: { $ref: "#/components/schemas/GithubAgentCallRejection" } }
     AgenticSupplyReport:
       type: object
       description: The SUPPLY-ONLY visibility report — the live worker list grouped by leaf. No demand-side
@@ -2498,10 +2641,8 @@ components:
           description: The full operator guide as markdown.
     AgentSkill:
       type: object
-      description: The portable Nano Workforce operator skill (SKILL.md) — a thin bootstrap an agent
-        runtime loads on demand. It resolves which instance to drive and then fetches the live
-        operator guide. The `skill` markdown has any embedded example keyed to this instance's
-        `baseUrl`.
+      description: A Nano Workforce agent skill (SKILL.md) — the c8ctl bootstrap or the c8ctl nwf
+        driver. The `skill` markdown has its examples keyed to this instance's `baseUrl`.
       additionalProperties: false
       required:
         - format
@@ -2624,7 +2765,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, autoResolveEscalations, customInstructions, baseBranch, agentSla, implementAgentSla]
       properties:
         converge:
           type: boolean
@@ -2640,6 +2781,13 @@ components:
         maxRounds:
           type: integer
           nullable: true
+        maxRoundsSource:
+          type: string
+          enum: [explicit, legacy-engine, legacy-default, unknown]
+          description: "Adoption only (issue 1125): where maxRounds came from — the run's explicit value, a legacy run's seeded engine variable, or the default budget for a legacy run with neither. unknown when the engine read failed (maxRounds is then null and maxRoundsError carries the error)."
+        maxRoundsError:
+          type: string
+          description: "Adoption only: the failed engine read, present when maxRoundsSource is unknown."
         blockedOn:
           type: array
           nullable: true
@@ -2671,6 +2819,18 @@ components:
             source:
               type: string
               description: explicit | label:<name> | default
+        implementAgentSla:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [timeout, source]
+          description: The implement (senior:feature) job's own SLA (issue 1336); null when the run kind seeds none.
+          properties:
+            timeout:
+              type: string
+            source:
+              type: string
+              description: explicit | label:<name> | type:<jobType> (e.g. type:senior:feature, the normal feature/plan default) | default
     SubmitResult:
       type: object
       required:
@@ -2686,6 +2846,12 @@ components:
           type: boolean
           description: True when a non-terminal convergence loop for this PR already exists; the aggregate was
             refreshed and no new instance was started.
+        outcome:
+          type: string
+          enum: [started, adopted]
+          description: "`started` — a new loop; `adopted` — an existing live loop was adopted (issue 1125)."
+        reconciled:
+          $ref: "#/components/schemas/AdoptionReconciled"
         effective:
           $ref: "#/components/schemas/EffectiveSettings"
         warnings:
@@ -2693,6 +2859,38 @@ components:
           items:
             type: string
           description: Anything the start adjusted or ignored from the request (issue 1059).
+    AdoptionReconciled:
+      type: object
+      description: What an adoption did with each field the caller sent (issue 1125).
+      required: [applied, unchanged, ignored]
+      additionalProperties: false
+      properties:
+        applied:
+          type: array
+          items:
+            type: object
+            required: [field]
+            additionalProperties: false
+            properties:
+              field:
+                type: string
+              from: {}
+              to: {}
+        unchanged:
+          type: array
+          items:
+            type: string
+        ignored:
+          type: array
+          items:
+            type: object
+            required: [field, reason]
+            additionalProperties: false
+            properties:
+              field:
+                type: string
+              reason:
+                type: string
     StartPlanResult:
       type: object
       required:
@@ -3399,6 +3597,11 @@ components:
                     TWO-LEVEL (ADR 0003 base-branch admission): a UNIT node lands onto its epic/graph
                     base branch, never `main` directly; the graph's final merge-to-`main` is a
                     separate top-level step.
+                land:
+                  type: string
+                  enum: [none]
+                  description: >-
+                    Opt-out completion policy (#553): `none` leaves the PR for a human. Exclusive with `converge`/`merge`. A PR-producing agent node must declare `converge`, `converge`+`merge`, `land: none`, or feed a converge connector.
                 timeout:
                   type: string
                   pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
@@ -3813,6 +4016,97 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
+    DeliveryGraphCompileAndDispatchRequest:
+      description: >-
+        The OPERATOR one-call compile-and-dispatch request (issue #1061). Carries the structured
+        `graph` (the same `DeliveryGraph` object `compileDeliveryGraph` takes) plus OPTIONAL `dispatch`
+        settings — the same fields `dispatchDeliveryGraph` accepts, minus the `digest` (it is derived
+        from the compile). The door compiles + stages the graph and, only when the compile is `ready`,
+        dispatches the staged proposal by its digest through the SAME dispatch flow as
+        `dispatchDeliveryGraph`, so the provisioning rules (`repository` + `baseBranch`, `repoless: true`,
+        or a fully node-provisioned graph) and duration checks are identical.
+      type: object
+      additionalProperties: false
+      required:
+        - graph
+      properties:
+        graph:
+          $ref: "#/components/schemas/DeliveryGraph"
+        dispatch:
+          $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchSettings"
+    DeliveryGraphCompileAndDispatchSettings:
+      description: >-
+        The dispatch half of a compile-and-dispatch request (issue #1061) — `dispatchDeliveryGraph`'s
+        fields without `digest`. `repoless: true` is mutually exclusive with `repository`/`baseBranch`
+        (enforced by the shared dispatch flow, a 400), and `repository` + `baseBranch` must be supplied
+        together. Omit entirely for a fully node-provisioned graph.
+      type: object
+      additionalProperties: false
+      # Both-or-neither, in OpenAPI 3.0-compatible form (3.0.3 has no `dependentRequired`).
+      anyOf:
+        - required: [repository, baseBranch]
+        - not:
+            anyOf:
+              - required: [repository]
+              - required: [baseBranch]
+      properties:
+        idempotencyKey:
+          type: string
+          maxLength: 255
+          description: OPTIONAL idempotency key. A re-dispatch with the same key (or, when omitted, the same digest) does not double-launch. Blank/whitespace is treated as absent.
+        nodeTimeout:
+          type: string
+          pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
+          maxLength: 64
+          description: OPTIONAL run-level ISO-8601 SLA timeout for `agent`/`connector` nodes (#505). Absent → `PT1H`.
+        probeTimeout:
+          type: string
+          pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
+          maxLength: 64
+          description: OPTIONAL run-level ISO-8601 poll budget for `wait` gates (#505). Absent → `PT30M`.
+        escalationSlaTimeout:
+          type: string
+          pattern: '^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$'
+          maxLength: 64
+          description: OPTIONAL run-level ISO-8601 SLA for `human` nodes (#505). Absent → `P1D`.
+        repository:
+          type: string
+          maxLength: 255
+          pattern: '^[A-Za-z0-9-]+/(?!.*\.[Gg][Ii][Tt]$)[A-Za-z0-9._-]+$'
+          description: The run-level `owner/repo` fallback the run's `agent` nodes implement against (#684/#686) — together with `baseBranch`.
+        baseBranch:
+          type: string
+          maxLength: 255
+          pattern: '^(?![/.-])(?!.*[/.]$)(?!.*\.\.)(?!.*//)(?!.*/\.)(?!.*\.lock(?:/|$))[A-Za-z0-9._/-]+$'
+          description: The base branch the run's `agent` nodes branch off (#684/#686) — together with `repository`.
+        repoless:
+          type: boolean
+          enum: [true]
+          description: EXPLICIT opt-out of repository provisioning (#729) for a checkout-less graph. Mutually exclusive with `repository`/`baseBranch`.
+        autoResolveEscalations:
+          type: boolean
+          description: "Opt this run's escalations into the escalation steward (issue #889). Default off."
+    DeliveryGraphCompileAndDispatchResult:
+      description: >-
+        The one-call compile-and-dispatch result (issue #1061). `compile` is the compile outcome —
+        the staged preview (`status: ready`, with `preview.sideEffects` / `preview.humanNodes`) or the
+        path-qualified compile errors. `dispatch` is the dispatch result, present only when the compile
+        was `ready` and a dispatch was attempted; when the compile is not ready NOTHING is dispatched.
+      type: object
+      additionalProperties: false
+      required:
+        - dispatched
+        - compile
+      properties:
+        dispatched:
+          type: boolean
+          description: "`true` only when the graph compiled `ready` AND the dispatch succeeded (launched or short-circuited `alreadyRunning`)."
+        compile:
+          oneOf:
+            - $ref: "#/components/schemas/CompileDeliveryGraphStaged"
+            - $ref: "#/components/schemas/CompileDeliveryGraphErrors"
+        dispatch:
+          $ref: "#/components/schemas/DeliveryGraphTextResult"
     DeliveryGraphDismissRequest:
       description: >-
         The OPERATOR dismiss request (#520). The cockpit's staged-proposals grid posts the content
@@ -4177,10 +4471,16 @@ components:
             observed:
               nullable: true
               description: The probe's structured observation, when it reported one.
+            preTimeout:
+              type: boolean
+              description: Present (true) when the wait has timed out and this is the last probe from BEFORE the timeout — not current.
         pollEvery:
           type: string
           nullable: true
-          description: Wait nodes — the configured probe poll interval (ISO-8601).
+          description: Wait nodes — the probe poll interval (ISO-8601); the compiler's default cadence when none was configured.
+        pollEveryDefaulted:
+          type: boolean
+          description: Present (true) when pollEvery is the compiler's default cadence rather than a configured one.
         childRunKeys:
           type: array
           items:
@@ -4198,7 +4498,7 @@ components:
               type: string
             reason:
               type: string
-              enum: [timeout, contract, human]
+              enum: [timeout, capacity, contract, human]
         incident:
           type: object
           nullable: true
@@ -5508,6 +5808,7 @@ paths:
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
+          example: ["owner/repo"]
           required: false
           schema:
             type: array
@@ -5516,6 +5817,7 @@ paths:
           description: "Only rows in this owner/repo (repeatable)."
         - name: key
           in: query
+          example: ["owner/repo#123"]
           required: false
           schema:
             type: array
@@ -5539,6 +5841,7 @@ paths:
           description: "true → only rows parked on an open escalation; false → only rows without one."
         - name: updatedSince
           in: query
+          example: "2026-01-31T12:00:00Z"
           required: false
           schema:
             type: string
@@ -5761,12 +6064,14 @@ paths:
           description: Filter to one review state (the Auto-resolutions view defaults to `pending`).
         - name: subject
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: Filter to one subject key (e.g. `owner/repo#123` or a delivery run key).
         - name: kind
           in: query
+          example: "feature-escalation"
           required: false
           schema:
             type: string
@@ -5902,6 +6207,7 @@ paths:
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
+          example: ["owner/repo"]
           required: false
           schema:
             type: array
@@ -5910,6 +6216,7 @@ paths:
           description: "Only escalations whose subject is in this owner/repo (repeatable)."
         - name: key
           in: query
+          example: ["owner/repo#123"]
           required: false
           schema:
             type: array
@@ -5947,6 +6254,7 @@ paths:
       parameters:
         - name: root
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
@@ -5976,12 +6284,14 @@ paths:
       parameters:
         - name: prKey
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: The PR key ("<owner>/<repo>#<number>"). Provide this or processInstanceKey.
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
@@ -6025,6 +6335,7 @@ paths:
       parameters:
         - name: key
           in: query
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -6077,6 +6388,7 @@ paths:
       parameters:
         - name: key
           in: query
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -6092,6 +6404,7 @@ paths:
           description: The state to wait for.
         - name: timeout
           in: query
+          example: "PT10M"
           required: false
           schema:
             type: string
@@ -6238,12 +6551,14 @@ paths:
         - name: jobType
           in: query
           required: false
+          example: "senior:feature"
           schema:
             type: string
           description: "Only this agent job type (e.g. senior:feature)."
         - name: host
           in: query
           required: false
+          example: "worker-1"
           schema:
             type: string
           description: "Slot figures for this worker host only."
@@ -6262,6 +6577,92 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /github-usage:
+    get:
+      operationId: getGithubUsage
+      x-cli:
+        command: [github-usage]
+      summary: GitHub quota spend for a pool over a range (issue 1345) — the pool's used/hour against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; hours a pool hit 0 or calls were rate limited; the time covered. 24h reads raw rows; 7d/30d/90d read the hourly rollup.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: pool
+          in: query
+          required: false
+          schema:
+            type: string
+          example: "graphql"
+          description: "The quota pool (default graphql; e.g. core)."
+      responses:
+        "200":
+          description: The GitHub usage summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GithubUsageSummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /agentic/github-usage:
+    post:
+      operationId: ingestGithubAgentCalls
+      x-cli:
+        exclude: true
+      # x-mcp exclusion: a machine ingest door for the supervisor's gh broker, not an agent tool.
+      x-mcp:
+        exclude: true
+      summary: Ingest a batch of agent GitHub-call records from the supervisor's gh broker (issue 1345). Authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. Bad records are rejected by index without breaking the batch.
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GithubAgentCallBatch"
+      responses:
+        "200":
+          description: The batch was processed; `rejected` lists the records that failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GithubAgentCallIngestResult"
+        "400":
+          description: The body is not a batch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: The store is busy (another transaction is open); nothing was stored — retry the batch.
           content:
             application/json:
               schema:
@@ -6400,6 +6801,7 @@ paths:
       parameters:
         - name: stream
           in: query
+          example: "job:2251799813685250"
           required: false
           schema:
             type: string
@@ -6421,18 +6823,21 @@ paths:
             when supplied without `stream`.
         - name: jobKey
           in: query
+          example: "2251799813685250"
           required: false
           schema:
             type: string
           description: Return only the transcript for this Camunda-8 job key (its `job:<jobKey>` stream).
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only transcripts whose (still-known) correlation names this process instance.
         - name: elementInstanceKey
           in: query
+          example: "2251799813685251"
           required: false
           schema:
             type: string
@@ -6440,12 +6845,14 @@ paths:
             resolves a session to one occupancy of a looping / retried activity, unlike the static elementId.
         - name: planKey
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: Return only transcripts whose (still-known) correlation names this plan / epic key.
         - name: instance
           in: query
+          example: "worker-1"
           required: false
           schema:
             type: string
@@ -6453,12 +6860,14 @@ paths:
             per-worker history view. Survives worker exit / process restart.
         - name: since
           in: query
+          example: "2026-01-31T12:00:00Z"
           required: false
           schema:
             type: string
           description: Return only sessions created at or after this ISO-8601 instant.
         - name: until
           in: query
+          example: "2026-01-31T13:00:00Z"
           required: false
           schema:
             type: string
@@ -6511,6 +6920,7 @@ paths:
       parameters:
         - name: stream
           in: path
+          example: "job:2251799813685250"
           required: true
           schema:
             type: string
@@ -6566,24 +6976,28 @@ paths:
       parameters:
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only agent instances owned by this process instance.
         - name: rootProcessInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only agent instances in this root process-instance hierarchy.
         - name: elementId
           in: query
+          example: "implement-task"
           required: false
           schema:
             type: string
           description: Return only agent instances owned by this BPMN element (the AI-agent task).
         - name: status
           in: query
+          example: "THINKING"
           required: false
           schema:
             type: string
@@ -6626,6 +7040,7 @@ paths:
       parameters:
         - name: agentInstanceKey
           in: path
+          example: "2251799813685252"
           required: true
           schema:
             type: string
@@ -6646,6 +7061,7 @@ paths:
           description: Only turns produced in this agent-loop iteration.
         - name: elementInstanceKey
           in: query
+          example: "2251799813685251"
           required: false
           schema:
             type: string
@@ -6853,19 +7269,31 @@ paths:
       operationId: getAgentSkill
       x-cli:
         command: [guide, skill]
-      summary: The portable operator skill (markdown SKILL.md) an agent runtime loads on demand — a
-        thin bootstrap that resolves which instance to drive, then fetches the live operator guide
-        (GET /agent). Surfaced from the Overview tab's "Agent Instructions" prompt.
+      summary: Agent skill (markdown SKILL.md) — the c8ctl bootstrap (default), or the c8ctl nwf
+        driver with variant=driver. Keyed to this instance.
       security:
         - hookSecret: []
         - {}
+      parameters:
+        - name: variant
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [bootstrap, driver]
       responses:
         "200":
-          description: The operator skill, with any example keyed to this instance.
+          description: The skill, keyed to this instance.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AgentSkill"
+        "400":
+          description: Unknown variant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationError"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
@@ -6894,6 +7322,7 @@ paths:
         # client-usable as-is (no request body; the inline-mcp-bodies generator does not apply here).
         - name: section
           in: query
+          example: "orient"
           required: false
           schema:
             type: string
@@ -6953,6 +7382,10 @@ paths:
         command: [start, pr]
         aliases: [[converge]]
         positional: [pr]
+      x-idempotency-key:
+        field: [pr, url]
+        lookup: getRun
+        lookupParam: key
       summary: "Start a PR review/convergence loop: review, fix, re-review until it converges, optionally merge."
       description: >-
         Registers/refreshes the PR aggregate (idempotent on prKey) and starts its convergence loop.
@@ -7044,8 +7477,17 @@ paths:
               type: object
               # END generated:mcp-body
       responses:
-        "202":
-          description: The loop was started (or refreshed).
+        "200":
+          description: >-
+            A convergence loop is already active for this PR and was adopted (idempotent repeat submit,
+            issue 1125). The body carries the live `processInstanceKey`, its `effective` settings read back
+            after reconciliation, and a structured `reconciled` applied/unchanged/ignored report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmitResult"
+        "201":
+          description: A new convergence loop was created and started.
           content:
             application/json:
               schema:
@@ -7062,6 +7504,10 @@ paths:
       x-cli:
         command: [start, epic]
         positional: [issue]
+      x-idempotency-key:
+        field: [issue, url]
+        lookup: getRun
+        lookupParam: key
       summary: Register/refresh a plan aggregate (idempotent on planKey) and start the planning fan-out.
       requestBody:
         required: true
@@ -7586,6 +8032,11 @@ paths:
                               merge:
                                 type: boolean
                                 description: "OPTIONAL first-class MERGE (land) policy (ADR 0006 §3 / S5) — a DECLARED, compiler-validated flag. When set it declares that the cell lands its PR. REQUIRES `converge: true` — you cannot land a PR you have not driven to green (the validator rejects `merge` without `converge`). The compiler lowers the pair to a `converge-merge` enrollment after the node's producer-contract gate (issue #962), driving convergence AND the merge loop. TWO-LEVEL (ADR 0003 base-branch admission): a UNIT node lands onto its epic/graph base branch, never `main` directly; the graph's final merge-to-`main` is a separate top-level step."
+                              land:
+                                type: string
+                                enum:
+                                  - none
+                                description: 'Opt-out completion policy (#553): `none` leaves the PR for a human. Exclusive with `converge`/`merge`. A PR-producing agent node must declare `converge`, `converge`+`merge`, `land: none`, or feed a converge connector.'
                               timeout:
                                 type: string
                                 pattern: ^[Pp](?!$)(\d+[Yy])?(\d+[Mm])?(\d+[Ww])?(\d+[Dd])?([Tt](?=\d)(\d+[Hh])?(\d+[Mm])?(\d+[Ss])?)?$
@@ -8028,6 +8479,10 @@ paths:
       x-cli:
         command: [graph, dispatch]
         audience: operator
+      x-idempotency-key:
+        field: idempotencyKey
+        lookup: getRun
+        lookupParam: key
       # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): the canonical operator-only door. Dispatch
       # approval IS a human clicking Dispatch in the cockpit (ADR 0005 Decision 7) — there is no
       # replayable token and no agent-facing dispatch handle, so it is never a projected MCP tool.
@@ -8075,6 +8530,56 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeliveryGraphTextResult"
+  /actions/delivery-graph/compile-and-dispatch:
+    post:
+      operationId: compileAndDispatchDeliveryGraph
+      x-cli:
+        command: [graph, compile-and-dispatch]
+        audience: operator
+      x-idempotency-key:
+        field: dispatch.idempotencyKey
+        lookup: getRun
+        lookupParam: key
+      # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): OPERATOR-ONLY, exactly like
+      # `dispatchDeliveryGraph` — it dispatches, so it is never a projected MCP tool and the agent
+      # surface still ends at compile → stage (issue #1061).
+      x-mcp:
+        exclude: true
+      summary: "OPERATOR COMPILE-AND-DISPATCH — compile, stage and dispatch a delivery graph in one call. (issue #1061)"
+      description: >-
+        The OPERATOR-ONLY one-step path (issue #1061): compiles and stages the given `DeliveryGraph`
+        (exactly as `compileDeliveryGraph`) and, when the compile is `ready`, dispatches the staged
+        proposal by its digest through the SAME flow as `dispatchDeliveryGraph` — no digest copying.
+        Returns the compile preview (side effects, human nodes) and the dispatch result. If the compile
+        is not `ready`, NOTHING is staged or dispatched (400). Marked operator-only like
+        `dispatchDeliveryGraph` (`x-cli.audience: operator`, `x-mcp.exclude`), so the agent surface
+        still ends at stage. A dispatch-side refusal (bad provisioning/duration, 409 idempotency
+        conflict) returns that status with `dispatched: false`; the proposal stays staged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchRequest"
+      responses:
+        "202":
+          description: The graph compiled ready, was staged, and was dispatched (or short-circuited an already-running run).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
+        "400":
+          description: The graph failed to compile (nothing staged or dispatched), or the dispatch settings were refused (staged, not dispatched).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
+        "409":
+          description: The dispatch was refused as a conflict (e.g. `idempotencyKey` bound to a different running graph); staged, not dispatched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
   /actions/delivery-graph/dismiss:
     post:
       operationId: dismissProposal
@@ -8220,6 +8725,7 @@ paths:
       parameters:
         - name: digest
           in: path
+          example: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
           required: true
           schema:
             type: string
@@ -8271,6 +8777,7 @@ paths:
       parameters:
         - name: runKey
           in: path
+          example: "3f2a9c1e7b4d8a6f0e5c2b1d9a8f7e6c5b4a3d2e1f0a9b8c7d6e5f4a3b2c1d0e"
           required: true
           schema:
             type: string
@@ -8481,10 +8988,10 @@ paths:
                     - kind: agent
                       configKey: agent
                       requiredFields: [jobType]
-                      optionalFields: [repository, baseBranch, prompt, converge, merge, timeout]
+                      optionalFields: [repository, baseBranch, prompt, converge, merge, land, timeout]
                       sideEffecting: true
                       mayEmit: true
-                      summary: "A worker runs an agent job type in an isolated checkout; declare `repository` (`owner/repo`) on every agent node — the harness clones it at `baseBranch` (else the run-level dispatch base, else the repo default). Optional per-node ISO-8601 `timeout`, plus `converge?`/`merge?` cell-policy flags. An agent that opens a PR emits it as a `pr` fact."
+                      summary: "A worker runs an agent job type in an isolated checkout; declare `repository` (`owner/repo`) on every agent node — the harness clones it at `baseBranch` (else the run-level dispatch base, else the repo default). Optional per-node ISO-8601 `timeout`, plus a REQUIRED completion policy (`converge?`/`merge?` cell-policy flags, or `land: none`). An agent that opens a PR emits it as a `pr` fact."
                     - kind: wait
                       configKey: wait
                       requiredFields: [kind, target]
@@ -8718,6 +9225,7 @@ paths:
       parameters:
         - name: id
           in: path
+          example: "release-train-1a2b3c4d"
           required: true
           schema:
             type: string
@@ -8757,6 +9265,7 @@ paths:
       parameters:
         - name: id
           in: path
+          example: "release-train-1a2b3c4d"
           required: true
           schema:
             type: string
@@ -8780,6 +9289,10 @@ paths:
       x-cli:
         command: [triage, start]
         positional: [issue]
+      x-idempotency-key:
+        field: issue
+        lookup: getTriage
+        lookupParam: issue
       summary: Start the issue-triage process for one GitHub issue (issue 1157).
       description: >-
         Starts `issue-triage`: a triage agent checks the issue for repro steps, expected vs actual
@@ -8843,6 +9356,7 @@ paths:
       parameters:
         - name: issue
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
@@ -8889,6 +9403,10 @@ paths:
       x-cli:
         command: [start, feature]
         positional: [issue]
+      x-idempotency-key:
+        field: [issue, url]
+        lookup: getRun
+        lookupParam: key
       summary: Register/refresh a feature-run aggregate (idempotent on featureKey) and start the single-issue run.
       requestBody:
         required: true

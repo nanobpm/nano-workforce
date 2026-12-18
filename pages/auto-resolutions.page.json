@@ -158,6 +158,7 @@
             "truncate": true,
             "linkField": "subject_url"
           },
+          { "field": "delivery_run_key", "header": "Delivery", "truncate": true, "link": { "kind": "page", "page": "delivery-graph-detail", "keyField": "delivery_run_key" } },
           { "field": "rationale", "header": "Rationale", "truncate": true },
           { "field": "worker", "header": "Worker" },
           { "field": "process_key", "header": "Agent", "template": "Transcript", "truncate": true, "link": { "kind": "page", "page": "cockpit", "keyField": "process_key" } },

@@ -55,6 +55,7 @@ import type { DataLayer, GatewayDataSource as DataSource, InstanceTracking } fro
 import { type EngineAuth, type EngineRest, engineFetch } from "./engineAuth.ts";
 import type { TopologyProbe } from "./enginePreflight.ts";
 import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor } from "./instanceTracking.ts";
+import { serialTx } from "./serialTx.ts";
 
 /** The defined terminal state a reset-orphaned engine-backed row is driven to. Deliberately DISTINCT
  *  from a binding's natural terminal (`abandoned`/`failed`/…) so an operator can tell a row that was
@@ -237,7 +238,7 @@ export const ENGINE_TERMINAL_STATES: ReadonlySet<string> = new Set(["COMPLETED",
  *  a single process instance key and reports whether the engine still considers it ACTIVE. This is the
  *  authoritative engine-truth check the vanished-instance pass consults before orphaning: an ACTIVE
  *  engine instance must NEVER be orphaned regardless of the app-side projection (issue #736), so a
- *  merlin-style deployment whose `_urban_instance_state` lags no longer false-orphans live work.
+ *  production-style deployment whose `_urban_instance_state` lags no longer false-orphans live work.
  *  Never throws — every transport/parse failure, and every `state` this app cannot interpret (missing,
  *  or outside {@link ENGINE_TERMINAL_STATES}), degrades to `null` ("unknown"), which the caller treats
  *  as "spare" (we never orphan what we could not confirm dead). */
@@ -577,10 +578,11 @@ export async function reconcileEngineBackedWork(
   }
 
   const observedEpoch = observation.epoch;
-  const recordedEpoch = await readRecordedEpoch(src);
-  const regression = recordedEpoch != null && (observedEpoch == null || observedEpoch < recordedEpoch);
-
-  const result = await src.tx(async (t) => {
+  // Read the recorded epoch and decide regression INSIDE the queued transaction: two concurrent
+  // reconciliations must not both see the stale epoch and both run the regression cleanup.
+  const result = await serialTx(src, async (t) => {
+    const recordedEpoch = await readRecordedEpoch(t);
+    const regression = recordedEpoch != null && (observedEpoch == null || observedEpoch < recordedEpoch);
     let orphaned: OrphanedRow[] = [];
     let reason: ReconcileReason;
     if (regression) {
@@ -593,8 +595,9 @@ export async function reconcileEngineBackedWork(
     }
     if (observedEpoch != null) await persistEpoch(t, observedEpoch, at);
     await recordRun(t, { runId, at, observedEpoch, recordedEpoch, reason, orphanedCount: orphaned.length });
-    return { reason, orphaned };
+    return { reason, orphaned, recordedEpoch };
   });
+  const recordedEpoch = result.recordedEpoch;
 
   if (result.reason === "epoch-regression") {
     opts.log?.warn(
@@ -640,7 +643,7 @@ export async function reconcileEngineBackedWork(
  *     instance the engine positively confirms is gone is orphaned. Without a cross-check (omitted) the
  *     pass falls back to projection-only.
  *   • SHORT TRANSACTION — the cross-check is network I/O, so the candidate SELECT and every probe run
- *     OUTSIDE `src.tx(...)`; the transaction covers only the guarded UPDATE + provenance writes. A
+ *     OUTSIDE `serialTx(src, ...)`; the transaction covers only the guarded UPDATE + provenance writes. A
  *     slow or unreachable engine therefore cannot hold the SQLite write lock open (for up to the
  *     probe's timeout per candidate row), stalling other writers or boot. The guards make the split
  *     safe: a row that went terminal, or an instance that reappeared in the projection, between the
@@ -670,7 +673,7 @@ export async function reconcileVanishedInstances(
   const candidates = await selectVanishedCandidates(src, nowMs, graceMs);
   const confirmedGone = await confirmVanishedGone(candidates, opts.engineActive);
 
-  const orphaned = await src.tx(async (t) => {
+  const orphaned = await serialTx(src, async (t) => {
     const rows = await orphanVanishedCandidates(t, confirmedGone, runId, at);
     const reason: ReconcileReason = rows.length > 0 ? "instance-vanished" : "no-op";
     await recordRun(t, { runId, at, observedEpoch: null, recordedEpoch: null, reason, orphanedCount: rows.length });
@@ -735,7 +738,7 @@ export async function runEngineReconcile(
     runId: `${epoch.runId}-vanished`,
     // Cross-check ENGINE TRUTH before orphaning any vanished-instance candidate (issue #736): an
     // instance the engine still reports ACTIVE is spared even when its `_urban_instance_state`
-    // projection is absent (the merlin false-orphan: the projection lags, the instance is live). A
+    // projection is absent (the production false-orphan: the projection lags, the instance is live). A
     // caller-supplied `engineActive` wins (tests inject a deterministic one); otherwise build one from
     // the same engine address/auth the epoch probe used.
     engineActive: opts.engineActive ?? makeEngineActiveProbe(engineRest, { fetchImpl: opts.fetchImpl }),

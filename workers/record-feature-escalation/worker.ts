@@ -83,7 +83,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
         jobType: slaJobType,
         sla: str(job.variables.agentSlaTimeout) ?? "PT2H",
         // Issue #1160: name where this run's SLA came from (explicit / size label / default).
-        source: (await getRunAgentSla(app.data, str(job.variables.subjectKey)))?.source ?? null,
+        // Issue #1336: the implement-cell's own per-type source (`type:senior:feature`) wins when mapped.
+        source: str(job.variables.agentSlaSource) ?? (await getRunAgentSla(app.data, str(job.variables.subjectKey)))?.source ?? null,
         recovery:
           "Answer to resume (the run continues on its deterministic feat/<task.id> branch), or abandon it.",
       })

@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
@@ -43,6 +44,11 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
+      query: async (sql: string, params: any[] = []) => {
+        const rows = memHeldQuery(stores, sql, params);
+        if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
+        return rows;
+      },
       exec: async (sql: string, params: any[] = []) => {
         // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
         if (/"repo_locks"/.test(sql)) return { changed: 0 };

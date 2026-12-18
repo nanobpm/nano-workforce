@@ -16,7 +16,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
-import { queuedVerdict } from "../../app/service.ts";
+import { classifyMergeGroupEviction, queuedVerdict } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.landed-probe"];
@@ -34,6 +34,10 @@ interface Out extends Record<string, unknown> {
   landedExtensions: number;
 }
 
+type PrState = NonNullable<Awaited<ReturnType<typeof fetchPrState>>>;
+/** Records a non-conflict queue drop into the merge-group eviction ledger (issue #1391). */
+export type EvictionRecorder = (st: PrState) => Promise<unknown>;
+
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
 
 /** Max consecutive "still queued" landing-timeout extensions before escalating anyway (the #556
@@ -49,8 +53,9 @@ export async function probeLanded(
   fetch: typeof fetchPrState = fetchPrState,
   readComments: CommentsReader = listIssueComments,
   priorExtensions = 0,
+  recordEviction: EvictionRecorder | null = null,
 ): Promise<Out> {
-  const r = await verdict(repo, prNumber, token, fetch, readComments);
+  const r = await verdict(repo, prNumber, token, fetch, readComments, recordEviction);
   if (r.landedVerdict !== "queued") return { ...r, landedExtensions: 0 };
   const n = (Number.isFinite(priorExtensions) && priorExtensions > 0 ? Math.floor(priorExtensions) : 0) + 1;
   if (n > MAX_LANDED_EXTENSIONS) {
@@ -69,12 +74,19 @@ async function verdict(
   token: string,
   fetch: typeof fetchPrState,
   readComments: CommentsReader,
+  recordEviction: EvictionRecorder | null,
 ): Promise<Verdict> {
   const st = await fetch(repo, prNumber, token, { withMergeQueue: true }).catch(() => null);
   if (st === null) return { landedVerdict: "waiting", landedDetail: "the PR state could not be read" };
   // A PR closed WITHOUT merging can never land; re-arm so the merge poller abandons it.
   if (!st.merged && st.state === "closed") return { landedVerdict: "evicted", landedDetail: "PR closed unmerged" };
   const v = queuedVerdict(st);
+  // A non-conflict queue drop may be a merge-GROUP failure: record it through the poller's canonical
+  // classifier BEFORE re-arming, so a timer-won eviction still counts toward skew detection and the
+  // cycle cap (issue #1391). Best-effort: a failure re-arms as before.
+  if (v === "evicted" && st.mergeStateStatus !== "DIRTY" && recordEviction !== null) {
+    await recordEviction(st).catch(() => null);
+  }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
   // Still open and not merged: ask Mergify's (edited-in-place) status comment whether the PR is
   // still in its queue (issue #1216). Unreadable → escalate as before (conservative).
@@ -89,7 +101,9 @@ async function verdict(
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { repo, prNumber, prKey, landedExtensions } = job.variables;
-  const out = await probeLanded(repo, prNumber, process.env.GITHUB_TOKEN ?? "", fetchPrState, listIssueComments, Number(landedExtensions ?? 0));
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const record: EvictionRecorder = (st) => classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token);
+  const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record);
   app.log.info("landed-probe: landing timeout fired — re-read PR state", { prKey, ...out });
   return out;
 };

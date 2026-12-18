@@ -25,7 +25,25 @@ working directory is a fresh, isolated clone of the repo checked out on the PR's
 branch** — exposed via `AGENT_WORKSPACE`, `AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`.
 When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, or add a
 `git worktree`, and do not touch global/host state — other jobs get their own clones. If
-`AGENT_WORKSPACE` is **unset** (no provisioning), check out the PR head branch yourself.
+`AGENT_WORKSPACE` is **unset** (no provisioning), follow "No provisioned workspace" below.
+
+<!-- workspace-contract:begin -->
+## No provisioned workspace — fail fast, never escalate
+
+This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails (the variables are unset, or your current directory is not a git checkout), the worker
+host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
 
 ## Job input (`job.variables`)
 
@@ -51,6 +69,11 @@ When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, o
    same region, import/ordering churn, lockfile regeneration, same-location test
    or list appends that should simply **keep both** sides. Re-run the relevant
    build/test locally to confirm the resolution is correct, not just conflict-free.
+   **Edit-anywhere files are append-style — keep both sides.** If the repo's merge
+   protocol (the `merge-protocol` block in `AGENTS.md`, else `.github/merge-protocol.json`)
+   lists `editAnywhere` globs, a conflict in a file matching one of them (a registry, an
+   allowlist, a scenario or generated doc) is two independent appends: keep **both**
+   sides' entries (de-duplicated, in the file's order), never drop one.
 4. Commit the resolution (sign off with `-s` if the repo enforces DCO) and push
    (`git push --force-with-lease` for a rebase; a plain push for a base-merge).
 5. **Make CI re-validate the updated head.** Some repos run CI only when a PR is
@@ -60,6 +83,8 @@ When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, o
    `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and if pushes don't re-run CI,
    produce a fresh head run as documented (typically `gh pr ready` for a draft, or
    close+reopen).
+   **Never `gh pr ready` a PR a person converted to draft** — a human draft is a
+   merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
 
 ## Operator resolution instructions
 
@@ -190,3 +215,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

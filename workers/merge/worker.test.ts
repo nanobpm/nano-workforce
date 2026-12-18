@@ -11,7 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
-import handler, { makeHandler } from "./worker.ts";
+import handler, { makeHandler, phaseCappedTimeoutMs } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -416,8 +416,7 @@ test("pr.merge routes a refused merge through the blocked branch (escalation pay
         true,
       );
       assertEquals(calls.some((c) => /\/comments$/.test(c.url)), false);
-      assertEquals(stores.merges.length, 1);
-      assertEquals(stores.merges[0].outcome, "blocked");
+      assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-abandoned", "blocked"]);
     },
   );
 });
@@ -454,8 +453,7 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
         calls.some((c) => /\/pulls\/\d+\/merge$/.test(c.url) && c.method === "PUT"),
         true,
       );
-      assertEquals(stores.merges.length, 1);
-      assertEquals(stores.merges[0].outcome, "retry");
+      assertEquals(stores.merges.map((r) => r.outcome), ["enqueue-abandoned", "retry"]);
     },
   );
 });
@@ -1067,7 +1065,7 @@ test("pr.merge #1134: merge race — an edge written while the land is in flight
       assertEquals(out.mergeStatus, "merged");
       await writer;
       // The edge lands only AFTER the merge decision was recorded — never between check and land.
-      assertEquals(events, ["merge-put", "edge-written after 1 merge row(s)"]);
+      assertEquals(events, ["merge-put", "edge-written after 2 merge row(s)"]); // reservation + merged row
     },
   );
 });
@@ -1399,4 +1397,387 @@ test("pr.merge #1240: a post attempt that GitHub rate-limits is charged to the m
     assertEquals(out.mergeCooldown, false);
     assertEquals(calls.filter(isPost).length >= 1, true);
   });
+});
+
+// Issue #1140: the land-time operator-hold choke point. camunda-schema-bundler#67 was merged after
+// its operator (a) re-ran converge with autoMerge=false and (b) converted the PR to draft.
+function holdHandler(draftHold: boolean | null) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+    readHeadSha: async () => "reviewedhead",
+    readDraftHold: async () => draftHold,
+  });
+}
+function holdRoutes(draft: boolean) {
+  return (url: string): Response | null => {
+    if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }));
+    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, state: "open", draft, mergeable_state: "clean" }));
+    return null;
+  };
+}
+
+test("pr.merge #1140: refuses to land when merge intent was withdrawn (merge_requested = 0)", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 0 });
+    const out = (await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("autoMerge=false"), true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+    assertEquals(stores.merges.at(-1)?.method, "operator-hold");
+  });
+});
+
+test("pr.merge #1140: never lands a draft a person converted to draft (human hold)", async () => {
+  for (const hold of [true, null]) {
+    await withGithub(holdRoutes(true), async (calls) => {
+      const { app } = fakeApp();
+      const out = (await holdHandler(hold)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(String(out.question).includes("gh pr ready"), true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url) || /graphql/.test(c.url)), false);
+    });
+  }
+});
+
+test("pr.merge #1140: a non-held, merge-requested PR still lands", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const out = (await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "merged");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), true);
+  });
+});
+
+// PR #1314 review: an unreadable intent row must fail the job (closed), never read as "no hold".
+test("pr.merge #1140: an unreadable merge-intent row fails the job instead of landing", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app } = fakeApp();
+    const orig = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = orig(name, key);
+      return name === "pull_requests" ? { ...t, get: async () => { throw new Error("db down"); } } : t;
+    };
+    let threw = false;
+    try {
+      await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+// PR #1314 review: an operator hold that lands AFTER the entry snapshot is honoured right before the merge.
+test("pr.merge #1140: a hold placed after the entry check is re-checked before the merge side effect", async () => {
+  for (const late of ["withdraw", "redraft"] as const) {
+    await withGithub(holdRoutes(false), async (calls) => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+      const handler = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        readDraftHold: async () => late === "redraft",
+        readIsDraft: async () => {
+          if (late === "withdraw") stores.pull_requests[0].merge_requested = 0;
+          return late === "redraft";
+        },
+      });
+      const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked", late);
+      assertEquals(String(out.question).includes("operator hold"), true, late);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false, late);
+    });
+  }
+});
+
+// PR #1314 review: a STALLED late draft read (the worker holds the dependency lock) is bounded —
+// a timeout is unknown, so the hold is retained and nothing lands; the job never hangs.
+test("pr.merge #1140: a stalled late draft read times out as a hold and never merges", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: () => new Promise<boolean | null>(() => {}),
+      holdReadBudgetMs: 10,
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+// PR #1314 review: the late remote draft re-read must run BEFORE the final head read — a push landing
+// DURING that re-read (after the write-ahead row) must be caught, never get a queue command.
+test("pr.merge #1140: a push during the late draft re-read before posting retries and never posts", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const { app } = fakeApp();
+    let head = "abcdef1234567";
+    let reserved = false;
+    const table = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "merges") return t;
+      return {
+        ...t,
+        insert: async (row: any) => {
+          if (row.outcome === "enqueue-posted") reserved = true;
+          return t.insert(row);
+        },
+      };
+    };
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => head,
+      readIsDraft: async () => {
+        if (reserved) head = "fffffff0000000"; // push lands mid late-draft-read
+        return false;
+      },
+      readComments: async () => [mergifyReply("Queue requested")],
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+    });
+    const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+    const out = (await h(job, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+    assertEquals(posts.length, 0, "no queue command for the unreviewed head");
+  });
+});
+
+test("pr.merge reserves an outstanding ledger entry BEFORE the native merge call (PR #1314 review)", async () => {
+  // A crash / failed audit insert after `mergePr` armed auto-merge must still leave an outstanding
+  // entry the held-PR withdrawal pass can cancel: the reservation exists while the PUT is in flight.
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  let outstandingDuringPut: unknown = "unset";
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) {
+        outstandingDuringPut = outstandingQueueEntry(stores.merges);
+        return new Response("Pull Request is not mergeable", { status: 405, statusText: "Method Not Allowed" });
+      }
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      return null;
+    },
+    async () => {
+      await reviewedHandler({ variables: { prKey: "acme/widgets#12", repo: "acme/widgets", prNumber: 12 } } as any, app);
+    },
+  );
+  assertEquals(outstandingDuringPut !== null && outstandingDuringPut !== "unset", true);
+  // A definitive refusal releases the reservation, so nothing stays outstanding.
+  assertEquals(outstandingQueueEntry(stores.merges), null);
+});
+
+test("pr.merge releases the native reservation on merged even when a merged row already exists (PR #1314 review)", async () => {
+  // recordMergedOnce is a no-op when a `merged` row already exists, so it cannot be relied on to
+  // clear the newer write-ahead reservation — the worker must release it explicitly.
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  await app.data.table("merges", "id").insert({ pr_key: "acme/widgets#13", outcome: "merged", method: "squash", detail: "earlier", at: "t0" });
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true, sha: "abc" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      await reviewedHandler({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
+    },
+  );
+  assertEquals(outstandingQueueEntry(stores.merges), null);
+});
+
+test("pr.merge re-checks merge intent AFTER the reservation write, before the native call (PR #1314 review)", async () => {
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const table = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "merges") return t;
+      return {
+        ...t,
+        insert: async (row: any) => {
+          // The operator withdraws intent while the write-ahead reservation insert is pending.
+          if (row.outcome === "enqueue-posted") stores.pull_requests[0].merge_requested = 0;
+          return t.insert(row);
+        },
+      };
+    };
+    const out = (await holdHandler(false)({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("autoMerge=false"), true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false, "no native merge after a late withdrawal");
+    assertEquals(outstandingQueueEntry(stores.merges), null, "the unused reservation is released");
+  });
+});
+
+test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5xx) (PR #1314 review)", async () => {
+  const { outstandingQueueEntry } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("upstream timeout", { status: 502, statusText: "Bad Gateway" });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      const out = (await reviewedHandler({ variables: { prKey: "acme/widgets#14", repo: "acme/widgets", prNumber: 14 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+    },
+  );
+  // GitHub may have armed auto-merge before the 5xx: the withdrawal pass must still see the entry.
+  assertEquals(outstandingQueueEntry(stores.merges) !== null, true);
+  // ...and the lease must NOT reclaim a kept (possibly-armed) reservation after its TTL.
+  const { NATIVE_RESERVATION_TTL_MS } = await import("../../app/mergeAudit.ts");
+  assertEquals(outstandingQueueEntry(stores.merges, Date.now() + 10 * NATIVE_RESERVATION_TTL_MS) !== null, true);
+});
+
+test("pr.merge keeps the native reservation outstanding when the merge call THROWS (PR #1314 review)", async () => {
+  const { outstandingQueueEntry, NATIVE_RESERVATION_TTL_MS } = await import("../../app/mergeAudit.ts");
+  const { app, stores } = fakeApp();
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) throw new Error("ECONNRESET after accept");
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      try {
+        await reviewedHandler({ variables: { prKey: "acme/widgets#15", repo: "acme/widgets", prNumber: 15 } } as any, app);
+      } catch {
+        // a propagated throw is fine; the reservation outcome is what matters
+      }
+    },
+  );
+  assertEquals(outstandingQueueEntry(stores.merges, Date.now() + 10 * NATIVE_RESERVATION_TTL_MS) !== null, true);
+});
+
+// PR #1314 review (human): a reservation must always be released — a hold that lands while the
+// write-ahead reservation insert is pending refuses the merge AND releases the reservation.
+test("pr.merge #1140: a refusal after the write-ahead reservation releases the reservation", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    const table = app.data.table.bind(app.data);
+    (app.data as any).table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "merges") return t;
+      return {
+        ...t,
+        insert: async (r: Record<string, unknown>) => {
+          const id = await t.insert(r);
+          if (r.outcome === "enqueue-posted") stores.pull_requests[0].merge_requested = 0; // withdrawal lands mid-insert
+          return id;
+        },
+      };
+    };
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: async () => false,
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-posted"), false);
+    assertEquals(stores.merges.some((r) => r.outcome === "enqueue-abandoned" && String(r.detail).startsWith("native merge attempt released")), true);
+  });
+});
+
+// Issue #1246: every GitHub/Mergify call inside the land-time dependency lock carries a transport
+// deadline, so a hung call can never hold the lock (overlap enrollment waits on it while holding the
+// repo-wide overlap lock). An expired merge is UNCERTAIN: its write-ahead reservation stays outstanding.
+test("pr.merge #1246: a hung native merge PUT is aborted at the lock-section deadline and its reservation kept", async () => {
+  let aborted = false;
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    async () => {
+      const routed = globalThis.fetch;
+      globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+        if (/\/pulls\/\d+\/merge$/.test(String(input))) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("aborted"));
+            });
+          });
+        }
+        return routed(input, init);
+      }) as typeof fetch;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        lockIoBudgetMs: 50,
+      });
+      const { app, stores } = fakeApp();
+      const out = (await h({ variables: { prKey: "acme/widgets#46", repo: "acme/widgets", prNumber: 46 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(aborted, true);
+      const reservation = stores.merges.find((r) => r.outcome === "enqueue-posted");
+      assertEquals(String(reservation?.detail ?? "").startsWith("native merge kept"), true);
+      // The lock is free again: a peer acquires it immediately.
+      assertEquals(await withDependencyLock("acme/widgets#46", async () => "free"), "free");
+    },
+  );
+});
+
+test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead of holding the lock", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    async (calls) => {
+      let seen: AbortSignal | undefined;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        lockIoBudgetMs: 50,
+        loadProtocol: (_repo, _token, signal) => {
+          seen = signal;
+          return new Promise(() => {});
+        },
+      });
+      const { app } = fakeApp();
+      const out = (await h({ variables: { prKey: "acme/widgets#47", repo: "acme/widgets", prNumber: 47 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "retry");
+      // The overrun read is CANCELLED, not left running behind the retry (closer-look review).
+      assertEquals(seen?.aborted, true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(await withDependencyLock("acme/widgets#47", async () => "free"), "free");
+    },
+  );
+});
+
+test("pr.merge #1246: an UNREADABLE merge protocol (failed transport, cold cache) retries instead of a native merge", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/contents\//.test(url)) return new Response("boom", { status: 500 });
+      return /\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null;
+    },
+    async (calls) => {
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        lockIoBudgetMs: 2000,
+      });
+      const { app } = fakeApp();
+      const out = (await h({ variables: { prKey: "unreadable/protocol#48", repo: "unreadable/protocol", prNumber: 48 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "retry");
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+    },
+  );
+});
+
+test("phaseCappedTimeoutMs caps the transport timeout to the remaining phase budget (issue #1246)", () => {
+  assertEquals(phaseCappedTimeoutMs(5000, 120), 120);
+  assertEquals(phaseCappedTimeoutMs(5000, 9000), 5000);
+  assertEquals(phaseCappedTimeoutMs(5000, 0), 1);
+  assertEquals(phaseCappedTimeoutMs(5000, -50), 1);
+  assertEquals(phaseCappedTimeoutMs(5000, Number.NaN), 1);
 });

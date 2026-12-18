@@ -25,8 +25,8 @@ import { assertObjectBodyAccepted, bootMcpHarness, type McpHarness } from "./sup
 const STAGES_A_PROPOSAL = {
   name: "S2 read-after-write A",
   nodes: [
-    { id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "un-draft + merge #B" } },
-    { id: "cut", kind: "agent", agent: { jobType: "senior:demo", prompt: "cut the release" } },
+    { id: "open", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "un-draft + merge #B" } },
+    { id: "cut", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "cut the release" } },
   ],
   edges: [{ from: "open", to: "cut" }],
 };
@@ -40,8 +40,8 @@ const SUPERSEDE_KEY = "S2 supersede key";
 const SUPERSEDE_V1 = {
   name: SUPERSEDE_KEY,
   nodes: [
-    { id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "un-draft + merge #B" } },
-    { id: "cut", kind: "agent", agent: { jobType: "senior:demo", prompt: "cut the release" } },
+    { id: "open", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "un-draft + merge #B" } },
+    { id: "cut", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "cut the release" } },
   ],
   edges: [{ from: "open", to: "cut" }],
 };
@@ -52,9 +52,9 @@ const SUPERSEDE_V1 = {
 const SUPERSEDE_V2 = {
   name: SUPERSEDE_KEY,
   nodes: [
-    { id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "un-draft + merge #B" } },
-    { id: "notes", kind: "agent", agent: { jobType: "senior:demo", prompt: "draft the release notes" } },
-    { id: "cut", kind: "agent", agent: { jobType: "senior:demo", prompt: "cut the release" } },
+    { id: "open", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "un-draft + merge #B" } },
+    { id: "notes", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "draft the release notes" } },
+    { id: "cut", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "cut the release" } },
   ],
   edges: [
     { from: "open", to: "notes" },

@@ -124,7 +124,7 @@
       "type": "text",
       "id": "subtitle",
       "props": {
-        "text": "Merged-per-day throughput \u2014 how many PRs the fleet landed each calendar day (local time), derived directly from the merge audit trail. Days with no merges plot as zero.",
+        "text": "Merged-per-day throughput \u2014 how many PRs the fleet landed each calendar day (local time), derived directly from the merge audit trail. Days with no merges plot as zero. Use the window selector to scope the chart to the last 14, 30 or 90 days, or all time.",
         "variant": "sub"
       }
     },
@@ -150,6 +150,22 @@
       "props": {
         "title": "Worker capacity and queue depth",
         "embed": "./velocity/capacity.html"
+      }
+    },
+    {
+      "type": "text",
+      "id": "github-quota-subtitle",
+      "props": {
+        "text": "GitHub quota \u2014 one user's GitHub pools are shared by nwf, every worker's agents and the operator's own gh. Spend is split into nwf by call site, agents by command / job type / host, and unattributed, with the time the samples cover.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "github-quota",
+      "props": {
+        "title": "GitHub quota spend",
+        "embed": "./velocity/github-quota.html"
       }
     }
   ]

@@ -2,7 +2,7 @@
 // (`layoutBpmn` → `bpmn-auto-layout`), issue #854.
 //
 // WHY: `layoutBpmn` is superlinear in node/edge count and, run inline on the event loop, blocked the
-// whole app (no HTTP, no poll passes) for the entire layout — ~52s on merlin, >4min under load on a
+// whole app (no HTTP, no poll passes) for the entire layout — ~52s on the engine host, >4min under load on a
 // 54-node delivery graph, a hard lock-up the operator had to kill mid-launch (#852). This module runs
 // the layout in a `node:worker_threads` worker so the main loop keeps ticking, and BOUNDS it with a
 // timeout that TERMINATES the worker on expiry so a pathological graph fails the launch CLEANLY

@@ -24,7 +24,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { featureKey, repo, issueNumber } = job.variables;
   // Only a CLAIMED single-issue run implements and closes its own issue; anything else dispatches.
   if (job.variables.claimIssue !== true || !repo || !issueNumber) return { deliveryVerdict: "none" };
-  const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
+  const rest = githubRest("delivery-precheck.rest", process.env.GITHUB_TOKEN ?? "");
   const taskId = job.variables.task?.id;
   const branch = sliceBranchCreate(taskId) ?? undefined;
   const d = await precheckIssueDelivery(rest, repo, issueNumber, branch, job.variables.baseBranch || undefined);

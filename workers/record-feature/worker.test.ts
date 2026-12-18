@@ -9,7 +9,7 @@
 // that delivered a keyed PR, the comment targets the CLAIMED issue (the run row's repo +
 // issue_number, not the PR's repository), and a failed comment never fails the job.
 import { test } from "node:test";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
 import handler from "./worker.ts";
@@ -21,6 +21,8 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
   return {
     app: {
       stores,
+      // Engine liveness double (#846 review): every instance ACTIVE unless a test overrides it.
+      engine: { searchProcessInstances: async (q: { processInstanceKeys: string[] }) => q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state: "ACTIVE" })) },
       data: {
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
@@ -519,5 +521,114 @@ test("#1254: an UNVERIFIABLE already-delivered claim (PR not merged) still escal
     assert(!gh.calls.some((c) => c.startsWith("PATCH")), "the issue is not closed");
   } finally {
     gh.restore();
+  }
+});
+
+// Issue #1369: a MISSING status (engine var-spill) must fail the job, never record `blocked`.
+for (const status of [undefined, null, "  "]) {
+  test(`a missing status (${JSON.stringify(status)}) fails the job and records nothing`, async () => {
+    const gh = stubGithubComments();
+    const rows = [{ ...ROW }];
+    const { app } = fakeApp(rows);
+    try {
+      await assertRejects(
+        () => handler({ jobKey: "jm", variables: { featureKey: "owner/repo#7", status } } as never, app),
+        Error,
+        "required variable `status` missing",
+      );
+      assertEquals(rows[0].status, "running", "the run row was not recorded as blocked");
+      assertEquals((app.stores.feature_escalations ?? []).length, 0, "no blocked escalation recorded");
+    } finally {
+      gh.restore();
+    }
+  });
+}
+
+test("a status-less ABANDONED cell escalation still records blocked (a human decision)", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    const out = await handler(
+      { jobKey: "ja", variables: { featureKey: "owner/repo#7", status: null, cellResolution: "abandon" } } as never,
+      app,
+    );
+    assertEquals(out.featureStatus, "blocked");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("a blocked result without a reason says the agent gave no reason", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    await handler({ jobKey: "jr", variables: { featureKey: "owner/repo#7", status: "blocked" } } as never, app);
+    const rows = app.stores.feature_escalations as Record<string, unknown>[];
+    assert(String(rows[0].question).includes("agent gave no reason"));
+  } finally {
+    gh.restore();
+  }
+});
+
+test("record-feature (#846 review): a raise-only delivery promotes the first-push draft; a converging one leaves it to the loop", async () => {
+  const { isRaiseOnlyDelivery, makeHandler } = await import("./worker.ts");
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", undefined), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", false), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", true), false, "the convergence loop's park promotes it");
+  assertEquals(isRaiseOnlyDelivery("opened", null, false), false, "keyless: nothing to promote");
+  assertEquals(isRaiseOnlyDelivery("blocked", "o/r#5", false), false);
+  for (const converge of [false, true]) {
+    const calls: string[] = [];
+    const h = makeHandler({
+      promoteDraft: async (repo, n) => {
+        calls.push(`${repo}#${n}`);
+        throw new Error("boom: a failed promotion never fails the run");
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    const out = await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge } } as any,
+      app,
+    );
+    assertEquals(out.featureStatus, "opened");
+    assertEquals(calls, converge ? [] : ["o/r#5"]);
+  }
+});
+
+test("record-feature (#846 review): raise-only promotion re-checks THIS incarnation's ownership before mutating", async () => {
+  const { makeHandler } = await import("./worker.ts");
+  const cases: Array<{ name: string; tracking: Record<string, unknown>[]; owns: boolean; state?: string }> = [
+    { name: "live same incarnation", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: true },
+    { name: "cancelled (derived abandoned)", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "abandoned" }], owns: false },
+    { name: "replaced by a new incarnation", tracking: [{ feature_key: "o/r#1", process_key: "99", derived_status: "running" }], owns: false },
+    { name: "row missing", tracking: [], owns: false },
+    // `opened` is not an activeStatus, so the view never folds a terminated run: the engine decides.
+    { name: "terminated after the opened write", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: false, state: "TERMINATED" },
+    { name: "engine read fails", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: false, state: "THROW" },
+  ];
+  for (const c of cases) {
+    const verdicts: boolean[] = [];
+    const h = makeHandler({
+      promoteDraft: async (_repo, _n, stillOwns) => {
+        verdicts.push(await stillOwns());
+        return "promoted";
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    app.stores.feature_runs__tracking = c.tracking;
+    if (c.state) {
+      const state = c.state;
+      app.engine.searchProcessInstances = async (q: { processInstanceKeys: string[] }) => {
+        if (state === "THROW") throw new Error("engine unreachable");
+        return q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state }));
+      };
+    }
+    await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", processInstanceKey: "77", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge: false } } as any,
+      app,
+    );
+    assertEquals(verdicts, [c.owns], c.name);
   }
 });

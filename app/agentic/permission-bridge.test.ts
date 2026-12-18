@@ -23,7 +23,7 @@ import {
   type DerivedPermission,
   parseTranscriptEvent,
   type PermissionResolutionEvent,
-} from "./transcript-events.ts";
+} from "@nanobpm/agentic/transcript";
 
 // ── In-memory fakes (mirroring the shared patterns in app/agentCompletion.test.ts) ────────────────
 

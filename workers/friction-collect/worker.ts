@@ -34,6 +34,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     github: frictionGithub(process.env.GITHUB_TOKEN ?? ""),
     baseUrl: frictionAppBaseUrl(),
     log: app.log,
+    fence: sweepKey,
     });
   } catch (err) {
     // A failed read commits nothing (the watermark stays put, so the window is re-swept next time);

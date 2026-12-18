@@ -9,8 +9,11 @@ and runs agent-authored **delivery graphs**.
 - **Engine (Camunda-8 v2 REST) base:** `__ENGINE__`
 - **Source repository:** `nanobpm/nano-workforce`
 
-**Tools first, curl as fallback.** Over MCP, call the projected tool named in each
-recipe. Without MCP, use the curl door in the §10 crosswalk. If the deployment sets
+**CLI first.** Drive this instance with the generated `c8ctl nwf …` commands (built from
+this instance's OpenAPI spec). The bootstrap skill at `__BASE__/agent/skill` sets that up, and
+the driver skill at `__BASE__/agent/skill?variant=driver` is the playbook for it.
+**Alternatives:** over MCP, call the projected tool named in each recipe; with neither CLI nor
+MCP, use the curl door in the §10 crosswalk. If the deployment sets
 `NANO_PR_WEBHOOK_SECRET`, add `-H "x-hook-secret: <secret>"` to **every** request — the
 read endpoints (`/version`, `/status`, `/escalations`, `/agent`, `/agent/guide`, …) are
 guarded too, not only the POSTs.
@@ -85,7 +88,7 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `dependsOn` | string[] | `prKey`s that must land before this one merges. |
 | `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Default `false`. |
 | `autoAcceptAfterRounds` | integer | OPT-IN auto-accept of residual "Needs a closer look" findings after N rounds (§3, *Auto-accept residual findings*). 0–100; `0` = off; omitted = the repo default. Also accepted by the feature start door. |
-| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > default). A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
+| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
@@ -245,6 +248,31 @@ trusted comment). Every decision — accept or escalate, with its category and r
 per PR head in `auto_accept_decisions`, and an escalation's question names the category. Off by
 default.
 
+### The closer-look assessor (issue #1398)
+
+Suppose a head-current 🔵 "Needs a closer look" verdict leaves no open review thread, and
+auto-accept does not cover it. The converge-gate then hands the verdict to the
+`senior:closer-look-assess` agent (prompt `resources/prompts/closer-look-assess.md`) before it asks
+a human. The gate does this once per head. The agent reads the verdict, the head diff, the PR body
+and the linked issue. It returns one of three decisions, which `pr.apply-closer-look-assessment`
+applies:
+
+- **send back**: a real defect (correctness, durability/replay, concurrency, a flaky or missing
+  test, or an input-validation gap). The loop runs one more review round with only the agent's
+  narrow instruction.
+- **accept**: a trade-off, a pre-existing issue, a docs note or a test-coverage note. The app files
+  a `deferred-from-review` follow-up issue. It then posts `nano-assessment: accept <sha7>` with
+  the follow-up link, and the gate converges on that head.
+- **escalate**: a security concern, or a concern only a human can decide. The usual one-per-head
+  assessment escalation fires, and the agent's analysis is part of the question.
+
+Security always escalates, whatever decision the agent returns. After 2 closer-look send-backs on a
+PR, the next send-back escalates to a human. A re-reviewed head that was already assessed goes to a
+human. Each decision is recorded per PR head in `closer_look_assessments`, with its reason and
+follow-up URL. `nwf show <pr>` lists them as `closerLookAssessments`. The assessor is **on by
+default**. To turn it off for a repo, set `"closerLookAssessor": false` in its `merge-protocol`
+descriptor. Every such verdict then goes straight to a human again.
+
 ### The friction sweep (opt-in)
 
 The friction sweep reviews what agents did since the last sweep and files deduplicated,
@@ -318,6 +346,30 @@ The merge-stage statuses only ever appear when the run's merge policy is effecti
 `merge` block in `/status` (§0) to distinguish "merge requested but disabled by env"
 (`blockedBy: "env"`) and "waiting for human approval" (`blockedBy: "human-approval"`) from
 "converge-only" (`requested: false`).
+
+### Overlap units: areas and edit-anywhere files
+
+In-flight PRs of one repo that change the same thing are serialised (`waiting_deps`, the
+`overlaps` list in `/status`). By default "the same thing" is a changed **file**. A repo can
+coarsen or relax that in its `merge-protocol` descriptor (`AGENTS.md` block or
+`.github/merge-protocol.json`) with two top-level keys:
+
+```json
+"areas": {
+  "commands/plugins": ["src/commands/plugins/**", "src/commands/helpers/plugin-*.ts"],
+  "framework/registry": ["src/framework/command-registry.ts", "src/framework/registry/**"]
+},
+"editAnywhere": ["tests/scenarios/**/*.md", "docs/generated/**", "tests/scenarios/coverage-allowlist*.json"]
+```
+
+- A changed file maps to the **first area** whose globs match it, and overlaps as that area
+  (`area:<name>` in the overlap's file list): two PRs touching different files of one area
+  serialise. A file in no area overlaps as itself.
+- A file matching `editAnywhere` never creates an overlap edge. If a rebase conflicts on one, the
+  rebase agent keeps both sides (append-style file).
+- Globs support `*`, `**` and `?`. An invalid glob (empty, absolute, `..`, `[]`/`{}`/`\`) is ignored,
+  and the warning shows in `/status` as `overlapPolicyWarnings` on the repo's PRs.
+- Without the keys, behaviour is unchanged (files). `overlap.ignore` globs are applied first.
 
 ---
 
@@ -417,6 +469,11 @@ reports `terminal` (never `any-change`) unless it ended merged/converged. Check 
   returns `{ status, summary, question? }`, with `status ∈ { converged, addressed, waiting,
   needs_input, blocked }`. Any push (including a rebase) is `addressed`. An empty or unknown
   result is treated as `addressed` and re-enters the review wait.
+- **Issue reads in prompts.** Tell an agent to read an issue with
+  `gh issue view <n> -R <repo> --json title,body,state,labels,comments` (the canonical form is
+  `issueReadCommand` in `app/operatorFeedback.ts`). Agent jobs have no TTY, and without one
+  `gh issue view --comments` prints only the comments, not the title or body. Plain
+  `gh issue view` prints the body but only a comment count.
 
 Validate a model or prompt change with `npm run layout:check`, `check:prompts`, `check`,
 `typecheck`, `lint` and `test`.
@@ -484,7 +541,7 @@ qualified `<nodeId>.<fact>` naming one of that node's `emits`.
 
 | kind | config | does |
 |---|---|---|
-| `agent` | `agent: { jobType, repository?, baseBranch?, prompt?, converge?, merge?, timeout? }` | runs an agent job in a fresh checkout of `repository`. Side-effecting. `converge`/`merge` (merge requires converge) declare land intent; a raw `senior:converge`/`senior:merge` job is rejected. `timeout` is an ISO-8601 per-node SLA overriding the run's `nodeTimeout` (default `PT1H`). |
+| `agent` | `agent: { jobType, repository?, baseBranch?, prompt?, converge?, merge?, land?, timeout? }` | runs an agent job in a fresh checkout of `repository`. Side-effecting. A completion policy is **required** (see below): `converge`/`merge` (merge requires converge) declare land intent, `land: "none"` opts out; a raw `senior:converge`/`senior:merge` job is rejected. `timeout` is an ISO-8601 per-node SLA overriding the run's `nodeTimeout` (default `PT1H`). |
 | `wait` | `wait: <ReadinessProbe>` | a durable, bounded, read-only readiness probe `{ kind, target, match?, poll?, onTimeout? }`. Kinds: `http`, `command`, `npm`, `github-check`, `capability`, `pr`, `epic`, `issue`. |
 | `human` | `human?: { formKey?, prompt? }` | a user task on the Tasks inbox (§3), answerable by a human or an agent. |
 | `connector` | `connector: { target, dedupeKey?, payload?, timeout? }` | an at-least-once, deduped outbound action. Real targets: `converge`, `converge-merge`, `merge-main` (§9.4). |
@@ -496,6 +553,15 @@ qualified `<nodeId>.<fact>` naming one of that node's `emits`.
 > unless the operator supplies a run-level fallback. So set `repository` on **every** agent node.
 > If you leave one unset, tell the operator. `repoless` is a run-wide mode for graphs where
 > **no** node needs a checkout.
+
+> **Every `agent` node needs an explicit completion policy — compile/stage/preview reject it
+> otherwise (issue #553).** Each agent node opens a PR, so say what happens to it: `"converge":
+> true, "merge": true` (converge, then merge), `"converge": true` (review only, stop at green), or
+> `"land": "none"` (the PR is intentionally left for a human; mutually exclusive with
+> `converge`/`merge`). A downstream `connector` with a converge target (`converge`,
+> `converge-merge`, `merge-main`) fed by the node's `pr` also counts. A node with none of these
+> fails with `agent node `<id>` opens a PR but declares no completion policy: …`. Graphs staged
+> before this rule keep dispatching and running unchanged.
 
 > **Set `poll.timeoutMs` on every merge or epic gate.** If `poll` is omitted, a `wait` inherits
 > **30 minutes** (re-probing every 15 s). That suits "is the package published?", but a
@@ -547,6 +613,16 @@ replaces the staged proposal. The operator previews it on the **Delivery Graphs*
 clicks **Dispatch**. That click is the approval, bound to the previewed digest. Dispatch also
 accepts `autoResolveEscalations` (§3). The running graph shows in **Active Delivery Graphs**,
 and `human` nodes are answered like escalations (§3), emitting their declared facts.
+
+**Operator one-call path (issue #1061).** An operator who has already approved a graph can skip
+the digest copy: `compileAndDispatchDeliveryGraph` (`POST /actions/delivery-graph/compile-and-dispatch`,
+`d8ctl nwf graph compile-and-dispatch`) takes `{ graph, dispatch? }` — `dispatch` carries the same
+fields as Dispatch minus `digest` (`repository` + `baseBranch`, or `repoless: true`, timeouts,
+`idempotencyKey`, `autoResolveEscalations`). It compiles and stages exactly like `compileDeliveryGraph`,
+then dispatches the staged digest exactly like Dispatch, returning
+`{ dispatched, compile (preview incl. sideEffects/humanNodes), dispatch }`. If the compile is not
+`ready` (`400`), nothing is staged or dispatched. It is **operator-only**, like Dispatch: not an MCP
+tool and an operator-audience CLI command — agents still stop at stage.
 
 **Re-dispatching a finished graph (issue #1111).** Dispatch never trusts a `running` run record:
 before it short-circuits a re-dispatch as `alreadyRunning`, it reads the record's engine instance. If
@@ -602,7 +678,7 @@ into the next agent:
       "human": { "prompt": "Run the manual OTP-authenticated `npm publish` for @acme/widget. Record the exact published version." },
       "emits": [ { "name": "publishedVersion", "type": "version" } ] },
     { "id": "open-pr-c", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo-3", "prompt": "Bump @acme/widget to the published version in acme/repo-3 and open a PR." },
+      "agent": { "jobType": "senior:feature", "repository": "acme/repo-3", "converge": true, "merge": true, "prompt": "Bump @acme/widget to the published version in acme/repo-3 and open a PR." },
       "emits": [ { "name": "pr", "type": "pr" } ] },
     { "id": "merge-c", "kind": "wait",
       "wait": { "kind": "pr", "target": "open-pr-c.pr", "match": { "prState": "merged" },
@@ -710,7 +786,7 @@ failed/garbled `gh` read is "not ready" (the bounded wait routes via `onTimeout`
       "wait": { "kind": "issue", "target": "acme/repo#102",
                 "poll": { "everyMs": 300000, "timeoutMs": 259200000 } } },
     { "id": "integrate", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo",
+      "agent": { "jobType": "senior:feature", "repository": "acme/repo", "converge": true, "merge": true,
                  "prompt": "Integrate the landed work from wait-a.pr." } }
   ],
   "edges": [

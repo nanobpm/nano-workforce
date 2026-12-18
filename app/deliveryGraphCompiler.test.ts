@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -197,7 +197,7 @@ test("#884 agentDefinition: every compiled agent cell carries the engine-native 
 
 test("#884 agentDefinition: EVERY agent cell in a multi-agent graph is marked (not just the first)", async () => {
   // A marker emitted once (or only on a specific shape) would leave sibling agent cells transcript-less
-  // — the 269 failed creates on omarchy came from several processes. Compile a graph whose agent nodes
+  // — the 269 failed creates on a worker host came from several processes. Compile a graph whose agent nodes
   // differ (distinct job types, one with a repo spec + emits, one bare) and assert EVERY compiled
   // `<el>_task` service task carries the marker inside its own extensionElements.
   const r = await compileOk({
@@ -300,7 +300,7 @@ test("#572 epic prCount emit: a wait[epic] node's `prCount` fact publishes from 
   );
   // The wait node's emit output must SOURCE prCount from the `prCount` variable, not `detail`.
   assert(
-    r.bpmn.includes('source="=if (is defined(prCount)) then prCount else null" target="n0_prCount"'),
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(prCount)) then prCount else null" target="n0_prCount"'),
     "the prCount emit publishes from the prCount bind variable, not the probe detail",
   );
 });
@@ -387,7 +387,7 @@ test("#997 issue wait kind: the closing-PR bind never writes the shared `pr` nam
   assertEquals(lifts.length, 2, "only the two issue waits lift closingPr (the pr wait does not)");
   // Each branch declares closingPr node-local, so its emit reads its OWN probe's bind.
   for (const el of ["n2", "n3"]) {
-    assert(r.bpmn.includes(`source="=if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
+    assert(r.bpmn.includes(`source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
   }
 });
 
@@ -417,7 +417,7 @@ test("#997 issue wait kind: a wait[issue] node's emitted `pr` fact is consumable
   );
   // The wait node's emit output must SOURCE the pr fact from the `pr` bind variable, not `detail`.
   assert(
-    r.bpmn.includes('source="=if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
     "the pr emit publishes from the pr bind variable, not the probe detail",
   );
   // The downstream wait[pr] late-binds its target from the threaded fact.
@@ -1445,7 +1445,8 @@ test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the g
   for (const [id, src] of [[`${wEl}_li2`, `${wEl}_gw`], [`${wEl}_i7`, `${wEl}_lastGw`]]) {
     const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${id}" name="ready" sourceRef="${src}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
     assert(m, `ready exit ${id} present`);
-    assert(/=ready = true( and \w+ != null)+$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
+    // (issue #1028: a typed skip — `waitSkipped` — bypasses the fact checks; every normal ready needs them)
+    assert(/^=ready = true and \(\(is defined\(waitSkipped\) and waitSkipped = true\) or \(\w+ != null( and \w+ != null)*\)\)$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
   }
 });
 
@@ -2265,8 +2266,16 @@ test("#731 producer status gate: an agent node inserts a post-completion contrac
     "the agent task feeds a producer-contract exclusive gate",
   );
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="${el}_work" targetRef="${el}_cf" />`), "the task's work subProcess (#1016) flows into friction capture (#1104) outside the SLA scope");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_gate" />`), "capture flows into the gate, not straight to end");
-  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wc<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares capture's _wc as its incoming, not the retargeted _i1");
+  // Issue #1201: `open` hands its `pr` onward, so capture flows through the post-push PR reconcile
+  // (`_prr`) before the gate, never straight to end.
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_prg" />`), "capture flows into the PR reconcile decision, not straight to end");
+  // Only an unmet contract on a repo-resolved cell enters the reconcile; otherwise it bypasses to the gate,
+  // so an unchanged result var is never re-written (a re-write would leak past the node-local seed to root).
+  const wp = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_wp"[^>]*targetRef="${el}_prr"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(wp && wp[1].includes(`${el}_contractMet != true`) && wp[1].includes(`__prReconcile.repo:`), "the reconcile is entered only for an unmet contract with a resolved repo");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wn" sourceRef="${el}_prg" targetRef="${el}_gate" />`), "the default bypasses the reconcile");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wr" sourceRef="${el}_prr" targetRef="${el}_gate" />`), "the PR reconcile flows into the gate");
+  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wr<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares the reconcile's _wr as its incoming, not the retargeted _i1");
   assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_cf" name="Capture friction notes">`) && new RegExp(`id="${el}_cf"[\\s\\S]*?<bpmn:incoming>${el}_i1</bpmn:incoming>`).test(r.bpmn), "capture declares _i1 as its incoming");
   assert(r.bpmn.includes(`<bpmn:userTask id="delivery-human-task__${el}__contract"`), "a producer-contract escalation task exists, distinct from the __esc timeout twin");
   assert(
@@ -4286,7 +4295,7 @@ test("contract escalation context: carries the agent's own report, question, err
 });
 
 // ── Issue #962: the first-class `agent.converge`/`agent.merge` completion policy LOWERING ──────────
-// The flags validated but never acted (the merlin `staged-dfc122d107e9f86e` wedge: a `converge: true,
+// The flags validated but never acted (the production `staged-dfc122d107e9f86e` wedge: a `converge: true,
 // merge: true` node completed, bound its `pr`, and NOTHING enrolled it — the downstream `wait[pr
 // merged]` would have polled out its 3-day SLA). The compiler now lowers the policy to a real
 // enrollment INSIDE the agent node's body: a `pr.delivery-connector` service task seated between the
@@ -4296,7 +4305,7 @@ test("contract escalation context: carries the agent's own report, question, err
 test("#1029 every agent task maps EVERY result var (and declared emit source) out to the node scope explicitly", async () => {
   // Class guard: an agent task carrying ANY output mapping keeps its job result task-local under
   // Zeebe-parity semantics, so a result var with no explicit output never reaches the node scope the
-  // enrollment / contract escalation / `<el>_<fact>` publication read (merlin graph ea02c3162926).
+  // enrollment / contract escalation / `<el>_<fact>` publication read (graph ea02c3162926).
   const graph = {
     name: "result propagation",
     nodes: [
@@ -4527,4 +4536,413 @@ test("#1031 a consumer of a `merge: true` agent activates only after the merged-
     stack.push(...preds(n));
   }
   assert(r.bpmn.includes('target="mergedSha"'), "the gate binds the merge fact");
+});
+
+test("#1028 a converge/merge agent's lowered enrollment marks its self-bound pr fact skipped from the node-local status", async () => {
+  const graph = {
+    name: "skip-enroll",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "gate", kind: "wait", wait: { kind: "pr", target: "impl.pr", match: { prState: "merged" } } },
+    ],
+    edges: [{ from: "impl.pr", to: "gate" }],
+  };
+  const r = await compileOk(graph);
+  const el = elementForNode(r.bpmn, "impl");
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`));
+  const bound = task.slice(0, task.indexOf("</bpmn:serviceTask>"));
+  assert(/target="boundFacts"/.test(bound), "the enrollment carries a boundFacts input");
+  assert(bound.includes('status = "skipped"') || bound.includes("status = &quot;skipped&quot;"), "the self-bound fact keys off the node-local status");
+  assert(bound.includes("skipped: true"), "a skipped agent's self-bound fact carries skipped: true");
+});
+
+// PR #1302 review (thread r4942850393): skip provenance must propagate THROUGH a wait — an agent that
+// skips completes `wait[issue, closed-by-pr-merged]` as skipped, and that wait's emitted `pr` must then
+// carry the skip marker into a downstream wait probe AND a downstream connector's boundFacts.
+test("#1028 a skipped wait publishes its skip marker so wait/connector consumers of its facts skip too", async () => {
+  const r = await compileOk({
+    name: "skip-chain",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "issue", type: "string" }] },
+      { id: "closed", kind: "wait", wait: { kind: "issue", target: "impl.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "closed.pr", match: { prState: "merged" } } },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge", payload: { pr: "closed.pr" } } },
+    ],
+    edges: [
+      { from: "impl.issue", to: "closed" },
+      { from: "closed.pr", to: "merged" },
+      { from: "closed.pr", to: "conv" },
+    ],
+  });
+  const closed = elementForNode(r.bpmn, "closed");
+  const merged = elementForNode(r.bpmn, "merged");
+  const conv = elementForNode(r.bpmn, "conv");
+  assert(r.bpmn.includes(`target="nodeSkipped_${closed}"`), "the wait publishes its skip marker");
+  assert(r.bpmn.includes("=if (is defined(waitSkipped) and waitSkipped = true) then true else null"), "the marker keys off the TYPED waitSkipped flag");
+  assert(!r.bpmn.includes("starts with(string(detail)"), "a diagnostic detail string never drives the skip marker (PR #1302 review)");
+  // A skipped wait's emits publish null, so its diagnostic `detail` can never be read as a value downstream.
+  assert(r.bpmn.includes(`then null else if (is defined(closingPr)) then closingPr else null" target="${closed}_pr"`), "a skipped wait releases no emitted value");
+  const sub = (el: string) => {
+    const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
+    return s.slice(0, s.indexOf("</zeebe:ioMapping>"));
+  };
+  assert(sub(merged).includes(`nodeSkipped_${closed} = true`), "the downstream wait probe is marked skipped from the upstream wait");
+  assert(/target="boundFacts"/.test(sub(conv)) && sub(conv).includes(`nodeSkipped_${closed} = true`), "the connector's bound fact is marked skipped");
+});
+
+// PR #1302 review (thread r4943728772): a skipped agent must still populate a required emit its outgoing
+// guards route on — an exhaustive `approved == true`/`== false` split with no default would otherwise
+// strand the run at the exclusive gateway on `approved: null`.
+test("#1028 a skipped agent is not exempted from a required emit that drives its outgoing guards", async () => {
+  const r = await compileOk({
+    name: "skip-guard",
+    nodes: [
+      { id: "decide", kind: "agent", agent: { jobType: "senior:feature", prompt: "Decide." }, emits: [{ name: "approved", type: "boolean" }, { name: "note", type: "string" }] },
+      { id: "yes", kind: "connector", connector: { target: "nano-workforce:converge", payload: { a: "decide.approved", n: "decide.note" } } },
+      { id: "no", kind: "connector", connector: { target: "nano-workforce:converge", payload: { a: "decide.approved" } } },
+    ],
+    edges: [
+      { from: "decide.approved", to: "yes", when: "decide.approved", equals: true },
+      { from: "decide.approved", to: "no", when: "decide.approved", equals: false },
+      { from: "decide.note", to: "yes", when: "decide.approved", equals: true },
+    ],
+  });
+  const m = r.bpmn.match(/<zeebe:output source='([^']*is defined\(approved\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate is rendered");
+  const cond = (m[1] ?? "").replaceAll("&quot;", '"');
+  assert(!cond.includes('status = "skipped") or (is defined(approved)'), "the routing fact is not skip-exempt");
+  assert(cond.includes("(is defined(approved) and approved != null)"), "the routing fact must be non-null");
+  // `nano-workforce:converge` is not a converge target, so its consumer ignores a skip (thread r4947287755).
+  assert(cond.includes("(is defined(note) and note != null)") && !cond.includes('status = "skipped") or (is defined(note)'), "a fact bound only into a skip-unaware connector is not skip-exempt");
+});
+
+// PR #1302 adversarial review: a ROUTING-ONLY guard fact (node-level edges, never a required emit)
+// must also be gated non-null, or a skipped agent strands the exhaustive split the same way.
+test("#1028 a skipped agent must populate a routing-only guard fact on node-level edges", async () => {
+  const r = await compileOk({
+    name: "skip-guard-routing-only",
+    nodes: [
+      { id: "decide", kind: "agent", agent: { jobType: "senior:feature", prompt: "Decide." }, emits: [{ name: "approved", type: "boolean" }] },
+      { id: "yes", kind: "agent", agent: { jobType: "senior:feature", prompt: "Yes." } },
+      { id: "no", kind: "agent", agent: { jobType: "senior:feature", prompt: "No." } },
+    ],
+    edges: [
+      { from: "decide", to: "yes", when: "decide.approved", equals: true },
+      { from: "decide", to: "no", when: "decide.approved", equals: false },
+    ],
+  });
+  const m = r.bpmn.match(/<zeebe:output source='([^']*is defined\(approved\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate covers the routing-only guard fact");
+  const cond = (m[1] ?? "").replaceAll("&quot;", '"');
+  assert(cond.includes("(is defined(approved) and approved != null)"), "the routing-only fact must be non-null");
+  assert(cond.includes('not(is defined(status) and status = "skipped") or (is defined(approved) and approved != null)'), "a skipped agent must populate the routing-only fact; a normal completion may omit it (#731)");
+});
+
+// PR #1302 review (thread r4946856575): `waitSkipped` must stay node-local to EACH wait — seeded on the
+// enclosing wait scope, not only inside its probeLoop — so a skipped wait can never leak a stale `true`
+// via the run root into a later wait that times out and resumes without re-probing.
+test("#1028 waitSkipped is seeded null on every wait's enclosing scope (no stale skip across waits)", async () => {
+  const r = await compileOk({
+    name: "skip-then-timeout",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "issue", type: "string" }] },
+      { id: "closed", kind: "wait", wait: { kind: "issue", target: "impl.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "closed.pr", match: { prState: "merged" } }, emits: [{ name: "mergedSha", type: "string" }] },
+    ],
+    edges: [
+      { from: "impl.issue", to: "closed" },
+      { from: "closed.pr", to: "merged" },
+    ],
+  });
+  for (const id of ["closed", "merged"]) {
+    const el = elementForNode(r.bpmn, id);
+    const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
+    const io = s.slice(0, s.indexOf("</zeebe:ioMapping>"));
+    assert(io.includes('<zeebe:input source="=null" target="waitSkipped" />'), `${id} seeds waitSkipped on its own enclosing scope`);
+  }
+});
+
+// PR #1302 review (thread r4947287755): a required emit is skip-exempt only when EVERY consumer handles a
+// skip. A non-converge connector ignores the skip marker and would dispatch with the null input, so a
+// skipped agent must still populate a fact it consumes; a converge connector or a wait may take the skip.
+test("#1028 a required emit consumed by a skip-unaware connector is not skip-exempt", async () => {
+  const gateFor = (bpmn: string, fact: string): string => {
+    const m = bpmn.match(new RegExp(`<zeebe:output source='([^']*is defined\\(${fact}\\)[^']*)' target="[^"]*contractMet[^"]*"`));
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (consumers: Record<string, unknown>[]) => ({
+    name: "skip-consumers",
+    nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "pr", type: "pr" }] }, ...consumers],
+    edges: consumers.map((c) => ({ from: "a.pr", to: String(c.id) })),
+  });
+  const slack = { id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } };
+  const conv = { id: "conv", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } };
+  const wait = { id: "w", kind: "wait", wait: { kind: "pr", target: "a.pr", match: { prState: "merged" } } };
+  const slackOnly = gateFor((await compileOk(graph([slack]))).bpmn, "pr");
+  assert(!slackOnly.includes('status = "skipped") or (is defined(pr)'), "a slack consumer keeps the non-null gate");
+  const mixed = gateFor((await compileOk(graph([conv, slack]))).bpmn, "pr");
+  assert(!mixed.includes('status = "skipped") or (is defined(pr)'), "one skip-unaware consumer keeps the gate");
+  const aware = gateFor((await compileOk(graph([conv, wait]))).bpmn, "pr");
+  assert(aware.includes('status = "skipped") or (is defined(pr)'), "converge + wait consumers take the skip");
+});
+
+// PR #1302 adversarial review: the lowered converge/merge enrollment of a policy-flagged agent is an
+// edgeless skip-aware consumer of `pr`, so a skipped `converge: true` agent may still leave `pr` null —
+// unless a skip-unaware edge consumer also binds it.
+test("#1028 a policy-flagged agent's edgeless enrollment keeps pr skip-exempt", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const agent = { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do.", converge: true }, emits: [{ name: "pr", type: "pr" }] };
+  const alone = gateFor((await compileOk({ name: "flag-alone", nodes: [agent], edges: [] })).bpmn);
+  assert(alone.includes('status = "skipped") or (is defined(pr)'), "the enrollment alone takes the skip");
+  const slack = { id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } };
+  const withSlack = gateFor((await compileOk({ name: "flag-slack", nodes: [agent, slack], edges: [{ from: "a.pr", to: "notify" }] })).bpmn);
+  assert(!withSlack.includes('status = "skipped") or (is defined(pr)'), "a slack consumer still keeps the gate");
+});
+
+// PR #1302 review (thread r4948720822): a skipped wait publishes null for its own emits, so a wait is a
+// skip-aware consumer only when every fact-qualified consumer downstream of it is (transitively) too.
+test("#1028 a wait feeding a skip-unaware consumer does not grant the skip exemption", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(issue\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (sinkTarget: string) => ({
+    name: `chain-${sinkTarget}`,
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "issue", type: "url" }] },
+      { id: "w", kind: "wait", wait: { kind: "issue", target: "a.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "sink", kind: "connector", connector: { target: sinkTarget, payload: { pr: "w.pr" } } },
+    ],
+    edges: [
+      { from: "a.issue", to: "w" },
+      { from: "w.pr", to: "sink" },
+    ],
+  });
+  const slack = gateFor((await compileOk(graph("slack"))).bpmn);
+  assert(!slack.includes('status = "skipped") or (is defined(issue)'), "wait → slack keeps the non-null gate");
+  const conv = gateFor((await compileOk(graph("converge-merge"))).bpmn);
+  assert(conv.includes('status = "skipped") or (is defined(issue)'), "wait → converge takes the skip");
+});
+
+// PR #1302 review (threads r4949120311, r4949120463): a converge connector can declare emits, which a
+// skipped connector publishes as null — so it is skip-aware only when its own consumers are too; and the
+// transitive check is memoised so a reconverging graph compiles in linear, not exponential, time.
+test("#1028 an emitting converge connector feeding a skip-unaware consumer does not grant the skip exemption", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (sinkTarget: string) => ({
+    name: `cvg-chain-${sinkTarget}`,
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "c", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "sink", kind: "connector", connector: { target: sinkTarget, payload: { pr: "c.pr" } } },
+    ],
+    edges: [
+      { from: "a.pr", to: "c" },
+      { from: "c.pr", to: "sink" },
+    ],
+  });
+  const slack = gateFor((await compileOk(graph("slack"))).bpmn);
+  assert(!slack.includes('status = "skipped") or (is defined(pr)'), "converge → slack keeps the non-null gate");
+  const conv = gateFor((await compileOk(graph("converge"))).bpmn);
+  assert(conv.includes('status = "skipped") or (is defined(pr)'), "converge → converge takes the skip");
+});
+
+test("#1028 the skip-aware traversal is memoised across reconverging waits", () => {
+  // 40 diamond layers: 2^40 paths unmemoised (never finishes), ~80 node visits memoised.
+  const layers = 40;
+  const nodes: Parameters<typeof skipExemptEmits>[1][number][] = [];
+  const edges: { fromNode: string; fromFact: string; to: string }[] = [];
+  let prev = ["a"];
+  for (let i = 0; i < layers; i++) {
+    const layer = [`l${i}x`, `l${i}y`];
+    for (const id of layer) {
+      nodes.push({ id, kind: "wait", wait: { kind: "issue", target: `${prev[0]}.issue`, match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "issue", type: "url" }] });
+      for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: id });
+    }
+    prev = layer;
+  }
+  nodes.push({ id: "sink", kind: "connector", connector: { target: "converge", payload: {} } });
+  for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: "sink" });
+  // Each wait binds only `prev[0]`'s fact, so the cross edges are not binding-specific and the
+  // exemption is (correctly) withheld — the point here is that the traversal terminates quickly.
+  const started = Date.now();
+  const exempt = skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, edges);
+  assert(!exempt.has("issue"), "a non-binding cross edge withholds the exemption");
+  assert(Date.now() - started < 1000, "the memoised traversal stays linear");
+});
+
+// PR #1302 review r4949884875: a skipped wait/converge connector publishes null for its emits, so a
+// guarded split on them with no default would strand at the gateway — no skip exemption upstream.
+test("#1028 a wait or converge connector with guards but no default does not grant the skip exemption", () => {
+  for (const mid of [
+    { id: "m", kind: "wait", wait: { kind: "issue", target: "a.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "approved", type: "boolean" }] },
+    { id: "m", kind: "connector", connector: { target: "converge", payload: { pr: "a.issue" } }, emits: [{ name: "approved", type: "boolean" }] },
+  ] as Parameters<typeof skipExemptEmits>[1][number][]) {
+    const nodes: Parameters<typeof skipExemptEmits>[1][number][] = [
+      mid,
+      { id: "t", kind: "connector", connector: { target: "converge", payload: {} } },
+      { id: "f", kind: "connector", connector: { target: "converge", payload: {} } },
+    ];
+    const guarded = [
+      { fromNode: "a", fromFact: "issue", to: "m" },
+      { fromNode: "m", to: "t", when: "m.approved == true" },
+      { fromNode: "m", to: "f", when: "m.approved == false" },
+    ];
+    assert(!skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, guarded).has("issue"), `${mid.kind}: guarded split without default keeps the gate`);
+    const withDefault = [guarded[0], guarded[1], { fromNode: "m", to: "f", default: true }];
+    assert(skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, withDefault).has("issue"), `${mid.kind}: a default branch keeps the skip exemption`);
+  }
+});
+
+// PR #1302 review (human answer on escalation 3518): evaluate the compiled `pr` clause of the producer
+// gate for the three outcomes — skipped+null accepted, done+null rejected, done+PR accepted.
+test("#1028 the producer gate accepts a skipped null pr and requires pr for every other outcome", async () => {
+  const agent = { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do.", converge: true }, emits: [{ name: "pr", type: "pr" }] };
+  const bpmn = (await compileOk({ name: "skip-eval", nodes: [agent], edges: [] })).bpmn;
+  const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate is rendered");
+  const gate = (m?.[1] ?? "").replaceAll("&quot;", '"');
+  const clause = '((is defined(status) and status = "skipped") or (is defined(pr) and pr != null))';
+  assert(gate.includes(clause), `the pr clause is the skip-or-present form, got: ${gate}`);
+  // Tiny, exact evaluator for this clause's grammar (is defined / = / != null / and / or).
+  const evalClause = (vars: Record<string, unknown>): boolean => {
+    const def = (k: string): boolean => k in vars && vars[k] !== undefined;
+    return (def("status") && vars.status === "skipped") || (def("pr") && vars.pr !== null);
+  };
+  assertEquals(evalClause({ status: "skipped", pr: null }), true, "skipped with a null pr is accepted");
+  assertEquals(evalClause({ status: "skipped" }), true, "skipped with no pr is accepted");
+  assertEquals(evalClause({ status: "done", pr: null }), false, "done with a null pr is rejected");
+  assertEquals(evalClause({ status: "opened" }), false, "opened with no pr is rejected");
+  assertEquals(evalClause({ status: "done", pr: "o/r#1" }), true, "done with a PR is accepted");
+});
+
+// PR #1302 review r4951061834: the exemption is binding-specific — a consumer that does not take its
+// skip-aware target from the skipped fact runs despite the null, so the fact keeps its non-null gate.
+test("#1028 the skip exemption requires the consumer to bind the fact as its target", () => {
+  const a = { id: "a", kind: "agent", agent: {} } as const;
+  const edge = [{ fromNode: "a", fromFact: "pr", to: "w" }];
+  const wait = (target: string): Parameters<typeof skipExemptEmits>[1][number][] => [{ id: "w", kind: "wait", wait: { kind: "pr", target, match: { prState: "merged" } } } as Parameters<typeof skipExemptEmits>[1][number]];
+  assert(!skipExemptEmits(a, wait("o/r#123"), edge).has("pr"), "a wait on a literal keeps the gate");
+  assert(skipExemptEmits(a, wait("a.pr"), edge).has("pr"), "a wait bound to a.pr is exempt");
+  const conn = (payload: Record<string, unknown>): Parameters<typeof skipExemptEmits>[1][number][] => [{ id: "w", kind: "connector", connector: { target: "converge", payload } } as Parameters<typeof skipExemptEmits>[1][number]];
+  assert(!skipExemptEmits(a, conn({ pr: "o/r#1" }), edge).has("pr"), "a converge connector on a literal keeps the gate");
+  assert(!skipExemptEmits(a, conn({ pr: "b.pr" }), edge).has("pr"), "a converge connector bound to another input keeps the gate");
+  assert(skipExemptEmits(a, conn({ pr: "a.pr" }), edge).has("pr"), "a converge connector bound to a.pr is exempt");
+  assert(skipExemptEmits(a, conn({}), edge).has("pr"), "an omitted payload.pr auto-binds the sole pr fact");
+  const twoIn = [...edge, { fromNode: "b", fromFact: "pr", to: "w" }];
+  assert(!skipExemptEmits(a, conn({}), twoIn).has("pr"), "an ambiguous auto-bind keeps the gate");
+  // Transitive: a wait bound to a.pr feeding a wait that polls a literal keeps the gate.
+  const chain = [
+    { id: "w", kind: "wait", wait: { kind: "pr", target: "a.pr", match: { prState: "merged" } }, emits: [{ name: "pr", type: "pr" }] },
+    { id: "x", kind: "wait", wait: { kind: "pr", target: "o/r#9", match: { prState: "merged" } } },
+  ] as Parameters<typeof skipExemptEmits>[1][number][];
+  assert(!skipExemptEmits(a, chain, [...edge, { fromNode: "w", fromFact: "pr", to: "x" }]).has("pr"), "transitive literal keeps the gate");
+});
+
+// PR #1302 review r4958029495: a skipped MULTI-emit wait publishes null for every emit, so its ready
+// exits must let the typed `waitSkipped` flag bypass the value-presence checks (a normal completion still
+// needs every fact bound) — otherwise it polls until escalation.
+test("#1028 a skipped multi-emit wait can take its ready exits without its emitted facts", async () => {
+  const r = await compileOk({
+    name: "skip-multi-emit-wait",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "impl.pr", match: { prState: "merged" } }, emits: [{ name: "mergedSha", type: "string" }, { name: "note", type: "string" }] },
+    ],
+    edges: [{ from: "impl.pr", to: "merged" }],
+  });
+  const el = elementForNode(r.bpmn, "merged");
+  for (const flow of [`${el}_li2`, `${el}_i7`]) {
+    const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${flow}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
+    assert(m, `${flow} is rendered`);
+    const cond = m[1] ?? "";
+    assert(cond.startsWith("=ready = true and ((is defined(waitSkipped) and waitSkipped = true) or ("), `${flow} lets a skip bypass the fact checks: ${cond}`);
+    assert(cond.includes("mergedSha != null"), `${flow} still requires the facts on a normal completion`);
+  }
+});
+
+// PR #1302 review r4958029524: a skipped connector's no-op returns non-null diagnostics
+// (`connectorOutcome`/`connectorDetail`); a connector emitting either must publish null on skip, so a
+// downstream wait bound to it skips instead of probing a diagnostic string.
+test("#1028 a skipped connector publishes null for its emits (no diagnostic leaks downstream)", async () => {
+  const r = await compileOk({
+    name: "skip-connector-emits",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge-merge", payload: { pr: "impl.pr" } }, emits: [{ name: "connectorOutcome", type: "string" }, { name: "connectorDetail", type: "string" }, { name: "approved", type: "boolean" }] },
+    ],
+    edges: [{ from: "impl.pr", to: "conv" }],
+  });
+  const el = elementForNode(r.bpmn, "conv");
+  for (const f of ["connectorOutcome", "connectorDetail"]) {
+    assert(
+      r.bpmn.includes(`source='=if (is defined(connectorOutcome) and connectorOutcome = "skipped") then null else if (is defined(${f})) then ${f} else null' target="${el}_${f}"`),
+      `the skipped connector's ${f} emit publishes null`,
+    );
+  }
+});
+
+test("issue #1201: only an agent cell that hands a PR onward lowers the post-push PR reconcile", async () => {
+  const withPr = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(withPr.bpmn, "open");
+  assert(withPr.bpmn.includes(`<bpmn:serviceTask id="${el}_prr"`) && withPr.bpmn.includes('type="pr.reconcile-delivery-pr"'), "the pr-producing cell lowers the reconcile");
+  assert(withPr.bpmn.includes(`__prReconcile.branch:open`), "the reconcile carries the runner-resolved branch placeholder");
+  const prr = withPr.bpmn.match(new RegExp(`<bpmn:serviceTask id="${el}_prr"[\\s\\S]*?</bpmn:serviceTask>`));
+  assert(prr && !prr[0].includes("zeebe:output"), "the reconcile maps NO outputs: an unchanged result write would leak out of the node scope");
+  const g0 = withPr.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_g0"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(g0 && g0[1].includes(`${el}_contractMet = true or (`), "the producer gate re-evaluates the contract over the reconciled result");
+  const plain = await compileOk({ name: "plain", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature" } }], edges: [] });
+  assert(!plain.bpmn.includes("pr.reconcile-delivery-pr"), "a cell with no PR hand-off lowers no reconcile");
+  const plainG0 = plain.bpmn.match(/<bpmn:sequenceFlow id="[^"]*_g0"[^>]*>(.*?)<\/bpmn:sequenceFlow>/s);
+  assert(!plainG0 || !plainG0[1].includes(" or ("), "a cell without a reconcile keeps the bare contract-met gate");
+});
+
+test("#1201 a converge/merge agent with NO declared emits still requires a non-null pr in its contract (enrollment's implicit requirement)", async () => {
+  const graph = {
+    name: "implicit pr contract",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true, repository: "o/r", baseBranch: "main" } },
+      { id: "plain", kind: "agent", agent: { jobType: "senior:chore", prompt: "Do it." } },
+    ],
+    edges: [],
+  };
+  const r = await compileOk(graph);
+  const impl = contractMetExpr(r.bpmn, elementForNode(r.bpmn, "impl"));
+  assert(impl.includes("(is defined(pr) and pr != null)"), "an enrolling agent's contract requires a non-null pr, so `opened` + null pr enters the reconcile");
+  assert(impl.includes('status = "skipped") or (is defined(pr) and pr != null)'), "a skipped enrolling agent stays exempt (enrollment binds a skipped fact)");
+  assert(!contractMetExpr(r.bpmn, elementForNode(r.bpmn, "plain")).includes("is defined(pr)"), "a non-enrolling agent gains no implicit pr requirement");
+});
+
+// Issue #1335: a policy-carrying agent's lowered enrollment runs the connector worker inside the agent
+// body, so a skipped enrollment's diagnostics (`connectorOutcome`/`connectorDetail`) must not publish
+// through the agent's emits into a downstream wait either.
+test("#1335 a skipped enrollment's connector diagnostics never publish through a policy agent's emits", async () => {
+  const r = await compileOk({
+    name: "skip-enrollment-emits",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, repository: "o/r", baseBranch: "main" }, emits: [{ name: "pr", type: "pr" }, { name: "connectorDetail", type: "string" }, { name: "approved", type: "boolean" }] },
+    ],
+    edges: [],
+  });
+  const el = elementForNode(r.bpmn, "impl");
+  assert(
+    r.bpmn.includes(`source='=if (is defined(connectorOutcome) and connectorOutcome = "skipped") then null else if (is defined(connectorDetail)) then connectorDetail else null' target="${el}_connectorDetail"`),
+    "the skipped enrollment's connectorDetail publishes null",
+  );
+  // PR #1443 review: only connector-owned metadata is masked — the agent's own routing/data facts
+  // (a populated `approved`, `pr`) survive a skipped enrollment so a no-default split still routes.
+  assert(r.bpmn.includes(`source="=if (is defined(approved)) then approved else null" target="${el}_approved"`), "a routing fact survives the enrollment skip");
+  assert(r.bpmn.includes(`source="=if (is defined(pr)) then pr else null" target="${el}_pr"`), "a data fact survives the enrollment skip");
+  const plain = await compileOk({ name: "plain-agent-emits", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" }, emits: [{ name: "note", type: "string" }] }], edges: [] });
+  assert(!plain.bpmn.includes('connectorOutcome = "skipped"'), "a non-enrolling agent's emits are unmasked");
 });

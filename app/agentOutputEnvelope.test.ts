@@ -1,7 +1,7 @@
 // Regression guard for issue #887 — an external-agent job's completion variables must not clobber
 // engine-owned process state.
 //
-// The defect (merlin PI 351101, incident 363350 at `gw-guard`): a `senior:pr-review` job returned
+// The defect (engine host PI 351101, incident 363350 at `gw-guard`): a `senior:pr-review` job returned
 // `round: "4"` (a STRING) alongside its result. The engine merges EVERY variable an external agent
 // returns into process scope UNFILTERED (the `io.nanobpm.dataEnvelope.out` shape is typing-only — no
 // runtime filtering/coercion), so the agent's string overwrote the engine-owned integer counter

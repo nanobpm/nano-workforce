@@ -374,7 +374,7 @@ export function repoEnvelopeVars(
  * as `branch.create` so the harness cuts the isolation branch ITSELF — mirroring the single-feature path
  * (`repoEnvelopeVars`/`feature.ts`) — instead of delegating branch-cutting to agent prompt discipline. A
  * forgetful agent that never branched used to commit on the checked-out BASE branch; its `git push
- * origin <base>` was then rejected non-fast-forward and the whole run's work was stranded (merlin job
+ * origin <base>` was then rejected non-fast-forward and the whole run's work was stranded (job
  * 20974; harness counterpart jwulf/c8ctl-plugin-nano#231). Emitting `branch.create` makes it impossible
  * for a cell to leave its agent committing on the base. Emitted independently of `ref`: when the base is
  * unknown the harness cuts the branch off the cloned default tip; when known, off `ref`. Omitted for a

@@ -11,6 +11,7 @@
 
 import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
+import { githubFetch } from "./githubTransient.ts";
 
 export const INTERMITTENT_TEST_LABEL = "intermittent-test";
 /** How long a successful per-repo read stays fresh before a refresh re-reads it. */
@@ -124,7 +125,7 @@ const MAX_PAGES = 20;
 export async function fetchOpenIntermittentIssues(repo: string): Promise<RawIssue[]> {
   const path = `repos/${repo}/issues?state=open&labels=${INTERMITTENT_TEST_LABEL}&per_page=100`;
   if (await useGh()) {
-    const out = await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], {
+    const out = await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "intermittent-tests.fetch-open-intermittent-issues",
       timeoutMs: 60_000,
     });
     return parseIssuesPayload(JSON.parse(out));
@@ -136,7 +137,8 @@ export async function fetchOpenIntermittentIssues(repo: string): Promise<RawIssu
   const signal = AbortSignal.timeout(60_000);
   for (let page = 1; ; page++) {
     if (page > MAX_PAGES) throw new Error(`incomplete lookup: more than ${MAX_PAGES} pages of issues`);
-    const r = await fetch(`https://api.github.com/${path}&page=${page}`, {
+    const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
+      site: "intermittent-tests.fetch-open-intermittent-issues",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
       signal,
     });

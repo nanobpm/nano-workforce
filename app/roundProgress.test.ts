@@ -187,7 +187,12 @@ function fakeApp(
     // empty list (read-as-absence → availability probe → null → no-advance) by default so a test
     // exercises the AVAILABILITY-AWARE default reader unless it injects its own readAgentWork or a
     // non-empty instance list.
-    engine: { searchAgentInstances },
+    // Engine liveness double (#846 review): the owning instance is ACTIVE unless a test overrides it.
+    engine: {
+      searchAgentInstances,
+      searchProcessInstances: async (q: { processInstanceKeys: string[] }): Promise<unknown[]> =>
+        q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state: "ACTIVE" })),
+    },
     log: { info() {}, warn() {}, error() {}, debug() {} },
     data: {
       table(_name: string, _key: string) {
@@ -210,6 +215,8 @@ function fakeApp(
 
 // biome-ignore lint/suspicious/noExplicitAny: test-only PR-state double (#988).
 let readPrStateForTest: ((repo: string, n: number) => Promise<any>) | undefined;
+
+let promoteDraftForTest: ((repo: string, n: number, stillOwns: () => Promise<boolean>) => Promise<"promoted" | "not-applicable" | "failed">) | undefined;
 
 async function makeUnderTest(
   readHead: (repo: string, n: number) => Promise<string | null>,
@@ -252,6 +259,7 @@ async function makeUnderTest(
     // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
     readRounds: rounds as any,
     readPrState: readPrStateForTest ?? (async () => null),
+    promoteDraft: promoteDraftForTest ?? (async () => "not-applicable"),
   });
 }
 
@@ -1558,4 +1566,104 @@ test("convergence-loop BPMN: persist-round promotes the review-stale status to p
   const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
   const persist = /<bpmn:serviceTask id="persist-round"[\s\S]*?<\/bpmn:serviceTask>/.exec(xml)?.[0] ?? "";
   assertStringIncludes(persist, '<zeebe:output source="=status" target="status" />');
+});
+
+test("progress-check: parking on waiting_review promotes the first-push draft AFTER the park write (#846)", async () => {
+  const calls: { repo: string; n: number; updatesBefore: number }[] = [];
+  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  promoteDraftForTest = async (repo, n) => {
+    calls.push({ repo, n, updatesBefore: updates.length });
+    return "promoted";
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    assertEquals(updates[0]!.patch.status, "waiting_review");
+    assertEquals(calls, [{ repo: "o/r", n: 1, updatesBefore: 1 }], "promoted once, after the park was written");
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: a failing draft promotion never blocks the park (#846)", async () => {
+  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  promoteDraftForTest = async () => {
+    throw new Error("boom");
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    assertEquals(out.progressed, true);
+    assertEquals(updates[0]!.patch.status, "waiting_review");
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: a round that escalates (no park) never promotes the draft (#846)", async () => {
+  let called = 0;
+  promoteDraftForTest = async () => {
+    called++;
+    return "promoted";
+  };
+  try {
+    const handler = await makeUnderTest(async () => "sha-1", async () => null);
+    const { app } = fakeApp({ last_round_head: "sha-1" });
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, roundEntryHead: "sha-1" } } as any, app as any);
+    assertEquals(out.progressed, false);
+    assertEquals(called, 0);
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: the promoter's stillOwns re-checks run ownership (#846 review)", async () => {
+  const owns: boolean[] = [];
+  const { app } = fakeApp({ last_round_head: "sha-1", process_key: "pik" });
+  promoteDraftForTest = async (_repo, _n, stillOwns) => {
+    owns.push(await stillOwns());
+    return "not-applicable";
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    await handler({ processInstanceKey: "other", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    assertEquals(owns, [true]);
+  } finally {
+    promoteDraftForTest = undefined;
+  }
+});
+
+test("progress-check: a cancelled run (unchanged process key, instance TERMINATED) never promotes the draft (#846 review)", async () => {
+  const owns: boolean[] = [];
+  promoteDraftForTest = async (_repo, _n, stillOwns) => {
+    owns.push(await stillOwns());
+    return "not-applicable";
+  };
+  try {
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => ({ work: true, consumedKey: "9" }),
+    );
+    for (const state of ["TERMINATED", "THROW"]) {
+      const { app } = fakeApp({ last_round_head: "sha-1", process_key: "pik" });
+      app.engine.searchProcessInstances = async (q: { processInstanceKeys: string[] }) => {
+        if (state === "THROW") throw new Error("engine unreachable");
+        return q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state }));
+      };
+      await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } } as any, app as any);
+    }
+    assertEquals(owns, [false, false]);
+  } finally {
+    promoteDraftForTest = undefined;
+  }
 });

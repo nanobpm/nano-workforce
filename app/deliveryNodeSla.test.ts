@@ -30,13 +30,13 @@ test("unobserved delivery node job → not expired (activation not provable, not
 test("activated shortly before the ENTRY deadline → full work budget from activation, then escalate with the facts", async () => {
   const { data } = memDataFor(MIG);
   await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: null, jobKey: "J1", now: "2026-11-22T00:00:00Z" });
-  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: "merlin-1", jobKey: "J1", now: "2026-11-22T00:59:00Z" });
+  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: "worker-a-1", jobKey: "J1", now: "2026-11-22T00:59:00Z" });
   // The entry-anchored boundary fires at 01:00 — one minute into the work: must NOT expire.
   const early = await deliveryNodeSlaCheck(data, { processInstanceKey: "PI", activationJobType: key, jobType: "senior:feature", currentJobKey: "J1", sla: "PT1H", now: "2026-11-22T01:00:00Z" });
   assertEquals(early.expired, false);
   const late = await deliveryNodeSlaCheck(data, { processInstanceKey: "PI", activationJobType: key, jobType: "senior:feature", currentJobKey: "J1", sla: "PT1H", now: "2026-11-22T02:00:00Z" });
   assertEquals(late.expired, true);
-  assertStringIncludes(late.reason, "merlin-1");
+  assertStringIncludes(late.reason, "worker-a-1");
   assertStringIncludes(late.reason, "2026-11-22T00:59:00Z");
   assertEquals(late.reason.includes("may already exist"), false);
 });

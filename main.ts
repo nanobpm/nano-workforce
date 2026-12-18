@@ -25,11 +25,12 @@ import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
-import { checkGhTransportAtStartup, sampleGhQuota } from "./app/github.ts";
+import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
 import { beginGithubQuotaPass, endGithubQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, scheduleNextGithubPass } from "./app/githubTransient.ts";
+import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce } from "./app/service.ts";
+import { MAX_ROUNDS, pollOnce, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
 
 // Issue #959: register the app-owned, merge-aware `pull_requests__tracking` read model BEFORE the
@@ -219,10 +220,16 @@ async function pollLoop(): Promise<void> {
     beginGithubQuotaPass();
   }
   try {
-    if (app.data) await pollOnce(app.data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github });
+    if (app.data) {
+      const data = app.data;
+      await withGithubStage("poller", () => pollOnce(data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github }));
+    }
   } catch (err) {
     console.error("poll error:", err);
   }
+  // GitHub quota observability (issue #1345): sample the free `GET /rate_limit` every tick, persist the
+  // buffered per-call records, roll up complete hours.
+  if (app.data) sampleGithubUsage(app.data, await withGithubStage("poller", () => fetchRateLimit(GITHUB_TOKEN)), Date.now());
   if (github) {
     // gh mode hides response headers, so sample the quota explicitly there.
     await sampleGhQuota();

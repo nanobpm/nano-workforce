@@ -207,7 +207,11 @@
             { "field": "base_branch", "label": "Base branch" },
             { "field": "outcome", "label": "Outcome" },
             { "field": "delivery_label", "label": "Delivery" },
-            { "field": "agent_sla", "label": "Agent SLA" }
+            { "field": "agent_sla", "label": "Agent SLA" },
+            { "field": "status", "label": "Status" },
+            { "field": "cancelled_by", "label": "Cancelled by" },
+            { "field": "cancelled_at", "label": "Cancelled at" },
+            { "field": "cancel_reason", "label": "Cancel reason" }
           ]
         }
       }

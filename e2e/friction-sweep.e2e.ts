@@ -79,6 +79,7 @@ describe("friction sweep (engine-level)", () => {
       process.env[k] = v;
     }
     // Stub GitHub REST: an existing open finding (fingerprint `existing-root-cause`), create → #42.
+    const postedComments: string[] = [];
     globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (!url.startsWith("https://api.github.com/")) return realFetch(input, init);
@@ -94,8 +95,13 @@ describe("friction sweep (engine-level)", () => {
         if (failCreates) return new Response("boom", { status: 500 });
         return Response.json({ number: 42, html_url: "https://github.com/acme/friction/issues/42", title: body?.title, body: body?.body });
       }
+      if (method === "GET" && url.includes("/repos/acme/friction/issues/7/comments?")) {
+        // Replay reconciliation (#1077) lists comments; retain posted bodies so a replay sees them.
+        return Response.json(postedComments.map((b, i) => ({ id: i + 1, body: b, html_url: `https://github.com/acme/friction/issues/7#issuecomment-${i + 1}` })));
+      }
       if (method === "POST" && url.endsWith("/repos/acme/friction/issues/7/comments")) {
         if (failCreates) return new Response("boom", { status: 500 });
+        postedComments.push(String(body?.body ?? ""));
         return Response.json({ html_url: "https://github.com/acme/friction/issues/7#issuecomment-1" });
       }
       return new Response("not found", { status: 404 });

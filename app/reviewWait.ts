@@ -217,3 +217,19 @@ export function reviewWaitReason(
   }
   return "waiting_review";
 }
+
+/** Issue #791: how many times the review-wait timeout may re-arm (instead of escalating) while a
+ * Copilot review is demonstrably in flight. Bounded so a review that never submits still escalates. */
+export const REVIEW_WAIT_MAX_EXTENSIONS = 2;
+
+/** Pure routing for the review-wait timeout reconcile (#791): re-arm the wait only when a review is
+ * in flight and the extension budget remains. Returns the next extension count and whether to re-arm. */
+export function reviewTimeoutExtension(
+  reviewPending: boolean,
+  extensions: number | null | undefined,
+  max: number = REVIEW_WAIT_MAX_EXTENSIONS,
+): { reviewExtend: boolean; reviewWaitExtensions: number } {
+  const used = typeof extensions === "number" && extensions > 0 ? extensions : 0;
+  const reviewExtend = reviewPending && used < max;
+  return { reviewExtend, reviewWaitExtensions: reviewExtend ? used + 1 : used };
+}

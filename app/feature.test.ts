@@ -204,6 +204,17 @@ test("startFeature: a re-seed refreshes the persisted custom-instructions text (
   assertEquals(stores.feature_runs.rows[0].custom_instructions, "second steering", "the fresh run's steering wins on a re-seed");
 });
 
+test("startFeature: a re-seed clears the prior run's projected agent lease (issue #1071 review)", async () => {
+  const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
+  const data = memData(stores);
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }) } as any;
+  await startFeature(data, engine, PARSED, "main", false, false);
+  Object.assign(stores.feature_runs.rows[0], { process_key: null, status: "failed", active_worker: "old-agent", lease_until: "2024-01-01T00:00:00Z" });
+  await startFeature(data, engine, PARSED, "main", false, false);
+  assertEquals(stores.feature_runs.rows[0].active_worker, null);
+  assertEquals(stores.feature_runs.rows[0].lease_until, null);
+});
+
 test("startFeature: seeds the single task slice + base-branch brief onto the instance", async () => {
   let captured: any = null;
   const engine = {
@@ -359,7 +370,7 @@ test("startFeature: a settled run is restarted in place (status reset, pr/outcom
       rows: [
         {
           feature_key: "owner/repo#42",
-          status: "opened",
+          status: "opened", engine_completed_at: "2026-01-01T00:00:00.000Z",
           process_key: "PI-OLD",
           pr_key: "owner/repo#100",
           outcome: "prior run",
@@ -396,7 +407,7 @@ test("startFeature: the re-seed window nulls process_key so a concurrent COMPLET
         feature_key: "owner/repo#42",
         repo: "owner/repo",
         issue_number: 42,
-        status: "opened", // a prior settled incarnation
+        status: "opened", engine_completed_at: "2026-01-01T00:00:00.000Z", // a prior settled incarnation
         process_key: "PI-OLD",
         pr_key: "owner/repo#100",
         delivery_label: "PR raised",
@@ -600,7 +611,7 @@ test("startFeature: coalesces title to the key when the fetch yields nothing (in
 test("startFeature: repopulates a non-blank title on the in-place restart (update path)", async () => {
   const stores = {
     feature_runs: {
-      rows: [{ feature_key: "owner/repo#42", status: "opened", title: null, process_key: "PI-OLD" }],
+      rows: [{ feature_key: "owner/repo#42", status: "opened", engine_completed_at: "2026-01-01T00:00:00.000Z", title: null, process_key: "PI-OLD" }],
       key: "feature_key",
     },
   };
@@ -725,6 +736,7 @@ test("startFeature: `effective` echoes exactly the seeded variables (issue #1059
     customInstructions: { present: true, length: vars.customInstructions.length },
     baseBranch: vars.baseBranch,
     agentSla: { timeout: vars.agentSlaTimeout, source: vars.agentSlaSource },
+    implementAgentSla: { timeout: vars.implementAgentSlaTimeout, source: vars.implementAgentSlaSource },
   });
   assertEquals(result.effective?.customInstructions.length, 5);
 });
@@ -784,6 +796,16 @@ test("startFeature: no explicit value and no size label ⇒ the global default (
   assertEquals(vars.agentSlaSource, "default");
 });
 
+test("startFeature: the implement budget is echoed and persisted beside the global one (#1336)", async () => {
+  const { vars, stores, result } = await startWithLabels(["bug"], null);
+  const implement = { timeout: vars.implementAgentSlaTimeout, source: vars.implementAgentSlaSource };
+  assertEquals(result.effective?.agentSla, { timeout: AGENT_SLA_TIMEOUT, source: "default" });
+  assertEquals(result.effective?.implementAgentSla, implement);
+  assertEquals(stores.run_agent_sla.rows[0].timeout, AGENT_SLA_TIMEOUT);
+  assertEquals(stores.run_agent_sla.rows[0].implement_timeout, implement.timeout);
+  assertEquals(stores.run_agent_sla.rows[0].implement_source, implement.source);
+});
+
 test("startFeature: an over-cap agentSlaTimeout is rejected before anything is written (#1160)", async () => {
   await assertRejects(() => startWithLabels([], "PT9H"), Error, "PT8H");
 });
@@ -810,4 +832,61 @@ test("startFeature: a redispatch proceeds once the handed-off PR run has settled
   const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-NEW" }) } as any;
   const result = await startFeature(memData(stores as any), engine, PARSED, "main", true, false);
   assertEquals(result.outcome, "started");
+});
+
+// Issue #810 §A: the intake path writes `running`/`process_key=null` BEFORE awaiting `createInstance`,
+// and the already-active guard is null-blind by design (a keyless row is resubmittable). An interleaved
+// concurrent `startFeature` for the SAME key therefore saw `process_key=null`, bypassed the guard and
+// launched a DUPLICATE instance that orphaned the first. The launch is now serialized per feature key:
+// the second caller re-reads AFTER the first's key is installed and short-circuits `already-active`.
+test("startFeature: interleaved concurrent starts for one key launch exactly ONE instance (issue #810 §A)", async () => {
+  for (const seedPrior of [false, true]) {
+    const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
+    if (seedPrior) {
+      // Restart-in-place branch: a settled prior run is re-seeded.
+      stores.feature_runs.rows.push({ feature_key: PARSED.planKey, status: "merged", process_key: "PI-OLD", base_branch: "main" });
+    }
+    let created = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const engine = {
+      createInstance: async () => {
+        created += 1;
+        const n = created;
+        // Hold the FIRST launch inside the createInstance await — the TOCTOU window.
+        if (n === 1) await gate;
+        return { processInstanceKey: `PI-${n}` };
+      },
+    } as any;
+    const first = startFeature(memData(stores), engine, PARSED, "main", false, false);
+    // Let the first call reach the createInstance await (row written with process_key=null).
+    for (let i = 0; i < 50 && created === 0; i++) await new Promise((r) => setTimeout(r, 1));
+    const second = startFeature(memData(stores), engine, PARSED, "main", false, false);
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assertEquals(created, 1, `seedPrior=${seedPrior}: exactly one instance launched`);
+    assertEquals(a.outcome, "started");
+    assertEquals(b.outcome, "already-active");
+    assertEquals(b.processKey, "PI-1");
+    assertEquals(stores.feature_runs.rows.length, 1);
+    assertEquals(stores.feature_runs.rows[0].process_key, "PI-1");
+  }
+});
+
+test("startFeature: an `opened` run WITHOUT the engine-completion marker is already-active, never relaunched (PR #1329 review)", async () => {
+  for (const marker of [null, "2026-01-01T00:00:00.000Z"]) {
+    const stores = { feature_runs: { rows: [{ feature_key: PARSED.planKey, status: "opened", process_key: "PI-LIVE", base_branch: "main", engine_completed_at: marker }] as any[], key: "feature_key" } };
+    let created = 0;
+    const engine = { createInstance: async () => { created += 1; return { processInstanceKey: "PI-NEW" }; } } as any;
+    const r = await startFeature(memData(stores), engine, PARSED, "main", false, false);
+    if (marker === null) {
+      assertEquals(r.outcome, "already-active");
+      assertEquals(r.processKey, "PI-LIVE");
+      assertEquals(created, 0);
+    } else {
+      assertEquals(r.outcome, "started");
+      assertEquals(created, 1);
+    }
+  }
 });

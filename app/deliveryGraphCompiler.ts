@@ -48,6 +48,7 @@ import {
   ESCALATION_DECISION_VAR,
   ESCALATION_LOCAL_VARS,
   ESCALATION_NOTE_VAR,
+  exclusiveSplitNodes,
   HUMAN_RESULT_LOCAL_VARS,
   hasXmlInvalidChars,
   redactConnectorValue,
@@ -55,7 +56,7 @@ import {
   stripXmlInvalidChars,
   validateDeliveryGraph,
 } from "./deliveryGraph.ts";
-import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
+import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
@@ -158,6 +159,125 @@ export function requiredEmitsByNodeId(
   return out;
 }
 
+/**
+ * Issue #1028 (PR #1302 review): the required emits of `producer` that a `skipped` agent may leave null.
+ * A fact is exempt only when EVERY consumer that binds it (transitively through waits) can complete as a skip no-op: a
+ * `connector` with a converge target (`skippedConvergeSources`) or a `wait` (late-bound probe target,
+ * `skippedTargetDetail`); a policy-flagged agent's lowered enrollment is itself a skip-aware converge
+ * connector. Any other consumer (a non-converge connector, a human, an agent) ignores the skip marker,
+ * so it keeps the non-null producer gate. Fails closed: an unknown consumer kind is never skip-aware.
+ */
+export function skipExemptEmits(
+  producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
+): Set<string> {
+  const exempt = new Set<string>();
+  if (producer.kind !== "agent") return exempt;
+  const blocked = new Set<string>();
+  // Memoised per call (PR #1302 review r4949120463): a shared downstream node is evaluated once, so a
+  // reconverging graph stays linear. The producer is pre-marked `false` so a path back to it fails closed.
+  const memo = new Map<string, boolean>([[producer.id, false]]);
+  // The lowered converge/merge enrollment has no edge but is a skip-aware converge consumer of `pr`.
+  if (producer.agent !== undefined && agentEnrollmentTarget(producer.agent) !== null) exempt.add("pr");
+  for (const e of edges) {
+    if (e.fromNode !== producer.id || e.fromFact === undefined) continue;
+    if (skipAwareEdge(e, nodes, edges, memo)) exempt.add(e.fromFact);
+    else blocked.add(e.fromFact);
+  }
+  for (const f of blocked) exempt.delete(f);
+  return exempt;
+}
+
+/** The routing facts `nodeId`'s outgoing guards split on — empty when any outgoing edge is a `default`
+ * (a null routing fact then simply takes the else branch). ONE derivation shared by the compiled gate
+ * (`NodeWiring.guardFacts`) and {@link skipNullableEmits}. */
+export function producerGuardFacts(
+  nodeId: string,
+  edges: readonly { fromNode: string; when?: string | undefined; default?: boolean | undefined }[],
+  nodeFacts: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  if (edges.some((e) => e.fromNode === nodeId && e.default === true)) return new Set();
+  return new Set(
+    edges
+      .filter((e) => e.fromNode === nodeId && e.when !== undefined)
+      .map((e) => resolveDeliveryFrom(e.when ?? "", nodeFacts).fact)
+      .filter((f): f is string => f !== undefined),
+  );
+}
+
+/** Issue #1028 (PR #1302 review): the required emits a `skipped` agent may leave null — the canonical
+ * source for BOTH the compiled producer gate and the agent-facing producer contract (prompt), so the two
+ * can never disagree. {@link skipExemptEmits} minus the node's own routing facts (a null guard fact
+ * strands the run at the split, so the gate requires it even on a skip). Every NON-skipped outcome
+ * still needs every required emit non-null. */
+export function skipNullableEmits(
+  producer: { id: string; kind: string; agent?: { converge?: boolean; merge?: boolean } },
+  nodes: readonly DeliveryNode[],
+  edges: readonly { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined }[],
+  nodeFacts: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> {
+  const exempt = skipExemptEmits(producer, nodes, edges);
+  for (const f of producerGuardFacts(producer.id, edges, nodeFacts)) exempt.delete(f);
+  return exempt;
+}
+
+type SkipEdge = { fromNode: string; fromFact?: string | undefined; to: string; when?: string | undefined; default?: boolean | undefined };
+
+/** Whether the fact-qualified edge `e` hands a skipped producer's null fact to a consumer that turns it
+ * into a skip no-op. Binding-specific (PR #1302 review r4951061834): the consumer must take its
+ * skip-aware TARGET from exactly this fact — a `wait` whose `wait.target` is `<from>.<fact>`, or a
+ * converge connector whose `payload.pr` names it (or, omitted, auto-binds it as the sole source,
+ * mirroring `skippedConvergeSources`). A consumer polling a literal or binding a different input runs
+ * despite the null fact, so the edge keeps the non-null gate. Then the consumer's own downstream must
+ * be skip-aware too ({@link skipAwareConsumer}). */
+function skipAwareEdge(e: SkipEdge, nodes: readonly DeliveryNode[], edges: readonly SkipEdge[], memo: Map<string, boolean>): boolean {
+  if (e.fromFact === undefined) return false;
+  const ref = `${e.fromNode}.${e.fromFact}`;
+  const consumer = nodes.find((n) => n.id === e.to);
+  let binds = false;
+  if (consumer?.kind === "wait") {
+    const target: unknown = consumer.wait.target;
+    binds = typeof target === "string" && target.trim() === ref;
+  } else if (consumer?.kind === "connector" && isConvergeTarget(consumer.connector.target.trim())) {
+    const payload: unknown = consumer.connector.payload;
+    const pr: unknown = typeof payload === "object" && payload !== null ? Reflect.get(payload, "pr") : undefined;
+    if (typeof pr === "string" && pr.trim() !== "") binds = pr.trim() === ref;
+    else {
+      const incoming = edges.filter((x) => x.to === consumer.id && x.fromFact !== undefined);
+      const named = incoming.filter((x) => x.fromFact === "pr");
+      const sources = named.length > 0 ? named : incoming;
+      binds = sources.length === 1 && sources[0] === e;
+    }
+  }
+  return binds && skipAwareConsumer(e.to, nodes, edges, memo);
+}
+
+/** Whether node `id` (already known to bind a skipped fact as its target) completes as a skip no-op
+ * WITHOUT handing a null required fact to a skip-blind node. A skipped wait/converge connector
+ * publishes null for each of its own emits — so it is aware only if EVERY fact-qualified edge out of it
+ * is (transitively, binding-specifically) skip-aware too (PR #1302 reviews r4948720822, r4949120311).
+ * Memoised per node; a node still being evaluated is pre-marked `false`, so a cycle fails closed. */
+function skipAwareConsumer(id: string, nodes: readonly DeliveryNode[], edges: readonly SkipEdge[], memo: Map<string, boolean>): boolean {
+  const cached = memo.get(id);
+  if (cached !== undefined) return cached;
+  memo.set(id, false);
+  // A skipped wait/connector publishes null for its emits, so a guarded split on them with no default
+  // would strand at the gateway (PR #1302 review r4949884875): such a node is not skip-aware.
+  let aware = !hasGuardsWithoutDefault(id, edges);
+  if (aware) aware = edges.every((e) => e.fromNode !== id || e.fromFact === undefined || skipAwareEdge(e, nodes, edges, memo));
+  memo.set(id, aware);
+  return aware;
+}
+
+function hasGuardsWithoutDefault(
+  id: string,
+  edges: readonly { fromNode: string; when?: string | undefined; default?: boolean | undefined }[],
+): boolean {
+  const out = edges.filter((e) => e.fromNode === id);
+  return !out.some((e) => e.default === true) && out.some((e) => e.when !== undefined);
+}
+
 export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boolean }): string | null {
   if (agent.merge === true) return CONVERGE_MERGE_TARGET;
   if (agent.converge === true) return CONVERGE_TARGET;
@@ -212,6 +332,10 @@ export const DELIVERY_NODE_DEFAULT_TIMEOUT = "PT1H";
  * detection delay to that interval (a shorter SLA is checked at its own length). */
 export const AGENT_SLA_CHECK_MAX_INTERVAL = "PT5M";
 
+/** Issue #1020: the fallback queue-wait threshold for a never-activated agent-node job (twice the
+ * default node SLA). The runner normally seeds `agentQueueWait(timeout)` per node. */
+export const AGENT_QUEUE_WAIT_DEFAULT = "PT2H";
+
 /** The BPMN element id a `human` node's inlined user task carries. One user task per human node (the
  * compiled one-shot inlines each), so the id is per-node (`delivery-human-task__<element>`) — the
  * `isDeliveryHumanElement` convention (single source of truth in `deliveryHuman.ts`) is what keeps it
@@ -229,6 +353,11 @@ function escalationTaskElement(element: string, kind?: DeliveryNode["kind"]): st
   // id rather than inferring the retry-capable form from the shared `__esc` suffix (PR #863 review).
   const suffix = kind === "wait" ? DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX : DELIVERY_ESCALATION_TWIN_SUFFIX;
   return `${DELIVERY_HUMAN_ELEMENT}__${element}${suffix}`;
+}
+
+/** Issue #1020: an agent node's queue-wait capacity alert twin (`delivery-human-task__<el>__esc__queue`). */
+function queueEscalationTaskElement(element: string): string {
+  return `${DELIVERY_HUMAN_ELEMENT}__${element}${DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX}`;
 }
 
 /** The BPMN element id an `agent` node's PRODUCER-CONTRACT escalation user task carries (issue #731) —
@@ -490,6 +619,51 @@ interface BoundInput {
   fromNode: string;
   fact: string;
   producerElement: string;
+  /** Issue #1028: the producer is a skip-capable node (agent / wait / connector), so its published
+   * `<producerElement>_status` can mark the fact as coming from a SKIPPED producer (see
+   * {@link producerSkippedFeel}). */
+  producerCanSkip: boolean;
+  /** The producer is an agent (its skip marker is its published `status`, else {@link nodeSkippedVar}). */
+  producerIsAgent: boolean;
+}
+
+/** Issue #1028: the root variable an `agent` node publishes its self-reported `status` into, so a
+ * downstream consumer can tell "the producer SKIPPED (found nothing to do, opened no PR)" apart from
+ * "the producer's fact is merely unbound". `status` is a reserved agent emit name
+ * (`reservedDeliveryFactNames`), so `<element>_status` never collides with a published emit. */
+export function agentStatusVar(element: string): string {
+  return `${element}_status`;
+}
+
+/** The agent status that marks a node as skipped: nothing to do, so its downstream facts stay null and
+ * the nodes bound to them complete as no-ops instead of incident-ing / polling a null target (#1028). */
+export const AGENT_SKIPPED_STATUS = "skipped";
+
+/** FEEL true iff THIS wait was satisfied as skipped (its node-local typed `waitSkipped` flag). The ONE
+ * predicate the wait's skip marker, its null-on-skip emits and its ready exits share. */
+const WAIT_SKIPPED_FEEL = "(is defined(waitSkipped) and waitSkipped = true)";
+
+/** FEEL true iff THIS connector completed as a skip no-op (its node-local `connectorOutcome`). The ONE
+ * predicate the connector's skip marker and its null-on-skip emits share. */
+const CONNECTOR_SKIPPED_FEEL = `(is defined(connectorOutcome) and connectorOutcome = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+
+/** Issue #1028 (PR #1302 review): the root boolean a `wait`/`connector` node publishes when it completed
+ * as SKIPPED, so skip provenance propagates transitively (agent → wait → wait/connector). Deliberately
+ * NOT `<element>_<name>`-shaped: elements are `n<i>`, so `nodeSkipped_<el>` can never collide with a
+ * published `<element>_<fact>` emit (a wait/connector MAY emit a fact named `status`). */
+export function nodeSkippedVar(element: string): string {
+  return `nodeSkipped_${element}`;
+}
+
+/** FEEL that is `true` iff the bound fact's producer completed as skipped: an agent that reported
+ * `status: "skipped"`, or a wait/connector that published its {@link nodeSkippedVar} marker. */
+function producerSkippedFeel(b: BoundInput): string {
+  if (!b.producerIsAgent) {
+    const m = nodeSkippedVar(b.producerElement);
+    return `(is defined(${m}) and ${m} = true)`;
+  }
+  const v = agentStatusVar(b.producerElement);
+  return `(is defined(${v}) and ${v} = ${feelStr(AGENT_SKIPPED_STATUS)})`;
 }
 
 /** A compiled node's structural fixtures: its own BPMN `element` id, and — when it has >1 downstream
@@ -507,6 +681,13 @@ interface NodeWiring {
   joinExclusive: boolean;
   entry: string;
   exit: string;
+  /** Facts this node's outgoing edges route on (`when` guards). A `skipped` agent is NOT exempted from
+   * populating a required emit in this set — a null routing fact would match no exclusive-split arm
+   * (e.g. an exhaustive `== true`/`== false` split with no default) and strand the run (PR #1302). */
+  guardFacts: ReadonlySet<string>;
+  /** Required emits a `skipped` agent may leave null: only those whose EVERY consumer is skip-aware
+   * (see {@link skipExemptEmits}). Any other consumer still needs the non-null producer gate. */
+  skipExemptFacts: ReadonlySet<string>;
 }
 
 /** Fetch a key that MUST be present (every node id was registered in the map above). Returns the
@@ -623,20 +804,7 @@ export async function compileDeliveryGraphSemantic(
   // NOT a split; and a node whose guarded + `default` edges all converge on ONE downstream target has
   // no real fan-out either — mirror the validator: key off a guarded `when` fanning to >=2 DISTINCT
   // downstream targets only.
-  const splitNodes = new Set<string>();
-  const guardedNodes = new Set<string>();
-  const branchTargetsByNode = new Map<string, Set<string>>();
-  for (const edge of resolvedEdges) {
-    const guarded = edge.when !== undefined && edge.default !== true;
-    if (!guarded && edge.default !== true) continue;
-    if (guarded) guardedNodes.add(edge.fromNode);
-    const targets = branchTargetsByNode.get(edge.fromNode) ?? new Set<string>();
-    targets.add(edge.to);
-    branchTargetsByNode.set(edge.fromNode, targets);
-  }
-  for (const node of guardedNodes) {
-    if ((branchTargetsByNode.get(node)?.size ?? 0) > 1) splitNodes.add(node);
-  }
+  const splitNodes = exclusiveSplitNodes(resolvedEdges);
   const forwardAdj = new Map<string, string[]>();
   for (const node of nodes) forwardAdj.set(node.id, [...(consumersById.get(node.id) ?? [])]);
   const topology = analyzeExclusiveTopology(
@@ -680,6 +848,8 @@ export async function compileDeliveryGraphSemantic(
       joinExclusive: joinGateway !== undefined && joinExclusive,
       entry: joinGateway ?? element,
       exit: forkGateway ?? element,
+      guardFacts: producerGuardFacts(node.id, resolvedEdges, nodeFacts),
+      skipExemptFacts: skipNullableEmits(node, nodes, resolvedEdges, nodeFacts),
     };
     wirings.push(wiring);
     wiringById.set(node.id, wiring);
@@ -780,7 +950,12 @@ export async function compileDeliveryGraphSemantic(
     const consumerEl = mustGet(elementById, edge.to);
     const producerEl = mustGet(elementById, edge.fromNode);
     const list = boundInputsByElement.get(consumerEl) ?? [];
-    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl });
+    // Issue #1028: every node kind that can complete as SKIPPED (an agent reporting `status: "skipped"`,
+    // a wait satisfied as skipped, a connector with nothing to enroll) publishes `<el>_status`, so the
+    // skip provenance propagates TRANSITIVELY through a chain (agent → wait → converge/wait).
+    const producerKind = nodes.find((n) => n.id === edge.fromNode)?.kind;
+    const producerCanSkip = producerKind !== undefined && producerKind !== "human";
+    list.push({ fromNode: edge.fromNode, fact: edge.fromFact, producerElement: producerEl, producerCanSkip, producerIsAgent: producerKind === "agent" });
     boundInputsByElement.set(consumerEl, list);
   }
   for (const list of boundInputsByElement.values()) {
@@ -1786,6 +1961,9 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       // derived by the runner from the SAME resolved timeout) — falls back to the max interval so a
       // hand-seeded instance still gets a bounded, non-zero cadence.
       inputs.push({ source: `=if (is defined(${cfg("slaCheckEvery").slice(1)}) and ${cfg("slaCheckEvery").slice(1)} != null) then ${cfg("slaCheckEvery").slice(1)} else ${feelStr(AGENT_SLA_CHECK_MAX_INTERVAL)}`, target: "slaCheckEvery" });
+      // Issue #1020: the separate, LONGER queue-wait threshold (runner-derived `agentQueueWait`), falling
+      // back to the default so a hand-seeded instance never arms a null (instant) timer.
+      inputs.push({ source: `=if (is defined(${cfg("queueWait").slice(1)}) and ${cfg("queueWait").slice(1)} != null) then ${cfg("queueWait").slice(1)} else ${feelStr(AGENT_QUEUE_WAIT_DEFAULT)}`, target: "queueWait" });
       // Stage 0 transcript correlation (#543): seed the transcript URL base so the completing fleet
       // worker can append its own jobKey-scoped stream and emit `transcriptUrl` (below). `transcriptUrlBase`
       // is a top-level launch variable (deliveryRunner) — guarded so a hand-seeded instance without it
@@ -1824,8 +2002,11 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       if (boundTarget) {
         const varName = `${boundTarget.producerElement}_${boundTarget.fact}`;
         const probeRef = cfg("probe").slice(1);
+        const bound = `context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`;
         inputs.push({
-          source: `=context put(${probeRef}, "target", if (is defined(${varName}) and ${varName} != null) then ${varName} else null)`,
+          source: boundTarget.producerCanSkip
+            ? `=(if ${producerSkippedFeel(boundTarget)} then context put(${bound}, "skipped", true) else ${bound})`
+            : `=${bound}`,
           target: "probe",
         });
       } else {
@@ -1833,6 +2014,11 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       }
       inputs.push({ source: cfg("probeTimeout"), target: "probeTimeout" });
       inputs.push({ source: cfg("probePollEvery"), target: "probePollEvery" });
+      // PR #1302 review (thread r4946856575): seed `waitSkipped` on the ENCLOSING wait scope too, so the
+      // probeLoop's lift lands HERE (node-local) instead of escaping to the shared run root, where a
+      // later wait whose loop times out (final probe / human resume never writes it) would inherit a
+      // stale `true` and suppress its valid emits.
+      inputs.push({ source: "=null", target: "waitSkipped" });
       break;
     }
     case "human":
@@ -1941,7 +2127,10 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   if (boundInputs.length > 0) {
     const entries = boundInputs.map((b) => {
       const varName = `${b.producerElement}_${b.fact}`;
-      return `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
+      const fact = `{from: ${feelStr(b.fromNode)}, name: ${feelStr(b.fact)}, value: if (is defined(${varName})) then ${varName} else null}`;
+      // Issue #1028: an agent producer that SKIPPED marks its fact `skipped: true` (the key is present
+      // only then, so a non-skipped fact keeps the plain `{from,name,value}` shape).
+      return b.producerCanSkip ? `(if ${producerSkippedFeel(b)} then context put(${fact}, "skipped", true) else ${fact})` : fact;
     });
     inputs.push({ source: `=[${entries.join(", ")}]`, target: "boundFacts" });
   }
@@ -1964,7 +2153,26 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   for (const fact of normaliseEmits(node)) {
     const discardHumanValue =
       node.kind === "human" && fact.type !== "artifact" && humanValueEmit === undefined;
-    outputs.push({ source: discardHumanValue ? "=null" : guarded(factSourceVar(node.kind, fact)), target: `${el}_${fact.name}` });
+    // PR #1302 review: a wait satisfied as SKIPPED carries only a diagnostic `detail`, never a value, so
+    // every emit of a skipped wait publishes null (a diagnostic string can never trigger downstream work).
+    // The same null-on-skip rule covers a skipped CONNECTOR (PR #1302 review r4958029524): its no-op
+    // returns a non-null `connectorOutcome`/`connectorDetail`, which a connector may legally emit — left
+    // unmasked a downstream wait bound to it would probe the diagnostic instead of skipping. The metadata
+    // itself stays node-local (CONNECTOR_RESULT_LOCAL_VARS) for progress. Issue #1335: a policy-carrying
+    // agent (`converge`/`merge`) runs the same connector worker as its lowered enrollment, writing the
+    // same node-local metadata, so an emit of that connector-owned metadata is masked on an enrollment
+    // skip too — but ONLY that metadata (PR #1443 review): the agent's own routing/data facts (e.g. a
+    // populated `approved`) must survive, or a no-default split would be left with no matching branch.
+    const source = discardHumanValue
+      ? "=null"
+      : node.kind === "wait"
+        ? `=if ${WAIT_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+        : node.kind === "connector" || (node.kind === "agent" &&
+            agentEnrollmentTarget(node.agent) !== null &&
+            CONNECTOR_RESULT_LOCAL_VARS.some((v) => v === fact.name))
+          ? `=if ${CONNECTOR_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
+          : guarded(factSourceVar(node.kind, fact));
+    outputs.push({ source, target: `${el}_${fact.name}` });
   }
 
   // Stage 0 transcript correlation (#543): propagate the completing worker's `transcriptUrl` (built
@@ -1973,6 +2181,22 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   // completed without it (an older fleet worker) threads null instead of raising a FEEL error.
   if (node.kind === "agent") {
     outputs.push({ source: guarded(TRANSCRIPT_URL_VAR), target: TRANSCRIPT_URL_VAR });
+    // Issue #1028: publish the agent's self-reported status so a consumer bound to its facts can tell a
+    // SKIPPED producer (nothing to do, no PR) from an unbound fact and complete as a no-op.
+    outputs.push({ source: guarded("status"), target: agentStatusVar(el) });
+  } else if (node.kind === "wait") {
+    // Issue #1028: a wait satisfied as SKIPPED (its target's producer skipped) publishes the skip marker
+    // too, so a node bound to the wait's emitted facts (e.g. `closingPr`) completes as a no-op instead
+    // of incident-ing on a null PR or polling a null target until timeout.
+    outputs.push({
+      source: `=if ${WAIT_SKIPPED_FEEL} then true else null`,
+      target: nodeSkippedVar(el),
+    });
+  } else if (node.kind === "connector") {
+    outputs.push({
+      source: `=if ${CONNECTOR_SKIPPED_FEEL} then true else null`,
+      target: nodeSkippedVar(el),
+    });
   }
 
   const lines: string[] = ["        <zeebe:ioMapping>"];
@@ -1998,7 +2222,10 @@ function innerBodyLines(w: NodeWiring, requiredEmits: ReadonlySet<string>, displ
       // as a required data dependency. A broken producer (returns `in_progress`, or omits a required
       // emit) escalates AT this node instead of threading an incomplete result onward.
       const nodeEmits = normaliseEmits(node);
-      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name)), emits: nodeEmits };
+      // A routing-only guard fact (a `when` on an outgoing edge, never bound as data) stays optional for a
+      // normal completion (#731), but on a split with NO default arm a SKIPPED agent that leaves it null
+      // matches no arm and strands the run — so it is gated for the skip case (PR #1302 adversarial review).
+      const contractGate = { requiredEmits: nodeEmits.filter((f) => requiredEmits.has(f.name) || w.guardFacts.has(f.name)), emits: nodeEmits, guardFacts: w.guardFacts, dataRequired: requiredEmits, skipExempt: w.skipExemptFacts };
       // The executable `<zeebe:taskDefinition type=…>` MUST carry the raw `jobType` verbatim for worker
       // routing (validateDeliveryGraph rejects a URL-shaped/credential-bearing jobType, so it can never
       // be a leak here), but the `descriptor` is embedded by `serviceBodyLines` into the operator-visible
@@ -2117,11 +2344,34 @@ export function agentResultOutputLines(emitSources: readonly string[], skip: str
 export const AGENT_PR_NORMALISE_FEEL =
   'if not(is defined(pr)) or pr = null then null else if not(pr instance of string) then pr else if matches(trim(pr), "^([Hh][Tt][Tt][Pp][Ss]?://)?([Ww][Ww][Ww]\\\\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\\\\.[Cc][Oo][Mm]/([^/]+)/([^/]+)/[Pp][Uu][Ll][Ll]/0*([0-9]+)([/?#].*)?$") then replace(trim(pr), "^([Hh][Tt][Tt][Pp][Ss]?://)?([Ww][Ww][Ww]\\\\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\\\\.[Cc][Oo][Mm]/([^/]+)/([^/]+)/[Pp][Uu][Ll][Ll]/0*([0-9]+)([/?#].*)?$", "$3/$4#$5") else pr';
 
-function agentContractProceedCondition(requiredEmits: readonly DeliveryFact[]): string {
+function agentContractProceedCondition(
+  requiredEmits: readonly DeliveryFact[],
+  guardFacts: ReadonlySet<string> = new Set(),
+  requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
+  skipExempt: ReadonlySet<string> = new Set(),
+  implicitPr = false,
+): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
   const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
-  const emitClauses = requiredEmits.map((f) => `(is defined(${f.name}) and ${f.name} != null)`);
-  return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses].join(" and ")}`;
+  // Issue #1028: a `skipped` producer found nothing to do, so it legitimately leaves its required emits
+  // null — the consumers bound to them see the skip marker and complete as no-ops.
+  const skipped = `(is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+  // A required emit that ALSO drives this node's outgoing guards is never skip-exempt: a null routing
+  // fact matches no exclusive-split arm and would strand the run at the gateway (PR #1302 review).
+  const emitClauses = requiredEmits.map((f) => {
+    const present = `(is defined(${f.name}) and ${f.name} != null)`;
+    if (!guardFacts.has(f.name)) {
+      // A required data emit is skip-exempt only when every consumer handles a skip (PR #1302 review):
+      // a non-converge connector would otherwise dispatch with the null input.
+      if (requiredNames.has(f.name) && !skipExempt.has(f.name)) return present;
+      return `(${skipped} or ${present})`;
+    }
+    return requiredNames.has(f.name) ? present : `(not${skipped} or ${present})`;
+  });
+  // A converge/merge enrollment binds the node-local `pr` whether or not `pr` is a declared/required
+  // emit, so it implicitly requires one (a skip is enrolled as a skipped fact instead).
+  const prClause = implicitPr && !requiredEmits.some((f) => f.name === "pr") ? [`(${skipped} or (is defined(pr) and pr != null))`] : [];
+  return `=${[statusOk, AGENT_GOAL_MET_CLAUSE, ...emitClauses, ...prClause].join(" and ")}`;
 }
 
 /** The adopt-guard clause of the producer gate (issue #1014). The idempotency preflight lets an agent
@@ -2190,13 +2440,61 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
  * task type implement-cell.bpmn's `capture-friction` step runs; compiled agent cells get one too (#1104). */
 export const CAPTURE_FRICTION_JOB_TYPE = "pr.capture-friction";
 
+/** Issue #1201: the post-push PR create/adopt step lowered ahead of the producer gate of every agent
+ * cell that must hand a PR onward (see {@link prReconcileLines}). */
+export const PR_RECONCILE_JOB_TYPE = "pr.reconcile-delivery-pr";
+/** The digest-stable placeholder the runner rewrites into the cell's EFFECTIVE repo/base/run-scoped
+ * branch (`__prReconcile.<field>:<nodeId>`), mirroring the `__repoSpec` header marker. */
+export const PR_RECONCILE_PLACEHOLDER = "__prReconcile";
+export const PR_RECONCILE_FIELDS = ["repo", "base", "branch"] as const;
+
+/** Whether an agent cell needs the post-push PR reconcile (issue #1201): it carries a converge/merge
+ * enrollment (which binds the node-local `pr`) or a downstream consumer requires its `pr` emit. */
+export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnrollment: boolean): boolean {
+  return hasEnrollment || requiredEmits.some((f) => f.name === "pr");
+}
+
+/** The `<el>_prr` service task (issue #1201): after the friction capture and BEFORE the producer gate,
+ * a sandboxed agent that could not push (so returned `pr: null`) gets its supervisor-pushed branch's PR
+ * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
+ * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
+ * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, continuedVar?: string): string[] {
+  const inputs = PR_RECONCILE_FIELDS.map((f) => {
+    const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
+    return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
+  });
+  // NO output mappings: an output re-writes its target even when the value is unchanged, and an
+  // equal-value write escapes the node-local seed toward the shared root (engine default-branch
+  // propagation), breaking node isolation. The worker returns ONLY the result fields it changed
+  // ({@link changedReconcileFields}), which propagate verbatim onto the node-local seeds; the producer
+  // gate re-evaluates the contract over them (see the `_g0` condition).
+  return [
+    `      <bpmn:serviceTask id="${el}_prr" name="Create/adopt PR after supervisor push">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${PR_RECONCILE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...inputs,
+    `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
+    // An operator Continue re-entering the reconcile adopts an existing remote PR (issue #1201 review).
+    ...(continuedVar !== undefined
+      ? [`            <zeebe:input ${attr("source", `=is defined(${continuedVar}) and ${continuedVar} = true`)} target="prReconcileContinued" />`]
+      : []),
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${incoming}</bpmn:incoming>`,
+    `        <bpmn:outgoing>${outgoing}</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+  ];
+}
+
 function serviceBodyLines(
   el: string,
   nodeId: string,
   taskDefAttr: string,
   taskProps: readonly string[],
   descriptor: string,
-  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[] },
+  contractGate?: { requiredEmits: readonly DeliveryFact[]; emits: readonly DeliveryFact[]; guardFacts?: ReadonlySet<string>; dataRequired?: ReadonlySet<string>; skipExempt?: ReadonlySet<string> },
   taskHeaders: readonly string[] = [],
   taskName: string = nodeId,
   // The node's kind (`agent`/`connector`) and its OWN declared emits. A connector passes
@@ -2239,7 +2537,7 @@ function serviceBodyLines(
     // issue #745) INSIDE its extensionElements, as a sibling of the dispatch verb. Without it the
     // engine refuses to attach an AgentInstance to the element (`createAgentInstance failed — … has
     // no agentDefinition`), so every delivery-graph agent run persisted NO durable agentic
-    // transcript (269 failed creates on omarchy). The hand-authored `senior:*` tasks all declare it
+    // transcript (269 failed creates on a worker host). The hand-authored `senior:*` tasks all declare it
     // (guarded by `agent-marker.test.ts`); the compiler emits it on EVERY agent cell it generates —
     // the defect class is "every agent service task the app generates". A `connector` delegates to a
     // HOST worker (`pr.delivery-connector`), not an external agent, so it is NOT marked.
@@ -2282,13 +2580,13 @@ function serviceBodyLines(
     // semantics a task that declares ANY output mapping (the contract gate below) keeps its job
     // variables TASK-LOCAL and propagates only the mapped outputs — so on the production engine the
     // agent's `pr` stayed on the task scope, the node-local `pr` the lowered enrollment binds stayed
-    // null, and EVERY converge/merge enroll step incidented (merlin graph ea02c3162926). Map every
+    // null, and EVERY converge/merge enroll step incidented (graph ea02c3162926). Map every
     // node-local result var + declared emit source out of the task (guarded → null when omitted),
     // so the result reaches the node scope regardless of the engine's propagation default. `pr` is
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
-      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits))} target="${contractMetVar}" />`]
+      ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null))} target="${contractMetVar}" />`]
       : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
@@ -2307,11 +2605,22 @@ function serviceBodyLines(
   const enrollTarget = hasEnrollment ? `${el}_enroll` : `${el}_end`;
   const timeoutResumable = resumeEmits.length > 0;
   const contractResumable = isAgent && contractEmits.length > 0;
+  // Issue #1201 review: a converge/merge enrollment binds `pr` even when `pr` is no required emit, so a
+  // contract-escalation Continue cannot supply it. Such a Continue must neither skip the enrollment nor
+  // reach it with a null `pr`: it re-enters the post-push PR reconcile (re-resolving the PR from the
+  // cell's branch) and the producer gate, which re-escalates when the PR still cannot be found.
+  const contractRecheck = hasEnrollment && !contractEmits.some((f) => f.name === "pr");
+  // A Continue on that escalation is the operator's explicit resolution of the STATUS/GOAL failure (SPEC
+  // §13.3) — only the PR (and any required emit) is still re-checked. The contract escalation publishes
+  // this node-unique flag (true on Continue, false on Retry; cleared by the retry reset), and the gate's
+  // override disjunct honours it, so a `blocked`/`goalMet=false` result with a valid PR enrolls instead of
+  // re-opening the same escalation on every Continue.
+  const continuedVar = nodeControlVar(el, "contractContinued", reservedFlagTargets);
   const enrollment = hasEnrollment && enrollmentTarget !== null
     ? enrollmentLines(el, nodeId, enrollmentTarget, [
         `${el}_g0`,
         ...(timeoutResumable ? [`${esc}Vok`] : []),
-        ...(contractResumable ? [`${contractEsc}Vok`] : []),
+        ...(contractResumable && !contractRecheck ? [`${contractEsc}Vok`] : []),
       ])
     : [];
   // Issue #1016: an AGENT node's timeout escalation fires only once the work SLA has elapsed since job
@@ -2381,7 +2690,7 @@ function serviceBodyLines(
         // The SLA check is a SERIAL loop (fork → timer → check → timer), not a cycle boundary, so at
         // most ONE `pr.agent-sla-check` job can ever be pending: a queued/incidented check holds the
         // loop's single token and no further timer is armed until it completes.
-        `        <bpmn:parallelGateway id="${el}_wfork"><bpmn:incoming>${el}_wf</bpmn:incoming><bpmn:outgoing>${el}_w0</bpmn:outgoing><bpmn:outgoing>${el}_wl</bpmn:outgoing></bpmn:parallelGateway>`,
+        `        <bpmn:parallelGateway id="${el}_wfork"><bpmn:incoming>${el}_wf</bpmn:incoming><bpmn:outgoing>${el}_w0</bpmn:outgoing><bpmn:outgoing>${el}_wl</bpmn:outgoing><bpmn:outgoing>${el}_wq</bpmn:outgoing></bpmn:parallelGateway>`,
         ...taskLines([`${el}_w0`], `${el}_w1`, "        "),
                 // TERMINATE (scoped to `<el>_work`): the agent's completion must cancel any still-pending SLA
         // check (queued/incidented `pr.agent-sla-check` job), or its live token would keep `<el>_work`
@@ -2394,6 +2703,7 @@ function serviceBodyLines(
         `          <bpmn:timerEventDefinition id="${el}_ted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration></bpmn:timerEventDefinition>`,
         "        </bpmn:intermediateCatchEvent>",
         ...agentSlaCheckLines(el, reservedFlagTargets),
+        ...agentQueueWaitLines(el, nodeId, descriptor, taskName, reservedFlagTargets),
         `  ${flow(`${el}_wf`, `${el}_wstart`, `${el}_wfork`)}`,
         `  ${flow(`${el}_wl`, `${el}_wfork`, `${el}_be`)}`,
         `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_task`)}`,
@@ -2433,6 +2743,7 @@ function serviceBodyLines(
   const resetFlagVars: string[] = [];
   if (timeoutResumable) resetFlagVars.push(escalationResumeFlagVar(esc, { kind, emits: resumeEmits }, reservedFlagTargets));
   if (contractResumable) resetFlagVars.push(escalationResumeFlagVar(contractEsc, { kind: "agent", emits: contractEmits }, reservedFlagTargets));
+  if (contractRecheck) resetFlagVars.push(continuedVar);
   const retryIncoming = [`${esc}Rr`, ...(isAgent ? [`${contractEsc}Rr`] : [])];
   const reset = retryResetLines(el, kind, allEmits, resetFlagVars, retryIncoming, isAgent ? `${el}_slaArm` : `${el}_task`);
 
@@ -2452,13 +2763,28 @@ function serviceBodyLines(
   // contract escalation is RESUMABLE (it grew a validation gate), its return flow `${el}_g2` routes to
   // the GATE (not straight to the end), and the gate's valid branch flows to the end (PR #876 review).
   const emits = contractEmits;
-  const proceedCondition = `=${contractMetVar} = true`;
+  // Issue #1201: a PR-handing cell's reconcile writes back only CHANGED result fields (no outputs, so
+  // nothing unchanged leaks to the shared root), so the gate re-evaluates the contract over the current
+  // node-local result as well as honouring the task's flag. On every non-reconciled path the result is
+  // exactly what the task's flag was computed over, so the disjunct changes nothing there.
+  const reconcileProceed = needsPrReconcile(contractEmits, hasEnrollment)
+    ? ` or (${agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null).replace(/^=/, "")})`
+    : "";
+  // Operator-Continue override (contractRecheck only): status/goal are resolved by the human, but the PR
+  // and every required emit must still be present before the enrollment runs.
+  const continueOverride = contractRecheck
+    ? ` or (is defined(${continuedVar}) and ${continuedVar} = true and ${[
+        "(is defined(pr) and pr != null)",
+        ...contractEmits.map((f) => `(is defined(${f.name}) and ${f.name} != null)`),
+      ].join(" and ")})`
+    : "";
+  const proceedCondition = escapeXmlText(`=${contractMetVar} = true${reconcileProceed}${continueOverride}`);
   // Issue #962: the first-class `converge`/`merge` completion policy (ADR 0006 §3) lowers to a REAL
   // enrollment INSIDE this agent node's body — after the producer contract is met, the node's opened
   // PR is enrolled into the shared convergence (+ merge) loop through the SAME `pr.delivery-connector`
   // worker an authored `connector[converge*]` node drives (no duplicated machinery). Without this the
   // flags validated but never acted — the PR was never enrolled and a downstream `wait[pr merged]`
-  // polled out its full SLA (the merlin `staged-dfc122d107e9f86e` wedge). BOTH contract-met paths
+  // polled out its full SLA (the production `staged-dfc122d107e9f86e` wedge). BOTH contract-met paths
   // route through it: the gate's success flow AND a contract-escalation resume that supplied the
   // missing `pr` out of band (the resume validation gate's valid branch targets the enrollment, so a
   // resumed producer's PR is enrolled exactly like a first-pass one).
@@ -2475,12 +2801,33 @@ function serviceBodyLines(
     // instead of threading null downstream (PR #876 review), and routed through the retry gate
     // (`retryElement`) so Retry resets+reruns the node (#863). With a converge/merge policy the valid
     // branch targets the ENROLLMENT (not the bare end), so a resumed producer's PR is enrolled too.
-    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: enrollTarget } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
+    { ...(contractResumable ? { resume: { kind: "agent" as const, emits, declaredEmits: nodeEmits }, validTarget: contractRecheck ? `${el}_prg` : enrollTarget } : {}), ...(contractRecheck ? { continueTarget: `${el}_prg`, continueFlagVar: continuedVar } : {}), displayName: taskName, retryElement: el, reservedTargets: reservedFlagTargets },
   );
+  // Issue #1201: a PR-handing cell reconciles its PR from the supervisor-pushed branch before the gate.
+  const prReconcile = needsPrReconcile(contractEmits, hasEnrollment);
+  // Only a cell that resolved a repository AND whose result did not already meet its contract enters the
+  // reconcile: re-writing an unchanged result var would not be captured by the node-local seed and would
+  // leak to the shared root (Zeebe mergeDocument), and a met contract has nothing to reconcile.
+  const prReconcileWhen = `=${feelStr(`${PR_RECONCILE_PLACEHOLDER}.repo:${nodeId}`)} != "" and ${contractMetVar} != true`;
+  const gateIn = prReconcile ? [`${el}_wr`, `${el}_wn`] : [`${el}_wc`];
   return [
     ...head,
+    ...(prReconcile
+      ? [
+          `      <bpmn:exclusiveGateway id="${el}_prg" name="reconcile PR?" default="${el}_wn">`,
+          `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+          ...(contractRecheck ? [`        <bpmn:incoming>${contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`}</bpmn:incoming>`] : []),
+          `        <bpmn:outgoing>${el}_wp</bpmn:outgoing>`,
+          `        <bpmn:outgoing>${el}_wn</bpmn:outgoing>`,
+          "      </bpmn:exclusiveGateway>",
+          `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+          flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractRecheck ? continuedVar : undefined),
+          flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
+        ]
+      : []),
     `      <bpmn:exclusiveGateway id="${el}_gate" name="producer contract met?" default="${el}_g1">`,
-    `        <bpmn:incoming>${el}_wc</bpmn:incoming>`,
+    ...gateIn.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_g0</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_g1</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
@@ -2490,13 +2837,13 @@ function serviceBodyLines(
     `      <bpmn:endEvent id="${el}_end">${[
       hasEnrollment ? `${el}_e1` : `${el}_g0`,
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
-      ...(hasEnrollment && contractResumable ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
+      ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]
       .map((f) => `<bpmn:incoming>${f}</bpmn:incoming>`)
       .join("")}</bpmn:endEvent>`,
     flow(`${el}_i0`, `${el}_start`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
-    flow(`${el}_wc`, `${el}_cf`, `${el}_gate`),
+    flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prg` : `${el}_gate`),
     `      <bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${enrollTarget}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${proceedCondition}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_g1" name="contract broken" sourceRef="${el}_gate" targetRef="${contractEsc}" />`,
     flow(`${el}_g2`, contractEsc, `${contractEsc}Rg`),
@@ -2510,7 +2857,7 @@ function serviceBodyLines(
  * ledger: while the job is still queued (or its activation is not yet observed) or its work budget
  * (`activated_at + nodeTimeout`) has not elapsed, it reports `false` and loops back to the single timer to arm the next check — the
  * LIVE job is never cancelled or re-queued, so a lease racing the check is harmless and queue time never
- * escalates (queue / capacity alerting is #1020). Once the budget has elapsed since activation it
+ * escalates (queue / capacity alerting is the separate non-cancelling {@link agentQueueWaitLines} branch, #1020). Once the budget has elapsed since activation it
  * reports `true` into `<el>_slaExpired`, which fires the interrupting conditional boundary on
  * `<el>_work` into the timeout escalation, whose context carries `<el>_slaReason` (worker + activation
  * time). Outputs are node-scoped (root-published, like `contractMet`, so the condition reads them on
@@ -2533,6 +2880,56 @@ function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): str
     `  ${flow(`${el}_i2`, `${el}_be`, `${el}_slaChk`)}`,
     // Loop back to the ONE timer: the next check is armed only after this one completes.
     `  ${flow(`${el}_s0`, `${el}_slaChk`, `${el}_be`)}`,
+  ];
+}
+
+/** The agent-node QUEUE-WAIT / capacity alert (issue #1020): a third, NON-cancelling branch inside
+ * `<el>_work`. A single `=queueWait` timer (the separate, longer threshold the runner seeds — see
+ * `agentQueueWait`) runs `pr.agent-sla-check` in queue mode; when the watched job's current attempt is
+ * still unclaimed it parks a capacity alert (`…__esc__queue`, generic acknowledge-only form) naming the job type,
+ * the wait, and the observed worker capacity. The agent job is NEVER cancelled or re-queued — it keeps
+ * its queue position — and the alert sits on a plain end, so the agent's completion (the scope's
+ * TERMINATE end) or the work-SLA boundary withdraws an unanswered alert. One alert per attempt. */
+function agentQueueWaitLines(el: string, nodeId: string, descriptor: string, taskName: string, reservedTargets: readonly string[]): string[] {
+  const starvedVar = nodeControlVar(el, "queueStarved", reservedTargets);
+  const reasonVar = nodeControlVar(el, "queueReason", reservedTargets);
+  const alert = queueEscalationTaskElement(el);
+  // An output-less userTask propagates EVERY completion variable (the generic form's `note`/`value`)
+  // into the enclosing scope, where an acknowledgement could satisfy a missing required agent emit of
+  // the same name (PR #1283 review). One explicit, node-unique output keeps the form answers task-local.
+  const ackedVar = nodeControlVar(el, "queueAcked", reservedTargets);
+  const context = `=${feelStr(`Node ${nodeId} (${descriptor}) is still waiting for a worker: `)} + (if (is defined(${reasonVar}) and ${reasonVar} != null) then string(${reasonVar}) else "")`;
+  return [
+    `        <bpmn:intermediateCatchEvent id="${el}_qt" name="Queue-wait threshold">`,
+    `          <bpmn:incoming>${el}_wq</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_q0</bpmn:outgoing>`,
+    `          <bpmn:timerEventDefinition id="${el}_qted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=queueWait</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:serviceTask id="${el}_qChk" name="Still unclaimed by any worker?">`,
+    "          <bpmn:extensionElements>",
+    '            <zeebe:taskDefinition type="pr.agent-sla-check" />',
+    "            <zeebe:ioMapping>",
+    '              <zeebe:input source="=queueWait" target="queueCheck" />',
+    `              <zeebe:output source="=agentQueueReason" target="${reasonVar}" />`,
+    `              <zeebe:output source="=agentQueueStarved = true" target="${starvedVar}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_q0</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_q1</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `        <bpmn:exclusiveGateway id="${el}_qg" name="still queued?" default="${el}_q2">`,
+    `          <bpmn:incoming>${el}_q1</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_q2</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${el}_q3</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    ...escalationTaskLines(alert, nodeId, [`${el}_q3`], `${el}_q4`, context, { displayName: `${taskName} — no worker capacity`, extraOutputs: [{ source: "=true", target: ackedVar }] }),
+    `        <bpmn:endEvent id="${el}_qend"><bpmn:incoming>${el}_q2</bpmn:incoming><bpmn:incoming>${el}_q4</bpmn:incoming></bpmn:endEvent>`,
+    `  ${flow(`${el}_wq`, `${el}_wfork`, `${el}_qt`)}`,
+    `  ${flow(`${el}_q0`, `${el}_qt`, `${el}_qChk`)}`,
+    `  ${flow(`${el}_q1`, `${el}_qChk`, `${el}_qg`)}`,
+    `  ${flow(`${el}_q2`, `${el}_qg`, `${el}_qend`)}`,
+    `        <bpmn:sequenceFlow id="${el}_q3" name="unclaimed" sourceRef="${el}_qg" targetRef="${alert}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${starvedVar} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `  ${flow(`${el}_q4`, alert, `${el}_qend`)}`,
   ];
 }
 
@@ -2570,7 +2967,7 @@ function enrollmentLines(el: string, nodeId: string, target: string, incoming: r
     // The enrollment target PR is the node's own `pr` (see the doc above). `context put` builds the
     // payload the worker's `readConvergeInput` parses; a null `pr` fails closed there.
     `            <zeebe:input ${attr("source", '=context put({}, "pr", if (is defined(pr)) then pr else null)')} target="payload" />`,
-    `            <zeebe:input ${attr("source", `=[{from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null}]`)} target="boundFacts" />`,
+    `            <zeebe:input ${attr("source", `=[if (is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)}) then {from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null, skipped: true} else {from: ${feelStr(nodeId)}, name: "pr", value: if (is defined(pr)) then pr else null}]`)} target="boundFacts" />`,
     // The connector config is bound at THIS task's scope straight from the runner-seeded
     // `nodeInputs.<el>.enrollment` block — never from a subProcess-scoped variable that an agent emit
     // (`target`/`dedupeKey` are valid emit names) or the retry reset could overwrite/clear.
@@ -2794,10 +3191,12 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   // can report ready without e.g. a `mergedSha`. For a re-arming multi-emit wait both ready exits
   // (`_li2` in-loop, `_i7` at the boundary) therefore also require every emitted fact's source var to be
   // non-null: an in-loop ready-without-facts keeps polling, a boundary one escalates (and re-arms), so a
-  // consumer is never released with a null fact.
+  // consumer is never released with a null fact. Issue #1028 (PR #1302 review r4958029495): a wait
+  // satisfied as SKIPPED publishes null for EVERY emit (and the skip marker), so the typed `waitSkipped`
+  // flag bypasses the value-presence checks — otherwise a skipped multi-emit wait polls until escalation.
   const readyCond = escapeXml(
     waitRearm
-      ? `=ready = true${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => ` and ${v} != null`).join("")}`
+      ? `=ready = true and (${WAIT_SKIPPED_FEEL} or (${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => `${v} != null`).join(" and ")}))`
       : "=ready = true",
   );
   // Defect A: read-only probe diagnostics seeded onto the escalation task so the operator/agent can
@@ -2822,6 +3221,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     '            <zeebe:input source="=null" target="ready" />',
     '            <zeebe:input source="=null" target="detail" />',
     '            <zeebe:input source="=null" target="observed" />',
+    '            <zeebe:input source="=null" target="waitSkipped" />',
     '            <zeebe:output source="=ready" target="ready" />',
     '            <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />',
     '            <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />',
@@ -2836,6 +3236,7 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
       ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />']
       : []),
     '            <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />',
+    '            <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />',
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
@@ -3243,12 +3644,21 @@ function escalationTaskLines(
     /** The element the resume-validation gate's VALID branch flows to (the node end). Required iff
      * `resume` carries emits — a resumable escalation's Continue never routes straight to its end. */
     validTarget?: string;
+    /** Where a non-resumable Continue flows instead of the node end (issue #1201 review: a PR-enrolling
+     * cell re-enters its PR reconcile so a Continue never bypasses the enrollment). */
+    continueTarget?: string;
+    /** A node-unique boolean the escalation publishes as `true` on Continue (`false` on Retry), so a
+     * producer gate re-entered by that Continue can honour the operator's status/goal resolution. */
+    continueFlagVar?: string;
     /** The emit-source var ({@link factSourceVar}) of EVERY declared emit of this node — required AND
      * non-required (a routing-only `when`-guard emit, or a declared-but-unconsumed one) — that shares
      * this escalation's flat subprocess scope. The resumed required emits are reserved regardless; this
      * reserves the REST so the generated resume-valid flag is grown collision-free against ALL of them,
      * never only the single resumed required emit (PR #876 review). */
     reservedTargets?: readonly string[];
+    /** Extra explicit outputs. Any output keeps the form's completion variables task-local, so an
+     * acknowledge-only alert passes one to stop its answers leaking into the node scope. */
+    extraOutputs?: readonly { source: string; target: string }[];
   },
 ): string[] {
   const resume = opts?.resume;
@@ -3305,7 +3715,7 @@ function escalationTaskLines(
   // node owing more than one required emit CANNOT be resumed from it. Copying the one `value` into every
   // emit-source var would release duplicate/garbage facts downstream; instead we FAIL CLOSED — bind
   // nothing and hard-set the validity flag to `false`, so the validation gate always re-parks.
-  const outputs: string[] = [];
+  const outputs: string[] = (opts?.extraOutputs ?? []).map((o) => `            <zeebe:output ${attr("source", o.source)} target="${o.target}" />`);
   // The resume-valid flag shares this escalation's flat engine scope with EVERY declared emit's source
   // var — not only the single resumed required emit — so it is grown collision-free against ALL of them
   // (shared with the reset via {@link escalationResumeFlagVar}). See that helper for the collision class.
@@ -3331,6 +3741,11 @@ function escalationTaskLines(
       // one DECLARED emit so the single value field is inert per SPEC 13.3) yet a required emit is owed,
       // so the resume is never valid and the validation gate always re-parks (see the comment above).
       `            <zeebe:output ${attr("source", "=false")} target="${flagVar}" />`,
+    );
+  }
+  if (opts?.continueFlagVar !== undefined) {
+    outputs.push(
+      `            <zeebe:output ${attr("source", `=not(is defined(${ESCALATION_DECISION_VAR}) and ${ESCALATION_DECISION_VAR} = ${feelStr(ESCALATION_DECISION_RETRY)})`)} target="${opts.continueFlagVar}" />`,
     );
   }
   if (opts?.retryElement !== undefined) {
@@ -3397,7 +3812,7 @@ function escalationTaskLines(
     const rg = `${esc}Rg`;
     const rr = `${esc}Rr`;
     const rc = `${esc}Rc`;
-    const continueTarget = resumable ? `${esc}Vg` : `${retryEl}_end`;
+    const continueTarget = resumable ? `${esc}Vg` : (opts?.continueTarget ?? `${retryEl}_end`);
     tail.push(
       `      <bpmn:exclusiveGateway id="${rg}" name="retry node?" default="${rc}">`,
       `        <bpmn:incoming>${outgoing}</bpmn:incoming>`,

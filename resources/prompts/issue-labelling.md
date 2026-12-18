@@ -95,3 +95,14 @@ Add them to the SAME result JSON you already write (no extra turn) as an optiona
 Be honest and concrete (a misleading doc you followed, a missing instruction you had to work out, a
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

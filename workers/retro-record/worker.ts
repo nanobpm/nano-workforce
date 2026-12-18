@@ -9,6 +9,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { recordRetro } from "../../app/retro.ts";
+import { parseProcessObservations, recordRetroObservations } from "../../app/retroObservations.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
@@ -20,10 +21,14 @@ function asStr(v: unknown): string | null {
   return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
 }
 
-function asStatus(v: unknown, hasPr: boolean): "filed" | "skipped" | "blocked" {
+// Issue #1199: a `filed` result with no PR but a reported promotion branch is a PENDING-PR filed
+// result (the supervisor pushes the branch after the round; `pr.retro-promote-pr` opens/adopts the PR,
+// and may still find none yet). It stays `filed` — never downgraded to `skipped` — so the promotion
+// stays visible for human review. A `filed` claim with neither a PR nor a branch is still `skipped`.
+function asStatus(v: unknown, hasPr: boolean, hasBranch: boolean): "filed" | "skipped" | "blocked" {
   const s = asStr(v);
   if (s === "filed" || s === "skipped" || s === "blocked") {
-    if (s === "filed" && !hasPr) return "skipped";
+    if (s === "filed" && !hasPr && !hasBranch) return "skipped";
     return s;
   }
   return hasPr ? "filed" : "skipped";
@@ -36,9 +41,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
 
   const rawPrKey = asStr(job.variables.pr);
   // Default to "filed" only when a PR is present; otherwise the agent decided not to file.
-  const status = asStatus(job.variables.status, rawPrKey !== null);
+  const branch = asStr(job.variables.retroBranch);
+  const status = asStatus(job.variables.status, rawPrKey !== null, branch !== null);
   const prKey = status === "filed" ? rawPrKey : null;
-  const summary = asStr(job.variables.summary);
+  const baseSummary = asStr(job.variables.summary);
+  const summary = status === "filed" && !prKey && branch
+    ? `${baseSummary ? `${baseSummary} ` : ""}(promotion PR pending on branch ${branch})`
+    : baseSummary;
 
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const env = (job.variables as Record<string, unknown>)[AGENT_RESULT_KEY] as { output?: unknown } | undefined;
@@ -52,7 +61,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
     report,
   });
 
-  app.log.info(`retro-record: ${planKey} — status=${status}${prKey ? ` pr=${prKey}` : ""}`);
+  // Issue #85: the optional feed-forward of typed within-epic process hypotheses (absent-safe).
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const observations = parseProcessObservations((job.variables as Record<string, unknown>).processObservations);
+  await recordRetroObservations(app.data, planKey, observations);
+
+  app.log.info(`retro-record: ${planKey} — status=${status}${prKey ? ` pr=${prKey}` : branch && status === "filed" ? ` pr=pending(${branch})` : ""}${observations.length ? ` observations=${observations.length}` : ""}`);
   return {};
 };
 

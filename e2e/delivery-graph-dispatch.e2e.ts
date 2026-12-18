@@ -49,7 +49,7 @@ interface DispatchResult {
 const GRAPH: DeliveryGraph = {
   name: "release runbook e2e",
   nodes: [
-    { id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "open + prep" } },
+    { id: "open", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "open + prep" } },
     { id: "publish", kind: "human", human: { prompt: "run the manual OTP publish" } },
   ],
   edges: [{ from: "open", to: "publish" }],

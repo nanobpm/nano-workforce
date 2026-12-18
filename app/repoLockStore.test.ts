@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -13,6 +13,7 @@ function world() {
   // The urban runtime provisions the ADR-0065 tracking VIEWs; model their pass-through branch.
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
   raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   const published: { name: string; correlationKey?: string }[] = [];
   // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
   const engine: any = { publishMessage: async (m: { name: string; correlationKey?: string }) => void published.push(m) };
@@ -258,4 +259,72 @@ test("PR #1364 r16: a parent hold in ANOTHER repo is not counted live for the ca
   await acquireRepoLock(data, engine, { repo: "i/x", runKey: "i/x#1", mode: "exclusive", processKey: "p-feat" });
   assertEquals((await releaseRepoLocksConfirmed(data, engine, "p-pr")).confirmed, true);
   assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'i/x#1'`).get() as { state: string }).state !== "released", true);
+});
+
+test("issue #1338: the repository-history scan runs before the repo mutex, never under it", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  const { withKeyLock } = await import("./autoAccept.ts");
+  const scans: string[] = [];
+  const open = data.open.bind(data);
+  // biome-ignore lint/suspicious/noExplicitAny: spy over the DataLayer's query surface.
+  (data as any).open = () => {
+    const db = open();
+    return {
+      ...db,
+      exec: db.exec.bind(db),
+      query: (sql: string, params?: unknown[]) => {
+        if (sql.includes("__tracking") && sql.includes(`"repo" = ?`)) scans.push(sql);
+        return db.query(sql, params);
+      },
+    };
+  };
+  let acquire: Promise<unknown> | undefined;
+  let release: Promise<unknown> | undefined;
+  await withKeyLock("repo-lock:o/r", async () => {
+    acquire = acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared" });
+    release = releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#9" });
+    await new Promise((r) => setTimeout(r, 20));
+    // Both callers are parked on the mutex we hold, yet both already finished their history scans.
+    assertEquals(scans.length, 4);
+  });
+  await acquire;
+  await release;
+  assertEquals(scans.length, 4);
+});
+
+test("lockRunKeyOf: featureKey verbatim, planKey prefixed plan:, neither → null (issue #1317)", () => {
+  assertEquals(lockRunKeyOf({ featureKey: "o/r#1" }), "o/r#1");
+  assertEquals(lockRunKeyOf({ planKey: "o/r#1" }), "plan:o/r#1");
+  assertEquals(lockRunKeyOf({ featureKey: null, planKey: null }), null);
+});
+
+test("nwf cancel of a plan-fanout instance frees its bound plan lock (issue #1317)", async () => {
+  const { data, raw, engine } = world();
+  const runKey = lockRunKeyOf({ planKey: "o/r#9" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "plan-p" })).granted, true);
+  assertEquals(await releaseRepoLocksForProcess(data, engine, "plan-p"), 1);
+  assertEquals(await liveRepoLocksForProcess(data, "plan-p"), 0);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(runKey) as { state: string }).state, "released");
+});
+
+test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnation (cancel before acquire, stale restart)", async () => {
+  const { data, raw, engine } = world();
+  const plan = (key: string, status: string, processKey: string | null) =>
+    raw
+      .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES (?, ?, 9, 'u', ?, ?, 't', 't')`)
+      .run(key, REPO, status, processKey);
+  const count = () => (raw.prepare(`SELECT COUNT(*) AS n FROM repo_locks WHERE state IN ('held','queued')`).get() as { n: number }).n;
+  // Cancelled before its delayed acquire ran: nothing is created.
+  plan("o/r#9", "abandoned", "p1");
+  const cancelled = lockRunKeyOf({ planKey: "o/r#9" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: cancelled, mode: "exclusive", processKey: "p1" })).granted, false);
+  assertEquals(count(), 0);
+  // Restarted plan: the old instance's stale acquire cannot bind or overwrite the new one's lock.
+  plan("o/r#8", "dispatched", "p-new");
+  const restarted = lockRunKeyOf({ planKey: "o/r#8" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: restarted, mode: "exclusive", processKey: "p-new" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: restarted, mode: "shared", processKey: "p-old" })).granted, false);
+  const row = raw.prepare(`SELECT state, mode, process_key FROM repo_locks WHERE run_key = ?`).get(restarted) as Record<string, string>;
+  assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
 });

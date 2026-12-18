@@ -8,13 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isConfirmedMerged, listOpenPrs, mergePr } from "./github.ts";
 
-async function withGhStub<T>(prView: string, fn: () => Promise<T>): Promise<T> {
+async function withGhStub<T>(prView: string, fn: () => Promise<T>, prViewCmd = `echo '${prView}'`): Promise<T> {
   const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
   const script = `#!/usr/bin/env bash
 if [[ "$*" == *"pr merge"* ]]; then
   exit 0
 elif [[ "$*" == *"pr view"* ]]; then
-  echo '${prView}'
+  ${prViewCmd}
 else
   echo "unexpected gh args: $*" >&2
   exit 1
@@ -113,5 +113,62 @@ test("#1222 one canonical predicate: liveness (readPrState) agrees with isConfir
     globalThis.fetch = prev;
     if (prevGh === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevGh;
+  }
+});
+
+// Issue #1246 review: the merge call's deadline must also bound the post-merge confirmation read —
+// a hung confirmation otherwise pins the transport and the per-PR write fence indefinitely.
+test("#1246 mergePr (gh): a hung post-merge confirmation is cut at the merge deadline -> queued", async () => {
+  const t0 = Date.now();
+  const res = await withGhStub("", () => mergePr("o/r", 1137, "", { ...OPTS, timeoutMs: 400 }), "exec sleep 30");
+  assert.equal(res?.outcome, "queued", "an unconfirmed (timed-out) merge stays uncertain/queued, never terminal");
+  assert.ok(Date.now() - t0 < 10_000, `bounded by the deadline (took ${Date.now() - t0} ms)`);
+});
+
+test("#1246 mergePr (REST): a hung confirmation after an accepted-but-unmerged PUT is aborted at the deadline", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  let confirmAborted = false;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === "PUT") return new Response(JSON.stringify({ merged: false }), { status: 200 });
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        confirmAborted = true;
+        reject(new Error("aborted"));
+      });
+    });
+  }) as typeof fetch;
+  try {
+    const res = await mergePr("o/r", 1137, "test-token", { ...OPTS, timeoutMs: 300 });
+    assert.equal(res?.outcome, "queued");
+    assert.equal(confirmAborted, true, "the confirmation transport is cancelled at the deadline");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+});
+
+test("#1246 mergePr (REST): a non-2xx body read that fails past the deadline is an uncertain block, not a throw", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = (async () => {
+    const body = new ReadableStream({
+      start(c) {
+        c.error(new Error("aborted mid-body"));
+      },
+    });
+    return new Response(body, { status: 502, statusText: "Bad Gateway" });
+  }) as typeof fetch;
+  try {
+    const res = await mergePr("o/r", 1137, "test-token", { ...OPTS, timeoutMs: 300 });
+    assert.equal(res?.outcome, "blocked");
+    assert.equal(res && "uncertain" in res ? res.uncertain : undefined, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
   }
 });

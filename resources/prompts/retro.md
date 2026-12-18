@@ -21,7 +21,7 @@ The job payload (stdin JSON) carries:
 
 - `variables.planKey` — the epic's key, e.g. `owner/repo#123`.
 - `variables.repo` — the **target repo** `owner/repo` you will open a promotion PR against.
-- `variables.issueUrl` — the epic's source issue, for context (`gh issue view <ref> --comments`).
+- `variables.issueUrl` — the epic's source issue, for context (`gh issue view <ref> --json title,body,state,labels,comments`).
 - **`variables.retroDigest`** — appended to this prompt below the `---` separator: the epic's
   accumulated knowledge already gathered for you — the `learning` entries agents posted, the
   constraints and contract changes they discovered, and the files they touched beyond their
@@ -33,7 +33,7 @@ You have `gh` / git authenticated for the target repository.
 
 1. **Read the digest** (below the separator). Also read prior retros for cross-epic recurrence:
    look for an `AGENTS.md` "Learnings" / "Gotchas" section already in the repo, and skim recent
-   merged PRs titled like `retro:` — a lesson that keeps recurring across epics is the highest-
+   merged PRs titled like `docs(retro):` (or the older `retro:`) — a lesson that keeps recurring across epics is the highest-
    value promotion.
 2. **Cluster and dedupe.** Group the raw learnings into distinct lessons. A lesson mentioned by
    several agents, or one that also appears in a prior retro, ranks highest. Drop one-offs that are
@@ -54,10 +54,17 @@ You have `gh` / git authenticated for the target repository.
    - **A CI step** — if the lesson is "this class of mistake should never merge", add a guard/gate
      so CI catches it mechanically. Prefer this for anything a machine can check.
    Pick the *most enforceable* home a lesson supports: CI gate > script > doc.
+   **Work in your current working directory**: the harness has already cloned `variables.repo` and
+   checked out your promotion branch (`retro/<epic>`). Commit your promotions there (do not create a
+   scratch clone — only the provisioned checkout is pushed by the supervisor), and report that branch.
 5. **Open ONE pull request** against `variables.repo` with `gh pr create --head <your branch>` (always pass `--head`), collecting your
    promotions. Keep it small and reviewable — this is a **human-reviewed** PR; you propose, a human
-   decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `retro: <short summary>`.
+   decides. Sign off (DCO: `git commit -s`). Link the epic issue. Title it `docs(retro): <short summary>` (lowercase first letter — the Conventional PR title check rejects a `retro:` type).
    Do **not** request Copilot review yourself and do **not** merge it.
+   **If `gh pr create --head <your branch>` fails because the branch is not on the remote yet** (the supervisor pushes
+   your branch only *after* the round), do not retry or escalate: report `status: "filed"` with your
+   `branch` and **omit `pr`**. The retro process opens (or adopts) the promotion PR from your pushed
+   branch after the round.
 6. Clean up any scratch clone/worktree you created.
 
 ## When there's nothing worth promoting
@@ -76,20 +83,53 @@ environment variable:
 {
   "status": "filed",
   "summary": "Promoted 3 lessons: regen-before-build (AGENTS.md), nextest gate (CI), migration-order note (AGENTS.md).",
-  "pr": "owner/repo#789"
+  "pr": "owner/repo#789",
+  "branch": "retro/<short-slug>"
 }
 ```
 
 Rules:
 
 - `status` — one of:
-  - `filed` — you opened a promotion PR. Set `pr`.
+  - `filed` — you opened a promotion PR (set `pr`), or committed a promotion branch whose PR could
+    not be created yet because the branch was not pushed (omit `pr`, set `branch`).
   - `skipped` — nothing durable enough to promote. Explain in `summary`; omit `pr`.
   - `blocked` — you could not proceed (e.g. no write access to the target repo). Explain in
     `summary`; omit `pr`.
 - `pr` — the promotion PR as `owner/repo#<number>` (or its URL), for `filed`. Omit / null it
   otherwise.
+- `branch` — the promotion branch you committed to, for `filed` (always set it).
 - `summary` — a short human-readable result naming the lessons you promoted (or why you skipped).
+
+### Optional: `processObservations` — feed-forward process hypotheses
+
+Alongside the promotion, you MAY add a `processObservations` array: within-epic observations about
+the *process* (decomposition, waves, gates, hand-offs) for the ProcessOS domain-signal plane. They
+are **hypotheses** the plane measures across epics — never fixes, never cross-epic claims. Omit the
+field when you have none.
+
+```json
+"processObservations": [
+  {
+    "observation": "9 stations each shipped an independent package, consolidated to 1 post-epic.",
+    "role": "decision",
+    "classHint": "redundant-recompute",
+    "scope": { "wave": 0, "actor": "planner" },
+    "evidence": ["owner/repo#217 (9→1 consolidation, 0 external consumers of the split)"],
+    "candidateAction": "planner: gate new published units on a consumer-facing justification",
+    "confidence": 0.8
+  }
+]
+```
+
+- `observation` (required) — the within-epic finding.
+- `role` — one of `knowledge`, `claim`, `constraint`, `defect`, `handoff`, `decision`, `note`
+  (anything else is recorded as `note`). `classHint` — optional generic pattern class
+  (`redundant-recompute`, `contention`, `defect`, …). Never an app-specific kind.
+- `scope` — flat dimensions such as `wave` and `actor` (the authoring task).
+- `evidence` — the blackboard entries, deltas, escalations or PRs it is derived from.
+- `candidateAction` — the process change it suggests. `confidence` — 0..1.
+- The app stamps every observation `origin: "agent-retro"`; you do not set it.
 
 You are advisory: you never block a fleet, and every change you propose is a human's to accept.
 Promote what will genuinely save the next contributor time; leave the rest.
@@ -121,3 +161,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

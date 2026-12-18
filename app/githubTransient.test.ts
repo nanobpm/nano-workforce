@@ -112,14 +112,14 @@ test("budget: an unchanged GET is served from the ETag cache via a free 304", as
     return new Response('[{"id":1}]', { status: 200, headers: { etag: '"v1"', "x-ratelimit-remaining": "4999" } });
   };
   const url = "https://api.github.com/repos/o/r/pulls/1/reviews?per_page=100";
-  const a = await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake);
-  const b = await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake);
+  const a = await githubFetch(url, { site: "test.etag", headers: { authorization: "Bearer t" } }, fake);
+  const b = await githubFetch(url, { site: "test.etag", headers: { authorization: "Bearer t" } }, fake);
   assertEquals(await a.json(), [{ id: 1 }]);
   assertEquals(b.status, 200);
   assertEquals(await b.json(), [{ id: 1 }]);
   assertEquals(seen, [null, '"v1"']);
   // A different token never shares the cached body.
-  await githubFetch(url, { headers: { authorization: "Bearer other" } }, fake);
+  await githubFetch(url, { site: "test.etag", headers: { authorization: "Bearer other" } }, fake);
   assertEquals(seen[2], null);
 });
 
@@ -132,11 +132,11 @@ test("budget: a 304 carrying a fresh Link header replaces the cached pagination 
     return new Response(null, { status: 304, headers: { link: '<https://api.github.com/x?page=2>; rel="next"' } });
   };
   const url = "https://api.github.com/repos/o/r/issues/1/timeline?per_page=100";
-  await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake);
-  const b = await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake);
+  await githubFetch(url, { site: "test.etag", headers: { authorization: "Bearer t" } }, fake);
+  const b = await githubFetch(url, { site: "test.etag", headers: { authorization: "Bearer t" } }, fake);
   assertStringIncludes(b.headers.get("link") ?? "", 'rel="next"');
   const fake304NoLink = async () => new Response(null, { status: 304 });
-  const c = await githubFetch(url, { headers: { authorization: "Bearer t" } }, fake304NoLink);
+  const c = await githubFetch(url, { site: "test.etag", headers: { authorization: "Bearer t" } }, fake304NoLink);
   assertStringIncludes(c.headers.get("link") ?? "", 'rel="next"');
 });
 
@@ -346,7 +346,7 @@ test("classify: a mid-stream disconnect (TypeError: terminated, socket error in 
   const fake = async () => new Response(body, { status: 200, headers: { etag: '"x"' } });
   let thrown: unknown;
   try {
-    await githubFetch("https://api.github.com/x", {}, fake);
+    await githubFetch("https://api.github.com/x", { site: "test.stream" }, fake);
   } catch (e) {
     thrown = e;
   }

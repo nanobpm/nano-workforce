@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   deriveNodeProgress,
+  pollEveryFromSeed,
   ENGINE_MAX_CALLS,
   ENGINE_MAX_IN_FLIGHT,
   createReadLimiter,
@@ -17,6 +18,7 @@ import {
   renderProgressMermaid,
   type VariableFact,
 } from "./deliveryGraphProgress.ts";
+import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 const PIK = "100";
 const NODES: ResolvedNodeRef[] = [
@@ -175,6 +177,20 @@ test("an expired wait's `__esc__wait` twin is classified as a timeout escalation
   assert.equal(landed?.state, "escalated");
 });
 
+test("a queue-wait `__esc__queue` twin is classified as a capacity escalation", () => {
+  const out = deriveNodeProgress({
+    nodes: NODES,
+    processInstanceKey: PIK,
+    elements: [{ elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" }],
+    variables: [],
+    userTasks: [{ userTaskKey: "u9", elementId: "delivery-human-task__n2__esc__queue" }],
+    incidents: [],
+  });
+  const landed = out.find((n) => n.id === "landed");
+  assert.equal(landed?.escalation?.reason, "capacity");
+  assert.equal(landed?.state, "escalated");
+});
+
 test("a no-emits converge connector reports the PR it resolved from its task-local inputs", () => {
   const nodes = [{ id: "merge", kind: "connector" as const, element: "n5", emits: [], dependsOn: [] }];
   const mk = (payload: string, boundFacts: string) =>
@@ -272,12 +288,12 @@ test("a __proto__ fact name or wait-node id is kept as an own property, not swal
   assert.equal(nodes[0]?.pollEvery, "PT1M");
 });
 
-test("an unconfigured wait node never reads an inherited cadence", () => {
+test("an unconfigured wait node never reads an inherited cadence (falls back to the default)", () => {
   const nodes = deriveNodeProgress({
     nodes: [{ id: "constructor", kind: "wait", element: "n0", emits: [], dependsOn: [] }],
     processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: {},
   });
-  assert.equal(nodes[0]?.pollEvery, null);
+  assert.equal(nodes[0]?.pollEvery, DEFAULT_PROBE_POLL_EVERY);
 });
 
 /** A fake engine that, like the real one behind the urban client, answers every search with ONE page. */
@@ -645,4 +661,137 @@ test("numeric engine keys (scopeKey / elementInstanceKey) are normalised so root
   const build = nodes.find((n) => n.id === "build");
   assert.deepEqual(build?.boundFacts, { pr: "a/b#7" });
   assert.deepEqual(build?.childRunKeys, ["a/b#7", "a/b#8"]);
+});
+
+test("issue #1080: a wait without a configured cadence reports the compiler's default polling cadence", () => {
+  const nodes = deriveNodeProgress({
+    nodes: [{ id: "w", kind: "wait", element: "n0", emits: [], dependsOn: [] }],
+    processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: {},
+  });
+  assert.equal(nodes[0]?.pollEvery, DEFAULT_PROBE_POLL_EVERY);
+  assert.equal(nodes[0]?.pollEveryDefaulted, true);
+  const configured = deriveNodeProgress({
+    nodes: [{ id: "w", kind: "wait", element: "n0", emits: [], dependsOn: [] }],
+    processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: { w: "PT5M" },
+  });
+  assert.equal(configured[0]?.pollEvery, "PT5M");
+  assert.equal(configured[0]?.pollEveryDefaulted, undefined);
+});
+
+test("issue #1080: after the wait times out, the last pre-timeout loop probe is marked preTimeout", () => {
+  const base = {
+    nodes: NODES,
+    processInstanceKey: PIK,
+    userTasks: [],
+    incidents: [],
+  };
+  const loopVars: VariableFact[] = [
+    { name: "ready", value: "false", scopeKey: "4" },
+    { name: "detail", value: '"still open"', scopeKey: "4" },
+  ];
+  const timedOut = deriveNodeProgress({
+    ...base,
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "TERMINATED" },
+      { elementId: "n2_lastAttempt", elementInstanceKey: "7", state: "ACTIVE" },
+    ],
+    variables: loopVars,
+  });
+  assert.deepEqual(timedOut.find((n) => n.id === "landed")?.lastProbe, { ready: false, detail: "still open", observed: null, preTimeout: true });
+  const finalDone = deriveNodeProgress({
+    ...base,
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "TERMINATED" },
+      { elementId: "n2_lastAttempt", elementInstanceKey: "7", state: "COMPLETED" },
+    ],
+    variables: [...loopVars, { name: "ready", value: "false", scopeKey: "3" }, { name: "detail", value: '"final"', scopeKey: "3" }],
+  });
+  assert.deepEqual(finalDone.find((n) => n.id === "landed")?.lastProbe, { ready: false, detail: "final", observed: null });
+  const escalated = deriveNodeProgress({
+    ...base,
+    userTasks: [{ userTaskKey: "9", elementId: "delivery-human-task__n2__esc__wait" }],
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "TERMINATED" },
+    ],
+    variables: loopVars,
+  });
+  assert.equal(escalated.find((n) => n.id === "landed")?.lastProbe?.preTimeout, true);
+});
+
+test("issue #1080: default provenance rides the runner seed, not the duration (an explicit PT15S is not defaulted)", () => {
+  const w = [{ id: "w", kind: "wait" as const, element: "n0", emits: [], dependsOn: [] }, { id: "x", kind: "wait" as const, element: "n1", emits: [], dependsOn: [] }];
+  const seed = pollEveryFromSeed(JSON.stringify({ n0: { probePollEvery: DEFAULT_PROBE_POLL_EVERY, probePollEveryDefaulted: true }, n1: { probePollEvery: DEFAULT_PROBE_POLL_EVERY, probePollEveryDefaulted: false } }), w);
+  const nodes = deriveNodeProgress({ nodes: w, processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: seed?.byNode, pollEveryDefaultedNodes: seed?.defaulted });
+  assert.deepEqual([nodes[0]?.pollEvery, nodes[0]?.pollEveryDefaulted], [DEFAULT_PROBE_POLL_EVERY, true]);
+  assert.deepEqual([nodes[1]?.pollEvery, nodes[1]?.pollEveryDefaulted], [DEFAULT_PROBE_POLL_EVERY, undefined]);
+});
+
+test("issue #1080: an unavailable or unparseable seed leaves the cadence unknown (null, no default flag)", () => {
+  const w = [{ id: "w", kind: "wait" as const, element: "n0", emits: [], dependsOn: [] }];
+  assert.equal(pollEveryFromSeed(undefined, w), undefined);
+  assert.equal(pollEveryFromSeed('{"n0":{"probePo', w), undefined);
+  const nodes = deriveNodeProgress({ nodes: w, processInstanceKey: PIK, elements: [], variables: [], userTasks: [], incidents: [], pollEveryByNode: undefined });
+  assert.equal(nodes[0]?.pollEvery, null);
+  assert.equal(nodes[0]?.pollEveryDefaulted, undefined);
+});
+
+test("#1028 a skipped agent and the no-op connector / wait downstream of it show as skipped, not satisfied", () => {
+  const nodes = deriveNodeProgress({
+    nodes: [
+      { id: "open-1", kind: "agent", element: "n0", emits: [{ name: "pr", type: "pr" }], dependsOn: [] },
+      { id: "land", kind: "connector", element: "n1", emits: [], dependsOn: ["open-1"] },
+      { id: "merged", kind: "wait", element: "n2", emits: [], dependsOn: ["land"] },
+      { id: "after", kind: "agent", element: "n3", emits: [], dependsOn: ["merged"] },
+    ],
+    processInstanceKey: PIK,
+    elements: [
+      { elementId: "n0", elementInstanceKey: "1", state: "COMPLETED" },
+      { elementId: "n1", elementInstanceKey: "2", state: "COMPLETED" },
+      { elementId: "n2", elementInstanceKey: "3", state: "COMPLETED" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "COMPLETED" },
+      { elementId: "n3", elementInstanceKey: "5", state: "COMPLETED" },
+    ],
+    variables: [
+      { name: "n0_status", value: '"skipped"', scopeKey: PIK },
+      { name: "n3_status", value: '"opened"', scopeKey: PIK },
+      { name: "connectorOutcome", value: '"skipped"', scopeKey: "2" },
+      { name: "ready", value: "true", scopeKey: "4" },
+      { name: "detail", value: '"diagnostic only"', scopeKey: "4" },
+      { name: "waitSkipped", value: "true", scopeKey: "4" },
+    ],
+    userTasks: [],
+    incidents: [],
+  });
+  const by = new Map(nodes.map((n) => [n.id, n.state]));
+  assert.deepEqual(Object.fromEntries(by), { "open-1": "skipped", land: "skipped", merged: "skipped", after: "satisfied" });
+});
+
+test("#1028 readEngineFacts reads each agent's status so a completed skipped agent projects as skipped", async () => {
+  const elements: ElementInstanceFact[] = [{ elementId: "n1", elementInstanceKey: "2", state: "COMPLETED" }];
+  const variables: VariableFact[] = [{ name: "n1_status", value: '"skipped"', scopeKey: PIK }];
+  const read = await readEngineFacts(pagedEngine({ elements, variables }), PIK, NODES);
+  assert(read.variables.some((v) => v.name === "n1_status"), "the agent status var is read on the /status path");
+  const by = new Map(deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).map((n) => [n.id, n]));
+  assert.equal(by.get("build")?.state, "skipped");
+});
+
+test("PR #1302 review: a wait whose detail LOOKS like a skip diagnostic but carries no typed waitSkipped is satisfied, not skipped", () => {
+  const nodes = deriveNodeProgress({
+    nodes: [{ id: "merged", kind: "wait", element: "n2", emits: [], dependsOn: [] }],
+    processInstanceKey: PIK,
+    elements: [
+      { elementId: "n2", elementInstanceKey: "3", state: "COMPLETED" },
+      { elementId: "n2_probeLoop", elementInstanceKey: "4", state: "COMPLETED" },
+    ],
+    variables: [
+      { name: "ready", value: "true", scopeKey: "4" },
+      { name: "detail", value: '"wait gate: skipped — upstream producer skipped (no target to wait on)"', scopeKey: "4" },
+    ],
+    userTasks: [],
+    incidents: [],
+  });
+  assert.equal(nodes[0]?.state, "satisfied");
 });

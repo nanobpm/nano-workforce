@@ -24,7 +24,7 @@ import ts from "typescript";
 const PROCESS_DIR = "resources/processes";
 const SOURCE_ROOTS = ["app", "workers", "operations", "actions"];
 /** Spread helpers that only emit the reserved `io.nanobpm.agentTask` harness envelope (app/repoEnvelope.ts). */
-const RESERVED_ENVELOPE_BUILDERS: ReadonlySet<string> = new Set(["repoEnvelopeVars", "requireRepoEnvelopeVars"]);
+const RESERVED_ENVELOPE_BUILDERS: ReadonlySet<string> = new Set(["repoEnvelopeVars", "requireRepoEnvelopeVars", "agentNodeRepoEnvelope"]);
 
 interface StartEnvelope {
   readonly file: string;

@@ -99,6 +99,15 @@ test("#511: the page binds the Staged proposals node to the staged App-View side
   assert(staged?.props?.standalone === "./delivery-graphs/staged-standalone.html", "it has the staged standalone sidecar");
 });
 
+test("the Staged proposals node renders above the compose node", () => {
+  const page = JSON.parse(PAGE_JSON) as { nodes: Array<Record<string, any>> };
+  const ids = page.nodes.map((n) => n.id);
+  const staged = ids.indexOf("delivery-graphs-staged");
+  const compose = ids.indexOf("delivery-graphs-compose");
+  assert(staged >= 0 && compose >= 0, "both nodes must exist");
+  assert(staged < compose, "staged proposals must come before the composer");
+});
+
 test("#511/#279/#467: the staged list door default is module-anchored to the app root", () => {
   assertModuleAnchored("stagedUrl", "app/api/delivery-graph/staged");
 });

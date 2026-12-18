@@ -1,7 +1,7 @@
 // Guard coverage for the off-main-thread BPMN autolayout (issue #854). `layoutBpmn`
 // (`bpmn-auto-layout`) is superlinear and used to run SYNCHRONOUSLY on the app's event loop inside
 // `compileDeliveryGraph` → `layoutDeliveryDiagram`, freezing the whole app (no HTTP, no poll passes)
-// for the entire layout — a 3287ms single gap locally on the 54-node merlin graph, minutes under load
+// for the entire layout — a 3287ms single gap locally on the 54-node production graph, minutes under load
 // (#852). It now runs in a `node:worker_threads` worker bounded by a timeout. These tests assert:
 //   • the event loop KEEPS TICKING (bounded max gap) while a large graph lays out off-thread — the
 //     core liveness property this fixes,

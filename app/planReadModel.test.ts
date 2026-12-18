@@ -25,6 +25,7 @@
 //   4. PAGE BINDINGS — the operator pages bind the derived VIEWs (`plan_read_model`, `plan_wave_summary`,
 //      `plan_wave_tasks`), never the raw `plans` table.
 import { readFileSync } from "node:fs";
+import { runCancellationByKey } from "./runTerminal.ts";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -49,7 +50,7 @@ const READ_MODEL_ACK_PASSTHROUGH_MIGRATION = "100_plan_read_model_pass_acknowled
 // The LATEST migration defining plan_read_model (urban 0.100 / nano-ide#625 un-COALESCEd predicates):
 // re-emits 100's body with the current sqlSelectFor output. The DRIFT GUARDs read THIS file — 097/100
 // are immutable history whose frozen bodies legitimately lag the declaration.
-const READ_MODEL_LATEST_MIGRATION = "150_plan_read_model_uncoalesced_predicates.sql";
+const READ_MODEL_LATEST_MIGRATION = "182_run_read_models_cancelled_status.sql";
 // The forward chain whose net effect the end-to-end tests exercise: the original hand-authored VIEWs
 // (059/060/061/074/080), the declare-once supersessions (082/083), then the terminal-dismiss
 // supersession (097), then the `acknowledged_at` pass-through (100). Mirrors the runtime migrator.
@@ -64,7 +65,7 @@ const MIGRATION_CHAIN = [
   "084_plan_wave_tasks_effective_status.sql",
   READ_MODEL_MIGRATION,
   READ_MODEL_ACK_PASSTHROUGH_MIGRATION,
-  READ_MODEL_LATEST_MIGRATION,
+  "150_plan_read_model_uncoalesced_predicates.sql",
 ];
 
 // The base `plans` / `plan_tasks` / `pull_requests` shapes the VIEWs read, plus a stand-in for the
@@ -73,6 +74,12 @@ const MIGRATION_CHAIN = [
 // terminated instance ⇒ `abandoned` while base `status` stays frozen). The vestigial stored
 // `list_bucket`/`ack_open` columns (#439) are present so a test can seed STALE values and prove the
 // VIEW ignores them.
+function planViewSql(): string {
+  const sql = MIG(READ_MODEL_LATEST_MIGRATION);
+  const start = sql.indexOf("CREATE VIEW plan_read_model AS");
+  return `DROP VIEW IF EXISTS plan_read_model;\n${sql.slice(start, sql.indexOf(";", start) + 1)}`;
+}
+
 function viewDb(): DatabaseSync {
   const db = new DatabaseSync(":memory:");
   db.exec(
@@ -102,6 +109,12 @@ function viewDb(): DatabaseSync {
        SELECT p.*, COALESCE(p.derived_status_override, p.status) AS derived_status FROM pull_requests p;`,
   );
   for (const m of MIGRATION_CHAIN) db.exec(MIG(m));
+  db.exec(MIG("143_run_cancellations.sql"));
+  db.exec(MIG("145_run_cancellations_committed.sql"));
+  db.exec(runCancellationByKey.viewDdl());
+  // 171 re-creates all three run read models; only the plan VIEW's dependencies exist here, so apply
+  // just its plan_read_model statement (the drift guard still reads the whole file).
+  db.exec(planViewSql());
   return db;
 }
 
@@ -334,6 +347,12 @@ test("FRAMEWORK PARITY GUARD: each plan-family rollup's VIEW and TS reduce agree
   }
 });
 
+const CANCELLATION_SAMPLES: Array<Array<Record<string, unknown>>> = [
+  [],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "no longer needed", committed: 1 }],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "provisional", committed: 0 }],
+];
+
 test("FRAMEWORK PARITY GUARD: planReadModel's SQL and TS lowerings agree over the status × counts × ack matrix (assertReadModelParity)", () => {
   const samples: ParitySample[] = [];
   for (const status of ["planning", "dispatched", "done", "failed", "abandoned"]) {
@@ -346,10 +365,12 @@ test("FRAMEWORK PARITY GUARD: planReadModel's SQL and TS lowerings agree over th
           { prs_opened: 2, prs_merged: 1, prs_in_flight: 0 },
         ]) {
           for (const wp of [[], [{ plan_key: "self", wave_count: 5, current_wave: 2 }]]) {
-            samples.push({
-              baseRow: { plan_key: "self", status, derived_status, acknowledged_at },
-              lookups: { dc: [{ plan_key: "self", ...dc }], wp },
-            });
+            for (const cx of CANCELLATION_SAMPLES) {
+              samples.push({
+                baseRow: { plan_key: "self", process_key: "pk-self", status, derived_status, acknowledged_at },
+                lookups: { dc: [{ plan_key: "self", ...dc }], wp, cx },
+              });
+            }
           }
         }
       }
@@ -584,4 +605,24 @@ test("the app/delivery.ts adapters route through the framework backends (planDel
   assertEquals({ prsOpened: r.prsOpened, prsMerged: r.prsMerged, prsInFlight: r.prsInFlight }, { prsOpened: 3, prsMerged: 1, prsInFlight: 2 });
   assertEquals(r.delivery, "converging");
   assertEquals(r.label, "1/3 slices merged, 2 converging");
+});
+
+// ── issue #995: operator-cancel fold ───────────────────────────────────────────────────────────────
+
+test("issue #995 — epic: an operator-cancelled run (terminated + COMMITTED run_cancellations row) reads `cancelled` with who/when/why; an uncommitted row or a plain out-of-band terminate stays `abandoned`", () => {
+  const db = viewDb();
+  const seed = (key: string, pk: string) =>
+    db.prepare("INSERT INTO plans (plan_key, process_key, status, derived_status_override) VALUES (?, ?, ?, 'abandoned')").run(key, pk, "dispatched");
+  seed("k-cancel", "pk-cancel");
+  seed("k-prov", "pk-prov");
+  seed("k-oob", "pk-oob");
+  const cx = db.prepare("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES (?, 'plans', 'jwulf', ?, '2026-12-01T00:00:00Z', ?)");
+  cx.run("pk-cancel", "superseded", 1);
+  cx.run("pk-prov", "provisional", 0);
+  const row = (key: string) =>
+    db.prepare("SELECT status, cancelled_by, cancelled_at, cancel_reason FROM plan_read_model WHERE plan_key = ?").get(key) as Record<string, unknown>;
+  assertEquals({ ...row("k-cancel") }, { status: "cancelled", cancelled_by: "jwulf", cancelled_at: "2026-12-01T00:00:00Z", cancel_reason: "superseded" });
+  assertEquals({ ...row("k-prov") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  assertEquals({ ...row("k-oob") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  db.close();
 });

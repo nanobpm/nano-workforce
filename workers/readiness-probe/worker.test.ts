@@ -2,8 +2,8 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { parseProbe } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind } from "./worker.ts";
+import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withLineage } from "./worker.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -357,4 +357,148 @@ test("#1055 probeResultVars: a poll with no observation CLEARS `observed` (empty
   assertEquals("observed" in second, true, "observed must be emitted even when absent");
   assertEquals(second.observed, "");
   assertEquals(second.detail, "d2");
+});
+
+test("#1141 probeSingleShot: a probe that cannot observe its target fails the job (incident), never not-ready", async () => {
+  const probe = parseProbe({ kind: "capability", target: "github-releases:o/r", match: { package: "pkg", capabilityRef: "o/r#65" } });
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 500, body: "" };
+    },
+    async run() {
+      return { code: 1, stdout: "", stderr: "gh: Bad credentials (HTTP 401)" };
+    },
+  };
+  const warns: string[] = [];
+  let published = false;
+  await assertRejects(
+    () =>
+      probeSingleShot({
+        probe,
+        exec,
+        env: {},
+        publish: async () => {
+          published = true;
+        },
+        warn: (m) => warns.push(m),
+      }),
+    ProbeUnobservableError,
+    "HTTP 401",
+  );
+  assert(!published);
+  assertEquals(warns.length, 1);
+});
+
+test("#1141 withLineage: wires an in-process lineage read over app data", async () => {
+  const base: ProbeExec = {
+    async httpGet() {
+      return { status: 401, body: "" };
+    },
+    async run() {
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  const own: ProbeExec = { ...base, readLineage: async () => ({ items: [] }) };
+  assertEquals(withLineage(own, {} as never), own, "an executor with its own lineage read keeps it");
+  assert(typeof withLineage(base, {} as never).readLineage === "function");
+});
+
+// Drive the REAL adapter callback through probeOnce: the epic gate must open on a matching merged
+// lineage thread and stay closed otherwise. The sentinel proves the callback actually ran (a test
+// that never invokes it would otherwise pass vacuously).
+for (const c of [
+  { name: "matching merged lineage OPENS the epic gate", stage: "merged", root: "o/r#3", ready: true },
+  { name: "an unmerged lineage keeps the epic gate CLOSED", stage: "converging", root: "o/r#3", ready: false },
+  { name: "a lineage for another root keeps the epic gate CLOSED", stage: "merged", root: "o/r#99", ready: false },
+]) {
+  test(`#1141 withLineage adapter callback: ${c.name}`, async () => {
+    const data = { sentinel: "app.data" };
+    const seen: Array<{ data: unknown; root: string }> = [];
+    let httpCalls = 0;
+    const base: ProbeExec = {
+      async httpGet() {
+        httpCalls++;
+        return { status: 401, body: "" };
+      },
+      async run() {
+        return { code: 1, stdout: "", stderr: "" };
+      },
+    };
+    const read = (async (d: unknown, root: string) => {
+      seen.push({ data: d, root });
+      return root === c.root ? { rootRequestKey: root, kind: "epic", stage: c.stage, active: false, prCount: 2 } : null;
+    }) as unknown as Parameters<typeof withLineage>[2];
+    const exec = withLineage(base, data as never, read);
+    const r = await probeOnce(parseProbe({ kind: "epic", target: "o/r#3" }), exec, {});
+    assertEquals(seen.length, 1, "sentinel: the adapter callback must be invoked exactly once");
+    assertEquals(seen[0].data, data, "the callback reads the app's own data layer");
+    assertEquals(seen[0].root, "o/r#3");
+    assertEquals(httpCalls, 0, "no HTTP self-call");
+    assertEquals(r.ready, c.ready, r.detail);
+  });
+}
+
+test("skippedTargetDetail: skipped producer with null/blank target yields the skip detail", () => {
+  for (const target of [null, undefined, "", "   "]) {
+    const d = skippedTargetDetail({ kind: "pr", skipped: true, target });
+    assert(d !== null && d.includes("upstream producer skipped"));
+  }
+});
+
+test("skippedTargetDetail: a real target is always probed, even when marked skipped", () => {
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: true, target: "https://github.com/o/r/pull/1" }), null);
+});
+
+test("skippedTargetDetail: skipped absent/false/non-true or non-object probe → probe normally", () => {
+  assertEquals(skippedTargetDetail({ kind: "pr", target: null }), null);
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: false, target: null }), null);
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: "true", target: null }), null);
+  assertEquals(skippedTargetDetail(null), null);
+  assertEquals(skippedTargetDetail("x"), null);
+});
+
+test("readGateKey: blank gateKey throws (skipped path fails closed like the normal path)", () => {
+  for (const gateKey of [undefined, null, "", "  "]) {
+    let threw = false;
+    try { readGateKey({ gateKey }); } catch { threw = true; }
+    assert(threw);
+  }
+  assertEquals(readGateKey({ gateKey: " g " }), " g ");
+});
+
+test("PR #1302 review: a skipped wait publishes the TYPED waitSkipped flag and binds no value", async () => {
+  const published: Record<string, unknown>[] = [];
+  const app = {
+    log: { info() {}, warn() {} },
+    engine: { async publishMessage(m: { variables: Record<string, unknown> }) { published.push(m.variables); } },
+  };
+  const job = { variables: { probe: { kind: "pr", target: null, skipped: true }, gateKey: "g1", probeTimeout: "PT30M" } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(job as any, app as any);
+  assertEquals(out.waitSkipped, true);
+  assertEquals(published.length, 1);
+  assertEquals(published[0]?.waitSkipped, true);
+  for (const k of ["resolvedArtifact", "mergedSha", "closingPr", "prCount"]) {
+    assertEquals(published[0]?.[k], undefined, `a skipped wait releases no ${k}`);
+    assertEquals(Reflect.get(out, k), undefined, `a skipped wait returns no ${k}`);
+  }
+});
+
+test("PR #1302 review: a malformed bound target fails the bind with a clear error (never parked, never released)", async () => {
+  for (const target of [42, true, { a: 1 }, ["x"]]) {
+    for (const skipped of [true, undefined]) {
+      const app = {
+        log: { info() {}, warn() {} },
+        engine: { async publishMessage() { throw new Error("must never publish"); } },
+      };
+      const job = { variables: { probe: { kind: "pr", target, skipped }, gateKey: "g1", probeTimeout: "PT30M" } };
+      let err: unknown;
+      // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+      try { await handler(job as any, app as any); } catch (e) { err = e; }
+      assert(err instanceof Error && err.message.includes("malformed bound target"), `${JSON.stringify(target)} must fail the bind`);
+    }
+  }
+  assertWellFormedTarget(null);
+  assertWellFormedTarget(undefined);
+  assertWellFormedTarget("https://github.com/o/r/pull/1");
 });

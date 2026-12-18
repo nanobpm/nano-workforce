@@ -4,7 +4,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { FRICTION_NOTES_BEGIN, frictionNotesBlock, withFrictionNotes } from "../app/frictionNotes.ts";
+import { PUBLIC_HYGIENE_BEGIN, publicArtefactHygieneBlock, withPublicArtefactHygiene } from "../app/publicArtefactHygiene.ts";
 import { applyPushContract, CODE_CHANGING_PROMPTS, PUSH_CONTRACT_BEGIN, pushContractBlock, withPushContract, withoutPushContract } from "../app/pushContract.ts";
+import { applyWorkspaceContract, PR_WORKSPACE_PROMPTS, WORKSPACE_CONTRACT_BEGIN, workspaceContractBlock } from "../app/workspaceContract.ts";
 import { PROMPTS_DIR, staleFragmentFiles } from "./sync-prompt-fragments.ts";
 
 test("every resources/prompts/*.md carries the canonical friction-notes block exactly once", () => {
@@ -65,4 +67,38 @@ test("applyPushContract swaps a read-only prompt to the GitHub-access-only form 
   assertEquals(applyPushContract("feature.md", readOnly), withBlock);
   assertEquals(applyPushContract("retro.md", base), withBlock);
   assert(readOnly.includes("brokered `gh`") && !readOnly.includes("pushes your branch after the round"));
+});
+
+// Issue #1347: every agent prompt forbids internal infrastructure details in public artefacts, from
+// ONE canonical block (app/publicArtefactHygiene.ts), exactly once, and no hand-written copy remains.
+test("every resources/prompts/*.md carries the canonical public-artefact-hygiene block exactly once", () => {
+  for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"))) {
+    const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
+    assertEquals(md.split(PUBLIC_HYGIENE_BEGIN).length - 1, 1, name);
+    assert(md.includes(publicArtefactHygieneBlock()), name);
+    assertEquals(md.split("## Keep internal infrastructure out of public artefacts").length - 1, 1, `${name}: no hand-written copy`);
+  }
+});
+
+test("withPublicArtefactHygiene appends once, then replaces in place (idempotent)", () => {
+  const once = withPublicArtefactHygiene("# P\n\nbody\n");
+  assert(once.endsWith(`${publicArtefactHygieneBlock()}\n`));
+  assertEquals(withPublicArtefactHygiene(once), once);
+  const stale = once.replace("Use `example.com`", "OLD");
+  assertEquals(withPublicArtefactHygiene(stale), once);
+});
+
+// Issue #1424: every PR-workspace round carries the fail-fast no-workspace contract exactly once; no
+// other prompt does (a pre-PR implementation round has no PR head to require).
+test("PR-workspace prompts carry the no-workspace fail-fast contract; others do not", () => {
+  for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"))) {
+    const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
+    const want = PR_WORKSPACE_PROMPTS.includes(name) ? 1 : 0;
+    assertEquals(md.split(WORKSPACE_CONTRACT_BEGIN).length - 1, want, name);
+    if (want) assert(md.includes(workspaceContractBlock()), name);
+    if (want) assert(!md.includes("check out the PR head branch yourself"), `${name} must not tell the agent to self-provision`);
+  }
+  const once = applyWorkspaceContract("fix-ci.md", "# P\n\nbody\n\n## Job input\n\nx\n");
+  assertEquals(applyWorkspaceContract("fix-ci.md", once), once);
+  assertEquals(applyWorkspaceContract("feature.md", once), "# P\n\nbody\n\n## Job input\n\nx\n");
 });

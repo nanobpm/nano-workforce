@@ -9,9 +9,12 @@ import type {
   AgentHistoryFilter,
   AgentHistoryRecord,
   AgentInstanceFilter,
+  AgentInstanceSearchQuery,
   AgentInstanceSummary,
+  SearchPage,
 } from "@nanobpm/urban";
 import {
+  AGENT_INSTANCES_PAGE_LIMIT,
   type AgentHistoryReader,
   listAgentInstances,
   readAgentHistory,
@@ -21,6 +24,7 @@ import {
 
 class FakeReader implements AgentHistoryReader {
   instanceFilter: AgentInstanceFilter | undefined;
+  instanceQuery: AgentInstanceSearchQuery | undefined;
   historyFilter: AgentHistoryFilter | undefined;
   historyKey: string | undefined;
   readonly #instances: readonly AgentInstanceSummary[];
@@ -35,9 +39,10 @@ class FakeReader implements AgentHistoryReader {
     this.#history = history;
     this.#byKey = byKey;
   }
-  async searchAgentInstances(filter?: AgentInstanceFilter): Promise<readonly AgentInstanceSummary[]> {
-    this.instanceFilter = filter;
-    return this.#instances;
+  async searchAgentInstancesPage(query?: AgentInstanceSearchQuery): Promise<SearchPage<AgentInstanceSummary>> {
+    this.instanceQuery = query;
+    this.instanceFilter = query?.filter;
+    return { items: [...this.#instances], page: { totalItems: this.#instances.length } };
   }
   async searchAgentInstanceHistory(
     agentInstanceKey: string,
@@ -162,4 +167,12 @@ test("readAgentHistory read-as-absence: a blank key yields an empty history and 
   assert.equal(out.page.totalItems, 0);
   assert.equal(out.agentInstanceKey, "");
   assert.equal(reader.historyKey, undefined);
+});
+
+test("listAgentInstances sends a bounded, newest-first page — never an unpaged search (#1368)", async () => {
+  const reader = new FakeReader([]);
+  await listAgentInstances(reader, { processInstanceKey: "pi-1" });
+  assert.deepEqual(reader.instanceQuery?.page, { limit: AGENT_INSTANCES_PAGE_LIMIT });
+  assert.deepEqual(reader.instanceQuery?.sort, [{ field: "creationDate", order: "DESC" }]);
+  assert.ok(AGENT_INSTANCES_PAGE_LIMIT > 0 && AGENT_INSTANCES_PAGE_LIMIT <= 200);
 });

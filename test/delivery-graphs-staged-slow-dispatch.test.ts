@@ -1,5 +1,5 @@
 // #852 — a large graph's dispatch legitimately takes minutes (layout + deploy: ~105 s for 54 nodes on
-// merlin). The staged view aborted EVERY request at a 30 s timeout and rendered the AbortError as the
+// the engine host). The staged view aborted EVERY request at a 30 s timeout and rendered the AbortError as the
 // dispatch failure — the operator saw a "crash" while the server was still launching. The dispatch POST
 // must outlive a slow-but-healthy launch (bounded by its own, much longer budget) and tell the operator
 // it is still working.

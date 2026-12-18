@@ -135,3 +135,52 @@
   font-weight: 600;
   margin: 12px 0 4px;
 }
+
+.velocity .velocity-window {
+  display: inline-block;
+  color: #8a99aa;
+  margin: 0 0 8px;
+}
+
+.velocity .velocity-window select {
+  margin-left: 6px;
+  background: #121821;
+  color: #d7e0ea;
+  border: 1px solid #2a3442;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+/* GitHub quota section (issue #1345). */
+.velocity-chart .line.alt2 {
+  stroke: #7ee787;
+}
+
+.velocity-chart .pt.alt2 {
+  fill: #7ee787;
+}
+
+.velocity-chart .legend.alt2 {
+  fill: #7ee787;
+}
+
+.velocity-chart .line.limit {
+  stroke: #f85149;
+  stroke-dasharray: 6 4;
+}
+
+.velocity-chart .pt.limit,
+.velocity-chart .legend.limit {
+  fill: #f85149;
+}
+
+.quota-table table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.quota-table th,
+.quota-table td {
+  padding: 2px 12px 2px 0;
+  text-align: left;
+}

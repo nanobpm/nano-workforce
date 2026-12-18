@@ -15,10 +15,11 @@
 
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
-import { ADOPTED_CONVERGENCE_WARNING, customInstructionsWarnings } from "../app/effectiveSettings.ts";
+import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { fetchIssueLabels } from "../app/github.ts";
-import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
+import { getRunAgentSla } from "../app/runAgentSla.ts";
+import { assertAdoptableHead, clampRounds, defaultAdoptHeadReader, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("startConvergenceLoop", async ({ body }, app) => {
@@ -33,6 +34,20 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   if (!parsed) {
     app.log.warn("start-convergence rejected: unparseable PR reference", { raw });
     return { status: 400, body: { error: "could not parse PR (use owner/repo#123 or a PR URL)" } };
+  }
+  // Fork preflight (issue #969): the loop's workspace clones the BASE repo and checks the head branch
+  // out of `origin`, so a cross-repo (fork) PR used to be admitted and then die in its first round with
+  // a `JOB_NO_RETRIES` incident ("Remote branch … not found in upstream origin"). Fork workspaces are
+  // unsupported, so refuse it here with a clear 400 — the same rule Adopt applies
+  // (`assertAdoptableHead`). An unreadable head (transport down) fails open to the loop, whose
+  // `capture-head` task applies the same check.
+  try {
+    await assertAdoptableHead(parsed.repo, parsed.number, (repo, number) =>
+      defaultAdoptHeadReader(repo, number).catch(() => null));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    app.log.warn("start-convergence rejected: cross-repo (fork) PR", { prKey: parsed.prKey, message });
+    return { status: 400, body: { error: message.replace("cannot be adopted", "cannot be converged") } };
   }
   const dependsOn = body.dependsOn ?? [];
   const maxRounds = clampRounds(body.maxRounds, MAX_ROUNDS);
@@ -82,9 +97,11 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   }
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
+  let autoAcceptBefore: number | null = null;
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+    if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
     if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla);
+    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
     // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
     // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
     if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);
@@ -101,15 +118,51 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   });
   const adopted = "alreadyRunning" in result && result.alreadyRunning === true;
   if (adopted) {
-    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [ADOPTED_CONVERGENCE_WARNING] } };
+    // Issue #1125: an idempotent repeat submit is 200 OK with the LIVE run and a structured report
+    // of what took effect — read back from the row projection `/status` and finalize use.
+    const adoption = "adoption" in result ? result.adoption : undefined;
+    const processInstanceKey = "processKey" in result && typeof result.processKey === "string" ? result.processKey : null;
+    if (!adoption) {
+      return { status: 200, body: { outcome: "adopted", prKey: parsed.prKey, alreadyRunning: true, processInstanceKey, warnings: [] } };
+    }
+    const req: AdoptionRequest = {};
+    // The merge intent the caller asked for: `autoMerge` wins, else an explicit `convergeOnly` (either
+    // value) is its alias — so `convergeOnly:false` is reconciled too, not silently dropped.
+    if (autoMerge !== undefined) req.autoMerge = autoMerge;
+    else if (typeof body.convergeOnly === "boolean") req.autoMerge = !body.convergeOnly;
+    const adoptWarnings: string[] = [];
+    if (hasAutoMerge && typeof body.convergeOnly === "boolean") {
+      adoptWarnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
+    }
+    if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
+    if (typeof body.maxRounds === "number") {
+      req.maxRounds = maxRounds;
+      if (body.maxRounds !== maxRounds) req.maxRoundsRequested = body.maxRounds;
+    }
+    adoptWarnings.push(...maxRoundsClampWarnings(body.maxRounds, maxRounds));
+    if (customInstructions != null) req.customInstructions = customInstructions;
+    if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
+    if (autoAccept.value !== undefined) req.autoAcceptAfterRounds = { from: autoAcceptBefore, to: autoAccept.value };
+    const slaRequested = Reflect.get(body, "agentSlaTimeout");
+    if (typeof slaRequested === "string" && slaRequested.trim() !== "") req.agentSlaTimeout = slaRequested;
+    return {
+      status: 200,
+      body: {
+        outcome: "adopted",
+        prKey: parsed.prKey,
+        alreadyRunning: true,
+        processInstanceKey,
+        effective: adoptedEffectiveSettings(adoption.after, await getRunAgentSla(app.data, parsed.prKey)),
+        reconciled: reconcileAdoption(req, adoption),
+        warnings: adoptWarnings,
+      },
+    };
   }
   const warnings: string[] = [];
-  if (typeof body.maxRounds === "number" && body.maxRounds !== maxRounds) {
-    warnings.push(`maxRounds ${body.maxRounds} was clamped to ${maxRounds}`);
-  }
+  warnings.push(...maxRoundsClampWarnings(body.maxRounds, maxRounds));
   if (hasAutoMerge && typeof body.convergeOnly === "boolean") {
     warnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
   }
   warnings.push(...customInstructionsWarnings(body.customInstructions));
-  return { status: 202, body: { ...withProcessInstanceKey(result), warnings } };
+  return { status: 201, body: { ...withProcessInstanceKey(result), outcome: "started", warnings } };
 });

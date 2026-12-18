@@ -25,6 +25,9 @@ function fakeApp(opts: { failOn?: string } = {}) {
       async get(key: string) {
         return store.get(key);
       },
+      async find(where: Record<string, unknown> = {}) {
+        return [...store.values()].filter((r: any) => Object.entries(where).every(([k, v]) => r[k] === v));
+      },
       async insert(row: unknown) {
         const pk = name === "escalations" ? "id" : name === "rounds" ? "id" : "pr_key";
         const id = name === "escalations" ? 42 : name === "rounds" ? 1 : (row as any).pr_key;
@@ -109,6 +112,22 @@ test("persist-escalation records the servicing worker on the round and escalatio
   await handler(job as any, app as any);
   assertEquals((inserts.rounds[0] as any).worker, "senior", "the round carries the worker name");
   assertEquals((inserts.escalations[0] as any).worker, "senior", "the escalation carries the worker name");
+});
+
+// Issue #1424: the harness completed fix rounds WITHOUT an `agent` variable, so `escalations.worker`
+// stayed NULL and nobody could tell which host had serviced the round. The recorder falls back to the
+// poller's activation ledger — the leasing worker of the latest activated agent job in the instance.
+test("persist-escalation falls back to the activation ledger's leasing worker when `agent` is absent", async () => {
+  const { app, inserts, rows } = fakeApp();
+  const attempts = (rows.agent_job_attempts ??= new Map());
+  attempts.set("j1", { job_key: "j1", process_instance_key: "77", job_type: "senior:pr-review", activated_at: "2026-01-01T00:00:00Z", worker: "old-host" });
+  attempts.set("j2", { job_key: "j2", process_instance_key: "77", job_type: "senior:pr-review", activated_at: "2026-01-01T01:00:00Z", worker: "worker-b" });
+  attempts.set("j3", { job_key: "j3", process_instance_key: "77", job_type: "senior:pr-review", activated_at: null, worker: null });
+  attempts.set("j4", { job_key: "j4", process_instance_key: "99", job_type: "senior:pr-review", activated_at: "2026-01-02T00:00:00Z", worker: "other-run" });
+  const job = { processInstanceKey: 77, variables: { prKey: "o/r#1", round: 2, status: "blocked", question: "no workspace" } };
+  await handler(job as any, app as any);
+  assertEquals((inserts.escalations[0] as any).worker, "worker-b", "the escalation names the latest leasing worker");
+  assertEquals((inserts.rounds[0] as any).worker, "worker-b", "the round names it too");
 });
 
 // When the convergence-loop passes repo/prNumber and the FK parent is missing (engine/app.db

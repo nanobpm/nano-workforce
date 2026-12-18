@@ -315,3 +315,16 @@ export async function acceptanceFor(
 export function conflictsNote(a: { from: string; files: readonly string[] }): string {
   return `Merge-only head since the accepted ${a.from.slice(0, 7)}; conflicts resolved in ${a.files.join(", ")}; assess the resolution. `;
 }
+
+/** The question a recovered (untracked) PR escalation task carries when its OWNING escalation cannot be
+ * identified (the instance's seeded `escalationId` is missing or names no open escalation of the PR).
+ * Its real question is unknown, so it may be a human-only assessment: this explicit marker (never a
+ * null/undefined "no question") keeps the task human-only — the steward never claims it and no
+ * automated completer resolves it — until the context is recovered. */
+export const ESCALATION_CONTEXT_UNAVAILABLE_QUESTION =
+  "Escalation context unavailable: this task's owning escalation could not be identified, so its question is unknown. It may be a human-only assessment — answer it from the PR directly.";
+
+/** Pure: is this question the explicit "owning escalation context unavailable" marker? */
+export function isEscalationContextUnavailable(question: string | null | undefined): boolean {
+  return question === ESCALATION_CONTEXT_UNAVAILABLE_QUESTION;
+}

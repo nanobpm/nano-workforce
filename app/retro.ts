@@ -20,6 +20,8 @@ import { hasDeliveredImplementationForPlan } from "./conformance.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { planReviews, planTasks } from "./plan.ts";
+import { agentNodeRepoEnvelope } from "./repoEnvelope.ts";
+import { retroBranchCreate } from "./retroPromotion.ts";
 import { aggregateEpicDeltas } from "./taskDelta.ts";
 
 export const RETRO_PROCESS_ID = "retro";
@@ -359,6 +361,10 @@ export async function maybeStartRetro(
           // Agent-task liveness SLA (issue #849): bounds the retro's two external agent tasks
           // (`conformance`, `synthesize`) — a hung agent escalates to a human instead of parking.
           agentSlaTimeout: AGENT_SLA_TIMEOUT,
+          // Canonical repository envelope (issue #1199): the harness provisions a checkout of the
+          // repo on a deterministic `retro/<plan>` branch, so a promotion committed there is pushed by
+          // the supervisor after the round and `pr.retro-promote-pr` can open/adopt its PR.
+          ...agentNodeRepoEnvelope(digest.repo, null, retroBranchCreate(planKey)),
         },
       }));
     } catch (err) {

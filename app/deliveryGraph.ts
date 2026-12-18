@@ -23,7 +23,8 @@ import { TRANSCRIPT_URL_BASE_VAR } from "./agentic/transcript-url.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isEnvKey } from "./contracts.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
-import { isRawConvergeMergeJobType, NODE_COMPLETION_POLICIES } from "./nodePolicy.ts";
+import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
+import { isNodeLandValue, isRawConvergeMergeJobType, missingCompletionPolicyMessage, NODE_COMPLETION_POLICIES, NODE_LAND_VALUES } from "./nodePolicy.ts";
 import { parseIssue } from "./plan.ts";
 import { BACKOFFS, hasEmbeddedCredential, hasEmbeddedUrl, hasSchemeRelativeAuthority, isBackoff, isUrlShaped, redactEmbeddedCredentialUrl, redactEmbeddedSchemeRelativeUrl, redactEmbeddedUrl, redactString } from "./readiness.ts";
 import { isResolvableRepo } from "./repoEnvelope.ts";
@@ -102,6 +103,9 @@ export type DeliveryGraphErrorCode =
   | "merge-requires-converge"
   | "merge-edge-unguarded"
   | "converge-merge-type"
+  | "land-policy-type"
+  | "land-policy-conflict"
+  | "missing-completion-policy"
   | "invalid-node-repository"
   | "invalid-node-base-branch"
   | "invalid-job-type"
@@ -413,13 +417,17 @@ export const ESCALATION_LOCAL_VARS = [ESCALATION_DECISION_VAR, "value", ESCALATI
  * runner's `nodeInputs.<el>`. These live in the SAME node-local subProcess scope the emit's source
  * variable occupies (a service-node fact's source is the fact's own name), so an emit named after one
  * collides with the node's own configuration. */
-export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "slaCheckEvery", TRANSCRIPT_URL_BASE_VAR] as const;
+export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "slaCheckEvery", "queueWait", TRANSCRIPT_URL_BASE_VAR] as const;
 
 /** Issue #1016: the result variables the agent work-SLA check (`pr.agent-sla-check`, inside the agent
  * node's `<el>_work` scope) returns. The engine propagates worker results verbatim, so they land in the
  * SAME node-local scope as an agent emit's source var — an agent emit with one of these names would be
  * satisfied (and published) by the SLA check's facts instead of the agent's output. Reserved for `agent`. */
 export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason"] as const;
+
+/** Issue #1020: the result variables the same check returns in QUEUE-WAIT mode (`<el>_qChk`), reserved
+ * for `agent` emits for the same reason as {@link AGENT_SLA_CHECK_RESULT_VARS}. */
+export const AGENT_QUEUE_WAIT_RESULT_VARS = ["agentQueueStarved", "agentQueueReason"] as const;
 
 /** The subProcess **config** variables a `connector` node seeds (see {@link AGENT_CONFIG_VARS}). */
 export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "nodeTimeout"] as const;
@@ -440,6 +448,9 @@ export const HUMAN_CONFIG_VARS = [
   "emitMode",
   "emitLabel",
 ] as const;
+
+/** The `<el>_prr` reconcile task's node-local inputs (issue #1201; seeded by `prReconcileLines`). */
+export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"] as const;
 
 /** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
  * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
@@ -491,7 +502,10 @@ export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly stri
   // as are the #1014 adopt-guard controls `adopted`/`goalMet`/`pushed`: the gate reads those same node-local
   // fields, so a routing emit of either name (`goalMet:false` to pick a branch, `adopted:true`, `pushed:true` faking an update) would
   // escalate instead of routing.
-  const completionControl = kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS] : [];
+  // The #1201 post-push PR-reconcile task's inputs (`prReconcile*`) are node-local too: an emit of one
+  // would be satisfied by the compiler-seeded input while the published fact stays null.
+  const completionControl =
+    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS] : [];
   return [...new Set<string>([...ESCALATION_LOCAL_VARS, ...DELIVERY_SCAFFOLDING_VARS, ...config, ...completionControl])];
 }
 
@@ -2261,6 +2275,28 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
             code: "merge-requires-converge",
           });
         }
+        // Issue #553: `agent.land: "none"` is the explicit opt-out completion policy (the PR is
+        // intentionally left for a human). A present value must be in the closed set, and it is
+        // mutually exclusive with `converge`/`merge` — "leave it for a human" and "drive it" contradict.
+        if (kind === "agent" && config.land !== undefined) {
+          if (!isNodeLandValue(config.land)) {
+            errors.push({
+              path: `${path}.${configKey}.land`,
+              message:
+                `\`agent.land\`, when present, must be one of ${NODE_LAND_VALUES.map((v) => JSON.stringify(v)).join(", ")} — ` +
+                `got ${JSON.stringify(config.land)} (issue #553)`,
+              code: "land-policy-type",
+            });
+          } else if (config.converge === true || config.merge === true) {
+            errors.push({
+              path: `${path}.${configKey}.land`,
+              message:
+                "`agent.land: \"none\"` (leave the PR for a human) is mutually exclusive with `agent.converge`/" +
+                "`agent.merge` (drive the PR) — declare exactly one completion policy (issue #553)",
+              code: "land-policy-conflict",
+            });
+          }
+        }
         // #739: an `agent` node may declare its OWN `repository` (`owner/repo`) + `baseBranch`, so a
         // cross-repo graph provisions each cell's isolation envelope from that node's own repo (no
         // uniform run-level repo, no `repoless`). Both are OPTIONAL (absent → the run-level fallback),
@@ -3300,6 +3336,30 @@ function joinContexts(
   return { kind: "exclusive", context: covered ? base : [...base, { split, arms: union }] };
 }
 
+/** The ONE interpretation of guarded/default convergence topology (issue #553), shared by the compiler's
+ * gateway selection and the completion-policy gate: a node is an exclusive split only when a guarded
+ * (`when`, non-`default`) out-edge exists AND its guarded + `default` edges fan out to >=2 DISTINCT
+ * targets. A lone `default` edge, or guarded + `default` edges all converging on one target, always
+ * fires — no real branch. `fromNode` is the RESOLVED producer node id. */
+export function exclusiveSplitNodes(
+  edges: Iterable<{ fromNode: string; to: string; when?: unknown; default?: unknown }>,
+): Set<string> {
+  const guardedNodes = new Set<string>();
+  const targetsByNode = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    const isDefault = edge.default === true;
+    const guarded = edge.when !== undefined && !isDefault;
+    if (!guarded && !isDefault) continue;
+    if (guarded) guardedNodes.add(edge.fromNode);
+    const targets = targetsByNode.get(edge.fromNode) ?? new Set<string>();
+    targets.add(edge.to);
+    targetsByNode.set(edge.fromNode, targets);
+  }
+  const splits = new Set<string>();
+  for (const node of guardedNodes) if ((targetsByNode.get(node)?.size ?? 0) > 1) splits.add(node);
+  return splits;
+}
+
 export function analyzeExclusiveTopology(
   nodeIds: readonly string[],
   forwardAdj: ReadonlyMap<string, readonly string[]>,
@@ -3433,4 +3493,81 @@ export function canonicalJson(value: unknown): string {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
     .join(",")}}`;
+}
+
+/** Issue #553: the AUTHORING-time completion-policy gate. Every `agent` node opens a PR (each cell is
+ * provisioned with a PR-capable isolation envelope and its deterministic `feat/<node.id>` branch), so
+ * each must say what happens to that PR: `agent.converge` (review only), `agent.merge` (converge then
+ * merge), an explicit `agent.land: "none"` opt-out, or a downstream `connector` whose target is a
+ * converge-enrollment target (`converge`/`converge-merge`/`merge-main`) fed by an edge from the node
+ * (the canonical `agent → connector[converge-merge] → wait[pr, merged]` shape). A node with none of
+ * these opens a PR nobody drives to merge (the #546 failure), so it is rejected LOUDLY rather than
+ * silently defaulted.
+ *
+ * Deliberately NOT part of {@link validateDeliveryGraph}: it runs only at the authoring doors
+ * (compile/stage/preview/library), so a graph that was already staged, compiled or is running before
+ * this rule landed still dispatches and runs unchanged. Call it on a graph that already PASSED
+ * `validateDeliveryGraph` (it relies on a well-formed node/edge set). */
+export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
+  if (!isRecord(graph) || !Array.isArray(graph.nodes)) return [];
+  const nodes: unknown[] = graph.nodes;
+  const nodeFacts = deliveryNodeFacts(graph);
+  // A converge connector enrolls exactly ONE PR: the one its effective binding selects. Mirror the
+  // runtime `resolveConvergePr` (one canonical binding rule — explicit `<node>.<fact>` reference, a
+  // literal `payload.pr`, or auto-binding of the single `pr`/sole bound fact) over SYMBOLIC values, so
+  // only the producer actually selected is exempt (a literal PR, or an ambiguous multi-producer feed,
+  // exempts nobody).
+  const convergeConnectors = new Map<string, unknown>();
+  for (const node of nodes) {
+    if (!isRecord(node) || node.kind !== "connector" || typeof node.id !== "string" || !isRecord(node.connector)) continue;
+    const target = node.connector.target;
+    if (typeof target === "string" && isConvergeTarget(target.trim())) {
+      convergeConnectors.set(node.id, isRecord(node.connector.payload) ? node.connector.payload.pr : undefined);
+    }
+  }
+  const edges: unknown[] = Array.isArray(graph.edges) ? graph.edges : [];
+  // An edge is a conditional branch only when it leaves a REAL exclusive split — the ONE
+  // `exclusiveSplitNodes` interpretation the compiler also wires gateways from (a lone `default`, or
+  // guarded + `default` edges converging on one target, always fire).
+  const splitNodes = exclusiveSplitNodes(
+    edges.flatMap((edge) =>
+      isRecord(edge) && typeof edge.from === "string" && typeof edge.to === "string"
+        ? [{ fromNode: resolveDeliveryFrom(edge.from, nodeFacts).nodeId, to: edge.to, when: edge.when, default: edge.default }]
+        : [],
+    ),
+  );
+  const bound = new Map<string, BoundFact[]>();
+  for (const edge of edges) {
+    if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    if (!convergeConnectors.has(edge.to)) continue;
+    // A CONDITIONAL edge (a `when` guard, or the `default` branch of a guarded split) only enrolls the PR on the branch it
+    // guards; a sibling branch can bypass enrollment and leave the PR unmanaged. Enrollment must be
+    // guaranteed, so only an unconditional edge exempts its producer (fail closed). It still COUNTS
+    // toward the binding (at runtime its fact reaches the connector when its branch fires, making an
+    // auto-bind ambiguous), so it is recorded but tagged and never itself exempts.
+    const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
+    const conditional = (edge.when !== undefined || edge.default === true) && splitNodes.has(nodeId);
+    if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
+    const list = bound.get(edge.to) ?? [];
+    list.push({ from: nodeId, name: fact, value: { producer: nodeId, conditional } });
+    bound.set(edge.to, list);
+  }
+  const enrolledDownstream = new Set<string>();
+  for (const [connectorId, payloadPr] of convergeConnectors) {
+    const facts = bound.get(connectorId) ?? [];
+    const selected = resolveConvergePr(payloadPr, facts);
+    const hit = facts.find((b) => b.value === selected);
+    // Only the agent's CANONICAL `pr` fact is the PR it opened; an alternate PR-valued fact (e.g.
+    // `impl.otherPr`) enrolls some other PR and leaves the agent's own unmanaged (fail closed).
+    if (hit && hit.name === "pr" && isRecord(hit.value) && hit.value.conditional !== true) enrolledDownstream.add(hit.from);
+  }
+  const errors: DeliveryGraphError[] = [];
+  nodes.forEach((node, i) => {
+    if (!isRecord(node) || node.kind !== "agent" || typeof node.id !== "string") return;
+    const agent = isRecord(node.agent) ? node.agent : {};
+    if (agent.converge === true || agent.merge === true || isNodeLandValue(agent.land)) return;
+    if (enrolledDownstream.has(node.id)) return;
+    errors.push({ path: `nodes[${i}].agent`, message: missingCompletionPolicyMessage(node.id), code: "missing-completion-policy" });
+  });
+  return errors;
 }

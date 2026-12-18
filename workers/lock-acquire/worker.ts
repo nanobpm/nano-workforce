@@ -1,4 +1,4 @@
-// lock.acquire — request the per-repo readers-writer lock for a run (issue #1315, on #1290).
+// lock.acquire — request the per-repo readers-writer lock for a feature, plan-fanout or PR run (issue #1315, on #1290).
 // Idempotent: a redelivered job, or the waiter's re-check, keeps the run's original queue position.
 // Returns `lockGranted`; a run left waiting parks on `lock-granted` (or its re-check timer) before
 // re-entering this task — feature.bpmn (a feature run, parked as status `waiting_lock`, run key
@@ -10,17 +10,17 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["lock.acquire"];
 
 const handler: AppJobHandler<In> = async (job, app) => {
-  const { featureKey, repo } = job.variables;
+  const { featureKey, planKey, repo } = job.variables;
   const runKey = lockRunKeyOf(job.variables);
   if (!runKey || !repo) {
-    throw new Error("lock.acquire: featureKey (or prKey) and repo are required — the lock-acquire dataEnvelope has regressed");
+    throw new Error("lock.acquire: a run key (featureKey, planKey or prKey) and repo are required — the lock-acquire dataEnvelope has regressed");
   }
   // A PR run handed off by a feature run that still holds its lock runs UNDER that lock (issue #1316):
   // queueing its own request would deadlock an exclusive feature run against its own child.
   const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
   // The cover is fenced on the PR's published owner, under the repo mutex (issue #1364 review): an
   // unpublished or superseded instance is granted nothing and re-checks, like an independent acquire.
-  if (!featureKey) {
+  if (!featureKey && !planKey) {
     const covered = await grantCoveredPrRun(app.data, { repo, prKey: runKey, processKey });
     if (covered !== "uncovered") {
       app.log.info("lock.acquire", { runKey, repo, covered: true, granted: covered === "granted" });

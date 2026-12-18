@@ -10,7 +10,12 @@ import {
   capacitySummary,
   pruneCapacity,
   deriveCapacityState,
+  histPercentile,
+  mergeWaitHists,
+  parseWaitHist,
+  waitHist,
   isAgentJobType,
+  maxConcurrentQueued,
   parseCapacityRange,
   recordCapacitySamples,
   rollupCapacity,
@@ -19,6 +24,9 @@ import {
 function memDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/173_capacity_samples.sql", import.meta.url)), "utf8"));
+  raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/177_capacity_hourly_fleet_max_queued.sql", import.meta.url)), "utf8"));
+  raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/202_capacity_hourly_all.sql", import.meta.url)), "utf8"));
+  raw.exec(readFileSync(fileURLToPath(new URL("../db/migrations/203_capacity_hourly_wait_hist.sql", import.meta.url)), "utf8"));
   return {
     exec: (sql: string) => raw.exec(sql),
     // biome-ignore lint/suspicious/noExplicitAny: test shim over node:sqlite
@@ -278,4 +286,230 @@ test("deriveCapacityState keeps a colonless job the poller classified as agent (
     s.types.map((t) => [t.jobType, t.queued, t.running]),
     [["researcher", 1, 1]],
   );
+});
+
+// ── Issue #1343: coverage, idle-while-queued and the fleet-wide deepest queue ─────────────────────
+
+function twoTypes(db: SqliteDb) {
+  // senior:feature peaks at 3 for 10:00–10:20; senior:rebase peaks at 4 for 10:30–10:50. Never together.
+  const at = (ms: number, f: number, r: number) =>
+    recordCapacitySamples(
+      db,
+      {
+        types: [
+          { jobType: "senior:feature", queued: f, oldestQueuedAgeS: 0, running: 0, capableSlots: 2, idleSlots: 0 },
+          { jobType: "senior:rebase", queued: r, oldestQueuedAgeS: 0, running: 0, capableSlots: 2, idleSlots: 0 },
+        ],
+        hosts: [{ host: "mac", slots: 2, idleSlots: 0 }],
+      },
+      iso(ms),
+    );
+  at(T0, 3, 0);
+  at(T0 + 20 * 60_000, 0, 0);
+  at(T0 + 30 * 60_000, 0, 4);
+  at(T0 + 50 * 60_000, 0, 1);
+}
+
+test("#1343 deepest queue: two types peaking at different times are not added together (raw and hourly)", () => {
+  const db = memDb();
+  twoTypes(db);
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + H });
+  assertEquals(day.tiles.deepestQueue, 4);
+  assertEquals(day.tiles.deepestQueueApprox, false);
+  rollupCapacity(db, T0 + H + 1);
+  const week = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1 });
+  assertEquals(week.tiles.deepestQueue, 4);
+  assertEquals(week.tiles.deepestQueueApprox, false);
+  // An hour rolled up before migration 177 has no fleet max → summed per-type peaks, flagged.
+  db.run("UPDATE capacity_hourly SET fleet_max_queued = NULL");
+  db.run("DELETE FROM capacity_hourly_all"); // ...and no all-types aggregate (before migration 202)
+  const legacy = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1 });
+  assertEquals(legacy.tiles.deepestQueue, 7);
+  assertEquals(legacy.tiles.deepestQueueApprox, true);
+});
+
+test("#1343 coverage: a range longer than the sampled history reports its real coverage; waits are clamped", () => {
+  const db = memDb();
+  seedHour(db);
+  // An activation long before sampling started must not leak into the p90 of the covered span.
+  db.run("INSERT INTO agent_job_attempts VALUES ('k0','p','senior:feature',?,?,'w','x')", [iso(T0 - 10 * H), iso(T0 - 6 * H)]);
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + 32 * 60_000 });
+  assertEquals(day.tiles.coveredFrom, iso(T0));
+  assertEquals(day.tiles.coveredMinutes, 32);
+  assertEquals(day.tiles.waitP90S, 660);
+  const empty = capacitySummary(memDb(), { since: "24h", nowMs: T0 });
+  assertEquals([empty.tiles.coveredFrom, empty.tiles.coveredMinutes, empty.tiles.utilisationPct], [null, 0, null]);
+});
+
+test("#1343 idle-while-queued is 0 when nothing was queued; utilisation is reported", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(0, 1, 4, 3), iso(T0));
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + H });
+  assertEquals(day.tiles.pctTimeIdleWhileQueued, 0);
+  assertEquals(day.tiles.pctTimeIdle, 100);
+  assertEquals(day.tiles.utilisationPct, 25);
+});
+
+test("#1343 acceptance: 16 busy slots and 50 queued → high utilisation and the queue at that moment", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(50, 16, 16, 0), iso(T0));
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + 30 * 60_000 });
+  assertEquals(day.tiles.utilisationPct, 100);
+  assertEquals(day.tiles.deepestQueue, 50);
+  assertEquals(day.tiles.pctTimeIdleWhileQueued, 0);
+  assertEquals(day.tiles.coveredMinutes, 30);
+});
+
+test("#1343 hourly coverage starts at the first sample and stops at the last rolled hour; waits clamp to it", () => {
+  const db = memDb();
+  recordCapacitySamples(db, state(1, 1, 2, 1), iso(T0 + 30 * 60_000));
+  // Before sampling started, inside the first (partial) hour, and after the last rolled hour.
+  db.run("INSERT INTO agent_job_attempts VALUES ('pre','p','senior:feature',?,?,'w','x')", [iso(T0), iso(T0 + 10 * 60_000)]);
+  db.run("INSERT INTO agent_job_attempts VALUES ('in','p','senior:feature',?,?,'w','x')", [iso(T0 + 40 * 60_000), iso(T0 + 41 * 60_000)]);
+  db.run("INSERT INTO agent_job_attempts VALUES ('post','p','senior:feature',?,?,'w','x')", [iso(T0 + 2 * H), iso(T0 + 2 * H + 5 * 60_000 + 3_000)]);
+  rollupCapacity(db, T0 + 2 * H);
+  const week = capacitySummary(db, { since: "7d", nowMs: T0 + 2 * H + 15 * 60_000 });
+  assertEquals(week.tiles.coveredFrom, iso(T0 + 30 * 60_000));
+  assertEquals(week.tiles.coveredMinutes, 90);
+  assertEquals(week.tiles.waitP90S, 60);
+  assertEquals(week.tiles.waitP90Approx, false);
+});
+
+test("#1343 90d waits: hours older than the activation ledger keep their hourly p90, flagged approximate", () => {
+  const db = memDb();
+  seedHour(db);
+  rollupCapacity(db, T0 + H + 1);
+  db.run("DELETE FROM agent_job_attempts"); // pruned by the 30-day ledger retention
+  db.run("UPDATE capacity_hourly SET wait_hist = NULL"); // rolled before migration 203...
+  db.run("DELETE FROM capacity_hourly_all"); // ...and 202
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 40 * 24 * H });
+  assertEquals(later.tiles.waitP90S, 660);
+  assertEquals(later.tiles.waitP90Approx, true);
+});
+
+test("#1343 90d waits: the hour straddling the ledger cutoff keeps its hourly p90 (approximate)", () => {
+  const db = memDb();
+  seedHour(db);
+  rollupCapacity(db, T0 + H + 1);
+  db.run("DELETE FROM agent_job_attempts"); // the straddling hour's activations were pruned
+  db.run("UPDATE capacity_hourly SET wait_hist = NULL"); // legacy hour (before migrations 202/203)
+  db.run("DELETE FROM capacity_hourly_all");
+  // Cutoff lands 15 min into the seeded hour [T0, T0+H).
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 30 * 24 * H + 15 * 60_000 });
+  assertEquals(later.tiles.waitP90S, 660);
+  assertEquals(later.tiles.waitP90Approx, true);
+});
+
+test("maxConcurrentQueued applies simultaneous changes together and scales to many samples", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  // Type A drops 5→0 at the same instant type B rises 0→5: the true peak stays 5, never 10 or 0-mid-step.
+  const a = [{ sampled_at: iso(0), queued: 5 }, { sampled_at: iso(1000), queued: 0 }];
+  const b = [{ sampled_at: iso(0), queued: 0 }, { sampled_at: iso(1000), queued: 5 }];
+  assertEquals(maxConcurrentQueued([a, b], 0, 2000), 5);
+  const many = Array.from({ length: 20_000 }, (_, i) => ({ sampled_at: iso(i * 1000), queued: i % 7 }));
+  const started = Date.now();
+  assertEquals(maxConcurrentQueued([many, many], 0, 20_000_000), 12);
+  assert(Date.now() - started < 2000, "peak sweep must be sub-quadratic");
+});
+
+// ── Issue #1265: true all-types aggregation, mergeable waits, host-filtered idle-while-queued ─────
+
+function twoTypesStaggered(db: SqliteDb) {
+  // senior:feature queues 0:00–0:20, senior:rebase queues 0:30–0:50: never at the same time.
+  const at = (ms: number, f: number, r: number, idle: number, hostIdle: { mac: number; vm: number }) =>
+    recordCapacitySamples(
+      db,
+      {
+        types: [
+          { jobType: "senior:feature", queued: f, oldestQueuedAgeS: 0, running: 0, capableSlots: 2, idleSlots: idle },
+          { jobType: "senior:rebase", queued: r, oldestQueuedAgeS: 0, running: 0, capableSlots: 2, idleSlots: idle },
+        ],
+        hosts: [
+          { host: "mac", slots: 1, idleSlots: hostIdle.mac },
+          { host: "vm", slots: 1, idleSlots: hostIdle.vm },
+        ],
+      },
+      iso(ms),
+    );
+  // Idle capacity only on "vm", the whole hour.
+  at(T0, 1, 0, 1, { mac: 0, vm: 1 });
+  at(T0 + 20 * 60_000, 0, 0, 1, { mac: 0, vm: 1 });
+  at(T0 + 30 * 60_000, 0, 1, 1, { mac: 0, vm: 1 });
+  at(T0 + 50 * 60_000, 0, 0, 1, { mac: 0, vm: 1 });
+}
+
+test("#1265 all-types: queued and idle-while-queued minutes come from the simultaneous state (raw and hourly)", () => {
+  const db = memDb();
+  twoTypesStaggered(db);
+  // Each type queued 20 min; together the fleet had a queue for 40 of 60 minutes (a fold took max = 20).
+  const day = capacitySummary(db, { since: "24h", nowMs: T0 + H });
+  assertEquals(day.tiles.pctTimeQueued, round(40 / 60));
+  assertEquals(day.tiles.pctTimeIdleWhileQueued, round(40 / 60));
+  rollupCapacity(db, T0 + H + 1);
+  const all = db.all<Record<string, number>>("SELECT * FROM capacity_hourly_all")[0];
+  assertEquals([all.queued_minutes, all.idle_while_queued_minutes, all.max_queued], [40, 40, 1]);
+  const week = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1 });
+  assertEquals(week.tiles.pctTimeQueued, round(40 / 60));
+  assertEquals(week.tiles.pctTimeIdleWhileQueued, round(40 / 60));
+  assertEquals(week.tiles.deepestQueueApprox, false);
+  // A single type still reads its own row.
+  const one = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1, jobType: "senior:rebase" });
+  assertEquals(one.tiles.pctTimeQueued, round(20 / 60));
+});
+
+function round(f: number) {
+  return Math.round(f * 100 * 100) / 100;
+}
+
+test("#1265 host filter: hourly idle-while-queued is recomputed against the host's idle capacity", () => {
+  const db = memDb();
+  twoTypesStaggered(db);
+  rollupCapacity(db, T0 + H + 1);
+  const mac = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1, host: "mac" });
+  assertEquals(mac.tiles.pctTimeIdleWhileQueued, 0, "mac never had an idle slot");
+  const vm = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1, host: "vm" });
+  assertEquals(vm.tiles.pctTimeIdleWhileQueued, round(40 / 60));
+  const macType = capacitySummary(db, { since: "7d", nowMs: T0 + H + 1, host: "mac", jobType: "senior:feature" });
+  assertEquals(macType.tiles.pctTimeIdleWhileQueued, 0);
+});
+
+test("#1265 waits: all-types p90 pools every type; >30d hours merge stored distributions exactly", () => {
+  const db = memDb();
+  twoTypesStaggered(db);
+  // 9 fast feature waits (10s) and 1 slow rebase wait (600s): pooled p90 = 10, not max(per-type p90) = 600.
+  for (let i = 0; i < 9; i++) {
+    db.run("INSERT INTO agent_job_attempts VALUES (?,'p','senior:feature',?,?,'w','x')", [`f${i}`, iso(T0 + 60_000), iso(T0 + 70_000)]);
+  }
+  db.run("INSERT INTO agent_job_attempts VALUES ('r','p','senior:rebase',?,?,'w','x')", [iso(T0), iso(T0 + 600_000)]);
+  rollupCapacity(db, T0 + H + 1);
+  const all = db.all<{ wait_p90_s: number; wait_hist: string }>("SELECT wait_p90_s, wait_hist FROM capacity_hourly_all")[0];
+  assertEquals(all.wait_p90_s, 10);
+  assertEquals(JSON.parse(all.wait_hist), [[10, 9], [600, 1]]);
+  db.run("DELETE FROM agent_job_attempts"); // pruned by the 30-day ledger retention
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 40 * 24 * H });
+  assertEquals(later.tiles.waitP90S, 10);
+  assertEquals(later.tiles.waitP90Approx, false);
+  const rebase = capacitySummary(db, { since: "90d", nowMs: T0 + 40 * 24 * H, jobType: "senior:rebase" });
+  assertEquals([rebase.tiles.waitP90S, rebase.tiles.waitP90Approx], [600, false]);
+});
+
+test("#1265 waits: a mid-hour ledger cutoff never counts the straddling hour's activations twice", () => {
+  const db = memDb();
+  twoTypesStaggered(db);
+  for (let i = 0; i < 9; i++) {
+    db.run("INSERT INTO agent_job_attempts VALUES (?,'p','senior:feature',?,?,'w','x')", [`f${i}`, iso(T0 + 60_000), iso(T0 + 70_000)]);
+  }
+  db.run("INSERT INTO agent_job_attempts VALUES ('r','p','senior:rebase',?,?,'w','x')", [iso(T0), iso(T0 + 600_000)]);
+  rollupCapacity(db, T0 + H + 1);
+  // Cutoff 5 min into [T0, T0+H): the 600s wait (activated at T0+10m) is still in the ledger AND in the hour's histogram.
+  const later = capacitySummary(db, { since: "90d", nowMs: T0 + 30 * 24 * H + 5 * 60_000 });
+  assertEquals([later.tiles.waitP90S, later.tiles.waitP90Approx], [10, false]);
+});
+
+test("#1265 wait histograms merge and yield nearest-rank percentiles", () => {
+  const h = mergeWaitHists([waitHist([1, 2, 2]), waitHist([2, 9])]);
+  assertEquals(h, [[1, 1], [2, 3], [9, 1]]);
+  assertEquals([histPercentile(h, 50), histPercentile(h, 90), histPercentile([], 90)], [2, 9, null]);
+  assertEquals(parseWaitHist("nope"), null);
+  assertEquals(parseWaitHist(null), null);
 });

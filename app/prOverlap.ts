@@ -19,14 +19,19 @@
 //     never wedge the follower.
 import type { DataLayer } from "@nanobpm/urban";
 import { classifyPrLiveness, fetchPrFiles, fetchPrMeta, fetchPrState, updatePrBody } from "./github.ts";
+import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { deriveExclusions } from "./mergeExclusion.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
+import { loadMergeProtocol } from "./mergeProtocol.ts";
+import { prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { mergifyQueueState } from "./mergifyEnqueue.ts";
+import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, isAreaUnit, matchesAnyGlob, type OverlapPolicy, overlapUnitOf } from "./overlapPolicy.ts";
 import { parsePr } from "./prParse.ts";
 
-/** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs). */
+/** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs).
+ * Always ignored, whatever the repo's configured globs. */
 const IGNORED_BASENAMES = new Set([
   "package-lock.json",
   "yarn.lock",
@@ -37,21 +42,30 @@ const IGNORED_BASENAMES = new Set([
   "CHANGELOG.md",
 ]);
 
-/** The files that count toward an overlap: everything but the {@link IGNORED_BASENAMES}. */
-export function significantFiles(files: Iterable<string>): string[] {
+/** The units that count toward an overlap: everything but the {@link IGNORED_BASENAMES} and the
+ * repo's ignored globs (default {@link DEFAULT_OVERLAP_IGNORE}: tests, Markdown, docs — #1279), each
+ * mapped to its area (`area:<name>`) and with edit-anywhere files dropped (#1293, {@link overlapUnitOf}).
+ * Without areas/editAnywhere the units are the files themselves. */
+export function significantFiles(
+  files: Iterable<string>,
+  ignore: readonly string[] = DEFAULT_OVERLAP_IGNORE,
+  units: Pick<OverlapPolicy, "areas" | "editAnywhere"> = {},
+): string[] {
   const out = new Set<string>();
   for (const f of files) {
     const p = String(f).trim();
     if (!p) continue;
     const base = p.slice(p.lastIndexOf("/") + 1);
     if (IGNORED_BASENAMES.has(base)) continue;
-    out.add(p);
+    if (matchesAnyGlob(p, ignore)) continue;
+    const unit = overlapUnitOf(p, units);
+    if (unit !== null) out.add(unit);
   }
   return [...out].sort();
 }
 
 /** How far a PR status is along the road to merge — higher is closer. */
-const MERGE_PROXIMITY: Record<string, number> = {
+export const MERGE_PROXIMITY: Record<string, number> = {
   merging: 6,
   queued: 6,
   waiting_lane: 5,
@@ -79,13 +93,136 @@ export function overlapLeader(a: OverlapCandidate, b: OverlapCandidate): Overlap
   return a.prKey < b.prKey ? a : b;
 }
 
+/** Statuses at which a PR is MERGE-READY now (issue #1397): it converged (green, review-gated, not
+ * draft) and is in the merge stage — waiting on its dependencies, its lane, the merge, or already in
+ * the landing queue. A PR still converging, escalated, or merely `converged` is not ready. */
+const MERGE_READY = new Set(["waiting_deps", "waiting_lane", "waiting_merge", "queued", "merging"]);
+
+/** Whether a PR at `status` is ready to land now (issue #1397). The ONE readiness predicate the
+ * overlap re-evaluation, the enrollment planner and `/status` share. */
+export function isMergeReady(status: string | null | undefined): boolean {
+  return MERGE_READY.has(String(status ?? ""));
+}
+
+/** Why an overlap edge `follower -> leader` currently holds (or should not), from the two PRs'
+ * statuses (issue #1397). Overlap ordering is SOFT: readiness decides it on every poll.
+ *  • `leader-ready`        — the leader can land now, so the follower waits behind it;
+ *  • `follower-not-ready`  — neither can land yet; the order is moot until the follower is ready;
+ *  • `swap`                — the follower is ready and the leader is not: the edge must be reversed
+ *                            (the ready PR lands first, the other rebases on it). */
+export type OverlapHold = "leader-ready" | "follower-not-ready" | "swap";
+
+/** Statuses whose name alone does NOT establish current-head readiness (PR #1400 review):
+ * `waiting_merge` can carry pending/red checks, a conflict, or a human draft hold, and `merging` also
+ * covers fix-ci and rebase remediation. For these the live GitHub mergeability verdict decides. */
+const LIVE_GATED = new Set(["waiting_merge", "merging"]);
+
+/** Whether `status` needs the live mergeability gate to decide overlap readiness. */
+export function needsLiveReadiness(status: string | null | undefined): boolean {
+  return LIVE_GATED.has(String(status ?? ""));
+}
+
+/** Live landability per side: `true` = GitHub says it can land now, `false` = it cannot (checks
+ * pending/red, conflict, draft hold, merge intent withdrawn), `null`/absent = unknown. */
+export interface OverlapLiveReadiness {
+  follower?: boolean | null;
+  leader?: boolean | null;
+}
+
+export function overlapHold(
+  followerStatus: string | null | undefined,
+  leaderStatus: string | null | undefined,
+  live: OverlapLiveReadiness = {},
+): OverlapHold {
+  // Asymmetric on unknown, so the edge never flips on a guess: an unknown live verdict keeps the
+  // LEADER ready (no swap) and keeps the FOLLOWER not-ready (no swap).
+  const leaderReady = isMergeReady(leaderStatus) && (!needsLiveReadiness(leaderStatus) || live.leader !== false);
+  if (leaderReady) return "leader-ready";
+  const followerReady = isMergeReady(followerStatus) && (!needsLiveReadiness(followerStatus) || live.follower === true);
+  if (!followerReady) return "follower-not-ready";
+  return "swap";
+}
+
+/** Human-readable reason for an overlap edge's current hold, for `/status` (`nwf status`). */
+export function overlapHoldReason(hold: OverlapHold): string {
+  switch (hold) {
+    case "leader-ready":
+      return "leader ready";
+    case "follower-not-ready":
+      return "follower not ready";
+    default:
+      return "leader not ready (follower ready: order swaps on the next poll)";
+  }
+}
+
+/** The `/status` reason for an overlap edge from STATUSES ONLY (PR #1400 review). It never presents
+ * a conservative guess as confirmed: a leader whose status needs the live mergeability gate reads as
+ * "readiness unknown", and an edge that is a HARD dependency (an explicit/agent-discovered edge over
+ * the same pair, which the re-evaluator never reverses) never promises a swap. */
+export function overlapStatusReason(
+  followerStatus: string | null | undefined,
+  leaderStatus: string | null | undefined,
+  hard = false,
+): string {
+  if (hard) return "hard dependency (declared; never swapped)";
+  const hold = overlapHold(followerStatus, leaderStatus);
+  if (hold === "leader-ready" && needsLiveReadiness(leaderStatus)) return "leader readiness unknown (decided live by the poller)";
+  return overlapHoldReason(hold);
+}
+
 /** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
- * waits on this PR. */
+ * waits on this PR; `informational`: the two share files but merge cleanly together, so neither
+ * waits (#1279); `released`: an edge dropped by the head-of-line cap (#1279). */
+export type OverlapRelation = "waits-on" | "leads" | "informational" | "released";
+
+/** The other PR's live state, for "why does this PR wait" (#1279). */
+export interface OverlapPeerState {
+  status: string;
+  round: number;
+}
+
 export interface PrOverlap {
   prKey: string;
   other: string;
-  relation: "waits-on" | "leads";
+  relation: OverlapRelation;
   files: string[];
+  /** The other PR's status and round, when tracked (filled by {@link readOverlapsByPr}). */
+  otherState?: OverlapPeerState | null;
+  /** `waits-on` only: when this PR began waiting in `waiting_deps`, else null. */
+  waitingSince?: string | null;
+  /** True when the ordering edge is a HARD dependency (`source` is not `overlap`): never swapped. */
+  hard?: boolean;
+}
+
+const ORDERING: ReadonlySet<string> = new Set(["waits-on", "leads"]);
+const isOverlapRelation = (v: string): v is OverlapRelation =>
+  v === "waits-on" || v === "leads" || v === "informational" || v === "released";
+
+/** The merge stage starts at `waiting_deps`: a PR there is converged and only waits on prerequisites. */
+const MERGE_STAGE = MERGE_PROXIMITY.waiting_deps;
+
+/** The head-of-line cap on an automatic overlap edge `follower -> leader` while the follower waits in
+ * the merge stage (#1279), pure. Readiness ORDERING is not decided here — `reevaluateOverlapOrdering`
+ * (#1397) owns it; this only bounds how long a ready follower waits on a slow leader:
+ *   • `release` — the leader has had more than `maxLeaderRounds` convergence rounds (unless it is
+ *     already landing: `queued`/`merging`), or has been `escalated` for more than
+ *     `maxLeaderEscalatedMinutes`;
+ *   • `keep` — wait. */
+export function overlapEdgeAction(
+  follower: { status: string },
+  leader: { status: string; round: number; escalatedSince?: string | null } | null,
+  policy: Pick<OverlapPolicy, "maxLeaderRounds" | "maxLeaderEscalatedMinutes">,
+  nowMs: number,
+): "release" | "keep" {
+  if (!leader) return "keep"; // an untracked leader is handled by the moot-edge rule
+  if ((MERGE_PROXIMITY[follower.status] ?? 0) < MERGE_STAGE) return "keep";
+  const landing = leader.status === "queued" || leader.status === "merging";
+  if (!landing && leader.round > policy.maxLeaderRounds) return "release";
+  if (leader.status === "escalated" && leader.escalatedSince) {
+    const since = Date.parse(leader.escalatedSince);
+    if (Number.isFinite(since) && nowMs - since > policy.maxLeaderEscalatedMinutes * 60_000) return "release";
+  }
+  return "keep";
 }
 
 /** Pure planner: the overlaps between `self` and `others` given each PR's changed files. Each
@@ -100,10 +237,13 @@ export function planOverlaps(
   filesByPr: ReadonlyMap<string, Iterable<string>>,
   existingDeps: ReadonlySet<string> = new Set(),
   laneSerialised: (a: string, b: string) => boolean = () => false,
+  opts: { ignore?: readonly string[]; cleanPairs?: ReadonlySet<string>; units?: Pick<OverlapPolicy, "areas" | "editAnywhere"> } = {},
 ): PrOverlap[] {
   const selfFiles = filesByPr.get(self.prKey);
   if (!selfFiles) return [];
-  const mine = significantFiles(selfFiles);
+  const ignore = opts.ignore ?? DEFAULT_OVERLAP_IGNORE;
+  const units = opts.units ?? {};
+  const mine = significantFiles(selfFiles, ignore, units);
   const out: PrOverlap[] = [];
   // Dependency graph (`pr -> deps`) over the existing edges PLUS the ones this pass adds, so a
   // transitive chain (not just the direct reverse edge) can never close into a deadlock.
@@ -136,9 +276,17 @@ export function planOverlaps(
     if (laneSerialised(self.prKey, o.prKey)) continue;
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
-    const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs)]]));
+    const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs, ignore, units)]]));
     if (edges.length === 0) continue;
     const files = edges[0].files;
+    // The heads merge cleanly together (#1279): no design collision git can see — record the overlap
+    // as informational, add no edge. Only for FILE-level overlaps: a shared area stays serialised even
+    // when its different files merge cleanly (#1293 review) — that is what the area is declared for.
+    if (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey))) {
+      out.push({ prKey: self.prKey, other: o.prKey, relation: "informational", files });
+      out.push({ prKey: o.prKey, other: self.prKey, relation: "informational", files });
+      continue;
+    }
     let leader = overlapLeader(self, o);
     let follower = leader === self ? o : self;
     // follower -> leader would close a cycle if the leader already (transitively) waits on the follower.
@@ -150,6 +298,11 @@ export function planOverlaps(
     out.push({ prKey: leader.prKey, other: follower.prKey, relation: "leads", files });
   }
   return out;
+}
+
+/** Order-independent key of a PR pair. */
+export function overlapPairKey(a: string, b: string): string {
+  return [a, b].sort().join("|");
 }
 
 export const OVERLAP_BEGIN = "<!-- nwf-overlap:begin -->";
@@ -168,11 +321,15 @@ export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[
     const shown = o.files.slice(0, 10).map((f) => `\`${f}\``).join(", ");
     const more = o.files.length > 10 ? ` (+${o.files.length - 10} more)` : "";
     const url = parsePr(o.other)?.url ?? o.other;
-    lines.push(
-      o.relation === "waits-on"
-        ? `- Waits on ${url}: it is closer to merging. This PR merges after it. Shared files: ${shown}${more}`
-        : `- Leads ${url}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
-    );
+    const state = o.otherState ? ` (${o.otherState.status}, round ${o.otherState.round})` : "";
+    const since = o.waitingSince ? ` Waiting since ${o.waitingSince}.` : "";
+    const text: Record<OverlapRelation, string> = {
+      "waits-on": `- Waits on ${url}${state}: it is closer to merging (re-evaluated by readiness on every poll). This PR merges after it.${since} Shared files: ${shown}${more}`,
+      leads: `- Leads ${url}${state}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
+      informational: `- Overlaps ${url}${state}, but the two merge cleanly together, so neither waits. Shared files: ${shown}${more}`,
+      released: `- Released from ${url}${state}: the head-of-line cap dropped the merge order between the two PRs, so neither waits for the other. Shared files: ${shown}${more}`,
+    };
+    lines.push(text[o.relation]);
   }
   lines.push(OVERLAP_END);
   return `${base}${base ? "\n\n" : ""}${lines.join("\n")}`;
@@ -205,23 +362,65 @@ function decodeFiles(raw: string): string[] {
 export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
   const out = new Map<string, PrOverlap[]>();
   let rows: OverlapRow[] = [];
-  let edges = new Set<string>();
+  let edges = new Map<string, boolean>();
   try {
     rows = await overlapTable(data).all();
-    const depRows = await data.table<{ pr_key: string; depends_on_key: string }>("pr_dependencies", "pr_key").all();
-    edges = new Set(depRows.map((d) => `${d.pr_key}->${d.depends_on_key}`));
+    const depRows = await data
+      .table<{ pr_key: string; depends_on_key: string; source?: string | null }>("pr_dependencies", "pr_key")
+      .all();
+    edges = new Map(depRows.map((d) => [`${d.pr_key}->${d.depends_on_key}`, d.source !== "overlap"]));
   } catch {
     return out;
   }
+  // The peers' live state (#1279: "why does this PR wait"). Best-effort: unreadable → no state.
+  const prState = new Map<string, { status: string; current_round: number; waiting_deps_since?: string }>();
+  try {
+    // The DERIVED tracking view (ADR 0065): an out-of-band cancellation folds into `derived_status`,
+    // so a cancelled peer never reads as active nor a cancelled follower as still waiting (#1279 review).
+    for (const p of await derivedTrackingTable<{
+      pr_key: string;
+      status?: unknown;
+      derived_status?: unknown;
+      current_round?: unknown;
+      waiting_deps_since?: unknown;
+    }>(data, "pull_requests", "pr_key").all()) {
+      const status = typeof p.derived_status === "string" ? p.derived_status : p.status;
+      if (typeof status !== "string") continue;
+      prState.set(p.pr_key, {
+        status,
+        current_round: typeof p.current_round === "number" ? p.current_round : Number(p.current_round ?? 0),
+        // Set by migration 182's trigger when the PR ENTERS `waiting_deps` — not `updated_at`, which
+        // unrelated writers (incident mirror, lease cleanup) bump without a status change.
+        waiting_deps_since: typeof p.waiting_deps_since === "string" ? p.waiting_deps_since : undefined,
+      });
+    }
+  } catch {
+    // no state
+  }
   for (const r of rows) {
-    const edge = r.relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
-    if (!edges.has(edge)) continue;
+    if (!isOverlapRelation(r.relation)) continue;
+    let relation: OverlapRelation = r.relation;
+    // A CURRENT dependency edge outranks a historical non-ordering record (#1279 review): an explicit
+    // edge added after a cap release / while a merge-tree check was pending still orders the pair.
+    if (!ORDERING.has(relation)) {
+      if (edges.has(`${r.pr_key}->${r.other_key}`)) relation = "waits-on";
+      else if (edges.has(`${r.other_key}->${r.pr_key}`)) relation = "leads";
+    }
+    // An ordering row is live only while its edge exists; an informational/released row is a record.
+    const edge = relation === "leads" ? `${r.other_key}->${r.pr_key}` : `${r.pr_key}->${r.other_key}`;
+    if (ORDERING.has(relation) && !edges.has(edge)) continue;
+    const hard = ORDERING.has(relation) && edges.get(edge) === true;
+    const other = prState.get(r.other_key);
+    const self = prState.get(r.pr_key);
     const list = out.get(r.pr_key) ?? [];
     list.push({
       prKey: r.pr_key,
       other: r.other_key,
-      relation: r.relation === "leads" ? "leads" : "waits-on",
+      relation,
       files: decodeFiles(r.files),
+      otherState: other ? { status: other.status, round: other.current_round } : null,
+      waitingSince: relation === "waits-on" && self?.status === "waiting_deps" ? (self.waiting_deps_since ?? null) : null,
+      ...(hard ? { hard: true } : {}),
     });
     out.set(r.pr_key, list);
   }
@@ -268,6 +467,9 @@ export async function isOverlapEdgeMoot(
     readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
     /** Whether the leader may still sit in its external landing queue (default: the `merges` ledger). */
     queueOutstanding?: (prKey: string) => Promise<{ since?: string } | boolean | null>;
+    /** The caller's deadline (issue #1246 review): once aborted no further probe starts and the
+     * edge is kept (fail closed — never waived on a cancelled read). */
+    signal?: AbortSignal;
   } = {},
 ): Promise<boolean> {
   // Provenance, fail closed: only an edge that is EXCLUSIVELY automatic may be waived. An explicit
@@ -288,6 +490,7 @@ export async function isOverlapEdgeMoot(
   // cancel / escalation changes its row without withdrawing the queue entry. Keep the edge blocking
   // until GitHub reports it terminal (closed here; merged is handled by the caller's merged check)
   // or the withdrawal is confirmed (which clears the ledger entry).
+  if (io.signal?.aborted) return false;
   const leader = await (io.fetchLeader ?? defaultFetchLeader(data))(depKey);
   // A STOPPED leader (untracked, cancelled, or converged without merge intent) is never re-armed, so
   // once its queue entry is gone it can never land. An ACTIVELY managed leader evicted from its queue
@@ -298,12 +501,15 @@ export async function isOverlapEdgeMoot(
     leader.status === "abandoned" ||
     leader.derived_status === "abandoned" ||
     (leader.status === "converged" && !leader.merge_requested);
+  if (io.signal?.aborted) return false;
   const outstanding = await (io.queueOutstanding ?? ((k) => hasOutstandingQueueEntry(data, k)))(depKey);
+  if (io.signal?.aborted) return false;
   if (stopped && (leader?.status === "queued" || outstanding)) {
     const since = typeof outstanding === "object" && outstanding !== null ? outstanding.since : undefined;
     return (await queueEntryLiveness(parsed.repo, parsed.number, token, { ...io, since })) === "gone";
   }
   if (stopped) return true;
+  if (io.signal?.aborted) return false;
   const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
   return classifyPrLiveness(st) === "closed";
 }
@@ -415,7 +621,30 @@ export interface OverlapIo {
   /** Commit a follower -> leader edge AND its overlap rows (both directions) in ONE transaction under
    * the graph lock; resolves false — writing nothing — when refused (it would now close a cycle). */
   addDependency: (prKey: string, depKey: string, rows: readonly PrOverlap[]) => Promise<boolean>;
+  /** Whether two PR heads merge cleanly together (#1279): true clean, false conflict, null unknown
+   * (fall back to the file rule). Absent → the file rule only. */
+  mergesCleanly?: (repo: string, a: number, b: number, token: string, budgetMs?: number, signal?: AbortSignal) => Promise<boolean | null>;
+  /** Total wall-clock budget for ALL merge-tree checks of one detection. Default
+   * max(deadlineMs, {@link MERGE_TREE_TIMEOUT_MS}). */
+  mergeTreeBudgetMs?: number;
+  /** Persist informational (clean-merge) overlap rows. Default: {@link recordOverlaps} on `data`. */
+  recordInformational?: (rows: readonly PrOverlap[]) => Promise<void>;
+  /** Retire every AUTOMATIC (`source='overlap'`) edge between a clean pair and record its
+   * informational rows in ONE transaction under the dependency/graph locks (#1279 review): a former
+   * leader's incoming automatic edge must not keep peers waiting after a clean merge-tree result.
+   * Explicit edges are preserved. Absent → {@link OverlapIo.recordInformational} only. */
+  retirePairEdges?: (a: string, b: string, rows: readonly PrOverlap[]) => Promise<void>;
+  /** Every STORED automatic overlap edge (`a->b`), unfiltered — the retirement-eligibility set. The
+   * caller may drop self's own automatic edges from `existingDeps` for the cycle check (they are
+   * re-derived), but those are exactly the edges a now-disjoint pair must retire (#1279 review).
+   * Absent → `existingDeps`. */
+  storedAutomaticEdges?: ReadonlySet<string>;
+  /** The repo's overlap policy (ignored globs). Absent → the defaults. */
+  policy?: (repo: string, token: string) => Promise<OverlapPolicy>;
 }
+
+/** Deadline for one `git merge-tree` real-collision check (fetch + merge) (#1279). */
+export const MERGE_TREE_TIMEOUT_MS = 60_000;
 
 /** Deadline for each GitHub call of the overlap pass (#1137 review). The pass runs before
  * `createInstance` while holding the repo-wide overlap lock, so an unbounded request that never settles
@@ -434,6 +663,9 @@ export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string)
 }
 
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
+  mergesCleanly: (repo, a, b, token, budgetMs, signal) =>
+    prHeadsMergeCleanly(repo, a, b, token, Math.min(budgetMs ?? MERGE_TREE_TIMEOUT_MS, MERGE_TREE_TIMEOUT_MS), signal),
+  policy: async (repo, token) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY,
   fetchFiles: (repo, number, token) => fetchPrFiles(repo, number, token, OVERLAP_IO_TIMEOUT_MS),
   fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token, OVERLAP_IO_TIMEOUT_MS))?.body ?? null,
   updateBody: (repo, number, body, token) => updatePrBody(repo, number, body, token, OVERLAP_IO_TIMEOUT_MS),
@@ -475,7 +707,81 @@ export async function detectPrOverlaps(
       console.warn(`[overlap] ${o.prKey} files: ${err}`);
     }
   }
-  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised);
+  let policy: OverlapPolicy = DEFAULT_OVERLAP_POLICY;
+  try {
+    if (io.policy) policy = await withOverlapDeadline(io.policy(self.repo, token), deadlineMs, `${self.repo} overlap policy`);
+  } catch (err) {
+    console.warn(`[overlap] ${self.repo} policy: ${err} — using defaults`);
+  }
+  // Real-collision check (#1279): for each peer that shares significant files, ask git whether the
+  // two heads merge cleanly. A clean pair is informational; a conflict or an unknown result keeps the
+  // file rule (an edge). A pair already joined by an edge is left to that edge.
+  const cleanPairs = new Set<string>();
+  // Peers whose file lists were read and share NO significant file with self (e.g. the shared paths
+  // are now ignored by policy): any automatic edge between them is stale (#1279 review).
+  const disjointPeers: string[] = [];
+  const mineSig = significantFiles(selfFiles, policy.ignore, policy);
+  // ONE budget for the whole loop (not per peer): this runs under the repo-wide overlap lock, so N
+  // slow peers must not hold it for N × the timeout. Out of budget → remaining pairs keep the file rule.
+  const mergeTreeBudget = io.mergeTreeBudgetMs ?? Math.max(deadlineMs, MERGE_TREE_TIMEOUT_MS);
+  const mergeTreeDeadlineAt = Date.now() + mergeTreeBudget;
+  for (const o of peers) {
+    const theirs = filesByPr.get(o.prKey);
+    if (!theirs) continue;
+    if (!significantFiles(theirs, policy.ignore, policy).some((f) => mineSig.includes(f))) {
+      const stored = io.storedAutomaticEdges ?? existingDeps;
+      if (stored.has(`${self.prKey}->${o.prKey}`) || stored.has(`${o.prKey}->${self.prKey}`)) disjointPeers.push(o.prKey);
+      continue;
+    }
+    if (!io.mergesCleanly) continue;
+    if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
+    const shared = significantFiles(theirs, policy.ignore, policy).filter((f) => mineSig.includes(f));
+    if (shared.length === 0) continue;
+    // A shared area is serialised regardless of git's verdict (planOverlaps), so don't spend merge-tree on it.
+    if (shared.some(isAreaUnit)) continue;
+    const remaining = mergeTreeDeadlineAt - Date.now();
+    if (remaining <= 0) {
+      console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);
+      continue;
+    }
+    // Cancel the check on expiry (#1279 review), not just stop awaiting it: the git child is killed
+    // and later stages never start, so nothing outlives the overlap lock on the shared bare cache.
+    const ctl = new AbortController();
+    try {
+      const clean = await withOverlapDeadline(
+        io.mergesCleanly(self.repo, self.number, o.number, token, remaining, ctl.signal),
+        remaining,
+        `${self.prKey}+${o.prKey} merge-tree`,
+      );
+      if (clean === true) cleanPairs.add(overlapPairKey(self.prKey, o.prKey));
+    } catch (err) {
+      console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: ${err} — falling back to the file rule`);
+    } finally {
+      ctl.abort();
+    }
+  }
+  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, { ignore: policy.ignore, cleanPairs, units: policy });
+  const informational = planned.filter((o) => o.relation === "informational");
+  if (informational.length > 0) {
+    if (io.retirePairEdges) {
+      // Per clean pair: retire its stale automatic edges atomically with recording the clean result.
+      for (const o of informational) {
+        if (o.prKey !== self.prKey) continue;
+        const rows = informational.filter((p) => overlapPairKey(p.prKey, p.other) === overlapPairKey(o.prKey, o.other));
+        try {
+          await io.retirePairEdges(o.prKey, o.other, rows);
+        } catch (err) {
+          console.warn(`[overlap] ${o.prKey}+${o.other}: clean result not recorded (${err})`);
+        }
+      }
+    } else {
+      try {
+        await (io.recordInformational ?? ((rows) => recordOverlaps(data.open(), rows)))(informational);
+      } catch (err) {
+        console.warn(`[overlap] ${self.prKey}: informational overlaps not recorded (${err})`);
+      }
+    }
+  }
   // Commit each edge TOGETHER with both of its overlap rows (re-checked against the live graph, one
   // transaction): an edge can never exist without its `waits-on` row, nor a row without its edge,
   // and a concurrent reversal can't interleave between them. A refused pair writes nothing.
@@ -492,8 +798,22 @@ export async function detectPrOverlaps(
       console.warn(`[overlap] ${o.prKey} -> ${o.other}: edge not recorded (${err}); proceeding without it`);
     }
   }
-  if (overlaps.length === 0) return [];
-  await refreshOverlapBodies(data, overlaps.map((o) => o.prKey), token, io, deadlineMs);
+  overlaps.push(...informational);
+  // A pair with no significant shared file keeps no automatic edge (#1279 review): retire it (and its
+  // stale overlap rows) exactly like a clean merge-tree result; explicit edges are preserved.
+  const retiredDisjoint: string[] = [];
+  if (io.retirePairEdges) {
+    for (const other of disjointPeers) {
+      try {
+        await io.retirePairEdges(self.prKey, other, []);
+        retiredDisjoint.push(self.prKey, other);
+      } catch (err) {
+        console.warn(`[overlap] ${self.prKey}+${other}: stale automatic edge not retired (${err})`);
+      }
+    }
+  }
+  if (overlaps.length === 0 && retiredDisjoint.length === 0) return [];
+  await refreshOverlapBodies(data, [...overlaps.map((o) => o.prKey), ...retiredDisjoint], token, io, deadlineMs);
   return overlaps;
 }
 
@@ -507,8 +827,10 @@ export async function refreshOverlapBodies(
   token: string,
   io: Pick<OverlapIo, "fetchBody" | "updateBody"> = defaultOverlapIo(async () => false),
   deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
-): Promise<void> {
+  retry: { attempts: number; baseDelayMs: number } = OVERLAP_BODY_RETRY,
+): Promise<string[]> {
   const touched = new Set(keys);
+  const refreshed: string[] = [];
   for (const key of touched) {
     const p = parsePr(key);
     if (!p) continue;
@@ -524,16 +846,54 @@ export async function refreshOverlapBodies(
         console.warn(`[overlap] body refresh: ${err}`);
         return;
       }
-      try {
-        const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
-        if (body === null) return;
-        const next = renderOverlapSection(body, all.get(key) ?? []);
-        if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
-      } catch (err) {
-        console.warn(`[overlap] ${key} body: ${err}`);
+      // Retry with backoff (#1279 review): a failed refresh must not leave a released dependency
+      // wait displayed. After the last attempt the PR is recorded stale ({@link staleOverlapBodies})
+      // and the next poll pass retries it (its signature is not cached); a success clears the mark.
+      for (let attempt = 0; attempt < retry.attempts; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, retry.baseDelayMs * 2 ** (attempt - 1)));
+        try {
+          const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body`);
+          if (body === null) throw new Error("body unavailable");
+          const next = renderOverlapSection(body, all.get(key) ?? []);
+          if (next !== body) await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
+          refreshed.push(key);
+          staleBodies.delete(key);
+          return;
+        } catch (err) {
+          console.warn(`[overlap] ${key} body (attempt ${attempt + 1}/${retry.attempts}): ${err}`);
+        }
       }
+      staleBodies.set(key, new Date().toISOString());
+      console.warn(`[overlap] ${key} body: refresh failed after ${retry.attempts} attempts — marked stale, retried next pass`);
     });
   }
+  return refreshed;
+}
+
+/** Body-refresh retry policy: attempts per PR per pass, exponential backoff from `baseDelayMs`. */
+export const OVERLAP_BODY_RETRY = { attempts: 3, baseDelayMs: 500 };
+
+const staleBodies = new Map<string, string>();
+/** PRs whose overlap section failed to refresh (prKey → ISO time first marked stale on the latest
+ * failure); cleared by the next successful refresh. */
+export function staleOverlapBodies(): ReadonlyMap<string, string> {
+  return staleBodies;
+}
+
+/** Retry every PR body marked stale by {@link refreshOverlapBodies} (#1279 review). Called from the
+ * poller on every GitHub pass, INDEPENDENTLY of remaining dependency edges or the PR's wait status:
+ * a follower whose last automatic edge was released (and that left `waiting_deps`) must not keep
+ * advertising the removed wait. Returns the keys refreshed. */
+export async function retryStaleOverlapBodies(
+  data: DataLayer,
+  token: string,
+  io?: Pick<OverlapIo, "fetchBody" | "updateBody">,
+  deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
+  retry: { attempts: number; baseDelayMs: number } = OVERLAP_BODY_RETRY,
+): Promise<string[]> {
+  const keys = [...staleBodies.keys()];
+  if (keys.length === 0) return [];
+  return refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
 }
 
 /** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the

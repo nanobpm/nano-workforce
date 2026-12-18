@@ -1,13 +1,13 @@
 // Per-repo merge protocol (issue #43).
 //
-// Merlin's merge stage was repo-blind: it ran a plain `gh pr merge` and, on refusal, escalated to
+// The app's merge stage was repo-blind: it ran a plain `gh pr merge` and, on refusal, escalated to
 // a human. That breaks on any repo with a frugal-CI + on-demand-queue posture — e.g.
 // `nanobpm/nano-bpm`, where auto-merge is OFF, CI runs only on `opened` (review-fix pushes do
 // NOT re-run it), and the documented way to land is: produce a fresh head run (`gh pr ready` /
 // close+reopen) → wait for it to go green → `@mergifyio queue`. See that repo's
 // `AGENTS.md → ## Merging PRs`.
 //
-// This module lets a target repo PUBLISH its landing protocol in a form Merlin can execute
+// This module lets a target repo PUBLISH its landing protocol in a form the app can execute
 // deterministically. Discovery order (first hit wins):
 //   1. a fenced ```merge-protocol JSON block inside the repo's `AGENTS.md` (preferred — the human
 //      doc and the machine descriptor live together and can't drift), else
@@ -17,6 +17,7 @@
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
 import { fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
+import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -27,7 +28,7 @@ export type FreshHeadRun = "none" | "ready" | "reopen" | "ready-or-reopen";
 /** How to actually land the PR once its head checks are green. `gh-merge` = `gh pr merge`.
  * `admin` = `gh pr merge --admin` (bypass required checks). `mergify-queue` = post the enqueue
  * comment (`land.comment`, default `@mergifyio queue`) and wait for the queue to land it.
- * `ui` = a human clicks Merge (Merlin can't do it → escalate). */
+ * `ui` = a human clicks Merge (the app can't do it → escalate). */
 export type LandMethod = "gh-merge" | "admin" | "mergify-queue" | "ui";
 
 /** One required status check a repo declares in its merge protocol. `name` is the check-run /
@@ -41,7 +42,7 @@ export interface RequiredCheck {
 }
 
 export interface MergeProtocol {
-  /** Does the repo auto-merge a PR once its checks go green? (Informational; Merlin never relies
+  /** Does the repo auto-merge a PR once its checks go green? (Informational; the app never relies
    * on auto-merge — it lands deliberately.) */
   autoMerge: boolean;
   /** Whether/how to produce a fresh head CI run before landing. */
@@ -59,9 +60,14 @@ export interface MergeProtocol {
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
    * rounds (issue #1133, app/autoAccept.ts). Absent/0 = off; a per-run setting overrides it. */
   autoAcceptAfterRounds?: number;
+  /** Overlap-serialisation knobs (issue #1279, app/overlapPolicy.ts). Absent = the defaults. */
+  overlap?: OverlapPolicy;
+  /** Per-repo switch for the closer-look assessor agent (issue #1398, app/closerLookAssessor.ts).
+   * Absent/true = on; `false` = every thread-less "Needs a closer look" verdict goes to a human. */
+  closerLookAssessor?: boolean;
 }
 
-/** Absent-descriptor behaviour = exactly what Merlin did before #43: no synthetic head run, a
+/** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
  * direct `gh pr merge`. Opting in is purely additive. */
 export const DEFAULT_MERGE_PROTOCOL: MergeProtocol = {
   autoMerge: true,
@@ -130,6 +136,16 @@ function autoAcceptField(v: unknown): { autoAcceptAfterRounds?: number } {
   return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 100 ? { autoAcceptAfterRounds: v } : {};
 }
 
+/** The `overlap` policy: the `overlap` block plus the top-level `areas` / `editAnywhere` keys (#1293).
+ * Absent when the descriptor declares none of them (behaviour unchanged). */
+function overlapField(raw: Record<string, unknown>): { overlap?: OverlapPolicy } {
+  const areas = parseAreas(raw);
+  const hasAreas = raw.areas !== undefined || raw.editAnywhere !== undefined;
+  if (raw.overlap === undefined && !hasAreas) return {};
+  const base = raw.overlap !== undefined ? parseOverlapPolicy(raw.overlap) : DEFAULT_OVERLAP_POLICY;
+  return { overlap: { ...base, ...areas } };
+}
+
 /** Narrow arbitrary parsed JSON onto a MergeProtocol, defaulting every missing/invalid field.
  * Never throws — an invalid descriptor degrades to the default rather than wedging the merge. */
 export function parseMergeProtocol(raw: unknown): MergeProtocol {
@@ -145,7 +161,14 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
+    ...overlapField(raw),
+    ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
   };
+}
+
+/** Pure: is the closer-look assessor on for a repo with this descriptor? On unless explicitly disabled. */
+export function closerLookAssessorEnabled(protocol: Pick<MergeProtocol, "closerLookAssessor">): boolean {
+  return protocol.closerLookAssessor !== false;
 }
 
 /** STRICT descriptor validation for safety gates (issue #1133): unlike the lenient
@@ -210,6 +233,54 @@ const cache = new Map<string, { at: number; protocol: MergeProtocol }>();
 /** Clear the in-memory descriptor cache (tests). */
 export function _clearMergeProtocolCache(): void {
   cache.clear();
+  policyWarnings.clear();
+}
+
+// Descriptor problems per repo (#1293): invalid area/editAnywhere globs are ignored, and surfaced in
+// `nwf status` so an operator sees why a glob has no effect. Replaced on every successful read.
+const policyWarnings = new Map<string, readonly string[]>();
+
+function recordPolicyWarnings(repo: string, protocol: MergeProtocol): void {
+  const w = protocol.overlap?.warnings ?? [];
+  if (w.length === 0) {
+    policyWarnings.delete(repo);
+    return;
+  }
+  if (policyWarnings.get(repo)?.join("\n") !== w.join("\n")) for (const m of w) console.warn(`[merge-protocol] ${repo}: ${m}`);
+  policyWarnings.set(repo, w);
+}
+
+/** The merge-protocol descriptor warnings last read for `repo` (#1293); empty when none. */
+export function mergeProtocolWarnings(repo: string): readonly string[] {
+  return policyWarnings.get(repo) ?? [];
+}
+
+/** Per-repo bound on a diagnostics descriptor read (matches the overlap I/O budget). */
+export const DIAGNOSTICS_READ_TIMEOUT_MS = 15_000;
+
+/** Refresh the descriptor diagnostics for every active repo (#1293 review): `/status` reads the
+ * process-local warnings map, so the poller loads each active repo's descriptor (cached, TTL-bound)
+ * to make warnings visible after a restart without waiting for an unrelated policy read. A failed
+ * read is logged and skipped — it never stops the other repos. */
+export async function refreshMergeProtocolDiagnostics(
+  repos: Iterable<string>,
+  load: (repo: string) => Promise<unknown>,
+  timeoutMs = DIAGNOSTICS_READ_TIMEOUT_MS,
+): Promise<void> {
+  for (const repo of new Set(repos)) {
+    // Bounded per repo (#1293 review): a stalled descriptor read must not wedge the serial poller.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expiry = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
+    try {
+      await Promise.race([load(repo), expiry]);
+    } catch (err) {
+      console.warn(`[merge-protocol] ${repo}: diagnostics refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /** Load a repo's merge protocol (AGENTS.md block first, then `.github/merge-protocol.json`).
@@ -227,19 +298,20 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
 export async function loadMergeProtocolChecked(
   repo: string,
   token: string,
-  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
+  fetchFile: (repo: string, path: string, token: string, opts?: { signal?: AbortSignal }) => Promise<string | null> = fetchRepoFileStrict,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<MergeProtocol | null> {
   const hit = cache.get(repo);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.protocol;
 
   let protocol = DEFAULT_MERGE_PROTOCOL;
   try {
-    const agents = await fetchFile(repo, "AGENTS.md", token);
+    const agents = await fetchFile(repo, "AGENTS.md", token, opts);
     const block = agents ? extractProtocolBlock(agents) : null;
     if (block !== null) {
       protocol = parseMergeProtocol(parseJsonLoose(block));
     } else {
-      const json = await fetchFile(repo, ".github/merge-protocol.json", token);
+      const json = await fetchFile(repo, ".github/merge-protocol.json", token, opts);
       if (json !== null) protocol = parseMergeProtocol(parseJsonLoose(json));
     }
   } catch {
@@ -248,6 +320,7 @@ export async function loadMergeProtocolChecked(
   }
 
   cache.set(repo, { at: Date.now(), protocol });
+  recordPolicyWarnings(repo, protocol);
   return protocol;
 }
 

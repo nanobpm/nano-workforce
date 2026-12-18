@@ -17,6 +17,7 @@
           <nano:extend name="retroLearnings" type="integer" optional="true" />
           <nano:extend name="status" type="string" optional="true" />
           <nano:extend name="pr" type="string" optional="true" />
+          <nano:extend name="retroBranch" type="string" optional="true" />
           <nano:extend name="summary" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="ConformanceRecordIn" name="Record conformance — input">
@@ -159,7 +160,7 @@
       </bpmn:extensionElements>
       <bpmn:incoming>f_noDeviations</bpmn:incoming>
       <bpmn:incoming>f_ackToSynthesize</bpmn:incoming>
-      <bpmn:outgoing>f_toRecord</bpmn:outgoing>
+      <bpmn:outgoing>f_toPromotePr</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:boundaryEvent id="be_synthesize_sla" name="Agent SLA elapsed" attachedToRef="synthesize">
       <bpmn:outgoing>f_synthesizeSla</bpmn:outgoing>
@@ -167,6 +168,13 @@
         <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
       </bpmn:timerEventDefinition>
     </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="promote-pr" name="Create/adopt promotion PR">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.retro-promote-pr" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_toPromotePr</bpmn:incoming>
+      <bpmn:outgoing>f_toRecord</bpmn:outgoing>
+    </bpmn:serviceTask>
     <bpmn:serviceTask id="record" name="Record retro">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="pr.retro-record" />
@@ -194,7 +202,8 @@
     <bpmn:sequenceFlow id="f_noDeviations" sourceRef="gw-deviations" targetRef="synthesize" />
     <bpmn:sequenceFlow id="f_toConformanceAck" sourceRef="conformance-escalation" targetRef="record-conformance-ack" />
     <bpmn:sequenceFlow id="f_ackToSynthesize" sourceRef="record-conformance-ack" targetRef="synthesize" />
-    <bpmn:sequenceFlow id="f_toRecord" sourceRef="synthesize" targetRef="record" />
+    <bpmn:sequenceFlow id="f_toPromotePr" sourceRef="synthesize" targetRef="promote-pr" />
+    <bpmn:sequenceFlow id="f_toRecord" sourceRef="promote-pr" targetRef="record" />
     <bpmn:sequenceFlow id="f_toEnd" sourceRef="record" targetRef="End" />
   </bpmn:process>
   <bpmndi:BPMNDiagram id="BPMNDiagram_retro">
@@ -235,13 +244,16 @@
       <bpmndi:BPMNShape id="BPMNShape_synthesize" bpmnElement="synthesize">
         <dc:Bounds x="1366" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_record" bpmnElement="record">
+      <bpmndi:BPMNShape id="BPMNShape_promote-pr" bpmnElement="promote-pr">
         <dc:Bounds x="1566" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record" bpmnElement="record">
+        <dc:Bounds x="1766" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
-        <dc:Bounds x="1766" y="102" width="36" height="36" />
+        <dc:Bounds x="1966" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1744" y="143" width="80" height="14" />
+          <dc:Bounds x="1944" y="143" width="80" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_conformance_sla" bpmnElement="be_conformance_sla">
@@ -276,13 +288,17 @@
         <di:waypoint x="866" y="120" />
         <di:waypoint x="1366" y="120" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toRecord" bpmnElement="f_toRecord">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toPromotePr" bpmnElement="f_toPromotePr">
         <di:waypoint x="1466" y="120" />
         <di:waypoint x="1566" y="120" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toEnd" bpmnElement="f_toEnd">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toRecord" bpmnElement="f_toRecord">
         <di:waypoint x="1666" y="120" />
         <di:waypoint x="1766" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toEnd" bpmnElement="f_toEnd">
+        <di:waypoint x="1866" y="120" />
+        <di:waypoint x="1966" y="120" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_deviations" bpmnElement="f_deviations">
         <di:waypoint x="841" y="145" />

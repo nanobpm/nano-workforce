@@ -176,7 +176,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true, autoResolveEscalations: true },
     });
-    assertThatResponse(started).hasStatus(202);
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
     await app.settle();
 
     // Project the parked `wait-answer` escalation into the `user_tasks` read model the collect worker

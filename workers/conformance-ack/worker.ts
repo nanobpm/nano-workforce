@@ -9,6 +9,7 @@
 // Persistence goes through the record gateway (`app.data`), never hand-written SQL.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { acknowledgeConformance } from "../../app/conformance.ts";
+import { CLEARED_RETRO_OUTCOME } from "../../app/retroPromotion.ts";
 
 interface In extends Record<string, unknown> {
   planKey: string;
@@ -18,14 +19,15 @@ interface In extends Record<string, unknown> {
 const str = (v: unknown): string | undefined =>
   typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 
-const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
+const handler: AppJobHandler<In, typeof CLEARED_RETRO_OUTCOME> = async (job, app) => {
   const planKey = job.variables.planKey;
   const note = str(job.variables.note);
 
   await acknowledgeConformance(app.data, planKey, note);
   app.log.info("conformance-ack", { planKey, note: note ?? null });
 
-  return {};
+  // Clear the conformance outcome so only synthesis's own result can authorise promotion (#1199).
+  return { ...CLEARED_RETRO_OUTCOME };
 };
 
 export default handler;

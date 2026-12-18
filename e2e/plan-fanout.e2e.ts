@@ -378,7 +378,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
     );
   });
 
-  // Empty-plan escalation (issues #623/#624 — regression for Merlin instance-46 / epic #1067). A
+  // Empty-plan escalation (issues #623/#624 — regression for production instance-46 / epic #1067). A
   // planner that legitimately emits `{tasks:[]}` (meta/tracking epic, or all sub-issues closed) must
   // NOT enter the adversarial plan-review loop (feeding an empty plan into review caused a
   // plan↔plan-review livelock — it can neither be approved nor produce findings), and must NOT
@@ -436,7 +436,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-empty-plan-answer->EndTasklessDone"),
+          flows.includes("gw-empty-plan-answer->lock-release-taskless"),
           `accept routed to the taskless-done end (flows: ${flows.join(", ")})`,
         );
         assert.ok(

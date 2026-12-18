@@ -70,6 +70,31 @@ export interface BoundFact {
   from: string;
   name: string;
   value: unknown;
+  /** Issue #1028: `true` when the fact's producer is an agent that reported `status: "skipped"` (it found
+   * nothing to do and opened no PR), so the null `value` means "nothing to act on", not "unbound". */
+  skipped?: boolean;
+}
+
+/** Issue #1028: the bound facts a converge connector's `pr` resolves from (mirroring
+ * {@link resolveConvergePr}'s precedence), when EVERY one comes from a SKIPPED producer and carries no
+ * value — the connector then has nothing to enroll and completes as a no-op. Returns the skipped
+ * producers' node ids, or `null` when the connector must run (a literal PR, a bound value, or a
+ * non-skipped producer — a null `pr` from a producer that claims it opened a PR stays an error). */
+export function skippedConvergeSources(payloadPr: unknown, boundFacts: readonly BoundFact[]): string[] | null {
+  let sources: readonly BoundFact[];
+  if (typeof payloadPr === "string" && payloadPr.trim() !== "") {
+    const ref = boundFacts.find((b) => `${b.from}.${b.name}` === payloadPr.trim());
+    if (!ref) return null;
+    sources = [ref];
+  } else {
+    const named = boundFacts.filter((b) => b.name === "pr");
+    sources = named.length > 0 ? named : boundFacts.length === 1 ? boundFacts : [];
+  }
+  if (sources.length === 0) return null;
+  // A skipped producer's blank string (`""`/whitespace) is "no PR" too — mirrors the readiness probe.
+  const absent = (v: unknown) => v == null || (typeof v === "string" && v.trim() === "");
+  if (!sources.every((b) => b.skipped === true && absent(b.value))) return null;
+  return [...new Set(sources.map((b) => b.from))];
 }
 
 /** Resolve a converge connector's effective target PR (issue #548), late-binding it from an upstream
@@ -143,7 +168,7 @@ const performConnectorAction: ConnectorAction = (_input) => {
  * exactly once; `deduped` — the key was already claimed (an at-least-once redelivery), so the recorded
  * outcome is returned and NO side effect re-fired. */
 export interface ConnectorDispatchResult extends Record<string, unknown> {
-  connectorOutcome: "delivered" | "deduped";
+  connectorOutcome: "delivered" | "deduped" | "skipped";
   connectorDedupeKey: string;
   connectorDetail: string;
 }

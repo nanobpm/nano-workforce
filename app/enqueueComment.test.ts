@@ -258,3 +258,11 @@ test("#1240: no retry POST starts once the deadline is consumed by backoff/re-ch
   assert.equal(posts, 1);
   assert.ok(!out.ok && "deferred" in out && out.uncertain === false);
 });
+
+test("#1406: a silent gh killed by its deadline stays a transient timeout through ghIncludeError", async () => {
+  const { classifyGithubError } = await import("./githubTransient.ts");
+  const err = ghIncludeError("", "Command failed: gh api", new Date(1_000), true);
+  assert.equal(err.timedOut, true);
+  assert.deepEqual([classifyGithubError(err).transient, classifyGithubError(err).cause], [true, "timeout"]);
+  assert.equal(ghIncludeError("", "Command failed: gh api", new Date(1_000)).timedOut, false);
+});

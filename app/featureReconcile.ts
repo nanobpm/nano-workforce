@@ -32,7 +32,7 @@
 // missing input, unusable transport, or lookup/create failure falls through to `blocked` — never
 // worse than the pre-fix behaviour, and idempotent (a re-run re-adopts the SAME open PR rather than
 // opening a second one, because the adoption lookup runs before any create).
-import type { HeadPr } from "./github.ts";
+import { type HeadPr, RECOVERED_DRAFT_MARKER } from "./github.ts";
 import { classifyAdoptablePrs, openPrFromAheadBranch } from "./implementReconcile.ts";
 import { parsePr } from "./prParse.ts";
 import { sliceBranchCreate } from "./repoEnvelope.ts";
@@ -123,6 +123,9 @@ export function reconcilePrBody(subjectKey: string, branch: string): string {
     `reconciled with the remote and opened this PR from the pushed branch itself (issue #967) — the`,
     `work was delivered; only the PR step was missing. Opened as a draft because the agent never`,
     `vouched for it as review-ready.`,
+    "",
+    // Shared nwf provenance marker (PR #1314 review): an nwf-opened recovery draft is never a human hold.
+    RECOVERED_DRAFT_MARKER,
   ].join("\n");
 }
 

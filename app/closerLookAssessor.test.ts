@@ -1,0 +1,326 @@
+// Issue #1398: the closer-look assessor — accept files the follow-up and posts the acceptance; a
+// send-back hands the loop a narrow instruction; security escalates; the send-back cap escalates.
+import { rejects } from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import type { DataLayer } from "@nanobpm/urban";
+import { bootTestApp } from "@nanobpm/urban-testkit";
+import { readCloserLook } from "./closerLook.ts";
+import { parseReviewHead } from "./reviewWait.ts";
+import {
+  type AssessorGithub,
+  applyAssessment,
+  assessorGateStep,
+  CLOSER_LOOK_SEND_BACK_CAP,
+  countSendBacks,
+  DEFERRED_FROM_REVIEW_LABEL,
+  decideOutcome,
+  listAssessments,
+  normaliseAssessment,
+  readAssessment,
+} from "./closerLookAssessor.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
+import { isRunOwnComment } from "./operatorFeedback.ts";
+
+const APP_ROOT = resolve(import.meta.dirname, "..");
+const PR = "o/r#7";
+const HEAD = "abcdef0123456789abcdef0123456789abcdef01";
+const VERDICT = "### 🔵 Needs a closer look\n\nThe retry loop may double-write on redelivery.";
+
+async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-closer-look-assessor-"));
+  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    // The merge audit (`merges`) references the PR row, as in production.
+    await app.db.table("pull_requests", "pr_key").insert({ pr_key: PR, repo: "o/r", number: 7, url: "https://github.com/o/r/pull/7", status: "waiting_merge", merge_requested: 1, created_at: "t", updated_at: "t" });
+    await fn(app.db);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function fakeGithub(opts: { unreadable?: boolean } = {}) {
+  const issues: Array<{ repo: string; title: string; body: string; labels: string[] }> = [];
+  const comments: Array<{ repo: string; number: number; body: string }> = [];
+  const gh: AssessorGithub = {
+    createIssue: async (repo, issue) => {
+      issues.push({ repo, ...issue });
+      return { number: 100 + issues.length, url: `https://github.com/${repo}/issues/${100 + issues.length}` };
+    },
+    comment: async (repo, number, body) => {
+      comments.push({ repo, number, body });
+    },
+    findIssueByMarker: async (repo, marker) => {
+      if (opts.unreadable) throw new Error("unreadable");
+      const i = issues.findIndex((x) => x.repo === repo && x.body.includes(marker));
+      return i < 0 ? null : { number: 101 + i, url: `https://github.com/${repo}/issues/${101 + i}` };
+    },
+    hasCommentWithMarker: async (repo, number, marker) => {
+      if (opts.unreadable) throw new Error("unreadable");
+      return comments.some((c) => c.repo === repo && c.number === number && c.body.includes(marker));
+    },
+  };
+  return { gh, issues, comments };
+}
+
+const ctx = (head: string, raw: Parameters<typeof normaliseAssessment>[0]) => ({ prKey: PR, repo: "o/r", prNumber: 7, head, verdict: VERDICT, raw });
+
+test("accept: files a deferred-from-review follow-up and posts a gate-readable acceptance comment", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const out = await applyAssessment(
+      data,
+      gh,
+      ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation.", followUpTitle: "perf: cache lookup", followUpBody: "Cache it later." }),
+    );
+    assertEquals(out.convergeBlocked, false);
+    assertEquals(out.assessorDecision, "accept");
+    assertEquals(issues.length, 1);
+    assertEquals(issues[0].labels, [DEFERRED_FROM_REVIEW_LABEL]);
+    assertEquals(issues[0].title, "perf: cache lookup");
+    assertEquals(comments.length, 1);
+    const body = comments[0].body;
+    assert(body.startsWith(`nano-assessment: accept ${HEAD.slice(0, 7)} — Bounded cost; an optimisation. Follow-up: https://github.com/o/r/issues/101`));
+    // The converge-gate's acceptance reader matches it (as the operator account), and it is never feedback.
+    assertEquals(assessmentAcceptor([{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }], HEAD), "op");
+    assert(isRunOwnComment(body));
+    const rec = listAssessments(data, PR);
+    assertEquals(rec.length, 1);
+    assertEquals(rec[0].followUpUrl, "https://github.com/o/r/issues/101");
+    assertEquals(rec[0].commentPosted, true);
+    // A redelivery neither files a second follow-up nor posts a second comment.
+    await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation." }));
+    assertEquals(issues.length, 1);
+    assertEquals(comments.length, 1);
+  });
+});
+
+test("accept: records an assessor-attributed assessment-accepted merge-audit row, once per head", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." } as const;
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    const rows = (await data.table("merges", "id").find({ pr_key: PR })).filter((r) => r.outcome === "assessment-accepted");
+    assertEquals(rows.length, 1);
+    assertEquals(rows[0].method, "closer-look-assessor");
+    assertEquals(parseReviewHead(String(rows[0].detail)), HEAD);
+    assert(!String(rows[0].detail).includes("human"));
+  });
+});
+
+test("send-back: gives the loop a narrow, ack-only instruction and records it", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const out = await applyAssessment(data, gh, ctx(HEAD, { decision: "send-back", category: "durability", reason: "double write", instruction: "Make the insert idempotent and add a redelivery test." }));
+    assertEquals(out.convergeBlocked, true);
+    assertEquals(out.convergeAckOnly, true);
+    assertStringIncludes(out.operatorFeedbackBrief, "Fix EXACTLY this");
+    assertStringIncludes(out.operatorFeedbackBrief, "Make the insert idempotent and add a redelivery test.");
+    assertEquals(issues.length + comments.length, 0);
+    assertEquals(countSendBacks(data, PR), 1);
+  });
+});
+
+test("security: escalates to a human with the analysis, even when the agent tried to accept", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const out = await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "security", reason: "Session cookie scope widened to the parent domain." }));
+    assertEquals(out.convergeBlocked, true);
+    assertEquals(out.convergeAckOnly, false);
+    assertStringIncludes(out.convergeBlockReason, "SECURITY");
+    assertStringIncludes(out.convergeBlockReason, "Session cookie scope widened");
+    // The reason is a canonical assessment question (the steward / marker resume recognise its head).
+    assertEquals(assessmentHeadFromQuestion(out.convergeBlockReason), HEAD);
+    assertEquals(issues.length + comments.length, 0);
+    // One human escalation per head: the closer-look record dedupes a same-head re-entry.
+    assertEquals(readCloserLook(data, PR)?.phase, "escalated");
+    assertEquals(listAssessments(data, PR)[0].decision, "escalate");
+  });
+});
+
+test("cap: a send-back beyond the cap escalates to a human", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    const send = { decision: "send-back", category: "correctness", reason: "r", instruction: "fix it" };
+    for (let i = 0; i < CLOSER_LOOK_SEND_BACK_CAP; i++) {
+      const out = await applyAssessment(data, gh, ctx(`${i}`.repeat(7) + HEAD.slice(7), send));
+      assertEquals(out.assessorDecision, "send-back");
+    }
+    const third = await applyAssessment(data, gh, ctx(HEAD, send));
+    assertEquals(third.assessorDecision, "escalate");
+    assertEquals(third.convergeAckOnly, false);
+    assertStringIncludes(third.convergeBlockReason, "cap");
+    // A redelivery of an earlier send-back's head does not count itself against the cap.
+    assertEquals(countSendBacks(data, PR, "0000000" + HEAD.slice(7)), 1);
+  });
+});
+
+test("budget: a send-back with the ack-retry budget exhausted becomes the canonical assessor escalation", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const send = { decision: "send-back", category: "correctness", reason: "r", instruction: "fix it" };
+    const out = await applyAssessment(data, gh, { ...ctx(HEAD, send), retryBudgetExhausted: true });
+    assertEquals(out.assessorDecision, "escalate");
+    assertEquals(out.convergeAckOnly, false);
+    assertEquals(out.operatorFeedbackBrief, "");
+    // The canonical question: a `nano-assessment: accept <sha>` comment resumes the human task.
+    assertEquals(assessmentHeadFromQuestion(out.convergeBlockReason), HEAD);
+    assertStringIncludes(out.convergeBlockReason, "retry budget");
+    // One escalation per head: a same-head re-entry parks instead of re-raising.
+    assertEquals(readCloserLook(data, PR)?.phase, "escalated");
+    assertEquals(listAssessments(data, PR)[0].decision, "escalate");
+    assertEquals(countSendBacks(data, PR), 0);
+    assertEquals(issues.length + comments.length, 0);
+  });
+});
+
+test("budget: an accept is unaffected by an exhausted ack-retry budget", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    const out = await applyAssessment(data, gh, { ...ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded." }), retryBudgetExhausted: true });
+    assertEquals(out.assessorDecision, "accept");
+  });
+});
+
+test("normalise: unknown decision, instruction-less send-back and reason-less accept fail closed", () => {
+  assertEquals(normaliseAssessment({ decision: "done" }).decision, "escalate");
+  assertEquals(normaliseAssessment({ decision: "send-back", reason: "x" }).decision, "escalate");
+  assertEquals(normaliseAssessment({ decision: "accept" }).decision, "escalate");
+  assertEquals(normaliseAssessment({ decision: "Send_Back", instruction: "fix" }).decision, "send-back");
+  assertEquals(decideOutcome(normaliseAssessment({ decision: "send-back", category: "Injection", instruction: "x" }), 0), { action: "escalate", why: "security" });
+});
+
+test("gate step and the per-repo switch: off restores the human path; an assessed head goes to a human", () => {
+  assertEquals(assessorGateStep({ enabled: false, assessedThisHead: false }), "off");
+  assertEquals(assessorGateStep({ enabled: true, assessedThisHead: true }), "assessed");
+  assertEquals(assessorGateStep({ enabled: true, assessedThisHead: false }), "assess");
+  assertEquals(closerLookAssessorEnabled(parseMergeProtocol({})), true);
+  assertEquals(closerLookAssessorEnabled(parseMergeProtocol({ closerLookAssessor: true })), true);
+  assertEquals(closerLookAssessorEnabled(parseMergeProtocol({ closerLookAssessor: false })), false);
+});
+
+test("accept: a lost write response is reconciled from the remote markers, never repeated", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." };
+    // Both writes land on GitHub but their responses are lost (the job fails after each).
+    const lossy: AssessorGithub = {
+      ...gh,
+      createIssue: async (repo, issue) => {
+        await gh.createIssue(repo, issue);
+        throw new Error("response lost");
+      },
+    };
+    await rejects(applyAssessment(data, lossy, ctx(HEAD, raw)));
+    assertEquals(issues.length, 1);
+    const lossyComment: AssessorGithub = {
+      ...gh,
+      comment: async (repo, n, body) => {
+        await gh.comment(repo, n, body);
+        throw new Error("response lost");
+      },
+    };
+    await rejects(applyAssessment(data, lossyComment, ctx(HEAD, raw)));
+    assertEquals(comments.length, 1);
+    // Redelivery adopts the filed issue and the posted comment; nothing is written twice.
+    const out = await applyAssessment(data, gh, ctx(HEAD, raw));
+    assertEquals(out.followUpUrl, "https://github.com/o/r/issues/101");
+    assertEquals(issues.length, 1);
+    assertEquals(comments.length, 1);
+    assertEquals(readAssessment(data, PR, HEAD)?.commentPosted, true);
+  });
+});
+
+test("accept: an unreadable marker lookup fails closed (no write)", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub({ unreadable: true });
+    await rejects(applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "perf", reason: "ok" })));
+    assertEquals(issues.length, 0);
+    assertEquals(comments.length, 0);
+  });
+});
+
+test("accept: overlapping deliveries for one (PR, head) file one follow-up and one comment", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." };
+    await Promise.all([applyAssessment(data, gh, ctx(HEAD, raw)), applyAssessment(data, gh, ctx(HEAD, raw))]);
+    assertEquals(issues.length, 1);
+    assertEquals(comments.length, 1);
+  });
+});
+
+test("security is screened host-side: a mislabelled category cannot carry a security concern past the veto", () => {
+  const ok = { decision: "accept", category: "correctness", reason: "a trade-off", followUpTitle: "t", followUpBody: "b" };
+  assertEquals(decideOutcome(normaliseAssessment(ok), 0), { action: "accept" });
+  // Each assessor-authored field, and the reviewer's verdict, is screened.
+  for (const field of ["reason", "followUpTitle", "followUpBody"] as const) {
+    const a = normaliseAssessment({ ...ok, [field]: "Unauthenticated users can read other customers' records" });
+    assertEquals(decideOutcome(a, 0), { action: "escalate", why: "security" }, field);
+  }
+  const sendBack = normaliseAssessment({ decision: "send-back", category: "validation", instruction: "stop the token leaking into logs" });
+  assertEquals(decideOutcome(sendBack, 0), { action: "escalate", why: "security" });
+  assertEquals(decideOutcome(normaliseAssessment(ok), 0, CLOSER_LOOK_SEND_BACK_CAP, "The password is written to the log"), { action: "escalate", why: "security" });
+});
+
+test("a missing category fails closed to a human for accept and send-back", () => {
+  assertEquals(decideOutcome(normaliseAssessment({ decision: "accept", reason: "a trade-off" }), 0), { action: "escalate", why: "assessor" });
+  assertEquals(decideOutcome(normaliseAssessment({ decision: "send-back", instruction: "add a test" }), 0), { action: "escalate", why: "assessor" });
+});
+
+test("apply: an accept whose reason names a security surface escalates and files nothing", async () => {
+  await withData(async (data) => {
+    let writes = 0;
+    const gh: AssessorGithub = {
+      createIssue: async () => {
+        writes++;
+        return { number: 1, url: "https://example.com/i/1" };
+      },
+      comment: async () => {
+        writes++;
+      },
+      findIssueByMarker: async () => null,
+      hasCommentWithMarker: async () => false,
+    };
+    const r = await applyAssessment(data, gh, {
+      prKey: PR,
+      repo: "o/r",
+      prNumber: 7,
+      head: HEAD,
+      verdict: VERDICT,
+      raw: { decision: "accept", category: "correctness", reason: "Unauthenticated users can read other customers' records" },
+    });
+    assertEquals(r.assessorDecision, "escalate");
+    assertEquals(r.convergeBlocked, true);
+    assertEquals(writes, 0);
+  });
+});
+
+test("decideOutcome: a security-category variant (e.g. `auth`) on an accept escalates via the term screen", () => {
+  for (const category of ["auth", "oauth-token", "csrf"]) {
+    const a = normaliseAssessment({ decision: "accept", category, reason: "looks fine" });
+    assertEquals(decideOutcome(a, 0).action, "escalate", category);
+  }
+});
+
+test("sandbox escape / host command execution is a security concern for accept and send-back", () => {
+  const ok = { decision: "accept", category: "correctness", reason: "a trade-off", followUpTitle: "t", followUpBody: "b" };
+  const verdicts = [
+    "The child process can escape the sandbox and execute arbitrary commands on the host",
+    "container escape via the mounted socket",
+    "allows remote code execution",
+    "a jailbreak of the worker isolation",
+  ];
+  for (const v of verdicts) {
+    assertEquals(decideOutcome(normaliseAssessment(ok), 0, CLOSER_LOOK_SEND_BACK_CAP, v), { action: "escalate", why: "security" }, v);
+    assertEquals(decideOutcome(normaliseAssessment({ ...ok, reason: v }), 0), { action: "escalate", why: "security" }, v);
+    const sb = normaliseAssessment({ decision: "send-back", category: "correctness", instruction: `fix: ${v}` });
+    assertEquals(decideOutcome(sb, 0), { action: "escalate", why: "security" }, v);
+  }
+});

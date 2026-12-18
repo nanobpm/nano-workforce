@@ -17,7 +17,7 @@ The job payload (stdin JSON) carries:
 - `variables.issueUrl` — the canonical issue URL.
 - `variables.repo` — `owner/repo`.
 
-Read the issue with `gh issue view <issue> --comments` (title, body, comments). You have
+Read the issue with `gh issue view <issue> --json title,body,state,labels,comments` (title, body, comments). You have
 `gh` authenticated for the target repository.
 
 ## Revising after a rejected review
@@ -75,7 +75,7 @@ Detect existing children two ways (try both; union the results, de-duplicated):
 
 For every distinct child issue number `N` you find:
 
-- Read it with `gh issue view <owner>/<repo>#N --comments` to get its title, body, and
+- Read it with `gh issue view <owner>/<repo>#N --json title,body,state,labels,comments` to get its title, body, and
   current **state** (substitute `<owner>/<repo>` with `variables.repo` so `#N` is
   resolved in this same repository, not a different one; task-list `#N` references
   carry no state until you fetch them; the native `sub_issues` query above already
@@ -337,3 +337,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

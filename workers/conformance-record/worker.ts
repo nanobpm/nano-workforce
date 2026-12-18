@@ -12,6 +12,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { markConformanceSynthesisSla, recordConformance } from "../../app/conformance.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { CLEARED_RETRO_OUTCOME } from "../../app/retroPromotion.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
@@ -135,7 +136,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
       processKey,
     });
     app.log.info(`conformance-record: ${planKey} — synthesis SLA, preserved existing verdict (reviewing)`);
-    return { hasDeviations };
+    return { ...CLEARED_RETRO_OUTCOME, hasDeviations };
   }
 
   await recordConformance(app.data, planKey, {
@@ -165,7 +166,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // routes to the human ack task (retro.bpmn) — overriding the agent's hoisted flag with the value
   // reconciled against the recorded counts above. (The SLA arm routes to the escalation task
   // directly, not through gw-deviations, so this flag is only read on the normal path.)
-  return { hasDeviations };
+  return { ...CLEARED_RETRO_OUTCOME, hasDeviations };
 };
 
 export default handler;

@@ -24,12 +24,13 @@ import { readFileSync } from "node:fs";
 import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
-import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
-import { assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
+import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
 import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
@@ -206,7 +207,7 @@ export function escalationFormId(elementId: string): string | undefined {
   // retry-capable ESCALATION_FORM. Mapping the wait twin to ESCALATION_FORM would denormalise a bogus
   // "Retry this step" onto its Tasks row (the wait process silently ignores `decision`) whenever the
   // engine omits `formKey` (PR #863 review, app/agentCompletion.ts:186).
-  if (isDeliveryWaitEscalationTwin(elementId)) return GENERIC_HUMAN_FORM;
+  if (isDeliveryWaitEscalationTwin(elementId) || isDeliveryQueueEscalationTwin(elementId)) return GENERIC_HUMAN_FORM;
   return ESCALATION_FORM_BY_ELEMENT[elementId] ?? (isDeliveryEscalationTwin(elementId) ? ESCALATION_FORM : undefined);
 }
 
@@ -736,7 +737,8 @@ async function refuseAutomatedAssessment(
   // Fail CLOSED while neither the task's projection nor a caller-derived question is available: an
   // unknown question may be a human-only assessment.
   const question = row ? (row.question ?? null) : knownQuestion;
-  if (question === undefined) return `${elementId}: task question not yet projected — refusing automated completion`;
+  if (question === undefined || question === null) return `${elementId}: task question unavailable — refusing automated completion`;
+  if (isEscalationContextUnavailable(question)) return `${elementId}: owning escalation context unavailable — refusing automated completion`;
   return assessmentHeadFromQuestion(question) !== null
     ? `${elementId}: a human assessment of a "Needs a closer look" verdict is human-only`
     : null;
@@ -936,7 +938,7 @@ export async function revertAgentCompletion(
   const src = data.open();
   const alreadyReverted = Symbol("already-reverted");
   try {
-    await src.tx(async (t: GatewayDataSource) => {
+    await serialTx(src, async (t: GatewayDataSource) => {
       if (row.auto_applied && row.source_adjudication_id != null) {
         await invalidateAdjudication(data, row.source_adjudication_id, t);
       }

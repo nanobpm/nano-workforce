@@ -10,8 +10,9 @@ The job payload (stdin JSON) carries:
 - `variables.task` — your slice: `{ id, title, prompt }`. **`task.prompt` is your
   primary instruction.**
 - `variables.issue` — the parent issue reference, e.g. `owner/repo#123`, for
-  context (`gh issue view <n> -R <repo> --comments` — always pass `--comments`:
-  without it, the command shows only a comment COUNT, and operator comments carry scope).
+  context (`gh issue view <n> -R <repo> --json title,body,state,labels,comments` — this reads the
+  title, body AND every comment; a plain issue view shows only a comment COUNT, and
+  `--comments` without a TTY prints only the comments, dropping the body. Operator comments carry scope).
 - `variables.repo` — `owner/repo`.
 - `variables.answer` — **present only when you are resuming after an escalation**
   (see below): the human's answer to the question you asked. It is null/empty on a
@@ -81,7 +82,7 @@ Branch off — and open your PR against — the repository's **default branch**,
 UNLESS your appended task context carries a **"Base branch (authoritative)"**
 note pinning an epic integration branch. When it does, that branch wins
 everywhere below: branch off `origin/<that branch>`, read the epic's latest
-landed state there, and pass `gh pr create --base <that branch> --head feat/<task.id>`. A PR opened
+landed state there, and pass `gh pr create --draft --base <that branch> --head feat/<task.id>`. A PR opened
 against the wrong base will not be merged into the epic.
 
 ## What to do
@@ -99,9 +100,15 @@ against the wrong base will not be merged into the epic.
 5. Run the last operator-feedback checkpoint (**before-pr-open**). If it surfaces
    feedback that requires code changes, make those changes, commit (`git commit
    -s`), and push again before continuing.
-6. Open a pull request with `gh pr create --head feat/<task.id>` (**always pass
-   `--head`** — without it `gh` infers the head from local state and can report
-   the branch as not pushed) describing the slice and linking the
+6. Open a pull request **as a draft** with `gh pr create --draft --head feat/<task.id>`
+   (**always pass `--head`** — without it `gh` infers the head from local state and can report
+   the branch as not pushed), and end the PR body with the marker line
+   `<!-- nwf:first-push-draft -->` on its own line. Always open it as a draft, even when
+   the work is complete: the app runs a local adversarial review on your first push and
+   then marks the PR ready for review itself, so a repository whose Copilot reviews
+   every non-draft PR on open reviews the hardened head. Never run `gh pr ready` yourself.
+   The marker tells the app that it opened the draft, not a person holding it back.
+   Describe the slice and link the
    parent issue with a **non-blocking** ref — `Refs #N` / `Part of #N`,
    or `Closes #N` when you delivered its full scope (but read the scope-split rule
    below before you reach for `Closes`). **Never link a parent issue with
@@ -111,6 +118,12 @@ against the wrong base will not be merged into the epic.
    for real PR→PR merge barriers — i.e. only when this PR genuinely cannot merge
    until another *PR* lands first, written as `Depends-on: owner/repo#123` (never
    pointing at an issue).
+   **The PR title MUST be a Conventional Commits header** — `type(scope?): subject`,
+   `type` one of `feat`, `fix`, `perf`, `build`, `chore`, `ci`, `docs`, `refactor`,
+   `revert`, `style`, `test`, subject starting lowercase (the grammar lives in
+   `app/prTitle.ts` of nano-workforce). The title becomes the squash commit subject
+   that drives releases. Put any slice/sequence number INSIDE the subject, never as a
+   type-less prefix: `feat: port models to defineFlow (S5)`, not `S5 · port models …`.
    **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (your own
    `git push` was refused by the sandbox — the supervisor pushes your branch only *after* the
    round), do **not** escalate and do not retry the push: complete with `status: "opened"` and
@@ -224,8 +237,8 @@ So: deliver the whole thing → `Closes #N`. Split it → `Refs #N`, file the
 remainder, and link it with `Deferred-to: #<new-issue>`.
 
 
-> **Do not request the Copilot review yourself.** When you open a *ready* PR the
-> app enrolls it into the review-convergence loop and requests the initial
+> **Do not request the Copilot review yourself.** When you report your draft PR as
+> `opened`, the app enrolls it into the review-convergence loop and requests the initial
 > Copilot review for you. In particular, **never escalate because Copilot is
 > absent from `suggestedReviewers` / `suggestedActors`** — those lists resolve
 > Users, so the Copilot bot is expected to be missing from them even where it
@@ -238,7 +251,8 @@ choice you can't make alone, a blocking external dependency), **do not** silentl
 give up. Instead:
 
 1. **Preserve your work first.** Commit what you have (`git commit -s`), push
-   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`) if one does
+   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`, with the
+   same `<!-- nwf:first-push-draft -->` marker line in its body as in step 6) if one does
    not exist yet (if the PR cannot be created because the branch is not pushed yet, skip it — your
    commit is pushed by the supervisor after the round). This is what lets a resumed agent (possibly on a different
    machine) pick up exactly where you left off — your context lives in git, not in
@@ -266,7 +280,8 @@ Rules:
 - `status` — one of EXACTLY these four tokens (any other value — e.g.
   `completed`, `done`, `success` — is **off-vocabulary**: the app cannot route on
   it and will treat your slice as **not delivered**, so never invent one):
-  - `opened` — a PR was created (ready for review). Set `pr`. If you could not create it only
+  - `opened` — a PR was created (as a draft with the first-push marker; the app marks it
+    ready for review). Set `pr`. If you could not create it only
     because the branch is not on the remote yet (see step 6), omit `pr`: the app opens it from
     your pushed branch after the supervisor's push.
   - `escalated` — you need a human decision; set `question`, and set `pr` to the
@@ -279,7 +294,7 @@ Rules:
     app verifies it (merged, and closes/references this issue) and closes the issue with that
     evidence instead of escalating. An unverifiable claim is escalated to an operator.
 - `pr` — the PR as `owner/repo#<number>` (or its URL). For `opened` it is the
-  ready PR the app enrolls into the review-convergence loop automatically; for
+  PR the app enrolls into the review-convergence loop automatically; for
   `escalated` it is the draft PR preserving your work. Omit / null it for
   `blocked` / `skipped`.
 - `question` — required when `status` is `escalated`: the specific decision you
@@ -372,3 +387,14 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->

@@ -28,8 +28,8 @@ import type { DataLayer } from "@nanobpm/urban";
 import { ESCALATION_TASK_ELEMENTS, snapshotUserTaskFormOptions } from "./agentCompletion.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryHumanElement } from "./deliveryHuman.ts";
-import { assessmentHeadFromQuestion } from "./humanAssessment.ts";
-import type { UserTaskRow } from "./userTasks.ts";
+import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
+import { PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, type UserTaskRow } from "./userTasks.ts";
 
 /** The minimal shape of a subject row that carries the opt-in flag. The index signature lets the
  *  steward read each table's distinct PRIMARY-KEY column generically (see {@link optInBySubjectKey}). */
@@ -193,6 +193,10 @@ export function isEligibleEscalation(
   // A human assessment of a "Needs a closer look" verdict is human-only (issue #1037) — never claim it
   // (the completer refuses it too, so a claim would only burn a steward run).
   if (assessmentHeadFromQuestion(row.question ?? null) !== null) return false;
+  // A recovered task whose owning escalation is unknown may be such an assessment — human-only until recovered.
+  if (isEscalationContextUnavailable(row.question)) return false;
+  // A PR wait task with NO known question is equally unrecognisable — fail closed (the completer refuses it too).
+  if ((row.element_id === PR_WAIT_ANSWER_ELEMENT || row.element_id === PR_WAIT_MERGE_ANSWER_ELEMENT) && row.question == null) return false;
   if (!isStewardAnswerableForm(row.element_id, row.form_key)) return false;
   if (opts.claimedUserTaskKeys.has(row.user_task_key)) return false;
   const openedAt = Date.parse(row.created_at);

@@ -88,6 +88,8 @@ test("lockRunKeyOf: a feature run locks under featureKey, a PR run under prKey",
   assertEquals(lockRunKeyOf({ prKey: "o/r#50" }), "o/r#50");
   assertEquals(lockRunKeyOf({ featureKey: null, prKey: " " }), null);
   assertEquals(lockRunKeyOf({}), null);
+  // A plan-fanout run (issue #1317) keeps its `plan:` key even if a prKey is in scope.
+  assertEquals(lockRunKeyOf({ planKey: "o/r#3", prKey: "o/r#50" }), "plan:o/r#3");
 });
 
 test("lock.acquire/lock.release on a PR run lock under its prKey (shared by default)", async () => {

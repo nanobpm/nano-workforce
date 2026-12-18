@@ -17,6 +17,7 @@
 //      the derived `list_bucket`, not a base-`status` allowlist over the raw `pull_requests` table.
 
 import { readFileSync } from "node:fs";
+import { runCancellationByKey } from "./runTerminal.ts";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -33,7 +34,7 @@ import {
 const MIG = (name: string) => readFileSync(fileURLToPath(new URL(`../db/migrations/${name}`, import.meta.url)), "utf8");
 const PAGE = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`../pages/${name}`, import.meta.url)), "utf8"));
 
-const READ_MODEL_MIGRATION = "155_pull_requests_read_model_max_rounds.sql";
+const READ_MODEL_MIGRATION = "184_pull_requests_read_model_waiting_deps_since.sql";
 
 // The real base `pull_requests` columns, in schema order — DERIVED from the migration chain (not a
 // hand-kept list that could silently omit one), used by both the drift guard and the e2e stand-in.
@@ -61,7 +62,12 @@ function viewDb(): DatabaseSync {
      CREATE VIEW pull_requests__tracking AS
        SELECT p.*, COALESCE(p.derived_status_override, p.status) AS derived_status FROM pull_requests p;`,
   );
-  db.exec(MIG(READ_MODEL_MIGRATION));
+  db.exec(MIG("143_run_cancellations.sql"));
+  db.exec(MIG("145_run_cancellations_committed.sql"));
+  db.exec(runCancellationByKey.viewDdl());
+  const sql = MIG(READ_MODEL_MIGRATION);
+  const start = sql.indexOf("CREATE VIEW pull_requests_read_model AS");
+  db.exec(`DROP VIEW IF EXISTS pull_requests_read_model;\n${sql.slice(start, sql.indexOf(";", start) + 1)}`);
   return db;
 }
 
@@ -110,26 +116,34 @@ test("DRIFT GUARD: migration 094 embeds each derived column VERBATIM from pullRe
   assert(/CREATE VIEW pull_requests_read_model AS/.test(sql), "094 must (re)create pull_requests_read_model");
   // Base identity pass-throughs — DERIVED from the REAL `pull_requests` schema, NOT a hand-kept list:
   // the VIEW must re-export EVERY base column so the static pages↔schema contract guard sees them (and a
-  // future regeneration can't drop one without failing here). `status` is the one exception — exposed as
-  // the effective COALESCE below, not a bare pass-through — so it is asserted separately.
+  // future regeneration can't drop one without failing here). `status` is the one exception — it is a
+  // DERIVED column (the effective, cancel-folded status, issue #995), asserted by the loop above.
   const cols = baseColumns();
   assert(cols.length > 0, "the migration chain must create the pull_requests base table");
   for (const base of cols) {
     if (base === "status") continue;
     assert(sql.includes(`pr.${base} AS ${base}`), `094 must pass base column "${base}" through the VIEW (derived from the real pull_requests schema)`);
   }
-  assert(sql.includes("COALESCE(pr.derived_status, pr.status) AS status"), "094 must expose the effective status so the pages' Status cell + any status reader track a terminated PR");
+  assert(sql.includes("LEFT JOIN delivery_graph_cancellations cx ON pr.process_key = cx.process_key"), "the VIEW must join the shared cancellation rollup on process_key");
   assert(sql.includes(`FROM ${pullRequestReadModel.decl.baseTable} ${alias}`), `094's FROM must be the declaration's baseTable "${pullRequestReadModel.decl.baseTable}"`);
 });
 
 // ── 2. FRAMEWORK PARITY GUARD ──────────────────────────────────────────────────────────────────────
+
+const CANCELLATION_SAMPLES: Array<Array<Record<string, unknown>>> = [
+  [],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "no longer needed", committed: 1 }],
+  [{ process_key: "pk-self", cancelled_at: "2026-12-01T00:00:00Z", cancelled_by: "operator", cancel_reason: "provisional", committed: 0 }],
+];
 
 test("FRAMEWORK PARITY GUARD: pullRequestReadModel's SQL and TS lowerings agree over the status × acknowledged matrix (assertReadModelParity)", () => {
   const samples: ParitySample[] = [];
   for (const status of ["waiting_review", "converging", "merged", "converged", "abandoned", "closed", "failed"]) {
     for (const derived_status of [status, "abandoned"]) {
       for (const acknowledged_at of [null, "2026-02-02T00:00:00Z"]) {
-        samples.push({ baseRow: { pr_key: "self", status, derived_status, acknowledged_at }, lookups: {} });
+        for (const cx of CANCELLATION_SAMPLES) {
+          samples.push({ baseRow: { pr_key: "self", process_key: "pk-self", status, derived_status, acknowledged_at }, lookups: { cx } });
+        }
       }
     }
   }
@@ -241,5 +255,25 @@ test("QUERY PLAN: pull_requests_read_model reaches merges via an index SEARCH, n
       assert(!/^SCAN __urban_proj/.test(d) && !/^SCAN merges\b/.test(d), `a projected subquery must not full-SCAN ("${d}") in "${q}":\n${dump}`);
     }
   }
+  db.close();
+});
+
+// ── issue #995: operator-cancel fold ───────────────────────────────────────────────────────────────
+
+test("issue #995 — PR: an operator-cancelled run (terminated + COMMITTED run_cancellations row) reads `cancelled` with who/when/why; an uncommitted row or a plain out-of-band terminate stays `abandoned`", () => {
+  const db = viewDb();
+  const seed = (key: string, pk: string) =>
+    db.prepare("INSERT INTO pull_requests (pr_key, process_key, status, derived_status_override) VALUES (?, ?, ?, 'abandoned')").run(key, pk, "converging");
+  seed("k-cancel", "pk-cancel");
+  seed("k-prov", "pk-prov");
+  seed("k-oob", "pk-oob");
+  const cx = db.prepare("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES (?, 'pull_requests', 'jwulf', ?, '2026-12-01T00:00:00Z', ?)");
+  cx.run("pk-cancel", "superseded", 1);
+  cx.run("pk-prov", "provisional", 0);
+  const row = (key: string) =>
+    db.prepare("SELECT status, cancelled_by, cancelled_at, cancel_reason FROM pull_requests_read_model WHERE pr_key = ?").get(key) as Record<string, unknown>;
+  assertEquals({ ...row("k-cancel") }, { status: "cancelled", cancelled_by: "jwulf", cancelled_at: "2026-12-01T00:00:00Z", cancel_reason: "superseded" });
+  assertEquals({ ...row("k-prov") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
+  assertEquals({ ...row("k-oob") }, { status: "abandoned", cancelled_by: null, cancelled_at: null, cancel_reason: null });
   db.close();
 });

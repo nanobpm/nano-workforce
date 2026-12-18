@@ -5,16 +5,23 @@
 // dead "(no question provided)" question on the re-opened PR (the same stale-row class the plan
 // loop already guards in `startPlan`). Drives `submitPr` against an in-memory data layer with the
 // GitHub transport forced off so it is hermetic.
+import { reviewCasOpen } from "../test/reviewCas.ts";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, pollIncidentsImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, latestLeasedJob, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
+import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
+
+/** The identity half of an adoption result (issue #1125 added `processKey`/`adoption` alongside). */
+function adoptHead(r: any) {
+  return { prKey: r.prKey, alreadyRunning: r.alreadyRunning };
+}
 
 function memTable(rows: any[], key: string) {
   return {
@@ -69,12 +76,35 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      if (/^UPDATE "feature_runs" SET "active_worker" = \?, "lease_until" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "process_key" IS \? AND "status" = \?$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.feature_runs?.rows ?? []) {
+          if (r.feature_key === params[3] && (r.process_key ?? null) === params[4] && r.status === params[5]) {
+            Object.assign(r, { active_worker: params[0], lease_until: params[1], updated_at: params[2] });
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (/^UPDATE "pull_requests" SET "merge_human_approval" = 1, "human_approval_submitted" = 1 WHERE "pr_key" = \? AND "process_key" = \? AND "converged_at" IS NULL$/.test(sql)) {
         let changed = 0;
         for (const r of stores.pull_requests?.rows ?? []) {
           if (r.pr_key === params[0] && r.process_key === params[1] && r.converged_at == null) {
             r.merge_human_approval = 1;
             r.human_approval_submitted = 1;
+            changed++;
+          }
+        }
+        return { changed };
+      }
+      // Legacy merge-intent hydration (issue #1125): a NULL `merge_requested` row adopted by submitPr is
+      // hydrated from the engine's merge-policy vars, compare-and-set on the same owner.
+      if (/^UPDATE "pull_requests" SET "merge_requested" = \?, "merge_human_approval" = COALESCE\("merge_human_approval", \?\) WHERE "pr_key" = \? AND "process_key" = \? AND "merge_requested" IS NULL$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.pull_requests?.rows ?? []) {
+          if (r.pr_key === params[2] && r.process_key === params[3] && r.merge_requested == null) {
+            r.merge_requested = params[0];
+            r.merge_human_approval = r.merge_human_approval ?? params[1];
             changed++;
           }
         }
@@ -92,6 +122,17 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
+      // Merge-stage intent withdraw/restore (issue #1140): compare-and-set on the CURRENT owner.
+      if (/^UPDATE "pull_requests" SET "merge_requested" = \? WHERE "pr_key" = \? AND "process_key" IS \? AND "converged_at" IS NOT NULL$/.test(sql)) {
+        let changed = 0;
+        for (const r of stores.pull_requests?.rows ?? []) {
+          if (r.pr_key === params[1] && (r.process_key ?? null) === params[2] && r.converged_at != null) {
+            r.merge_requested = params[0];
+            changed++;
+          }
+        }
+        return { changed };
+      }
       if (/^UPDATE merges SET outcome = \? WHERE pr_key = \? AND outcome = 'merged'$/.test(sql)) {
         let changed = 0;
         for (const r of stores.merges?.rows ?? []) {
@@ -102,10 +143,11 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         }
         return { changed };
       }
-      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) = lower\(\?\)$/.test(sql)) {
+      if (/^DELETE FROM unmanaged_prs WHERE lower\(pr_key\) IN \(\?(, \?)*\)$/.test(sql)) {
         const store = stores.unmanaged_prs;
         const before = store?.rows.length ?? 0;
-        if (store) store.rows = store.rows.filter((r) => String(r.pr_key).toLowerCase() !== String(params[0]).toLowerCase());
+        const drop = new Set(params.map((p: unknown) => String(p).toLowerCase()));
+        if (store) store.rows = store.rows.filter((r) => !drop.has(String(r.pr_key).toLowerCase()));
         return { changed: before - (store?.rows.length ?? 0) };
       }
       // Repo-lock writes (issue #1316): abandonClosedPr / startMerge release or rebind the PR run's
@@ -215,6 +257,7 @@ test("pollReviews publishes readiness-ready for a fresh review on the final page
   };
   const data = {
     table: (name: string, key: string) => memTable(stores[name]?.rows ?? [], key),
+    open: reviewCasOpen(stores.pull_requests.rows),
   } as any as DataLayer;
   const messages: { name: string; correlationKey?: string; variables?: Record<string, unknown> }[] = [];
   const engine = {
@@ -1329,6 +1372,57 @@ test("submitPr adopting a live review-only loop does NOT widen it to auto-merge 
   });
 });
 
+// Issue #1125: a LEGACY live row (`merge_requested` NULL) resolves its merge intent through the same
+// engine reader `/status` uses, so the adoption report's before/after autoMerge agrees with `/status`
+// (not "unknown"), and the row is hydrated from the engine vars.
+for (const [label, engineVars, expected] of [
+  ["autoMerge var", { autoMerge: "false", humanApproval: "false" }, false],
+  ["convergeOnly alias", { convergeOnly: "true", humanApproval: "false" }, false],
+  ["autoMerge true", { autoMerge: "true", humanApproval: "false" }, true],
+] as const) {
+  test(`submitPr adopting a legacy live loop reports + hydrates the engine merge intent (${label}, #1125)`, async () => {
+    await withGithubOff(async () => {
+      const PR_KEY = "owner/repo#92";
+      const live = {
+        pr_key: PR_KEY, repo: "owner/repo", number: 92, status: "converging", process_key: "PI-legacy",
+        root_request_key: "owner/repo#1", merge_requested: null, converged_at: null,
+      };
+      const stores: Record<string, { rows: unknown[]; key: string }> = {
+        pull_requests: { rows: [live], key: "pr_key" },
+        escalations: { rows: [], key: "id" },
+        pr_dependencies: { rows: [], key: "pr_key" },
+      };
+      const data = {
+        table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+        open: () => memOpen(stores as any),
+      } as any;
+      const vars: Record<string, string> = engineVars;
+      const engine = {
+        createInstance: () => Promise.reject(new Error("a live PR is adopted, never re-created")),
+        searchProcessInstances: () =>
+          Promise.resolve([{ processInstanceKey: "PI-legacy", state: "ACTIVE", processDefinitionId: "convergence-loop" }]),
+        searchVariables: ({ name }: { name: string }) =>
+          Promise.resolve(
+            name in vars ? [{ name, processInstanceKey: "PI-legacy", scopeKey: "PI-legacy", value: vars[name] }] : [],
+          ),
+        setVariables: () => Promise.resolve({}),
+      } as any;
+
+      // A caller whose intent matches the engine's (so no narrowing/widening muddies the report).
+      const res: any = await submitPr(
+        data, engine,
+        { repo: "owner/repo", number: 92, url: "https://github.com/owner/repo/pull/92", prKey: PR_KEY },
+        [], 20, !expected, "owner/repo#1",
+      );
+
+      assertEquals(res.alreadyRunning, true);
+      assertEquals(res.adoption.before.autoMerge, expected, "before reports the engine intent, not unknown");
+      assertEquals(res.adoption.after.autoMerge, expected, "after reports the engine intent, not unknown");
+      assertEquals((stores.pull_requests.rows[0] as any).merge_requested, expected ? 1 : 0, "the legacy row is hydrated");
+    });
+  });
+}
+
 // Round-3 hardening (issue #1007 review): adoption must never CLEAR a dependency another channel
 // recorded — a `Depends-on:` PR-body line or a `pr.record-dependency` edge survives a caller whose
 // `dependsOn` omits it. The adopted loop's dep set is the UNION, so a repeated submission can never
@@ -1670,7 +1764,7 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
   await withGithubOff(async () => {
     const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
     const live = adoptLoop("converging", "ACTIVE");
-    assertEquals(await submitPr(live.data, live.engine, pr, [], 20, false, null, true), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, true)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(live.narrowed, [{ scopeKey: "PI-LOOP", variables: { humanApproval: true } }]);
 
     const ungated = adoptLoop("converging", "ACTIVE");
@@ -1689,12 +1783,167 @@ test("a gated submitPr adopting a live loop narrows it to humanApproval (issue #
     );
 
     const merging = adoptLoop("waiting_deps", "ACTIVE", "2026-01-01T00:00:00.000Z");
-    assertEquals(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, true), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(adoptHead(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, true)), { prKey: pr.prKey, alreadyRunning: true });
     assertEquals(merging.narrowed, [], "the live merge-loop of a finalized PR is never written to");
 
     const ended = adoptLoop("converging", "COMPLETED");
     await submitPr(ended.data, ended.engine, pr, [], 20, false, null, true);
     assertEquals(ended.narrowed, [], "a loop the engine no longer reports running is left alone");
+  });
+});
+
+// Issue #1140: `--autoMerge=false` against a loop already in its MERGE stage (converged, `process_key`
+// re-pointed at the merge-loop, which reads no merge-intent variable) must withdraw merge intent on the
+// durable projection that /status, the merge poller and the land-time worker read — camunda-schema-
+// bundler#67 answered "reconciled" yet kept `merge.effective=true` and merged.
+test("a review-only adopter withdraws merge intent from a loop in its merge stage (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    assertEquals(adoptHead(await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false)), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "merge intent withdrawn on the merge stage");
+    assertEquals(merging.narrowed, [], "the merge-loop instance itself is not written to");
+    assertEquals((await rows.get(pr.prKey))?.auto_resolve_escalations ?? 0, 0, "the steward opt-in is untouched");
+
+    // A plain resubmit (no explicit autoMerge) does NOT release the hold; an explicit autoMerge=true does.
+    await submitPr(merging.data, merging.engine, pr);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "an implicit default never releases the hold");
+    // An INHERITED autoMerge=true from an automated caller (e.g. a resumed delivery connector) must not.
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "inherited autoMerge=true never releases the hold");
+    await submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, true, null, null, null, null, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 1, "an operator's explicit autoMerge=true releases the hold");
+  });
+});
+
+// PR #1314 review: adopting with a dependency waits on the PR's dependency lock (`unionDependencies`),
+// which the land-time `pr.merge` worker holds through landing. The hold must be applied BEFORE that
+// wait, so a worker still holding the lock re-reads `merge_requested = 0` at its late intent checks.
+test("a review-only adopter applies the merge-stage hold before waiting on the dependency lock (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let release: () => void = () => {};
+    let seenByWorker: unknown;
+    const worker = withDependencyLock(pr.prKey, async () => {
+      await new Promise<void>((r) => (release = r));
+      seenByWorker = (await rows.get(pr.prKey))?.merge_requested;
+    });
+    const adopting = submitPr(merging.data, merging.engine, pr, ["owner/repo#15"], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied while the merge worker holds the lock");
+    release();
+    await worker;
+    assertEquals(adoptHead(await adopting), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(seenByWorker, 0, "the lock-holding worker's late intent check sees the withdrawal");
+  });
+});
+
+// PR #1311 review: a legacy merge-stage row (`max_rounds` NULL) pays a reporting-only engine read of
+// `maxRounds`. That read must never delay the withdrawal: the land-time intent check runs while it is
+// still pending and must already see `merge_requested = 0`.
+test("a review-only adopter withdraws merge intent before awaiting deferred legacy reporting reads (issue #1125)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const merging = adoptLoop("waiting_merge", "ACTIVE", "2026-01-01T00:00:00.000Z");
+    const rows = merging.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1, max_rounds: null });
+    let release: () => void = () => {};
+    let reads = 0;
+    (merging.engine as any).searchVariables = async (q: any) => {
+      reads++;
+      await new Promise<void>((r) => (release = r));
+      return q.name === "maxRounds" ? [{ name: "maxRounds", processInstanceKey: q.processInstanceKey, scopeKey: q.processInstanceKey, value: "7" }] : [];
+    };
+    const adopting = submitPr(merging.data, merging.engine, pr, [], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(reads > 0, true, "the reporting read is in flight");
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "land-time intent check sees the withdrawal while the read is pending");
+    release();
+    const res: any = await adopting;
+    assertEquals(adoptHead(res), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(res.adoption.before.maxRoundsSource, "legacy-engine", "the report still carries the pre-withdrawal engine budget");
+    assertEquals(res.adoption.before.maxRounds, 7);
+  });
+});
+
+// PR #1311 review: a LEGACY convergence-stage row (`merge_requested` NULL) awaits its reporting-only
+// merge-intent read before narrowing. That wait must happen under the owner's policy lock, so a
+// concurrent `pr.finalize` (which takes the same lock for its policy read + merge handoff) cannot hand
+// off with `merge_requested = 1` in the gap and land before the withdrawal.
+test("a legacy convergence-stage withdrawal holds the policy lock across its reporting read (issue #1125)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("converging", "ACTIVE");
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: null, max_rounds: 20 });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let reads = 0;
+    (loop.engine as any).searchVariables = async (q: any) => {
+      reads++;
+      await gate;
+      return q.name === "autoMerge" ? [{ name: "autoMerge", processInstanceKey: "PI-LOOP", scopeKey: "PI-LOOP", value: "true" }] : [];
+    };
+    const adopting = submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false);
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(reads > 0, true, "the legacy reporting read is in flight");
+    // A concurrent finalize takes the owner's policy lock and reads the intent for its handoff.
+    let seenByFinalize: unknown = "not-run";
+    const finalize = withMergePolicyLock("PI-LOOP", async () => {
+      seenByFinalize = (await rows.get(pr.prKey))?.merge_requested;
+    });
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(seenByFinalize, "not-run", "finalize cannot hand off while the withdrawal holds the lock");
+    release();
+    await adopting;
+    await finalize;
+    assertEquals(seenByFinalize, 0, "finalize's policy read sees the withdrawal");
+  });
+});
+
+// PR #1314 review: adoption racing the finalize handoff (`startMerge` re-pointed `process_key` to the
+// merge loop but `converged_at` is not stamped yet) must retry and still apply the hold, never answer
+// "reconciled" with the hold silently skipped.
+test("a review-only adopter mid-finalize-handoff retries until the merge-stage hold lands (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    let searches = 0;
+    loop.engine.searchProcessInstances = async () => {
+      searches++;
+      // The handoff completes while the adopter is reading: the owner is the merge loop.
+      await rows.update(pr.prKey, { converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: "PI-LOOP", state: "ACTIVE", processDefinitionId: "merge-loop" }];
+    };
+    assertEquals(adoptHead(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false)), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals(searches >= 1, true);
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied on the merge stage after the handoff");
+  });
+});
+
+// PR #1314 review: the handoff can complete BETWEEN the row read and the engine lookup, so the captured
+// convergence instance reads COMPLETED while the row already belongs to a live merge loop. A terminal
+// owner must only settle when ownership is unchanged; otherwise re-read and apply the merge-stage hold.
+test("a terminal convergence owner after a completed handoff re-reads and applies the merge-stage hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+    const loop = adoptLoop("waiting_merge", "ACTIVE", null);
+    const rows = loop.data.table("pull_requests", "pr_key") as any;
+    await rows.update(pr.prKey, { merge_requested: 1 });
+    const oldKey = (await rows.get(pr.prKey)).process_key;
+    loop.engine.searchProcessInstances = async () => {
+      await rows.update(pr.prKey, { process_key: "PI-MERGE", converged_at: "2026-01-01T00:00:00.000Z" });
+      return [{ processInstanceKey: oldKey, state: "COMPLETED", processDefinitionId: "convergence-loop" }];
+    };
+    assertEquals(adoptHead(await submitPr(loop.data, loop.engine, pr, [], 20, false, null, false, false, false)), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((await rows.get(pr.prKey))?.merge_requested, 0, "hold applied to the new merge-loop owner");
   });
 });
 
@@ -1709,10 +1958,7 @@ test("steward opt-in adoption is monotonic: an opted-in adopter upgrades a live 
     // Live loop started WITHOUT the opt-in (auto_resolve_escalations unset → 0).
     const live = adoptLoop("converging", "ACTIVE");
     // An opted-in adopter (autoResolveEscalations = true, the 9th arg) must widen the row to opted-in.
-    assertEquals(
-      await submitPr(live.data, live.engine, pr, [], 20, false, null, false, true),
-      { prKey: pr.prKey, alreadyRunning: true },
-    );
+    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, false, true)), { prKey: pr.prKey, alreadyRunning: true });
     const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
     assertEquals(row?.auto_resolve_escalations, 1, "opted-in adopter upgrades the live row to opted-in");
   });
@@ -1725,10 +1971,7 @@ test("steward opt-in adoption never downgrades: an opted-out retry leaves an opt
     const live = adoptLoop("converging", "ACTIVE");
     (live.data.table("pull_requests", "pr_key") as any).update(pr.prKey, { auto_resolve_escalations: 1 });
     // A non-opted-in adopter (autoResolveEscalations = false) must NOT clear the existing opt-in.
-    assertEquals(
-      await submitPr(live.data, live.engine, pr, [], 20, false, null, false, false),
-      { prKey: pr.prKey, alreadyRunning: true },
-    );
+    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, false, false)), { prKey: pr.prKey, alreadyRunning: true });
     const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
     assertEquals(row?.auto_resolve_escalations, 1, "an opted-out retry never downgrades an opted-in row");
   });
@@ -2127,6 +2370,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,
       agentSla: { timeout: successorVars.agentSlaTimeout, source: successorVars.agentSlaSource },
+      implementAgentSla: null,
     });
     assertEquals(successorVars.customInstructions, "steer me", "the fresh convergence instance is re-seeded with the steering");
     assert(successorVars !== firstVars, "a successor instance was actually created (not the first submission's captured variables)");
@@ -3278,6 +3522,46 @@ test("pollCapabilityGatesImpl: two needs sharing a capabilityRef across packages
   assertEquals(published.length, 0, "barrier NOT released while either need is unresolved");
 });
 
+test("pollCapabilityGatesImpl: a permanent probe failure on one need still reconciles the remaining needs (#1141)", async () => {
+  const PLAN_KEY = "owner/repo#13";
+  const PI = "PI-1141";
+  const TASK = "gap-g";
+  const barrierKey = `${PLAN_KEY}:${TASK}`;
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, process_key: PI }], key: "plan_key" },
+    plan_task_needs: {
+      rows: [
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban-testkit", verify_command: null },
+        { plan_key: PLAN_KEY, task_id: TASK, capability_ref: "nanobpm/nano-ide#274", package: "@nanobpm/urban", verify_command: null },
+      ],
+      key: "plan_key",
+    },
+    capability_gates: { rows: [], key: "gate_key" },
+  };
+  const data = capsDataLayer(stores);
+  const { engine, created, published } = capsEngine();
+  const ok = capsProbeExec(true).exec;
+  let n = 0;
+  const exec = {
+    httpGet: ok.httpGet,
+    run: (command: string) =>
+      n++ === 0 ? Promise.resolve({ code: 1, stdout: "", stderr: "HTTP 404: Not Found" }) : ok.run(command),
+  };
+  const headers = { "content-type": "application/json" };
+  const open = new Set<string>([`${PI}|${barrierKey}`]);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = capsSubscriptionFetch(open) as typeof fetch;
+  try {
+    await pollCapabilityGatesImpl(data, engine, "http://engine/v2", headers, exec, {});
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(created.length, 2, "the second need's readiness-gate is still started");
+  const second = stores.capability_gates.rows.find((r) => r.gate_key.endsWith(":@nanobpm/urban"));
+  assertEquals(second?.status, "resolved", "the second need is still probed");
+  assertEquals(published.length, 0, "barrier NOT released while the first need is unobservable");
+});
+
 test("pollCapabilityGatesImpl: scopes the barrier subscription search server-side by correlationKey (#290)", async () => {
   // Regression for the page-limit false negative: the capability barrier opens ONE subscription per
   // task, so a plan with many parked siblings can overflow a process+message-only search page and omit
@@ -3676,6 +3960,81 @@ test("adoptUnmanagedPr restarts a locally-merged row GitHub still reports OPEN, 
   });
 });
 
+test("#1379 automatic adoptUnmanagedPr re-checks releases under the lock, throws, and never clears a release", async () => {
+  await withGithubOff(async () => {
+    const releaseSql: string[] = [];
+    const withReleases = (f: ReturnType<typeof adoptFixture>, released: string[]) => {
+      const base = f.data.open;
+      f.data.open = () => {
+        const o = base();
+        return {
+          ...o,
+          query: async (sql: string, params: any[] = []) => {
+            if (/pr_releases/.test(sql)) return released.map((pr_key) => ({ pr_key }));
+            if (/task_completions|feature_escalations/.test(sql)) return [];
+            return o.query(sql, params);
+          },
+          exec: async (sql: string, params: any[] = []) => {
+            if (/pr_releases/.test(sql)) {
+              releaseSql.push(sql);
+              return { changed: 0 };
+            }
+            return o.exec(sql, params);
+          },
+        };
+      };
+      return f;
+    };
+    // Released (a leave answer won during the preflight): no loop, a THROW so the scan keeps the row.
+    const rel = withReleases(adoptFixture(null), ["owner/repo#43"]);
+    await assertRejects(() => adoptUnmanagedPr(rel.data, rel.engine, rel.parsed, undefined, async () => null, async () => false, true), Error, "leave answer");
+    assertEquals(rel.calls(), 0);
+    assertEquals(rel.stores.unmanaged_prs.rows.length, 1, "the unmanaged row stays listed for a manual Adopt");
+    // Not released: automatic enrollment starts the loop but writes NO convergence cutoff.
+    const ok = withReleases(adoptFixture(null), []);
+    await adoptUnmanagedPr(ok.data, ok.engine, ok.parsed, undefined, async () => null, async () => false, true);
+    assertEquals(ok.calls(), 1);
+    assertEquals(releaseSql.length, 0, "automatic adoption never clears a release");
+    // The explicit (operator) door still re-enters the PR and clears releases.
+    const manual = withReleases(adoptFixture(null), ["owner/repo#43"]);
+    await adoptUnmanagedPr(manual.data, manual.engine, manual.parsed, undefined, async () => null, async () => false);
+    assertEquals(manual.calls(), 1);
+    assert(releaseSql.length > 0, "an explicit adopt clears the release");
+  });
+});
+
+test("#1379 automatic adoptUnmanagedPr re-checks committed operator cancels under the lock (a cancel during the preflight wins)", async () => {
+  await withGithubOff(async () => {
+    const withCancels = (f: ReturnType<typeof adoptFixture>, cancelled: string[]) => {
+      const base = f.data.open;
+      f.data.open = () => {
+        const o = base();
+        return {
+          ...o,
+          query: async (sql: string, params: any[] = []) => {
+            if (/run_cancellations/.test(sql)) return cancelled.map((k) => ({ k }));
+            if (/pr_releases|task_completions|feature_escalations/.test(sql)) return [];
+            return o.query(sql, params);
+          },
+        };
+      };
+      return f;
+    };
+    const can = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-old"]);
+    await assertRejects(() => adoptUnmanagedPr(can.data, can.engine, can.parsed, undefined, async () => null, async () => false, true), Error, "cancelled by an operator");
+    assertEquals(can.calls(), 0, "no loop replaces the cancelled process key");
+    assertEquals(can.stores.pull_requests.rows[0].process_key, "PI-old");
+    assertEquals(can.stores.unmanaged_prs.rows.length, 1, "the row stays listed for a manual Adopt");
+    // An unrelated cancellation does not block, and the explicit door still restarts a cancelled PR.
+    const other = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-x"]);
+    await adoptUnmanagedPr(other.data, other.engine, other.parsed, undefined, async () => null, async () => false, true);
+    assertEquals(other.calls(), 1);
+    const manual = withCancels(adoptFixture({ status: "abandoned", process_key: "PI-old" }), ["PI-old"]);
+    await adoptUnmanagedPr(manual.data, manual.engine, manual.parsed, undefined, async () => null, async () => false);
+    assertEquals(manual.calls(), 1);
+  });
+});
+
 test("adoptUnmanagedPr via an alternate-case reference drops the scan's row (#1223 review)", async () => {
   await withGithubOff(async () => {
     const f = adoptFixture(null);
@@ -3735,5 +4094,371 @@ test("concurrent case-variant adopts start exactly one loop (#1223 review)", asy
     assertEquals(f.calls(), 1, "one loop across case variants");
     assertEquals(f.stores.pull_requests.rows.length, 1);
     assertEquals(results.filter((r) => r.alreadyRunning === true).length, 1);
+  });
+});
+
+// PR #1314 review: a KEYLESS internal handoff retry (the first attempt wrote `process_key = null`) is
+// no longer owner-matched, but it is still the internal handoff carrying the stale `autoMerge=true` —
+// it must preserve the operator's durable merge hold, never reset `merge_requested` to 1.
+test("submitPr handoffFrom: a keyless handoff retry preserves the operator merge hold (issue #1140)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#80";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "waiting_review", current_round: 4, process_key: null, merge_requested: 0, merge_human_approval: 0 }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    const engine = { createInstance: async () => ({ processInstanceKey: "PI-CONV-9" }), cancelInstance: async () => {} } as any;
+    const parsed = { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY };
+    await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
+    assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-9");
+    assertEquals(stores.pull_requests.rows[0].merge_requested, 0, "the hold survives the keyless retry");
+  });
+});
+
+// Issue #1071: before a feature opens its PR, the implement-cell agent's lease must be projected onto
+// the feature row (resolved through the feature's callActivity child instance).
+function featureActivationFetch(children: Record<string, string[]>, jobs: Record<string, unknown[]>) {
+  const jobFetch = jobActivationFetch(jobs);
+  return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = typeof url === "string" ? url : url.toString();
+    if (u.endsWith("/process-instances/search")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { filter?: { parentProcessInstanceKey?: string } };
+      const items = (children[body.filter?.parentProcessInstanceKey ?? ""] ?? []).map((k) => ({ processInstanceKey: k }));
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return jobFetch(url, init);
+  };
+}
+
+test("pollFeatureJobActivation surfaces the implement-cell agent lease on a running feature (issue #1071)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null as string | null, lease_until: null as string | null, updated_at: "t0" };
+  const stopped = { feature_key: "o/r#2", status: "opened", process_key: "F-2", active_worker: "stale", lease_until: "x", updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run, stopped], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = featureActivationFetch(
+    { "F-1": ["CELL-1"] },
+    { "CELL-1": [{ type: "senior:feature", worker: "agent-impl", deadline: "2024-01-01T02:00:00Z", state: "CREATED" }] },
+  ) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, "agent-impl");
+  assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+  assertEquals(stopped.active_worker, null);
+  assertEquals(stopped.lease_until, null);
+});
+
+test("pollFeatureJobActivation never publishes an old instance's lease onto a re-seeded run (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null as string | null, lease_until: null as string | null, updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const inner = featureActivationFetch(
+    { "F-1": ["CELL-1"] },
+    { "CELL-1": [{ type: "senior:feature", worker: "old-agent", deadline: "2024-01-01T02:00:00Z", state: "CREATED" }] },
+  );
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    // startFeature re-seeds the row mid-walk: the old key is replaced.
+    run.process_key = "F-NEW";
+    return inner(url, init);
+  }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, null, "the replaced run must not inherit the old agent");
+  assertEquals(run.lease_until, null);
+});
+
+test("pollFeatureJobActivation keeps the last-known lease when an incomplete walk only finds a queued job (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl" as string | null, lease_until: "2024-01-01T02:00:00Z" as string | null, updated_at: "t0" };
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const jobs = jobActivationFetch({ "F-1": [{ type: "senior:feature", state: "CREATED" }] });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = typeof url === "string" ? url : url.toString();
+    // The descendant search fails → the walk is incomplete (the leased cell is unvisited).
+    if (u.endsWith("/process-instances/search")) return new Response("boom", { status: 500 });
+    return jobs(url, init);
+  }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, "agent-impl", "a queued job in a partial walk must not clear the lease");
+  assertEquals(run.lease_until, "2024-01-01T02:00:00Z");
+});
+
+// Issue #1071 review: lease precedence among several open jobs — latest deadline (as an instant) wins
+// in EVERY input ordering; unleased/foreign-type jobs never win.
+test("latestLeasedJob: latest deadline wins regardless of order, compared as instants", () => {
+  const a = { type: "senior:feature", worker: "a", deadline: "2024-01-01T02:00:00Z" };
+  const b = { type: "senior:feature", worker: "b", deadline: "2024-01-01T03:00:00.5Z" };
+  const c = { type: "senior:feature", worker: "c", deadline: "2024-01-01T04:30:00+02:00" }; // = 02:30Z
+  for (const order of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]) {
+    assertEquals(latestLeasedJob(order, ["senior:feature"])?.worker, "b", JSON.stringify(order.map((j) => j.worker)));
+  }
+});
+
+test("latestLeasedJob: a queued job or a foreign type never wins; an undated lease ranks below a dated one", () => {
+  const queued = { type: "senior:feature", worker: "", deadline: "2099-01-01T00:00:00Z" };
+  const foreign = { type: "pr.slice-branch", worker: "w", deadline: "2099-01-01T00:00:00Z" };
+  const undated = { type: "senior:feature", worker: "undated" };
+  const dated = { type: "senior:feature", worker: "dated", deadline: "2024-01-01T00:00:00Z" };
+  assertEquals(latestLeasedJob([queued, foreign, undated, dated], ["senior:feature"])?.worker, "dated");
+  assertEquals(latestLeasedJob([dated, undated, foreign, queued], ["senior:feature"])?.worker, "dated");
+  assertEquals(latestLeasedJob([undated, queued], ["senior:feature"])?.worker, "undated");
+  assertEquals(latestLeasedJob([queued, foreign], ["senior:feature"]), undefined);
+});
+
+function featureLeaseFixture(run: Record<string, unknown>) {
+  const stores: Record<string, { rows: unknown[]; key: string }> = { feature_runs: { rows: [run], key: "feature_key" } };
+  return {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+}
+
+test("pollFeatureJobActivation: the latest-deadline lease across root + child instances wins (issue #1071 review)", async () => {
+  for (const [rootDl, cellDl, want] of [["2024-01-01T05:00:00Z", "2024-01-01T02:00:00Z", "root-agent"], ["2024-01-01T01:00:00Z", "2024-01-01T02:00:00Z", "cell-agent"]] as const) {
+    const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: null, lease_until: null, updated_at: "t0" };
+    const data = featureLeaseFixture(run);
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = featureActivationFetch(
+      { "F-1": ["CELL-1"] },
+      {
+        "F-1": [{ type: "senior:feature", worker: "root-agent", deadline: rootDl, state: "CREATED" }],
+        "CELL-1": [{ type: "senior:feature", worker: "cell-agent", deadline: cellDl, state: "CREATED" }],
+      },
+    ) as typeof fetch;
+    try {
+      await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+    assertEquals(run.active_worker, want);
+  }
+});
+
+test("pollFeatureJobActivation: a failing job search (non-ok or throw) keeps the last-known lease (issue #1071 review)", async () => {
+  for (const mode of ["status", "throw"] as const) {
+    const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl", lease_until: "2024-01-01T02:00:00Z", updated_at: "t0" };
+    const data = featureLeaseFixture(run);
+    const inner = featureActivationFetch({ "F-1": ["CELL-1"] }, { "F-1": [] });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = typeof url === "string" ? url : url.toString();
+      if (u.endsWith("/jobs/search") && JSON.parse(String(init?.body)).filter.processInstanceKey === "CELL-1") {
+        if (mode === "throw") throw new Error("ECONNRESET");
+        return new Response("boom", { status: 503 });
+      }
+      return inner(url, init);
+    }) as typeof fetch;
+    const prevErr = console.error;
+    console.error = () => {};
+    try {
+      await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+      console.error = prevErr;
+    }
+    assertEquals(run.active_worker, "agent-impl", mode);
+    assertEquals(run.lease_until, "2024-01-01T02:00:00Z", mode);
+  }
+});
+
+test("pollFeatureJobActivation: a complete walk with no leased job clears the lease (issue #1071 review)", async () => {
+  const run = { feature_key: "o/r#1", status: "running", process_key: "F-1", active_worker: "agent-impl", lease_until: "2024-01-01T02:00:00Z", updated_at: "t0" };
+  const data = featureLeaseFixture(run);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = featureActivationFetch({ "F-1": ["CELL-1"] }, { "CELL-1": [{ type: "senior:feature", state: "CREATED" }] }) as typeof fetch;
+  try {
+    await pollFeatureJobActivationImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(run.active_worker, null);
+  assertEquals(run.lease_until, null);
+});
+// Issue #1125: a repeat submit of a live loop through the convergence door is 200 OK with the LIVE
+// processInstanceKey, `effective` read back from the row projection (`merge_requested` & co — what
+// `/status` and finalize read), and an accurate applied/unchanged/ignored split. Includes an
+// `autoMerge:true` request against a review-only loop, whose merge intent is fixed once set.
+test("startConvergenceLoop repeat submit adopts the live loop with an accurate reconcile report (#1125)", async () => {
+  const { default: startConvergenceLoop } = await import("../operations/startConvergenceLoop.ts");
+  const { noopLog } = await import("../test/log.ts");
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#91";
+    const live = {
+      pr_key: PR_KEY, repo: "owner/repo", number: 91, status: "converging", process_key: "PI-live",
+      root_request_key: PR_KEY, merge_requested: 0, converged_at: null, max_rounds: 5,
+      auto_resolve_escalations: 0, custom_instructions: 0, custom_instructions_text: null,
+    };
+    const policies = new Map<string, number>();
+    const stores: Record<string, { rows: unknown[]; key: string }> = {
+      pull_requests: { rows: [live], key: "pr_key" },
+      escalations: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+      run_agent_sla: { rows: [{ subject_key: PR_KEY, timeout: "PT3H", source: "label:size/L" }], key: "subject_key" },
+    };
+    const data = {
+      table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      open: () => memOpen(stores),
+      source: () => ({
+        db: {
+          all: (_sql: string, [k]: unknown[]) => (policies.has(String(k)) ? [{ after_rounds: policies.get(String(k)) }] : []),
+          run: (_sql: string, [k, n]: unknown[]) => { policies.set(String(k), Number(n)); },
+        },
+      }),
+    } as any;
+    const engine = {
+      createInstance: () => Promise.reject(new Error("must not start a second loop")),
+      searchProcessInstances: () =>
+        Promise.resolve([{ processInstanceKey: "PI-live", state: "ACTIVE", processDefinitionId: "convergence-loop" }]),
+      setVariables: () => Promise.resolve({}),
+    } as any;
+    const app = { data, engine, log: noopLog() } as any;
+    const call = (body: Record<string, unknown>) =>
+      startConvergenceLoop({ req: {} as any, params: {}, query: {}, body } as any, app) as Promise<any>;
+
+    const res = await call({
+      pr: PR_KEY, autoMerge: true, maxRounds: 9, autoResolveEscalations: true,
+      customInstructions: "steer", dependsOn: ["owner/repo#89"],
+    });
+    assertEquals(res.status, 200);
+    assertEquals(res.body.outcome, "adopted");
+    assertEquals(res.body.processInstanceKey, "PI-live", "the caller is handed the live run");
+    assertEquals(res.body.effective.autoMerge, false, "merge intent is fixed once set — still review-only");
+    assertEquals(res.body.effective.convergeOnly, true);
+    assertEquals(res.body.effective.maxRounds, 5);
+    assertEquals(res.body.effective.autoResolveEscalations, true);
+    assertEquals(res.body.effective.customInstructions.present, false);
+    assertEquals(res.body.effective.agentSla, { timeout: "PT3H", source: "label:size/L" }, "the live run's persisted SLA is reported");
+    assertEquals(res.body.warnings, [], "no free-text warning");
+    assertEquals(res.body.reconciled.ignored.map((i: any) => i.field).sort(), ["autoMerge", "customInstructions", "maxRounds"]);
+    assertEquals(res.body.reconciled.applied, [
+      { field: "autoResolveEscalations", from: false, to: true },
+      { field: "dependsOn", from: [], to: ["owner/repo#89"] },
+    ]);
+    assertEquals(res.body.reconciled.unchanged, []);
+
+    // A review-only caller against an auto-merging loop: the narrowing IS applied and reported.
+    (stores.pull_requests.rows[0] as any).merge_requested = 1;
+    const narrowed = await call({ pr: PR_KEY, autoMerge: false, autoResolveEscalations: true, dependsOn: ["owner/repo#89"] });
+    assertEquals(narrowed.status, 200);
+    assertEquals(narrowed.body.effective.autoMerge, false);
+    assertEquals(narrowed.body.reconciled.applied, [{ field: "autoMerge", from: true, to: false }]);
+    assertEquals(narrowed.body.reconciled.unchanged.sort(), ["autoResolveEscalations", "dependsOn"]);
+    assertEquals(narrowed.body.reconciled.ignored, []);
+
+    // autoAcceptAfterRounds IS applied to the live run; an explicit agentSlaTimeout is ignored.
+    const policy = await call({ pr: PR_KEY, autoAcceptAfterRounds: 3, agentSlaTimeout: "PT1H" });
+    assertEquals(policy.status, 200);
+    assertEquals(policy.body.reconciled.applied, [{ field: "autoAcceptAfterRounds", from: null, to: 3 }]);
+    assertEquals(policy.body.reconciled.ignored.map((i: any) => i.field), ["agentSlaTimeout"]);
+    const again = await call({ pr: PR_KEY, autoAcceptAfterRounds: 3 });
+    assertEquals(again.body.reconciled.unchanged, ["autoAcceptAfterRounds"]);
+
+    // `convergeOnly` alone (either value) is the merge-intent alias and is reconciled too.
+    const aliasFalse = await call({ pr: PR_KEY, convergeOnly: false });
+    // (the loop was narrowed to review-only above, so a widening alias is reported as ignored)
+    assertEquals(aliasFalse.body.reconciled.ignored.map((i: any) => i.field), ["autoMerge"], "convergeOnly:false ⇒ autoMerge:true is reconciled, not dropped");
+    const aliasTrue = await call({ pr: PR_KEY, convergeOnly: true });
+    assertEquals(aliasTrue.body.reconciled.unchanged, ["autoMerge"]);
+    // Both supplied: autoMerge wins and the adopted response carries the precedence warning.
+    const both = await call({ pr: PR_KEY, autoMerge: false, convergeOnly: false });
+    assertEquals(both.body.warnings, ["convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)"]);
+
+    // A legacy row (merge_requested NULL): unknown intent gets its own reason, not "fixed once set".
+    (stores.pull_requests.rows[0] as any).merge_requested = null;
+    const legacy = await call({ pr: PR_KEY, autoMerge: true });
+    assertEquals(legacy.body.reconciled.ignored.length, 1);
+    assertEquals(legacy.body.reconciled.ignored[0].field, "autoMerge");
+    assertEquals(/unknown/.test(legacy.body.reconciled.ignored[0].reason), true);
+
+    // Round budget: an explicit row value is reported as such; a repeat of the same value is unchanged.
+    assertEquals(legacy.body.effective.maxRoundsSource, "explicit");
+    const sameBudget = await call({ pr: PR_KEY, maxRounds: 5 });
+    assertEquals(sameBudget.body.reconciled.unchanged, ["maxRounds"], "a repeated, equal maxRounds is a no-op, not ignored");
+    assertEquals(sameBudget.body.reconciled.ignored, []);
+
+    // A legacy row with no max_rounds and no readable engine var: the default budget, labelled as such.
+    (stores.pull_requests.rows[0] as any).max_rounds = null;
+    const legacyDefault = await call({ pr: PR_KEY, maxRounds: MAX_ROUNDS });
+    assertEquals(legacyDefault.body.effective.maxRounds, MAX_ROUNDS);
+    assertEquals(legacyDefault.body.effective.maxRoundsSource, "legacy-default");
+    assertEquals(legacyDefault.body.reconciled.unchanged, ["maxRounds"]);
+    const legacyDiffers = await call({ pr: PR_KEY, maxRounds: 2 });
+    assertEquals(legacyDiffers.body.reconciled.ignored.map((i: any) => i.field), ["maxRounds"]);
+    assertEquals(legacyDiffers.body.reconciled.ignored[0].reason.includes(`(${MAX_ROUNDS}, the legacy default)`), true);
+
+    // A legacy row whose live instance was seeded with maxRounds=8: that is the effective budget.
+    engine.searchVariables = (q: any) =>
+      Promise.resolve(
+        q.name === "maxRounds" ? [{ name: "maxRounds", processInstanceKey: "PI-live", scopeKey: "PI-live", value: "8" }] : [],
+      );
+    const legacyEngine = await call({ pr: PR_KEY, maxRounds: 8 });
+    assertEquals(legacyEngine.body.effective.maxRounds, 8);
+    assertEquals(legacyEngine.body.effective.maxRoundsSource, "legacy-engine");
+    assertEquals(legacyEngine.body.reconciled.unchanged, ["maxRounds"]);
+    const legacyEngineDiffers = await call({ pr: PR_KEY, maxRounds: 3 });
+    assertEquals(legacyEngineDiffers.body.reconciled.ignored[0].reason.includes("(8, seeded on the legacy run)"), true);
+
+    // A FAILED engine read is an error, never the legacy default: the budget is reported unknown with
+    // the error, and an equal-to-default request is NOT classified unchanged (it fails clearly).
+    engine.searchVariables = () => Promise.reject(new Error("engine down"));
+    const failed = await call({ pr: PR_KEY, maxRounds: MAX_ROUNDS });
+    assertEquals(failed.body.effective.maxRounds, null);
+    assertEquals(failed.body.effective.maxRoundsSource, "unknown");
+    assertEquals(/engine down/.test(failed.body.effective.maxRoundsError), true);
+    assertEquals(failed.body.reconciled.unchanged, []);
+    assertEquals(failed.body.reconciled.ignored.map((i: any) => i.field), ["maxRounds"]);
+    assertEquals(/could not be read.*engine down/.test(failed.body.reconciled.ignored[0].reason), true);
+
+    // Issue #1328: discarded dependency references are reported as ignored WITH a reason, end to end —
+    // malformed, self-referencing (key and PR URL), and mixed with a valid new edge.
+    const depKeys = () => stores.pr_dependencies.rows.map((r: any) => r.depends_on_key).sort();
+    const mixed = await call({
+      pr: PR_KEY,
+      dependsOn: ["not-a-pr", PR_KEY, "https://github.com/owner/repo/pull/91", "owner/repo#90"],
+    });
+    assertEquals(mixed.status, 200);
+    assertEquals(depKeys(), ["owner/repo#89", "owner/repo#90"], "only the valid ref becomes an edge");
+    assertEquals(mixed.body.reconciled.applied, [
+      { field: "dependsOn", from: ["owner/repo#89"], to: ["owner/repo#89", "owner/repo#90"] },
+    ]);
+    assertEquals(mixed.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
+    const reason = mixed.body.reconciled.ignored[0].reason;
+    assertEquals(reason.includes('"not-a-pr" (not a PR reference'), true, reason);
+    assertEquals(reason.includes(`"${PR_KEY}" (a PR cannot depend on itself)`), true, reason);
+    assertEquals(reason.includes('"https://github.com/owner/repo/pull/91" (a PR cannot depend on itself)'), true, reason);
+    assertEquals(mixed.body.reconciled.unchanged.includes("dependsOn"), false);
+    // Only-invalid refs: nothing applied, ignored with reason, never folded into "unchanged".
+    const onlyBad = await call({ pr: PR_KEY, dependsOn: ["garbage"] });
+    assertEquals(depKeys(), ["owner/repo#89", "owner/repo#90"]);
+    assertEquals(onlyBad.body.reconciled.applied, []);
+    assertEquals(onlyBad.body.reconciled.unchanged, []);
+    assertEquals(onlyBad.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
   });
 });

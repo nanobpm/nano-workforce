@@ -21,6 +21,7 @@
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="escalationSlaTimeout" type="string" />
           <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="agentSlaSource" type="string" optional="true" />
           <nano:extend name="subjectKey" type="string" />
           <nano:extend name="blackboardBrief" type="string" optional="true" />
           <nano:extend name="resolvedDepsBrief" type="string" optional="true" />
@@ -37,6 +38,7 @@
           <nano:extend name="reconcileEvidence" type="string" optional="true" />
           <nano:extend name="agentSlaJobType" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
+          <nano:extend name="agentSlaSource" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

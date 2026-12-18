@@ -1,5 +1,6 @@
 // lock.release — release a run's per-repo lock and grant the next waiter (issue #1315). Shared by
-// feature.bpmn (run key `featureKey`) and convergence-loop.bpmn (run key `prKey`, issue #1316).
+// feature.bpmn (run key `featureKey`), plan-fanout.bpmn (run key `plan:<planKey>`, issue #1317) and
+// convergence-loop.bpmn (run key `prKey`, issue #1316).
 // Idempotent: releasing a run with no lock row (or one covered by its feature run's lock) is a no-op.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { lockRunKeyOf, releaseRepoLock } from "../../app/repoLockStore.ts";
@@ -11,7 +12,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const { repo } = job.variables;
   const runKey = lockRunKeyOf(job.variables);
   if (!runKey || !repo) {
-    throw new Error("lock.release: featureKey (or prKey) and repo are required — the lock-release dataEnvelope has regressed");
+    throw new Error("lock.release: a run key (featureKey, planKey or prKey) and repo are required — the lock-release dataEnvelope has regressed");
   }
   const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
   // A feature run whose PR run is still in flight RETAINS its hold until the PR settles (issue #1316

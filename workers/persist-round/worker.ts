@@ -11,6 +11,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { requireVariables } from "../../app/requiredVariables.ts";
 import { ensurePr, parsePr } from "../../app/service.ts";
 import { type Effect, isCommitSha, isEffectKind, recordWorldCheckpoint, WorldStore } from "../../app/world/index.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -87,6 +88,9 @@ export function worldMarkerOf(vars: Record<string, unknown>): WorldMarker | null
 }
 
 const handler: AppJobHandler<In> = async (job, app) => {
+  // Issue #1369: a null `prKey` (engine var-spill) must fail the job with a named error, never reach
+  // the `rounds.pr_key NOT NULL` constraint as an opaque SQL incident.
+  requireVariables("pr.persist-round", job.variables, ["prKey"]);
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   // This worker is the "addressed"/"waiting" path, so `status` resolves to one of those

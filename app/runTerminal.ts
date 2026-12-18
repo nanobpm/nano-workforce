@@ -21,7 +21,7 @@
 //     read-model declarations). The cancel door writes the cancellation via {@link recordRunCancellation}
 //     — the ONE writer.
 
-import type { DataLayer } from "@nanobpm/urban";
+import { and, caseWhen, col, type DataLayer, defineRollup, type Expr, eq, fromTable, isNotNull, lit, minWhere, type Rollup, rcol, when } from "@nanobpm/urban";
 
 /** The run lifecycle events that end a run. */
 export type RunLifecycleEvent = "operatorCancel" | "outOfBandTerminate" | "incidentFailure";
@@ -46,6 +46,45 @@ export const BOOKKEEPING_TRACKED_TABLES = ["plan_conformance", "delivery_units"]
 
 /** The table holding operator-cancel provenance, keyed by engine process-instance key. */
 export const RUN_CANCELLATIONS_TABLE = "run_cancellations";
+
+/** The ONE operator-cancel provenance rollup (issue #994, shared by every run read model — #995): one
+ * row per cancelled `process_key` from {@link RUN_CANCELLATIONS_TABLE}, so a read model can fold an
+ * operator cancel over the terminated edge into a distinct `cancelled` status with actor / time /
+ * reason. Only a COMMITTED cancellation is folded (PR #996 review): a provisional row whose engine
+ * cancel was never confirmed must not promote the terminated edge, so every aggregate is gated on
+ * `committed = 1`. (The VIEW name predates the feature/plan/PR fold and is kept for migration
+ * stability.) */
+export const runCancellationByKey: Rollup = defineRollup({
+  name: "delivery_graph_cancellations",
+  source: fromTable(RUN_CANCELLATIONS_TABLE),
+  groupBy: ["process_key"],
+  aggregates: {
+    cancelled_at: minWhere("cancelled_at", eq(col("committed"), lit(1))),
+    cancelled_by: minWhere("cancelled_by", eq(col("committed"), lit(1))),
+    cancel_reason: minWhere("cancel_reason", eq(col("committed"), lit(1))),
+  },
+});
+
+/** The read-model lookup over {@link runCancellationByKey}, joined on the run's `process_key`. */
+export function runCancellationLookup(as: string) {
+  return { as, rollup: runCancellationByKey, on: [{ base: "process_key", rollup: "process_key" }] };
+}
+
+/** The SQL/DSL twin of {@link effectiveTerminalStatus}: `terminalStatus` (the tracking VIEW's
+ * terminal-folded status expression) promoted to `cancelled` when it is the out-of-band terminate edge
+ * (`abandoned`) AND the lookup `as` carries a committed operator cancellation. The ONE rule every run
+ * read model's `status` column derives from. */
+export function cancelledStatusExpr(terminalStatus: Expr, as: string): Expr {
+  return caseWhen(
+    [when(and(eq(terminalStatus, lit(RUN_TERMINAL_STATUS.outOfBandTerminate)), isNotNull(rcol(as, "cancelled_at"))), lit(RUN_TERMINAL_STATUS.operatorCancel))],
+    terminalStatus,
+  );
+}
+
+/** The three provenance columns every run read model exposes alongside its `status`. */
+export function cancellationProvenance(as: string): { cancelled_by: Expr; cancelled_at: Expr; cancel_reason: Expr } {
+  return { cancelled_by: rcol(as, "cancelled_by"), cancelled_at: rcol(as, "cancelled_at"), cancel_reason: rcol(as, "cancel_reason") };
+}
 
 export interface RunCancellation {
   process_key: string;

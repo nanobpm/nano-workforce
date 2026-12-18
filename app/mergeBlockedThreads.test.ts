@@ -17,6 +17,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, assertEquals } from "#test-assert";
+import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollMerges } from "./service.ts";
@@ -73,6 +74,11 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
+      query: async (sql: string, params: any[] = []) => {
+        const rows = memHeldQuery(stores, sql, params);
+        if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
+        return rows;
+      },
       exec: async (sql: string, params: any[] = []) => {
         // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
         if (/"repo_locks"/.test(sql)) return { changed: 0 };
@@ -449,7 +455,7 @@ test("#943 poller: the convergence handoff never retires the merge loop into NOT
   };
   const mergeRow = { ...waitingMergeRow("o/r#1452", 1452), process_key: "merge-607414" };
   stores["pull_requests"] = [mergeRow];
-  // The tracking view stays `waiting_merge` across the cancel (async fold), exactly as on merlin.
+  // The tracking view stays `waiting_merge` across the cancel (async fold), exactly as on the engine host.
   stores["pull_requests__tracking"] = [{ ...mergeRow, derived_status: "waiting_merge" }];
   const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
   const script = `#!/usr/bin/env bash
