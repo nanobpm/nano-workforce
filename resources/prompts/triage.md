@@ -15,7 +15,7 @@ The issue reference, its repository and URL are appended below this prompt. Read
 full, with every comment:
 
 ```sh
-gh issue view <number> -R <owner/repo> --comments
+gh issue view <number> -R <owner/repo> --json title,body,state,labels,comments
 ```
 
 If the author already replied to an earlier request for information, the reply is appended

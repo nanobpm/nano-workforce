@@ -503,3 +503,72 @@ test("record-wave keeps the keyless provenance of an ABANDONED keyless opened (a
   assertEquals(row.status, "blocked");
   assertEquals(row.summary, `${KEYLESS_OPENED_SUMMARY} — opened it`);
 });
+
+// #1293 closer-look: the fan-out sibling scan must map touched files through the repo's overlap
+// policy — an edit-anywhere file creates no exclusion, and two files in one area create one.
+async function scanWithPolicy(
+  filesByPr: Record<string, string[]>,
+  descriptor: Record<string, unknown> = { areas: { core: ["src/core/**"] }, editAnywhere: ["CHANGES.txt"] },
+): Promise<number> {
+  _clearMergeProtocolCache();
+  const oldToken = process.env["GITHUB_TOKEN"];
+  const oldTransport = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const oldFetch = globalThis.fetch;
+  process.env["GITHUB_TOKEN"] = "test-token";
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/contents/AGENTS.md")) {
+      return Promise.resolve(new Response("```merge-protocol\n" + JSON.stringify(descriptor) + "\n```"));
+    }
+    const files = url.match(/\/pulls\/(\d+)\/files/);
+    if (files) {
+      return Promise.resolve(new Response(JSON.stringify((filesByPr[files[1]] ?? []).map((filename) => ({ filename })))));
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  }) as typeof fetch;
+  try {
+    const { app } = fakeApp([
+      { id: 1, plan_key: "owner/repo#64", task_id: "a", status: "pending", wave: 0 },
+      { id: 2, plan_key: "owner/repo#64", task_id: "b", status: "pending", wave: 0 },
+    ]);
+    await handler({
+      variables: {
+        planKey: "owner/repo#64",
+        currentWave: 0,
+        waveCount: 1,
+        waveTasks: [{ id: "a" }, { id: "b" }],
+        waveResults: [
+          { status: "opened", pr: "owner/repo#101" },
+          { status: "opened", pr: "owner/repo#102" },
+        ],
+      },
+    } as any, app);
+    return (await (app.data as any).table("plan_merge_exclusions", "id").find({})).length;
+  } finally {
+    if (oldToken == null) delete process.env["GITHUB_TOKEN"];
+    else process.env["GITHUB_TOKEN"] = oldToken;
+    if (oldTransport == null) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = oldTransport;
+    globalThis.fetch = oldFetch;
+    _clearMergeProtocolCache();
+  }
+}
+
+test("record-wave records no merge exclusion for siblings sharing only an editAnywhere file (#1293)", async () => {
+  const n = await scanWithPolicy({ "101": ["CHANGES.txt", "src/a.ts"], "102": ["CHANGES.txt", "src/b.ts"] });
+  assertEquals(n, 0);
+});
+
+test("record-wave records one merge exclusion for siblings touching different files in one area (#1293)", async () => {
+  const n = await scanWithPolicy({ "101": ["src/core/a.ts"], "102": ["src/core/b.ts"] });
+  assertEquals(n, 1);
+});
+
+test("record-wave records no merge exclusion for siblings touching only overlap-ignored files in one area (#1293)", async () => {
+  const n = await scanWithPolicy(
+    { "101": ["src/generated/a.ts"], "102": ["src/generated/b.ts"] },
+    { areas: { core: ["src/**"] }, overlap: { ignore: ["src/generated/**"] } },
+  );
+  assertEquals(n, 0);
+});

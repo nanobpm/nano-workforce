@@ -14,6 +14,8 @@
 
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
+import { isEligibleEscalation } from "./escalationSteward.ts";
+import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
 import {
   completeEscalationAsAgent,
   completeEscalationAutoApplied,
@@ -1226,6 +1228,37 @@ test("a PR escalation whose user_tasks projection is not yet written refuses aut
     assertEquals(completed.length, 0);
   }
 });
+
+// Issue #940 review: an OLD recovered human-assessment task whose owning escalation id is missing or
+// mismatched projects a null (or explicitly unavailable) question. It stays human-only: the steward
+// never claims it, and neither the agent completer nor an auto-applied replay may complete it.
+for (const question of [null, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION]) {
+  test(`an old human-assessment task with question ${question === null ? "null" : "unavailable"} is never claimed or completed by the steward (#940)`, async () => {
+    for (const elementId of ["wait-answer", "wait-merge-answer"]) {
+      const row = {
+        user_task_key: "ut-old", element_id: elementId, kind_label: "PR review", subject_type: "pr", subject_key: "o/r#5",
+        subject_title: null, subject_url: null, question, process_key: "mp-old", form_key: "pr-escalation",
+        created_at: new Date(Date.now() - 3_600_000).toISOString(), updated_at: new Date().toISOString(),
+      };
+      assertEquals(
+        isEligibleEscalation(row, { optedIn: true, minAgeMs: 0, claimedUserTaskKeys: new Set<string>(), at: Date.now() }),
+        false,
+        "the steward must not claim it",
+      );
+      const stores = { task_completions: { rows: [] as any[], key: "id" }, user_tasks: { rows: [row] as any[], key: "user_task_key" } };
+      const data = memData(stores);
+      const { engine, completed } = fakeEngine([{ userTaskKey: "ut-old", elementId }]);
+      const asAgent = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-old", agentId: "steward", variables: { answer: "accept" } });
+      assertEquals(asAgent.ok, false);
+      const replay = await completeEscalationAutoApplied(data, engine, { userTaskKey: "ut-old", variables: { answer: "accept" }, actor: { kind: "human", id: "h" }, question });
+      assertEquals(replay.ok, false);
+      assertEquals(completed.length, 0);
+      assertEquals(stores.task_completions.rows.length, 0);
+      const asHuman = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-old", operatorId: "jwulf", variables: { answer: "accept" } });
+      assertEquals(asHuman.ok, true, "a human may still answer it");
+    }
+  });
+}
 
 // Copilot review of #1109: a scope escalation re-raised after a NON-operator answer is operator-only —
 // the replay path must not loop the classifier-rejected agent answer; an operator ruling still replays.

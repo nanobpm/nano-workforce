@@ -20,12 +20,15 @@ import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
   classifyPrLiveness,
   compareCommits,
+  type FirstPushDraftPromotion,
   fetchBranchHead,
   fetchPrHead,
   fetchPrState,
   type PrState,
+  promoteFirstPushDraft,
   updateBranchRef,
 } from "../../app/github.ts";
+import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
@@ -301,6 +304,19 @@ function defaultReadRounds(app: AppApi): RoundsReader {
   };
 }
 
+/** Promotes the implement agent's first-push draft PR to ready for review (issue #846) when the round
+ * parks on `waiting_review` — i.e. AFTER the first-push local adversarial pass, so a repo whose Copilot
+ * ruleset auto-reviews non-draft PRs on open only sees the hardened head. A no-op for any PR that is not
+ * an nwf first-push draft. Injectable so tests never touch GitHub. */
+export type DraftPromoter = (
+  repo: string,
+  prNumber: number,
+  stillOwns: () => Promise<boolean>,
+) => Promise<FirstPushDraftPromotion>;
+
+const defaultPromoteDraft: DraftPromoter = (repo, prNumber, stillOwns) =>
+  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns);
+
 /** Build the handler with injectable readers (see {@link HeadReader} / {@link AgentWorkReader}). The
  * default export binds the real GitHub reader; the agent-work reader defaults to the engine's
  * AgentInstance channel when not injected. Tests inject stubs. */
@@ -310,6 +326,7 @@ export function makeHandler(deps: {
   selfHeal?: SelfHealFn;
   readRounds?: RoundsReader;
   readPrState?: PrStateReader;
+  promoteDraft?: DraftPromoter;
 }): AppJobHandler<In, Out> {
   return async (job, app) => {
     const { prKey, status, repo, prNumber, round, huskRetries, roundEntryHead, reviewWaitCutoff, ciFixRound } =
@@ -439,6 +456,18 @@ export function makeHandler(deps: {
         ...(jobKey ? { last_progress_job_key: jobKey, last_progress_result: JSON.stringify(out) } : {}),
         updated_at: ts,
       });
+      // Issue #846: the park is the point where the first-push adversarial pass is done (clean or out
+      // of passes) and the poller starts soliciting Copilot — un-draft the implement agent's
+      // first-push draft now. Best-effort: a failure never blocks the park.
+      if (opts.status === "waiting_review") {
+        const target = parsePr(prKey);
+        const pRepo = repo ?? target?.repo;
+        const pNumber = typeof prNumber === "number" ? prNumber : target?.number;
+        if (pRepo && typeof pNumber === "number") {
+          const promoted = await (deps.promoteDraft ?? defaultPromoteDraft)(pRepo, pNumber, async () => !(await isSuperseded()) && (await processInstanceActive(app.engine, job.processInstanceKey))).catch((): FirstPushDraftPromotion => "failed");
+          if (promoted !== "not-applicable") app.log.info("progress-check first-push draft promotion", { prKey, promoted });
+        }
+      }
       return out;
     };
 

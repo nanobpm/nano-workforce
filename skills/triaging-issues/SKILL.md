@@ -12,7 +12,7 @@ classifier gate, which checks the item before the pipeline starts.
 
 ## 1. Read it in full
 
-Read the body and every comment: `gh issue view <n> -R <owner/repo> --comments`.
+Read the body and every comment: `gh issue view <n> -R <owner/repo> --json title,body,state,labels,comments`.
 Operator comments change scope. Note the expected behaviour, the actual behaviour,
 the version or commit, and the acceptance criteria. Note which of these are missing.
 

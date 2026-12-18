@@ -27,7 +27,12 @@ after(() => {
   globalThis.fetch = realFetch;
 });
 function engineReporting(open: { userTaskKey: string; elementId: string }[]): typeof fetch {
-  return async () => new Response(JSON.stringify({ items: open.map((t) => ({ ...t, state: "CREATED" })) }), { status: 200 });
+  // Honours `page.from` like the real engine: the sweep reads until an EMPTY page (issue #940).
+  return async (_url, init) => {
+    const from: number = JSON.parse(String(init?.body ?? "{}"))?.page?.from ?? 0;
+    const items = open.slice(from).map((t) => ({ ...t, state: "CREATED" }));
+    return new Response(JSON.stringify({ items }), { status: 200 });
+  };
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory doubles, mirrors sibling op tests

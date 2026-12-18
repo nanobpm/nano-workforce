@@ -347,6 +347,30 @@ The merge-stage statuses only ever appear when the run's merge policy is effecti
 (`blockedBy: "env"`) and "waiting for human approval" (`blockedBy: "human-approval"`) from
 "converge-only" (`requested: false`).
 
+### Overlap units: areas and edit-anywhere files
+
+In-flight PRs of one repo that change the same thing are serialised (`waiting_deps`, the
+`overlaps` list in `/status`). By default "the same thing" is a changed **file**. A repo can
+coarsen or relax that in its `merge-protocol` descriptor (`AGENTS.md` block or
+`.github/merge-protocol.json`) with two top-level keys:
+
+```json
+"areas": {
+  "commands/plugins": ["src/commands/plugins/**", "src/commands/helpers/plugin-*.ts"],
+  "framework/registry": ["src/framework/command-registry.ts", "src/framework/registry/**"]
+},
+"editAnywhere": ["tests/scenarios/**/*.md", "docs/generated/**", "tests/scenarios/coverage-allowlist*.json"]
+```
+
+- A changed file maps to the **first area** whose globs match it, and overlaps as that area
+  (`area:<name>` in the overlap's file list): two PRs touching different files of one area
+  serialise. A file in no area overlaps as itself.
+- A file matching `editAnywhere` never creates an overlap edge. If a rebase conflicts on one, the
+  rebase agent keeps both sides (append-style file).
+- Globs support `*`, `**` and `?`. An invalid glob (empty, absolute, `..`, `[]`/`{}`/`\`) is ignored,
+  and the warning shows in `/status` as `overlapPolicyWarnings` on the repo's PRs.
+- Without the keys, behaviour is unchanged (files). `overlap.ignore` globs are applied first.
+
 ---
 
 ## 5. Debug: find engine instances and relate them to PRs
@@ -445,6 +469,11 @@ reports `terminal` (never `any-change`) unless it ended merged/converged. Check 
   returns `{ status, summary, question? }`, with `status ∈ { converged, addressed, waiting,
   needs_input, blocked }`. Any push (including a rebase) is `addressed`. An empty or unknown
   result is treated as `addressed` and re-enters the review wait.
+- **Issue reads in prompts.** Tell an agent to read an issue with
+  `gh issue view <n> -R <repo> --json title,body,state,labels,comments` (the canonical form is
+  `issueReadCommand` in `app/operatorFeedback.ts`). Agent jobs have no TTY, and without one
+  `gh issue view --comments` prints only the comments, not the title or body. Plain
+  `gh issue view` prints the body but only a comment count.
 
 Validate a model or prompt change with `npm run layout:check`, `check:prompts`, `check`,
 `typecheck`, `lint` and `test`.

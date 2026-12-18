@@ -1575,3 +1575,28 @@ test("drift guard: migration 024 mirrors the canonical transcript DDL byte-for-b
   assert(ddl.includes("agentic_transcript_stream"));
   assert(ddl.includes("agentic_transcript_chunk"));
 });
+
+test("#1208: env-declared and caller-provided secrets are redacted from the persisted transcript", () => {
+  const registry = new ConnectionRegistry();
+  const db = memoryDb();
+  const hub = capturingHub();
+  const envSecret = "opaque-env-value-q7Zr1xK";
+  const callerSecret = "opaque-caller-value-p3Wm9vL";
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db,
+    log: noopLog(),
+    env: { NANO_AGENTIC_SECRET: envSecret },
+    transcript: { secrets: [callerSecret] },
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce("job-s", 1, `env=${envSecret}`), p.conn);
+  hub.handler?.(produce("job-s", 1, `caller=${callerSecret}`), p.conn);
+  assertEquals(service.completeStream("job-s"), 2);
+  const stored = JSON.stringify(service.reattach("job-s", 0)?.entries ?? []);
+  assert(stored.includes("env="), "the transcript was persisted");
+  assert(!stored.includes(envSecret), "env secret must be redacted");
+  assert(!stored.includes(callerSecret), "caller-provided secret must be redacted");
+  service.teardown();
+});

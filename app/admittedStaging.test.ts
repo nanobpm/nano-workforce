@@ -78,7 +78,7 @@ test("recordAdmittedEpic widens the staged escalation opt-in monotonically on an
   assertEquals(first.auto_resolve_escalations, 0, "an omitted opt-in stages as 0 (opted out)");
   // Retry the SAME admission now opting in: the staged row must WIDEN to opted-in (issue #889 review),
   // not stay opted out — otherwise the epic starts opted out despite the caller's opt-in.
-  const retried = await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 1 });
+  const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true });
   assertEquals(tables.get("admitted_epics")!.length, 1, "still one staged row (idempotent)");
   assertEquals(retried.auto_resolve_escalations, 1, "the retry widened the staged opt-in to 1");
   assertEquals(retried.created_at, first.created_at, "the original staged row is preserved");
@@ -87,10 +87,10 @@ test("recordAdmittedEpic widens the staged escalation opt-in monotonically on an
 
 test("recordAdmittedEpic never narrows an opted-in staged row back to opted-out", async () => {
   const { data, tables } = memData();
-  await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 1 });
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true });
   // A retry that omits (or explicitly clears) the flag must NOT narrow the staged opt-in back to 0 —
   // the flag is monotonic (mirrors submitPr's live-loop adoption, service.ts).
-  const retried = await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 0 });
+  const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false });
   assertEquals(retried.auto_resolve_escalations, 1, "an opted-in staged row is never narrowed to 0");
   assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 1);
 });
@@ -103,7 +103,7 @@ test("recordAdmittedEpic applies the monotonic widening on the concurrent-insert
   // returning the raced row, or the opt-in is silently lost.
   const { data, tables } = memData();
   // The winning racer commits its opted-out row directly (as its own successful insert).
-  await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 0 });
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false });
   assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0, "the racer staged opted-out");
 
   // Force the opted-in caller's FIRST `get` to miss (the race window: it read before the racer's
@@ -120,7 +120,7 @@ test("recordAdmittedEpic applies the monotonic widening on the concurrent-insert
   };
 
   // The opted-in caller: get misses → insert collides (mock enforces PK uniqueness) → catch path.
-  const raced = await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 1 });
+  const raced = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true });
   assertEquals(raced.auto_resolve_escalations, 1, "the catch path widens the raced opted-out row to 1");
   assertEquals(
     tables.get("admitted_epics")!.find((r) => r.plan_key === EPIC.plan_key)!.auto_resolve_escalations,
@@ -167,3 +167,16 @@ test("recordAdmittedPlanDep rejects a self-edge", async () => {
   );
   assertEquals(tables.get("admitted_plan_deps") ?? [], []);
 });
+
+// Issue #895 regression (review): the encoder must be a STRICT `=== true` check, not truthiness. A
+// runtime non-boolean (an untyped JSON caller) must stage 0 on insert and never widen an opted-out row.
+for (const bogus of [1, 2, "true", Number.NaN, {}, "1"]) {
+  test(`recordAdmittedEpic fails closed on non-boolean opt-in ${JSON.stringify(bogus)}`, async () => {
+    const { data, tables } = memData();
+    const inserted = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: bogus } as any);
+    assertEquals(inserted.auto_resolve_escalations, 0, "a non-boolean opt-in stages 0 on insert");
+    const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: bogus } as any);
+    assertEquals(retried.auto_resolve_escalations, 0, "a non-boolean retry cannot widen an opted-out row");
+    assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0);
+  });
+}

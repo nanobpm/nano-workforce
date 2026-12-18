@@ -38,7 +38,7 @@ interface BundleModule {
 // The grammar module is now DEFINED once, in `@nanobpm/agentic/transcript` (issue #676) — nano-workforce
 // no longer forks it. So the browser bundle for the parser+fold is DERIVED from agentic's own published,
 // self-contained ESM (`dist/transcript/events.js` has no runtime imports), the SAME source of truth the
-// Node core re-exports via the `transcript-events.ts` barrel. This keeps "one grammar, no drift surface"
+// Node core imports directly from `@nanobpm/agentic/transcript`. This keeps "one grammar, no drift surface"
 // true across BOTH hosts: the cockpit renders from agentic's grammar, never a hand-rolled second copy.
 // The ordered DISPLAY projection (agentic #566) is a THIRD browser-safe agentic module
 // (`dist/transcript/display.js`, self-contained — its only import is `import type` from events.ts,
@@ -53,7 +53,7 @@ const MODULES: readonly BundleModule[] = [
     src: "app/agentic/cockpit/transcript-derive.ts",
     out: "pages/cockpit/generated/transcript-derive.js",
     rewrites: [
-      ["../transcript-events.ts", "./transcript-events.js"],
+      ['"@nanobpm/agentic/transcript"', '"./transcript-events.js"'],
       ["../transcript-display.ts", "./transcript-display.js"],
     ],
   },

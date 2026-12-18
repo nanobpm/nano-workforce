@@ -12,6 +12,8 @@ function app(): AppApi {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(new URL("../db/migrations/173_capacity_samples.sql", import.meta.url), "utf8"));
   raw.exec(readFileSync(new URL("../db/migrations/177_capacity_hourly_fleet_max_queued.sql", import.meta.url), "utf8"));
+  raw.exec(readFileSync(new URL("../db/migrations/202_capacity_hourly_all.sql", import.meta.url), "utf8"));
+  raw.exec(readFileSync(new URL("../db/migrations/203_capacity_hourly_wait_hist.sql", import.meta.url), "utf8"));
   const db = {
     exec: (sql: string) => raw.exec(sql),
     run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])),

@@ -23,18 +23,18 @@
 // in-repo cockpit boot site), OUT OF SCOPE here.
 import type { Frame } from "@nanobpm/agentic/protocol";
 import { RELAY_FAMILY } from "@nanobpm/agentic/relay";
+import {
+  type DerivedPermission,
+  encodeTranscriptEvent,
+  optionKindAllows,
+  type PermissionResolutionEvent,
+} from "@nanobpm/agentic/transcript";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { type AgentCompleteResult, completeEscalationAsHuman } from "../agentCompletion.ts";
 import { readEnvOr } from "../contracts.ts";
 import { ACP_PERMISSION_ELEMENT, buildUserTaskRow, type UserTaskRow } from "../userTasks.ts";
 import type { RenderDerivedTranscriptOptions } from "./cockpit/transcript-derive.ts";
 import { jobStream } from "./correlation.ts";
-import {
-  type DerivedPermission,
-  encodeTranscriptEvent,
-  optionKindAllows,
-  type PermissionResolutionEvent,
-} from "./transcript-events.ts";
 
 /** The exact `onPermissionResolve` seam the cockpit-render slice exported — consumed VERBATIM (not
  *  re-declared) so a drift in the cockpit's prop shape is a compile error here, never a silent skew. */
@@ -48,7 +48,7 @@ export function permissionEscalationEnabled(env: Record<string, string | undefin
 }
 
 /** Re-exported canonical allow/deny derivation (defined beside `PermissionOptionKind` in
- *  `transcript-events.ts`). The bridge and the cockpit render seam share this ONE implementation, so the
+ *  `@nanobpm/agentic/transcript`). The bridge and the cockpit render seam share this ONE implementation, so the
  *  completion-door path and the `onPermissionResolve` seam can never disagree on what a chosen option means. */
 export { optionKindAllows };
 

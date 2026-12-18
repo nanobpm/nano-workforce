@@ -28,7 +28,7 @@ import { loadMergeProtocol } from "./mergeProtocol.ts";
 import { prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { mergifyQueueState } from "./mergifyEnqueue.ts";
 import { holdsNwfCloseOwnership } from "./nwfCloseOwnership.ts";
-import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, matchesAnyGlob, type OverlapPolicy } from "./overlapPolicy.ts";
+import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, isAreaUnit, matchesAnyGlob, type OverlapPolicy, overlapUnitOf } from "./overlapPolicy.ts";
 import { parsePr } from "./prParse.ts";
 
 /** Paths that every change touches and so say nothing about a shared design (lockfiles, changelogs).
@@ -43,9 +43,15 @@ const IGNORED_BASENAMES = new Set([
   "CHANGELOG.md",
 ]);
 
-/** The files that count toward an overlap: everything but the {@link IGNORED_BASENAMES} and the
- * repo's ignored globs (default {@link DEFAULT_OVERLAP_IGNORE}: tests, Markdown, docs — #1279). */
-export function significantFiles(files: Iterable<string>, ignore: readonly string[] = DEFAULT_OVERLAP_IGNORE): string[] {
+/** The units that count toward an overlap: everything but the {@link IGNORED_BASENAMES} and the
+ * repo's ignored globs (default {@link DEFAULT_OVERLAP_IGNORE}: tests, Markdown, docs — #1279), each
+ * mapped to its area (`area:<name>`) and with edit-anywhere files dropped (#1293, {@link overlapUnitOf}).
+ * Without areas/editAnywhere the units are the files themselves. */
+export function significantFiles(
+  files: Iterable<string>,
+  ignore: readonly string[] = DEFAULT_OVERLAP_IGNORE,
+  units: Pick<OverlapPolicy, "areas" | "editAnywhere"> = {},
+): string[] {
   const out = new Set<string>();
   for (const f of files) {
     const p = String(f).trim();
@@ -53,7 +59,8 @@ export function significantFiles(files: Iterable<string>, ignore: readonly strin
     const base = p.slice(p.lastIndexOf("/") + 1);
     if (IGNORED_BASENAMES.has(base)) continue;
     if (matchesAnyGlob(p, ignore)) continue;
-    out.add(p);
+    const unit = overlapUnitOf(p, units);
+    if (unit !== null) out.add(unit);
   }
   return [...out].sort();
 }
@@ -231,12 +238,13 @@ export function planOverlaps(
   filesByPr: ReadonlyMap<string, Iterable<string>>,
   existingDeps: ReadonlySet<string> = new Set(),
   laneSerialised: (a: string, b: string) => boolean = () => false,
-  opts: { ignore?: readonly string[]; cleanPairs?: ReadonlySet<string> } = {},
+  opts: { ignore?: readonly string[]; cleanPairs?: ReadonlySet<string>; units?: Pick<OverlapPolicy, "areas" | "editAnywhere"> } = {},
 ): PrOverlap[] {
   const selfFiles = filesByPr.get(self.prKey);
   if (!selfFiles) return [];
   const ignore = opts.ignore ?? DEFAULT_OVERLAP_IGNORE;
-  const mine = significantFiles(selfFiles, ignore);
+  const units = opts.units ?? {};
+  const mine = significantFiles(selfFiles, ignore, units);
   const out: PrOverlap[] = [];
   // Dependency graph (`pr -> deps`) over the existing edges PLUS the ones this pass adds, so a
   // transitive chain (not just the direct reverse edge) can never close into a deadlock.
@@ -269,12 +277,13 @@ export function planOverlaps(
     if (laneSerialised(self.prKey, o.prKey)) continue;
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
-    const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs, ignore)]]));
+    const edges = deriveExclusions(new Map([[self.prKey, mine], [o.prKey, significantFiles(theirs, ignore, units)]]));
     if (edges.length === 0) continue;
     const files = edges[0].files;
     // The heads merge cleanly together (#1279): no design collision git can see — record the overlap
-    // as informational, add no edge.
-    if (opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey))) {
+    // as informational, add no edge. Only for FILE-level overlaps: a shared area stays serialised even
+    // when its different files merge cleanly (#1293 review) — that is what the area is declared for.
+    if (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey))) {
       out.push({ prKey: self.prKey, other: o.prKey, relation: "informational", files });
       out.push({ prKey: o.prKey, other: self.prKey, relation: "informational", files });
       continue;
@@ -719,7 +728,7 @@ export async function detectPrOverlaps(
   // Peers whose file lists were read and share NO significant file with self (e.g. the shared paths
   // are now ignored by policy): any automatic edge between them is stale (#1279 review).
   const disjointPeers: string[] = [];
-  const mineSig = significantFiles(selfFiles, policy.ignore);
+  const mineSig = significantFiles(selfFiles, policy.ignore, policy);
   // ONE budget for the whole loop (not per peer): this runs under the repo-wide overlap lock, so N
   // slow peers must not hold it for N × the timeout. Out of budget → remaining pairs keep the file rule.
   const mergeTreeBudget = io.mergeTreeBudgetMs ?? Math.max(deadlineMs, MERGE_TREE_TIMEOUT_MS);
@@ -727,15 +736,17 @@ export async function detectPrOverlaps(
   for (const o of peers) {
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
-    if (!significantFiles(theirs, policy.ignore).some((f) => mineSig.includes(f))) {
+    if (!significantFiles(theirs, policy.ignore, policy).some((f) => mineSig.includes(f))) {
       const stored = io.storedAutomaticEdges ?? existingDeps;
       if (stored.has(`${self.prKey}->${o.prKey}`) || stored.has(`${o.prKey}->${self.prKey}`)) disjointPeers.push(o.prKey);
       continue;
     }
     if (!io.mergesCleanly) continue;
     if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
-    const shared = significantFiles(theirs, policy.ignore).filter((f) => mineSig.includes(f));
+    const shared = significantFiles(theirs, policy.ignore, policy).filter((f) => mineSig.includes(f));
     if (shared.length === 0) continue;
+    // A shared area is serialised regardless of git's verdict (planOverlaps), so don't spend merge-tree on it.
+    if (shared.some(isAreaUnit)) continue;
     const remaining = mergeTreeDeadlineAt - Date.now();
     if (remaining <= 0) {
       console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);
@@ -757,7 +768,7 @@ export async function detectPrOverlaps(
       ctl.abort();
     }
   }
-  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, { ignore: policy.ignore, cleanPairs });
+  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, { ignore: policy.ignore, cleanPairs, units: policy });
   const informational = planned.filter((o) => o.relation === "informational");
   if (informational.length > 0) {
     if (io.retirePairEdges) {

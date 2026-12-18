@@ -2,12 +2,22 @@
 // operator summary task (an unread summary must never block the next sweep) and on every other way the
 // sweep ends — no-op, collect/file failure, analyst SLA elapsed. Idempotent, and only the holder can
 // release (a taken-over holder never frees its successor's lease).
+//
+// Durable replay (issue #1078): every sweep outcome passes through here while the lease is still held,
+// so this is the one hook that re-files earlier failed sweeps' kept findings — including sweeps that
+// collected no new signals. Best-effort: a replay error never blocks the release.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { releaseLease } from "../../app/friction.ts";
+import { frictionConfig, frictionGithub, replayAndRelease } from "../../app/friction.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
   const holder = String(job.processInstanceKey ?? "");
-  const released = holder !== "" && (await releaseLease(app.data, holder, new Date()));
+  const released = await replayAndRelease(
+    app.data,
+    holder,
+    { github: frictionGithub(process.env.GITHUB_TOKEN ?? ""), config: frictionConfig() },
+    () => new Date(),
+    (r) => ("error" in r ? app.log.warn("friction replay failed", { holder, ...r }) : app.log.info("friction replay", { holder, ...r })),
+  );
   app.log.info("friction lease released", { holder, released });
   return {};
 };

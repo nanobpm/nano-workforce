@@ -37,10 +37,12 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const windowStart = typeof v.windowStart === "string" ? v.windowStart : "";
   const windowEnd = typeof v.windowEnd === "string" ? v.windowEnd : "";
   const { findings, malformed } = parseFindings(v.findings);
+  const github = frictionGithub(process.env.GITHUB_TOKEN ?? "");
+  const config = frictionConfig();
   let res: Awaited<ReturnType<typeof fileFindings>>;
   try {
     res = await fileFindings(
-      { github: frictionGithub(process.env.GITHUB_TOKEN ?? ""), config: frictionConfig(), window: { start: windowStart, end: windowEnd },
+      { github, config, window: { start: windowStart, end: windowEnd },
         observed: (fps) => observedSignalCounts(app.data, sweepKey, fps),
         leaseHeld: () => leaseHeldBy(app.data, sweepKey, new Date()),
         evidenceLinks: (fps) => signalRunUrls(app.data, sweepKey, fps),
@@ -55,7 +57,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     // before the error carries its fingerprint and per-sweep markers, so a replay of this job reconciles
     // rather than re-posts (issue #1077) and the next sweep comments rather than re-files.
     app.log.warn("friction file failed", { sweepKey, error: String(err) });
-    if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date());
+    if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date(), findings);
     return { fileStatus: "failed", createdIssues: [], updatedIssues: [], createdCount: 0, updatedCount: 0, skippedCount: 0 };
   }
   const at = new Date().toISOString();
