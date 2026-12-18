@@ -104,7 +104,7 @@ import {
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { githubFetch } from "./githubTransient.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage, withGithubStage } from "./githubUsage.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
@@ -7733,10 +7733,11 @@ export async function pollUserTasks(
       case PR_WAIT_MERGE_ANSWER_ELEMENT:
         if (recoveredEscalationIdByInstance.has(processInstanceKey)) {
           // A recovered (untracked) instance reads ONLY its own escalation; on a missing/mismatched id the
-          // question stays null, so nothing can auto-complete it and it reaches a human instead.
+          // question is the explicit unavailable marker, so no steward/automated completer can take it.
           const ownId = recoveredEscalationIdByInstance.get(processInstanceKey);
           const own = ownId == null ? [] : (await prEscalations(data).find({ pr_key: subjectKey, status: "open" })).filter((r) => r.id === ownId);
-          question = latestOpenEscalationQuestion(own);
+          // An unidentifiable owner is EXPLICITLY unavailable (not null): it keeps the task human-only.
+          question = latestOpenEscalationQuestion(own) ?? ESCALATION_CONTEXT_UNAVAILABLE_QUESTION;
         } else {
           question = latestOpenEscalationQuestion(await prEscalations(data).find({ pr_key: subjectKey, status: "open" }));
         }

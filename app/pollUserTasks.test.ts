@@ -7,6 +7,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
 import { pollUserTasks } from "./service.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory table double, mirrors featureEscalation.test.ts
@@ -1819,7 +1820,7 @@ test("pollUserTasks (engine-first): a recovered old parked task reads ITS OWN es
   assertEquals((stores.task_completions ?? []).length, 0);
 });
 
-test("pollUserTasks (engine-first): a recovered task whose escalationId is unknown gets NO question (never the PR's newest) (issue #940)", async () => {
+test("pollUserTasks (engine-first): a recovered task whose escalationId is unknown gets the explicit context-unavailable marker (never the PR's newest) (issue #940)", async () => {
   const { data, stores } = memData({
     pull_requests: [{ pr_key: "o/r#1452", status: "escalated", process_key: "mp-new", url: "https://github.com/o/r/pull/1452", title: "Land it" }],
     escalations: [{ id: 2, pr_key: "o/r#1452", status: "open", question: "replacement's question" }],
@@ -1838,5 +1839,5 @@ test("pollUserTasks (engine-first): a recovered task whose escalationId is unkno
     restore();
   }
   const rows = stores.user_tasks ?? [];
-  assertEquals(rows.map((r) => [r.subject_key, r.question]), [["o/r#1452", null]]);
+  assertEquals(rows.map((r) => [r.subject_key, r.question]), [["o/r#1452", ESCALATION_CONTEXT_UNAVAILABLE_QUESTION]]);
 });
