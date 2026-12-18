@@ -42,18 +42,6 @@ function memTable(rows: any[], key: string) {
   };
 }
 
-/** Emulates consumeReview's conditional UPDATE (params: id, ts, key, id, owner, since, status). */
-function memExec(rows: any[]) {
-  return {
-    exec: (_sql: string, p: unknown[]) => {
-      const r = rows.find((x) => x.pr_key === p[2]);
-      const ok = r !== undefined && (r.last_review_id ?? 0) < Number(p[3]) && (r.process_key ?? null) === p[4] && (r.waiting_since ?? null) === p[5] && r.status === p[6];
-      if (ok) Object.assign(r, { last_review_id: p[0], updated_at: p[1], status: r.status === "waiting_review" ? "converging" : r.status });
-      return Promise.resolve({ changed: ok ? 1 : 0 });
-    },
-  };
-}
-
 const REPO = "owner/repo";
 const NUMBER = 7;
 const HEAD_REF = "feat/x";
@@ -413,7 +401,7 @@ test("#1390 pollReviews: outstanding reads never exceed the cap, and a saturated
 
 test("#1390 pollReviews: a head read cancelled at the deadline never consumes or publishes the (stale) review", async () => {
   const row = prRow();
-  const data = { table: withTrackingViews((_n: string, key: string) => memTable([row], key)), open: () => memExec([row]) } as any;
+  const data = { table: withTrackingViews((_n: string, key: string) => memTable([row], key)), open: reviewCasOpen([row]) } as any;
   const { engine, published } = makeEngine();
   const posts: string[] = [];
   const base = reviewFetch({ reviewCommitId: "SHA_OLD", branchHead: "SHA_NEW", posts });
