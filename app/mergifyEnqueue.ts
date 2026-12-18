@@ -211,7 +211,9 @@ export function classifyMergifyEnqueue(
 }
 
 export interface AwaitEnqueueDeps {
-  readComments: () => Promise<IssueComment[] | null>;
+  /** The comment read; `signal` is aborted when the read overruns the remaining bound (issue #1430),
+   *  so an abandoned read never keeps running behind the caller's lock release. */
+  readComments: (signal?: AbortSignal) => Promise<IssueComment[] | null>;
   postedAt: string;
   /** The posted command text; anchors replies to comments newer than it. */
   command?: string;
@@ -239,10 +241,14 @@ export async function awaitMergifyEnqueue(
   while (now() < deadline) {
     const remaining = deadline - now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const ctl = new AbortController();
     const expired = new Promise<"expired">((r) => {
-      timer = setTimeout(() => r("expired"), remaining);
+      timer = setTimeout(() => {
+        ctl.abort();
+        r("expired");
+      }, remaining);
     });
-    const comments = await Promise.race([deps.readComments().catch(() => null), expired]).finally(() =>
+    const comments = await Promise.race([deps.readComments(ctl.signal).catch(() => null), expired]).finally(() =>
       clearTimeout(timer),
     );
     if (comments === "expired") break;
