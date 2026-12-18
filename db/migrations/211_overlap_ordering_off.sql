@@ -9,5 +9,12 @@
 -- its edges on the next enrollment.
 --
 -- The runner wraps each file in its own transaction, so no BEGIN/COMMIT here.
+-- PR bodies still showing a retired "Waits on"/"Leads" section are queued for the poller's body
+-- refresh (`retryStaleOverlapBodies`), which re-renders them and drains the queue.
+CREATE TABLE IF NOT EXISTS overlap_body_refresh (pr_key TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO overlap_body_refresh (pr_key)
+  SELECT pr_key FROM pr_overlaps WHERE relation IN ('waits-on', 'leads')
+  UNION SELECT pr_key FROM pr_dependencies WHERE source = 'overlap'
+  UNION SELECT depends_on_key FROM pr_dependencies WHERE source = 'overlap';
 DELETE FROM pr_dependencies WHERE source = 'overlap';
 UPDATE pr_overlaps SET relation = 'informational' WHERE relation IN ('waits-on', 'leads');

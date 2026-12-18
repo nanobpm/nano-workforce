@@ -2685,7 +2685,7 @@ export async function projectPrRows(
         const [follower, leader] = o.relation === "waits-on" ? [p.pr_key, o.other] : [o.other, p.pr_key];
         const reason =
           o.relation === "informational"
-            ? "merges cleanly (no wait)"
+            ? "no merge order enforced (no wait)"
             : o.relation === "released"
               ? "released by the head-of-line cap"
               : overlapStatusReason(statusByPr.get(follower), statusByPr.get(leader), o.hard === true);

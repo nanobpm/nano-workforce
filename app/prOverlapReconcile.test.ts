@@ -456,7 +456,7 @@ test("PR body and status say why a PR waits: leader, its status and round, waiti
   ]);
   assert(body.includes("(waiting_review, round 3)"));
   assert(body.includes("Waiting since 2026-12-16T01:00:00Z"));
-  assert(body.includes("merge cleanly together"));
+  assert(body.includes("no merge order is enforced"));
 });
 
 test("a keep pass refreshes the PR bodies whose displayed wait changed, and only once per change", async () => {
@@ -820,4 +820,23 @@ test("issue #1496: an opted-out repo retires a pair's stale automatic edge on th
   };
   await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io);
   assertEquals(retired, ["o/r#2|o/r#1:2"]);
+});
+
+test("issue #1496 review: a pair below minSharedFiles never runs the merge-tree check", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  let checks = 0;
+  const io: OverlapIo = {
+    ...detectIo(true, [], []),
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, serialize: true, minSharedFiles: 2 }),
+    mergesCleanly: async () => (checks++, true),
+  };
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(checks, 0);
+  await detectPrOverlaps(data, B, [A], new Set(), "", { ...io, policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, serialize: true }) });
+  assertEquals(checks, 1);
+});
+
+test("issue #1496 review: an informational overlap never claims the pair merges cleanly", () => {
+  const body = renderOverlapSection("", [{ prKey: B.prKey, other: A.prKey, relation: "informational", files: ["x"] }]);
+  assertEquals(body.includes("merge cleanly"), false);
 });

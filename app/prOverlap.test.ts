@@ -25,8 +25,10 @@ import {
 
 // Minimal fake for the two surfaces prOverlap uses: `pr_overlaps` upserts via `open().exec` and
 // reads via `table("pr_overlaps").all()/find()`.
-function memData(): { data: DataLayer; rows: any[]; edges: any[] } {
+function memData(): { data: DataLayer; rows: any[]; edges: any[]; pending: any[] } {
   const rows: any[] = [];
+  // `overlap_body_refresh`: the durable body-refresh queue seeded by migration 211 (#1496 review).
+  const pending: any[] = [];
   // `pr_dependencies`: the projection only shows a row whose edge exists (#1134 review). Auto-derived
   // from each recorded `waits-on` row unless a test manages `edges` itself.
   const edges: any[] = [];
@@ -39,6 +41,11 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[] } {
         return [{ rev, fp }];
       },
       async exec(sql: string, p: any[]) {
+        if (sql.includes("overlap_body_refresh")) {
+          const i = pending.findIndex((x) => x.pr_key === p[0]);
+          if (i >= 0) pending.splice(i, 1);
+          return;
+        }
         if (sql.startsWith("UPDATE overlap_projection_rev")) {
           // stampOverlapProjection's CAS: [fp, expectedRev, expectedFp].
           if (p[1] !== rev || p[2] !== fp) return { changed: 0 };
@@ -56,7 +63,7 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[] } {
       },
     }),
     table: (name: string) => {
-      const src = name === "pr_dependencies" ? edges : rows;
+      const src = name === "pr_dependencies" ? edges : name === "overlap_body_refresh" ? pending : rows;
       return {
         async all() {
           return src;
@@ -67,7 +74,7 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[] } {
       };
     },
   };
-  return { data, rows, edges };
+  return { data, rows, edges, pending };
 }
 
 const auto = (pr_key: string, depends_on_key: string) => ({ pr_key, depends_on_key, source: "overlap" });
@@ -532,3 +539,15 @@ test("retryStaleOverlapBodies: the poller retries a stale body with no remaining
 function stripRev(body: string | undefined): string {
   return (body ?? "").replace(/\n*<!-- nwf-overlap:rev \d+ -->/g, "");
 }
+
+test("retryStaleOverlapBodies: drains the migration-211 refresh queue once a body is re-rendered (#1496 review)", async () => {
+  const { data, pending } = memData();
+  pending.push({ pr_key: B.prKey });
+  const shown = renderOverlapSection("hello", [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
+  const written: string[] = [];
+  const good = { fetchBody: async () => shown, updateBody: async (_r: string, _n: number | string, b: string) => written.push(b) };
+  assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), [B.prKey]);
+  assertEquals(written.map(stripRev), ["hello"]);
+  assertEquals(pending, []);
+  assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), []);
+});

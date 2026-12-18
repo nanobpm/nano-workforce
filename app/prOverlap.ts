@@ -191,7 +191,7 @@ export function overlapStatusReason(
 }
 
 /** One overlap seen from a PR. `waits-on`: this PR is serialised behind `other`; `leads`: `other`
- * waits on this PR; `informational`: the two share files but merge cleanly together, so neither
+ * waits on this PR; `informational`: the two share files but no merge order is enforced (they merge cleanly, or ordering is off or below the threshold), so neither
  * waits (#1279); `released`: an edge dropped by the head-of-line cap (#1279). */
 export type OverlapRelation = "waits-on" | "leads" | "informational" | "released";
 
@@ -479,7 +479,7 @@ export function renderOverlapSection(body: string, overlaps: readonly PrOverlap[
     const text: Record<OverlapRelation, string> = {
       "waits-on": `- Waits on ${url}${state}: it is closer to merging (re-evaluated by readiness on every poll). This PR merges after it.${since} Shared files: ${shown}${more}`,
       leads: `- Leads ${url}${state}: that PR waits for this one to merge. Shared files: ${shown}${more}`,
-      informational: `- Overlaps ${url}${state}, but the two merge cleanly together, so neither waits. Shared files: ${shown}${more}`,
+      informational: `- Overlaps ${url}${state}: no merge order is enforced between the two, so neither waits. Shared files: ${shown}${more}`,
       released: `- Released from ${url}${state}: the head-of-line cap dropped the merge order between the two PRs, so neither waits for the other. Shared files: ${shown}${more}`,
     };
     lines.push(text[o.relation]);
@@ -889,7 +889,9 @@ export async function detectPrOverlaps(
     if (!io.mergesCleanly || !policy.serialize) continue;
     if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
     const shared = significantFiles(theirs, policy.ignore, policy).filter((f) => mineSig.includes(f));
-    if (shared.length === 0) continue;
+    // Below the repo's threshold the planner never orders the pair (#1496 review): a merge-tree check
+    // could not change the outcome, so skip it rather than spend the shared budget under the lock.
+    if (shared.length === 0 || shared.length < policy.minSharedFiles) continue;
     // A shared area is serialised regardless of git's verdict (planOverlaps), so don't spend merge-tree on it.
     if (shared.some(isAreaUnit)) continue;
     const remaining = mergeTreeDeadlineAt - Date.now();
@@ -1087,10 +1089,29 @@ export async function retryStaleOverlapBodies(
   deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
   retry: { attempts: number; baseDelayMs: number } = OVERLAP_BODY_RETRY,
 ): Promise<string[]> {
-  const keys = [...staleBodies.keys()];
+  // Plus the durable queue seeded by migration 211 (#1496 review): PRs whose ordering section the
+  // migration retired. Best-effort: an unreadable queue leaves it for the next pass.
+  let pending: string[] = [];
+  try {
+    pending = (await data.table<{ pr_key: string }>(OVERLAP_BODY_REFRESH_TABLE, "pr_key").all()).map((r) => r.pr_key);
+  } catch {
+    pending = [];
+  }
+  const keys = [...new Set([...staleBodies.keys(), ...pending])];
   if (keys.length === 0) return [];
-  return refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
+  const refreshed = await refreshOverlapBodies(data, keys, token, io, deadlineMs, retry);
+  for (const k of refreshed.filter((r) => pending.includes(r))) {
+    try {
+      await data.open().exec(`DELETE FROM "${OVERLAP_BODY_REFRESH_TABLE}" WHERE "pr_key" = ?`, [k]);
+    } catch (err) {
+      console.warn(`[overlap] ${k}: body refresh queue not cleared (${err})`);
+    }
+  }
+  return refreshed;
 }
+
+/** Durable queue of PR bodies to re-render (migration 211, #1496): drained by {@link retryStaleOverlapBodies}. */
+export const OVERLAP_BODY_REFRESH_TABLE = "overlap_body_refresh";
 
 /** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the
  * `overlap:<repo>` detection key and the `deps:<pr>` key so it never nests with either. */

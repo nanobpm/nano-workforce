@@ -21,4 +21,9 @@ test("migration 211 deletes source='overlap' edges, keeps explicit ones, and mak
     db.prepare("SELECT relation FROM pr_overlaps ORDER BY pr_key").all().map((r) => r.relation),
     ["informational", "informational", "released"],
   );
+  // Both sides of a retired ordering are queued for a body refresh (#1496 review); the released pair is not.
+  assertEquals(
+    db.prepare("SELECT pr_key FROM overlap_body_refresh ORDER BY pr_key").all().map((r) => r.pr_key),
+    ["o/r#1", "o/r#2"],
+  );
 });
