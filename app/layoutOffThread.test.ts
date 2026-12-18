@@ -11,7 +11,14 @@ import { test } from "node:test";
 import { assert, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
-import { layoutBpmnOffThread, layoutMaxConcurrency, layoutTimeoutMs, Semaphore } from "./layoutOffThread.ts";
+import {
+  idleLayoutWorkerCount,
+  layoutBpmnOffThread,
+  layoutMaxConcurrency,
+  layoutTimeoutMs,
+  Semaphore,
+  shutdownLayoutPool,
+} from "./layoutOffThread.ts";
 
 /** Build a wide-and-deep delivery graph with `count` agent nodes wired into a chain with periodic
  * fan-out, so the autolayout has enough nodes/edges to spend real CPU time laying it out. */
@@ -253,4 +260,32 @@ test("#1005 layoutBpmnOffThread charges the total deadline: an expired budget ne
     ),
   );
   assert(!spawned, "no worker may be spawned once the deadline has passed");
+});
+
+const TINY_BPMN =
+  '<?xml version="1.0"?><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d"><bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s"/></bpmn:process></bpmn:definitions>';
+
+test("#1469 a worker that delivered its layout is pooled and reused, not respawned per call", async () => {
+  await shutdownLayoutPool();
+  assert(idleLayoutWorkerCount() === 0, "pool starts empty");
+  const first = await layoutBpmnOffThread(TINY_BPMN, 60_000);
+  assertStringIncludes(first, "BPMNDiagram");
+  assert(idleLayoutWorkerCount() === 1, "the finished worker is parked idle for reuse");
+  const second = await layoutBpmnOffThread(TINY_BPMN, 60_000);
+  assertStringIncludes(second, "BPMNDiagram");
+  assert(idleLayoutWorkerCount() === 1, "the second layout reused the idle worker instead of spawning another");
+  await shutdownLayoutPool();
+  assert(idleLayoutWorkerCount() === 0, "shutdown terminates idle workers");
+});
+
+test("#1469 a timed-out pooled worker is terminated and discarded, never returned to the pool", async () => {
+  await shutdownLayoutPool();
+  await layoutBpmnOffThread(TINY_BPMN, 60_000); // warm one worker into the pool
+  assert(idleLayoutWorkerCount() === 1, "warm worker pooled");
+  const err = await assertRejects(() => layoutBpmnOffThread(TINY_BPMN, 1));
+  assertStringIncludes(err.message, "854");
+  assert(idleLayoutWorkerCount() === 0, "the timed-out worker was terminated, not re-pooled");
+  // The pool recovers: the next layout gets a fresh worker and succeeds.
+  assertStringIncludes(await layoutBpmnOffThread(TINY_BPMN, 60_000), "BPMNDiagram");
+  await shutdownLayoutPool();
 });
