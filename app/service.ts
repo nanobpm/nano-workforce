@@ -5603,7 +5603,8 @@ export async function trackConflictHotspot(data: DataLayer, repo: string, number
       (r, n, base, sha) => conflictingFilesAgainstBase(r, n, base, sha, token),
     );
     // Filing is NOT gated on a new episode: it runs as its own poller pass (fileConflictHotspotIssues).
-    if (recorded) await fileConflictHotspotIssues(data, token);
+    // Not awaited (PR #1506 review): advisory filing must never delay the poller's merge work.
+    if (recorded) void fileConflictHotspotIssues(data, token);
   } catch (err) {
     console.warn(`[hotspots] ${repo}#${number}: ${err}`);
   }
@@ -5643,7 +5644,10 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
     console.error(`[poller] retire-retry: ${err}`);
   }
   // 0a) Conflict hot-spot split issues (issue #1498): its own idempotent pass, independent of episodes.
-  await fileConflictHotspotIssues(data, token);
+  // Started, NOT awaited (PR #1506 review): the advisory GitHub writes/searches are unbounded in
+  // count, so awaiting them could starve merge/dependency reconciliation. The in-flight guard keeps
+  // at most one pass running; it never throws.
+  void fileConflictHotspotIssues(data, token);
   // 0b) Overlap ordering is soft (issue #1397): re-evaluate it by readiness BEFORE the dependency
   // check, so a ready follower behind a not-ready leader is released (the edge reversed) this pass.
   try {
