@@ -79,3 +79,39 @@ test("runGh kills a hung gh subprocess at its deadline", { skip: process.platfor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Transport-boundary guards: an omitted or zero deadline must still reach the transport as the
+// implicit default (captured options — no real 120 s wait).
+for (const [label, deadlineMs] of [["omitted", undefined], ["zero", 0]] as const) {
+  test(`githubFetch applies the default deadline when it is ${label}`, async (t) => {
+    const captured: number[] = [];
+    const real = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      captured.push(ms);
+      return real(60_000);
+    });
+    const okFetch = async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      assert(init?.signal instanceof AbortSignal, "a deadline signal is attached");
+      return new Response("{}", { status: 200 });
+    };
+    await githubFetch(`https://api.github.com/repos/o/r/${label}`, { site: "test", ...(deadlineMs === undefined ? {} : { deadlineMs }) }, okFetch);
+    assertEquals(captured, [GITHUB_CALL_DEADLINE_MS]);
+  });
+
+  test(`runGh applies the default kill timeout when it is ${label}`, async (t) => {
+    const { createRequire, syncBuiltinESMExports } = await import("node:module");
+    const cp = createRequire(import.meta.url)("node:child_process");
+    const captured: unknown[] = [];
+    t.mock.method(cp, "execFile", (_file: string, _args: string[], options: { timeout?: number }, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+      captured.push(options.timeout);
+      cb(null, "ok", "");
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    assertEquals(await runGh(["api", "user"], { site: "test", ...(deadlineMs === undefined ? {} : { timeoutMs: deadlineMs }) }), "ok");
+    assertEquals(captured, [GITHUB_CALL_DEADLINE_MS]);
+  });
+}
