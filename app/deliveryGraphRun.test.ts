@@ -30,6 +30,7 @@ import {
   reconcileOriginalInstanceBeforeRelaunch,
   reconcileStaleLaunchClaim,
   effectiveDeliveryRunStatus,
+  reopenMisclassifiedTerminalRun,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./service.ts";
@@ -767,7 +768,7 @@ test("#1494 pollDeliveryGraphPhase: once the elements finish, the mismatch flag 
 test("#1494 pollDeliveryGraphPhase: an inconclusive instance read (no snapshot) preserves an existing mismatch flag", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
-    await runs.insert({ ...claimRow("running"), process_key: "PI-9", engine_mismatch: "TERMINATED: n3-probe" });
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9", phase: "Engine mismatch kept", engine_mismatch: "TERMINATED: n3-probe" });
     const engine = {
       searchElementInstances: async () => [],
       searchProcessInstances: async () => [],
@@ -777,6 +778,24 @@ test("#1494 pollDeliveryGraphPhase: an inconclusive instance read (no snapshot) 
     const row = await runs.get("rk");
     assertEquals(row?.status, "running");
     assertEquals(row?.engine_mismatch, "TERMINATED: n3-probe");
+    assertEquals(row?.phase, "Engine mismatch kept", "the mismatch phase is preserved so the warning stays visible");
+  });
+});
+
+test("#1494 reopenMisclassifiedTerminalRun: fails closed on a missing snapshot and reopens an ACTIVE instance", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("done"), run_key: "rk-miss", process_key: "PI-m" });
+    await runs.insert({ ...claimRow("done"), run_key: "rk-live", process_key: "PI-l" });
+    const engine = {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async (f?: { processInstanceKeys?: string[] }) =>
+        (f?.processInstanceKeys ?? []).filter((k) => k === "PI-l").map((k) => ({ processInstanceKey: k, state: "ACTIVE" })),
+    };
+    await assertRejects(() => reopenMisclassifiedTerminalRun(data, engine as never, { run_key: "rk-miss", status: "done", process_key: "PI-m" }));
+    assertEquals((await runs.get("rk-miss"))?.status, "done");
+    assertEquals(await reopenMisclassifiedTerminalRun(data, engine as never, { run_key: "rk-live", status: "done", process_key: "PI-l" }), true);
+    assertEquals((await runs.get("rk-live"))?.status, "running");
   });
 });
 

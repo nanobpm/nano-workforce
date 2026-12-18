@@ -8150,7 +8150,9 @@ export async function pollDeliveryGraphPhase(
       // An inconclusive instance read (no snapshot for this key) skips the active-element read, so it
       // cannot confirm the mismatch has cleared: preserve any stored flag rather than clearing it and
       // flipping the effective status back to the cached terminal edge (issue #1494 review).
-      const projection = state === null ? { ...derived, engine_mismatch: run.engine_mismatch ?? null } : derived;
+      // Preserve the mismatch PHASE too — the UI shows `phase`, so replacing it would hide the warning.
+      const projection =
+        state === null && run.engine_mismatch ? { ...derived, phase: run.phase ?? derived.phase, phase_node_id: null, engine_mismatch: run.engine_mismatch } : derived;
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
       if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);

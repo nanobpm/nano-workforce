@@ -732,8 +732,13 @@ export async function reopenMisclassifiedTerminalRun(
   const processKey = run.process_key;
   const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
   const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
-  const active = await activeElementIdsOf(engine, processKey, state);
-  if (active.length === 0) return false;
+  // Fail CLOSED on a missing snapshot (issue #1494 review): no instance read means we cannot confirm
+  // the original ended, so the caller must not treat the row as safely terminal (dispatch refuses).
+  if (state === null) throw new Error(`no engine snapshot for instance ${processKey}; cannot confirm it is terminal`);
+  // A LIVE (non-terminal) instance positively identifies a running original: reopen it as running.
+  const live = state !== "COMPLETED" && state !== "TERMINATED";
+  const active = live ? [] : await activeElementIdsOf(engine, processKey, state);
+  if (!live && active.length === 0) return false;
   const projection = deriveDeliveryPhase(state, [], {}, active);
   const flip = await data
     .open()
