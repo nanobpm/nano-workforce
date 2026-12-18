@@ -21,6 +21,7 @@ interface FakeOpts {
 function fakeGitHub(o: FakeOpts = {}) {
   let state = "OPEN";
   let runs = 3;
+  let transitions = 0;
   const calls: string[] = [];
   const sleeps: number[] = [];
   const closeFx = [...(o.close ?? [])];
@@ -39,7 +40,7 @@ function fakeGitHub(o: FakeOpts = {}) {
     runCheckDelays: [1, 2],
     headSha: "abc",
     run: async (args) => {
-      if (args[1] === "graphql") return "0"; // draft-transition count probe (PR #1307 review)
+      if (args[1] === "graphql") return String(transitions); // draft-transition count probe (PR #1307 review)
       if (args[0] === "api") {
         calls.push("runs");
         if (o.runsReadFails) throw new Error("HTTP 500");
@@ -47,6 +48,7 @@ function fakeGitHub(o: FakeOpts = {}) {
       }
       const verb = args[1] === "ready" && args.includes("--undo") ? "undo" : args[1];
       calls.push(verb ?? "");
+      if (verb === "undo" || verb === "ready") transitions++;
       if (verb === "view") {
         if (o.stateReadFails) throw new Error("timeout");
         return `${state}\n`;
@@ -131,21 +133,27 @@ test("reopen nudge: run count unreadable → no blind double-nudge", async () =>
 test("toggle nudge is non-destructive: draft then ready, never closes", async () => {
   const f = fakeGitHub();
   assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "ok");
-  assert.deepEqual(f.calls, ["undo", "ready"]);
+  assert.deepEqual(f.calls, ["undo", "view", "edit", "ready"]);
 });
 
 // PR #1307 review: a lost `--undo` response may already have drafted the PR — still restore ready.
 test("toggle nudge: a failed/lost --undo still runs the ready restoration (never strands a draft)", async () => {
   const calls: string[] = [];
+  let transitions = 0;
   const deps: FreshHeadRunDeps = {
     gh: async () => true,
     sleep: async () => {},
     delays: [0],
     run: async (args) => {
-      if (args[1] === "graphql") return "0"; // draft-transition count probe
+      if (args[1] === "graphql") return String(transitions); // draft-transition count probe
       const verb = args.includes("--undo") ? "undo" : (args[1] ?? "");
+      if (verb === "view") return "body";
+      if (verb === "edit") return "";
       calls.push(verb);
-      if (verb === "undo") throw new Error("timeout"); // applied on GitHub, response lost
+      if (verb === "undo") {
+        transitions++;
+        throw new Error("timeout"); // applied on GitHub, response lost
+      }
       return "";
     },
   };
@@ -278,4 +286,27 @@ test("toggle nudge: ownership is recorded BEFORE the ready restoration (PR #1307
   assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "ok");
   const edit = f.calls.indexOf("edit");
   assert.ok(edit >= 0 && edit < f.calls.indexOf("ready"), `marker written before ready: ${f.calls}`);
+});
+
+// PR #1307 review: an operator drafting the PR while the nudge runs makes `--undo` fail (already a
+// draft). The toggle must NOT then call `ready` — that would lift the human's draft hold.
+test("toggle nudge: a failed --undo that did not transition (human draft) never marks ready", async () => {
+  const f = toggleFake({ undoLands: false, readyFails: false });
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
+  assert.equal(count(f.calls, "ready"), 0, "a human draft hold is never lifted");
+});
+
+test("toggle nudge: a human transition racing our convert (count moved by >1) never marks ready", async () => {
+  const f = toggleFake({ undoLands: true, readyFails: false });
+  const inner = f.deps.run;
+  let undone = false;
+  f.deps.run = async (args) => {
+    const out = await inner?.(args);
+    if (args.includes("--undo")) undone = true;
+    if (undone && args[0] === "api") return `${Number(out) + 2}\n`;
+    return out ?? "";
+  };
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
+  assert.equal(count(f.calls, "ready"), 0);
+  assert.equal(f.edited, null);
 });

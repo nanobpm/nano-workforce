@@ -3571,9 +3571,7 @@ async function readDraftTransitionCount(run: (a: string[]) => Promise<string>, r
  * body ({@link nwfDraftToggleMarker}, keyed by the transition count) so the classifier treats it as
  * nwf-owned while a later human conversion (count moves on) is still a hold. Recorded only when the
  * count proves exactly one new transition (our convert) landed. Best-effort, never throws. */
-async function recordNwfDraftToggle(run: (a: string[]) => Promise<string>, repo: string, n: string, before: number): Promise<void> {
-  const after = await readDraftTransitionCount(run, repo, n);
-  if (after !== before + 1) return;
+async function recordNwfDraftToggle(run: (a: string[]) => Promise<string>, repo: string, n: string, after: number): Promise<void> {
   try {
     const body = await run(["pr", "view", n, "--repo", repo, "--json", "body", "--jq", ".body"]);
     const stripped = body.replace(/\n?<!-- nwf:draft-toggle:\d+ -->/g, "").replace(/\n+$/, "");
@@ -3618,7 +3616,13 @@ async function toggleDraft(
   // PR #1307 review: record ownership of the convert BEFORE restoring ready, so whatever happens to
   // the restoration (fails, or the process dies mid-retry) the trailing convert is never misread as a
   // human hold. A successful restoration adds a transition, so the stale marker no longer matches.
-  await recordNwfDraftToggle(run, repo, n, before);
+  // PR #1307 review: restore readiness ONLY for a transition this nudge provably owns — exactly one
+  // new transition (our convert, even if its response was lost). If the count did not move (the undo
+  // failed, e.g. an operator drafted the PR meanwhile) or moved by more / is unreadable (a human
+  // transition raced in), never call `ready`: that would lift a human draft hold.
+  const after = await readDraftTransitionCount(run, repo, n);
+  if (after === null || after !== before + 1) return "failed";
+  await recordNwfDraftToggle(run, repo, n, after);
   // Un-draft with the same retry budget as a reopen. If that still fails the PR is only a draft
   // (non-destructive) — the merge loop's draft arm marks it ready.
   const sleep = deps.sleep ?? defaultSleep;
