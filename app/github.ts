@@ -4621,16 +4621,9 @@ export function parseDraftTransitionCount(raw: unknown): number | null {
 export async function fetchDraftTransitionCount(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<number | null> {
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){totalCount}}}}",
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){filteredCount}}}}",
   );
-  const parse = (raw: unknown): number | null => {
-    if (raw === null || typeof raw !== "object") return null;
-    const errors = Reflect.get(raw, "errors");
-    if (Array.isArray(errors) && errors.length > 0) return null;
-    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
-    const total = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "totalCount");
-    return typeof total === "number" && Number.isInteger(total) && total >= 0 ? total : null;
-  };
+  const parse = parseDraftTransitionCount;
   try {
     if (await useGh()) {
       const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-transition-count" });

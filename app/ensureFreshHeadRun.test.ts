@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { ensureFreshHeadRun, parseDraftTransitionCount } from "./github.ts";
+import { ensureFreshHeadRun, fetchDraftTransitionCount, parseDraftTransitionCount } from "./github.ts";
 
 async function withFakeGh(isDraft: boolean, run: (log: () => string[]) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
@@ -87,4 +87,27 @@ test("parseDraftTransitionCount reads filteredCount, not the itemTypes-blind tot
   assertEquals(parseDraftTransitionCount(raw), 2);
   assertEquals(parseDraftTransitionCount({ data: { repository: { pullRequest: { timelineItems: { totalCount: 42 } } } } }), null);
   assertEquals(parseDraftTransitionCount({ errors: [{}], data: null }), null);
+});
+
+test("fetchDraftTransitionCount requests and reads filteredCount through the production transport", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fake-gh-count-"));
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "gh version 2.60.0 (2026-01-01)"; exit 0; fi',
+    'case "$*" in *filteredCount*) echo \'{"data":{"repository":{"pullRequest":{"timelineItems":{"filteredCount":3}}}}}\' ;;',
+    '  *) echo \'{"data":{"repository":{"pullRequest":{"timelineItems":{"totalCount":42}}}}}\' ;; esac',
+  ].join("\n");
+  writeFileSync(join(dir, "gh"), script);
+  chmodSync(join(dir, "gh"), 0o755);
+  const prevPath = process.env.PATH;
+  const prevMode = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.PATH = `${dir}:${prevPath ?? ""}`;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "gh";
+  try {
+    assertEquals(await fetchDraftTransitionCount("acme/widgets", 7, ""), 3);
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
+  }
 });
