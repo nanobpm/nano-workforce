@@ -184,8 +184,9 @@ export function mountCapacity(host, opts = {}) {
       else openTables.delete(id);
     }
   }
-  // Dedupe on the data (the response / error), not the disclosure-dependent markup, so a toggle
-  // never forces a rebuild and an unchanged poll leaves the DOM alone.
+  // Dedupe on what is DISPLAYED: the markup with every table closed. It is independent of the
+  // disclosure state (a toggle never forces a rebuild) and of response fields that never render
+  // (e.g. the window's end timestamp, which moves every poll), so an unchanged view leaves the DOM alone.
   function render(key, make) {
     if (disposed || key === last) return;
     last = key;
@@ -202,7 +203,7 @@ export function mountCapacity(host, opts = {}) {
     if (focusedChart) host.querySelector?.(`details[data-chart="${focusedChart}"] > summary`)?.focus?.();
   }
   function draw() {
-    if (body) render(`ok:${JSON.stringify(body)}`, () => renderCapacity(body, openTables));
+    if (body) render(`ok:${renderCapacity(body)}`, () => renderCapacity(body, openTables));
   }
   async function refresh() {
     const mine = ++seq;

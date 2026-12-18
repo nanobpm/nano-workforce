@@ -219,6 +219,26 @@ test("mountCapacity: a poll landing before `toggle` keeps the live open state; t
   }
 });
 
+test("mountCapacity: a poll that changes only undisplayed fields does not rebuild the section (issue #1327)", async () => {
+  const summary = seededSummary();
+  let n = 0;
+  const fakeFetch = async () => ({ ok: true, json: async () => ({ ...summary, until: `2026-12-15T12:00:${String(++n).padStart(2, "0")}.000Z`, unused: n }) });
+  let writes = 0;
+  const host = {
+    set innerHTML(_v: string) { writes++; },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 2, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+    assert(n >= 3, "polled several times");
+    assertEquals(writes, 1, "only the first poll writes the DOM");
+  } finally {
+    stop();
+  }
+});
+
 test("latest-sample lookup is an indexed key walk with no full scan (issue #1327)", () => {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
