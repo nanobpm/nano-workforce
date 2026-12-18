@@ -3382,7 +3382,7 @@ components:
             capabilityRef: { type: string, description: "capability: the upstream issue/PR handle the resolved version must carry." }
             package: { type: string, description: "capability: the package whose releases are scanned for provenance." }
             verifyCommand: { type: string, description: "capability: optional empirical verifier run once at the gate boundary." }
-            prState: { type: string, enum: [ready, merged, mergeable, checks-green, released], description: "pr: the declared PR state to wait for (default merged); `released` waits for a published (non-draft) GitHub release containing the merge commit." }
+            prState: { type: string, enum: [ready, merged, mergeable, checks-green, released], description: "pr: the declared PR state to wait for (default merged); `released`: a published release holds the merge commit." }
             epicState: { type: string, enum: [merged, done], description: "epic: the declared plan-fanout aggregate state to wait for (default merged) — both mean 'fully merged' (issue #568)." }
             issueState: { type: string, enum: [closed, completed, closed-by-pr-merged], description: "issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997)." }
         poll:
@@ -8199,7 +8199,7 @@ paths:
                                       - mergeable
                                       - checks-green
                                       - released
-                                    description: 'pr: the declared PR state to wait for (default merged); `released` waits for a published (non-draft) GitHub release containing the merge commit.'
+                                    description: 'pr: the declared PR state to wait for (default merged); `released`: a published release holds the merge commit.'
                                   epicState:
                                     type: string
                                     enum:
@@ -9573,7 +9573,7 @@ paths:
                                   - mergeable
                                   - checks-green
                                   - released
-                                description: 'pr: the declared PR state to wait for (default merged); `released` waits for a published (non-draft) GitHub release containing the merge commit.'
+                                description: 'pr: the declared PR state to wait for (default merged); `released`: a published release holds the merge commit.'
                               epicState:
                                 type: string
                                 enum:
@@ -9752,7 +9752,7 @@ paths:
                                   - mergeable
                                   - checks-green
                                   - released
-                                description: 'pr: the declared PR state to wait for (default merged); `released` waits for a published (non-draft) GitHub release containing the merge commit.'
+                                description: 'pr: the declared PR state to wait for (default merged); `released`: a published release holds the merge commit.'
                               epicState:
                                 type: string
                                 enum:
