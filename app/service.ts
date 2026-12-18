@@ -348,6 +348,14 @@ export const MAX_ADVERSARIAL_PASSES = clampCiFixBudget(
   Number(envContract("NANO_PR_MAX_ADVERSARIAL_PASSES").default),
 );
 
+/** Per-PR adversarial-review budget (issue #1361): the stage runs only in convergence rounds
+ * 1..`ADVERSARIAL_ROUNDS` (the `gw-adv-due` gate compares `round <= advRounds`), on top of the
+ * per-round pass cap above. Default 2 (the registered `default`); 0 disables the stage. */
+export const ADVERSARIAL_ROUNDS = clampCiFixBudget(
+  readEnvOr("NANO_PR_ADVERSARIAL_ROUNDS"),
+  Number(envContract("NANO_PR_ADVERSARIAL_ROUNDS").default),
+);
+
 /** How many times the mergeable-wait timeout backstop (`merge-stall-probe`) will re-derive
  * mergeability from ground truth and re-arm the merge stage before giving up and escalating to a
  * human. Bounds the timer arm of the `gw-merge-wait` event-based gateway so a dead in-process poller
@@ -1952,6 +1960,8 @@ async function submitPrCritical(
     // by `capture-head` each round); `advMax` bounds them. 0 skips the stage.
     advPass: 0,
     advMax: MAX_ADVERSARIAL_PASSES,
+    // Per-PR adversarial budget (issue #1361): the stage runs only in rounds 1..advRounds.
+    advRounds: ADVERSARIAL_ROUNDS,
     // Lineage (issue #245): carry the origin identity onto the convergence instance so every
     // descendant (and any message it correlates) is stitched back to the originating request.
     // A human/webhook PR that is its own root carries its own `pr_key` (never NULL — see above).

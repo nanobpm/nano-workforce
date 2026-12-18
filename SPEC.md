@@ -113,6 +113,7 @@ known at submit time, carried as a process variable and stored on the DB row.
 │      ├── addressed  → <adversarial pass due? (#844)>                                             │
 │      │  (or waiting)    ├── pass due (addressed, or first push; budget unspent)                  │
 │      │                  │      → [Adversarial review] (service task, taskType: senior:adversarial-review) │
+│      │                  │          → [Triage findings by severity] (pr.adversarial-triage, #1361) │
 │      │                  │          → <findings?> ── findings → re-dispatch [Review round] (round unchanged) │
 │      │                  │                          └── clean → [Record round]                    │
 │      │                  └── disabled / budget spent → [Record round]                             │
@@ -159,6 +160,20 @@ before this app's poller solicits the Copilot review (the only `waiting_review` 
 clean result records the round and proceeds to `[Check progress]`. The pass budget is
 `MAX_ADVERSARIAL_PASSES` (default 1,
 `NANO_PR_MAX_ADVERSARIAL_PASSES=0` disables the stage).
+
+**Adversarial severity gate, budget and metrics (issue #1361).** The agent reports
+`adversarialFindings` (blocking) and `adversarialMinor`, each line tagged `(blocking)` or
+`(minor)`. A `[Triage findings by severity]` step (`pr.adversarial-triage`, the one canonical
+split in `app/adversarialTriage.ts`) runs after every pass: it keeps only **blocking**
+findings (correctness, security, data loss, a broken contract; an untagged line counts as
+blocking) in `adversarialFindings` — so only those re-dispatch `[Review round]` — drops
+findings on generated files (`*.gen.*`, `nano-generated/`, `generated/`), posts the minor
+findings as **one PR note**, and records `{round, pass, findingsBlocking, findingsMinor,
+durationMs}` on `adversarial_passes` (the Velocity page's `adversarial_hit_rate` grid shows
+the per-day hit rate next to rounds-to-merge). The stage also has a per-PR budget: it runs
+only in rounds `1..advRounds` (`NANO_PR_ADVERSARIAL_ROUNDS`, default 2; 0 disables it), on
+top of the per-round pass cap. From round 3 on the prompt confines the pass to this round's
+diff and skips the "whole class" hunt.
 
 **Durable adjudication auto-resume (issue #806).** A human's answer to a `wait-answer`
 is remembered durably, keyed by `(PR, canonical question fingerprint)` — the
