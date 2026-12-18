@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { authEnv, conflictedPaths, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
+import { authEnv, conflictedPaths, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict, prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -711,4 +711,59 @@ test("a release invalidates the pass's projection so later PRs never render stal
   assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", counted), [{ leader: "o/r#1", action: "release" }]);
   assertEquals(projectionReads, 1);
   db.close();
+});
+
+test("overlap-state recovery: an unreadable remote keeps the edge, never a stale cached verdict; recovery waives an ignored-file conflict and retires it (#1332)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nwf-mt-recover-"));
+  const origin = join(root, "origin");
+  const cacheRoot = join(root, "cache");
+  mkdirSync(origin);
+  const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: origin });
+  const head = (n: number, name: string, files: Record<string, string>) => {
+    g("checkout", "-q", "main");
+    g("checkout", "-qB", name);
+    for (const [f, c] of Object.entries(files)) writeFileSync(join(origin, f), c);
+    g("add", "-f", ".");
+    g("commit", "-qm", name);
+    g("update-ref", `refs/pull/${n}/head`, name);
+  };
+  try {
+    g("init", "-q", "-b", "main");
+    writeFileSync(join(origin, ".gitignore"), "*.lock\n");
+    writeFileSync(join(origin, "x.lock"), "base\n");
+    writeFileSync(join(origin, "src.txt"), "base\n");
+    g("add", "-f", ".");
+    g("commit", "-qm", "base");
+    // Earlier heads conflict on a SOURCE file: a successful fetch caches them.
+    head(1, "old1", { "src.txt": "one\n" });
+    head(2, "old2", { "src.txt": "two\n" });
+    const good = { remote: origin, cacheRoot };
+    const bad = { remote: join(root, "unreadable"), cacheRoot };
+    assertEquals(await prHeadsMergeCleanly("o/r", 1, 2, "", 30_000, undefined, good), false);
+    // The PRs are force-pushed: now they collide only on a gitignored lockfile.
+    head(1, "new1", { "x.lock": "one\n" });
+    head(2, "new2", { "x.lock": "two\n" });
+    // Fetch fails (as for a private repo the token can't read): unknown, NOT the cached stale conflict.
+    assertEquals(await prHeadsMergeCleanly("o/r", 1, 2, "", 30_000, undefined, bad), null);
+
+    const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+    const added: string[] = [];
+    const retired: string[] = [];
+    const ioFor = (src: typeof good): OverlapIo => ({
+      ...detectIo(null, added, []),
+      mergesCleanly: (repo, a, b, token, budget, signal) => prHeadsMergeCleanly(repo, a, b, token, budget, signal, src),
+      retirePairEdges: async (a, b) => void retired.push(`${a}|${b}`),
+    });
+    // Pass 1 (fetch failing): the file rule serialises the pair.
+    await detectPrOverlaps(data, B, [A], new Set(), "", ioFor(bad));
+    assertEquals(added, [`${B.prKey}->${A.prKey}`]);
+    assertEquals(retired, []);
+    // Pass 2 (resubmit, fetch recovered): the submit path drops self's own automatic edge from the
+    // cycle graph, so the pair is re-checked; the ignored-file conflict is waived and the edge retired.
+    await detectPrOverlaps(data, B, [A], new Set(), "", { ...ioFor(good), storedAutomaticEdges: new Set([`${B.prKey}->${A.prKey}`]) });
+    assertEquals(added, [`${B.prKey}->${A.prKey}`], "no new edge after recovery");
+    assertEquals(retired, [`${B.prKey}|${A.prKey}`]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
