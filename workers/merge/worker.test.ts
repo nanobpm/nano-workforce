@@ -11,7 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
-import handler, { makeHandler, phaseCappedTimeoutMs } from "./worker.ts";
+import handler, { makeHandler, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -1987,6 +1987,38 @@ test("pr.merge #1502 closer-look: a failed carry post writes no audit row and is
     assertEquals(posts.length, 1);
     assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);
   });
+});
+
+test("pr.merge #1502 closer-look: the PRODUCTION rebase-carry poster rejects on a 500 comment POST — no audit row, retried next poll", async () => {
+  let fail = true;
+  let commentPosts = 0;
+  await withGithub(
+    (url, init) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        commentPosts += 1;
+        return fail ? new Response("boom", { status: 500 }) : new Response(JSON.stringify({ id: 7 }), { status: 201 });
+      }
+      return backstopRoutes(url, init);
+    },
+    async () => {
+      const { app, stores } = fakeApp();
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+        readHeadSha: async () => NEW_HEAD,
+        carry: { ...carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), []), post: productionCarry.post, postStrict: productionCarry.postStrict },
+      });
+      const vars = { variables: { prKey: "acme/widgets#37", repo: "acme/widgets", prNumber: 37 } } as any;
+      await h(vars, app);
+      const carryRows = () => stores.merges.filter((r) => r.outcome === "review-scoped" || r.outcome === "review-carried").length;
+      assertEquals(carryRows(), 0);
+      const firstPosts = commentPosts;
+      assertEquals(firstPosts > 0, true);
+      fail = false;
+      await h(vars, app);
+      assertEquals(commentPosts > firstPosts, true);
+      assertEquals(carryRows(), 1);
+    },
+  );
 });
 
 test("pr.merge #1497: a clean rebase of a review WITH open findings does not carry", async () => {

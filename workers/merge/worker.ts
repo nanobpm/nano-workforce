@@ -25,7 +25,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
-import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
+import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
@@ -182,6 +182,9 @@ export function makeHandler(deps: {
   carry?: {
     reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
     post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** Rebase-carry comment poster that REJECTS on failure (the audit row is written only after it
+     * resolves). Omitted ⇒ `post`. */
+    postStrict?: (repo: string, prNumber: number, marker: string) => Promise<void>;
   };
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
@@ -389,7 +392,7 @@ export function makeHandler(deps: {
         });
       if (prior !== null && !prior.some((r) => r.outcome === outcome && r.detail === detail)) {
         const body = decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision);
-        const posted = await carry.post(repo, prNumber, body).then(
+        const posted = await (carry.postStrict ?? carry.post)(repo, prNumber, body).then(
           () => true,
           (err: unknown) => {
             app.log("warn", `merge: ${prKey} rebase-carry comment post failed — retrying next poll`, { prKey, error: String(err) });
@@ -1073,13 +1076,17 @@ export function makeHandler(deps: {
   return handler;
 }
 
+/** The production carry deps: `post` stays best effort (#1052 assessment carry); `postStrict` rejects. */
+export const productionCarry: NonNullable<Parameters<typeof makeHandler>[0]["carry"]> = {
+  reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  postStrict: (repo, prNumber, marker) => postAssessmentCarriedStrict(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+};
+
 const handler = makeHandler({
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
-  carry: {
-    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
-    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
-  },
+  carry: productionCarry,
 });
 export default handler;
 

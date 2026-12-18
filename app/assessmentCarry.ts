@@ -138,3 +138,11 @@ export function githubAssessmentCarryReader(repo: string, prNumber: number, toke
 export async function postAssessmentCarried(repo: string, prNumber: number, marker: string, token: string): Promise<void> {
   await enqueueViaComment(repo, prNumber, token, `${marker}\n\n${NANO_AGENT_COMMENT_MARKER}`).catch(() => null);
 }
+
+/** Post a carry comment and REJECT on failure (issue #1502 closer-look): the rebase-carry path writes
+ * its once-per-head audit row only after this resolves, so a failed post must surface as a rejection
+ * — swallowing it would record the row (the dedupe key) and the comment would never be retried. */
+export async function postAssessmentCarriedStrict(repo: string, prNumber: number, marker: string, token: string): Promise<void> {
+  const r = await enqueueViaComment(repo, prNumber, token, `${marker}\n\n${NANO_AGENT_COMMENT_MARKER}`);
+  if (!r || !r.ok) throw new Error(`carry comment post failed: ${r ? String(r.error) : "no result"}`);
+}
