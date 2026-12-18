@@ -1,3 +1,13 @@
+## [0.275.0](https://github.com/nanobpm/nano-workforce/compare/v0.274.2...v0.275.0) (2026-12-18)
+
+### Features
+
+* **convergence:** open implement PRs as drafts and mark ready after the first-push adversarial pass ([#1417](https://github.com/nanobpm/nano-workforce/issues/1417)) ([c6a25a4](https://github.com/nanobpm/nano-workforce/commit/c6a25a4591535da1ca7c53cff810e9b86ee07e45)), closes [#846](https://github.com/nanobpm/nano-workforce/issues/846)
+
+### Code Refactoring
+
+* **agentic:** import transcript vocab from @nanobpm/agentic/transcript and retire the local fork ([#1456](https://github.com/nanobpm/nano-workforce/issues/1456)) ([8348b62](https://github.com/nanobpm/nano-workforce/commit/8348b6260b950222490caa607d4b8d740fe5ab1e)), closes [#620](https://github.com/nanobpm/nano-workforce/issues/620)
+
 ## [0.274.2](https://github.com/nanobpm/nano-workforce/compare/v0.274.1...v0.274.2) (2026-12-18)
 
 ### Bug Fixes
