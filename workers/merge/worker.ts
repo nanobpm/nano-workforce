@@ -35,6 +35,7 @@ import {
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
+  fetchIsDraft,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -128,9 +129,10 @@ const defaultReadThreads: MergeThreadsReader = (repo, prNumber) =>
   fetchReviewThreads(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
 
 /** PR conversation-comment reader (issue #1037: a `nano-assessment: accept <sha>` marker). */
-export type MergeCommentsReader = (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
-const defaultReadComments: MergeCommentsReader = (repo, prNumber) =>
-  listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+/** `signal` (issue #1430) cancels the read when a bounded caller inside the dependency lock abandons it. */
+export type MergeCommentsReader = (repo: string, prNumber: number, signal?: AbortSignal) => Promise<IssueComment[] | null>;
+const defaultReadComments: MergeCommentsReader = (repo, prNumber, signal) =>
+  listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? "", undefined, signal);
 
 const BLOCK_UNVERIFIABLE_REVIEW =
   "the PR's Copilot review state or current HEAD could not be read, so a head-current reviewer verdict cannot be verified (the backstop fails CLOSED on an unverifiable read)";
@@ -156,9 +158,9 @@ export function makeHandler(deps: {
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
   /** Human draft-hold reader (issue #1140); tests stub it. */
-  readDraftHold?: (repo: string, number: number) => Promise<boolean | null>;
+  readDraftHold?: (repo: string, number: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Live draft flag for the late hold re-check before each landing side effect (issue #1140); tests stub it. */
-  readIsDraft?: (repo: string, number: number) => Promise<boolean | null>;
+  readIsDraft?: (repo: string, number: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Budget for each operator-hold GitHub read (default {@link HOLD_READ_BUDGET_MS}); a timeout holds. */
   holdReadBudgetMs?: number;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
@@ -184,10 +186,12 @@ export function makeHandler(deps: {
   };
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
-  const readDraftHold = deps.readDraftHold ?? ((r: string, n: number) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""));
+  const readDraftHold = deps.readDraftHold ?? ((r: string, n: number, signal?: AbortSignal) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const readIsDraft =
     deps.readIsDraft ??
-    (async (r: string, n: number) => (await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""))?.isDraft ?? null);
+    // Cancellable (issue #1430): the bounded caller's signal reaches the transport, so an abandoned
+    // read never keeps running after the dependency lock is released.
+    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraft(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
@@ -273,7 +277,7 @@ export function makeHandler(deps: {
     return row != null && Reflect.get(row, "merge_requested") === 0;
   };
   const intentWithdrawn = await readIntentWithdrawn();
-  const draftHeld = pre?.isDraft === true && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false;
+  const draftHeld = pre?.isDraft === true && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false;
   // LATE re-check before EVERY landing side effect (enqueue post, each enqueue retry, the direct merge):
   // the operator can withdraw intent or re-draft the PR after the snapshot above, and an enqueue retry
   // can wait minutes. Returns the hold reason, or null when still clear. Any unreadable input is a hold
@@ -284,9 +288,9 @@ export function makeHandler(deps: {
   // Each remote read is BOUNDED (PR #1314 review): the worker holds the dependency lock, so a stalled
   // GitHub read must not wedge it (and the withdrawal pass waiting on that lock). Timeout = unknown = hold.
   const remoteHold = async (): Promise<string | null> => {
-    const draft = await boundedRead(() => readIsDraft(repo, prNumber), holdBudgetMs);
+    const draft = await boundedRead((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs);
     if (draft === null) return "draft state could not be re-read before landing";
-    if (draft && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
+    if (draft && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
     return null;
   };
   const intentHold = async (): Promise<string | null> => {
@@ -632,8 +636,10 @@ export function makeHandler(deps: {
         // Read the comments before EVERY prospective enqueue (review #1220): a maintainer may already
         // have queued the PR with no local audit row, and Mergify's status comment then says so.
         const priorComments = await boundedRead(
-          () => readComments(repo, prNumber),
-          priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs,
+          (signal) => readComments(repo, prNumber, signal),
+          // Never longer than the lock I/O budget (issue #1430): this read runs INSIDE the dependency
+          // lock, so its bound must not exceed the deadline every other in-lock read honours.
+          Math.min(lockIoMs, priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs),
         );
         const priorAnchorId = parseCommentId(
           typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
@@ -690,7 +696,7 @@ export function makeHandler(deps: {
           detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
         } else if (priorAckPending) {
           const v = await awaitMergifyEnqueue({
-            readComments: () => readComments(repo, prNumber),
+            readComments: (signal) => readComments(repo, prNumber, signal),
             postedAt: String(priorEnqueue?.at ?? ""),
             command: comment,
             commandId: priorAnchorId,
@@ -776,8 +782,10 @@ export function makeHandler(deps: {
               findPosted: async () =>
                 findPostedCommand(
                   await boundedRead(
-                    () => readComments(repo, prNumber),
-                    Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+                    (signal) => readComments(repo, prNumber, signal),
+                    // Capped by the lock I/O budget too (PR #1515 review): a stalled scan must not hold
+                    // the dependency lock for the whole confirmation window.
+                    Math.min(lockIoMs, confirmBoundMs, postPhaseDeadline - clock()),
                   ),
                   comment,
                   postedAt,
@@ -856,7 +864,7 @@ export function makeHandler(deps: {
               // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
               // with the specific reason now rather than after the 1 h landing timeout.
               const v = await awaitMergifyEnqueue({
-                readComments: () => readComments(repo, prNumber),
+                readComments: (signal) => readComments(repo, prNumber, signal),
                 // Anchor on when THIS command landed, not the reservation: a status comment edited
                 // during the backoff must not confirm/reject a command Mergify has not answered yet.
                 postedAt: posted.at,

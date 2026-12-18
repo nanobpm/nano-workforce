@@ -1779,3 +1779,56 @@ test("phaseCappedTimeoutMs caps the transport timeout to the remaining phase bud
   assertEquals(phaseCappedTimeoutMs(5000, -50), 1);
   assertEquals(phaseCappedTimeoutMs(5000, Number.NaN), 1);
 });
+
+// Issue #1430: the remaining in-lock reads (Mergify comment lookup, live draft re-check) are bounded by
+// the lock I/O budget AND cancelled on expiry, so the lock is released within budget plus a margin.
+test("pr.merge #1430: a hung Mergify comment lookup is cancelled and the lock released within the lock budget", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const signals: AbortSignal[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: (_r, _n, signal) => {
+        if (signal) signals.push(signal);
+        return new Promise(() => {});
+      },
+      lockIoBudgetMs: 50,
+      // A confirm bound far above the lock budget: the lookup must still honour the lock budget.
+      enqueueConfirm: { timeoutMs: 10_000, pollMs: 5 },
+    });
+    const { app } = fakeApp();
+    const started = Date.now();
+    const out = (await h({ variables: { prKey: "acme/widgets#61", repo: "acme/widgets", prNumber: 61 } } as any, app)) as Record<string, unknown>;
+    assertEquals(Date.now() - started < 50 + 2_000, true);
+    assertEquals(out.mergeStatus === "queued", false);
+    assertEquals(signals.length > 0 && signals.every((s) => s.aborted), true);
+    // An unreadable lookup never posts a queue command (fail closed).
+    assertEquals(calls.some((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST"), false);
+    assertEquals(await withDependencyLock("acme/widgets#61", async () => "free"), "free");
+  });
+});
+
+test("pr.merge #1430: a hung live draft re-check before landing is cancelled and holds the merge", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    async (calls) => {
+      let seen: AbortSignal | undefined;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        readIsDraft: (_r, _n, signal) => {
+          seen = signal;
+          return new Promise(() => {});
+        },
+        holdReadBudgetMs: 50,
+        lockIoBudgetMs: 50,
+      });
+      const { app } = fakeApp();
+      const out = (await h({ variables: { prKey: "acme/widgets#62", repo: "acme/widgets", prNumber: 62 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(seen?.aborted, true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(await withDependencyLock("acme/widgets#62", async () => "free"), "free");
+    },
+  );
+});
