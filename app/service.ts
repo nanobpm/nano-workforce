@@ -8600,6 +8600,9 @@ async function reconcileEscalationInboxPass(
             // Link the auto-apply back to the replayed adjudication (issue #806) so a human revert of the
             // resulting completion invalidates this exact decision instead of it being silently re-applied.
             adjudicationId: adjudication.id,
+            // Fence the side effects themselves (issue #1479 review): a completion lookup that stalls
+            // past the enrichment deadline must not write the ledger or complete the task late.
+            live,
           });
           if (resumed.ok && live()) {
             resumedByKey.add(rowKey);

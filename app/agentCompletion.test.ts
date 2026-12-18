@@ -1327,3 +1327,23 @@ test("issue #1194: a bare-key HUMAN completion finds an escalation beyond the en
   assertEquals(r.ok, true, r.reason);
   assertEquals(completed, ["ut-esc"]);
 });
+
+// Issue #1479 review: the poller's enrichment deadline can expire while the auto-apply's completion
+// lookup is stalled. The liveness fence must stop the ledger write and the engine completion, whether
+// it expires before the insert or between the insert and the engine call (the row is rolled back).
+for (const [label, flipAfter] of [["before the ledger insert", 0], ["between the ledger insert and the engine completion", 1]] as const) {
+  test(`issue #1479: an expired liveness fence ${label} makes no completion and leaves no ledger row`, async () => {
+    const stores = {
+      task_completions: { rows: [] as any[], key: "id" },
+      user_tasks: { rows: [{ user_task_key: "ut-f", element_id: "wait-answer", question: "Should getUser() throw?" }] as any[], key: "user_task_key" },
+    };
+    const data = memData(stores);
+    const { engine, completed } = fakeEngine([{ userTaskKey: "ut-f", elementId: "wait-answer" }]);
+    let checks = 0;
+    const live = () => checks++ < flipAfter;
+    const replay = await completeEscalationAutoApplied(data, engine, { userTaskKey: "ut-f", variables: { answer: "throw" }, actor: { kind: "human", id: "h" }, live });
+    assertEquals(replay.ok, false);
+    assertEquals(completed.length, 0);
+    assertEquals(stores.task_completions.rows.length, 0);
+  });
+}
