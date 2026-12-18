@@ -506,14 +506,16 @@ test("record-wave keeps the keyless provenance of an ABANDONED keyless opened (a
 
 // #1293 closer-look: the fan-out sibling scan must map touched files through the repo's overlap
 // policy — an edit-anywhere file creates no exclusion, and two files in one area create one.
-async function scanWithPolicy(filesByPr: Record<string, string[]>): Promise<number> {
+async function scanWithPolicy(
+  filesByPr: Record<string, string[]>,
+  descriptor: Record<string, unknown> = { areas: { core: ["src/core/**"] }, editAnywhere: ["CHANGES.txt"] },
+): Promise<number> {
   _clearMergeProtocolCache();
   const oldToken = process.env["GITHUB_TOKEN"];
   const oldTransport = process.env["NANO_PR_GITHUB_TRANSPORT"];
   const oldFetch = globalThis.fetch;
   process.env["GITHUB_TOKEN"] = "test-token";
   process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
-  const descriptor = { areas: { core: ["src/core/**"] }, editAnywhere: ["CHANGES.txt"] };
   globalThis.fetch = ((input: string | URL | Request) => {
     const url = String(input);
     if (url.includes("/contents/AGENTS.md")) {
@@ -561,4 +563,12 @@ test("record-wave records no merge exclusion for siblings sharing only an editAn
 test("record-wave records one merge exclusion for siblings touching different files in one area (#1293)", async () => {
   const n = await scanWithPolicy({ "101": ["src/core/a.ts"], "102": ["src/core/b.ts"] });
   assertEquals(n, 1);
+});
+
+test("record-wave records no merge exclusion for siblings touching only overlap-ignored files in one area (#1293)", async () => {
+  const n = await scanWithPolicy(
+    { "101": ["src/generated/a.ts"], "102": ["src/generated/b.ts"] },
+    { areas: { core: ["src/**"] }, overlap: { ignore: ["src/generated/**"] } },
+  );
+  assertEquals(n, 0);
 });
