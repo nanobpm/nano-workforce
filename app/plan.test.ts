@@ -272,20 +272,54 @@ test("a healthy launch binding after a sibling's failed dispatch restores planni
   assertEquals(stores.plans.rows[0].process_key, "B-PI");
 });
 
-function memData(stores: Record<string, { rows: any[]; key: string }>, beforeExec?: () => void) {
+test("restoring planning is a CAS: a retry resetting the row in between is not clobbered", async () => {
+  const PLAN_KEY = "owner/repo#14";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const engine = {
+    createInstance: () => {
+      stores.plans.rows[0].status = "failed";
+      return Promise.resolve({ processInstanceKey: "B-PI" });
+    },
+    publishMessage: () => Promise.resolve(),
+  } as any;
+  // Between B binding its key (and observing `failed`) and the restore, a newer retry C resets the
+  // row to keyless `planning` and its dispatch fails, folding it to keyless `failed`.
+  const data = memData(stores, (sql) => {
+    if (/SET "status" = \?, "updated_at" = \? WHERE "plan_key" = \? AND "process_key" = \?/.test(sql)) {
+      stores.plans.rows[0].process_key = null;
+      stores.plans.rows[0].status = "failed";
+    }
+  });
+  const issue = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/issues/14", planKey: PLAN_KEY };
+  await startPlan(data, engine, issue, "epic/x");
+  assertEquals(stores.plans.rows[0].status, "failed");
+  assertEquals(stores.plans.rows[0].process_key, null);
+});
+
+function memData(stores: Record<string, { rows: any[]; key: string }>, beforeExec?: (sql: string) => void) {
   return {
-    // Models only the dispatch-failure recovery CAS: UPDATE plans SET status, updated_at
-    // WHERE plan_key = ? AND process_key IS NULL AND status = ?.
+    // Models only the two plan-status CASes: UPDATE plans SET status, updated_at WHERE plan_key = ?
+    // AND process_key IS NULL AND status = ? (dispatch-failure fold), or AND process_key = ? AND
+    // status = ? (bound-launch restore).
     open: () => ({
       exec: (sql: string, params: unknown[]) => {
-        beforeExec?.();
-        if (!/UPDATE "plans" SET "status" = \?, "updated_at" = \? WHERE "plan_key" = \? AND "process_key" IS NULL AND "status" = \?/.test(sql)) {
+        beforeExec?.(sql);
+        const head = /^UPDATE "plans" SET "status" = \?, "updated_at" = \? WHERE "plan_key" = \? AND /;
+        const keyless = / AND "process_key" IS NULL AND "status" = \?$/.test(sql);
+        const bound = / AND "process_key" = \? AND "status" = \?$/.test(sql);
+        if (!head.test(sql) || (!keyless && !bound)) {
           throw new Error(`memData: unexpected SQL ${sql}`);
         }
-        const [status, updatedAt, planKey, base] = params;
+        const [status, updatedAt, planKey, ...rest] = params;
+        const [procKey, base] = keyless ? [null, rest[0]] : rest;
         let changed = 0;
         for (const r of stores.plans.rows) {
-          if (r.plan_key === planKey && r.process_key == null && r.status === base) {
+          if (r.plan_key === planKey && (r.process_key ?? null) === procKey && r.status === base) {
             r.status = status;
             r.updated_at = updatedAt;
             changed++;
