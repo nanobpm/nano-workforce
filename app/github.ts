@@ -4595,3 +4595,11 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
   const picked = keep.size > 0 ? lines.filter((_, i) => keep.has(i)) : lines;
   return picked.slice(-max).join("\n");
 }
+
+/** The GraphQL transport for the batched `blockedOn` dependency-state read (issue #1509): the ONE
+ * snapshot transport (gh or token, quota-recorded), returning the payload — a partial payload's
+ * missing nodes simply read as "unknown" to the batcher. */
+export function dependencyGraphqlPost(token: string): (query: string) => Promise<unknown> {
+  const post = snapshotGraphqlPost(token);
+  return async (query) => (await post(query, { site: "readiness.blocked-on" })).payload;
+}

@@ -205,6 +205,11 @@ export interface ProbeExec {
    * `NANO_WORKFORCE_BASE_URL` — a public base behind a gateway/auth proxy answered that self-call 401
    * on every poll. Absent (a bare executor / tests) → the HTTP read is used. */
   readLineage?(root: string): Promise<unknown>;
+  /** OPTIONAL in-process, BATCHED read of a desugared `blockedOn` dependency's state (issue #1509):
+   * `closed` (a closed issue or a merged PR), `pending`, or `null` when it cannot say — the probe then
+   * falls back to its `gh` command. The worker wires it to one shared batcher, so N blocked runs on M
+   * distinct issues cost at most one GraphQL request per poll window and spawn no `gh` per issue. */
+  readDependencyState?(repo: string, number: number): Promise<"closed" | "pending" | null>;
 }
 
 /** A probe that CANNOT observe its target (issue #1141): a permanent read failure — bad/missing
@@ -1332,8 +1337,13 @@ export async function probeOnce(
       return matchHttp(probe.match, await exec.httpGet(probe.target, headers));
     }
     case "command": {
-      const out = await exec.run(probe.target, env);
       const dep = dependencyRefOfIssueStateCommand(probe.target);
+      if (dep !== null && exec.readDependencyState !== undefined) {
+        // #1509: the batched in-process read prints exactly what the command's jq would.
+        const state = await exec.readDependencyState(dep.repo, dep.number).catch(() => null);
+        if (state !== null) return matchCommand(probe.match, { code: 0, stdout: state, stderr: "" });
+      }
+      const out = await exec.run(probe.target, env);
       if (dep === null || out.code === 0) return matchCommand(probe.match, out);
       return dependencyStateViaToken(dep, exec, env, out.code === GH_ABSENT_EXIT);
     }

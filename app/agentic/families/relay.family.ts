@@ -676,13 +676,21 @@ export class RelayTranscriptService {
   #enrichElementInstance(stream: string, jobKey: string, state: StreamState): void {
     const resolve = this.#resolveElementInstance;
     if (resolve === undefined) return;
-    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
+    // #1509: scope the lookup with everything the live correlation already knows — its process
+    // instance (else the resolver derives it) and, when a placement is already attached, its element
+    // instance, which short-circuits the engine search entirely.
+    const known = this.#correlation()?.resolve?.(jobKey);
+    const scope = {
+      processInstanceKey: known?.processInstanceKey,
+      ...(known?.elementInstanceKey ? { elementInstanceKey: known.elementInstanceKey } : {}),
+      ...(known?.elementId ? { elementId: known.elementId } : {}),
+    };
     // Self-contained advisory: a synchronous throw (a misbehaving resolver) is swallowed here rather
     // than surfacing in `#link`'s catch as a misleading "link failed", and the async rejection path is
     // handled by `.catch`. Either way this never throws into the synchronous frame handler.
     let pending: Promise<JobPlacement | undefined>;
     try {
-      pending = resolve(jobKey, processInstanceKey);
+      pending = resolve(jobKey, scope);
     } catch (err) {
       this.#log.warn("agentic relay element-instance resolution failed — session left un-keyed", {
         stream,
@@ -923,13 +931,15 @@ export class RelayTranscriptService {
     if (before === undefined || before.completed) return;
     const jobKey = parseStreamId(stream)?.stream;
     if (jobKey === undefined) return;
+    // A LIVENESS check: scope by process instance only — never the short-circuit placement, which
+    // would report a long-gone job as still parked (#1509).
     const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
     // Snapshot BEFORE the await: a completion racing the engine read unlinks the stream (`linked`
     // false) after persisting an unkeyed durable row, which must still be backfilled below (#948).
     const wasLinked = before.linked;
     let activeKey: JobPlacement | undefined;
     try {
-      activeKey = await resolve(jobKey, processInstanceKey);
+      activeKey = await resolve(jobKey, { processInstanceKey });
     } catch (err) {
       // A transient engine read failure must NOT be read as "job gone" — keep the stream live; a
       // later pass (or the terminal lifecycle event) releases it. Advisory, never a false release.

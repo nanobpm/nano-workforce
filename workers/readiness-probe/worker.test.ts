@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, withLineage } from "./worker.ts";
+import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -501,4 +502,29 @@ test("PR #1302 review: a malformed bound target fails the bind with a clear erro
   assertWellFormedTarget(null);
   assertWellFormedTarget(undefined);
   assertWellFormedTarget("https://github.com/o/r/pull/1");
+});
+
+test("#1509 withDependencyStates wires the shared batcher, and withLineage keeps it", async () => {
+  const runs: string[] = [];
+  const base: ProbeExec = {
+    httpGet: () => Promise.reject(new Error("no http")),
+    run: (command) => {
+      runs.push(command);
+      return Promise.resolve({ code: 0, stdout: "closed", stderr: "" });
+    },
+  };
+  let posts = 0;
+  const batcher = new DependencyStateBatcher(
+    () => {
+      posts++;
+      return Promise.resolve({ data: { r0: { n5: { __typename: "Issue", state: "CLOSED" } } } });
+    },
+    { windowMs: 1 },
+  );
+  const exec = withLineage(withDependencyStates(base, batcher), {} as never);
+  assertEquals(await exec.readDependencyState?.("o/a", 5), "closed");
+  assertEquals(posts, 1);
+  assertEquals(runs, []);
+  const own: ProbeExec = { ...base, readDependencyState: () => Promise.resolve("pending") };
+  assertEquals(withDependencyStates(own, batcher), own, "an executor with its own read keeps it");
 });
