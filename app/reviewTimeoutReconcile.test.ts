@@ -314,3 +314,20 @@ test("#1470 reconcile: a failed or unavailable re-request still escalates", asyn
     assertEquals(v.reviewPending, false);
   }
 });
+
+test("#1470 reconcile: a row consumed, finished, or superseded during the reads is never re-requested", async () => {
+  const mutations: Array<(row: Record<string, unknown>) => void> = [
+    (r) => { r.status = "converging"; },
+    (r) => { r.status = "merged"; },
+    (r) => { r.process_key = "999"; },
+  ];
+  for (const mutate of mutations) {
+    const { data, rows } = memData({ ...waiting(), process_key: "111" });
+    let asked = 0;
+    await reconcileReviewTimeout(data, "o/r#1", reads({
+      reviewPending: async () => { mutate(rows[0]); return false; },
+      requestReview: async () => { asked++; return "requested"; },
+    }), { processInstanceKey: 111 });
+    assertEquals(asked, 0);
+  }
+});

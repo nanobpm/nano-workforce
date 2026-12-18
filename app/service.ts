@@ -3042,13 +3042,13 @@ export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
     readHead: (repo, number) => readCurrentHead(repo, number, token),
     reviewPending: async (repo, number) => {
       const [pending, inFlight] = await Promise.all([
-        hasPendingCopilotReviewer(repo, number, token).catch(() => null),
-        isCopilotReviewInFlight(repo, number, token).catch(() => null),
+        hasPendingCopilotReviewer(repo, number, token, { timeoutMs: REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS }).catch(() => null),
+        isCopilotReviewInFlight(repo, number, token, { timeoutMs: REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS }).catch(() => null),
       ]);
       if (pending === true || inFlight === true) return true;
       return pending === false && inFlight === false ? false : null;
     },
-    requestReview: (repo, number) => requestCopilotReview(repo, number, token),
+    requestReview: (repo, number) => requestCopilotReview(repo, number, token, { timeoutMs: REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS }),
   };
 }
 
@@ -3158,6 +3158,10 @@ export async function reconcileReviewTimeout(
     // again instead of escalating; the bounded extension budget keeps this from looping forever.
     let rerequested: "requested" | "unavailable" | null = null;
     if (pending === false && reads.requestReview) {
+      // Re-check ownership/status IMMEDIATELY before the side effect (issue #1470 review): a review the
+      // poller consumed, or a wait superseded, during the reads above must not trigger another request.
+      const beforeRequest = await recheck();
+      if (beforeRequest !== "held") return beforeRequest;
       rerequested = await bounded(reads.requestReview(repo, number)).catch(() => null);
     }
     const held = await recheck();
@@ -3436,9 +3440,9 @@ export const REVIEW_NUDGE_CALL_TIMEOUT_MS = 60_000;
 
 function defaultReviewNudgeOps(token: string): ReviewNudgeOps {
   return {
-    hasPending: (repo, n) => hasPendingCopilotReviewer(repo, n, token),
-    inFlight: (repo, n) => isCopilotReviewInFlight(repo, n, token),
-    request: (repo, n) => requestCopilotReview(repo, n, token),
+    hasPending: (repo, n) => hasPendingCopilotReviewer(repo, n, token, { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS }),
+    inFlight: (repo, n) => isCopilotReviewInFlight(repo, n, token, { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS }),
+    request: (repo, n) => requestCopilotReview(repo, n, token, { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS }),
   };
 }
 

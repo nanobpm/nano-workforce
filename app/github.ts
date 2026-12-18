@@ -1004,16 +1004,18 @@ export async function hasPendingCopilotReviewer(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
   const path = `repos/${repo}/pulls/${number}/requested_reviewers`;
+  const timeoutMs = opts.timeoutMs ?? 0;
   let users: { login?: string }[];
   if (await useGh()) {
-    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.has-pending-copilot-reviewer" });
+    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.has-pending-copilot-reviewer", timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     users = (JSON.parse(out) as { users?: { login?: string }[] }).users ?? [];
   } else {
     if (!token) return null;
-    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.has-pending-copilot-reviewer",
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.has-pending-copilot-reviewer", ...fetchSignal(timeoutMs),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -1032,14 +1034,18 @@ export async function requestCopilotReview(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<"requested" | "unavailable" | null> {
   const path = `repos/${repo}/pulls/${number}/requested_reviewers`;
+  // `opts.timeoutMs` (issue #1470 review) propagates a caller's deadline into the transport, so an
+  // abandoned request kills the `gh` child / aborts the fetch instead of surviving as a late duplicate.
+  const timeoutMs = opts.timeoutMs ?? 0;
   if (await useGh()) {
     try {
       // `gh pr edit --add-reviewer @copilot` (issue #951): the REST POST with the bot login can add a
       // `review_requested` event yet never start Copilot (`copilot_work_started` never appears); the
       // gh-native @copilot reviewer path is the one that reliably triggers the review.
-      await runGh(["pr", "edit", String(number), "--repo", repo, "--add-reviewer", "@copilot"], { site: "github.request-copilot-review" });
+      await runGh(["pr", "edit", String(number), "--repo", repo, "--add-reviewer", "@copilot"], { site: "github.request-copilot-review", timeoutMs });
       return "requested";
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1052,7 +1058,7 @@ export async function requestCopilotReview(
     }
   }
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.request-copilot-review",
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.request-copilot-review", ...fetchSignal(timeoutMs),
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -1098,8 +1104,9 @@ export async function isCopilotReviewInFlight(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
-  const read = await readPrTimeline(repo, number, token);
+  const read = await readPrTimeline(repo, number, token, opts);
   if (read === null || !read.complete) return null;
   return copilotReviewInFlight(read.events);
 }
