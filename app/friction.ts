@@ -245,11 +245,10 @@ const HOME_PREFIX = /(^|[^\w.~/-]|file:\/\/)(?:\/(?:users|home)\/(?:\[user\]|[^/
 const WORKTREE_ROOT = /<home>(?:\/[^/\s"']+)*?\/(?:[^/\s"']*worktrees?\/[^/\s"']+|agent-runs\/(?:[^/\s"']+\/)*?workspace)(?=\/|[\s"']|$)/g;
 
 /** Normalise a message into a grouping fingerprint: redacted, lower-cased, volatile tokens (numbers,
- *  hex ids, quoted strings, temp paths) collapsed so the same friction across runs groups together. */
+ *  hex ids, quoted strings, absolute paths) collapsed so the same friction across runs groups together. */
 export function normaliseMessage(text: string): string {
   let out = redact(text)
     .toLowerCase()
-    .replace(/\/(?:tmp|var\/folders|private\/var)\/\S*/g, "<tmp>")
     // Home-directory worktrees (issue #1420): the same error from two checkouts must group, so the
     // home prefix (`/Users/[user]`, `/home/[user]`, `/root`, `~`) folds to `<home>` and a worktree
     // root under it (`…-worktrees/<name>`, `worktrees/<name>`, an agent-run `…/workspace`) folds
