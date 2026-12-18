@@ -1,3 +1,18 @@
+## [0.278.0](https://github.com/nanobpm/nano-workforce/compare/v0.277.0...v0.278.0) (2026-12-18)
+
+### Features
+
+* **friction:** durable replay of failed friction filings ([#1414](https://github.com/nanobpm/nano-workforce/issues/1414)) ([6321708](https://github.com/nanobpm/nano-workforce/commit/63217084a31f38ba460ddb207ffcd7d5c6ef7ee0)), closes [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078) [#1078](https://github.com/nanobpm/nano-workforce/issues/1078)
+* **spec:** x-idempotency-key on start doors for d8ctl ([#1445](https://github.com/nanobpm/nano-workforce/issues/1445)) ([975a656](https://github.com/nanobpm/nano-workforce/commit/975a656c1fdd7997055e9be3629766be7c07b7c6)), closes [#1062](https://github.com/nanobpm/nano-workforce/issues/1062)
+
+### Performance Improvements
+
+* **agentic:** read transcript list byteLength/chunkCount from stream metadata ([#1477](https://github.com/nanobpm/nano-workforce/issues/1477)) ([a033ad9](https://github.com/nanobpm/nano-workforce/commit/a033ad99f4fa6231c45f02829f3784efae40e527)), closes [#233](https://github.com/nanobpm/nano-workforce/issues/233)
+
+### Build System
+
+* **deps:** bump @nanobpm/agentic to ^0.16.1 and redact nwf secrets in transcripts ([#1463](https://github.com/nanobpm/nano-workforce/issues/1463)) ([eb45f08](https://github.com/nanobpm/nano-workforce/commit/eb45f08d2d892b9b4ead1313b71b68bf83408753)), closes [#1208](https://github.com/nanobpm/nano-workforce/issues/1208)
+
 ## [0.277.0](https://github.com/nanobpm/nano-workforce/compare/v0.276.0...v0.277.0) (2026-12-18)
 
 ### Features
