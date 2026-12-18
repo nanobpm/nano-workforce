@@ -70,3 +70,55 @@ test("openapi.yaml graph compile summary is served in full (issue #970)", () => 
 		`compileDeliveryGraph summary truncated: ${op?.summary}`,
 	);
 });
+
+// Issue #1062 (d8ctl#42): every start door names its idempotency key + the read operation that
+// reports its state, so d8ctl can tell "applied / not applied" after an ambiguous network failure.
+// Shape agreed in d8ctl#42: `x-idempotency-key: { field, lookup, lookupParam }`.
+type IdemOp = {
+	operationId?: string;
+	"x-idempotency-key"?: { field?: unknown; lookup?: unknown; lookupParam?: unknown };
+	parameters?: Array<{ name?: string; in?: string }>;
+};
+type IdemSpec = { paths?: Record<string, Record<string, IdemOp>> };
+const START_DOOR_EXEMPT: Record<string, string> = {
+	// Content-addressed staging (re-submit re-stages the same digest, never dispatches): a blind
+	// retry is already safe, and the digest is server-derived so no request field carries it.
+	sequenceIssues: "stage-only, content-addressed by a server-derived digest",
+	// Set-idempotent admission (re-submitting the identical set is a no-op) with no single key.
+	startEpicSet: "set-idempotent admission with no single request key",
+};
+const START_DOORS = (path: string, id: string) =>
+	path.startsWith("/actions/start/") || id === "dispatchDeliveryGraph" || id === "compileAndDispatchDeliveryGraph";
+
+test("every start door declares x-idempotency-key resolving to a real lookup operation (issue #1062)", () => {
+	const spec: IdemSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
+	const all = Object.entries(spec.paths ?? {}).flatMap(([path, item]) =>
+		Object.values(item).map((op) => ({ path, op })),
+	);
+	const byId = new Map(all.map(({ op }) => [op.operationId, op]));
+	const doors = all.filter(({ path, op }) => op.operationId && START_DOORS(path, op.operationId));
+	assert(doors.length >= 6, `expected the start doors, found ${doors.length}`);
+	const problems: string[] = [];
+	for (const { op } of doors) {
+		const id = op.operationId ?? "";
+		const ext = op["x-idempotency-key"];
+		if (id in START_DOOR_EXEMPT) {
+			if (ext !== undefined) problems.push(`${id}: exempt but declares x-idempotency-key`);
+			continue;
+		}
+		if (ext === undefined) {
+			problems.push(`${id}: missing x-idempotency-key`);
+			continue;
+		}
+		if (typeof ext.field !== "string" || ext.field === "") problems.push(`${id}: field must be a string`);
+		const lookup = typeof ext.lookup === "string" ? byId.get(ext.lookup) : undefined;
+		if (lookup === undefined) {
+			problems.push(`${id}: lookup ${String(ext.lookup)} is not an operationId`);
+			continue;
+		}
+		if (!(lookup.parameters ?? []).some((p) => p.name === ext.lookupParam)) {
+			problems.push(`${id}: lookupParam ${String(ext.lookupParam)} is not a parameter of ${String(ext.lookup)}`);
+		}
+	}
+	assert(problems.length === 0, problems.join("; "));
+});
