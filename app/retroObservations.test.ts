@@ -1,0 +1,68 @@
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { mapRole, MAX_OBSERVATIONS, parseProcessObservations, recordRetroObservations } from "./retroObservations.ts";
+
+test("parse: absent / malformed input degrades to []", () => {
+  for (const raw of [undefined, null, 3, "not json", "{}", { observation: "x" }]) {
+    assertEquals(parseProcessObservations(raw), []);
+  }
+});
+
+test("parse: drops items without observation text; keeps valid ones", () => {
+  const got = parseProcessObservations([null, "x", { role: "defect" }, { observation: "  ok  " }]);
+  assertEquals(got.length, 1);
+  assertEquals(got[0], {
+    observation: "ok", role: "note", classHint: null, scope: {}, evidence: [],
+    candidateAction: null, confidence: null, origin: "agent-retro",
+  });
+});
+
+test("parse: accepts a JSON string and forces origin agent-retro", () => {
+  const got = parseProcessObservations(JSON.stringify([{ observation: "o", origin: "measured", confidence: "1.7" }]));
+  assertEquals(got[0].origin, "agent-retro");
+  assertEquals(got[0].confidence, 1);
+});
+
+test("parse: preserves scalar scope dims, drops non-scalar ones", () => {
+  const got = parseProcessObservations([{ observation: "o", scope: { wave: 0, actor: "planner", nested: { a: 1 }, flag: true } }]);
+  assertEquals(got[0].scope, { wave: 0, actor: "planner", flag: true });
+});
+
+test("parse: evidence accepts strings, objects and a lone string", () => {
+  assertEquals(parseProcessObservations([{ observation: "o", evidence: ["a", { row: 1 }, 2, ""] }])[0].evidence, ["a", '{"row":1}']);
+  assertEquals(parseProcessObservations([{ observation: "o", evidence: "one" }])[0].evidence, ["one"]);
+});
+
+test("parse: caps the feed", () => {
+  const many = Array.from({ length: MAX_OBSERVATIONS + 5 }, (_, i) => ({ observation: `o${i}` }));
+  assertEquals(parseProcessObservations(many).length, MAX_OBSERVATIONS);
+});
+
+test("mapRole: closed enum passes through; hints map; unknown → note", () => {
+  assertEquals(mapRole("Constraint"), "constraint");
+  assertEquals(mapRole("bogus", "contention"), "constraint");
+  assertEquals(mapRole(undefined, "defect"), "defect");
+  assertEquals(mapRole(undefined, "redundant-recompute"), "note");
+  assertEquals(mapRole("handoff"), "handoff");
+});
+
+function fakeData() {
+  const rows: any[] = [];
+  const t = {
+    async find(where: any) { return rows.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v)); },
+    async insert(row: any) { rows.push({ ...row }); },
+    async update(id: string, patch: any) { Object.assign(rows.find((r) => r.observation_key === id), patch); },
+    async delete(id: string) { rows.splice(rows.findIndex((r) => r.observation_key === id), 1); },
+  };
+  return { rows, data: { table: () => t } as any };
+}
+
+test("record: idempotent on retry and drops stale higher-index rows", async () => {
+  const { rows, data } = fakeData();
+  const obs = parseProcessObservations([{ observation: "a" }, { observation: "b" }]);
+  await recordRetroObservations(data, "o/r#1", obs);
+  await recordRetroObservations(data, "o/r#1", obs);
+  assertEquals(rows.length, 2);
+  await recordRetroObservations(data, "o/r#1", parseProcessObservations([{ observation: "a2" }]));
+  assertEquals(rows.map((r) => [r.observation_key, r.observation]), [["o/r#1#0", "a2"]]);
+});
