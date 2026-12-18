@@ -6596,6 +6596,7 @@ paths:
           required: false
           schema:
             type: string
+          example: "graphql"
           description: "The quota pool (default graphql; e.g. core)."
       responses:
         "200":
