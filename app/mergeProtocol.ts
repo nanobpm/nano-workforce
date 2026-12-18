@@ -17,7 +17,7 @@
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
 import { fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
-import { type OverlapPolicy, parseOverlapPolicy } from "./overlapPolicy.ts";
+import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -136,6 +136,16 @@ function autoAcceptField(v: unknown): { autoAcceptAfterRounds?: number } {
   return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 100 ? { autoAcceptAfterRounds: v } : {};
 }
 
+/** The `overlap` policy: the `overlap` block plus the top-level `areas` / `editAnywhere` keys (#1293).
+ * Absent when the descriptor declares none of them (behaviour unchanged). */
+function overlapField(raw: Record<string, unknown>): { overlap?: OverlapPolicy } {
+  const areas = parseAreas(raw);
+  const hasAreas = raw.areas !== undefined || raw.editAnywhere !== undefined;
+  if (raw.overlap === undefined && !hasAreas) return {};
+  const base = raw.overlap !== undefined ? parseOverlapPolicy(raw.overlap) : DEFAULT_OVERLAP_POLICY;
+  return { overlap: { ...base, ...areas } };
+}
+
 /** Narrow arbitrary parsed JSON onto a MergeProtocol, defaulting every missing/invalid field.
  * Never throws — an invalid descriptor degrades to the default rather than wedging the merge. */
 export function parseMergeProtocol(raw: unknown): MergeProtocol {
@@ -151,7 +161,7 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
-    ...(raw.overlap !== undefined ? { overlap: parseOverlapPolicy(raw.overlap) } : {}),
+    ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
   };
 }
@@ -223,6 +233,26 @@ const cache = new Map<string, { at: number; protocol: MergeProtocol }>();
 /** Clear the in-memory descriptor cache (tests). */
 export function _clearMergeProtocolCache(): void {
   cache.clear();
+  policyWarnings.clear();
+}
+
+// Descriptor problems per repo (#1293): invalid area/editAnywhere globs are ignored, and surfaced in
+// `nwf status` so an operator sees why a glob has no effect. Replaced on every successful read.
+const policyWarnings = new Map<string, readonly string[]>();
+
+function recordPolicyWarnings(repo: string, protocol: MergeProtocol): void {
+  const w = protocol.overlap?.warnings ?? [];
+  if (w.length === 0) {
+    policyWarnings.delete(repo);
+    return;
+  }
+  if (policyWarnings.get(repo)?.join("\n") !== w.join("\n")) for (const m of w) console.warn(`[merge-protocol] ${repo}: ${m}`);
+  policyWarnings.set(repo, w);
+}
+
+/** The merge-protocol descriptor warnings last read for `repo` (#1293); empty when none. */
+export function mergeProtocolWarnings(repo: string): readonly string[] {
+  return policyWarnings.get(repo) ?? [];
 }
 
 /** Load a repo's merge protocol (AGENTS.md block first, then `.github/merge-protocol.json`).
@@ -261,6 +291,7 @@ export async function loadMergeProtocolChecked(
   }
 
   cache.set(repo, { at: Date.now(), protocol });
+  recordPolicyWarnings(repo, protocol);
   return protocol;
 }
 
