@@ -18,9 +18,9 @@ import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { githubFetch, githubHttpErrorFrom, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { withRateLimitCost } from "./githubUsage.ts";
-import { serialTx } from "./serialTx.ts";
 import { watchedRepos } from "./intermittentTests.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+import { serialTx } from "./serialTx.ts";
 
 export type PrClassification = "tracked" | "orphaned" | "bot" | "external";
 
