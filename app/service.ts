@@ -108,7 +108,7 @@ import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } 
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
-import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
+import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
@@ -8476,18 +8476,9 @@ async function pollOncePass(
             runActive: FEATURE_ACTIVE_STATUSES,
             prActive: PR_ACTIVE_STATUSES,
           };
-          let unknown = false;
-          const live = async (key: string): Promise<boolean> => {
-            const v = await isLiveDeliveryOwner(key, readers);
-            if (v === null) unknown = true;
-            return v === true;
-          };
-          if (await live(`${repo}#${n}`)) return true;
-          const subs = await fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n);
-          if (subs === null) return null;
-          for (const key of subs) if (await live(key)) return true;
-          if (unknown) return null;
-          return false;
+          return parentLiveOwner(`${repo}#${n}`, readers, () =>
+            fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n),
+          );
         },
         setLabel: async (run, label) => {
           // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
