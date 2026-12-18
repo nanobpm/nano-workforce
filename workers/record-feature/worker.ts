@@ -1,9 +1,9 @@
 // pr.record-feature — the single-issue `implement` block has finished (issue #172).
 //
 // The `senior:feature` agent reported one of `opened` / `blocked` / `skipped` (resources/prompts/feature.md);
-// anything else — including a missing status, or an `escalated` status that fell through to abandon
+// anything else — e.g. an `escalated` status that fell through to abandon
 // (the human abandoned or the SLA fired) — is treated as `blocked`: we must not assume a PR was
-// opened. This worker:
+// opened. A MISSING status (outside an abandoned escalation) fails the job (issue #1369). This worker:
 //   • resolves the run's terminal status from the agent result,
 //   • records the PR key + outcome on the `feature_runs` row,
 //   • emits `featureStatus` + `prKey` so the `converge?` gateway can decide whether to hand the
@@ -31,12 +31,14 @@
 // deliver parks for a human.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim } from "../../app/deliveryPrecheck.ts";
-import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
+import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, featureRunsTracking, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
-import { compareCommits, createPullRequest, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead } from "../../app/github.ts";
+import { compareCommits, createPullRequest, type FirstPushDraftPromotion, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead, promoteFirstPushDraft } from "../../app/github.ts";
+import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
+import { MissingRequiredVariableError } from "../../app/requiredVariables.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -54,9 +56,66 @@ const str = (v: unknown): string | undefined =>
 type AgentStatus = "opened" | "blocked" | "skipped";
 const isAgentStatus = (s: string): s is AgentStatus => s === "opened" || s === "blocked" || s === "skipped";
 
-const handler: AppJobHandler<In, Out> = async (job, app) => {
+/** Promotes the implement agent's first-push draft (issue #846). Injectable so tests never touch GitHub. */
+export type RaiseOnlyDraftPromoter = (
+  repo: string,
+  prNumber: number,
+  stillOwns: () => Promise<boolean>,
+) => Promise<FirstPushDraftPromotion>;
+
+const defaultPromoteDraft: RaiseOnlyDraftPromoter = (repo, prNumber, stillOwns) =>
+  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns);
+
+/** Terminal edges at which a feature run no longer owns its PR (cancelled / replaced / failed). */
+const NON_OWNING_DERIVED = new Set(["abandoned", "failed"]);
+
+/** Issue #846 review: does THIS job's feature-run incarnation still own the run? Reads the derived
+ * tracking VIEW so an in-app cancel / out-of-band terminate (folded to `abandoned`) is seen, and
+ * matches the row's `process_key` to this job's instance so a replacement incarnation is never
+ * promoted for by a straggler. Fails closed on a missing row, key, or read error. */
+export async function featureRunStillOwns(
+  data: Parameters<typeof featureRunsTracking>[0],
+  featureKey: string,
+  processKey: string,
+  engine: Parameters<typeof processInstanceActive>[0],
+): Promise<boolean> {
+  if (processKey === "") return false;
+  const row = await featureRunsTracking(data)
+    .get(featureKey)
+    .catch(() => undefined);
+  if (!row || row.process_key === null || String(row.process_key) !== processKey) return false;
+  if (NON_OWNING_DERIVED.has(String(row.derived_status ?? row.status))) return false;
+  // `opened` is outside the binding's activeStatuses, so the tracking view never folds a terminated
+  // run to `abandoned` once it was recorded — ask the engine whether this incarnation still runs.
+  return processInstanceActive(engine, processKey);
+}
+
+/** Pure (issue #846 review): does this delivered run end WITHOUT the convergence loop, so nothing else
+ * will un-draft the agent's first-push draft? Mirrors `gw-converge`'s `f_converge` condition in
+ * feature.bpmn (`converge = true and featureStatus = "opened" and prKey != null`). */
+export function isRaiseOnlyDelivery(status: string, prKey: string | null, converge: boolean | null | undefined): boolean {
+  return status === "opened" && prKey !== null && converge !== true;
+}
+
+export function makeHandler(deps: { promoteDraft?: RaiseOnlyDraftPromoter } = {}): AppJobHandler<In, Out> {
+  return (job, app) => handle(job, app, deps.promoteDraft ?? defaultPromoteDraft);
+}
+
+const handle = async (
+  job: Parameters<AppJobHandler<In, Out>>[0],
+  app: Parameters<AppJobHandler<In, Out>>[1],
+  promoteDraft: RaiseOnlyDraftPromoter,
+): Promise<Out> => {
   const featureKey = job.variables.featureKey;
   let rawStatus = str(job.variables.status);
+  // Issue #1369: a MISSING status is not a business outcome. Engine var-spill once handed this
+  // worker no `status` and it recorded `blocked` with no reason (20+ false escalations). Fail the job
+  // instead, so it retries and then raises a named incident. The one legitimate status-less arrival
+  // is an abandoned cell escalation (operator Abandon / escalation-SLA auto-abandon after an agent
+  // SLA timeout, where no agent result exists) — that IS a recorded human decision → blocked.
+  if (rawStatus === undefined && str(job.variables.cellResolution) !== "abandon") {
+    throw new MissingRequiredVariableError("pr.record-feature", "status", job.variables.status);
+  }
   let deliveredPr = str(job.variables.pr);
   let reconciled = false;
   // Issue #967: a self-reported `blocked` is reconciled against the remote BEFORE it is persisted
@@ -130,7 +189,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       // PR gets its claim VERIFIED (PR merged + touches this issue); a verified claim closes the issue
       // with that evidence instead of escalating. Only an unverifiable claim still escalates.
       if (res.status === "blocked" && issueState === "open" && summary) {
-        const rest = githubRest(process.env.GITHUB_TOKEN ?? "");
+        const rest = githubRest("record-feature.rest", process.env.GITHUB_TOKEN ?? "");
         const verified = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
         if (verified) {
           try {
@@ -200,7 +259,18 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   );
   if (link !== "skipped") app.log.info("record-feature: issue PR link", { featureKey, prKey, link });
 
+  // Issue #846 review: the implement agent opens its PR as a first-push draft that the convergence
+  // loop's review-wait park un-drafts. A raise-only run (`converge` unset/false) never enters that
+  // loop, so promote the draft here — the run's last word on the PR. Best-effort: never fails the run.
+  if (parsed && isRaiseOnlyDelivery(status, prKey, job.variables.converge)) {
+    const processKey = job.processInstanceKey === undefined || job.processInstanceKey === null ? "" : String(job.processInstanceKey);
+    const promoted = await promoteDraft(parsed.repo, parsed.number, () => featureRunStillOwns(app.data, featureKey, processKey, app.engine)).catch((): FirstPushDraftPromotion => "failed");
+    if (promoted !== "not-applicable") app.log.info("record-feature: raise-only draft promotion", { featureKey, prKey, promoted });
+  }
+
   return { featureStatus, prKey };
 };
+
+const handler: AppJobHandler<In, Out> = makeHandler();
 
 export default handler;

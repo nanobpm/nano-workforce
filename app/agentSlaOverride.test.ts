@@ -87,3 +87,25 @@ test("resolveAgentSla ignores labels that name inherited Object properties (PR #
   }
   assert.deepEqual(resolveAgentSla({ labels: ["constructor", "size:large"] }), { timeout: "PT4H", source: "label:size:large" });
 });
+
+// Issue #1336: per-job-type default — explicit > label > per-type > global, and the cap.
+test("per-type: senior:feature gets its own default; other job types keep the global one", async () => {
+  const { agentSlaForJobType, DEFAULT_FEATURE_AGENT_SLA_TIMEOUT, featureAgentSlaTimeout } = await import("./agentSla.ts");
+  const types = { "senior:feature": "PT3H" };
+  assert.equal(DEFAULT_FEATURE_AGENT_SLA_TIMEOUT, "PT3H");
+  assert.deepEqual(resolveAgentSla({ jobType: "senior:feature", typeDefaults: types }), { timeout: "PT3H", source: "type:senior:feature" });
+  assert.deepEqual(resolveAgentSla({ jobType: "senior:review", typeDefaults: types }), { timeout: AGENT_SLA_TIMEOUT, source: "default" });
+  assert.deepEqual(resolveAgentSla({ labels: ["size:large"], jobType: "senior:feature", typeDefaults: types }), { timeout: "PT4H", source: "label:size:large" });
+  assert.deepEqual(resolveAgentSla({ explicit: "PT1H", jobType: "senior:feature", typeDefaults: types }), { timeout: "PT1H", source: "explicit" });
+  // Prototype keys never resolve as a job type.
+  assert.equal(resolveAgentSla({ jobType: "constructor", typeDefaults: types }).source, "default");
+  // Deriving the implement budget from a resolved run.
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT2H", source: "default" }, "senior:feature", types), { timeout: "PT3H", source: "type:senior:feature" });
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT5H", source: "explicit" }, "senior:feature", types), { timeout: "PT5H", source: "explicit" });
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT4H", source: "label:size:large" }, "senior:feature", types), { timeout: "PT4H", source: "label:size:large" });
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT2H", source: "default" }, "senior:merge", types), { timeout: "PT2H", source: "default" });
+  // Env validation: valid wins; malformed, zero and above-cap fall back to PT3H.
+  assert.equal(featureAgentSlaTimeout(" pt5h "), "PT5H");
+  for (const bad of [undefined, "", "garbage", "PT0S", "PT9H"]) assert.equal(featureAgentSlaTimeout(bad), "PT3H", String(bad));
+  assert.match(describeAgentSlaSource("type:senior:feature"), /senior:feature job-type default \(type:senior:feature\)/);
+});

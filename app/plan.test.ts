@@ -208,7 +208,7 @@ test("renderBaseBranchBrief names the branch in every instruction (branch-off, r
   // Authoritative marker so it overrides the static "default branch" wording.
   assertEquals(brief.includes("authoritative"), true);
   assertEquals(brief.includes("git checkout -b feat/<task.id> origin/epic/agent-protocol"), true);
-  assertEquals(brief.includes("gh pr create --base epic/agent-protocol"), true);
+  assertEquals(brief.includes("gh pr create --draft --base epic/agent-protocol"), true);
 });
 
 test("startPlan pins the base branch: persisted on the row + seeded as baseBranch/baseBranchBrief variables", async () => {
@@ -240,7 +240,7 @@ test("startPlan pins the base branch: persisted on the row + seeded as baseBranc
   assertEquals((stores.plans.rows[0] as any).base_branch, "epic/agent-protocol");
   // Process variables the implement-task consumes.
   assertEquals(seen.baseBranch, "epic/agent-protocol");
-  assertEquals(seen.baseBranchBrief.includes("gh pr create --base epic/agent-protocol"), true);
+  assertEquals(seen.baseBranchBrief.includes("gh pr create --draft --base epic/agent-protocol"), true);
   // Host-git provisioning (#684): the whole-epic repository envelope so each slice's implementation
   // agent gets an isolated clone. The epic seed checks out the BASE branch (`ref`) — each slice's
   // `feat/<task.id>` branch differs per MI child, so NO `branch.create` here (the agent branches).
@@ -283,7 +283,7 @@ test("startPlan renders baseBranchBrief unconditionally now that base is require
   assertEquals((stores.plans.rows[0] as any).base_branch, "epic/gate-branch");
   assertEquals(seen.baseBranch, "epic/gate-branch");
   // The brief is always rendered — there is no null fork any more.
-  assertEquals(seen.baseBranchBrief.includes("gh pr create --base epic/gate-branch"), true);
+  assertEquals(seen.baseBranchBrief.includes("gh pr create --draft --base epic/gate-branch"), true);
 });
 
 test("startPlan grandfathers a pre-existing null base_branch row: re-plan reads it without error", async () => {

@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { cockpitBrowserBundle } from "../../../scripts/build-cockpit-browser.ts";
 import { FakeDocument, FakeElement } from "../../../test/agentic-cockpit-doubles.ts";
-import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "../transcript-events.ts";
+import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "@nanobpm/agentic/transcript";
 // The module under test is the GENERATED browser artifact the deployed cockpit imports — NOT the .ts
 // source — so this exercises exactly the code path the browser runs.
 import { renderDerivedTranscript } from "../../../pages/cockpit/generated/transcript-derive.js";

@@ -19,6 +19,7 @@
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
+import { lastActivatedWorker } from "../../app/agentActivationLedger.ts";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
@@ -69,7 +70,6 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const rawStatus = nonBlank(job.variables.status);
   const status = rawStatus ?? "needs_input";
   const transcript = transcriptOf(job.variables);
-  const worker = workerOf(job.variables);
   // Agent-task SLA path (issue #879): the merge-loop's fix-ci / rebase interrupting SLA timer boundary
   // routed here with `agentSlaJobType` set on the SLA end event. Rather than the old blanket "exceeded
   // its time budget … check its progress" FEEL `else` (which misdiagnoses a never-activated,
@@ -111,6 +111,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
     return { escalationId: null, escalated: false, agentSlaJobType: null };
   }
   const kind = status === "needs_input" ? "question" : "blocker";
+  // Issue #1424: the harness does not always complete the job with an `agent` variable, which left
+  // `escalations.worker` NULL so nobody could tell which host serviced the round. Fall back to the
+  // poller's activation ledger: the leasing worker of the latest activated agent job in this instance.
+  const worker =
+    workerOf(job.variables) ??
+    (await lastActivatedWorker(app.data, job.processInstanceKey != null ? String(job.processInstanceKey) : ""));
   const now = new Date().toISOString();
 
   // Heal a missing FK parent (engine/app.db desync) before the child `rounds`/`escalations`

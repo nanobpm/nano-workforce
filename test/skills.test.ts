@@ -70,13 +70,14 @@ test("the drift guard rejects an unknown command, including a typo beneath a rea
 
 test("the driver skill keeps the structure that works", () => {
   const md = readFileSync(join(SKILLS, "nano-workforce-driver", "SKILL.md"), "utf8");
-  for (const h of ["Setup and conventions", "Orient first", "Submit work", "Answer escalations", "Change, cancel and inspect", "When to intervene", "Traps"]) {
+  for (const h of ["Setup and conventions", "Orient first", "Submit work", "Answer escalations", "Change, cancel and inspect", "When to intervene", "Traps", "Hot-reload a worker host"]) {
     assert(md.includes(h), `driver covers ${h}`);
   }
-  for (const s of ["--fields", "--compact", "--dry-run", "--help", "customInstructions", "autoResolveEscalations", "blockedOn", "maxRounds", "c8ctl extension update nwf", "may have been applied", "c8ctl nwf ack done"]) {
+  for (const s of ["--fields", "--compact", "--dry-run", "--help", "customInstructions", "autoResolveEscalations", "blockedOn", "maxRounds", "c8ctl extension update nwf", "may have been applied", "c8ctl nwf ack done", "supervisor upgrade", "supervisor reload", "supervisor install", "successor daemon died", "TMPDIR", "c8ctl nano update --check", "#hot-code-reload-supervisor-reload--workforce-reload", "#rolling-daemon-hot-upgrade-supervisor-upgrade", "Never use these to adopt new code on a busy host"]) {
     assert(md.includes(s), `driver mentions ${s}`);
   }
   for (const leak of ["agents-vm", "58081", "omarchy", "merlin", "d8ctl"]) assert(!md.toLowerCase().includes(leak), `leak: ${leak}`);
+  for (const re of [/\.local\b/, /ts\.net/, /\b\d{1,3}(\.\d{1,3}){3}\b/, /\/Users\//, /\/home\//]) assert(!re.test(md), `leak: ${re}`);
 });
 
 test("the curl operator skill is retired (issue #1310)", () => {

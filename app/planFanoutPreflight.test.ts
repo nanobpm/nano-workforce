@@ -31,7 +31,9 @@ test("Start routes through a readiness gateway that a ROOT skips and a DEPENDENT
   // Default (root) skips straight to ensure-base-branch; the gated flow enters the preflight only when
   // readinessProbes is present (a dependent).
   assertStringIncludes(gw![0], 'default="f_readiness_skip"', "root (no probes) is the default skip flow");
-  assert(hasFlow("gw-readiness", "ensure-base-branch"), "root skips straight to ensure-base-branch");
+  // Issue #1317: both readiness exits first take the repo lock, then ensure-base-branch.
+  assert(hasFlow("gw-readiness", "lock-acquire"), "root skips straight to the repo lock");
+  assert(hasFlow("gw-lock", "ensure-base-branch"), "the granted lock leads to ensure-base-branch");
   assert(hasFlow("gw-readiness", "readiness-preflight"), "dependent enters the preflight subprocess");
   const gate = flat.match(/<bpmn:sequenceFlow\b[^>]*\bid="f_readiness_gate"[\s\S]*?<\/bpmn:sequenceFlow>/);
   assert(gate, "the gated flow must be conditional");
@@ -44,7 +46,7 @@ test("the preflight is a multi-instance subprocess over =readinessProbes collect
   assertStringIncludes(sub![0], "<bpmn:multiInstanceLoopCharacteristics", "it waits for ALL producers in parallel");
   assertStringIncludes(sub![0], 'inputCollection="=readinessProbes"', "one instance per seeded capability probe");
   assertStringIncludes(sub![0], 'outputCollection="resolvedArtifacts"', "binds each resolved pkg@version");
-  assert(hasFlow("readiness-preflight", "ensure-base-branch"), "the gate leads into the fan-out, before wave 0");
+  assert(hasFlow("readiness-preflight", "lock-acquire"), "the gate leads (via the repo lock) into the fan-out, before wave 0");
 });
 
 test("the preflight reuses the pr.readiness-probe worker (no reinvention)", () => {

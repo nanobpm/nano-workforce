@@ -14,6 +14,7 @@
 // semantic validation. Nothing is staged on a rejected compile.
 import type { DataLayer } from "@nanobpm/urban";
 import type { CompileDeliveryGraphErrors, CompileDeliveryGraphStaged } from "../nano-generated/api-io.d.ts";
+import { completionPolicyErrors } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import {
   buildProposalPreview,
@@ -71,6 +72,12 @@ export async function compileAndStageDeliveryGraph(
   const result = await compileDeliveryGraphSemantic(graph);
   if (!result.ok) {
     return { ok: false, status: 400, body: result };
+  }
+  // Issue #553: the authoring-time completion-policy gate. Kept OUT of the shared compiler (which the
+  // dispatch/progress/runner paths reuse), so an already-staged or running graph is unaffected.
+  const policyErrors = completionPolicyErrors(graph);
+  if (policyErrors.length > 0) {
+    return { ok: false, status: 400, body: { ok: false, errors: policyErrors.map(({ path, message }) => ({ path, message })) } };
   }
 
   const digest = deliveryGraphDigest(result.semanticBpmn);

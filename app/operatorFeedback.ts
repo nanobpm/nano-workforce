@@ -8,7 +8,7 @@
 //
 // Two layers, both derived from THIS module so they cannot drift apart:
 //   1. Read comments at the start — `issueReadCommand` is the single form every agent-facing issue
-//      read instruction uses (`gh issue view <n> -R <repo> --comments`).
+//      read instruction uses (`gh issue view <n> -R <repo> --json title,body,state,labels,comments`).
 //   2. Treat new trusted feedback as review feedback — `deriveOperatorFeedback` is the single function
 //      the converge gate uses BOTH to block convergence (unacknowledged items) AND to render the brief
 //      injected into the review-round agent's prompt (`renderOperatorFeedbackBrief`).
@@ -27,7 +27,7 @@
 //
 // Epic slices (decision, documented in the PR): only issues the PR CLOSES are scanned. An epic slice
 // links its parent with a non-closing `Part of #N`, so the parent epic's comments are ADVISORY for a
-// slice — every slice still reads them at start (`--comments`), but they do not gate each slice's
+// slice — every slice still reads them at start (`issueReadCommand`), but they do not gate each slice's
 // convergence (a single epic comment cannot sensibly block N unrelated slices; an operator who needs
 // a slice to change comments on its PR, which IS gated).
 
@@ -36,9 +36,11 @@ import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
 
 /** The ONE agent-facing issue-read command: reads the body AND every comment. Plain `gh issue view`
- *  prints only a comment count, which is how operator comments were silently dropped (#985). */
+ *  prints only a comment count, which is how operator comments were silently dropped (#985); and
+ *  `--comments` without a TTY (always the case for an agent job) prints ONLY the comments, dropping
+ *  the title and body (#1464). A `--json` read selects both explicitly, TTY or not. */
 export function issueReadCommand(issueNumber: number | string, repo: string): string {
-  return `gh issue view ${issueNumber} -R ${repo} --comments`;
+  return `gh issue view ${issueNumber} -R ${repo} --json title,body,state,labels,comments`;
 }
 
 /** The claim comment prefix the implement agent posts on a first run (resources/prompts/feature.md).

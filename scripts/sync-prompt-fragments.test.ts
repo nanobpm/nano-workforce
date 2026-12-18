@@ -6,6 +6,7 @@ import { assert, assertEquals } from "#test-assert";
 import { FRICTION_NOTES_BEGIN, frictionNotesBlock, withFrictionNotes } from "../app/frictionNotes.ts";
 import { PUBLIC_HYGIENE_BEGIN, publicArtefactHygieneBlock, withPublicArtefactHygiene } from "../app/publicArtefactHygiene.ts";
 import { applyPushContract, CODE_CHANGING_PROMPTS, PUSH_CONTRACT_BEGIN, pushContractBlock, withPushContract, withoutPushContract } from "../app/pushContract.ts";
+import { applyWorkspaceContract, PR_WORKSPACE_PROMPTS, WORKSPACE_CONTRACT_BEGIN, workspaceContractBlock } from "../app/workspaceContract.ts";
 import { PROMPTS_DIR, staleFragmentFiles } from "./sync-prompt-fragments.ts";
 
 test("every resources/prompts/*.md carries the canonical friction-notes block exactly once", () => {
@@ -85,4 +86,19 @@ test("withPublicArtefactHygiene appends once, then replaces in place (idempotent
   assertEquals(withPublicArtefactHygiene(once), once);
   const stale = once.replace("Use `example.com`", "OLD");
   assertEquals(withPublicArtefactHygiene(stale), once);
+});
+
+// Issue #1424: every PR-workspace round carries the fail-fast no-workspace contract exactly once; no
+// other prompt does (a pre-PR implementation round has no PR head to require).
+test("PR-workspace prompts carry the no-workspace fail-fast contract; others do not", () => {
+  for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"))) {
+    const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
+    const want = PR_WORKSPACE_PROMPTS.includes(name) ? 1 : 0;
+    assertEquals(md.split(WORKSPACE_CONTRACT_BEGIN).length - 1, want, name);
+    if (want) assert(md.includes(workspaceContractBlock()), name);
+    if (want) assert(!md.includes("check out the PR head branch yourself"), `${name} must not tell the agent to self-provision`);
+  }
+  const once = applyWorkspaceContract("fix-ci.md", "# P\n\nbody\n\n## Job input\n\nx\n");
+  assertEquals(applyWorkspaceContract("fix-ci.md", once), once);
+  assertEquals(applyWorkspaceContract("feature.md", once), "# P\n\nbody\n\n## Job input\n\nx\n");
 });

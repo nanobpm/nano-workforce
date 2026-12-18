@@ -17,6 +17,7 @@
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
 import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
+import { type OverlapPolicy, parseOverlapPolicy } from "./overlapPolicy.ts";
 
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
@@ -63,6 +64,11 @@ export interface MergeProtocol {
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
    * rounds (issue #1133, app/autoAccept.ts). Absent/0 = off; a per-run setting overrides it. */
   autoAcceptAfterRounds?: number;
+  /** Overlap-serialisation knobs (issue #1279, app/overlapPolicy.ts). Absent = the defaults. */
+  overlap?: OverlapPolicy;
+  /** Per-repo switch for the closer-look assessor agent (issue #1398, app/closerLookAssessor.ts).
+   * Absent/true = on; `false` = every thread-less "Needs a closer look" verdict goes to a human. */
+  closerLookAssessor?: boolean;
 }
 
 /** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
@@ -149,7 +155,14 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
+    ...(raw.overlap !== undefined ? { overlap: parseOverlapPolicy(raw.overlap) } : {}),
+    ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
   };
+}
+
+/** Pure: is the closer-look assessor on for a repo with this descriptor? On unless explicitly disabled. */
+export function closerLookAssessorEnabled(protocol: Pick<MergeProtocol, "closerLookAssessor">): boolean {
+  return protocol.closerLookAssessor !== false;
 }
 
 /** STRICT descriptor validation for safety gates (issue #1133): unlike the lenient
@@ -231,19 +244,20 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
 export async function loadMergeProtocolChecked(
   repo: string,
   token: string,
-  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
+  fetchFile: (repo: string, path: string, token: string, opts?: { signal?: AbortSignal }) => Promise<string | null> = fetchRepoFileStrict,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<MergeProtocol | null> {
   const hit = cache.get(repo);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.protocol;
 
   let protocol = DEFAULT_MERGE_PROTOCOL;
   try {
-    const agents = await fetchFile(repo, "AGENTS.md", token);
+    const agents = await fetchFile(repo, "AGENTS.md", token, opts);
     const block = agents ? extractProtocolBlock(agents) : null;
     if (block !== null) {
       protocol = parseMergeProtocol(parseJsonLoose(block));
     } else {
-      const json = await fetchFile(repo, ".github/merge-protocol.json", token);
+      const json = await fetchFile(repo, ".github/merge-protocol.json", token, opts);
       if (json !== null) protocol = parseMergeProtocol(parseJsonLoose(json));
     }
   } catch {

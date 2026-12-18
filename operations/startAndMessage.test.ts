@@ -142,7 +142,7 @@ test("startConvergenceLoop forwards convergeOnly:true to the loop", async () => 
   await withGithubOff(async () => {
     const { app: capApp, get } = captureApp();
     const res = await startConvergenceLoop(input({ pr: "owner/repo#8", convergeOnly: true }), capApp);
-    assertEquals((res as any).status, 202);
+    assertEquals((res as any).status, 201);
     assertEquals(get(), true);
   });
 });
@@ -151,7 +151,7 @@ test("startConvergenceLoop maps autoMerge:true to merge-enabled convergence", as
   await withGithubOff(async () => {
     const { app: capApp, get } = captureApp();
     const res = await startConvergenceLoop(input({ pr: "owner/repo#9", autoMerge: true }), capApp);
-    assertEquals((res as any).status, 202);
+    assertEquals((res as any).status, 201);
     assertEquals(get(), false);
   });
 });
@@ -160,7 +160,7 @@ test("startConvergenceLoop maps autoMerge:false to review-only convergence", asy
   await withGithubOff(async () => {
     const { app: capApp, get } = captureApp();
     const res = await startConvergenceLoop(input({ pr: "owner/repo#10", autoMerge: false }), capApp);
-    assertEquals((res as any).status, 202);
+    assertEquals((res as any).status, 201);
     assertEquals(get(), true);
   });
 });
@@ -172,7 +172,7 @@ test("startConvergenceLoop lets autoMerge override the legacy convergeOnly alias
       input({ pr: "owner/repo#13", autoMerge: true, convergeOnly: true }),
       merge.app,
     );
-    assertEquals((mergeRes as any).status, 202);
+    assertEquals((mergeRes as any).status, 201);
     assertEquals(merge.get(), false);
 
     const review = captureApp();
@@ -180,7 +180,7 @@ test("startConvergenceLoop lets autoMerge override the legacy convergeOnly alias
       input({ pr: "owner/repo#14", autoMerge: false, convergeOnly: false }),
       review.app,
     );
-    assertEquals((reviewRes as any).status, 202);
+    assertEquals((reviewRes as any).status, 201);
     assertEquals(review.get(), true);
   });
 });
@@ -258,7 +258,7 @@ test("startConvergenceLoop threads customInstructions (trimmed) into the loop's 
       input({ pr: "owner/repo#20", customInstructions: "  commit as josh.wulf@camunda.com  " }),
       capApp,
     );
-    assertEquals((res as any).status, 202);
+    assertEquals((res as any).status, 201);
     assertEquals(get(), "commit as josh.wulf@camunda.com");
   });
 });
@@ -267,7 +267,7 @@ test("startConvergenceLoop seeds customInstructions null when omitted or blank (
   await withGithubOff(async () => {
     const omitted = captureInstructions();
     const res = await startConvergenceLoop(input({ pr: "owner/repo#21" }), omitted.app);
-    assertEquals((res as any).status, 202);
+    assertEquals((res as any).status, 201);
     assertEquals(omitted.get(), null, "omitted ⇒ null, so the appendPrompt FEEL skips the block");
 
     const blank = captureInstructions();
@@ -275,7 +275,7 @@ test("startConvergenceLoop seeds customInstructions null when omitted or blank (
       input({ pr: "owner/repo#22", customInstructions: "   " }),
       blank.app,
     );
-    assertEquals((blankRes as any).status, 202);
+    assertEquals((blankRes as any).status, 201);
     assertEquals(blank.get(), null, "blank/whitespace ⇒ null (byte-identical prompt to today)");
   });
 });
@@ -333,7 +333,7 @@ test("startConvergenceLoop narrows the `url` variant (no `pr` key)", async () =>
   await withGithubOff(async () => {
     const { app: capApp } = captureApp();
     const res = await startConvergenceLoop(input({ url: "https://github.com/owner/repo/pull/11" }), capApp);
-    assertEquals((res as any).status, 202);
+    assertEquals((res as any).status, 201);
   });
 });
 
@@ -371,4 +371,37 @@ test("postMessage publishes any named message generically (no bespoke escalation
   assertEquals(r.body.ok, true);
   assertEquals(published?.name, "merge-ready");
   assertEquals(published?.correlationKey, "o/r#1");
+});
+
+// Issue #969: a cross-repo (fork) PR used to be admitted and then die in its first review round with a
+// `JOB_NO_RETRIES` engine incident ("Remote branch … not found in upstream origin") because the
+// workspace clones the base repo and checks the head branch out of `origin`. Fork workspaces are
+// unsupported, so the submit door must refuse it up front with a clear 400 instead.
+test("startConvergenceLoop → 400 on a cross-repo (fork) PR, before any loop starts — #969", async () => {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevTok = process.env["GITHUB_TOKEN"];
+  const prevFetch = globalThis.fetch;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "tok";
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/repos/owner/repo/pulls/51") {
+      return new Response(JSON.stringify({ head: { ref: "feat/x", sha: "s", repo: { full_name: "contributor/repo" } }, base: { ref: "main" } }), { status: 200 });
+    }
+    if (path.endsWith("/labels")) return new Response("[]", { status: 200 });
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  try {
+    const { app: capApp, get } = captureApp();
+    const res = await startConvergenceLoop(input({ pr: "owner/repo#51" }), capApp);
+    assertEquals(res.status, 400);
+    assertEquals(/fork/.test(String(Reflect.get(Object(res.body), "error"))), true);
+    assertEquals(get(), undefined);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode !== undefined) process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    else delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    if (prevTok !== undefined) process.env["GITHUB_TOKEN"] = prevTok;
+    else delete process.env["GITHUB_TOKEN"];
+  }
 });

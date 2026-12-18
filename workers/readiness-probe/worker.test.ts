@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateVars, safeBind, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withLineage } from "./worker.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -437,3 +437,68 @@ for (const c of [
     assertEquals(r.ready, c.ready, r.detail);
   });
 }
+
+test("skippedTargetDetail: skipped producer with null/blank target yields the skip detail", () => {
+  for (const target of [null, undefined, "", "   "]) {
+    const d = skippedTargetDetail({ kind: "pr", skipped: true, target });
+    assert(d !== null && d.includes("upstream producer skipped"));
+  }
+});
+
+test("skippedTargetDetail: a real target is always probed, even when marked skipped", () => {
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: true, target: "https://github.com/o/r/pull/1" }), null);
+});
+
+test("skippedTargetDetail: skipped absent/false/non-true or non-object probe → probe normally", () => {
+  assertEquals(skippedTargetDetail({ kind: "pr", target: null }), null);
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: false, target: null }), null);
+  assertEquals(skippedTargetDetail({ kind: "pr", skipped: "true", target: null }), null);
+  assertEquals(skippedTargetDetail(null), null);
+  assertEquals(skippedTargetDetail("x"), null);
+});
+
+test("readGateKey: blank gateKey throws (skipped path fails closed like the normal path)", () => {
+  for (const gateKey of [undefined, null, "", "  "]) {
+    let threw = false;
+    try { readGateKey({ gateKey }); } catch { threw = true; }
+    assert(threw);
+  }
+  assertEquals(readGateKey({ gateKey: " g " }), " g ");
+});
+
+test("PR #1302 review: a skipped wait publishes the TYPED waitSkipped flag and binds no value", async () => {
+  const published: Record<string, unknown>[] = [];
+  const app = {
+    log: { info() {}, warn() {} },
+    engine: { async publishMessage(m: { variables: Record<string, unknown> }) { published.push(m.variables); } },
+  };
+  const job = { variables: { probe: { kind: "pr", target: null, skipped: true }, gateKey: "g1", probeTimeout: "PT30M" } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(job as any, app as any);
+  assertEquals(out.waitSkipped, true);
+  assertEquals(published.length, 1);
+  assertEquals(published[0]?.waitSkipped, true);
+  for (const k of ["resolvedArtifact", "mergedSha", "closingPr", "prCount"]) {
+    assertEquals(published[0]?.[k], undefined, `a skipped wait releases no ${k}`);
+    assertEquals(Reflect.get(out, k), undefined, `a skipped wait returns no ${k}`);
+  }
+});
+
+test("PR #1302 review: a malformed bound target fails the bind with a clear error (never parked, never released)", async () => {
+  for (const target of [42, true, { a: 1 }, ["x"]]) {
+    for (const skipped of [true, undefined]) {
+      const app = {
+        log: { info() {}, warn() {} },
+        engine: { async publishMessage() { throw new Error("must never publish"); } },
+      };
+      const job = { variables: { probe: { kind: "pr", target, skipped }, gateKey: "g1", probeTimeout: "PT30M" } };
+      let err: unknown;
+      // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+      try { await handler(job as any, app as any); } catch (e) { err = e; }
+      assert(err instanceof Error && err.message.includes("malformed bound target"), `${JSON.stringify(target)} must fail the bind`);
+    }
+  }
+  assertWellFormedTarget(null);
+  assertWellFormedTarget(undefined);
+  assertWellFormedTarget("https://github.com/o/r/pull/1");
+});
