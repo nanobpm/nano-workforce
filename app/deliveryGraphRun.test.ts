@@ -196,7 +196,7 @@ test("#852 pollDeliveryGraphPhase: a stale launch claim is reconciled to failed;
     await runs.insert({ ...claimRow("running"), run_key: "fresh", updated_at: ago(1000) });
     const engine = {
       searchProcessInstances: async () => [],
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("stale"))?.status, "failed");
@@ -228,7 +228,7 @@ test("#852 pollDeliveryGraphPhase: retiring a stale claim cancels a still-runnin
       cancelInstance: async (req: { processInstanceKey: string }) => {
         cancelled.push(req.processInstanceKey);
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals(cancelled, ["PI-live"], "the live original is cancelled before the claim is retired");
@@ -249,7 +249,7 @@ test("#852 pollDeliveryGraphPhase: a reconcile read failure leaves the stale cla
       searchProcessInstances: async () => {
         throw new Error("engine read unavailable");
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     // The claim is NOT retired this pass (the reconcile could not prove no live original), so a
@@ -277,7 +277,7 @@ test("#853 pollDeliveryGraphPhase: a FRESH in-flight claim (within TTL) is never
       cancelInstance: async (req: { processInstanceKey: string }) => {
         cancelled.push(req.processInstanceKey);
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals(cancelled, [], "a fresh in-flight claim's legitimate instance is never cancelled");
@@ -489,20 +489,34 @@ test("pollDeliveryGraphPhase: a numeric engine processInstanceKey still matches 
     // The engine can yield a NUMERIC key; the poller compares against the string process_key.
     const engine = {
       searchProcessInstances: async () => [{ processInstanceKey: 12345, state: "COMPLETED" }],
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");
   });
 });
 
-// ── pollDeliveryGraphPhase: engine 422 on USER_TASK wait-state read (nano-bpm#1042) ────────────
-// The deployed engine's wait-state read model only accepts JOB | MESSAGE, so a `waitStateType:
-// "USER_TASK"` filter 422s on a live gateway. This pass reads parks via `searchUserTasks({ state:
-// "CREATED" })` — NOT `searchElementInstanceWaitStates` — precisely so that 422 can never reject the
-// `Promise.all` and skip reconciliation. Guard both projections this pass owns against regressing back
-// onto the wait-state channel: the parked-label projection AND the COMPLETED → `done` transition.
-test("pollDeliveryGraphPhase: with an engine that 422s on waitStateType=USER_TASK, the parked label still projects (reads via searchUserTasks)", async () => {
+// ── pollDeliveryGraphPhase: USER_TASK wait-state projection (#596, re-fold of #594) ────────────
+// Parks are read from the unified wait-state channel. A stateful fake models the engine's lifecycle:
+// a USER_TASK wait state is present while the task is open and removed on completion.
+function waitStateEngine(state: { instance: string; parks: { elementId: string }[] }) {
+  const filters: Record<string, unknown>[] = [];
+  return {
+    filters,
+    engine: {
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-1", state: state.instance }],
+      searchElementInstanceWaitStates: async (filter: Record<string, unknown>) => {
+        filters.push(filter);
+        return filter.waitStateType === "USER_TASK" ? state.parks.map((p) => ({ ...p, waitStateType: "USER_TASK" })) : [];
+      },
+      searchUserTasks: async () => {
+        throw new Error("pollDeliveryGraphPhase must read parks via searchElementInstanceWaitStates, not searchUserTasks");
+      },
+    },
+  };
+}
+
+test("#596 pollDeliveryGraphPhase: an open USER_TASK park projects the parked label, and clears on completion", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
     const humanEl = humanTaskElementId("publish");
@@ -511,34 +525,29 @@ test("pollDeliveryGraphPhase: with an engine that 422s on waitStateType=USER_TAS
       process_key: "PI-1",
       human_labels: JSON.stringify({ [humanEl]: "run the manual OTP publish" }),
     });
-    // A client that rejects the wait-state read the way a live gateway does (HTTP 422). If the poller
-    // reached for it, the throw would reject the Promise.all and reconciliation would be skipped.
-    const engine = {
-      searchProcessInstances: async () => [{ processInstanceKey: "PI-1", state: "ACTIVE" }],
-      searchUserTasks: async () => [{ userTaskKey: "ut-1", elementId: humanEl }],
-      searchElementInstanceWaitStates: async () => {
-        throw new Error("HttpSdkError: HTTP 422 — filter.waitStateType did not match any variant of untagged enum WaitStateTypeFilterProperty");
-      },
-    };
+    const state = { instance: "ACTIVE", parks: [{ elementId: humanEl }] };
+    const { engine, filters } = waitStateEngine(state);
     await pollDeliveryGraphPhase(data, engine as never);
-    const row = await runs.get("rk");
+    let row = await runs.get("rk");
     assertEquals(row?.status, "running");
     assertEquals(row?.phase, "Parked on human node: run the manual OTP publish");
     assertEquals(row?.phase_node_id, humanEl);
+    assertEquals(filters[0], { processInstanceKey: "PI-1", waitStateType: "USER_TASK" });
+    // The human completes the task: the engine removes the USER_TASK wait state.
+    state.parks = [];
+    await pollDeliveryGraphPhase(data, engine as never);
+    row = await runs.get("rk");
+    assertEquals(row?.status, "running");
+    assertEquals(row?.phase_node_id === humanEl, false, "the park label clears once the wait state is removed");
+    assertEquals(String(row?.phase ?? "").startsWith("Parked on human node"), false);
   });
 });
 
-test("pollDeliveryGraphPhase: with an engine that 422s on waitStateType=USER_TASK, a COMPLETED instance still reconciles to done", async () => {
+test("#596 pollDeliveryGraphPhase: a COMPLETED instance reconciles to done via the wait-state read", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
-    await runs.insert({ ...claimRow("running"), process_key: "PI-2" });
-    const engine = {
-      searchProcessInstances: async () => [{ processInstanceKey: "PI-2", state: "COMPLETED" }],
-      searchUserTasks: async () => [],
-      searchElementInstanceWaitStates: async () => {
-        throw new Error("HttpSdkError: HTTP 422 — filter.waitStateType did not match any variant of untagged enum WaitStateTypeFilterProperty");
-      },
-    };
+    await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
+    const { engine } = waitStateEngine({ instance: "COMPLETED", parks: [] });
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");
   });
@@ -677,7 +686,7 @@ test("#1111 pollDeliveryGraphPhase: a delayed COMPLETED projection never overwri
         await runs.update("rk", { status: "running", process_key: "PI-new", updated_at: new Date().toISOString() });
         return [{ processInstanceKey: "PI-old", state: "COMPLETED" }];
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     const row = await runs.get("rk");
@@ -692,7 +701,7 @@ test("#1111 pollDeliveryGraphPhase: an ended instance still observed on the row 
     await runs.insert({ ...claimRow("running"), run_key: "rk", process_key: "PI-old", updated_at: ago(1000) });
     const engine = {
       searchProcessInstances: async () => [{ processInstanceKey: "PI-old", state: "COMPLETED" }],
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");

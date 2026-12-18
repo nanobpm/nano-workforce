@@ -69,6 +69,11 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
    same region, import/ordering churn, lockfile regeneration, same-location test
    or list appends that should simply **keep both** sides. Re-run the relevant
    build/test locally to confirm the resolution is correct, not just conflict-free.
+   **Edit-anywhere files are append-style — keep both sides.** If the repo's merge
+   protocol (the `merge-protocol` block in `AGENTS.md`, else `.github/merge-protocol.json`)
+   lists `editAnywhere` globs, a conflict in a file matching one of them (a registry, an
+   allowlist, a scenario or generated doc) is two independent appends: keep **both**
+   sides' entries (de-duplicated, in the file's order), never drop one.
 4. Commit the resolution (sign off with `-s` if the repo enforces DCO) and push
    (`git push --force-with-lease` for a rebase; a plain push for a base-merge).
 5. **Make CI re-validate the updated head.** Some repos run CI only when a PR is

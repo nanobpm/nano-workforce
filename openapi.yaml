@@ -178,6 +178,13 @@ components:
                 type: string
                 nullable: true
                 description: "`waits-on` only: since when this PR has waited in `waiting_deps` (issue #1279)."
+        overlapPolicyWarnings:
+          type: array
+          description: >-
+            The repo's merge-protocol descriptor warnings (issue #1293) — invalid `areas` /
+            `editAnywhere` globs, which are ignored. Present only when non-empty.
+          items:
+            type: string
         waitReason:
           type: string
           nullable: true

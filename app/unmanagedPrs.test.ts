@@ -427,3 +427,23 @@ test("deleteUnmanagedRows drops every key variant in one statement (#1234)", asy
   await deleteUnmanagedRows(db, [`${REPO.toUpperCase()}#1`, `${REPO}#1`]);
   assertEquals((await listUnmanagedRows(db)).map((r) => r.number), [2]);
 });
+
+test("#1379 scan: a released/operator-cancelled orphan is never auto-adopted (stays listed)", async () => {
+  const db = memDb();
+  const adopted: string[] = [];
+  await scanUnmanagedPrs({
+    db,
+    repos: [REPO],
+    policy: new Map([[REPO, new Set(["orphaned" as const])]]),
+    force: true,
+    log: () => {},
+    tracked: async () => ({ managed: new Set<string>(), known: new Set([`${REPO}#7`, `${REPO}#8`]), released: new Set([`${REPO}#7`]) }),
+    adopt: async (k: string) => {
+      adopted.push(k);
+      throw new Error("not really");
+    },
+    fetch: async () => [pr({ number: 7 }), pr({ number: 8 })],
+  });
+  assertEquals(adopted, [`${REPO}#8`]);
+  assertEquals((await listUnmanagedRows(db)).map((r) => r.pr_key), [`${REPO}#7`, `${REPO}#8`]);
+});
