@@ -117,13 +117,17 @@ function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortS
 }
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
-async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+async function runGhIncluding(
+  args: string[],
+  opts: GhCallOpts & { signal?: AbortSignal },
+): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
   const timeoutMs = opts.timeoutMs ?? 0;
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout, stderr) => {
+    // `signal` (PR #1307 review) KILLS the child on abort so a caller's deadline never leaks a hung gh.
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: opts.signal }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       const timedOut = !!err && "killed" in err && err.killed === true && timeoutMs > 0;
       resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")), timedOut });
@@ -2235,14 +2239,15 @@ function snapshotMaxAgeMs(): number {
 /** The real GraphQL transport for snapshot reads, on the gh CLI (`gh api graphql -i`, so the
  * response headers feed the `graphql` quota pool even on gh) or the token transport. A payload
  * carrying `errors` is RETURNED (the batch reader decides what is fatal); a transport failure throws. */
-export function snapshotGraphqlPost(token: string): GraphqlPost {
+export function snapshotGraphqlPost(token: string, signal?: AbortSignal): GraphqlPost {
   return async (rawQuery, ctx) => {
     // Cost every snapshot read (fingerprint/full/single) before either transport branch (issue #1345).
     const query = withRateLimitCost(rawQuery);
     // `ctx.site` is the caller's call-site label for per-site quota instrumentation (issue #1345).
     const site = ctx?.site || "github.pr-snapshot";
     if (await useGh()) {
-      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`], { site });
+      const r = await runGhIncluding(["api", "graphql", "-i", "-f", `query=${query}`], { site, signal });
+      if (signal?.aborted) throw new GithubReadError("gh api graphql: aborted (deadline)", { timedOut: true });
       const parsed = parseGhIncludeOutput(r.stdout);
       const bag = { get: (k: string) => parsed.headers.get(k.toLowerCase()) ?? null };
       if (parsed.status !== null) recordGithubQuota(bag);
@@ -2263,6 +2268,7 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query }),
+      signal,
     });
     if (!res.ok) throw await githubHttpErrorFrom(res);
     return { payload: await res.json(), headers: res.headers };
@@ -2349,12 +2355,18 @@ export async function fetchPrState(
   // fetch rejects instead of stalling the serial poller.
   const timeoutMs = opts?.timeoutMs;
   if (timeoutMs === undefined) return await fetchPrStateUnbounded(repo, number, token, opts);
+  // The deadline ABORTS the underlying snapshot transport (PR #1307 review): the gh child is killed /
+  // the fetch cancelled, so repeated bounded probes never accumulate hung subprocesses.
+  const ctrl = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`fetchPrState ${repo}#${number} timed out after ${timeoutMs}ms`)), timeoutMs);
+    timer = setTimeout(() => {
+      ctrl.abort();
+      reject(new Error(`fetchPrState ${repo}#${number} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
   });
   try {
-    return await Promise.race([fetchPrStateUnbounded(repo, number, token, opts), expired]);
+    return await Promise.race([fetchPrStateUnbounded(repo, number, token, opts, ctrl.signal), expired]);
   } finally {
     clearTimeout(timer);
   }
@@ -2365,11 +2377,12 @@ async function fetchPrStateUnbounded(
   number: number | string,
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost; timeoutMs?: number },
+  signal?: AbortSignal,
 ): Promise<PrState | null> {
   if (opts?.post || (await useGh())) {
     const n = Number(number);
     let snap = opts?.fresh ? null : prSnapshots.get(repo, n, snapshotMaxAgeMs());
-    if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token), repo, n);
+    if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token, signal), repo, n);
     if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts);
     if (opts?.post) return null;
     return fetchPrStateGhPaged(repo, number, token, opts);
@@ -3451,6 +3464,13 @@ export async function reopenPullRequest(
   number: number | string,
   deps: FreshHeadRunDeps = {},
 ): Promise<boolean> {
+  // PR #1307 review: EVERY reopen (standalone recovery included) runs under the PR write fence, so a
+  // cached / overlapping pre-reopen CLOSED snapshot can never survive the recovery and abandon the
+  // now-open PR. The fence is re-entrant, so the nudge path (already fenced) nests safely.
+  return await withPrWrite(repo, number, () => reopenPullRequestUnfenced(repo, number, deps));
+}
+
+async function reopenPullRequestUnfenced(repo: string, number: number | string, deps: FreshHeadRunDeps): Promise<boolean> {
   if (!(await (deps.gh ?? useGh)())) return false;
   const run = deps.run ?? boundedGh;
   const sleep = deps.sleep ?? defaultSleep;
@@ -3476,6 +3496,68 @@ export async function reopenPullRequest(
   }
 }
 
+const DRAFT_TRANSITION_COUNT_QUERY = withRateLimitCost(
+  "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){totalCount}}}}",
+);
+
+/** The PR's total draft-state transition count; `null` when unreadable. */
+async function readDraftTransitionCount(run: (a: string[]) => Promise<string>, repo: string, n: string): Promise<number | null> {
+  const [owner, name] = repo.split("/");
+  try {
+    const out = (
+      await run([
+        "api",
+        "graphql",
+        "-f",
+        `query=${DRAFT_TRANSITION_COUNT_QUERY}`,
+        "-f",
+        `o=${owner}`,
+        "-f",
+        `r=${name}`,
+        "-F",
+        `n=${Number(n)}`,
+        "--jq",
+        ".data.repository.pullRequest.timelineItems.totalCount",
+      ])
+    ).trim();
+    const v = Number(out);
+    return out !== "" && Number.isInteger(v) && v >= 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** PR #1307 review: when the toggle's `--undo` landed but every ready restoration failed, the PR is
+ * left with a trailing `ConvertToDraftEvent` that {@link classifyDraftHold} would read as a HUMAN hold
+ * (wedging recovery/escalation forever). Record nwf's ownership of exactly THAT transition in the PR
+ * body ({@link nwfDraftToggleMarker}, keyed by the transition count) so the classifier treats it as
+ * nwf-owned while a later human conversion (count moves on) is still a hold. Recorded only when the
+ * count proves exactly one new transition (our convert) landed. Best-effort, never throws. */
+async function recordNwfDraftToggle(run: (a: string[]) => Promise<string>, repo: string, n: string, before: number | null): Promise<void> {
+  if (before === null) return;
+  const after = await readDraftTransitionCount(run, repo, n);
+  if (after !== before + 1) return;
+  try {
+    const body = await run(["pr", "view", n, "--repo", repo, "--json", "body", "--jq", ".body"]);
+    const stripped = body.replace(/\n?<!-- nwf:draft-toggle:\d+ -->/g, "").replace(/\n+$/, "");
+    await run(["pr", "edit", n, "--repo", repo, "--body", `${stripped}\n${nwfDraftToggleMarker(after)}`]);
+  } catch (err) {
+    console.error(`[github] could not record nwf draft toggle on ${repo}#${n}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** The body marker recording that nwf owns the draft transition numbered `count`. */
+export function nwfDraftToggleMarker(count: number): string {
+  return `<!-- nwf:draft-toggle:${count} -->`;
+}
+
+/** Pure: the transition count recorded by {@link nwfDraftToggleMarker} in a PR body, or `null`. */
+export function nwfDraftToggleCount(body: string | null | undefined): number | null {
+  if (typeof body !== "string") return null;
+  const m = /<!-- nwf:draft-toggle:(\d+) -->/.exec(body);
+  return m ? Number(m[1]) : null;
+}
+
 /** Non-destructive draft→ready toggle (fires `ready_for_review`). Never closes the PR. */
 async function toggleDraft(
   run: (a: string[]) => Promise<string>,
@@ -3487,6 +3569,7 @@ async function toggleDraft(
   // GitHub already converted the PR to draft. So a failed undo still runs the ready-restoration
   // retries below (marking an already-ready PR ready is harmless); it just never reports `ok`.
   let undone = true;
+  const before = await readDraftTransitionCount(run, repo, n);
   try {
     await run(["pr", "ready", n, "--undo", "--repo", repo]);
   } catch {
@@ -3501,7 +3584,10 @@ async function toggleDraft(
       await run(["pr", "ready", n, "--repo", repo]);
       return undone ? "ok" : "failed";
     } catch {
-      if (attempt >= delays.length) return "failed";
+      if (attempt >= delays.length) {
+        await recordNwfDraftToggle(run, repo, n, before);
+        return "failed";
+      }
       await sleep(delays[attempt] ?? 0);
     }
   }
@@ -4490,11 +4576,19 @@ export function isRecoveredDraftBody(body: string | null | undefined): boolean {
  * (`recovered` — the body carries the recovered-draft marker): a person can open a draft themselves and
  * enrol it, and that draft is a hold too. `null` (timeline unreadable) is returned as `null` — callers
  * fail CLOSED on it. A trailing `ReadyForReviewEvent` means the PR is no longer held. */
-export function classifyDraftHold(events: readonly DraftTimelineEvent[] | null, recovered = false): boolean | null {
+export function classifyDraftHold(
+  events: readonly DraftTimelineEvent[] | null,
+  recovered = false,
+  nwfOwned?: { totalCount: number | null; ownedCount: number | null },
+): boolean | null {
   if (events === null) return null;
   const last = events[events.length - 1];
   if (last === undefined) return !recovered;
-  return last.type === "ConvertToDraftEvent";
+  if (last.type !== "ConvertToDraftEvent") return false;
+  // PR #1307 review: a trailing convert nwf itself made (a toggle nudge whose ready restoration failed)
+  // is NOT a human hold — but only while it is still the exact transition nwf recorded.
+  if (nwfOwned && nwfOwned.totalCount !== null && nwfOwned.ownedCount !== null && nwfOwned.ownedCount === nwfOwned.totalCount) return false;
+  return true;
 }
 
 /** Pure: map timeline nodes to draft transitions, or `null` (unreadable → callers fail CLOSED) when any
@@ -4517,7 +4611,7 @@ export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelin
 export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
-    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}",
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){totalCount nodes{__typename}}}}}",
   );
   const parse = (raw: unknown): boolean | null => {
     if (raw === null || typeof raw !== "object") return null;
@@ -4528,7 +4622,12 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
     const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
     if (!Array.isArray(nodes)) return null;
     const body = Reflect.get(pull, "body");
-    return classifyDraftHold(parseDraftTimelineNodes(nodes), isRecoveredDraftBody(typeof body === "string" ? body : null));
+    const bodyText = typeof body === "string" ? body : null;
+    const total = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "totalCount");
+    return classifyDraftHold(parseDraftTimelineNodes(nodes), isRecoveredDraftBody(bodyText), {
+      totalCount: typeof total === "number" ? total : null,
+      ownedCount: nwfDraftToggleCount(bodyText),
+    });
   };
   try {
     if (await useGh()) {

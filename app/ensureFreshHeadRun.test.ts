@@ -39,6 +39,7 @@ function fakeGitHub(o: FakeOpts = {}) {
     runCheckDelays: [1, 2],
     headSha: "abc",
     run: async (args) => {
+      if (args[1] === "graphql") return "0"; // draft-transition count probe (PR #1307 review)
       if (args[0] === "api") {
         calls.push("runs");
         if (o.runsReadFails) throw new Error("HTTP 500");
@@ -141,6 +142,7 @@ test("toggle nudge: a failed/lost --undo still runs the ready restoration (never
     sleep: async () => {},
     delays: [0],
     run: async (args) => {
+      if (args[1] === "graphql") return "0"; // draft-transition count probe
       const verb = args.includes("--undo") ? "undo" : (args[1] ?? "");
       calls.push(verb);
       if (verb === "undo") throw new Error("timeout"); // applied on GitHub, response lost
@@ -185,4 +187,72 @@ test("reopen nudge: injected required-run count grows → ok without toggle", as
   const deps: FreshHeadRunDeps = { ...f.deps, countHeadRuns: async () => n++ };
   assert.equal(await ensureFreshHeadRun("o/r", 7, "reopen", deps), "ok");
   assert.ok(!f.calls.includes("undo"));
+});
+
+// PR #1307 review (1): a standalone recovery reopen runs under the PR write fence, so a stale
+// pre-reopen CLOSED snapshot (cached or read concurrently) can never survive the recovery.
+test("reopenPullRequest: a standalone reopen is fenced by withPrWrite (epoch bumped around the write)", async () => {
+  const { prSnapshots } = await import("./github.ts");
+  const before = prSnapshots.epoch("o/fence", 9);
+  let during = before;
+  const f = fakeGitHub();
+  const run = f.deps.run;
+  assert.ok(run);
+  const deps: FreshHeadRunDeps = {
+    ...f.deps,
+    run: async (args) => {
+      if (args[1] === "reopen") during = prSnapshots.epoch("o/fence", 9);
+      return await run(args);
+    },
+  };
+  assert.equal(await reopenPullRequest("o/fence", 9, deps), true);
+  assert.notEqual(during, before, "the reopen runs inside a write fence (a pre-reopen read cannot be cached)");
+  assert.notEqual(prSnapshots.epoch("o/fence", 9), during, "the fence re-bumps when the reopen settles");
+});
+
+// PR #1307 review (2): `--undo` landed but every ready restoration failed → nwf records ownership of
+// exactly that trailing ConvertToDraftEvent so it is not misread as a human hold.
+function toggleFake(opts: { undoLands: boolean }) {
+  let transitions = 4;
+  const calls: string[] = [];
+  let edited: string | null = null;
+  const deps: FreshHeadRunDeps = {
+    gh: async () => true,
+    sleep: async () => {},
+    delays: [0, 0],
+    run: async (args) => {
+      if (args[0] === "api") return `${transitions}\n`;
+      const verb = args.includes("--undo") ? "undo" : (args[1] ?? "");
+      calls.push(verb);
+      if (verb === "undo") {
+        if (opts.undoLands) transitions++;
+        return "";
+      }
+      if (verb === "ready") throw new Error("HTTP 502");
+      if (verb === "view") return "Original body\n";
+      if (verb === "edit") edited = args[args.indexOf("--body") + 1] ?? null;
+      return "";
+    },
+  };
+  return { deps, calls, get edited() { return edited; } };
+}
+
+test("toggle nudge: failed ready restoration after a landed --undo records an nwf-owned draft marker", async () => {
+  const { nwfDraftToggleCount, classifyDraftHold } = await import("./github.ts");
+  const f = toggleFake({ undoLands: true });
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
+  assert.equal(count(f.calls, "ready"), 3, "ready restoration is retried");
+  assert.ok(f.edited?.startsWith("Original body"));
+  assert.equal(nwfDraftToggleCount(f.edited), 5);
+  const events = [{ type: "ReadyForReviewEvent" }, { type: "ConvertToDraftEvent" }];
+  assert.equal(classifyDraftHold(events, false, { totalCount: 5, ownedCount: nwfDraftToggleCount(f.edited) }), false, "nwf's own convert is no human hold");
+  assert.equal(classifyDraftHold(events, false, { totalCount: 7, ownedCount: 5 }), true, "a later human convert is still a hold");
+  assert.equal(classifyDraftHold(events, false, { totalCount: null, ownedCount: 5 }), true, "unknown count fails closed");
+});
+
+test("toggle nudge: no marker when the --undo did not land (never claims a human's convert)", async () => {
+  const f = toggleFake({ undoLands: false });
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
+  assert.equal(f.edited, null);
+  assert.equal(count(f.calls, "edit"), 0);
 });
