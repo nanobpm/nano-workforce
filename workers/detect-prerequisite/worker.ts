@@ -18,10 +18,21 @@ interface In {
   repo?: unknown;
   pr?: unknown;
   subjectKey?: unknown;
+  noPark?: unknown;
 }
 
 interface Out extends Record<string, unknown> {
   prerequisitePr: string | null;
+  status?: string;
+  question?: string;
+}
+
+/** Review #1392: an epic slice (`noPark`) never parks, so its prerequisite reaches the generic
+ *  escalation path — whose builder never sees `blockedOnPr`. Synthesise a prerequisite-specific,
+ *  answerable question naming the parent so the human knows exactly what the slice waits on. */
+export function prerequisiteQuestion(prerequisitePr: string, summary: unknown): string {
+  const s = typeof summary === "string" && summary.trim().length > 0 ? ` Agent summary: ${summary.trim()}` : "";
+  return `This slice is blocked on the unmerged parent PR ${prerequisitePr}, and epic slices do not park while the plan holds the repo lock. Merge ${prerequisitePr} and answer to retry the slice, or answer with how to proceed (e.g. stack on it, or abandon the slice).${s}`;
 }
 
 type PrReader = (repo: string, n: number) => Promise<{ merged: boolean; state: string } | null>;
@@ -39,6 +50,11 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Out> {
         app.log.info("detect-prerequisite: named PR unreadable — not parking", { prerequisitePr: found });
         return { prerequisitePr: null };
       }
+    }
+    if (v.noPark === true) {
+      const own = typeof v.question === "string" && v.question.trim().length > 0;
+      if (own) return { prerequisitePr: found };
+      return { prerequisitePr: found, status: "escalated", question: prerequisiteQuestion(found, v.summary) };
     }
     app.log.info("detect-prerequisite: parking behind unmerged parent", { subjectKey: v.subjectKey, prerequisitePr: found, explicit });
     return { prerequisitePr: found };
