@@ -121,6 +121,9 @@ const START_DOOR_EXEMPT: Record<string, string> = {
 	sequenceIssues: "stage-only, content-addressed by a server-derived digest",
 	// Set-idempotent admission (re-submitting the identical set is a no-op) with no single key.
 	startEpicSet: "set-idempotent admission with no single request key",
+	// Operator-only release gate (#1359): each start deliberately opens a fresh gate run over the
+	// current follow-ups, so there is no request key to dedupe on.
+	startReleaseGate: "operator-only; each start opens a fresh release-gate run (no request key)",
 };
 const START_DOORS = (path: string, id: string) =>
 	path.startsWith("/actions/start/") || id === "dispatchDeliveryGraph" || id === "compileAndDispatchDeliveryGraph";
