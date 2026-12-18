@@ -1,4 +1,4 @@
-// Coverage for the `adversarial_hit_rate` VIEW (177_adversarial_passes.sql, issue #1361): the day
+// Coverage for the `adversarial_hit_rate` VIEW (211_adversarial_passes.sql, issue #1361): the day
 // axis is the UNION of pass days and merge days, so a merge-only day (no adversarial passes, e.g. the
 // stage disabled) still reports its merge count and rounds-to-merge.
 
@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { assertEquals } from "#test-assert";
 
-const MIGRATION = fileURLToPath(new URL("../db/migrations/177_adversarial_passes.sql", import.meta.url));
+const MIGRATION = fileURLToPath(new URL("../db/migrations/211_adversarial_passes.sql", import.meta.url));
 
 function viewDb(): DatabaseSync {
   const db = new DatabaseSync(":memory:");

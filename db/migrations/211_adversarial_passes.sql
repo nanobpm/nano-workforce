@@ -1,4 +1,4 @@
--- 177_adversarial_passes.sql — issue #1361: measure the adversarial-review stage.
+-- 211_adversarial_passes.sql — issue #1361: measure the adversarial-review stage.
 --
 -- One row per `senior:adversarial-review` pass, written by `pr.adversarial-triage`
 -- (workers/adversarial-triage/worker.ts) right after the pass, with the severity split computed by
