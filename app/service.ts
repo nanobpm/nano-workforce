@@ -23,6 +23,7 @@ import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFor
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
+import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
 import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
@@ -87,6 +88,7 @@ import {
   fetchPrMeta,
   fetchPrReviews,
   fetchPrState,
+  fetchReviewThreads,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -115,6 +117,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
  * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
@@ -4418,13 +4421,23 @@ async function headReviewState(
   repo: string,
   number: number,
   token: string,
-): Promise<{ kind: "stale"; head: string } | { kind: "current" } | { kind: "unknown" }> {
+): Promise<{ kind: "stale"; head: string } | { kind: "current" } | { kind: "carried" } | { kind: "unknown" }> {
   const [review, head] = await Promise.all([
     fetchLatestCopilotReview(repo, number, token).catch(() => null),
     readCurrentHead(repo, number, token).catch(() => null),
   ]);
   if (review === null || !head) return { kind: "unknown" };
-  return isReviewMissingOrStale(review.commitId, head) ? { kind: "stale", head } : { kind: "current" };
+  if (!isReviewMissingOrStale(review.commitId, head)) return { kind: "current" };
+  // Issue #1497 / PR #1502 review: a head moved only by a clean rebase keeps its converged verdict, so
+  // asking for a fresh review here would start the very round the carry avoids. The SAME canonical
+  // decision `pr.merge` applies (CI-green is still re-verified there at land time); any doubt asks.
+  const decision = await rebaseReviewDecision({
+    reviewedHead: review.commitId,
+    head,
+    reviewClean: await reviewVerdictClean(review.body, () => fetchReviewThreads(repo, number, token)),
+    reader: githubAssessmentCarryReader(repo, number, token),
+  }).catch(() => ({ kind: "none" as const }));
+  return decision.kind === "carried" ? { kind: "carried" } : { kind: "stale", head };
 }
 
 /** Issue #1043: how long a poller-issued (or adopted) request may go without Copilot STARTING it
@@ -4461,7 +4474,7 @@ export async function ensureHeadReviewRequested(
 ): Promise<"none" | "adopted" | "requested" | "retried" | "unavailable" | "skipped" | "ended"> {
   const audit = data.table("merges", "id");
   const state = await headReviewState(repo, number, token);
-  if (state.kind === "unknown") return "none";
+  if (state.kind === "unknown" || state.kind === "carried") return "none";
   if (state.kind === "current") {
     const rows = (await audit.find({ pr_key: prKey })).map((r) => ({
       id: typeof r.id === "number" ? r.id : null,

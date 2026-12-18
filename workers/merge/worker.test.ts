@@ -1871,6 +1871,7 @@ test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
       return backstopRoutes(url);
     },
     async (calls) => {
@@ -1897,6 +1898,33 @@ test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with
   );
 });
 
+test("pr.merge #1502 review: a clean rebase does NOT carry when required CI is not verified green on THAT head", async () => {
+  // `merge-ready` carries no SHA: the live state below reports a DIFFERENT head (or a non-clean one),
+  // so readiness is not pinned to the carried head and the review path applies (fail closed).
+  for (const pr of [
+    { merged: false, mergeable_state: "clean", head: { sha: OLD_HEAD } },
+    { merged: false, mergeable_state: "blocked", head: { sha: NEW_HEAD } },
+  ]) {
+    await withGithub(
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify(pr)) : backstopRoutes(url)),
+      async (calls) => {
+        const { app, stores } = fakeApp();
+        const posts: string[] = [];
+        const h = makeHandler({
+          readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+          readHeadSha: async () => NEW_HEAD,
+          carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts),
+        });
+        const out = (await h({ variables: { prKey: "acme/widgets#35", repo: "acme/widgets", prNumber: 35 } } as any, app)) as Record<string, unknown>;
+        assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+        assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
+        assertEquals(posts.length, 0);
+        assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      },
+    );
+  }
+});
+
 test("pr.merge #1497: a hand-resolved rebase runs a review round scoped to the conflict files", async () => {
   await withGithub(backstopRoutes, async (calls) => {
     const { app, stores } = fakeApp();
@@ -1913,7 +1941,7 @@ test("pr.merge #1497: a hand-resolved rebase runs a review round scoped to the c
     assertEquals(scoped.length, 1);
     assertEquals(String(scoped[0].detail).includes("a.ts"), true);
     assertEquals(posts.length, 1);
-    assertEquals(posts[0].includes("Changed files: a.ts"), true);
+    assertEquals(posts[0].includes("in: a.ts"), true);
     // A re-poll of the same head does not re-record or re-post the scoping.
     await h(vars, app);
     assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);

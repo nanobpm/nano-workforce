@@ -72,6 +72,7 @@ function parseCommentId(detail: string | null): number | null {
 }
 
 import {
+  headCiGreen,
   REBASE_REVIEW_CARRIED_OUTCOME,
   REBASE_REVIEW_METHOD,
   REBASE_REVIEW_SCOPED_OUTCOME,
@@ -79,6 +80,7 @@ import {
   rebaseDecisionDetail,
   rebaseReviewDecision,
   rebaseScopedComment,
+  reviewVerdictClean,
 } from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import {
@@ -354,10 +356,15 @@ export function makeHandler(deps: {
     const decision = await rebaseReviewDecision({
       reviewedHead: backstopReview.commitId,
       head: headTrimmed,
-      reviewClean: parseReviewOpenFindings(backstopReview.body).length === 0,
+      reviewClean: await reviewVerdictClean(backstopReview.body, () => readThreads(repo, prNumber)),
       reader: carry.reader(repo, prNumber),
     });
-    if (decision.kind !== "none") {
+    // A carry skips the review, so it must PIN required-CI-green to the exact head it carries onto:
+    // `merge-ready` carries no SHA, and a rebase pushed after that poll is not CI-verified (PR #1502
+    // review). A fresh state read for this head that isn't CLEAN falls back to the review path.
+    const carryCiGreen =
+      decision.kind === "carried" && headCiGreen(await fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null), headTrimmed);
+    if (decision.kind === "scoped" || (decision.kind === "carried" && carryCiGreen)) {
       carried = decision.kind === "carried";
       const outcome = carried ? REBASE_REVIEW_CARRIED_OUTCOME : REBASE_REVIEW_SCOPED_OUTCOME;
       const detail = rebaseDecisionDetail(decision);

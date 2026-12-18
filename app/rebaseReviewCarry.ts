@@ -8,10 +8,12 @@
 //     (git applied every hunk unchanged): the PR keeps its converged status and goes to the merge
 //     queue with no new review round. Required CI is green by construction: `attempt-merge` is only
 //     reached once mergeability polling reported the head `ready`.
-//   • scoped — the rebase changed the PR's own diff (a conflict resolved by hand): a review round runs,
-//     scoped to the conflict-resolution diff (the files whose PR-side diff changed).
+//   • scoped — the prior verdict was clean but the rebase changed the PR's own diff (a conflict resolved
+//     by hand): a FULL head-current review round runs (Copilot reviews whole PRs only); the timeline
+//     names the conflict-resolution files and range-diff so the reviewer and human can focus there.
 //   • none — anything else (no prior clean review, a new PR commit, an unreadable compare): the normal
 //     head-current review requirement applies (fail closed).
+import { parseReviewOpenFindings, type ReviewThread, reconcileReviewOpenFindings } from "./github.ts";
 import { type AssessmentCarryReader, headDiffCarry } from "./humanAssessment.ts";
 
 /** `merges` audit outcome recording that a clean rebase kept the review verdict (PR timeline). */
@@ -39,8 +41,42 @@ export async function rebaseReviewDecision(args: {
   if (from === "" || head === "" || from === head || !args.reader) return { kind: "none" };
   const d = await headDiffCarry(from, head, args.reader);
   if (d.kind === "carried") return args.reviewClean ? { kind: "carried", from, head } : { kind: "none" };
-  if (d.kind === "changed") return { kind: "scoped", from, head, files: d.files };
+  // A prior verdict with open findings is never described as "converged" for the untouched files:
+  // it takes the plain head-current review requirement (fail closed, PR #1502 review).
+  if (d.kind === "changed") return args.reviewClean ? { kind: "scoped", from, head, files: d.files } : { kind: "none" };
   return { kind: "none" };
+}
+
+/** Whether a review verdict is clean for carry purposes — the SAME live-thread reconciliation the
+ * converge-gate and the merge backstop apply (issue #1018): a frozen summary whose linked threads are all
+ * resolved is clean. An unreadable thread set keeps the raw findings (fail CLOSED). */
+export async function reviewVerdictClean(
+  body: string | null | undefined,
+  readThreads: () => Promise<ReviewThread[] | null>,
+): Promise<boolean> {
+  const raw = parseReviewOpenFindings(body);
+  if (raw.length === 0) return true;
+  const threads = await readThreads().catch(() => null);
+  return threads !== null && reconcileReviewOpenFindings(body, threads).length === 0;
+}
+
+/** Whether the live PR state proves required CI green on EXACTLY `head` (PR #1502 review): the
+ * `merge-ready` publish carries no SHA, so a carry must re-pin readiness to the head it carries onto.
+ * GitHub's `CLEAN` merge state means every required check passed on that head; anything else (a
+ * different head, pending/failing checks, an unreadable state) fails closed. */
+export function headCiGreen(
+  st: { headRefOid: string | null; mergeStateStatus: string; failingChecks: number; pendingCheckNames: readonly string[] } | null | undefined,
+  head: string,
+): boolean {
+  return (
+    st != null &&
+    (st.headRefOid ?? "").trim() === head.trim() &&
+    head.trim() !== "" &&
+    st.mergeStateStatus.toUpperCase() === "CLEAN" &&
+    // `-1` = the REST transport can't enumerate checks; GitHub's CLEAN alone then vouches for them.
+    st.failingChecks <= 0 &&
+    st.pendingCheckNames.length === 0
+  );
 }
 
 /** Pure: the PR timeline comment for a carried review. */
@@ -56,9 +92,8 @@ export function rebaseCarriedComment(d: { from: string; head: string }): string 
 export function rebaseScopedComment(d: { from: string; head: string; files: readonly string[] }): string {
   return (
     `nano-review: scoped ${d.head.slice(0, 7)} from ${d.from.slice(0, 7)} (rebase resolved conflicts by hand)\n\n` +
-    `The rebase changed this PR's own diff, so a review round runs on the conflict resolution only ` +
-    `(\`git range-diff ${d.from.slice(0, 7)}...${d.head.slice(0, 7)}\`). Changed files: ${d.files.join(", ")}. ` +
-    `The rest of the PR keeps its converged review verdict.`
+    `The rebase changed this PR's own diff, so a full head-current review round runs. Focus on the ` +
+    `conflict resolution (\`git range-diff ${d.from.slice(0, 7)}...${d.head.slice(0, 7)}\`) in: ${d.files.join(", ")}.`
   );
 }
 
@@ -66,5 +101,5 @@ export function rebaseScopedComment(d: { from: string; head: string; files: read
 export function rebaseDecisionDetail(d: Exclude<RebaseReviewDecision, { kind: "none" }>): string {
   return d.kind === "carried"
     ? `clean rebase: review verdict of ${d.from} carried to ${d.head} (PR diff unchanged)`
-    : `rebase resolved conflicts by hand: review scoped to ${d.files.join(", ")} (range-diff ${d.from}...${d.head})`;
+    : `rebase resolved conflicts by hand: review required; conflict resolution in ${d.files.join(", ")} (range-diff ${d.from}...${d.head})`;
 }
