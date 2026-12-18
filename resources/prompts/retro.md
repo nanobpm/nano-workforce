@@ -101,6 +101,36 @@ Rules:
 - `branch` — the promotion branch you committed to, for `filed` (always set it).
 - `summary` — a short human-readable result naming the lessons you promoted (or why you skipped).
 
+### Optional: `processObservations` — feed-forward process hypotheses
+
+Alongside the promotion, you MAY add a `processObservations` array: within-epic observations about
+the *process* (decomposition, waves, gates, hand-offs) for the ProcessOS domain-signal plane. They
+are **hypotheses** the plane measures across epics — never fixes, never cross-epic claims. Omit the
+field when you have none.
+
+```json
+"processObservations": [
+  {
+    "observation": "9 stations each shipped an independent package, consolidated to 1 post-epic.",
+    "role": "decision",
+    "classHint": "redundant-recompute",
+    "scope": { "wave": 0, "actor": "planner" },
+    "evidence": ["owner/repo#217 (9→1 consolidation, 0 external consumers of the split)"],
+    "candidateAction": "planner: gate new published units on a consumer-facing justification",
+    "confidence": 0.8
+  }
+]
+```
+
+- `observation` (required) — the within-epic finding.
+- `role` — one of `knowledge`, `claim`, `constraint`, `defect`, `handoff`, `decision`, `note`
+  (anything else is recorded as `note`). `classHint` — optional generic pattern class
+  (`redundant-recompute`, `contention`, `defect`, …). Never an app-specific kind.
+- `scope` — flat dimensions such as `wave` and `actor` (the authoring task).
+- `evidence` — the blackboard entries, deltas, escalations or PRs it is derived from.
+- `candidateAction` — the process change it suggests. `confidence` — 0..1.
+- The app stamps every observation `origin: "agent-retro"`; you do not set it.
+
 You are advisory: you never block a fleet, and every change you propose is a human's to accept.
 Promote what will genuinely save the next contributor time; leave the rest.
 

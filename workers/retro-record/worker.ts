@@ -9,6 +9,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { recordRetro } from "../../app/retro.ts";
+import { parseProcessObservations, recordRetroObservations } from "../../app/retroObservations.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
@@ -60,7 +61,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
     report,
   });
 
-  app.log.info(`retro-record: ${planKey} — status=${status}${prKey ? ` pr=${prKey}` : branch && status === "filed" ? ` pr=pending(${branch})` : ""}`);
+  // Issue #85: the optional feed-forward of typed within-epic process hypotheses (absent-safe).
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const observations = parseProcessObservations((job.variables as Record<string, unknown>).processObservations);
+  await recordRetroObservations(app.data, planKey, observations);
+
+  app.log.info(`retro-record: ${planKey} — status=${status}${prKey ? ` pr=${prKey}` : branch && status === "filed" ? ` pr=pending(${branch})` : ""}${observations.length ? ` observations=${observations.length}` : ""}`);
   return {};
 };
 
