@@ -350,7 +350,7 @@ test("porcelain gh commands map to the pool they actually spend (issue #1429)", 
   for (const c of ["run list", "run view", "workflow run", "release create", "release view", "pr diff", "gist create", "secret set", "variable set", "cache list", "ruleset list"]) {
     assertEquals(ghCommandPool(c), "core", c);
   }
-  for (const c of ["pr view", "pr checks", "issue comment", "pr list", "repo view", "api graphql"]) {
+  for (const c of ["pr view", "pr checks", "issue comment", "pr list", "repo view", "api graphql", "release list", "gist list"]) {
     assertEquals(ghCommandPool(c), "graphql", c);
   }
   assertEquals(ghCommandPool("run"), "core");

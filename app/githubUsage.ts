@@ -82,7 +82,8 @@ export function ghCommandClass(args: readonly string[]): string {
   return verb && !verb.startsWith("-") ? `${first} ${verb}` : first;
 }
 
-/** `gh` command groups whose porcelain is REST-backed (core pool) for every verb: Actions (`run`,
+/** `gh` command groups whose porcelain is REST-backed (core pool) for every verb except the
+ * `GRAPHQL_COMMANDS` exceptions below: Actions (`run`,
  * `workflow`, `cache`), releases, gists, repo secrets/variables, rulesets, keys, attestations. */
 const REST_GROUPS: ReadonlySet<string> = new Set([
   "run", "workflow", "cache", "release", "gist", "secret", "variable", "ruleset",
@@ -92,12 +93,17 @@ const REST_GROUPS: ReadonlySet<string> = new Set([
 /** Individual `<group> <verb>` classes that hit REST although their group is mostly GraphQL. */
 const REST_COMMANDS: ReadonlySet<string> = new Set(["pr diff"]);
 
+/** Individual `<group> <verb>` classes that run on GraphQL although their group is otherwise REST-backed:
+ * `release list` (`RepositoryReleaseList`) and `gist list` (`GistList`) query GraphQL in gh. */
+const GRAPHQL_COMMANDS: ReadonlySet<string> = new Set(["release list", "gist list"]);
+
 /** The quota pool a `gh` command class spends — the ONE per-command-class pool table (issue #1429).
  * `api rest` and the REST-backed porcelain above → core; everything else gh does (pr/issue/repo verbs,
  * `api graphql`) runs on GraphQL, the default. `version`/`other` touch no pool. */
 export function ghCommandPool(command: string): string {
   if (command === "version" || command === "other") return "none";
   if (command === "api rest" || REST_COMMANDS.has(command)) return "core";
+  if (GRAPHQL_COMMANDS.has(command)) return "graphql";
   const group = command.split(" ")[0] ?? "";
   return REST_GROUPS.has(group) ? "core" : "graphql";
 }
