@@ -167,3 +167,16 @@ test("recordAdmittedPlanDep rejects a self-edge", async () => {
   );
   assertEquals(tables.get("admitted_plan_deps") ?? [], []);
 });
+
+// Issue #895 regression (review): the encoder must be a STRICT `=== true` check, not truthiness. A
+// runtime non-boolean (an untyped JSON caller) must stage 0 on insert and never widen an opted-out row.
+for (const bogus of [1, 2, "true", Number.NaN, {}, "1"]) {
+  test(`recordAdmittedEpic fails closed on non-boolean opt-in ${JSON.stringify(bogus)}`, async () => {
+    const { data, tables } = memData();
+    const inserted = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: bogus } as any);
+    assertEquals(inserted.auto_resolve_escalations, 0, "a non-boolean opt-in stages 0 on insert");
+    const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: bogus } as any);
+    assertEquals(retried.auto_resolve_escalations, 0, "a non-boolean retry cannot widen an opted-out row");
+    assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0);
+  });
+}
