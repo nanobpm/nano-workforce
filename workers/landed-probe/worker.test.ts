@@ -114,17 +114,31 @@ test("landed-probe: a timer-won non-conflict eviction is recorded through the ca
   const seen: PrState[] = [];
   const rec = async (st: PrState) => {
     seen.push(st);
+    return null;
   };
   const dropped = { ...base, mergeQueueEntry: false };
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, rec)).landedVerdict, "evicted");
   assertEquals(seen.length, 1);
-  // A conflict / closed PR is not a merge-group failure: not recorded.
+  // A conflicting departure is classified too (a person may have removed it; issue #1465) — the
+  // classifier itself skips the failed-job lookup for a DIRTY head. A closed PR is not recorded.
   await probe("a/b", 1, "", fake({ ...dropped, mergeStateStatus: "DIRTY" }), noComments, 0, rec);
   await probe("a/b", 1, "", fake({ ...base, state: "closed" }), noComments, 0, rec);
-  assertEquals(seen.length, 1);
+  assertEquals(seen.length, 2);
   // A recorder failure still re-arms.
   const boom = async () => {
     throw new Error("x");
   };
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, boom)).landedVerdict, "evicted");
+});
+
+test("landed-probe: an eviction (conflicting too) is classified and reports the dequeued mergeStatus (#1465)", async () => {
+  const seen: string[] = [];
+  const rec = async (st: PrState) => {
+    seen.push(st.mergeStateStatus ?? "");
+    return "dequeued:manual";
+  };
+  const out = await probe("a/b", 1, "", fake({ ...base, mergeStateStatus: "DIRTY" }), noComments, 0, rec);
+  assertEquals(out.landedVerdict, "evicted");
+  assertEquals(out.mergeStatus, "dequeued:manual");
+  assertEquals(seen, ["DIRTY"]);
 });

@@ -128,6 +128,7 @@
           <nano:extend name="landedVerdict" type="string" />
           <nano:extend name="landedDetail" type="string" optional="true" />
           <nano:extend name="landedExtensions" type="integer" />
+          <nano:extend name="mergeStatus" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="MergeReady" name="merge-ready message payload">
           <nano:extend name="mergeState" type="string" />

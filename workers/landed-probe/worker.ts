@@ -15,8 +15,9 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { dequeuedMergeStatus } from "../../app/mergeQueueRemoval.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
-import { classifyMergeGroupEviction, queuedVerdict } from "../../app/service.ts";
+import { applyEvictionEffects, classifyMergeGroupEviction, queuedVerdict } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.landed-probe"];
@@ -24,6 +25,8 @@ type In = WorkerInputs["pr.landed-probe"];
 interface Verdict {
   landedVerdict: Out["landedVerdict"];
   landedDetail: string;
+  /** The truthful `dequeued:<reason>` status of an evicted PR (issue #1465). */
+  mergeStatus?: string;
 }
 
 interface Out extends Record<string, unknown> {
@@ -32,11 +35,14 @@ interface Out extends Record<string, unknown> {
   landedDetail: string;
   /** Consecutive `queued` extensions so far (reset to 0 on any other verdict). */
   landedExtensions: number;
+  /** `dequeued:<reason>` on an eviction, so the PR never keeps reporting `queued` (issue #1465). */
+  mergeStatus?: string;
 }
 
 type PrState = NonNullable<Awaited<ReturnType<typeof fetchPrState>>>;
-/** Records a non-conflict queue drop into the merge-group eviction ledger (issue #1391). */
-export type EvictionRecorder = (st: PrState) => Promise<unknown>;
+/** Records a queue drop into the merge-group eviction ledger (issue #1391) and applies the poller's
+ *  shared eviction effects (issue #1465), returning the `mergeStatus` to report (null: unknown). */
+export type EvictionRecorder = (st: PrState) => Promise<string | null>;
 
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
 
@@ -84,8 +90,10 @@ async function verdict(
   // A non-conflict queue drop may be a merge-GROUP failure: record it through the poller's canonical
   // classifier BEFORE re-arming, so a timer-won eviction still counts toward skew detection and the
   // cycle cap (issue #1391). Best-effort: a failure re-arms as before.
-  if (v === "evicted" && st.mergeStateStatus !== "DIRTY" && recordEviction !== null) {
-    await recordEviction(st).catch(() => null);
+  // Every confirmed departure is classified (a person may dequeue a conflicting PR too; issue #1465).
+  if (v === "evicted" && recordEviction !== null) {
+    const mergeStatus = await recordEviction(st).catch(() => null);
+    if (mergeStatus !== null) return { landedVerdict: v, landedDetail: v, mergeStatus };
   }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
   // Still open and not merged: ask Mergify's (edited-in-place) status comment whether the PR is
@@ -102,7 +110,10 @@ async function verdict(
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { repo, prNumber, prKey, landedExtensions } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
-  const record: EvictionRecorder = (st) => classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token);
+  const record: EvictionRecorder = async (st) => {
+    const skew = await classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token).catch(() => null);
+    return dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs);
+  };
   const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record);
   app.log.info("landed-probe: landing timeout fired — re-read PR state", { prKey, ...out });
   return out;

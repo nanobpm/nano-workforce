@@ -146,3 +146,19 @@ test("manual: a person's removal records a `manual` decision once, escalates, an
   // … and once routed (escalated), it is consumed.
   assertEquals(pendingSkewRoute([...rows, { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], HEAD), null);
 });
+
+test("applyEvictionEffects: one shared effect set — a fresh re-queue comments once, a replay does not (#1465 review)", async () => {
+  const { applyEvictionEffects } = await import("./service.ts");
+  const posted: string[] = [];
+  const post = async (_r: string, _n: number | string, _t: string, body: string) => {
+    posted.push(body);
+  };
+  const record = { head: "a", checks: ["ci"], attribution: "unattributed" as const, decision: "transient" as const, excerpt: "" };
+  const skew = { decision: "transient" as const, record, fresh: true, failures: [{ name: "ci", excerpt: "", url: "https://example.com/j/1" }], removal: "failed_checks" as const };
+  const a = await applyEvictionEffects("o/r", 1, "", {}, skew, post);
+  assertEquals(a.dequeuedAs, "failed_checks");
+  assertEquals(posted.length, 1);
+  await applyEvictionEffects("o/r", 1, "", {}, { ...skew, fresh: false }, post);
+  assertEquals(posted.length, 1);
+  assertEquals((await applyEvictionEffects("o/r", 1, "", { mergeStateStatus: "DIRTY" }, null, post)).dequeuedAs, "conflict");
+});

@@ -9,7 +9,7 @@
 // {@link MERGE_GROUP_FAILED_OUTCOME} row carrying the failing merge-group checks, the PR head and a
 // DECISION derived here (pure, no I/O):
 //   • `innocent`  — the failure is attributed to a batch-mate (positive evidence only: its changed
-//     files are named in the log and ours are not): re-enqueue, never counted, never escalated.
+//     files are named in the log and ours are not): re-enqueue; it still spends the retry budget.
 //   • `transient` — first failure on this head, or a different failure than last time: re-enqueue.
 //   • `skew`      — the same check failed on two consecutive counted evictions of an unchanged,
 //     green head: route to a fix round (merge main + fix) or, out of budget, escalate.
@@ -151,24 +151,27 @@ export function decideEviction(
   cap: number = EVICTION_CYCLE_CAP,
 ): EvictionDecision {
   if (current.failures.length === 0) return "transient"; // not a check failure (conflict, manual dequeue, …)
-  if (current.attribution === "innocent") return "innocent";
-  // Issue #1465: the failure is the PR's OWN — the logs name its files, or a failing merge-group job
-  // also fails on its head — so re-queueing cannot help: send it back to a fix round now.
+  // Issue #1465: the failure is the PR's OWN — a failing merge-group job also fails on its head, or the
+  // logs name its files — so re-queueing cannot help: send it back to a fix round now. Evaluated
+  // BEFORE the innocent short-circuit, so a batch-mate in flight can never mask an own-head failure.
   const own = new Set(current.ownFailing ?? []);
   if (current.attribution === "culprit" || current.failures.some((f) => own.has(f.name))) return "own-failure";
-  // Prior COUNTED evictions of this PR, newest first, ACROSS retries and head changes (so re-pushing
-  // cannot reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh.
+  // Prior evictions of this PR, newest first, ACROSS retries and head changes (so re-pushing cannot
+  // reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh. EVERY
+  // re-queue — innocent ones included — spends the retry budget, so repeated unrelated failures can
+  // never re-queue indefinitely; only `manual` rows (never re-queued) are excluded.
   const prior: EvictionRecord[] = [];
   for (const r of byIdDesc(rows)) {
     if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
-    if (rec === null) continue;
-    if (rec.decision === "innocent" || rec.decision === "manual") continue;
+    if (rec === null || rec.decision === "manual") continue;
     prior.push(rec);
   }
   if (prior.length + 1 >= cap) return "cap";
-  const last = prior[0];
+  if (current.attribution === "innocent") return "innocent";
+  // Skew compares against the last eviction charged to THIS PR (a batch-mate's failure is no evidence).
+  const last = prior.find((p) => p.decision !== "innocent");
   if (current.headGreen && last !== undefined && last.head === current.head && current.failures.some((f) => last.checks.includes(f.name))) return "skew";
   return "transient";
 }
@@ -204,6 +207,9 @@ export function pendingSkewRoute(rows: readonly AuditRow[], head: string | null)
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
     if (rec === null || rec.decision === "innocent") continue;
+    // A person's dequeue stays in force across head changes until a routing marker consumes it
+    // (issue #1465): a push after the removal must never silently re-queue behind them.
+    if (rec.decision === "manual") return rec;
     if (rec.head !== head) return null; // head changed since: the skew no longer applies
     return ROUTED_DECISIONS.has(rec.decision) ? rec : null;
   }

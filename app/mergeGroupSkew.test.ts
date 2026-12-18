@@ -1,5 +1,6 @@
 // Issue #1391: a deterministic merge-group failure (skew vs main) must route to a fix round instead
-// of re-enqueueing forever; a transient one still re-enqueues; an innocent batch-mate is never counted.
+// of re-enqueueing forever; a transient one still re-enqueues; an innocent batch-mate re-enqueues
+// but still spends the retry budget (issue #1465).
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
@@ -52,13 +53,28 @@ test("the evict→re-enqueue cycle is capped without a head change", () => {
   assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
 });
 
-test("innocent batch-mates are neither counted nor routed; a routing marker resets the count", () => {
+test("innocent batch-mates re-enqueue but spend the retry budget; they are no skew evidence; a routing marker resets", () => {
   const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "innocent" as const };
   assertEquals(decideEviction([row(1, [mig], "transient")], cur), "innocent");
-  // Innocent rows don't count towards a later skew.
+  // Issue #1465 review: repeated innocent evictions count toward the cap — never re-queue forever.
+  assertEquals(decideEviction([row(1, [mig], "innocent"), row(2, [mig], "innocent")], cur), "cap");
+  // Innocent rows are no evidence of a skew on this PR.
   const counted = { ...cur, attribution: "unattributed" as const };
-  assertEquals(decideEviction([row(1, [mig], "innocent"), row(2, [mig], "innocent")], counted), "transient");
+  assertEquals(decideEviction([row(1, [mig], "innocent")], counted), "transient");
   assertEquals(decideEviction([row(1, [mig], "transient"), { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], counted), "transient");
+});
+
+test("own-head failure wins over an innocent attribution (issue #1465 review)", () => {
+  const cur = { head: HEAD, headGreen: false, failures: [mig], attribution: "innocent" as const, ownFailing: ["check-migrations"] };
+  assertEquals(decideEviction([], cur), "own-failure");
+});
+
+test("a manual dequeue stays pending across a head change until routed (issue #1465 review)", () => {
+  const manual = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  assertEquals(pendingSkewRoute([manual], "b".repeat(40))?.decision, "manual");
+  assertEquals(pendingSkewRoute([manual, { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], "b".repeat(40)), null);
+  // A check-failure decision still expires on a head change.
+  assertEquals(pendingSkewRoute([row(1, [mig], "skew")], "b".repeat(40)), null);
 });
 
 test("attribution: the log naming our file is culprit; naming a batch-mate's, or another PR's group, is innocent", () => {
@@ -114,7 +130,7 @@ test("recordMergeGroupEviction: two deterministic evictions of a green head reco
   assertEquals(rows.length, 2);
 });
 
-test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and never routes", async () => {
+test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent, then caps the re-queues", async () => {
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
     lockKey: "t",
@@ -127,8 +143,9 @@ test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and 
     },
   };
   const st = { headRefOid: HEAD, failingCheckNames: [] };
-  for (let i = 0; i < 4; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "innocent");
+  for (let i = 0; i < EVICTION_CYCLE_CAP - 1; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "innocent");
   assertEquals(pendingSkewRoute(rows, HEAD), null);
+  assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "cap");
 });
 
 test("recordMergeGroupEviction: a retried classification of the SAME merge group never double-counts (PR #1395 review)", async () => {

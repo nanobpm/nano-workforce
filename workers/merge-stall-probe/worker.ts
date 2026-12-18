@@ -209,12 +209,20 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // merge-group skew/cap decision must enter fix-ci, not `ready` → attempt-merge (re-enqueue).
   // Retry-safe (issue #1391 review): a marker this SAME job wrote before a failed completion replays.
   let skewOverride: ReturnType<typeof replayableSkewRoute> = null;
-  if (mergeState === "ready" && st.headRefOid) {
+  // Issue #1465: a person's pending queue removal overrides ANY verdict (escalate, never remediate
+  // behind them); check-failure routes still only override `ready`.
+  if (st.headRefOid) {
     const rows = await Promise.resolve()
       .then(() => app.data.table("merges", "id").find({ pr_key: job.variables.prKey }))
       .catch(() => []);
-    skewOverride = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
-    if (skewOverride !== null) mergeState = skewOverride.route.decision === "manual" ? MANUAL_DEQUEUE_STATE : "blocked";
+    const o = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
+    if (o !== null && o.route.decision === "manual") {
+      skewOverride = o;
+      mergeState = MANUAL_DEQUEUE_STATE;
+    } else if (o !== null && mergeState === "ready") {
+      skewOverride = o;
+      mergeState = "blocked";
+    }
   }
 
   let updatePending = false;
