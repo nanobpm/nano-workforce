@@ -461,3 +461,24 @@ test("review reserve (#1421): a measured pass cost above the spendable window bu
   }
   resetGithubBudgetForTests();
 });
+
+test("full-pass priority (#1421): a rolled quota window makes the deferred full pass due before any review sweep", async () => {
+  const { githubPassDue, scheduleNextGithubPass, fullPassDelayForQuotas, fullPassFundable } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  // A measured cost (4,800) above the spendable budget is clamped to 4,750 — a fresh window funds
+  // exactly one pass, so a single review-sweep point spent first would leave it unfundable.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "200", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  scheduleNextGithubPass(fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW), NOW);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 60_000)), false);
+  // Between the reset and the reset+5s deadline the full pass is ALREADY due, so the poll loop
+  // admits it (fundable on the full window) instead of granting a review-only sweep first.
+  const afterReset = new Date(reset * 1000 + 1000);
+  assertEquals(githubPassDue(afterReset), true);
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(reset + 3600) }), afterReset);
+  assertEquals(fullPassFundable(githubQuotaPools(), afterReset), true);
+  resetGithubBudgetForTests();
+});

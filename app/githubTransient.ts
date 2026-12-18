@@ -461,15 +461,28 @@ export function reviewPassAllowed(baseMs: number, qs: GithubQuota[] = githubQuot
 /** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
  * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
 let nextGithubPassAt: number | null = null;
+/** The earliest quota-window reset (consumed pools) known when the pass was scheduled. Once it
+ * passes, the pacing computed for the old window is stale and the refilled window belongs to the
+ * full pass FIRST (issue #1421): otherwise a review-only sweep between the reset and the
+ * `reset + 5s` deadline could spend the headroom a clamped full-pass cost needs and starve it. */
+let scheduledWindowResetAt: number | null = null;
 
-/** True when the quota-paced GitHub stages are due this pass. */
+/** True when the quota-paced GitHub stages are due this pass: the paced deadline has passed, or a
+ * quota window has rolled over since the pass was scheduled (full-pass priority on a new window). */
 export function githubPassDue(now: Date = new Date()): boolean {
-  return nextGithubPassAt === null || now.getTime() >= nextGithubPassAt;
+  if (nextGithubPassAt === null || now.getTime() >= nextGithubPassAt) return true;
+  return scheduledWindowResetAt !== null && now.getTime() >= scheduledWindowResetAt;
 }
 
 /** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
 export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
   nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
+  scheduledWindowResetAt = null;
+  for (const q of pools.values()) {
+    if (!q.consumed || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
+    const t = q.resetAt.getTime();
+    if (scheduledWindowResetAt === null || t < scheduledWindowResetAt) scheduledWindowResetAt = t;
+  }
 }
 
 interface CachedGet {
@@ -489,6 +502,7 @@ export function resetGithubBudgetForTests(): void {
   reviewPassStart = null;
   reviewPassOverlapped = false;
   nextGithubPassAt = null;
+  scheduledWindowResetAt = null;
   lastReviewSweepAt = null;
   etagCache.clear();
 }
