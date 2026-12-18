@@ -5,7 +5,7 @@
 // open), it reports `issueOpenAfterDelivery` so the scope classifier judges whether to close the issue,
 // and the run escalates otherwise — instead of leaving every readiness gate on that issue wedged.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { checkDeliveredIssue } from "../../app/deliveredIssue.ts";
+import { checkDeliveredIssue, DeliveredIssueUnreadableError } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
 import { classifyGithubError } from "../../app/githubTransient.ts";
@@ -30,6 +30,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   } catch (err) {
     // Transient (rate limit, network): throw so the job retries. Permanent (e.g. a deleted issue or
     // PR): there is nothing this run can settle, so end quietly rather than park on an incident.
+    // An unreadable response (no transport) is ALWAYS retried: ending here would skip the settlement
+    // for good, since the settle row already excludes this incarnation from future polls.
+    if (err instanceof DeliveredIssueUnreadableError) throw err;
     const failure = classifyGithubError(err);
     if (failure.transient) throw err;
     app.log.warn("delivered-issue-check: permanent GitHub read failure — nothing to settle", { featureKey: job.variables.featureKey, detail: failure.detail });

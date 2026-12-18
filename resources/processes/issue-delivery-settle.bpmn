@@ -87,6 +87,26 @@
         </zeebe:properties>
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
+          <zeebe:input source="=featureKey" target="guardFeatureKey" />
+          <zeebe:input source="=repo" target="guardRepo" />
+          <zeebe:input source="=issue" target="guardIssue" />
+          <zeebe:input source="=issueNumber" target="guardIssueNumber" />
+          <zeebe:input source="=prKey" target="guardPrKey" />
+          <zeebe:input source="=deliveredPrs" target="guardDeliveredPrs" />
+          <zeebe:input source="=if is defined(runProcessKey) then runProcessKey else null" target="guardRunProcessKey" />
+          <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
+          <zeebe:output source="=guardFeatureKey" target="featureKey" />
+          <zeebe:output source="=guardRepo" target="repo" />
+          <zeebe:output source="=guardIssue" target="issue" />
+          <zeebe:output source="=guardIssueNumber" target="issueNumber" />
+          <zeebe:output source="=guardPrKey" target="prKey" />
+          <zeebe:output source="=guardDeliveredPrs" target="deliveredPrs" />
+          <zeebe:output source="=guardRunProcessKey" target="runProcessKey" />
+          <zeebe:output source="=guardAgentSlaTimeout" target="agentSlaTimeout" />
+          <zeebe:output source="=null" target="issueOpenResolution" />
+          <zeebe:output source="=null" target="issueOpenNote" />
+          <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete = true else false" target="issueDeliveryComplete" />
+          <zeebe:output source="=if is defined(issueDeliveryReason) then issueDeliveryReason else null" target="issueDeliveryReason" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>s_open</bpmn:incoming>

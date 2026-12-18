@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
@@ -50,7 +50,9 @@ export async function runDeliveredIssueSettle(
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest("delivered-issue-settle.rest", process.env.GITHUB_TOKEN ?? "");
-  const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: job.jobKey });
+  // Keyed by THIS settle instance, so its human task reads its own question (never a successor's).
+  const settleInstanceKey = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
+  const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: settleEscalationJobKey(settleInstanceKey, String(job.jobKey)) });
   const runProcessKey = job.variables.runProcessKey ?? "";
   // An instance started before the incarnation was carried has no key to compare: treat it as owning.
   const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey) : Promise.resolve(true));

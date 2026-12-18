@@ -6,10 +6,14 @@ import {
   installIssueSettle,
   issueSettleSubjects,
   listUnsettledMergedRuns,
-  releaseIssueSettle,
+  DeliveredIssueUnreadableError,
+  settleEscalationJobKey,
+  settleEscalationQuestion,
   closeDeliveredIssue,
   DELIVERED_ISSUE_CLOSE_MARKER,
   decideSettle,
+  deliveredIssueCloseBody,
+  noteRemainingScope,
   gateTargetHandle,
   gateTargetsFromProbeTargetVar,
   gateTargetsFromProbeVar,
@@ -63,9 +67,42 @@ test("close: posts the evidence comment linking the PRs, then closes as complete
 });
 
 test("close: a retried job never posts the evidence comment twice", async () => {
-  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body: `${DELIVERED_ISSUE_CLOSE_MARKER}\nx` }], "PATCH repos/o/r/issues/7": {} });
-  await closeDeliveredIssue(rest, "o/r", 7, [], null, "operator");
+  const body = deliveredIssueCloseBody(["https://github.com/o/r/pull/9"], null, "operator");
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body }], "PATCH repos/o/r/issues/7": {} });
+  await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/9"], null, "operator");
   assert.ok(!calls.some((c) => c.startsWith("POST")));
+});
+
+test("close: a LATER delivery (issue reopened, new PR) still records its own evidence", async () => {
+  const old = deliveredIssueCloseBody(["https://github.com/o/r/pull/9"], null, "classifier");
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body: old }], "POST repos/o/r/issues/7/comments": { id: 2 }, "PATCH repos/o/r/issues/7": {} });
+  await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/12"], null, "classifier");
+  assert.ok(calls.some((c) => c.startsWith("POST") && c.includes("pull/12")));
+  assert.ok(old.includes(DELIVERED_ISSUE_CLOSE_MARKER));
+});
+
+test("check: an unreadable issue or PR response is retryable, never 'nothing to settle'", async () => {
+  const nullIssue = fakeRest({ "GET repos/o/r/issues/7": null, "GET repos/o/r/pulls/9": { merged: true } });
+  await assert.rejects(checkDeliveredIssue(nullIssue.rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+  const nullPr = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": null });
+  await assert.rejects(checkDeliveredIssue(nullPr.rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+});
+
+test("close/remaining: an unreadable comments page throws instead of posting a possible duplicate", async () => {
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": null });
+  await assert.rejects(closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier"), /unreadable/);
+  await assert.rejects(noteRemainingScope(rest, "o/r", 7, ["u"], "docs"), /unreadable/);
+  assert.ok(!calls.some((c) => c.startsWith("POST")));
+});
+
+test("settle question: read by settlement instance, never a successor's newer escalation", () => {
+  const rows = [
+    { id: 1, job_key: settleEscalationJobKey("900", "j1"), question: "mine" },
+    { id: 2, job_key: "j-successor", question: "successor's question" },
+    { id: 3, job_key: settleEscalationJobKey("901", "j2"), question: "other settle" },
+  ];
+  assert.equal(settleEscalationQuestion(rows, "900"), "mine");
+  assert.equal(settleEscalationQuestion(rows, "902"), null);
 });
 
 test("decideSettle: operator answer wins; classifier complete closes; else escalate", () => {
@@ -124,7 +161,7 @@ test("close: the settlement marker is found past the first 100 comments (paginat
     if (method !== "GET") return {};
     const page = Number(new URL(`https://x/${path}`).searchParams.get("page"));
     if (page === 1) return Array.from({ length: 100 }, () => ({ body: "noise" }));
-    return [{ body: `${DELIVERED_ISSUE_CLOSE_MARKER} done` }];
+    return [{ body: deliveredIssueCloseBody(["u"], null, "classifier") }];
   };
   await closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier");
   assert.ok(!calls.some((c) => c.startsWith("POST")), "marker on page 2 → no duplicate comment");
@@ -137,7 +174,6 @@ const passDeps = (over: Partial<Parameters<typeof pollDeliveredIssueSettle>[0]>,
   adopt: async () => null,
   start: async () => "900",
   install: async (r: MergedRunRow, t: string, k: string) => void log.push(`install ${r.feature_key} ${t} ${k}`),
-  release: async (r: MergedRunRow, t: string) => void log.push(`release ${r.feature_key} ${t}`),
   newToken: () => "tok",
   agentSlaTimeout: "PT1H",
   ...over,
@@ -167,7 +203,7 @@ test("poll pass: starts one settle instance per unstarted merged run, and un-cla
     ),
   );
   assert.deepEqual(started, ["o/r#1"]);
-  assert.deepEqual(log, ["claim o/r#1 tok", "install o/r#1 tok 900", "claim o/r#4 tok", "release o/r#4 tok"]);
+  assert.deepEqual(log, ["claim o/r#1 tok", "install o/r#1 tok 900", "claim o/r#4 tok"], "a rejected start keeps its claim (stale recovery adopts any instance it created)");
 });
 
 test("poll pass: a failed install after a successful start KEEPS the claim (no duplicate settlement)", async () => {
@@ -249,8 +285,6 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   await installIssueSettle(data, run, "t3", "900");
   assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]]);
   assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "an installed key is never stale");
-  await releaseIssueSettle(data, run, "t3");
-  assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]], "release only drops a claim");
   // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
   db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();
   assert.deepEqual(

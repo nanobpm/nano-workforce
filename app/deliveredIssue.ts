@@ -24,7 +24,9 @@ import { handleOfIssueStateCommand } from "./readiness.ts";
  *  opened merged and the scope classifier did not judge the delivery complete. Human-only. */
 export const ISSUE_OPEN_AFTER_DELIVERY_ELEMENT = "issue-open-after-delivery";
 
-/** Hidden marker on the close-with-evidence comment, so a retried job never posts it twice. */
+/** Hidden marker on the close-with-evidence comment. Deduplication matches the COMPLETE body (which names
+ *  this delivery's PRs), so a retried job never posts it twice while a later delivery after a reopen still
+ *  records its own evidence. */
 export const DELIVERED_ISSUE_CLOSE_MARKER = "<!-- nano-workforce:delivered-issue-close -->";
 /** Hidden marker on the operator's remaining-scope note. */
 export const DELIVERED_ISSUE_REMAINING_MARKER = "<!-- nano-workforce:delivered-issue-remaining -->";
@@ -40,19 +42,32 @@ export interface DeliveredIssueCheck {
   readonly prUrls: readonly string[];
 }
 
+/** Thrown when GitHub gave no readable answer (no transport / a non-object body). It is ALWAYS retryable:
+ *  the settle row already excludes this incarnation from future polls, so answering "nothing to settle"
+ *  on an unreadable response would skip the settlement for good. */
+export class DeliveredIssueUnreadableError extends Error {
+  constructor(what: string) {
+    super(`delivered-issue check: unreadable GitHub response for ${what} (no transport or malformed body); retrying`);
+    this.name = "DeliveredIssueUnreadableError";
+  }
+}
+
 /** Read GitHub: is `repo#issueNumber` still open while every PR in `prKeys` merged? An unparseable PR key,
  *  an unmerged PR, an empty PR list, or a closed issue all answer `none` (nothing to settle). Read errors
- *  propagate so the durable job retries instead of silently skipping the check. */
+ *  — and an UNREADABLE response ({@link DeliveredIssueUnreadableError}) — propagate so the durable job
+ *  retries instead of silently skipping the check. */
 export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber: number, prKeys: readonly (string | null | undefined)[]): Promise<DeliveredIssueCheck> {
   const none: DeliveredIssueCheck = { state: "none", prUrls: [] };
   const prs = prKeys.map((k) => parsePr(k)).filter((p) => p !== null);
   if (prs.length === 0 || prs.length !== prKeys.filter((k) => typeof k === "string" && k.trim() !== "").length) return none;
   const issue = rec(await rest("GET", `repos/${repo}/issues/${issueNumber}`));
-  if (!issue || issue.pull_request || str(issue.state) !== "open") return none;
+  if (!issue) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber}`);
+  if (issue.pull_request || str(issue.state) !== "open") return none;
   const urls: string[] = [];
   for (const pr of prs) {
     const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
-    if (!pull || (pull.merged !== true && !str(pull.merged_at))) return none;
+    if (!pull) throw new DeliveredIssueUnreadableError(pr.url);
+    if ((pull.merged !== true && !str(pull.merged_at))) return none;
     urls.push(pr.url);
   }
   return { state: "open-after-delivery", prUrls: urls };
@@ -81,7 +96,8 @@ const COMMENT_PAGE_LIMIT = 50;
 async function hasComment(rest: Rest, repo: string, n: number, marker: string): Promise<boolean> {
   for (let page = 1; page <= COMMENT_PAGE_LIMIT; page++) {
     const list = await rest("GET", `repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
-    if (!Array.isArray(list)) return false;
+    // An unreadable page cannot prove absence: throw (the job retries) rather than post a duplicate.
+    if (!Array.isArray(list)) throw new Error(`comments on ${repo}#${n} are unreadable (no GitHub transport); cannot prove the settlement marker is absent`);
     if (list.some((c) => str(rec(c)?.body).includes(marker))) return true;
     if (list.length < 100) return false;
   }
@@ -106,9 +122,10 @@ export function deliveredIssueCloseBody(prUrls: readonly string[], reason: strin
   ].join("\n");
 }
 
-/** Post the evidence comment (idempotent) and close the issue as completed. */
+/** Post the evidence comment (idempotent per delivery: keyed on the complete body) and close the issue. */
 export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, prUrls: readonly string[], reason: string | null, by: "classifier" | "operator"): Promise<void> {
-  await postOnce(rest, repo, n, DELIVERED_ISSUE_CLOSE_MARKER, deliveredIssueCloseBody(prUrls, reason, by));
+  const body = deliveredIssueCloseBody(prUrls, reason, by);
+  await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
   if (closed === null || closed === undefined) throw new Error(`closing ${repo}#${n} did not happen (no GitHub transport)`);
 }
@@ -121,9 +138,7 @@ export async function noteRemainingScope(rest: Rest, repo: string, n: number, pr
     "",
     note.trim(),
   ].join("\n");
-  if (await hasComment(rest, repo, n, body)) return;
-  const posted = await rest("POST", `repos/${repo}/issues/${n}/comments`, { body });
-  if (posted === null || posted === undefined) throw new Error(`comment on ${repo}#${n} was not posted (no GitHub transport)`);
+  await postOnce(rest, repo, n, body, body);
 }
 
 /** What the settle step does, decided purely from the classifier verdict and the operator's answer. An
@@ -238,7 +253,6 @@ export interface DeliveredIssuePassDeps {
   adopt: (token: string) => Promise<string | null | undefined>;
   start: (variables: IssueSettleStart) => Promise<string>;
   install: (run: MergedRunRow, token: string, key: string) => Promise<void>;
-  release: (run: MergedRunRow, token: string) => Promise<void>;
   newToken: () => string;
   agentSlaTimeout: string;
 }
@@ -285,8 +299,9 @@ export async function pollDeliveredIssueSettle(deps: DeliveredIssuePassDeps): Pr
         settleClaim: token,
       });
     } catch (err) {
-      // Nothing was created: un-claim so the next pass retries instead of waiting out the stale window.
-      await deps.release(run, token);
+      // A rejected start does NOT prove nothing was created (the engine can commit and lose the response).
+      // Keep the claim: once stale, the recovery path ADOPTS any instance this token created before ever
+      // re-creating one, so an ambiguous failure can never yield a duplicate settlement.
       console.error(`[poller] issue-delivery settle ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
@@ -368,12 +383,6 @@ export async function installIssueSettle(data: DataLayer, run: MergedRunRow, tok
     .exec(`UPDATE feature_issue_settles SET settle_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [key, run.feature_key, run.process_key, `${ISSUE_SETTLE_CLAIM}:${token}`]);
 }
 
-/** Drop the claim holding `token` after a start that created nothing, so the next pass retries. */
-export async function releaseIssueSettle(data: DataLayer, run: MergedRunRow, token: string): Promise<void> {
-  await data
-    .open()
-    .exec(`DELETE FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [run.feature_key, run.process_key, `${ISSUE_SETTLE_CLAIM}:${token}`]);
-}
 
 /** Settle instance key → feature key, for the Tasks-inbox subject link (claims and sentinels excluded). */
 export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, string>> {
@@ -386,4 +395,17 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
 export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string): Promise<boolean> {
   const [row] = await data.open().query<{ process_key: string | null; status: string }>(`SELECT process_key, status FROM feature_runs WHERE feature_key = ?`, [featureKey]);
   return !!row && row.process_key === runProcessKey && row.status === "merged";
+}
+
+/** The `feature_escalations.job_key` a settle instance records its question under: prefixed with the settle
+ *  instance key, so its human task reads ITS OWN question — never a successor run's newer escalation on the
+ *  same feature. */
+export const settleEscalationJobKey = (settleInstanceKey: string, jobKey: string): string => `settle:${settleInstanceKey}:${jobKey}`;
+
+/** The newest question a settle instance recorded (rows of the feature's escalation log), or null. */
+export function settleEscalationQuestion(rows: readonly { id?: number | null; job_key?: string | null; question?: string | null }[], settleInstanceKey: string): string | null {
+  const prefix = `settle:${settleInstanceKey}:`;
+  const own = rows.filter((r) => typeof r.job_key === "string" && r.job_key.startsWith(prefix) && typeof r.question === "string" && r.question.trim() !== "");
+  own.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
+  return own.at(-1)?.question ?? null;
 }

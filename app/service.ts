@@ -56,7 +56,7 @@ import {
 import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
-import { claimIssueSettle, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, releaseIssueSettle, withReadinessTargetNotes } from "./deliveredIssue.ts";
+import { claimIssueSettle, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
@@ -9368,9 +9368,9 @@ async function reconcileEscalationInboxPass(
         break;
       case ISSUE_OPEN_AFTER_DELIVERY_ELEMENT:
         // Issue #1511: `delivered-issue-settle` appends the question (naming the merged PRs) before parking.
-        question =
-          latestFeatureEscalationQuestion(await featureEscalations(data).find({ feature_key: subjectKey })) ??
-          issueOpenAfterDeliveryQuestion(subjectKey, []);
+        // Read by THIS settle instance: a redispatched successor's newer feature escalation must not
+        // replace this delivery decision's question.
+        question = settleEscalationQuestion(await featureEscalations(data).find({ feature_key: subjectKey }), processInstanceKey) ?? issueOpenAfterDeliveryQuestion(subjectKey, []);
         break;
       case PLAN_REVIEW_ELEMENT:
         question = latestPlanReviewFindings(await planReviews(data).find({ plan_key: subjectKey }));
@@ -10424,7 +10424,6 @@ async function pollOncePass(
         return String(processInstanceKey);
       },
       install: (run, token, key) => installIssueSettle(data, run, token, key),
-      release: (run, token) => releaseIssueSettle(data, run, token),
       newToken: () => randomUUID(),
       agentSlaTimeout: AGENT_SLA_TIMEOUT,
     });
