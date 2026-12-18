@@ -545,7 +545,17 @@ export async function rebindRepoLocksIn(
     byRepo.set(normaliseRepo(repo), g);
   }
   for (const g of byRepo.values()) {
-    if (!g.live.some((_, i) => g.liveRows[i]?.runKey !== toKey)) continue; // nothing live to move here
+    if (!g.live.some((_, i) => g.liveRows[i]?.runKey !== toKey)) {
+      // No live source row: the target already owns the hold. Still move its incarnation binding to the
+      // successor, so a delayed cancel of the replaced instance cannot release the successor's lock.
+      if (successorProcessKey !== undefined && g.live.some((r) => r.process_key !== successorProcessKey)) {
+        await q.exec(
+          `UPDATE "repo_locks" SET "process_key" = ?, "rev" = ? WHERE "run_key" = ? AND "state" IN ('held','queued') AND "repo" IN (${g.liveRows.map(() => "?").join(",")})`,
+          [successorProcessKey, g.rev + 1, toKey, ...g.liveRows.map((r) => r.repo)],
+        );
+      }
+      continue;
+    }
     const m = coalesceLockRows(g.live);
     const repo = g.spelling ?? g.live[0]?.repo ?? "";
     // A fresh incarnation: any reconciler observation taken before this rebind no longer matches.

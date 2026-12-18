@@ -16,7 +16,6 @@ import {
   isRepoLockFenced,
   LOCK_GRANTED_MESSAGE,
   prLockLiveness, rebindRepoLocks, rebindRepoLocksIn, reconcileRepoLocks, releaseRepoLocksOf, repoLockDeps, tryRepoLock, withLockFence, withRepoLock } from "./repoLockReconciler.ts";
-
 registerCanonicalProjections();
 
 const NOW = "2026-12-16T00:00:00Z";
@@ -970,4 +969,17 @@ test("a rebind moves the lock's process_key binding to the successor: a late can
   );
   await rebindRepoLocks(data, "q1", "o/s#1");
   assert.equal(db.prepare(`SELECT process_key FROM repo_locks WHERE run_key='o/s#1'`).get()?.process_key, null);
+});
+
+test("PR #1331 review: a successor rebind onto a target-only live hold moves its binding, so a late cancel of the replaced instance cannot release it", async () => {
+  const { data, db } = fresh();
+  seedLock(db, "o/r", "o/r#77", "exclusive", "held", "1");
+  db.prepare(`UPDATE repo_locks SET process_key='old1' WHERE run_key='o/r#77'`).run();
+  seedLock(db, "o/r", "p1", "shared", "released", "0");
+  await rebindRepoLocks(data, "p1", "o/r#77", "new2");
+  const row = db.prepare(`SELECT process_key, state FROM repo_locks WHERE run_key='o/r#77'`).get();
+  assert.deepEqual({ ...row }, { process_key: "new2", state: "held" });
+  const { engine } = fakeEngine();
+  assert.equal(await releaseRepoLocksForProcess(data, engine, "old1"), 0);
+  assert.deepEqual(locks(db).map((r) => ({ ...r })), [{ run_key: "o/r#77", state: "held" }]);
 });
