@@ -4634,6 +4634,14 @@ export async function openDepsWaitSubscriptions(
  * dropped out of the `waiting_deps` scan (a transient GitHub read failure, a missing/mis-staged row,
  * an edge deleted by hand) is still woken on the next pass. Rows at `waiting_deps` are left to the
  * canonical block-1 pass. Returns the woken prKeys. */
+/** Row statuses the engine-side deps reconcile may act on: merge-stage statuses only (fail closed). */
+const DEPS_RECONCILE_STATUSES: ReadonlySet<string> = new Set(["waiting_deps", "waiting_merge", "merging", "queued"]);
+
+function parsePrKey(prKey: string): { repo: string; number: number } | null {
+  const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(prKey);
+  return m?.[1] && m[2] ? { repo: m[1], number: Number(m[2]) } : null;
+}
+
 export async function reconcileStrandedDepsWaiters(
   data: DataLayer,
   engine: EngineClient,
@@ -4649,16 +4657,33 @@ export async function reconcileStrandedDepsWaiters(
     try {
       if (skip.has(prKey)) continue; // block 1 already decided it this pass
       const row = await prs(data).get(prKey);
-      if (row?.status === "waiting_deps") continue; // block 1 owns it
+      // Fail closed on ownership: only an absent row or a MERGE-stage status may belong to this
+      // waiter. A review-stage / handoff / terminal status (`converging` while finalize is still
+      // handing off, a successor's `waiting_review`, `escalated`, …) is never touched.
+      if (row && !DEPS_RECONCILE_STATUSES.has(row.status)) continue;
+      const parsed = row ? null : parsePrKey(prKey);
+      if (!row && parsed === null) continue; // unparseable correlation key: cannot restore a row
       const done = await withDependencyLock(prKey, async () => {
         if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
         if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
         const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
-        // A row present at another status is CAS-flipped to `merging` from the status read above (the
-        // canonical flip); an absent row (missing from the read model) is woken by a bare publish.
         if (row) return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
-        await engine.publishMessage(message);
-        return true;
+        // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
+        // so `arm-merge` (which only updates an existing row) moves it into the `waiting_merge` scan.
+        if (parsed === null || (await prs(data).get(prKey))) return false;
+        const ts = now();
+        await prs(data).insert({
+          pr_key: prKey,
+          repo: parsed.repo,
+          number: parsed.number,
+          url: `https://github.com/${parsed.repo}/pull/${parsed.number}`,
+          status: "waiting_deps",
+          current_round: 0,
+          process_key: processKey,
+          created_at: ts,
+          updated_at: ts,
+        });
+        return await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", message);
       });
       if (done) {
         woken.push(prKey);
@@ -4695,6 +4720,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   const depsVisited = new Set<string>();
   for (const pr of await prs(data).find({ status: "waiting_deps" })) {
     const prKey = pr.pr_key;
+    // Marked visited only once block 1 has DECIDED (no throw): a waiter whose own GitHub read fails
+    // stays eligible for the engine-side reconcile below in this same pass (issue #1489 review).
     depsVisited.add(prKey);
     try {
       // Out-of-band terminal FIRST: a PR merged/closed outside the loop while parked at `wait-deps`
@@ -4736,6 +4763,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (!cleared) continue;
       console.log(`[poller] deps cleared -> ${prKey}`);
     } catch (err) {
+      depsVisited.delete(prKey);
       console.error(`[poller] deps ${prKey}: ${err}`);
     }
   }

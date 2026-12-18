@@ -153,9 +153,30 @@ test("a waiter whose own GitHub read fails as its last dependency merges is woke
   stores["pull_requests"] = [prRow("o/r#100", 100, "waiting_deps")];
   stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
   const states = new Map<number, Live>([[200, "merged"]]);
-  // Pass 1: the waiter's own read fails (transient).
+  // The waiter's own read fails (and may keep failing); the engine reconcile wakes it in the same pass.
   await pass(data, engine, stub(states, new Set([100])) as typeof fetch);
-  // Pass 2: GitHub is back; the waiter must still be tracked and woken.
-  await pass(data, engine, stub(states, new Set()) as typeof fetch);
   assertEquals(messages.filter((m) => m.name === "deps-cleared").length, 1);
+});
+
+for (const status of ["converging", "converged", "waiting_review", "reviewing", "escalated", "merged", "abandoned"]) {
+  test(`a waiter whose row is at non-merge-stage status ${status} is never touched`, async () => {
+    const { data, stores } = memData();
+    const { engine, messages } = recordingEngine();
+    stores["pull_requests"] = [prRow("o/r#100", 100, status)];
+    await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+    assertEquals(messages.length, 0);
+    assertEquals(stores["pull_requests"]?.[0]?.status, status);
+  });
+}
+
+test("a missing row is restored (owned by the waiter) before the wake, so arm-merge re-arms the poller", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+  assertEquals(messages.length, 1);
+  const row = stores["pull_requests"]?.find((r) => r.pr_key === "o/r#100");
+  assertEquals([row?.repo, row?.number, row?.process_key, row?.status], ["o/r", 100, "PI-1", "merging"]);
+  // arm-merge updates the existing row; the next pass's waiting_merge scan now sees it.
+  await data.table("pull_requests", "pr_key").update("o/r#100", { status: "waiting_merge" });
+  assertEquals((await data.table("pull_requests", "pr_key").find({ status: "waiting_merge" })).length, 1);
 });
