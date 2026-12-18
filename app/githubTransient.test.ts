@@ -482,3 +482,45 @@ test("full-pass priority (#1421): a rolled quota window makes the deferred full 
   assertEquals(fullPassFundable(githubQuotaPools(), afterReset), true);
   resetGithubBudgetForTests();
 });
+
+test("full-pass admission (#1421): offset core/graphql resets cannot starve the full pass beyond one window", async () => {
+  const { admitFullPass, FULL_PASS_MAX_DEFERRAL_MS } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const sec = (d: Date) => Math.floor(d.getTime() / 1000);
+  const rec = (resource: string, remaining: number, reset: number, at: Date) =>
+    recordGithubQuota(hdrs({ "x-ratelimit-resource": resource, "x-ratelimit-limit": "5000", "x-ratelimit-remaining": String(remaining), "x-ratelimit-reset": String(reset) }), at);
+  rec("core", 5000, sec(NOW) + 3600, NOW);
+  rec("graphql", 5000, sec(NOW) + 1800, NOW);
+  beginGithubQuotaPass();
+  rec("core", 200, sec(NOW) + 3600, NOW);
+  rec("graphql", 200, sec(NOW) + 1800, NOW);
+  endGithubQuotaPass();
+  // Staggered windows: whenever one pool has just refilled, review sweeps have spent the other.
+  let admitted = false;
+  let t = NOW.getTime();
+  for (let i = 1; i <= 8 && !admitted; i++) {
+    t += 30 * 60_000;
+    const at = new Date(t);
+    const fresh = i % 2 === 1 ? "graphql" : "core";
+    const spent = fresh === "graphql" ? "core" : "graphql";
+    rec(fresh, 5000, sec(at) + 3600, at);
+    rec(spent, 4000, sec(at) + 1800, at);
+    admitted = admitFullPass(githubQuotaPools(), at);
+    if (!admitted) assert(t - NOW.getTime() - 30 * 60_000 < FULL_PASS_MAX_DEFERRAL_MS, "deferred beyond the bound");
+  }
+  assert(admitted, "full pass never admitted under offset resets");
+  resetGithubBudgetForTests();
+});
+
+test("full-pass admission (#1421): the deferral bound never admits a pass against an exhausted pool", async () => {
+  const { admitFullPass, FULL_PASS_MAX_DEFERRAL_MS } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 7200;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "1000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(admitFullPass(githubQuotaPools(), NOW), false);
+  assertEquals(admitFullPass(githubQuotaPools(), new Date(NOW.getTime() + FULL_PASS_MAX_DEFERRAL_MS + 1)), false);
+  resetGithubBudgetForTests();
+});

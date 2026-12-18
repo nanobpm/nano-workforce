@@ -504,6 +504,7 @@ export function resetGithubBudgetForTests(): void {
   nextGithubPassAt = null;
   scheduledWindowResetAt = null;
   lastReviewSweepAt = null;
+  fullPassDeferredSince = null;
   etagCache.clear();
 }
 
@@ -725,4 +726,30 @@ export function fullPassFundable(qs: GithubQuota[], now: Date = new Date()): boo
       q.resetAt !== null &&
       q.resetAt.getTime() > now.getTime(),
   );
+}
+
+/** Upper bound on how long a due full pass may be deferred for lack of measured-cost headroom: one
+ * full quota window. Beyond it the pass is admitted on any live headroom so its cost is REMEASURED. */
+export const FULL_PASS_MAX_DEFERRAL_MS = 3_600_000;
+let fullPassDeferredSince: number | null = null;
+
+/** Issue #1421: the poll loop's full-pass admission. `fullPassFundable` alone can starve forever when
+ * independently-resetting pools (`core`/`graphql`) refill at offset times: each refill is spent by the
+ * other pool's review sweeps before both are simultaneously full, so a large measured cost is never
+ * admitted — and, since no pass runs, never remeasured. Bounded: once a due pass has been deferred
+ * for `FULL_PASS_MAX_DEFERRAL_MS`, it is admitted whenever no consumed pool is exhausted in its live
+ * window, and that pass remeasures the cost. Call once per tick on which the full pass is due. */
+export function admitFullPass(qs: GithubQuota[], now: Date = new Date()): boolean {
+  if (fullPassFundable(qs, now)) {
+    fullPassDeferredSince = null;
+    return true;
+  }
+  if (fullPassDeferredSince === null) fullPassDeferredSince = now.getTime();
+  if (now.getTime() - fullPassDeferredSince < FULL_PASS_MAX_DEFERRAL_MS) return false;
+  const exhausted = qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+  if (exhausted) return false;
+  fullPassDeferredSince = null;
+  return true;
 }

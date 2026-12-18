@@ -28,11 +28,7 @@ import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
-<<<<<<< HEAD
-import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
-=======
-import { beginGithubQuotaPass, endGithubQuotaPass, fullPassDelayForQuotas, fullPassFundable, githubPassDue, githubQuotaPools, markReviewSweep, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
->>>>>>> 131b18e (chore(poller): scope review-only prefetch to waiters and revalidate quota each tick)
+import { admitFullPass, beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
@@ -239,8 +235,9 @@ async function pollLoop(): Promise<void> {
   await sampleGhQuota();
   const due = githubPassDue();
   // A due full pass is re-validated against the live quota (reserve carved out) and deferred if
-  // review sweeps have drained what it needs since it was scheduled.
-  const github = due && fullPassFundable(githubQuotaPools());
+  // review sweeps have drained what it needs since it was scheduled — bounded, so offset pool resets
+  // can never starve it beyond one window (the admitted pass remeasures its cost).
+  const github = due && admitFullPass(githubQuotaPools());
   if (due && !github) scheduleNextGithubPass(fullPassDelayForQuotas(POLL_MS, githubQuotaPools()));
   // Review sweeps draw on the reserved budget, so pacing never suppresses them.
   const reviews = github || reviewSweepDue(githubQuotaPools(), POLL_MS);
