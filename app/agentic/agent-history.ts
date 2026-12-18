@@ -187,6 +187,40 @@ export async function listAgentInstances(
   return { generatedAt: new Date().toISOString(), ...listEnvelope(instances) };
 }
 
+/** How long one engine agent-instance list is shared between callers (issue #1491). Every open
+ *  Cockpit tab polls the list every ~2 s, and each unfiltered page is ~100 items x ~20 KB; serving
+ *  every caller from one read per window bounds the gateway cost to one page per TTL, however many
+ *  tabs are open. */
+export const AGENT_INSTANCE_LIST_TTL_MS = 15_000;
+
+/** A shared, single-flight, TTL-bounded {@link listAgentInstances}: concurrent and repeated calls with
+ *  the same reader and query within `ttlMs` share ONE engine read. A failed read is not cached. */
+export function cachedAgentInstanceLister(
+  ttlMs: number = AGENT_INSTANCE_LIST_TTL_MS,
+  clock: () => number = Date.now,
+): (reader: AgentHistoryReader, query?: AgentInstanceQuery) => Promise<WireAgentInstanceList> {
+  const caches = new WeakMap<AgentHistoryReader, Map<string, { at: number; value: Promise<WireAgentInstanceList> }>>();
+  return (reader, query = {}) => {
+    let cache = caches.get(reader);
+    if (cache === undefined) {
+      cache = new Map();
+      caches.set(reader, cache);
+    }
+    const key = JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId]);
+    const now = clock();
+    const hit = cache.get(key);
+    if (hit && now - hit.at < ttlMs) return hit.value;
+    for (const [k, v] of cache) if (now - v.at >= ttlMs) cache.delete(k);
+    const value = listAgentInstances(reader, query);
+    cache.set(key, { at: now, value });
+    const own = cache;
+    value.catch(() => {
+      if (own.get(key)?.value === value) own.delete(key);
+    });
+    return value;
+  };
+}
+
 /**
  * Read one agent instance's durable conversation history (turns + per-turn metrics) from the engine,
  * projected onto the wire shape and sorted in conversational order — by `loopIteration`, then by the

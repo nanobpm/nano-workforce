@@ -16,6 +16,7 @@ import type {
 import {
   AGENT_INSTANCES_PAGE_LIMIT,
   type AgentHistoryReader,
+  cachedAgentInstanceLister,
   listAgentInstances,
   readAgentHistory,
   toWireInstance,
@@ -175,4 +176,46 @@ test("listAgentInstances sends a bounded, newest-first page — never an unpaged
   assert.deepEqual(reader.instanceQuery?.page, { limit: AGENT_INSTANCES_PAGE_LIMIT });
   assert.deepEqual(reader.instanceQuery?.sort, [{ field: "creationDate", order: "DESC" }]);
   assert.ok(AGENT_INSTANCES_PAGE_LIMIT > 0 && AGENT_INSTANCES_PAGE_LIMIT <= 200);
+});
+
+test("issue #1491: cachedAgentInstanceLister shares one engine read per TTL across callers", async () => {
+  const reader = new FakeReader([instance({ agentInstanceKey: "a" })]);
+  let reads = 0;
+  const counting: AgentHistoryReader = {
+    searchAgentInstancesPage: (q) => {
+      reads += 1;
+      return reader.searchAgentInstancesPage(q);
+    },
+    searchAgentInstanceHistory: (k, f) => reader.searchAgentInstanceHistory(k, f),
+    getAgentInstance: (k) => reader.getAgentInstance(k),
+  };
+  let now = 0;
+  const list = cachedAgentInstanceLister(1000, () => now);
+  await Promise.all([list(counting), list(counting), list(counting)]);
+  assert.equal(reads, 1, "concurrent polls share one read");
+  now = 999;
+  await list(counting);
+  assert.equal(reads, 1, "a poll within the TTL is served from cache");
+  await list(counting, { processInstanceKey: "pi-1" });
+  assert.equal(reads, 2, "a different query is its own read");
+  now = 1000;
+  await list(counting);
+  assert.equal(reads, 3, "the TTL expires");
+});
+
+test("issue #1491: cachedAgentInstanceLister does not cache a failed read", async () => {
+  let reads = 0;
+  const failing: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => {
+      reads += 1;
+      throw new Error("engine down");
+    },
+    searchAgentInstanceHistory: async () => [],
+    getAgentInstance: async () => null,
+  };
+  const list = cachedAgentInstanceLister(1000, () => 0);
+  await assert.rejects(list(failing));
+  await new Promise((r) => setImmediate(r));
+  await assert.rejects(list(failing));
+  assert.equal(reads, 2);
 });
