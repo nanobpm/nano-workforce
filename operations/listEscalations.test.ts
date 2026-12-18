@@ -373,7 +373,11 @@ function resetEngine() {
   };
 }
 function engineReportingTasks(open: { userTaskKey: string; elementId: string; processInstanceKey: string }[]): typeof fetch {
-  return async () => new Response(JSON.stringify({ items: open.map((t) => ({ ...t, state: "CREATED" })) }), { status: 200 });
+  // Honours `page.from` like the real engine: the sweep reads until an EMPTY page (issue #940).
+  return async (_url, init) => {
+    const from: number = JSON.parse(String(init?.body ?? "{}"))?.page?.from ?? 0;
+    return new Response(JSON.stringify({ items: open.slice(from).map((t) => ({ ...t, state: "CREATED" })) }), { status: 200 });
+  };
 }
 
 test("listEscalations: an engine task created while ingestion failed appears after the reconcile (issue #1479)", async () => {
