@@ -966,12 +966,18 @@ test("producer contract skip routing (#1402): a skipped producer is told to popu
   const classify = Object.values(p.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) as Record<string, unknown> | undefined;
   assert(classify, "the classify agent node is seeded");
   const prompt = String(classify!.appendPrompt);
-  assert(prompt.includes(renderProducerContract([], [], [{ name: "verdict", type: "boolean" }])), "the skip-required routing fact (and only it) is named");
+  // Literal assertions, independent of the renderer under test (PR #1438 review).
+  const marker = "When your `status` is `skipped`, you MUST still populate these routing facts non-null";
+  const at = prompt.indexOf(marker);
+  assert(at >= 0, "the skip-routing instruction is rendered");
+  const block = prompt.slice(at).split("\n\n").slice(0, 2).join("\n\n");
+  assert(block.includes("\n- `verdict`"), "the skip-required routing fact is listed in the skip-routing block");
+  assert(!block.includes("`note`"), "a non-routing emit is not listed in the skip-routing block");
   assert(!prompt.includes("- `note`\n"), "a non-routing optional emit is not demanded on skip");
 
   // With a default edge the gate leaves the routing fact optional on a skip, so no such block renders.
   const withDefault: DeliveryGraph = { ...graph, edges: [graph.edges[0]!, { from: "classify", to: "release", default: true }] };
   const q = await prepareOk(withDefault);
   const prompt2 = String(Object.values(q.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) !== undefined ? (Object.values(q.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) as Record<string, unknown>).appendPrompt : "");
-  assert(!prompt2.includes("you MUST still populate these routing facts"), "no skip-routing block when the split has a default");
+  assert(!prompt2.includes("you MUST still populate these routing facts") && !prompt2.includes("routing facts non-null"), "no skip-routing block when the split has a default");
 });
