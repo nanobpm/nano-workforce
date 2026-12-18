@@ -208,20 +208,23 @@ export const MCP_TOOL_COUNT_BUDGET = 68;
  * RAISE PROVENANCE — 101_000 → 102_000 (issue 1262): the read-only `getCapacitySummary` door (see
  * MCP_TOOL_COUNT_BUDGET). Measured 101,470 bytes serialized. Deliberate, documented growth.
  *
- * RAISE PROVENANCE — 102_000 → 103_000 (issue 1259): the `dispatchFollowUp` operation for
- * harvested agent-filed follow-ups. Measured 102,409 bytes serialized. Deliberate, documented
- * growth of a new operator surface.
- */
-/*
  * RAISE PROVENANCE — 102_000 → 102_800 (issue 1345): the read-only `getGithubUsage` door (see
  * MCP_TOOL_COUNT_BUDGET). Measured 102,306 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 102_800 → 104_000 (issue 1259): the `dispatchFollowUp` operation for
+ * harvested agent-filed follow-ups, on top of #1345. Measured 103,457 bytes serialized.
+ * Deliberate, documented growth of a new operator surface.
  */
 /*
  * RAISE PROVENANCE — 102_800 → 103_600 (issue 1375): the optional `probeTimeout` input on the
  * `start_feature` door (an operator-set bound for every readiness probe). Measured 103,405 bytes
  * serialized. Deliberate, documented growth of an existing door's contract.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 103_600;
+/*
+ * RAISE PROVENANCE — 104_000 → 105_000 (issues 1259 + 1375 combined): both the `dispatchFollowUp`
+ * operation and the `probeTimeout` input. Deliberate, documented growth.
+ */
+export const MCP_SURFACE_BYTES_BUDGET = 105_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
