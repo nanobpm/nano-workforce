@@ -3089,7 +3089,7 @@ export async function reconcileReviewTimeout(
   data: DataLayer,
   prKey: string,
   reads: ReviewTimeoutReads,
-  opts: { processInstanceKey?: string | number | null; deadlineMs?: number; canExtend?: boolean } = {},
+  opts: { processInstanceKey?: string | number | null; deadlineMs?: number; canExtend?: boolean; nowMs?: () => number } = {},
 ): Promise<ReviewTimeoutVerdict> {
   const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
   const jobOwner = opts.processInstanceKey ?? null;
@@ -3105,7 +3105,8 @@ export async function reconcileReviewTimeout(
   // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
   const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
-  const startedAt = Date.now();
+  const clock = opts.nowMs ?? Date.now;
+  const startedAt = clock();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"deadline">((resolve) => {
     timer = setTimeout(() => resolve("deadline"), deadlineMs);
@@ -3168,7 +3169,7 @@ export async function reconcileReviewTimeout(
       if (beforeRequest !== "held") return beforeRequest;
       // Bound the transport by the REMAINING shared budget (issue #1470 review), so a request started
       // near the deadline is cancelled with it instead of completing after the reconcile escalated.
-      const remainingMs = deadlineMs - (Date.now() - startedAt);
+      const remainingMs = deadlineMs - (clock() - startedAt);
       if (remainingMs > 0) rerequested = await bounded(reads.requestReview(repo, number, remainingMs)).catch(() => null);
     }
     const held = await recheck();

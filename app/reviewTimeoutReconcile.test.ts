@@ -346,10 +346,12 @@ test("#1470 reconcile: no re-request when the extension budget is exhausted", as
 test("#1470 reconcile: the re-request transport gets only the remaining shared budget", async () => {
   const { data } = memData(waiting());
   let got = -1;
+  // A mocked clock (no real sleep): the reads "take" 60 ms of a 200 ms budget deterministically.
+  let t = 1_000;
   await reconcileReviewTimeout(data, "o/r#1", reads({
-    fetchReviews: async () => { await new Promise((r) => setTimeout(r, 60)); return []; },
+    fetchReviews: async () => { t += 60; return []; },
     reviewPending: async () => false,
     requestReview: async (_r, _n, timeoutMs) => { got = timeoutMs; return "requested"; },
-  }), { deadlineMs: 200 });
-  assert(got > 0 && got <= 150, String(got));
+  }), { deadlineMs: 200, nowMs: () => t });
+  assertEquals(got, 140);
 });
