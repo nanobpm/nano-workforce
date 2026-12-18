@@ -4579,6 +4579,42 @@ export async function fetchIsDraft(
   }
 }
 
+/** Total number of draft-state transitions (`ConvertToDraftEvent` + `ReadyForReviewEvent`) on a PR's
+ * timeline, or `null` when unreadable (PR #1480 review). The app's draft toggle snapshots this BEFORE it
+ * converts, so a later restore can prove the PR's current draft is exactly the app's own convert (count
+ * + 1) and never override a person's LATER conversion. Dual-transport; bounded by `timeoutMs`; never throws. */
+export async function fetchDraftTransitionCount(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<number | null> {
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){totalCount}}}}",
+  );
+  const parse = (raw: unknown): number | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const total = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "totalCount");
+    return typeof total === "number" && Number.isInteger(total) && total >= 0 ? total : null;
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-transition-count" });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-draft-transition-count",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
+  } catch {
+    return null;
+  }
+}
+
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
 

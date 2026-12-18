@@ -90,6 +90,7 @@ import {
   fetchBranchHead,
   fetchDefaultBranch,
   fetchDraftHold,
+  fetchDraftTransitionCount,
   fetchIssueState,
   fetchLatestCopilotReview,
   fetchMergeGroupFailures,
@@ -4163,6 +4164,25 @@ export async function promoteDraftUnlessHeld(
  * (PR #1480 review). */
 export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
 
+/** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
+export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
+
+/** The persisted restore intent: `toggle-pending:<head>@<transitions before the convert>`. */
+export function togglePendingMarker(head: string, transitionsBefore: number): string {
+  return `${TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
+}
+
+/** Pure: parse a restore intent. A marker without a valid snapshot (`before: null`) can never prove the
+ * current draft is the app's own convert, so its restore fails CLOSED into the hold-aware path. */
+export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null } | null {
+  if (!value?.startsWith(TOGGLE_PENDING_PREFIX)) return null;
+  const rest = value.slice(TOGGLE_PENDING_PREFIX.length);
+  const at = rest.lastIndexOf("@");
+  if (at < 0) return { head: rest, before: null };
+  const n = Number(rest.slice(at + 1));
+  return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null };
+}
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -4174,25 +4194,33 @@ export async function maybeEnsureFreshHeadRun(
   pr: PullRequest,
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
+  readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
 ): Promise<boolean> {
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
   // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
   const lastAction = pr.fresh_head_run_head;
-  if (lastAction?.startsWith(TOGGLE_PENDING_PREFIX)) {
-    const pendingHead = lastAction.slice(TOGGLE_PENDING_PREFIX.length);
+  const pending = parseTogglePending(lastAction);
+  if (pending) {
+    const pendingHead = pending.head;
     if (!st.isDraft) {
       // Restored (by us or a human): settle the intent; the head's nudge already fired.
       await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
       return false;
     }
-    if (pendingHead === st.headRefOid) {
+    // Bind the bypass to the app's OWN transition: the timeline must hold exactly one more draft
+    // transition than before our convert. Any later human convert (or unreadable count) means the
+    // current draft may be a person's hold → fall through to the hold-aware path, never override it.
+    const ownConvert =
+      pending.before !== null && pendingHead === st.headRefOid && (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
+    if (ownConvert) {
       const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
       if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
       console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
       return restored;
     }
-    // A pending intent for an OLD head never un-drafts a new head: fall through to the normal (hold-aware) path.
+    // A pending intent for an OLD head (or an intervening transition) never bypasses the hold:
+    // fall through to the normal (hold-aware) path.
   }
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
@@ -4206,10 +4234,19 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
     return false;
   }
+  let toggleUnprovable = false;
   if (action === "toggle" && st.headRefOid) {
-    await prs(data).update(prKey, { fresh_head_run_head: `${TOGGLE_PENDING_PREFIX}${st.headRefOid}`, updated_at: now() });
+    // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
+    // be proven app-owned later), fall back below like a refused toggle.
+    const before = await readTransitionCount(repo, number).catch(() => null);
+    if (before === null) {
+      toggleUnprovable = true;
+      console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: draft transitions unreadable -> ${prKey}`);
+    } else {
+      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(st.headRefOid, before), updated_at: now() });
+    }
   }
-  const first = await ensure(repo, number, action).catch((): FreshHeadRunResult => false);
+  const first = toggleUnprovable ? false : await ensure(repo, number, action).catch((): FreshHeadRunResult => false);
   if (first === "stranded") {
     console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
     return false;
@@ -5684,8 +5721,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           // Only a SAME-head app-owned pending toggle bypasses the hold; any other draft keeps the guard.
           reconcilePendingToggle: async () =>
             protocol !== null &&
-            pr.fresh_head_run_head === `${TOGGLE_PENDING_PREFIX}${st.headRefOid}` &&
-            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)),
+            parseTogglePending(pr.fresh_head_run_head)?.head === st.headRefOid &&
+            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
         });
         if (promotion === "held") {
           console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
@@ -5707,7 +5744,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
         // actionable escalation rather than looping forever.
         if (protocol) {
-          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)) {
+          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))) {
             continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
           }
         }
@@ -5741,7 +5778,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
         // request must never starve the head run that the required checks are waiting on.
         if (protocol) {
-          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token));
+          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token));
         }
         try {
           const asked = await ensureHeadReviewRequested(data, prKey, repo, number, token);

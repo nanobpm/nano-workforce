@@ -13,7 +13,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { maybeEnsureFreshHeadRun, type PullRequest, TOGGLE_PENDING_PREFIX } from "./service.ts";
+import { maybeEnsureFreshHeadRun, type PullRequest, TOGGLE_PENDING_PREFIX, togglePendingMarker } from "./service.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 
@@ -224,6 +224,8 @@ const READY_OR_REOPEN = parseMergeProtocol({
   land: { method: "mergify-queue" },
   requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }],
 });
+/** Draft transitions on the timeline: 2 before the app's convert, 3 after it. */
+const COUNT = async (): Promise<number> => 3;
 const absentOnReadyHead = (): PrState =>
   draftState({ isDraft: false, mergeStateStatus: "BLOCKED", totalChecks: 2, presentCheckNames: ["CodeQL", "Mergify Merge Queue"] });
 
@@ -234,12 +236,12 @@ test("maybeEnsureFreshHeadRun: required checks absent on a non-draft head → dr
     actions.push(act);
     return true;
   };
-  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), ensure, async () => false);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), ensure, async () => false, COUNT);
   assertEquals(ret, true);
   assertEquals(actions, ["toggle"]);
   assertEquals(row().fresh_head_run_head, "h1");
   // Next pass, same head: checks still absent, but the nudge already fired → wait (no repeat).
-  const again = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), row(), ensure, async () => false);
+  const again = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), row(), ensure, async () => false, COUNT);
   assertEquals(again, false);
   assertEquals(actions, ["toggle"]);
 });
@@ -250,7 +252,7 @@ test("maybeEnsureFreshHeadRun: a refused draft toggle falls back to close+reopen
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
     actions.push(act);
     return act === "reopen";
-  }, async () => false);
+  }, async () => false, COUNT);
   assertEquals(ret, true);
   assertEquals(actions, ["toggle", "reopen"]);
   assertEquals(row().fresh_head_run_head, "h1");
@@ -262,7 +264,7 @@ test("maybeEnsureFreshHeadRun: a ready-only protocol does not fall back to reope
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "waiting", draftState({ isDraft: false, totalChecks: 0 }), prRow(), async (_r, _n, act) => {
     actions.push(act);
     return false;
-  }, async () => false);
+  }, async () => false, COUNT);
   assertEquals(ret, false);
   assertEquals(actions, ["toggle"]);
   assertEquals(row().fresh_head_run_head, null);
@@ -278,14 +280,14 @@ test("maybeEnsureFreshHeadRun: a stranded toggle persists restore intent and doe
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
     actions.push(act);
     return act === "toggle" ? "stranded" : true;
-  }, async () => false);
+  }, async () => false, COUNT);
   assertEquals(ret, false);
   assertEquals(actions, ["toggle"]);
-  assertEquals(row().fresh_head_run_head, `${TOGGLE_PENDING_PREFIX}h1`);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle on a now-draft PR is restored next pass despite the hold read", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: `${TOGGLE_PENDING_PREFIX}h1` };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2) };
   const { data, row } = memData(pending);
   const actions: string[] = [];
   let holdRead = false;
@@ -295,7 +297,7 @@ test("maybeEnsureFreshHeadRun: a pending toggle on a now-draft PR is restored ne
   }, async () => {
     holdRead = true;
     return true;
-  });
+  }, COUNT);
   assertEquals(ret, true);
   assertEquals(actions, ["ready"]);
   assertEquals(holdRead, false);
@@ -303,33 +305,68 @@ test("maybeEnsureFreshHeadRun: a pending toggle on a now-draft PR is restored ne
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle whose restore fails again stays pending", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: `${TOGGLE_PENDING_PREFIX}h1` };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2) };
   const { data, row } = memData(pending);
-  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async () => false, async () => true);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async () => false, async () => true, COUNT);
   assertEquals(ret, false);
-  assertEquals(row().fresh_head_run_head, `${TOGGLE_PENDING_PREFIX}h1`);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 2));
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle on a PR already ready is settled without acting", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: `${TOGGLE_PENDING_PREFIX}h1` };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2) };
   const { data, row } = memData(pending);
   const actions: string[] = [];
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
     actions.push(act);
     return true;
-  }, async () => false);
+  }, async () => false, COUNT);
   assertEquals(ret, false);
   assertEquals(actions, []);
   assertEquals(row().fresh_head_run_head, "h1");
 });
 
 test("maybeEnsureFreshHeadRun: a pending toggle for an OLD head never un-drafts the new head", async () => {
-  const pending = { ...prRow(), fresh_head_run_head: `${TOGGLE_PENDING_PREFIX}h0` };
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h0", 2) };
   const { data } = memData(pending);
   const actions: string[] = [];
   await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async (_r, _n, act) => {
     actions.push(act);
     return true;
-  }, async () => true);
+  }, async () => true, COUNT);
   assertEquals(actions, []);
+});
+
+// PR #1480 review: the pending-restore bypass is bound to the app's OWN convert. A person converting the
+// same head back to draft after our toggle (count moved past before+1), a stale count, or a legacy marker
+// with no snapshot must fall through to the hold-aware path and never mark the PR ready.
+for (const [label, marker, count] of [
+  ["an intervening human convert", togglePendingMarker("h1", 2), 5],
+  ["an unreadable transition count", togglePendingMarker("h1", 2), null],
+  ["a marker without a snapshot", "toggle-pending:h1", 3],
+  ["a malformed snapshot", "toggle-pending:h1@x", 3],
+] as const) {
+  test(`maybeEnsureFreshHeadRun: a pending toggle with ${label} honours the human hold`, async () => {
+    const pending = { ...prRow(), fresh_head_run_head: marker };
+    const { data, row } = memData(pending);
+    const actions: string[] = [];
+    const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async (_r, _n, act) => {
+      actions.push(act);
+      return true;
+    }, async () => true, async () => count);
+    assertEquals(ret, false);
+    assertEquals(actions, []);
+    assertEquals(row().fresh_head_run_head, marker);
+  });
+}
+
+test("maybeEnsureFreshHeadRun: an unreadable transition count skips the toggle (falls back to reopen)", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, async () => null);
+  assertEquals(ret, true);
+  assertEquals(actions, ["reopen"]);
+  assertEquals(row().fresh_head_run_head, "h1");
 });
