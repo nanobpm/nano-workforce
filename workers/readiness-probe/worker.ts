@@ -11,6 +11,7 @@
 // target/output is redacted before logging (ADR 0004 pinned decision 2).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { listEnvelope } from "../../app/apiShape.ts";
+import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/dependencyStates.ts";
 import { getLineage } from "../../app/lineage.ts";
 import {
   defaultProbeExec,
@@ -206,7 +207,14 @@ export function __setProbeExecForTest(exec: ProbeExec | undefined): ProbeExec | 
 }
 
 function resolveProbeExec(): ProbeExec {
-  return probeExecOverride ?? defaultProbeExec();
+  return probeExecOverride ?? withDependencyStates(defaultProbeExec(), sharedDependencyStates());
+}
+
+/** Give the executor the batched `blockedOn` dependency read (issue #1509). An executor that already
+ * supplies one (a test seam) keeps it. */
+export function withDependencyStates(exec: ProbeExec, batcher: DependencyStateBatcher): ProbeExec {
+  if (exec.readDependencyState) return exec;
+  return { ...exec, readDependencyState: (repo, number) => batcher.lookup({ repo, number }) };
 }
 
 /** Give the executor an in-process lineage read over the app's own data (issue #1141), so an `epic`
@@ -221,6 +229,7 @@ export function withLineage(
   return {
     httpGet: (url, headers) => exec.httpGet(url, headers),
     run: (command, env) => exec.run(command, env),
+    ...(exec.readDependencyState ? { readDependencyState: exec.readDependencyState } : {}),
     readLineage: async (root) => {
       const thread = await read(data, root);
       return listEnvelope(thread ? [thread] : []);

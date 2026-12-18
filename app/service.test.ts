@@ -2368,6 +2368,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       convergeOnly: successorVars.convergeOnly,
       maxRounds: successorVars.maxRounds,
       blockedOn: null,
+      readiness: null,
       autoResolveEscalations: successorVars.autoResolveEscalations === true,
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,

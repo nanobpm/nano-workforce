@@ -138,6 +138,10 @@
       "handler": "workers/persist-round/worker.ts"
     },
     {
+      "taskType": "pr.adversarial-triage",
+      "handler": "workers/adversarial-triage/worker.ts"
+    },
+    {
       "taskType": "pr.capture-head",
       "handler": "workers/capture-head/worker.ts"
     },

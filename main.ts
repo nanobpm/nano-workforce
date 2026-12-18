@@ -19,6 +19,7 @@
 // the code-first twin) so the automated review stays decoupled from the orchestration.
 import { Server } from "node:http";
 import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urban";
+import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
@@ -132,7 +133,14 @@ if (httpServer instanceof Server) {
       // read model, so the relay slice can key a captured agent session on the element INSTANCE it
       // occupied (unambiguous across a looping / retried job), not just the static element id. A
       // narrow closure — the agentic families never hold the engine handle itself.
-      resolveElementInstance: makeElementInstanceResolver(engine),
+      // #1509: every lookup is scoped to the job's process instance — when the relay does not know it,
+      // it is read from the durable attempt ledger the activation poll fills from the activated jobs.
+      resolveElementInstance: makeElementInstanceResolver(engine, {
+        processInstanceOf: async (jobKey) => {
+          const data = app.data;
+          return data === undefined ? undefined : (await agentJobAttempts(data).get(jobKey))?.process_instance_key;
+        },
+      }),
       log: app.log,
     });
     if (!secure) {

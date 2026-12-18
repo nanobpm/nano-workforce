@@ -1,0 +1,120 @@
+// Issue #1375: a start-feature `probeTimeout` bounds the feature.bpmn readiness preflight. Process test
+// on the WASM engine with its fake clock: a gated run whose intake asked for `probeTimeout: "P2D"` must
+// NOT escalate (`readiness-escalation-pf`) before two days elapse, and must escalate once they have —
+// the run-level bound is what the preflight's `=probeTimeout` boundary timer actually reads.
+import { readFileSync } from "node:fs";
+import { after, test } from "node:test";
+import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { assert, assertEquals } from "#test-assert";
+import { parseFeatureReadiness } from "./featureReadiness.ts";
+
+const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
+const HOUR = 3_600_000;
+
+const engines: WasmEngineClient[] = [];
+after(async () => {
+  await Promise.all(engines.map((e) => e.close()));
+});
+
+async function escalations(engine: WasmEngineClient): Promise<number> {
+  const open = await engine.openUserTasks();
+  return open.filter((t) => t.elementId === "readiness-escalation-pf").length;
+}
+
+test("#1375: probeTimeout P2D — no preflight escalation before two days, one after", async () => {
+  const readiness = parseFeatureReadiness({ blockedOn: ["octo/cat#7"], probeTimeout: "P2D" }, {});
+  assertEquals(readiness.probeTimeout, "P2D");
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+  let probes = 0;
+  await engine.registerWorker("pr.readiness-probe", () => {
+    probes++;
+    return { ready: false };
+  });
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "octo/cat#1",
+      readinessProbes: readiness.probes,
+      probeTimeout: readiness.probeTimeout,
+      // A coarse cadence keeps the fake-clock run cheap; the bound under test is `probeTimeout`.
+      probePollEvery: "PT6H",
+      gateKey: "feature-readiness:octo/cat#1",
+      resolvedArtifacts: null,
+      escalationAssignee: null,
+    },
+  });
+  assert(probes >= 1, "the preflight probed at least once");
+  await engine.advanceTime(47 * HOUR);
+  assertEquals(await escalations(engine), 0, "no escalation before the requested bound elapses");
+  await engine.advanceTime(2 * HOUR);
+  assertEquals(await escalations(engine), 1, "the preflight escalates once the bound elapses");
+});
+
+test("#1375: mixed bounds — each preflight child escalates on its OWN effective timeout", async () => {
+  // A 60s http probe alongside a default (P3D) blockedOn wait: the http child must escalate after its
+  // own minute, not after the run-level maximum.
+  const readiness = parseFeatureReadiness(
+    {
+      readiness: [{ kind: "http", target: "https://example.com/health", poll: { timeoutMs: 60_000 } }],
+      blockedOn: ["octo/cat#7"],
+    },
+    {},
+  );
+  assertEquals(readiness.probeTimeout, "P3D");
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+  await engine.registerWorker("pr.readiness-probe", () => ({ ready: false }));
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "octo/cat#1",
+      readinessProbes: readiness.probes,
+      probeTimeout: readiness.probeTimeout,
+      probePollEvery: "PT6H",
+      gateKey: "feature-readiness:octo/cat#1",
+      resolvedArtifacts: null,
+      escalationAssignee: null,
+    },
+  });
+  await engine.advanceTime(2 * 60_000);
+  assertEquals(await escalations(engine), 1, "the 60s http child escalates on its own bound");
+  await engine.advanceTime(71 * HOUR);
+  assertEquals(await escalations(engine), 1, "the blockedOn child has not reached its P3D bound yet");
+  await engine.advanceTime(2 * HOUR);
+  assertEquals(await escalations(engine), 2, "the blockedOn child escalates at P3D");
+});
+
+for (const timeoutMs of [500, 1500]) {
+  test(`#1375: sub-second remainder (${timeoutMs}ms) rounds UP — never escalates before the requested bound`, async () => {
+    const readiness = parseFeatureReadiness(
+      { readiness: [{ kind: "http", target: "https://example.com/health", poll: { timeoutMs } }] },
+      {},
+    );
+    const engine = await createWasmEngineClient();
+    engines.push(engine);
+    await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+    await engine.registerWorker("pr.readiness-probe", () => ({ ready: false }));
+    await engine.createInstance({
+      processDefinitionId: "feature",
+      awaitCompletion: false,
+      variables: {
+        featureKey: "octo/cat#1",
+        readinessProbes: readiness.probes,
+        probeTimeout: readiness.probeTimeout,
+        probePollEvery: "PT6H",
+        gateKey: "feature-readiness:octo/cat#1",
+        resolvedArtifacts: null,
+        escalationAssignee: null,
+      },
+    });
+    await engine.advanceTime(timeoutMs - 100);
+    assertEquals(await escalations(engine), 0, "no escalation before the requested millisecond bound");
+    await engine.advanceTime(2_000);
+    assertEquals(await escalations(engine), 1, "escalates once the rounded-up bound elapses");
+  });
+}
