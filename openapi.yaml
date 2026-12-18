@@ -2507,6 +2507,7 @@ components:
         - pid
         - startedAt
         - uptimeSeconds
+        - workerTransport
       properties:
         name:
           type: string
@@ -2546,6 +2547,14 @@ components:
           type: string
         uptimeSeconds:
           type: integer
+        workerTransport:
+          type: string
+          enum: [none, pending, rest, falcon, mixed]
+          description: >-
+            The job-worker transport the engine client actually selected (issue #1486) — rest
+            (activateJobs long-polling) or falcon (jobs pushed over the Nano WebSocket); mixed when
+            workers disagree, pending while auto selection runs, none before any worker exists. A
+            REST value under CAMUNDA_TRANSPORT=auto means the engine did not offer Falcon.
     ReconcileReport:
       type: object
       description: "The merged result of the engine-reconcile invocation — an aggregate of both the

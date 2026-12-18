@@ -69,8 +69,8 @@
     "train:decision": "node --experimental-strip-types scripts/train-decision-model.ts"
   },
   "dependencies": {
+    "@camunda8/orchestration-cluster-api": "11.0.0-alpha.57",
     "@nanobpm/agentic": "^0.16.1",
-    "@nanobpm/nano-sdk": "^1.2.5",
     "@nanobpm/urban": "^0.105.0",
     "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz"
   },
