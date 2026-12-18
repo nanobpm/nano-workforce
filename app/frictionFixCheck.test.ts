@@ -712,3 +712,28 @@ test("replaying a failed filing never comments on or reopens a fixed issue, and 
     assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp"]), [9]);
   });
 });
+
+test("overlap matching ignores signal fingerprints not observed in this sweep (no wrong-issue recurrence)", async () => {
+  await withData(async (data) => {
+    // Issue 50 covers old-fp; this sweep only observed new-fp.
+    await recordIssueSignals(data, CONFIG.repo, 50, ["old-fp"]);
+    await insertSignal(data, "s1", "new-fp", "2026-12-17T05:00:00.000Z");
+    const open = [{ number: 50, url: "https://github.com/acme/friction/issues/50", title: "T", body: fingerprintMarker("slug-a"), state: "open" }];
+    const { github, calls } = githubStub(open);
+    await fileFindings(
+      {
+        github,
+        config: CONFIG,
+        window: { start: "a", end: "b" },
+        observed: (f) => observedSignalCounts(data, "S1", f),
+        leaseHeld: HELD,
+        evidenceLinks: () => [],
+        issuesForSignals: (fps) => issuesCoveringSignals(data, CONFIG.repo, fps),
+        recordIssueSignals: (n, fps) => recordIssueSignals(data, CONFIG.repo, n, fps),
+      },
+      parseFindings([{ fingerprint: "slug-b", title: "B", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["old-fp", "new-fp"] }]).findings,
+    );
+    // Matched nothing on the unobserved old-fp: the observed new-fp files as a NEW issue.
+    assertEquals(calls, ["create"]);
+  });
+});

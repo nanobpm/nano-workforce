@@ -2016,13 +2016,15 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     // slug, or a different original that redacted to the same slug would update an unrelated issue.
     // Fall back to signal-fingerprint overlap with an issue filed earlier (issue #1382), so a reworded
     // slug still lands on the issue that covers the same signals.
-    const fps = f.signalFingerprints ?? [];
+    // Only fingerprints this sweep actually observed may drive overlap matching and coverage writes:
+    // an unobserved one would select (and extend) an unrelated issue (issue #1382 review).
+    const fps = (f.signalFingerprints ?? []).filter((fp) => deps.observed([fp]).runs > 0);
     const match =
       (f.filedFingerprintSha ? openBySha.get(f.filedFingerprintSha) : (openBySha.get(fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint))) ??
       (deps.issuesForSignals?.(fps) ?? []).map((n) => byNumber.get(n)).find((i): i is FrictionIssue => i !== undefined);
     // Never trust the analyst's counts alone: take the smaller of its figure and the host recount —
     // for recurrences too, and skip one the persisted signals do not support at all.
-    const seen = deps.observed(f.signalFingerprints ?? []);
+    const seen = deps.observed(fps);
     f.occurrences = Math.min(f.occurrences, seen.occurrences);
     f.runs = Math.min(f.runs, seen.runs);
     const matchUrl = match ? match.url || `https://github.com/${deps.config.repo}/issues/${match.number}` : "";

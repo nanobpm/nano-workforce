@@ -646,7 +646,8 @@ test("an inflated analyst count does not file: thresholds use the host recount (
     { github, config: CONFIG, window: WINDOW, observed: (fps) => (cited.push([...fps]), { occurrences: 1, runs: 1 }), leaseHeld: HELD, evidenceLinks: NOLINKS },
     parseFindings([finding({ occurrences: 50, runs: 20, signalFingerprints: ["fp-a"] })]).findings,
   );
-  assertEquals(cited, [["fp-a"]]);
+  // One per-fingerprint observation filter (issue #1382 review), then the aggregate recount.
+  assertEquals(cited, [["fp-a"], ["fp-a"]]);
   assertEquals(calls, ["list"]);
   assertEquals(res.skipped, 1);
 });
