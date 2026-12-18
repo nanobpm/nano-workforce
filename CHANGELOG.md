@@ -1,3 +1,9 @@
+## [0.278.1](https://github.com/nanobpm/nano-workforce/compare/v0.278.0...v0.278.1) (2026-12-18)
+
+### Bug Fixes
+
+* **merge-queue:** stop treating present batch-mates as innocence of a merge-group failure ([#1475](https://github.com/nanobpm/nano-workforce/issues/1475)) ([74acfdd](https://github.com/nanobpm/nano-workforce/commit/74acfdd92c21ccabcff5124395de41d72ddae9f6)), closes [#1472](https://github.com/nanobpm/nano-workforce/issues/1472)
+
 ## [0.278.0](https://github.com/nanobpm/nano-workforce/compare/v0.277.0...v0.278.0) (2026-12-18)
 
 ### Features
