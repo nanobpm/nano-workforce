@@ -17,12 +17,14 @@ import { appendEntry } from "../../app/blackboard.ts";
 import { fetchPrFiles, fetchPrHead } from "../../app/github.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
 import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
+import { DEFAULT_OVERLAP_POLICY } from "../../app/overlapPolicy.ts";
 import {
   type PlanTask,
   type PlanTaskStatus,
   plans,
   planTasks,
 } from "../../app/plan.ts";
+import { significantFiles } from "../../app/prOverlap.ts";
 import { parsePr } from "../../app/service.ts";
 import { parseTaskDelta, readTaskDeltas, recordTaskDelta } from "../../app/taskDelta.ts";
 import { shouldRunTrialMerge, type TrialMergeHead } from "../../app/trialMerge.ts";
@@ -270,7 +272,17 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
           });
         }
       }
-      const edges = deriveExclusions(touchesByTask);
+      // Map each task's files through the repo's overlap policy (#1293) — the ONE unit mapping
+      // every overlap consumer uses: edit-anywhere files create no edge, files in one area share an
+      // `area:<name>` unit (so different files in one area DO exclude each other).
+      const scanRepo = openedThisWave[0]?.repo ?? planKey.split("#")[0];
+      const policy = (await loadMergeProtocol(scanRepo, token)).overlap ?? DEFAULT_OVERLAP_POLICY;
+      const unitsByTask = new Map<string, Set<string>>();
+      for (const [task, files] of touchesByTask) {
+        // The same ignore-then-map filter PR overlap detection uses (significantFiles).
+        unitsByTask.set(task, new Set(significantFiles(files, policy.ignore, policy)));
+      }
+      const edges = deriveExclusions(unitsByTask);
       if (edges.length > 0) {
         const { inserted, updated } = await recordExclusions(app.data, planKey, edges);
         app.log.info(`record-wave: merge-exclusion scan wave ${currentWave}`, {
