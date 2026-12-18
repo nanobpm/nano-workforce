@@ -51,8 +51,10 @@ const iso = (daysAgo: number) => new Date(NOW - daysAgo * 86_400_000).toISOStrin
 const none = async () => null;
 
 test("parseMergeTreeConflicts reads the conflicted paths after the tree OID", () => {
-  assertEquals(parseMergeTreeConflicts("abc123\napp/service.ts\nopenapi.yaml\napp/service.ts\n"), ["app/service.ts", "openapi.yaml"]);
-  assertEquals(parseMergeTreeConflicts("abc123\n"), []);
+  assertEquals(parseMergeTreeConflicts("abc123\0app/service.ts\0openapi.yaml\0app/service.ts\0\0"), ["app/service.ts", "openapi.yaml"]);
+  assertEquals(parseMergeTreeConflicts("abc123\0"), []);
+  // -z output is verbatim: no C-quoting, no trimming of whitespace-bearing or non-ASCII paths.
+  assertEquals(parseMergeTreeConflicts("abc123\0 a b\té.ts \0line\nbreak\0"), [" a b\té.ts ", "line\nbreak"]);
 });
 
 test("parseHotspotThreshold: integer, 0 disables, malformed falls back to 5", () => {

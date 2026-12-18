@@ -4364,7 +4364,7 @@ export async function createIssue(
   token: string,
 ): Promise<{ number: number; url: string }> {
   if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
-  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body });
+  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body }, GITHUB_REST_TIMEOUT_MS);
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
   const rec = typeof res === "object" && res !== null ? new Map(Object.entries(res)) : new Map<string, unknown>();
   const number = rec.get("number");
@@ -4380,12 +4380,17 @@ export async function createIssue(
 export async function findIssueByMarker(repo: string, marker: string, token: string): Promise<{ number: number; url: string } | null> {
   if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
   const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
-  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token);
+  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token, undefined, GITHUB_REST_TIMEOUT_MS);
   if (res === null || !isRecord(res) || !Array.isArray(res.items)) throw new Error("issue search returned no result");
+  // An incomplete or truncated search cannot prove absence: treat it as unknown (throw) so the caller
+  // never deletes a claim and files a duplicate on a partial read.
+  const total = typeof res.total_count === "number" ? res.total_count : Number.NaN;
+  const incomplete = res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length;
   for (const raw of res.items) {
     if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
     if (typeof raw.body === "string" && raw.body.includes(marker)) return { number: raw.number, url: raw.html_url };
   }
+  if (incomplete) throw new Error("issue search incomplete; marker absence unknown");
   return null;
 }
 
