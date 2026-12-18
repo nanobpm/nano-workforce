@@ -4588,6 +4588,89 @@ export async function restoreDepsWaitAfterTimeout(data: DataLayer, prKey: string
   return restored;
 }
 
+/** Every OPEN (`CREATED`) `deps-cleared` subscription in the engine, as `{prKey, processKey}`.
+ * `null` when the transport is unhappy (unknown — retry next pass). Paginates by cursor. */
+export async function openDepsWaitSubscriptions(
+  base: string,
+  headers: EngineHeaderSource,
+): Promise<{ prKey: string; processKey: string }[] | null> {
+  const out: { prKey: string; processKey: string }[] = [];
+  let after: string | undefined;
+  for (let pageNo = 0; pageNo < 100; pageNo++) {
+    try {
+      const res = await fetch(`${base}/message-subscriptions/search`, {
+        method: "POST",
+        headers: await resolveEngineHeaders(headers),
+        body: JSON.stringify({
+          filter: { messageName: "deps-cleared", messageSubscriptionState: "CREATED" },
+          page: after ? { limit: 100, after } : { limit: 100 },
+        }),
+      });
+      if (!res.ok) return null;
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const body = (await res.json()) as { items?: MessageSubscriptionSearchItem[]; page?: { endCursor?: string } };
+      const items = body.items ?? [];
+      for (const it of items) {
+        if (it.messageName !== "deps-cleared") continue;
+        if (typeof it.messageSubscriptionState !== "string" || it.messageSubscriptionState.toUpperCase() !== "CREATED") continue;
+        if (typeof it.correlationKey !== "string" || it.correlationKey === "") continue;
+        if (it.processInstanceKey == null || String(it.processInstanceKey) === "") continue;
+        out.push({ prKey: it.correlationKey, processKey: String(it.processInstanceKey) });
+      }
+      const next = body.page?.endCursor;
+      if (items.length < 100 || !next || next === after) return out;
+      after = next;
+    } catch (err) {
+      console.error(`[poller] deps-cleared subscription search: ${err}`);
+      return null;
+    }
+  }
+  return out;
+}
+
+/** Periodic engine-side reconcile for the dependency wait (issue #1489). For every merge loop parked
+ * at `wait-deps` (an open `deps-cleared` subscription) whose `pr_dependencies` rows are all satisfied
+ * or absent, publish `deps-cleared` — regardless of the read-model row's status, so a waiter that
+ * dropped out of the `waiting_deps` scan (a transient GitHub read failure, a missing/mis-staged row,
+ * an edge deleted by hand) is still woken on the next pass. Rows at `waiting_deps` are left to the
+ * canonical block-1 pass. Returns the woken prKeys. */
+export async function reconcileStrandedDepsWaiters(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  base: string,
+  headers: EngineHeaderSource,
+  skip: ReadonlySet<string> = new Set(),
+): Promise<string[]> {
+  const subs = await openDepsWaitSubscriptions(base, headers);
+  if (subs === null) return [];
+  const woken: string[] = [];
+  for (const { prKey, processKey } of subs) {
+    try {
+      if (skip.has(prKey)) continue; // block 1 already decided it this pass
+      const row = await prs(data).get(prKey);
+      if (row?.status === "waiting_deps") continue; // block 1 owns it
+      const done = await withDependencyLock(prKey, async () => {
+        if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
+        // A row present at another status is CAS-flipped to `merging` from the status read above (the
+        // canonical flip); an absent row (missing from the read model) is woken by a bare publish.
+        if (row) return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
+        await engine.publishMessage(message);
+        return true;
+      });
+      if (done) {
+        woken.push(prKey);
+        console.log(`[poller] deps reconcile: woke stranded waiter ${prKey} (row ${row?.status ?? "absent"})`);
+      }
+    } catch (err) {
+      console.error(`[poller] deps reconcile ${prKey}: ${err}`);
+    }
+  }
+  return woken;
+}
+
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
   const rest = engineRest
     ? {
@@ -4609,8 +4692,10 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
     console.error(`[poller] overlap re-evaluate: ${err}`);
   }
   // 1) Dependencies merged?
+  const depsVisited = new Set<string>();
   for (const pr of await prs(data).find({ status: "waiting_deps" })) {
     const prKey = pr.pr_key;
+    depsVisited.add(prKey);
     try {
       // Out-of-band terminal FIRST: a PR merged/closed outside the loop while parked at `wait-deps`
       // must converge even if its declared deps never clear (the #368 wedge). `wait-deps` subscribes
@@ -4652,6 +4737,17 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       console.log(`[poller] deps cleared -> ${prKey}`);
     } catch (err) {
       console.error(`[poller] deps ${prKey}: ${err}`);
+    }
+  }
+
+  // 1b) Engine-side reconcile (issue #1489): wake every merge loop parked at `wait-deps` whose
+  // dependencies are all satisfied, even when its read-model row is not `waiting_deps` (so block 1
+  // never visits it). Derived from the ENGINE's open `deps-cleared` subscriptions, not the read model.
+  if (rest) {
+    try {
+      await reconcileStrandedDepsWaiters(data, engine, token, rest.base, rest.headers, depsVisited);
+    } catch (err) {
+      console.error(`[poller] deps reconcile: ${err}`);
     }
   }
 
@@ -5827,6 +5923,7 @@ const WAVE_MERGED_MESSAGE = "wave-merged";
  * awaited message; `correlationKey` is the plan key the catch event binds; `messageSubscriptionState`
  * is `CREATED` while the subscription is open (waiting) and `CORRELATED`/`DELETED` once consumed. */
 interface MessageSubscriptionSearchItem {
+  processInstanceKey?: string | number | null;
   messageName?: string;
   correlationKey?: string | null;
   messageSubscriptionState?: string;

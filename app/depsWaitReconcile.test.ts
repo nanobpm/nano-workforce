@@ -1,0 +1,161 @@
+// Issue #1489: a merge loop parked at `wait-deps` must be woken once its dependencies are satisfied,
+// even when its read-model row dropped out of the `waiting_deps` scan (a transient GitHub read
+// failure) or is missing entirely. The engine-side reconcile derives waiters from the engine's open
+// `deps-cleared` subscriptions, not from the read model.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { memStatusCas } from "../test/memStatusCas.ts";
+import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { pollMerges } from "./service.ts";
+
+function memData(): { data: DataLayer; stores: Record<string, any[]> } {
+  const stores: Record<string, any[]> = {};
+  function tbl(name: string, pk = "id") {
+    const rows = (stores[name] ??= [] as any[]);
+    const match = (r: any, where: any) => Object.entries(where).every(([k, v]) => r[k] === v);
+    return {
+      async all() {
+        return rows.slice();
+      },
+      async get(id: any) {
+        return rows.find((r) => r[pk] === id);
+      },
+      async find(where: any = {}) {
+        return rows.filter((r) => match(r, where));
+      },
+      async insert(row: any) {
+        rows.push({ ...row });
+        return row[pk];
+      },
+      async update(id: any, patch: any) {
+        const r = rows.find((row) => row[pk] === id);
+        if (r) Object.assign(r, patch);
+      },
+      async delete(id: any) {
+        for (let i = rows.length - 1; i >= 0; i--) if (rows[i][pk] === id) rows.splice(i, 1);
+      },
+    };
+  }
+  const data = {
+    table: (n: string, pk?: string) => tbl(n, pk),
+    open: () => ({
+      query: async () => [],
+      exec: async (sql: string, params: any[] = []) => {
+        const res = memStatusCas(stores, sql, params);
+        if (!res) throw new Error(`unsupported statement: ${sql}`);
+        return res;
+      },
+    }),
+  } as any as DataLayer;
+  return { data, stores };
+}
+
+function prRow(prKey: string, number: number, status: string) {
+  return {
+    pr_key: prKey,
+    repo: "o/r",
+    number,
+    url: `https://github.com/o/r/pull/${number}`,
+    title: "t",
+    status,
+    current_round: 0,
+    process_key: "PI-1",
+    waiting_since: null,
+  };
+}
+
+type Live = "merged" | "open";
+
+/** Engine + GitHub stub: one open `deps-cleared` subscription for o/r#100 on PI-1. `failing` PR
+ * numbers answer 500 (a transient GitHub read failure). */
+function stub(states: Map<number, Live>, failing: Set<number>) {
+  return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const json = (obj: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(obj), { status }));
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      const filter = JSON.parse(String(init?.body)).filter ?? {};
+      if (filter.correlationKey !== undefined && filter.correlationKey !== "o/r#100") return json({ items: [] });
+      return json({
+        items: [
+          { processInstanceKey: "PI-1", messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" },
+        ],
+      });
+    }
+    const u = new URL(String(url));
+    const m = u.pathname.match(/\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (failing.has(n)) return json({ message: "i/o timeout" }, 500);
+      const live = states.get(n) ?? "open";
+      return json({
+        merged: live === "merged",
+        merged_at: live === "merged" ? "2026-08-20T02:35:42Z" : null,
+        state: live === "open" ? "open" : "closed",
+        mergeable_state: "clean",
+        draft: false,
+        head: { sha: "deadbeef" },
+      });
+    }
+    return json({ message: "Not Found" }, 404);
+  };
+}
+
+async function pass(data: DataLayer, engine: EngineClient, fetchStub: typeof fetch) {
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub;
+  try {
+    await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+}
+
+function recordingEngine() {
+  const messages: any[] = [];
+  const engine = {
+    async publishMessage(msg: any) {
+      messages.push(msg);
+    },
+  } as any as EngineClient;
+  return { engine, messages };
+}
+
+test("a waiter with no remaining dependency rows and no read-model row is woken by the reconcile", async () => {
+  const { data } = memData();
+  const { engine, messages } = recordingEngine();
+  await pass(data, engine, stub(new Map(), new Set()) as typeof fetch);
+  assertEquals(
+    messages.filter((m) => m.name === "deps-cleared").map((m) => m.correlationKey),
+    ["o/r#100"],
+  );
+});
+
+test("a waiter whose row left waiting_deps is woken once its last dependency merged", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  // The row was mis-staged out of the `waiting_deps` scan while the token sat at `wait-deps`.
+  stores["pull_requests"] = [prRow("o/r#100", 100, "merging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  const states = new Map<number, Live>([[200, "open"]]);
+  await pass(data, engine, stub(states, new Set()) as typeof fetch);
+  assertEquals(messages.length, 0, "dependency still open: no wake");
+  states.set(200, "merged");
+  await pass(data, engine, stub(states, new Set()) as typeof fetch);
+  assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
+});
+
+test("a waiter whose own GitHub read fails as its last dependency merges is woken on the next pass", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "waiting_deps")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  const states = new Map<number, Live>([[200, "merged"]]);
+  // Pass 1: the waiter's own read fails (transient).
+  await pass(data, engine, stub(states, new Set([100])) as typeof fetch);
+  // Pass 2: GitHub is back; the waiter must still be tracked and woken.
+  await pass(data, engine, stub(states, new Set()) as typeof fetch);
+  assertEquals(messages.filter((m) => m.name === "deps-cleared").length, 1);
+});
