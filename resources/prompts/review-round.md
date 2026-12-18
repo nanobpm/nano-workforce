@@ -16,6 +16,24 @@ if this run was cancelled"** protocol with a status URL is appended to these ins
 the status URL) and stop immediately if it reports the run cancelled — follow its rules
 for an unreachable URL. Re-check right before the push — a cancel can land anytime.
 
+<!-- workspace-contract:begin -->
+## No provisioned workspace — fail fast, never escalate
+
+This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails (the variables are unset, or your current directory is not a git checkout), the worker
+host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
+
 ## Job input (`job.variables`)
 
 | var        | meaning                                                        |

@@ -111,7 +111,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -1325,15 +1325,18 @@ async function laneSerialisedPairs(
   // One lane decision per PR: its lane peers (for the no-overlap-edge predicate) AND the lane's
   // canonical landing order (app/mergeTrain.ts `laneLandingOrder`) for the DIRECTED cycle-check edges.
   const edgeSet = new Map<string, { pr_key: string; depends_on_key: string }>();
+  const rejoining = (k: string) => k === selfKey || isEnrolling(k);
   const peersOf = async (prKey: string): Promise<Set<string>> => {
     const out = new Set<string>();
-    const decision = await mergeLaneDecisionForPr(data, prKey);
+    // PROSPECTIVE order (issue #1246): edges and pair suppression both derive from the order that
+    // holds once rejoining members reopen, so they can never disagree.
+    const decision = await mergeLaneDecisionForPr(data, prKey, rejoining);
     if (!decision || decision.laneTaskIds.length <= 1) return out;
     for (const e of laneOrderEdges(decision.laneOrderPrKeys)) edgeSet.set(`${e.pr_key}->${e.depends_on_key}`, e);
     const task = (await planTasks(data).find({ pr_key: prKey }))[0];
     if (!task) return out;
     const siblings = await planTasks(data).find({ plan_key: task.plan_key });
-    for (const k of laneOrderedPeerKeys(decision, siblings, prKey, (k) => k === selfKey || isEnrolling(k))) out.add(k);
+    for (const k of laneOrderedPeerKeys(decision, siblings, prKey, rejoining)) out.add(k);
     return out;
   };
   const mine = await peersOf(selfKey);
@@ -1344,7 +1347,7 @@ async function laneSerialisedPairs(
   // is irrelevant — and recomputing it for the repo's whole history made enrollment O(history).
   const repo = parsePr(selfKey)?.repo;
   const live = (await prsTracking(data).all()).filter(
-    (p) => p.pr_key !== selfKey && p.repo === repo && !TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged",
+    (p) => p.pr_key !== selfKey && p.repo === repo && (isEnrolling(p.pr_key) || (!TERMINAL_STATUSES.includes(p.derived_status) && p.status !== "merged")),
   );
   for (const p of live) cache.set(p.pr_key, await peersOf(p.pr_key));
   // Lane waits are DIRECTED by the canonical landing order (#1137 review): modelling both directions
@@ -3436,11 +3439,13 @@ async function maybeRerequestReview(data: DataLayer, pr: PullRequest, token: str
 /** Is a dependency PR merged? Prefer our own tracked row (cheap, authoritative once we've
  * merged it); otherwise ask GitHub whether that PR has merged (it may be an untracked PR, or
  * one merged out-of-band). A transport failure surfaces as "not merged yet" (caller retries). */
-async function isDepMerged(data: DataLayer, depKey: string, token: string): Promise<boolean> {
+async function isDepMerged(data: DataLayer, depKey: string, token: string, signal?: AbortSignal): Promise<boolean> {
   const tracked = await prs(data).get(depKey);
   if (tracked && tracked.status === "merged") return true;
   const parsed = parsePr(depKey);
   if (!parsed) return true; // unparseable dep can't be checked on GitHub → treat as cleared so it never wedges the PR
+  // Cancelled (issue #1246 review): start no further GitHub probe past the caller's deadline; fail closed.
+  if (signal?.aborted) return false;
   try {
     const st = await fetchPrState(parsed.repo, parsed.number, token);
     return st?.merged ?? false;
@@ -3613,7 +3618,14 @@ export async function flipToMergingThenPublish(
   return true;
 }
 
-export async function mergeLaneDecisionForPr(data: DataLayer, prKey: string): Promise<PrLaneDecision | null> {
+/** `rejoining` (issue #1246) yields the PROSPECTIVE lane order: a member mid-(re)enrollment is
+ * counted live even while its row still derives `abandoned`, so cycle checks and pair suppression
+ * see the order that will hold once its atomic reopen lands — not the current one. */
+export async function mergeLaneDecisionForPr(
+  data: DataLayer,
+  prKey: string,
+  rejoining: (prKey: string) => boolean = () => false,
+): Promise<PrLaneDecision | null> {
   const taskRows = await planTasks(data).find({ pr_key: prKey });
   const task = taskRows[0];
   if (!task) return null;
@@ -3640,6 +3652,7 @@ export async function mergeLaneDecisionForPr(data: DataLayer, prKey: string): Pr
     // the base row is still `merging` — it is just as complete as a base `merged` row.
     if (
       lanePr &&
+      !(lanePr.status !== "merged" && lanePr.derived_status !== "merged" && rejoining(lanePr.pr_key)) &&
       (lanePr.status === "merged" || lanePr.derived_status === "merged" || lanePr.derived_status === "abandoned")
     ) {
       completedPrKeys.add(lanePr.pr_key);
@@ -4270,9 +4283,12 @@ export async function queuedFollowerBarrier(
   data: DataLayer,
   prKey: string,
   token = "",
-  io: Parameters<typeof queueEntryLiveness>[3] = {},
+  io: Parameters<typeof queueEntryLiveness>[3] & { signal?: AbortSignal } = {},
 ): Promise<string | null> {
   for (const d of await deps(data).find({ depends_on_key: prKey })) {
+    // Cancelled (issue #1246 review): start no further probe past the caller's deadline. Fail
+    // closed — report this follower as still barring the landing.
+    if (io.signal?.aborted) return d.pr_key;
     const row = await prsTracking(data).get(d.pr_key);
     const status = row?.status;
     if (status === "merged") continue;
@@ -4282,7 +4298,7 @@ export async function queuedFollowerBarrier(
     // releases its prerequisite (PR #1137 review).
     const cancelled = row !== undefined && TERMINAL_STATUSES.includes(row.derived_status);
     if (status === "queued" && !cancelled) return d.pr_key;
-    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key, nativeArmProbeFor(d.pr_key, token))) ?? (status === "queued" ? {} : null);
+    const outstanding = (await hasOutstandingQueueEntry(data, d.pr_key, nativeArmProbeFor(d.pr_key, token))) ?? (status === "queued" ? { since: undefined } : null);
     if (outstanding === null) continue;
     // Not driven by the queued pass any more: ask GitHub whether the entry can still land. Only an
     // authoritative terminal state releases; unknown (no transport) fails closed.
@@ -4300,18 +4316,31 @@ export async function queuedFollowerBarrier(
  * dependency check shared by the poller's `waiting_deps` pass and the `pr.merge` worker's
  * land-time re-check (issue #1134): call it under {@link withDependencyLock}(prKey) so no edge can be
  * added between the check and the decision it gates. */
-export async function firstPendingDependency(data: DataLayer, prKey: string, token: string): Promise<string | null> {
+export async function firstPendingDependency(
+  data: DataLayer,
+  prKey: string,
+  token: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<string | null> {
   const depRows = await deps(data).find({ pr_key: prKey });
+  const signal = opts.signal;
   for (const d of depRows) {
-    if (await isDepMerged(data, d.depends_on_key, token)) continue;
+    // Cancelled (issue #1246 review): the caller's deadline fired — start no further probe, fail closed.
+    if (signal?.aborted) return d.depends_on_key;
+    if (await isDepMerged(data, d.depends_on_key, token, signal)) continue;
     // An automatically derived overlap leader closed without merging can never land (#1134).
     if (
       !isEnrolling(d.depends_on_key) &&
       (await isOverlapEdgeMoot(data, d, token, {
+        signal,
         fetchLeader: async (k) => (await prsTracking(data).get(k)) ?? null,
         queueOutstanding: (k) => hasOutstandingQueueEntry(data, k, nativeArmProbeFor(k, token)),
       }))
     ) {
+      // Cancelled (issue #1246 review): the caller's deadline fired and its dependency lock is
+      // released, so a concurrent enrollment may have recreated this edge since the moot check —
+      // never mutate outside the lock. Fail closed; the next (locked) check retires it.
+      if (opts.signal?.aborted) return d.depends_on_key;
       // Retire the waived automatic edge (#1134 review) so a later re-enrollment of the dead
       // leader is not kept AHEAD of this PR by a stale edge in the cycle guard.
       await data
@@ -4330,7 +4359,8 @@ export async function firstPendingDependency(data: DataLayer, prKey: string, tok
   // declared A -> B reversed an automatic B -> A while A sat in the queue) must be withdrawn before
   // `prKey` may land — otherwise both are in flight and A can land first. Derived from live state, so
   // it lifts exactly when the queued pass confirms A's removal (A leaves `queued`).
-  return await queuedFollowerBarrier(data, prKey, token);
+  if (signal?.aborted) return prKey;
+  return await queuedFollowerBarrier(data, prKey, token, { signal });
 }
 
 /** Re-evaluate every AUTOMATIC overlap edge by readiness (issue #1397). Overlap ordering is SOFT:
@@ -4936,7 +4966,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         heldWithdrawalPending.add(prKey);
         return;
       }
-      await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
+      await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now(), outstanding.generation);
       console.log(`[poller] held ${pr.status} PR's outstanding queue entry withdrawn -> ${prKey}`);
       });
     } catch (err) {
@@ -4946,6 +4976,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   for (const pr of await prs(data).find({ status: "queued" })) {
     const { repo, number, pr_key: prKey } = pr;
     try {
+      // The enqueue GENERATION this pass observes (issue #1246), read BEFORE any queue observation:
+      // a withdrawal recorded below is scoped to it, so a re-enqueue racing a slow observation (a
+      // landing/mergeability timer re-arming meanwhile) is never cleared by this stale withdrawal.
+      // No outstanding entry → an explicit empty-generation sentinel, never legacy unscoped semantics.
+      const observedGeneration = queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
       const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal FIRST (reusing `st`): a queued PR merged out-of-band lands
@@ -4971,6 +5006,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // A `queued` row with NO clearing ledger row (legacy / unaudited) still fails closed: evict.
         const withdrawn = await withDependencyLock(prKey, async (): Promise<boolean> => {
         const heldOutstanding = await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token));
+        const heldGeneration = heldOutstanding?.generation ?? queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
         const removalRecorded =
           heldOutstanding === null &&
           (await data.table("merges", "id").find({ pr_key: prKey })).some((r) => r.outcome === DEQUEUED_OUTCOME);
@@ -4988,7 +5024,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           console.log(`[poller] held queued PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
           return false;
         }
-        await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now());
+        await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now(), heldGeneration);
         }
         return true;
         });
@@ -5035,7 +5071,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
         // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
         // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
-        await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now());
+        await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now(), observedGeneration);
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
@@ -5069,7 +5105,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // later `autoMerge=false` hold, which would skip cancellation and let the PR land. Record the
         // dequeue only once auto-merge is confirmed disarmed; otherwise the entry stays outstanding.
         if (st.mergeQueueEntry === false && (await cancelPendingAutoMerge(repo, number, token)) === true) {
-          await recordDequeued(data, prKey, `evicted: ${reason}`, now());
+          await recordDequeued(data, prKey, `evicted: ${reason}`, now(), observedGeneration);
         }
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",

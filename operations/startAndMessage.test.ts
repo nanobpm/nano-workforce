@@ -372,3 +372,36 @@ test("postMessage publishes any named message generically (no bespoke escalation
   assertEquals(published?.name, "merge-ready");
   assertEquals(published?.correlationKey, "o/r#1");
 });
+
+// Issue #969: a cross-repo (fork) PR used to be admitted and then die in its first review round with a
+// `JOB_NO_RETRIES` engine incident ("Remote branch … not found in upstream origin") because the
+// workspace clones the base repo and checks the head branch out of `origin`. Fork workspaces are
+// unsupported, so the submit door must refuse it up front with a clear 400 instead.
+test("startConvergenceLoop → 400 on a cross-repo (fork) PR, before any loop starts — #969", async () => {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevTok = process.env["GITHUB_TOKEN"];
+  const prevFetch = globalThis.fetch;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "tok";
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/repos/owner/repo/pulls/51") {
+      return new Response(JSON.stringify({ head: { ref: "feat/x", sha: "s", repo: { full_name: "contributor/repo" } }, base: { ref: "main" } }), { status: 200 });
+    }
+    if (path.endsWith("/labels")) return new Response("[]", { status: 200 });
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  try {
+    const { app: capApp, get } = captureApp();
+    const res = await startConvergenceLoop(input({ pr: "owner/repo#51" }), capApp);
+    assertEquals(res.status, 400);
+    assertEquals(/fork/.test(String(Reflect.get(Object(res.body), "error"))), true);
+    assertEquals(get(), undefined);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode !== undefined) process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    else delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    if (prevTok !== undefined) process.env["GITHUB_TOKEN"] = prevTok;
+    else delete process.env["GITHUB_TOKEN"];
+  }
+});
