@@ -149,7 +149,11 @@ export function decideEviction(
       if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
       if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
       const rec = parseEvictionRecord(r.detail);
-      if (rec?.decision === "innocent" && rec.head === current.head) innocents++;
+      if (rec === null) continue;
+      // Count only the CONSECUTIVE run on this head: any eviction of another head in between resets
+      // it, so returning to an earlier SHA after a re-push starts afresh.
+      if (rec.head !== current.head) break;
+      if (rec.decision === "innocent") innocents++;
     }
     return innocents + 1 >= INNOCENT_CYCLE_CAP ? "cap" : "innocent";
   }

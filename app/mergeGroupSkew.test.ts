@@ -290,4 +290,9 @@ test("liveness: INNOCENT_CYCLE_CAP innocent evictions of one unchanged head beco
   // A head change, or a routing marker, starts the innocent budget afresh.
   assertEquals(decideEviction(innocents, { ...cur, head: "d".repeat(40) }), "innocent");
   assertEquals(decideEviction([...innocents, { id: 50, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], cur), "innocent");
+  // Returning to an earlier head after an intervening one also starts afresh: A…, B, then back to A.
+  const other = "d".repeat(40);
+  assertEquals(decideEviction([...innocents, row(60, [mig], "innocent", other)], cur), "innocent");
+  // A counted (non-innocent) eviction of another head in between resets it too.
+  assertEquals(decideEviction([...innocents, row(61, [mig], "transient", other)], cur), "innocent");
 });
