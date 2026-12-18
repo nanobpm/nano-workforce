@@ -51,10 +51,10 @@ function stripComments(src: string): string {
  *  classification. */
 function classifiedExprs(code: string, setName: string): string[] {
   const exprs: string[] = [];
-  for (const m of code.matchAll(new RegExp(`${setName}\\.includes\\(([^)]*)\\)`, "g"))) {
+  for (const m of code.matchAll(new RegExp(`\\b${setName}\\.includes\\(([^)]*)\\)`, "g"))) {
     exprs.push(m[1]);
   }
-  for (const m of code.matchAll(new RegExp(`${setName}\\.some\\(\\(\\s*(\\w+)\\s*\\)\\s*=>\\s*([^)]*)\\)`, "g"))) {
+  for (const m of code.matchAll(new RegExp(`\\b${setName}\\.some\\(\\(\\s*(\\w+)\\s*\\)\\s*=>\\s*([^)]*)\\)`, "g"))) {
     const param = m[1]; // the arrow parameter, e.g. `s`
     const body = m[2]; // `s === <expr>` or the mirrored `<expr> === s`
     const sides = body.split("===").map((x) => x.trim());

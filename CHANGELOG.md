@@ -1,3 +1,28 @@
+## [0.282.1](https://github.com/nanobpm/nano-workforce/compare/v0.282.0...v0.282.1) (2026-12-18)
+
+### Performance Improvements
+
+* scope agent-job wait-state lookups and batch blockedOn probes ([#1517](https://github.com/nanobpm/nano-workforce/issues/1517)) ([04ba385](https://github.com/nanobpm/nano-workforce/commit/04ba385bf1de998ed219c3ab2bc421c10001a912)), closes [#1509](https://github.com/nanobpm/nano-workforce/issues/1509)
+
+## [0.282.0](https://github.com/nanobpm/nano-workforce/compare/v0.281.0...v0.282.0) (2026-12-18)
+
+### Features
+
+* **convergence:** severity-gate and budget the adversarial-review stage, record its hit rate ([#1381](https://github.com/nanobpm/nano-workforce/issues/1381)) ([4d189d1](https://github.com/nanobpm/nano-workforce/commit/4d189d154ecee57d331ff5b5fd9c946e7c09594f)), closes [#1361](https://github.com/nanobpm/nano-workforce/issues/1361)
+* show delivery-graph human prompt in the inbox via urban scope-chain prefill ([#1512](https://github.com/nanobpm/nano-workforce/issues/1512)) ([8743004](https://github.com/nanobpm/nano-workforce/commit/87430046a56cb018944fb16056bf676dc2a1c9c5)), closes [#1229](https://github.com/nanobpm/nano-workforce/issues/1229)
+
+## [0.281.0](https://github.com/nanobpm/nano-workforce/compare/v0.280.0...v0.281.0) (2026-12-18)
+
+### Features
+
+* **readiness:** let start-feature set the readiness probe timeout ([#1387](https://github.com/nanobpm/nano-workforce/issues/1387)) ([7748cc6](https://github.com/nanobpm/nano-workforce/commit/7748cc6ba987ab3d2fc9a95ffce52474096b6633)), closes [#1375](https://github.com/nanobpm/nano-workforce/issues/1375) [#1375](https://github.com/nanobpm/nano-workforce/issues/1375)
+
+## [0.280.0](https://github.com/nanobpm/nano-workforce/compare/v0.279.0...v0.280.0) (2026-12-18)
+
+### Features
+
+* **lock:** delivery-graph agent steps acquire the repo lock ([#1363](https://github.com/nanobpm/nano-workforce/issues/1363)) ([0823dfa](https://github.com/nanobpm/nano-workforce/commit/0823dfaaa19d56ebd8e1ef5abfd325bf3688294e)), closes [#1348](https://github.com/nanobpm/nano-workforce/issues/1348) [#1201](https://github.com/nanobpm/nano-workforce/issues/1201) [#1372](https://github.com/nanobpm/nano-workforce/issues/1372)
+
 ## [0.279.0](https://github.com/nanobpm/nano-workforce/compare/v0.278.1...v0.279.0) (2026-12-18)
 
 ### Features

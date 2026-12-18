@@ -12,6 +12,9 @@ import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { parsePr } from "./prParse.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 
+/** The engine seam the lock store needs: only the `lock-granted` publish. */
+export type LockEngine = Pick<EngineClient, "publishMessage">;
+
 /** The message a grant publishes, correlated on the run key (feature.bpmn `wait-lock`). */
 export const LOCK_GRANTED_MESSAGE = "lock-granted";
 
@@ -159,7 +162,7 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
  *  reach `lock-acquire` while `createInstance` is still running, before the key is bound, and the exact
  *  incarnation fence then refuses it. Waking it re-runs the acquire with the key bound. A lost publish
  *  only falls back to the re-check timer. */
-export async function wakeLockWaiter(engine: EngineClient | null, runKey: string): Promise<void> {
+export async function wakeLockWaiter(engine: LockEngine | null, runKey: string): Promise<void> {
   if (!engine) return;
   try {
     await engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} });
@@ -172,7 +175,7 @@ export async function wakeLockWaiter(engine: EngineClient | null, runKey: string
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
 async function regrant(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   repo: string,
   ts: string,
   tracked: TrackedRuns,
@@ -230,7 +233,9 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
           [owner.key],
         )
     )[0];
-    if (!row) return { live: true, prRun: false };
+    // No `plans` row: fall back to the graph-step fence — a graph run key may itself start with `plan:`
+    // (e.g. graph `plan:deploy` → `plan:deploy:n0:lock`), so a missing plan must not skip it (PR #1363 review).
+    if (!row) return { live: await isLiveGraphIncarnation(data, runKey, processKey), prRun: false };
     if (!new Set(activeStatusesFor("plans")).has(row.derived_status)) return { live: false, prRun: false };
     // A plan publishes its `process_key` only AFTER `createInstance` returns (startPlan), while its
     // lock-acquire runs at the very start of the instance — so an ACTIVE plan whose key is not yet
@@ -253,7 +258,8 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
     if (!new Set(activeStatusesFor(table)).has(row.derived_status)) return { live: false, prRun };
     return { live: row.process_key != null && String(row.process_key) === processKey, prRun };
   }
-  return { live: true, prRun: false };
+  // No owner-table row: fall back to the graph-step fence (PR #1363 review).
+  return { live: await isLiveGraphIncarnation(data, runKey, processKey), prRun: false };
 }
 
 /** Whether PR run `prKey` is still in flight (its tracked status is active). */
@@ -298,6 +304,28 @@ export function prInRepo(prKey: string, repo: string): boolean {
   return !!pr && normaliseRepo(pr.repo).toLowerCase() === normaliseRepo(repo).toLowerCase();
 }
 
+/** The graph-step leg of {@link isLiveIncarnation} (PR #1363 review): a delivery-graph agent step's
+ *  node-qualified key (`<graphRunKey>:<element>:lock`) has no feature row, so it is fenced by its
+ *  graph run instead. Not live when the graph run bound to `processKey` is no longer `running`, or when
+ *  the graph run that owns this key is bound to a different (or no) instance — a cancelled/superseded
+ *  original's in-flight acquire. A key no graph run claims stays unfenced, like a feature-less run. */
+async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
+  const db = data.open();
+  // Read the DERIVED tracking status (like the feature-run fence): cancellation updates the tracking
+  // projection, not the base `status`, so the base column still says `running` after a cancel.
+  const gv = trackingTargetFor("delivery_graph_runs");
+  const active = new Set(activeStatusesFor("delivery_graph_runs"));
+  const bound = await db.query<{ run_key: string; status: string }>(
+    `SELECT "run_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "process_key" = ?`,
+    [processKey],
+  );
+  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(r.status));
+  const ownerKey = graphRunKeyOfLock(runKey);
+  if (ownerKey === null) return true;
+  const owners = await db.query<{ run_key: string }>(`SELECT "run_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [ownerKey]);
+  return owners.length === 0;
+}
+
 /** Mark a freshly (re)started feature run as lock-aware before it reaches `lock-acquire` (see
  *  {@link ADMITTED}). Idempotent and non-destructive: an existing row (a prior incarnation's hold or
  *  tombstone) is left alone — the new incarnation's fenced acquire takes it over. */
@@ -327,7 +355,7 @@ export interface AcquireResult {
  */
 export async function acquireRepoLock(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   input: { repo: string; runKey: string; mode: LockMode; processKey?: string | null; now?: string },
 ): Promise<AcquireResult> {
   const ts = input.now ?? new Date().toISOString();
@@ -404,7 +432,7 @@ export async function acquireRepoLock(
  *  settled. */
 export async function releaseRepoLock(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean },
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
@@ -440,7 +468,7 @@ export async function releaseRepoLock(
  * Release every lock held or queued by the run behind `processKey` (a feature run's `feature_key`, or a
  * PR run's `pr_key`) — the `nwf cancel` path, so a terminated instance never leaks its lock.
  */
-export async function releaseRepoLocksForProcess(data: DataLayer, engine: EngineClient | null, processKey: string): Promise<number> {
+export async function releaseRepoLocksForProcess(data: DataLayer, engine: LockEngine | null, processKey: string): Promise<number> {
   const db = data.open();
   const featureOwners = (await db.query<{ k: string }>(`SELECT "feature_key" AS k FROM "feature_runs" WHERE "process_key" = ?`, [processKey])).map((r) => r.k);
   const prOwners = (await db.query<{ k: string; repo: string }>(`SELECT "pr_key" AS k, "repo" FROM "pull_requests" WHERE "process_key" = ?`, [processKey])).map((r) => r);
@@ -535,10 +563,71 @@ export async function liveRepoLocksForProcess(data: DataLayer, processKey: strin
   return n;
 }
 
+/** Release (and confirm) every live repo lock of a delivery graph RUN, keyed by its node-qualified lock
+ *  run-key prefix (`<graphRunKey>:`) rather than by an engine instance (PR #1363 review). Cleanup thus
+ *  never depends on rediscovering the (possibly already-terminated) instance that took the lock, so a
+ *  release left unconfirmed by an earlier pass is still found and retried. Only safe while no live
+ *  incarnation of the run exists (retiring/relaunching a claim, or after the run ended). */
+export async function releaseGraphRunLocksConfirmed(
+  data: DataLayer,
+  engine: LockEngine | null,
+  graphRunKey: string,
+  attempts = 3,
+  processKey?: string,
+): Promise<{ confirmed: boolean; error?: string }> {
+  const live = async () =>
+    (
+      await data.open().query<{ repo: string; run_key: string; process_key: string | null }>(
+        `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
+        [],
+      )
+    ).filter(
+      (row) =>
+        isGraphNodeLockKey(graphRunKey, row.run_key) &&
+        (processKey === undefined || row.process_key === null || row.process_key === processKey),
+    );
+  let error: string | undefined;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      for (const row of await live()) await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key });
+      if ((await live()).length === 0) return { confirmed: true };
+      error = "repo locks still held after release";
+    } catch (err) {
+      error = String(err);
+    }
+  }
+  return { confirmed: false, ...(error !== undefined ? { error } : {}) };
+}
+
+/** True iff `lockRunKey` is exactly a node-qualified lock key `<graphRunKey>:<element>:lock` of THIS
+ *  graph. BPMN element ids are NCNames (no `:`), so a key of another graph whose run key merely starts
+ *  with `<graphRunKey>:` (e.g. `deploy:child:n0:lock` vs graph `deploy`) never matches. Compared in JS
+ *  so no SQL/JS string-length unit mismatch (UTF-16 vs code points) can hide a row. */
+/** The ONE owner derivation for a node-qualified graph-step lock key (`<graphRunKey>:<element>:lock`,
+ *  element colon-free): the owning graph run key, or null when the key is not of that shape. Lets the
+ *  sweep and the fence look owners up by exact key instead of scanning every historical run. */
+export function graphRunKeyOfLock(lockRunKey: string): string | null {
+  const suffix = ":lock";
+  if (!lockRunKey.endsWith(suffix)) return null;
+  const head = lockRunKey.slice(0, lockRunKey.length - suffix.length);
+  const cut = head.lastIndexOf(":");
+  if (cut <= 0 || cut === head.length - 1) return null;
+  const owner = head.slice(0, cut);
+  return isGraphNodeLockKey(owner, lockRunKey) ? owner : null;
+}
+
+export function isGraphNodeLockKey(graphRunKey: string, lockRunKey: string): boolean {
+  const prefix = `${graphRunKey}:`;
+  const suffix = ":lock";
+  if (!lockRunKey.startsWith(prefix) || !lockRunKey.endsWith(suffix)) return false;
+  const element = lockRunKey.slice(prefix.length, lockRunKey.length - suffix.length);
+  return element.length > 0 && !element.includes(":");
+}
+
 /** Release the run's locks, retrying transient failures, and confirm none remain. True once confirmed. */
 export async function releaseRepoLocksConfirmed(
   data: DataLayer,
-  engine: EngineClient | null,
+  engine: LockEngine | null,
   processKey: string,
   attempts = 3,
 ): Promise<{ confirmed: boolean; error?: string }> {
@@ -793,4 +882,49 @@ async function reacquireUnderMutex(
   if (mine.length === 0) return true;
   if (mine.some((r) => r.state === "queued")) await regrant(data, engine, repo, ts, tracked, prKey);
   return (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state)).every((r) => r.state === "held");
+}
+
+/**
+ * Release every live graph-step lock whose owning delivery-graph run is no longer an ACTIVE incarnation
+ * (PR #1363 review). A sweep over the LOCK rows, not over `running` graph runs, so two classes of
+ * stranded lock are reclaimed on the next poll pass regardless of how the run left `running`:
+ *  - a run retired outside the graph poller (e.g. the instance reconciler's `orphaned` transition), and
+ *  - a delayed acquire that passed its liveness fence but INSERTed only after terminal cleanup had read
+ *    an empty lock set (the fence and the cleanup do not share a mutex across repos).
+ * A row bound to a process key other than its run's current one (a superseded instance) is released too;
+ * an unbound row of a still-active run, and a key no graph run claims, are left alone.
+ * Returns the number of rows released.
+ */
+export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
+  const db = data.open();
+  const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
+    `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
+    [],
+  );
+  if (rows.length === 0) return 0;
+  const gv = trackingTargetFor("delivery_graph_runs");
+  const active = new Set(activeStatusesFor("delivery_graph_runs"));
+  // Fetch ONLY the owners the candidate locks name (terminal ones included), keyed for O(1) lookup —
+  // never every historical run (completed runs are retained, so a full scan grows without bound).
+  const ownerKeys = [...new Set(rows.map((r) => graphRunKeyOfLock(r.run_key)).filter((k): k is string => k !== null))];
+  if (ownerKeys.length === 0) return 0;
+  const runs = new Map<string, { process_key: string | null; status: string }>();
+  for (let i = 0; i < ownerKeys.length; i += 500) {
+    const chunk = ownerKeys.slice(i, i + 500);
+    const found = await db.query<{ run_key: string; process_key: string | null; status: string }>(
+      `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
+      chunk,
+    );
+    for (const r of found) runs.set(r.run_key, r);
+  }
+  let released = 0;
+  for (const row of rows) {
+    const ownerKey = graphRunKeyOfLock(row.run_key);
+    const owner = ownerKey === null ? undefined : runs.get(ownerKey);
+    if (!owner) continue;
+    const live = active.has(owner.status) && (row.process_key === null || row.process_key === owner.process_key);
+    if (live) continue;
+    if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;
+  }
+  return released;
 }

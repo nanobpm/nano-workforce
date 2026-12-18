@@ -416,8 +416,10 @@ its PR opens** (right after `start feature …`), while it converges/merges, and
 terminal. The body carries `kind` (`feature`/`epic`/`pr`/`delivery`), `status` (terminal-folded,
 with the same `incident`/`orphaned` overlays as `/status`), `stage` (feature pipeline stage, epic
 phase, PR status, delivery phase), effective `settings` (`converge`, `autoMerge`,
-`humanApproval`, `blockedOn`, `maxRounds`, `autoResolveEscalations`,
-`hasCustomInstructions`; null where the kind doesn't carry it), `processInstanceKey` plus
+`humanApproval`, `blockedOn`, `readinessTimeout`, `maxRounds`, `autoResolveEscalations`,
+`hasCustomInstructions`; null where the kind doesn't carry it), `waitingOn` plus a one-line
+`waitLabel` (e.g. `waiting on owner/repo#40 · times out after 3d`) while a feature is parked on
+its readiness gate, `processInstanceKey` plus
 `processInstanceKeys` (own + children), `activeWorker`/`leaseUntil`, `prUrl`, `openEscalation`,
 `incident`, `acknowledgedAt`, `updatedAt`, and `children` (feature → its convergence-loop PR;
 epic → its slice PRs). A `404` means nwf has never tracked the key.
@@ -562,6 +564,16 @@ qualified `<nodeId>.<fact>` naming one of that node's `emits`.
 > `converge-merge`, `merge-main`) fed by the node's `pr` also counts. A node with none of these
 > fails with `agent node `<id>` opens a PR but declares no completion policy: …`. Graphs staged
 > before this rule keep dispatching and running unchanged.
+
+> **Feature readiness gates wait days by default (issue #1375).** `start feature` with
+> `blockedOn` (or `readiness`) parks the run until every upstream lands. Defaults: **`P3D`** for a
+> probe that waits on an issue/PR landing (every `blockedOn` handle, and the `issue`/`pr`/`epic`/
+> `capability` kinds); the short readiness default (`NANO_READINESS_POLL_TIMEOUT`, else **`PT30M`**)
+> for `http`/`command`/`npm`/`github-check` probes. Override it for every probe with
+> `probeTimeout` (ISO-8601, e.g. `"P2D"`; CLI `--probeTimeout=P2D`) — the same meaning as on
+> delivery-graph dispatch; a probe's own `poll.timeoutMs` wins over it. An invalid duration is a
+> `400` naming the field. The effective bound is echoed as `effective.readiness`
+> `{timeout, pollEvery}` and shown by `nwf show` (`settings.readinessTimeout`, `waitLabel`).
 
 > **Set `poll.timeoutMs` on every merge or epic gate.** If `poll` is omitted, a `wait` inherits
 > **30 minutes** (re-probing every 15 s). That suits "is the package published?", but a

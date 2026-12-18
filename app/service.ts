@@ -194,7 +194,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { parkPrRunSharedHold, reacquireParkedPrRunLock, rebindRepoLock, releasePrRunLock, wakeLockWaiter } from "./repoLockStore.ts";
+import { parkPrRunSharedHold, reacquireParkedPrRunLock, rebindRepoLock, releaseGraphRunLocksConfirmed, releasePrRunLock, sweepStrandedGraphLocks, wakeLockWaiter } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
@@ -346,6 +346,14 @@ export const MAX_ACK_RETRIES = clampCiFixBudget(process.env.NANO_PR_MAX_ACK_RETR
 export const MAX_ADVERSARIAL_PASSES = clampCiFixBudget(
   readEnvOr("NANO_PR_MAX_ADVERSARIAL_PASSES"),
   Number(envContract("NANO_PR_MAX_ADVERSARIAL_PASSES").default),
+);
+
+/** Per-PR adversarial-review budget (issue #1361): the stage runs only in convergence rounds
+ * 1..`ADVERSARIAL_ROUNDS` (the `gw-adv-due` gate compares `round <= advRounds`), on top of the
+ * per-round pass cap above. Default 2 (the registered `default`); 0 disables the stage. */
+export const ADVERSARIAL_ROUNDS = clampCiFixBudget(
+  readEnvOr("NANO_PR_ADVERSARIAL_ROUNDS"),
+  Number(envContract("NANO_PR_ADVERSARIAL_ROUNDS").default),
 );
 
 /** How many times the mergeable-wait timeout backstop (`merge-stall-probe`) will re-derive
@@ -1952,6 +1960,8 @@ async function submitPrCritical(
     // by `capture-head` each round); `advMax` bounds them. 0 skips the stage.
     advPass: 0,
     advMax: MAX_ADVERSARIAL_PASSES,
+    // Per-PR adversarial budget (issue #1361): the stage runs only in rounds 1..advRounds.
+    advRounds: ADVERSARIAL_ROUNDS,
     // Lineage (issue #245): carry the origin identity onto the convergence instance so every
     // descendant (and any message it correlates) is stitched back to the originating request.
     // A human/webhook PR that is its own root carries its own `pr_key` (never NULL — see above).
@@ -7632,8 +7642,24 @@ export async function pollTasklessPlanTermination(
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchVariables" | "cancelInstance">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage">,
 ) {
+  // A cancelled graph instance never reaches its steps' lock release: free (and confirm) the repo locks
+  // its steps hold or queue (PR #1363 review). Throws when unconfirmed so the caller keeps the cleanup
+  // retryable on the next pass.
+  // Keyed by the graph RUN (its lock run-key prefix), not a rediscovered instance: an unconfirmed release
+  // from an earlier pass is retried even after the cancelled instance stopped being ACTIVE.
+  const releaseGraphLocks = async (runKey: string, processKey?: string): Promise<void> => {
+    const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey, 3, processKey);
+    if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
+  };
+  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
+  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
+  try {
+    await sweepStrandedGraphLocks(data, engine);
+  } catch (err) {
+    console.error(`[poller] delivery graph lock sweep: ${err}`);
+  }
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
       // #852: a launch claim that never got an instance key within the TTL died mid-launch (the dispatch
@@ -7676,6 +7702,7 @@ export async function pollDeliveryGraphPhase(
         if (cancelled.length > 0) {
           console.error(`[poller] delivery graph ${run.run_key}: cancelled a still-running original instance before retiring the stale claim: ${cancelled.join(", ")}`);
         }
+        await releaseGraphLocks(run.run_key);
       };
       try {
         await reconcileStaleLaunchClaim(data, run, cancelOriginal);
@@ -7692,6 +7719,9 @@ export async function pollDeliveryGraphPhase(
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
       const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
+      // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
+      // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
+      if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);
       if (run.status !== projection.status || run.phase !== projection.phase || run.phase_node_id !== projection.phase_node_id) {
         // CAS on the snapshot we projected from (issue #1111 review): a dispatch may have settled this row
         // and launched a REPLACEMENT instance between our `find()` and here. Matching only `run_key` would
