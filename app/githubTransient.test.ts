@@ -440,3 +440,24 @@ test("review reserve (#1421): a consumed search pool carries no reserve, so it n
   assertEquals(fullPassDelayForQuotas(60_000, githubQuotaPools(), later), 60_000);
   resetGithubBudgetForTests();
 });
+
+test("review reserve (#1421): a measured pass cost above the spendable window budget never wedges full passes", async () => {
+  const { fullPassFundable, fullPassDelayForQuotas } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "200", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  // Successive refills: each new window is full (5000) yet only 4750 is spendable above the reserve,
+  // below the measured 4800 cost. The pass must still be admitted and scheduled on every refill.
+  for (let w = 1; w <= 3; w++) {
+    const at = new Date(NOW.getTime() + w * 1_801_000);
+    const nextReset = Math.floor(at.getTime() / 1000) + 3600;
+    recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(nextReset) }), at);
+    assertEquals(fullPassFundable(githubQuotaPools(), at), true);
+    // Paced as one fundable pass across the window, not "wait for reset" (unclamped: 3_605_000).
+    assertEquals(fullPassDelayForQuotas(60_000, githubQuotaPools(), at), 3_600_000);
+  }
+  resetGithubBudgetForTests();
+});

@@ -663,8 +663,22 @@ export const REVIEW_SWEEP_MIN_RESERVE = 50;
 
 /** The full-pass poll delay with the review-sweep reserve carved out of every pool (issue #1421). */
 export function fullPassDelayForQuotas(baseMs: number, qs: GithubQuota[], now: Date = new Date()): number {
-  const carved = qs.map((q) => (q.remaining === null ? q : { ...q, remaining: Math.max(0, q.remaining - reviewSweepReserve(q)) }));
+  const carved = qs.map((q) =>
+    q.remaining === null
+      ? q
+      : { ...q, remaining: Math.max(0, q.remaining - reviewSweepReserve(q)), passCost: fundablePassCost(q) },
+  );
   return pollDelayForQuotas(baseMs, carved, now);
+}
+
+/** The measured pass cost clamped to the most a full window can ever fund above the reserve
+ * (`limit - reserve`). A cost measured above that (e.g. 4,800 against a 5,000 pool with a 250
+ * reserve) would otherwise fail admission even right after a refill and, since no pass runs, never
+ * be remeasured — wedging full passes forever. Clamped, a full window always admits one pass. */
+export function fundablePassCost(q: GithubQuota): number | null {
+  if (q.passCost === null) return null;
+  const cap = Math.max(1, (q.limit ?? 5000) - reviewSweepReserve(q));
+  return Math.min(q.passCost, cap);
 }
 
 let lastReviewSweepAt: number | null = null;
@@ -693,7 +707,7 @@ export function fullPassFundable(qs: GithubQuota[], now: Date = new Date()): boo
     (q) =>
       q.consumed &&
       q.remaining !== null &&
-      q.remaining - reviewSweepReserve(q) < Math.max(1, q.passCost ?? 0) &&
+      q.remaining - reviewSweepReserve(q) < Math.max(1, fundablePassCost(q) ?? 0) &&
       q.resetAt !== null &&
       q.resetAt.getTime() > now.getTime(),
   );
