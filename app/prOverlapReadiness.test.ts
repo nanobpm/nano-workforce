@@ -418,3 +418,20 @@ test("overlapHold: parked flags make a side not ready", () => {
   assertEquals(overlapHold("waiting_deps", "waiting_deps", { leaderParked: true }), "swap");
   assertEquals(overlapHold("waiting_deps", "waiting_deps", { leaderParked: true, followerParked: true }), "follower-not-ready");
 });
+
+test("a follower that cannot take the lead never triggers prerequisite merge reads (status gate first)", async () => {
+  // F waiting_review is not merge-ready: no swap is possible whatever the leader's parked state, so
+  // the leader's unmerged prerequisite must not be probed (PR #1513 review — no wasted GitHub reads).
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_review", "o/r#9": "converged" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  const reads: string[] = [];
+  const depMerged = async (k: string) => {
+    reads.push(k);
+    return false;
+  };
+  assertEquals(await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged }), []);
+  assertEquals(reads, []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1"]);
+  db.close();
+});

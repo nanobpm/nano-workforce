@@ -4614,6 +4614,9 @@ export async function reevaluateOverlapOrdering(
       if (isEnrolling(e.pr_key) || isEnrolling(e.depends_on_key)) continue;
       const { status: fStatus } = await rowOf(e.pr_key);
       const { status: lStatus, merged: leaderMerged } = await rowOf(e.depends_on_key);
+      // Cheapest gate first (PR #1513 review): if even the most permissive verdict (leader parked,
+      // follower ready and unparked) cannot swap, skip before parking resolution probes any prerequisite.
+      if (!leaderMerged && overlapHold(fStatus, lStatus, { follower: true, leader: false, leaderParked: true }) !== "swap") continue;
       // A parked side (issue #1416) is not ready: a parked leader yields, a parked follower never takes the lead.
       const leaderParked = await parkedBeside(e.depends_on_key, lStatus, e.pr_key);
       // Only consulted against a parked leader (two parked PRs must not ping-pong); against a plainly
