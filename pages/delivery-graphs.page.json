@@ -135,7 +135,9 @@
         "title": "Staged proposals",
         "embed": "./delivery-graphs/staged-embed.html",
         "standalone": "./delivery-graphs/staged-standalone.html",
-        "fill": true
+        "fill": true,
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {
@@ -145,7 +147,9 @@
         "title": "Compose \u2192 preview \u2192 stage",
         "embed": "./delivery-graphs/embed.html",
         "standalone": "./delivery-graphs/standalone.html",
-        "fill": true
+        "fill": true,
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {
@@ -155,7 +159,9 @@
         "title": "Library",
         "embed": "./delivery-graphs/library-embed.html",
         "standalone": "./delivery-graphs/library-standalone.html",
-        "fill": true
+        "fill": true,
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {
