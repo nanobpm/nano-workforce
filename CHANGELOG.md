@@ -1,3 +1,9 @@
+## [0.283.1](https://github.com/nanobpm/nano-workforce/compare/v0.283.0...v0.283.1) (2026-12-18)
+
+### Code Refactoring
+
+* **engine:** use oca-js directly (native Falcon with auth) instead of nano-sdk ([#1488](https://github.com/nanobpm/nano-workforce/issues/1488)) ([cc31d0a](https://github.com/nanobpm/nano-workforce/commit/cc31d0a49400e291959dad1568121b6fb627a866)), closes [#1486](https://github.com/nanobpm/nano-workforce/issues/1486)
+
 ## [0.283.0](https://github.com/nanobpm/nano-workforce/compare/v0.282.1...v0.283.0) (2026-12-18)
 
 ### Features
