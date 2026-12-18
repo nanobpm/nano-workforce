@@ -2021,6 +2021,44 @@ test("pr.merge #1502 closer-look: the PRODUCTION rebase-carry poster rejects on 
   );
 });
 
+test("pr.merge #1502 review: a CLEAN carry whose timeline post fails does NOT land — it retries, then lands", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
+      if (/\/graphql$/.test(url)) return new Response(JSON.stringify(NO_OPEN_THREADS));
+      return backstopRoutes(url);
+    },
+    async (calls) => {
+      const { app, stores } = fakeApp();
+      const posts: string[] = [];
+      const base = carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts);
+      let fail = true;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+        readHeadSha: async () => NEW_HEAD,
+        carry: {
+          reader: base.reader,
+          post: async (r: string, n: number, body: string) => {
+            if (fail) throw new Error("github 500");
+            await base.post(r, n, body);
+          },
+        },
+      });
+      const vars = { variables: { prKey: "acme/widgets#38", repo: "acme/widgets", prNumber: 38 } } as any;
+      const first = (await h(vars, app)) as Record<string, unknown>;
+      assertEquals(first.mergeStatus, "review-pending");
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
+      fail = false;
+      const second = (await h(vars, app)) as Record<string, unknown>;
+      assertEquals(second.mergeStatus, "merged");
+      assertEquals(posts.length, 1);
+      assertEquals(stores.merges.filter((r) => r.outcome === "review-carried").length, 1);
+    },
+  );
+});
+
 test("pr.merge #1497: a clean rebase of a review WITH open findings does not carry", async () => {
   await withGithub(backstopRoutes, async () => {
     const { app, stores } = fakeApp();
