@@ -445,6 +445,11 @@ reports `terminal` (never `any-change`) unless it ended merged/converged. Check 
   returns `{ status, summary, question? }`, with `status ∈ { converged, addressed, waiting,
   needs_input, blocked }`. Any push (including a rebase) is `addressed`. An empty or unknown
   result is treated as `addressed` and re-enters the review wait.
+- **Issue reads in prompts.** Tell an agent to read an issue with
+  `gh issue view <n> -R <repo> --json title,body,state,labels,comments` (the canonical form is
+  `issueReadCommand` in `app/operatorFeedback.ts`). Agent jobs have no TTY, and without one
+  `gh issue view --comments` prints only the comments, not the title or body. Plain
+  `gh issue view` prints the body but only a comment count.
 
 Validate a model or prompt change with `npm run layout:check`, `check:prompts`, `check`,
 `typecheck`, `lint` and `test`.

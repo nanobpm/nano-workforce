@@ -8,7 +8,7 @@ tooling installed (see `docs/issue-triage.md` in nano-workforce).
 
 ## Steps
 
-1. Read the issue with every comment: `gh issue view <number> -R <owner/repo> --comments`.
+1. Read the issue with every comment: `gh issue view <number> -R <owner/repo> --json title,body,state,labels,comments`.
 2. Start the app from your checkout, following the repository's own README / AGENTS.md.
 3. Write a short Playwright script that follows the reproduction steps, with
    `recordVideo` enabled on the browser context, so the bug is visible on screen. Keep it short

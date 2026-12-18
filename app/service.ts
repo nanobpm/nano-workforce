@@ -214,7 +214,7 @@ import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { serialTx } from "./serialTx.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
-import { deleteUnmanagedRow, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
+import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
@@ -284,6 +284,7 @@ const AGENT_JOB_TYPES_BY_STATUS: Readonly<Record<string, readonly string[]>> = {
  * coercion + ceiling live in the pure `./rounds.ts` module (re-exported for callers). */
 export { clampCiFixBudget, clampRounds, MAX_CI_FIX_CEILING, MAX_ROUNDS_CEILING } from "./rounds.ts";
 
+import { healPrTitle } from "./prTitleHeal.ts";
 import { clampCiFixBudget, clampRounds } from "./rounds.ts";
 export const MAX_ROUNDS = clampRounds(process.env.NANO_PR_MAX_ROUNDS, 20);
 
@@ -1397,6 +1398,8 @@ export interface AdoptionReport {
   after: AdoptionSnapshot;
   dependsOnBefore: string[];
   dependsOnAfter: string[];
+  /** Requested dependency references the adoption DISCARDED, each with why (issue #1328). */
+  dependsOnDiscarded?: { ref: string; reason: string }[];
 }
 
 export type MaxRoundsSource = "explicit" | "legacy-engine" | "legacy-default" | "unknown";
@@ -1724,13 +1727,20 @@ async function submitPrCritical(
     //     NOT done here: that loop's `pr.finalize` already read converge-only, so flipping its variable
     //     could force a merge the operator never approved. (A review-only loop that already CONVERGED
     //     is terminal, so it never reaches this branch — it reopens below with the fresh run's intent.)
+    const discarded: { ref: string; reason: string }[] = [];
     {
       // A WITHDRAWAL lands before any lock wait or network read below (PR #1314 review):
       // `unionDependencies` takes the PR's dependency lock, which the land-time `pr.merge` worker holds
       // through landing, so a hold applied after it would only arrive once the worker had already
       // re-read `merge_requested = 1` and merged. A RELEASE stays after the dependency union, so the
       // restored intent never races ahead of a newly recorded prerequisite.
-      const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
+      const depKeys = new Set<string>();
+      for (const d of dependsOn) {
+        const k = parsePr(d)?.prKey;
+        if (!k) discarded.push({ ref: d, reason: "not a PR reference (expected owner/repo#N or a PR URL)" });
+        else if (k === parsed.prKey) discarded.push({ ref: d, reason: "a PR cannot depend on itself" });
+        else depKeys.add(k);
+      }
       try {
         const meta = await fetchPrMeta(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "", SUBMIT_META_TIMEOUT_MS);
         if (meta) for (const k of parseDependsOn(meta.body)) depKeys.add(k);
@@ -1755,6 +1765,7 @@ async function submitPrCritical(
       after: withLegacy(adoptionSnapshotOf(after ?? existing)),
       dependsOnBefore: [...depsBefore].sort(),
       dependsOnAfter: [...new Set(depsAfter)].sort(),
+      dependsOnDiscarded: discarded,
     };
     return { prKey: parsed.prKey, alreadyRunning: true, processKey: (after ?? existing).process_key ?? existing.process_key, adoption };
   }
@@ -1769,7 +1780,7 @@ async function submitPrCritical(
   try {
     const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
     if (meta) {
-      title = meta.title;
+      title = await healPrTitle(parsed.repo, parsed.number, meta.title, token, undefined, SUBMIT_META_TIMEOUT_MS);
       headRef = meta.headRef;
       baseRef = meta.baseRef;
       for (const k of parseDependsOn(meta.body)) depKeys.add(k);
@@ -8429,8 +8440,7 @@ export async function adoptUnmanagedPr(
   // Post-submit: a row a fresh loop now owns is managed; a still-`merged` row (submit no-op) is
   // re-confirmed against GitHub so an open PR is never dropped from the list without a loop.
   if (await adoptionSettled(await prsTracking(data).get(parsed.prKey), () => readMerged(parsed.repo, parsed.number))) {
-    await deleteUnmanagedRow(data.open(), parsed.prKey);
-    if (requested.prKey !== parsed.prKey) await deleteUnmanagedRow(data.open(), requested.prKey);
+    await deleteUnmanagedRows(data.open(), [parsed.prKey, requested.prKey]);
   }
   return result;
 }
