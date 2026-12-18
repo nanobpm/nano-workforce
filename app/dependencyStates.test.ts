@@ -149,3 +149,30 @@ test("#1509 an unanswered batched read falls back to the gh command; other comma
   await probeOnce({ kind: "command", target: "./check.sh", match: { stdoutIncludes: "closed" } }, exec, {});
   assertEquals(asked, [3]);
 });
+
+test("#1509 the query never selects conflicting `state` fields across Issue/PullRequest fragments", () => {
+  const { query } = dependencyStatesQuery([{ repo: "o/a", number: 1 }]);
+  // GitHub rejects `state` on both fragments (IssueState! vs PullRequestState!), failing every batch.
+  assertEquals(/on PullRequest \{[^}]*\bstate\b/.test(query), false);
+  assertEquals(/on PullRequest \{[^}]*\bmerged\b/.test(query), true);
+});
+
+test("#1509 a lookup arriving while the batch is in flight joins it instead of re-querying", async () => {
+  const queries: string[] = [];
+  let release: (v: unknown) => void = () => {};
+  const post = (query: string) => {
+    queries.push(query);
+    return new Promise<unknown>((r) => {
+      release = r;
+    });
+  };
+  const batcher = new DependencyStateBatcher(post, { windowMs: 1 });
+  const first = batcher.lookup({ repo: "o/a", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(queries.length, 1);
+  const second = batcher.lookup({ repo: "o/a", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(queries.length, 1, "in-flight handle must not schedule a second query");
+  release({ data: { r0: { n1: { __typename: "Issue", state: "CLOSED" } } } });
+  assertEquals(await Promise.all([first, second]), ["closed", "closed"]);
+});

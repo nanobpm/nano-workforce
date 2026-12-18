@@ -7,7 +7,7 @@
 // GraphQL query per poll window for every DISTINCT blocker handle, plus a per-handle cache:
 //
 //   - requests arriving within `windowMs` of each other coalesce into one aliased query
-//     (`issueOrPullRequest(number: N) { ... on Issue {state} ... on PullRequest {merged state} }`);
+//     (`issueOrPullRequest(number: N) { ... on Issue {state} ... on PullRequest {merged} }`);
 //   - a `pending` answer is cached for `ttlMs` (about the poll interval), so several runs blocked on the
 //     same issue cost one lookup;
 //   - a `closed` answer is cached PERMANENTLY — a closed issue / merged PR never needs checking again.
@@ -60,7 +60,7 @@ export function dependencyStatesQuery(refs: readonly DependencyRef[]): { query: 
     const [owner, name] = repo.split("/");
     const items = [...nums].map((n) => {
       aliases.set(`r${r}.n${n}`, `${repo}#${n}`);
-      return `n${n}: issueOrPullRequest(number: ${n}) { __typename ... on Issue { state } ... on PullRequest { merged state } }`;
+      return `n${n}: issueOrPullRequest(number: ${n}) { __typename ... on Issue { state } ... on PullRequest { merged } }`;
     });
     parts.push(`r${r}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { ${items.join(" ")} }`);
     r++;
@@ -115,6 +115,8 @@ export class DependencyStateBatcher {
   readonly #now: () => number;
   readonly #cache = new Map<string, { state: DependencyState; at: number }>();
   #queue = new Map<string, Waiter[]>();
+  /** Per-handle promise for a lookup queued or in flight; later callers join it until it settles. */
+  readonly #inflight = new Map<string, Promise<DependencyState | null>>();
   #timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(post: DependencyGraphqlPost, options: DependencyStateBatcherOptions = {}) {
@@ -129,7 +131,9 @@ export class DependencyStateBatcher {
     const handle = handleOf(ref);
     const hit = this.#cache.get(handle);
     if (hit !== undefined && (hit.state === "closed" || this.#now() - hit.at < this.#ttlMs)) return Promise.resolve(hit.state);
-    return new Promise((resolve) => {
+    const joined = this.#inflight.get(handle);
+    if (joined !== undefined) return joined;
+    const p = new Promise<DependencyState | null>((resolve) => {
       const waiters = this.#queue.get(handle) ?? [];
       waiters.push({ ref, resolve });
       this.#queue.set(handle, waiters);
@@ -138,6 +142,8 @@ export class DependencyStateBatcher {
         this.#timer.unref?.();
       }
     });
+    this.#inflight.set(handle, p);
+    return p;
   }
 
   async #flush(): Promise<void> {
@@ -157,6 +163,7 @@ export class DependencyStateBatcher {
     for (const [handle, waiters] of queue) {
       const state = states.get(handle) ?? null;
       if (state !== null) this.#cache.set(handle, { state, at });
+      this.#inflight.delete(handle);
       for (const w of waiters) w.resolve(state);
     }
   }
