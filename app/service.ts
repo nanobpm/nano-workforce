@@ -80,6 +80,7 @@ import {
   fetchIssueState,
   fetchLatestCopilotReview,
   fetchMergeGroupFailures,
+  fetchMergeQueueRemovals,
   fetchPrFiles,
   fetchPrHead,
   fetchPrMeta,
@@ -112,7 +113,8 @@ import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatu
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
-import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { type EvictionOutcome, MANUAL_DEQUEUE_STATE, mergeGroupWaitReason, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
  * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
@@ -4809,7 +4811,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             name: "merge-ready",
             correlationKey: prKey,
             variables: {
-              mergeState: "blocked",
+              // A person's queue removal escalates (gw-mergeable → merge-esc-conflict); every other
+              // routed decision goes to the fix round (issue #1465).
+              mergeState: route.decision === "manual" ? MANUAL_DEQUEUE_STATE : "blocked",
               failingChecks: brief.failingChecks,
               failingChecksList: brief.failingChecksList,
               reviewThreads: st.unresolvedThreads,
@@ -5049,6 +5053,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // canonical classifier for both.
       if (queuedVerdict(st) === "evicted") {
         let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+        // The truthful post-eviction `mergeStatus` (issue #1465): `dequeued:<reason>`, never `queued`.
+        let dequeuedAs = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped";
         // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
         // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
         // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
@@ -5057,7 +5063,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
             return null;
           });
-          if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+          if (skew !== null) {
+            dequeuedAs = skew.removal ?? (skew.decision === "manual" ? "manual" : "failed_checks");
+            reason = skew.decision === "manual" ? `removed by a person (${skew.record.excerpt})` : `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+            // A re-queue after a failure that is not the PR's own: link the failing jobs on the PR.
+            if (skew.fresh && (skew.decision === "transient" || skew.decision === "innocent")) {
+              await enqueueViaComment(repo, number, token, requeueComment(skew.failures, skew.decision)).catch((err) => {
+                console.warn(`[poller] re-queue comment ${prKey}: ${err}`);
+              });
+            }
+          }
         }
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
@@ -5073,7 +5088,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
-          variables: {},
+          variables: { mergeStatus: dequeuedMergeStatus(dequeuedAs) },
         });
         console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
       }
@@ -5088,12 +5103,36 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
  * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
 /** Exported so the landed probe records a timer-won eviction through the SAME canonical path
  *  (deduplicated per merge group) before re-arming (issue #1391). */
-export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: string; number: number | string; pr_key: string }, st: PrState, token: string) {
+export async function classifyMergeGroupEviction(
+  data: DataLayer,
+  pr: { repo: string; number: number | string; pr_key: string },
+  st: PrState,
+  token: string,
+  readRemovals: (repo: string, number: number | string, token: string) => Promise<QueueRemovalEvent[] | null> = fetchMergeQueueRemovals,
+): Promise<(EvictionOutcome & { removal: QueueRemovalKind | null }) | null> {
   const { repo, number, pr_key: prKey } = pr;
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });
   const since = outstandingQueueEntry(rows)?.since ?? null;
-  return await recordMergeGroupEviction(
+  // Issue #1465: read WHY the queue dropped it. A person's removal is never re-queued behind them —
+  // record a `manual` decision so the waiting_merge pass escalates. Unreadable → reason-agnostic path.
+  const removal = latestRemovalSince((await readRemovals(repo, number, token).catch(() => null)) ?? [], since);
+  const kind = removal === null ? null : classifyQueueRemoval(removal);
+  if (removal !== null && kind === "manual") {
+    const manual = await recordManualRemoval(
+      {
+        lockKey: prKey,
+        readRows: () => merges.find({ pr_key: prKey }),
+        insert: async (row) => {
+          await merges.insert({ pr_key: prKey, ...row, at: now() });
+        },
+      },
+      st.headRefOid,
+      removal,
+    );
+    return manual === null ? null : { ...manual, removal: kind };
+  }
+  const outcome = await recordMergeGroupEviction(
     {
       lockKey: prKey,
       // Re-read inside the per-PR lock: the pre-lock snapshot may predate a concurrent insert.
@@ -5117,7 +5156,26 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
     },
     st,
     since,
+    // The retry budget is the merge loop's ONE `mergeRetryMax` (issue #1465): that many re-queues,
+    // then the next counted eviction routes to a fix round / escalation instead.
+    MAX_MERGE_RETRIES + 1,
   );
+  return outcome === null ? null : { ...outcome, removal: kind };
+}
+
+/** Pure: the PR comment posted when the loop RE-QUEUES after a merge-group failure it judged not to
+ *  be the PR's own (issue #1465), linking the failing jobs. */
+export function requeueComment(failures: readonly { name: string; url?: string }[], decision: string): string {
+  const lines = failures.map((f) => (f.url ? `- [${f.name}](${f.url})` : `- ${f.name}`));
+  const why = decision === "innocent" ? "the failure is attributed to another PR in the same merge group" : "the failure does not look like this PR's own (it passes on the PR's head and the logs do not name its files)";
+  return [
+    `The merge queue removed this PR because checks failed on the merge group, and ${why}. Re-queueing it (this counts against the merge retry budget).`,
+    "",
+    "Failing jobs:",
+    ...(lines.length > 0 ? lines : ["- (none readable)"]),
+    "",
+    "<!-- nano-agent -->",
+  ].join("\n");
 }
 
 /** Decide what to do with a PR the process enqueued (parked at `wait-landed`), from its current

@@ -13,8 +13,13 @@
 //   • `transient` — first failure on this head, or a different failure than last time: re-enqueue.
 //   • `skew`      — the same check failed on two consecutive counted evictions of an unchanged,
 //     green head: route to a fix round (merge main + fix) or, out of budget, escalate.
-//   • `cap`       — {@link EVICTION_CYCLE_CAP} counted evictions of one head without a head change:
-//     route the same way, so the loop never re-enqueues indefinitely.
+//   • `own-failure` — the failure is this PR's own (issue #1465): a failing merge-group check also
+//     fails on the PR's head, or the logs name the PR's changed files: route to a fix round at once.
+//   • `cap`       — the retry budget ({@link EVICTION_CYCLE_CAP} by default; the merge loop passes
+//     `mergeRetryMax + 1`) of counted evictions without a fix round: route the same way, so the loop
+//     never re-enqueues indefinitely.
+//   • `manual`    — a person removed the PR from the queue (issue #1465): never re-queue behind them —
+//     the waiting_merge pass escalates instead.
 // The waiting_merge pass routes a pending `skew`/`cap` decision (one not yet followed by a
 // {@link MERGE_GROUP_ROUTED_OUTCOME} row) to the existing `blocked` → fix-ci arm.
 
@@ -22,17 +27,30 @@
 export const MERGE_GROUP_FAILED_OUTCOME = "merge-group-failed";
 /** Audit outcome: a skew/cap decision was routed to the fix arm (consumes the decision). */
 export const MERGE_GROUP_ROUTED_OUTCOME = "merge-group-routed";
+/** The `mergeState` the merge loop routes to a human escalation when a person removed the PR from
+ *  the merge queue (issue #1465) — matched by `gw-mergeable` in `merge-loop.bpmn`. */
+export const MANUAL_DEQUEUE_STATE = "dequeued-manual";
 /** Counted evict→re-enqueue cycles of ONE head after which the loop stops re-enqueueing. */
 export const EVICTION_CYCLE_CAP = 3;
 
 export type Attribution = "culprit" | "innocent" | "unattributed";
-export type EvictionDecision = "innocent" | "transient" | "skew" | "cap";
+export type EvictionDecision = "innocent" | "transient" | "skew" | "cap" | "own-failure" | "manual";
+
+const DECISIONS: ReadonlySet<string> = new Set(["innocent", "transient", "skew", "cap", "own-failure", "manual"]);
+function isDecision(v: unknown): v is EvictionDecision {
+  return typeof v === "string" && DECISIONS.has(v);
+}
+
+/** Decisions that must NOT re-enqueue: the waiting_merge pass routes them (fix round / escalation). */
+const ROUTED_DECISIONS: ReadonlySet<EvictionDecision> = new Set<EvictionDecision>(["skew", "cap", "own-failure", "manual"]);
 
 export interface MergeGroupFailure {
   /** Failing check / job name in the merge group run. */
   name: string;
   /** A short tail of its log (may be empty when the log was unreadable). */
   excerpt: string;
+  /** The failed job's web URL (commented on the PR when the loop re-queues; issue #1465). */
+  url?: string;
 }
 
 export interface EvictionRecord {
@@ -66,7 +84,7 @@ export function parseEvictionRecord(detail: unknown): EvictionRecord | null {
     const group = o.get("group");
     if (typeof head !== "string" || !Array.isArray(checks)) return null;
     if (attribution !== "culprit" && attribution !== "innocent" && attribution !== "unattributed") return null;
-    if (decision !== "innocent" && decision !== "transient" && decision !== "skew" && decision !== "cap") return null;
+    if (!isDecision(decision)) return null;
     return {
       head,
       checks: checks.filter((c): c is string => typeof c === "string"),
@@ -122,10 +140,22 @@ export function attributeFailure(input: {
 /** Pure: the decision for a NEW eviction given the PR's prior audit rows (any order). */
 export function decideEviction(
   rows: readonly AuditRow[],
-  current: { head: string; headGreen: boolean; failures: readonly MergeGroupFailure[]; attribution: Attribution },
+  current: {
+    head: string;
+    headGreen: boolean;
+    failures: readonly MergeGroupFailure[];
+    attribution: Attribution;
+    /** The PR head's own failing check names (issue #1465). */
+    ownFailing?: readonly string[];
+  },
+  cap: number = EVICTION_CYCLE_CAP,
 ): EvictionDecision {
   if (current.failures.length === 0) return "transient"; // not a check failure (conflict, manual dequeue, …)
   if (current.attribution === "innocent") return "innocent";
+  // Issue #1465: the failure is the PR's OWN — the logs name its files, or a failing merge-group job
+  // also fails on its head — so re-queueing cannot help: send it back to a fix round now.
+  const own = new Set(current.ownFailing ?? []);
+  if (current.attribution === "culprit" || current.failures.some((f) => own.has(f.name))) return "own-failure";
   // Prior COUNTED evictions of this PR, newest first, ACROSS retries and head changes (so re-pushing
   // cannot reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh.
   const prior: EvictionRecord[] = [];
@@ -134,10 +164,10 @@ export function decideEviction(
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
     if (rec === null) continue;
-    if (rec.decision === "innocent") continue;
+    if (rec.decision === "innocent" || rec.decision === "manual") continue;
     prior.push(rec);
   }
-  if (prior.length + 1 >= EVICTION_CYCLE_CAP) return "cap";
+  if (prior.length + 1 >= cap) return "cap";
   const last = prior[0];
   if (current.headGreen && last !== undefined && last.head === current.head && current.failures.some((f) => last.checks.includes(f.name))) return "skew";
   return "transient";
@@ -175,7 +205,7 @@ export function pendingSkewRoute(rows: readonly AuditRow[], head: string | null)
     const rec = parseEvictionRecord(r.detail);
     if (rec === null || rec.decision === "innocent") continue;
     if (rec.head !== head) return null; // head changed since: the skew no longer applies
-    return rec.decision === "skew" || rec.decision === "cap" ? rec : null;
+    return ROUTED_DECISIONS.has(rec.decision) ? rec : null;
   }
   return null;
 }
@@ -237,10 +267,15 @@ export function replayableSkewRoute(
 
 /** The `failingChecksList` handed to the fix-ci agent (and quoted by the escalation question). */
 export function skewFixBrief(rec: EvictionRecord, base: string): string {
+  if (rec.decision === "manual") {
+    return `A person removed this PR from the merge queue${rec.excerpt !== "" ? ` (${rec.excerpt})` : ""}. The merge loop does not re-queue a PR a person dequeued. Re-queue it yourself, or reply to retry once it may land.`;
+  }
   const why =
     rec.decision === "skew"
       ? "failed on the merge queue's merge_group commit on two consecutive enqueues while this PR's own head is green — a skew against the base branch"
-      : `evicted from the merge queue ${EVICTION_CYCLE_CAP} times without a head change`;
+      : rec.decision === "own-failure"
+        ? "failed on the merge queue's merge_group commit, and the failure is this PR's own (the check also fails on its head, or the log names its changed files)"
+        : "evicted from the merge queue repeatedly without a fix round, exhausting the merge retry budget";
   const lines = [
     `${rec.checks.join(", ") || "merge group"} — ${why}.`,
     `Merge or rebase the latest \`${base}\` into this branch, reproduce the failure on the merged tree, and fix it (e.g. renumber a migration whose prefix \`${base}\` now also uses).`,
@@ -261,6 +296,8 @@ export function mergeGroupWaitReason(rows: readonly AuditRow[], head: string | n
     if (rec.decision === "skew") return `merge_group_skew(${checks})`;
     if (rec.decision === "cap") return `merge_group_evicted_cap(${checks})`;
     if (rec.decision === "innocent") return `merge_group_batchmate_failed(${checks})`;
+    if (rec.decision === "own-failure") return `merge_group_own_failure(${checks})`;
+    if (rec.decision === "manual") return "merge_queue_removed_manually";
     return `merge_group_failed(${checks})`;
   }
   return null;
@@ -290,8 +327,45 @@ export function recordMergeGroupEviction(
   ports: EvictionPorts,
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,
-): Promise<{ decision: EvictionDecision; record: EvictionRecord } | null> {
-  return withEvictionLock(ports.lockKey, () => recordMergeGroupEvictionLocked(ports, st, since));
+  cap: number = EVICTION_CYCLE_CAP,
+): Promise<EvictionOutcome | null> {
+  return withEvictionLock(ports.lockKey, () => recordMergeGroupEvictionLocked(ports, st, since, cap));
+}
+
+/** A classified eviction. `fresh` is false when the same queue drop was already recorded (a retried
+ *  classification) — side effects such as a PR comment must only fire on a fresh one. */
+export interface EvictionOutcome {
+  decision: EvictionDecision;
+  record: EvictionRecord;
+  fresh: boolean;
+  failures: readonly MergeGroupFailure[];
+}
+
+/** Record a PERSON's removal of the PR from the merge queue (issue #1465) as a `manual` decision, so
+ *  the waiting_merge pass escalates instead of re-queueing. Idempotent per removal event. */
+export function recordManualRemoval(
+  ports: Pick<EvictionPorts, "lockKey" | "readRows" | "insert">,
+  head: string | null,
+  removal: { createdAt: string; actorLogin: string; reason: string },
+): Promise<EvictionOutcome | null> {
+  return withEvictionLock(ports.lockKey, async () => {
+    if (head === null || head === "") return null;
+    const group = `removal:${removal.createdAt}`;
+    const rows = await ports.readRows();
+    const seen = evictionAlreadyRecorded(rows, group);
+    if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: [] };
+    const who = removal.actorLogin !== "" ? `removed by @${removal.actorLogin}` : "removed manually";
+    const record: EvictionRecord = {
+      group,
+      head,
+      checks: [],
+      attribution: "unattributed",
+      decision: "manual",
+      excerpt: removal.reason !== "" ? `${who}, reason: ${removal.reason}` : who,
+    };
+    await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
+    return { decision: "manual", record, fresh: true, failures: [] };
+  });
 }
 
 const evictionChains = new Map<string, Promise<unknown>>();
@@ -314,7 +388,8 @@ async function recordMergeGroupEvictionLocked(
   ports: EvictionPorts,
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,
-): Promise<{ decision: EvictionDecision; record: EvictionRecord } | null> {
+  cap: number,
+): Promise<EvictionOutcome | null> {
   const head = st.headRefOid;
   if (head === null || head === "") return null;
   const got = await ports.fetchFailures(since);
@@ -322,7 +397,7 @@ async function recordMergeGroupEvictionLocked(
   const rows = await ports.readRows();
   // Idempotent per enqueue: a retried pass over the same queue drop re-reports, never re-counts.
   const seen = evictionAlreadyRecorded(rows, got.group);
-  if (seen !== null) return { decision: seen.decision, record: seen };
+  if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: got.failures };
   const prFiles = (await ports.prFiles()) ?? [];
   const attribution = attributeFailure({
     failures: got.failures,
@@ -330,8 +405,8 @@ async function recordMergeGroupEvictionLocked(
     otherPrFiles: prFiles.length > 0 ? await ports.otherPrFiles() : [],
   });
   const headGreen = st.failingCheckNames.length === 0;
-  const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution });
+  const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution, ownFailing: st.failingCheckNames }, cap);
   const record = evictionRecord(head, got.failures, attribution, decision, got.group);
   await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
-  return { decision, record };
+  return { decision, record, fresh: true, failures: got.failures };
 }
