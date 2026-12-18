@@ -240,19 +240,20 @@ export async function loadMergeProtocol(repo: string, token: string): Promise<Me
 export async function loadMergeProtocolChecked(
   repo: string,
   token: string,
-  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
+  fetchFile: (repo: string, path: string, token: string, opts?: { signal?: AbortSignal }) => Promise<string | null> = fetchRepoFileStrict,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<MergeProtocol | null> {
   const hit = cache.get(repo);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.protocol;
 
   let protocol = DEFAULT_MERGE_PROTOCOL;
   try {
-    const agents = await fetchFile(repo, "AGENTS.md", token);
+    const agents = await fetchFile(repo, "AGENTS.md", token, opts);
     const block = agents ? extractProtocolBlock(agents) : null;
     if (block !== null) {
       protocol = parseMergeProtocol(parseJsonLoose(block));
     } else {
-      const json = await fetchFile(repo, ".github/merge-protocol.json", token);
+      const json = await fetchFile(repo, ".github/merge-protocol.json", token, opts);
       if (json !== null) protocol = parseMergeProtocol(parseJsonLoose(json));
     }
   } catch {

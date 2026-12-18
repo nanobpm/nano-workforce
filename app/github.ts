@@ -59,7 +59,8 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
       "gh",
       args,
       // `timeout` (0 = none) kills a hung `gh` so a bounded caller's deadline is actually enforced.
-      { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0 },
+      // `signal` (issue #1246) kills the child when a bounded caller abandons the read.
+      { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, ...(opts.signal ? { signal: opts.signal } : {}) },
       (err, stdout, stderr) => {
         recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
         // A GithubReadError carries the timeout signal (issue #1183) so the shared classifier can
@@ -79,6 +80,8 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
 export interface GhCallOpts {
   readonly site: string;
   readonly timeoutMs?: number;
+  /** Kills the child when a bounded caller abandons the read (issue #1246). */
+  readonly signal?: AbortSignal;
 }
 
 /** Record one `gh` call for quota attribution (issue #1345). The cost comes from a GraphQL response's
@@ -106,15 +109,24 @@ export function ghGraphqlCost(args: readonly string[], stdout: string): number |
   return graphqlCostOfText(included ? parseGhIncludeOutput(stdout).body : stdout);
 }
 
+/** The fetch `signal` for a bounded read: a timeout, a caller's abort, both (`AbortSignal.any`), or none. */
+function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortSignal } {
+  const parts = [...(timeoutMs > 0 ? [AbortSignal.timeout(timeoutMs)] : []), ...(signal ? [signal] : [])];
+  if (parts.length === 0) return {};
+  return { signal: parts.length === 1 ? parts[0] : AbortSignal.any(parts) };
+}
+
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
-async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
+  const timeoutMs = opts.timeoutMs ?? 0;
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
-      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")) });
+      const timedOut = !!err && "killed" in err && err.killed === true && timeoutMs > 0;
+      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")), timedOut });
     });
   });
 }
@@ -2595,14 +2607,14 @@ export async function fetchPrHead(
   repo: string,
   number: number | string,
   token: string,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null } | null> {
   // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
   // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
   // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
   const timeoutMs = opts.timeoutMs ?? 0;
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs });
+    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null };
     const owner = j.headRepositoryOwner?.login;
@@ -2613,7 +2625,7 @@ export async function fetchPrHead(
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    ...fetchSignal(timeoutMs, opts.signal),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2632,6 +2644,7 @@ export async function fetchBranchHead(
   repo: string,
   branch: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<string | null> {
   // Honor the documented no-transport contract at this public boundary, exactly like the sibling
   // readers `fetchPrHead`/`fetchPrBase`: with no `gh` CLI and no token there is no usable transport,
@@ -2639,7 +2652,7 @@ export async function fetchBranchHead(
   // throws in that case for `ensureBaseBranch`'s callers, which treat a missing transport as a hard
   // failure; this wrapper's `Promise<string | null>` contract promises `null` instead.
   if (!(await useGh()) && !token) return null;
-  return branchHeadSha(repo, branch, token);
+  return branchHeadSha(repo, branch, token, undefined, opts.signal);
 }
 
 /** The branch head SHA, or `null` ONLY when a successful read found no such ref (404) — issue #1198's
@@ -3050,6 +3063,11 @@ export interface MergeOptions {
    * the PR head moved since — gh `--match-head-commit`, REST `sha` — so a later, unreviewed head
    * can never be landed by a check-then-merge race. The refusal surfaces as a transient `retry`. */
   expectedHeadSha?: string;
+  /** Transport deadline (issue #1246): the gh child is killed / the REST request aborted past it.
+   * The merge worker calls this inside its dependency lock, so a hung call must never hold that lock.
+   * An expired call answers an UNCERTAIN `blocked` (GitHub may have accepted it), so the caller
+   * keeps its write-ahead reservation outstanding until the outcome is reconciled. Absent = unbounded. */
+  timeoutMs?: number;
 }
 export interface MergeResult {
   outcome: "merged" | "queued" | "blocked" | "retry";
@@ -3104,10 +3122,18 @@ export async function confirmMergedOnGitHub(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
+  // `timeoutMs` (issue #1246 review) bounds the whole read — the gh child is killed / the fetch (and
+  // its body read) aborted — so a hung confirmation can't pin the caller's write fence. Expired → null.
+  const { timeoutMs } = opts;
+  if (timeoutMs !== undefined && timeoutMs <= 0) return null;
   try {
     if (await useGh()) {
-      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], { site: "github.confirm-merged-on-git-hub" });
+      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], {
+        site: "github.confirm-merged-on-git-hub",
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const v = JSON.parse(out) as { state?: string; mergedAt?: string | null };
       const view = { state: v.state ?? null, mergedAt: v.mergedAt ?? null };
@@ -3116,6 +3142,7 @@ export async function confirmMergedOnGitHub(
     }
     if (!token) return null;
     const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.confirm-merged-on-git-hub",
+      ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) return null;
@@ -3136,8 +3163,12 @@ async function verifiedMergeOutcome(
   number: number | string,
   token: string,
   detail: string,
+  deadlineAt?: number,
 ): Promise<MergeResult> {
-  if ((await confirmMergedOnGitHub(repo, number, token)) === true) return { outcome: "merged", detail };
+  // The confirmation shares the merge call's ONE deadline (issue #1246 review): only the remaining
+  // budget is spent, and an expired budget reads as unconfirmed → `queued` (reservation kept).
+  const opts = deadlineAt === undefined ? {} : { timeoutMs: deadlineAt - Date.now() };
+  if ((await confirmMergedOnGitHub(repo, number, token, opts)) === true) return { outcome: "merged", detail };
   return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
 }
 
@@ -3171,18 +3202,20 @@ async function mergePrUnfenced(
   opts: MergeOptions,
 ): Promise<MergeResult | null> {
   const methodFlag = `--${opts.method}`;
+  // ONE absolute deadline for the whole call, including post-merge confirmation (issue #1246 review).
+  const deadlineAt = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
   if (await useGh()) {
     const args = ["pr", "merge", String(number), "--repo", repo, methodFlag];
     if (opts.admin) args.push("--admin");
     if (opts.expectedHeadSha) args.push("--match-head-commit", opts.expectedHeadSha);
     try {
-      const out = await runGh(args, { site: "github.merge-pr" });
+      const out = await runGh(args, { site: "github.merge-pr", ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }) });
       // gh prints "… will be added to the merge queue" when the branch requires one.
       if (/merge queue/i.test(out)) return { outcome: "queued", detail: out.trim() };
       // A zero exit is NOT proof the PR landed (issue #1221): gh exits 0 when it enables auto-merge or
       // hands the PR to an external queue without saying "merge queue", and the loop then recorded a
       // terminal `merged` for a PR GitHub still reports OPEN (orphaning it). Verify before terminal.
-      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged");
+      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged", deadlineAt);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // A merge-queue-required branch surfaces as an error on older gh; treat as queued when the
@@ -3195,8 +3228,11 @@ async function mergePrUnfenced(
     }
   }
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, { site: "github.merge-pr",
+  let r: Response;
+  try {
+  r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, { site: "github.merge-pr",
     method: "PUT",
+    ...(opts.timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(opts.timeoutMs) }),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -3206,6 +3242,12 @@ async function mergePrUnfenced(
       opts.expectedHeadSha ? { merge_method: opts.method, sha: opts.expectedHeadSha } : { merge_method: opts.method },
     ),
   });
+  } catch (err) {
+    // An aborted (deadline) or failed transport is NOT a confirmed refusal: the PUT may have been
+    // applied before the error, so the answer is uncertain (issue #1246).
+    if (opts.timeoutMs === undefined) throw err;
+    return { outcome: "blocked", detail: `merge request did not complete within ${opts.timeoutMs} ms: ${err instanceof Error ? err.message : String(err)}`, uncertain: true };
+  }
   if (r.ok) {
     // A 2xx from the REST merge endpoint does not guarantee the PR has *landed*: the body's
     // `merged` flag is authoritative, and a merge-queue-required branch is enrolled (not merged)
@@ -3217,9 +3259,18 @@ async function mergePrUnfenced(
     // `merged: true` in the merge PUT's own response IS GitHub's confirmation that the merge commit
     // exists; anything else is verified against the live PR before a terminal `merged` (issue #1221).
     if (body.merged === true) return { outcome: "merged", detail: "merged" };
-    return await verifiedMergeOutcome(repo, number, token, "merge accepted");
+    return await verifiedMergeOutcome(repo, number, token, "merge accepted", deadlineAt);
   }
-  const detail = `github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim();
+  // The response BODY read shares the request's abort signal: a deadline that expires after the
+  // headers arrive rejects here, and must map to the same uncertain `blocked` as a transport abort.
+  let text: string;
+  try {
+    text = await r.text();
+  } catch (err) {
+    if (opts.timeoutMs === undefined) throw err;
+    return { outcome: "blocked", detail: `github ${r.status} ${r.statusText}: response body did not complete within ${opts.timeoutMs} ms: ${err instanceof Error ? err.message : String(err)}`, uncertain: true };
+  }
+  const detail = `github ${r.status} ${r.statusText}: ${text.slice(0, 300)}`.trim();
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
@@ -3260,11 +3311,11 @@ export async function fetchRepoFile(
 /** STRICT variant of {@link fetchRepoFile} for safety gates: `null` ONLY when the file is confirmed
  * absent (HTTP 404); any other failure — no usable transport, auth, rate limit, 5xx, network — THROWS,
  * so a caller can never mistake an unreadable authoritative descriptor for a missing one. */
-export async function fetchRepoFileStrict(repo: string, path: string, token: string): Promise<string | null> {
+export async function fetchRepoFileStrict(repo: string, path: string, token: string, opts: { signal?: AbortSignal } = {}): Promise<string | null> {
   const apiPath = `repos/${repo}/contents/${path}`;
   if (await useGh()) {
     try {
-      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"], { site: "github.fetch-repo-file-strict" });
+      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"], { site: "github.fetch-repo-file-strict", ...(opts.signal ? { signal: opts.signal } : {}) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isNotFoundMessage(msg)) return null;
@@ -3274,6 +3325,7 @@ export async function fetchRepoFileStrict(repo: string, path: string, token: str
   if (!token) throw new Error(`fetchRepoFileStrict ${repo}:${path}: no usable GitHub transport`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.fetch-repo-file-strict",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   if (r.status === 404) return null;
   if (!r.ok) {
@@ -3400,8 +3452,9 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
+  timeoutMs?: number,
 ): Promise<EnqueuePostAttempt> {
-  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment));
+  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment, timeoutMs));
 }
 
 async function enqueueViaCommentUnfenced(
@@ -3409,15 +3462,18 @@ async function enqueueViaCommentUnfenced(
   number: number | string,
   token: string,
   comment: string,
+  timeoutMs?: number,
 ): Promise<EnqueuePostAttempt> {
-  // Returns the posted comment's id (null when the transport answered without a readable one), or
+  // `timeoutMs` (issue #1246) bounds the post: the gh child is killed / the request aborted, so a
+  // caller inside a lock section is never held by a hung post (the outcome is reconciled from the
+  // posted comments, never assumed). Returns the posted comment's id (null when the transport answered without a readable one), or
   // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
   // it). The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
     // `-i` makes gh print the HTTP status line + headers (on failure too), so a secondary-limit
     // `Retry-After` reaches the classifier instead of being lost with stdout (review #1240).
-    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`], { site: "github.enqueue-via-comment" });
+    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`], { site: "github.enqueue-via-comment", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     if (r.ok) {
       const parsed = parseGhIncludeOutput(r.stdout);
       let id = Number.NaN;
@@ -3429,6 +3485,8 @@ async function enqueueViaCommentUnfenced(
       }
       return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
     }
+    // A killed (deadline) post is transient + uncertain: the caller reconciles it from the comments.
+    if (r.timedOut) return { ok: false, error: new GithubReadError(`comment post exceeded ${timeoutMs} ms`, { timedOut: true }) };
     return { ok: false, error: ghIncludeError(r.stdout, r.stderr) };
   }
   if (!token) return { ok: false, error: new GithubReadError("no GitHub transport available (configure gh or GITHUB_TOKEN)") };
@@ -3436,6 +3494,7 @@ async function enqueueViaCommentUnfenced(
   try {
     r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, { site: "github.enqueue-via-comment",
     method: "POST",
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -3483,7 +3542,7 @@ function isEpicBranch(branch: string): boolean {
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
  * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
  * `object.sha`) — only an explicit 404 proves absence. */
-async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number): Promise<string | null> {
+async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
   // raw name would, in the direct `fetch` URL, let a `#` start a fragment (and `?` a query) — the
@@ -3494,7 +3553,7 @@ async function branchHeadSha(repo: string, branch: string, token: string, timeou
   if (await useGh()) {
     try {
       // A bounded caller's `timeoutMs` kills a hung gh child; a kill is a non-404 failure → throws.
-      const out = await runGh(["api", apiPath], { site: "github.branch-head-sha", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+      const out = await runGh(["api", apiPath], { site: "github.branch-head-sha", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { object?: { sha?: string } };
       return requireRefSha(j, apiPath);
@@ -3508,7 +3567,7 @@ async function branchHeadSha(repo: string, branch: string, token: string, timeou
   if (!token) throw new Error(`no GitHub transport available to read ${apiPath}`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.branch-head-sha",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+    ...fetchSignal(timeoutMs ?? 0, signal),
   });
   if (r.status === 404) return null;
   if (!r.ok) throw await githubHttpErrorFrom(r);
