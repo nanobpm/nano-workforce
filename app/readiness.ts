@@ -796,14 +796,16 @@ export function newestPublishedVersion(pkg: string | undefined, releases: readon
 
 /** Parse a raw `gh api .../releases` payload (already JSON-decoded) into the minimal
  * {@link GithubRelease} list the resolver reads. Tolerant: non-array/malformed input yields `[]`,
- * so a bad provenance read degrades to "not ready", never a throw. Also accepts the `--paginate
+ * so a bad provenance read degrades to "not ready", never a throw. Draft releases are dropped. Also accepts the `--paginate
  * --slurp` shape — an array whose elements are themselves per-page arrays — flattening one level so
  * releases beyond the first 100 (the true lowest version that first carried a capability) are seen. */
 export function parseReleases(payload: unknown): GithubRelease[] {
   if (!Array.isArray(payload)) return [];
   const out: GithubRelease[] = [];
   const push = (r: unknown): void => {
-    if (!isRecord(r)) return;
+    // A draft release is unpublished (only visible to authenticated readers): it must never count as
+    // a published version — not for `capability` provenance, not for the `released` gate (#1495 review).
+    if (!isRecord(r) || r.draft === true) return;
     out.push({ tag: str(r.tag_name), body: str(r.body) });
   };
   for (const el of payload) {

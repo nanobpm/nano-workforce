@@ -1715,3 +1715,22 @@ test("#1493 a pr probe whose target never resolved (blank/fact-ref) raises at on
   const p = parseProbe({ kind: "pr", target: "open-1.pr", match: { prState: "merged" } }, { allowLateBoundTarget: true });
   await assertRejects(() => probeOnce(p, exec, {}), ProbeUnobservableError, "not a PR reference");
 });
+
+test("#1495 review: parseReleases drops DRAFT releases, so an unpublished tag never opens a release gate", async () => {
+  assertEquals(parseReleases([{ tag_name: "a@2.0.0", draft: true }, { tag_name: "a@1.0.0", draft: false }]).map((r) => r.tag), ["a@1.0.0"]);
+  const calls: string[] = [];
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 0, body: "" };
+    },
+    async run(command) {
+      calls.push(command);
+      if (command.includes("/releases")) return { code: 0, stdout: JSON.stringify([[{ tag_name: "@nanobpm/urban@0.105.0", draft: true }]]), stderr: "" };
+      if (command.includes("/compare/")) return { code: 0, stdout: "ahead\n", stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ state: "MERGED", mergedAt: "2026-12-17T07:10:00Z", mergeStateStatus: "UNKNOWN", isDraft: false, headRefOid: "h", mergeCommit: { oid: "abc" }, statusCheckRollup: [] }), stderr: "" };
+    },
+  };
+  const res = await probeOnce(parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released", package: "@nanobpm/urban" } }), exec, {});
+  assertEquals(res.ready, false, "a draft-only release is not a release");
+  assert(!calls.some((c) => c.includes("/compare/")), "no containment check against a draft tag");
+});

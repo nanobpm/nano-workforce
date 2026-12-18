@@ -4946,3 +4946,20 @@ test("#1335 a skipped enrollment's connector diagnostics never publish through a
   const plain = await compileOk({ name: "plain-agent-emits", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" }, emits: [{ name: "note", type: "string" }] }], edges: [] });
   assert(!plain.bpmn.includes('connectorOutcome = "skipped"'), "a non-enrolling agent's emits are unmasked");
 });
+
+test("#1495 review: a `wait[pr released]` emitted `releasedTag` reads the probe's releasedTag bind, not `detail`", async () => {
+  const graph = {
+    name: "release gate",
+    nodes: [
+      { id: "rel", kind: "wait", wait: { kind: "pr", target: "o/r#3", match: { prState: "released", package: "p" } }, emits: [{ name: "releasedTag", type: "string" }] },
+      { id: "issue", kind: "wait", wait: { kind: "issue", target: "o/r#9", match: { issueState: "closed-by-pr-merged" } } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" } },
+    ],
+    edges: [{ from: "rel.releasedTag", to: "after" }, { from: "issue", to: "after" }],
+  };
+  const r = await compileOk(graph);
+  const lifts = r.bpmn.match(/then releasedTag else null" target="releasedTag"/g) ?? [];
+  assertEquals(lifts.length, 1, "only the pr wait lifts releasedTag out of its probe loop");
+  assert(/then releasedTag else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit reads releasedTag");
+  assert(!/then detail else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit never reads diagnostic detail");
+});

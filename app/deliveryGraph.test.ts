@@ -3477,6 +3477,14 @@ test("#1031 a `merge: true` agent gated through `wait[pr, merged]` validates", (
   assertEquals(validateDeliveryGraph(mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }])), []);
 });
 
+test("#1495 review: a `merge: true` agent gated through `wait[pr, released]` validates (released implies merged)", () => {
+  const g = mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }]);
+  g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "released", package: "p" } } };
+  assertEquals(validateDeliveryGraph(g), []);
+  g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "released", package: "p" }, onTimeout: "continue" } };
+  hasCode(validateDeliveryGraph(g), "merge-edge-unguarded");
+});
+
 test("#1031 a `wait[pr]` gate that is NOT a merged match does not satisfy the rule", () => {
   const g = mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }]);
   g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "open" } } };

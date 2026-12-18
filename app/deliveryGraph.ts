@@ -2783,7 +2783,8 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
   return errors;
 }
 
-/** #1031: a `wait` config that gates on a PR having MERGED (`kind: "pr"`, `match.prState: "merged"`).
+/** #1031: a `wait` config that gates on a PR having MERGED (`kind: "pr"`, `match.prState: "merged"` or
+ * the stricter `"released"`, which implies merged).
  * It must fail CLOSED on timeout: `onTimeout: "continue"` routes a not-ready token straight past the
  * gate, releasing downstream work before the merge, so it does not count as a merge gate (#1033). */
 function isMergedPrWait(config: Record<string, unknown>): boolean {
@@ -2793,7 +2794,8 @@ function isMergedPrWait(config: Record<string, unknown>): boolean {
   const match = isRecord(config.match) ? config.match : undefined;
   const prState = match?.prState;
   // A blank/whitespace state normalises to the merged default, exactly as `parsePrCondition` does.
-  return prState === undefined || (typeof prState === "string" && ["", "merged"].includes(prState.trim()));
+  // `released` (#1493) implies merged — it is ready only once the merge commit ships in a release.
+  return prState === undefined || (typeof prState === "string" && ["", "merged", "released"].includes(prState.trim()));
 }
 
 /** Pass 4 (#548) — validate that every converge-connector / pr-wait node can resolve its target PR.
