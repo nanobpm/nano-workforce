@@ -145,6 +145,34 @@ test("re-plan of a finished issue clears stale plan_reviews rows", async () => {
   assertEquals(stores.plan_tasks.rows.length, 0);
 });
 
+// PR #1504 review: a restart must clear the prior incarnation's process_key atomically with the
+// `planning` reset, so a redelivered abandon job (foldAbandonedPlan's CAS on the OLD key) can't
+// mark the NEW run abandoned while createInstance is still pending.
+test("re-plan clears the stale process_key before createInstance returns", async () => {
+  const PLAN_KEY = "owner/repo#8";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  let keyDuringCreate: unknown = "unset";
+  const engine = {
+    createInstance: () => {
+      keyDuringCreate = stores.plans.rows[0].process_key;
+      return Promise.resolve({ processInstanceKey: "NEW-PI" });
+    },
+  } as any;
+  await startPlan(memData(stores), engine, {
+    repo: "owner/repo",
+    number: 8,
+    url: "https://github.com/owner/repo/issues/8",
+    planKey: PLAN_KEY,
+  }, "epic/x");
+  assertEquals(keyDuringCreate, null);
+  assertEquals(stores.plans.rows[0].process_key, "NEW-PI");
+});
+
 function memData(stores: Record<string, { rows: any[]; key: string }>) {
   return {
     table: withTrackingViews((name: string, key: string) =>

@@ -998,6 +998,10 @@ export async function startPlan(
     await table.update(parsed.planKey, {
       status: "planning",
       task_count: 0,
+      // Drop the prior incarnation's instance key atomically with the reset (PR #1504 review), as
+      // startFeature does: a redelivered job from the OLD instance (e.g. `foldAbandonedPlan`'s CAS
+      // on process_key) must not match the NEW run while createInstance is still pending.
+      process_key: null,
       issue_url: parsed.url,
       title,
       outcome: null,
