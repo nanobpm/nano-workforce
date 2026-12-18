@@ -303,3 +303,30 @@ test("#1499 review: a pending read is shared past the TTL until it settles; the 
   await list(slow);
   assert.equal(reads, 2);
 });
+
+test("#1499 review: a failed history request keeps its slot until its sibling request settles", async () => {
+  let pending = 0;
+  let peak = 0;
+  const releases: (() => void)[] = [];
+  const reader: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistory: async () => {
+      throw new Error("boom");
+    },
+    getAgentInstance: async () => {
+      pending += 1;
+      peak = Math.max(peak, pending);
+      await new Promise<void>((r) => releases.push(r));
+      pending -= 1;
+      return null;
+    },
+  };
+  const read = cachedAgentHistoryReader(1000, 1, () => 0);
+  const all = ["a", "b", "c"].map((k) => assert.rejects(read(reader, k)));
+  for (let i = 0; i < 50; i++) {
+    await new Promise((r) => setImmediate(r));
+    releases.shift()?.();
+  }
+  await Promise.all(all);
+  assert.equal(peak, 1, `outstanding engine requests ${peak}`);
+});

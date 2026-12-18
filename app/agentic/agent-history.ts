@@ -295,10 +295,16 @@ export async function readAgentHistory(
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
   };
 
-  const [rawRecords, summary] = await Promise.all([
+  // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the
+  // sibling engine request is still outstanding (#1499 review).
+  const [recordsResult, summaryResult] = await Promise.allSettled([
     reader.searchAgentInstanceHistory(agentInstanceKey, filter),
     reader.getAgentInstance(agentInstanceKey),
   ]);
+  if (recordsResult.status === "rejected") throw recordsResult.reason;
+  if (summaryResult.status === "rejected") throw summaryResult.reason;
+  const rawRecords = recordsResult.value;
+  const summary = summaryResult.value;
   const records = rawRecords.map(toWireRecord).sort((a, b) => {
     if (a.loopIteration !== b.loopIteration) return a.loopIteration - b.loopIteration;
     return a.historyItemKey.localeCompare(b.historyItemKey);
