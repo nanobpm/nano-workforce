@@ -21,14 +21,18 @@ function git(
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  input?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   // A cancelled check never starts a later stage (#1279 review): the caller's lock is gone.
   if (signal?.aborted) return Promise.resolve({ code: -1, stdout: "", stderr: "aborted" });
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, env, signal, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile("git", args, { cwd, env, signal, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === "number" ? err.code : -1) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
     });
+    // Paths go over stdin NUL-delimited (`--stdin -z`): raw bytes, never C-quoted or argv-bounded.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input ?? "");
   });
 }
 
@@ -47,7 +51,9 @@ export function mergeTreeVerdict(code: number): boolean | null {
  * PAT, App installation token) with HTTP Basic `x-access-token:<token>`; a `Bearer` header is
  * rejected for classic PATs, so a valid token read as an auth failure and over-serialised the pair.
  * When a token is given, host credential helpers are also cleared so a stale stored credential can't
- * shadow it, and any GIT_CONFIG_* entries already in the environment are preserved (appended to). */
+ * shadow it, and any GIT_CONFIG_* entries already in the environment are preserved (appended to).
+ * `http.extraHeader` is multi-valued, so an empty GitHub-scoped entry is appended first: it resets
+ * the list, dropping any inherited Authorization header that would otherwise be sent alongside ours. */
 export function authEnv(token: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: "0" };
   if (!token) return env;
@@ -56,11 +62,13 @@ export function authEnv(token: string, base: NodeJS.ProcessEnv = process.env): N
   const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
   return {
     ...env,
-    GIT_CONFIG_COUNT: String(n + 2),
+    GIT_CONFIG_COUNT: String(n + 3),
     [`GIT_CONFIG_KEY_${n}`]: "credential.helper",
     [`GIT_CONFIG_VALUE_${n}`]: "",
     [`GIT_CONFIG_KEY_${n + 1}`]: "http.https://github.com/.extraHeader",
-    [`GIT_CONFIG_VALUE_${n + 1}`]: `Authorization: Basic ${basic}`,
+    [`GIT_CONFIG_VALUE_${n + 1}`]: "",
+    [`GIT_CONFIG_KEY_${n + 2}`]: "http.https://github.com/.extraHeader",
+    [`GIT_CONFIG_VALUE_${n + 2}`]: `Authorization: Basic ${basic}`,
   };
 }
 
@@ -161,22 +169,26 @@ export async function mergeTreeClean(
   for (const ref of [a, b]) {
     if ((await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], dir, t(), undefined, signal)).code !== 0) return null;
   }
-  const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b], dir, t(), undefined, signal);
+  const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b], dir, t(), undefined, signal);
   const verdict = mergeTreeVerdict(res.code);
   if (verdict !== false) return verdict;
   // Issue #1427: a conflict confined to files the repo's .gitignore ignores (committed build output,
-  // generated artefacts) is regenerated, not hand-merged — it is not a real collision.
+  // generated artefacts) is regenerated, not hand-merged — it is not a real collision. A path must
+  // be ignored at BOTH heads, so the verdict is symmetric in (a, b): one side dropping an ignore rule
+  // keeps the conflict real whichever PR is scanned first.
   const paths = conflictedPaths(res.stdout);
   if (paths.length === 0) return false;
-  const ignored = await ignoredPaths(dir, a, paths, t, signal);
-  if (ignored === null) return false;
-  return paths.every((p) => ignored.has(p));
+  for (const ref of [a, b]) {
+    const ignored = await ignoredPaths(dir, ref, paths, t, signal);
+    if (ignored === null || !paths.every((p) => ignored.has(p))) return false;
+  }
+  return true;
 }
 
-/** Pure: the conflicted paths from `git merge-tree --write-tree --name-only --no-messages` output —
- * the first line is the tree OID, then one path per line until a blank line. */
+/** Pure: the conflicted paths from `git merge-tree --write-tree --name-only --no-messages -z` output —
+ * NUL-delimited raw paths (never C-quoted): the tree OID, then one path per entry until an empty one. */
 export function conflictedPaths(stdout: string): string[] {
-  const lines = stdout.split("\n");
+  const lines = stdout.split("\0");
   const out: string[] = [];
   for (const line of lines.slice(1)) {
     if (line === "") break;
@@ -220,16 +232,17 @@ async function ignoredPaths(
     }
     if (!any) return new Set();
     const res = await git(
-      ["-c", "core.excludesFile=/dev/null", `--work-tree=${work}`, "check-ignore", "--no-index", "--", ...paths],
+      ["-c", "core.excludesFile=/dev/null", `--work-tree=${work}`, "check-ignore", "--no-index", "--stdin", "-z"],
       dir,
       t(),
       undefined,
       signal,
+      paths.map((p) => `${p}\0`).join(""),
     );
     // check-ignore: 0 some ignored, 1 none ignored, anything else an error.
     if (res.code === 1) return new Set();
     if (res.code !== 0) return null;
-    return new Set(res.stdout.split("\n").filter((l) => l !== ""));
+    return new Set(res.stdout.split("\0").filter((l) => l !== ""));
   } finally {
     await rm(work, { recursive: true, force: true });
   }
