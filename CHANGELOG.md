@@ -1,3 +1,9 @@
+## [0.283.2](https://github.com/nanobpm/nano-workforce/compare/v0.283.1...v0.283.2) (2026-12-18)
+
+### Performance Improvements
+
+* **overlap:** yield parked leaders and cache overlap reads per poll pass ([#1513](https://github.com/nanobpm/nano-workforce/issues/1513)) ([ae134d4](https://github.com/nanobpm/nano-workforce/commit/ae134d4f877b0107571b579719102e115f116f60)), closes [#1416](https://github.com/nanobpm/nano-workforce/issues/1416)
+
 ## [0.283.1](https://github.com/nanobpm/nano-workforce/compare/v0.283.0...v0.283.1) (2026-12-18)
 
 ### Code Refactoring
