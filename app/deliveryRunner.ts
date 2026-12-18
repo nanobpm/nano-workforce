@@ -165,6 +165,48 @@ export function agentsFeedingConvergeConnector(graph: Pick<DeliveryGraph, "nodes
   return out;
 }
 
+/** Known deadlock guard (issue #1372, until the hold handoff ships): a hold-to-end agent step keeps
+ * its shared repo lock until the graph ends, so ANY agent step downstream of it that locks the SAME repo
+ * (e.g. `A → converge-merge → wait(merged) → B`) can never be granted once an exclusive request is
+ * queued (writer priority) — and A's hold is only released when B finishes. Reject that shape at submit
+ * with a clear validation error rather than ship a silent deadlock. */
+export function holdToEndDeadlocks(
+  graph: Pick<DeliveryGraph, "nodes" | "edges">,
+  holdToEnd: ReadonlySet<string>,
+  lockRepoByNodeId: ReadonlyMap<string, string | null>,
+): { path: string; message: string }[] {
+  const nodeFacts = deliveryNodeFacts(graph);
+  const next = new Map<string, Set<string>>();
+  for (const e of graph.edges ?? []) {
+    const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    const set = next.get(from) ?? new Set<string>();
+    set.add(String(e.to));
+    next.set(from, set);
+  }
+  const errors: { path: string; message: string }[] = [];
+  for (const a of holdToEnd) {
+    const repo = lockRepoByNodeId.get(a) ?? null;
+    if (repo === null) continue;
+    const seen = new Set<string>();
+    const stack = [...(next.get(a) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined || seen.has(id)) continue;
+      seen.add(id);
+      if (id !== a && lockRepoByNodeId.get(id) === repo) {
+        errors.push({
+          path: `nodes.${id}`,
+          message:
+            `repo-lock deadlock: agent step "${id}" locks ${repo} downstream of "${a}", which feeds a converge connector and holds its ${repo} lock until the graph ends; ` +
+            `a queued exclusive run would block "${id}" forever (issue #1372). Split the graph or target a different repository.`,
+        });
+      }
+      for (const n of next.get(id) ?? []) stack.push(n);
+    }
+  }
+  return errors;
+}
+
 /** The node-qualified repo-lock run key of a graph `agent` step (issue #1348) — the ONE derivation the
  * seed and the tests share. Scoped by the run key + element, so two steps of one graph hold separate
  * (shared) rows and never block each other. */
@@ -265,6 +307,8 @@ export async function prepareDeliveryGraph(
     resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
   );
   const holdToEnd = agentsFeedingConvergeConnector(graph);
+  const holdDeadlocks = holdToEndDeadlocks(graph, holdToEnd, lockRepoByNodeId);
+  if (holdDeadlocks.length > 0) return { ok: false, errors: holdDeadlocks };
   const nodeFacts = deliveryNodeFacts(graph);
   const nodeInputs: Record<string, NodeInput> = {};
   for (const node of graph.nodes) {

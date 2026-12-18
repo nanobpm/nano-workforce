@@ -233,6 +233,26 @@ test("PR #1363: an agent feeding a converge connector holds its lock to the grap
   assert(semantic.semanticBpmn.includes("holdToEnd = true"), "the release gate skips a hold-to-end step");
 });
 
+test("issue #1372: A → converge-merge → wait(merged) → B on one repo is rejected at submit (known hold-to-end deadlock)", async () => {
+  const graph: DeliveryGraph = {
+    name: "deadlock",
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } },
+      { id: "w", kind: "wait", wait: { kind: "pr", target: "o/r#1", match: { prState: "merged" } } },
+      { id: "b", kind: "agent", agent: { jobType: "senior:feature", prompt: "follow up" } },
+    ],
+    edges: [{ from: "a.pr", to: "cm" }, { from: "cm", to: "w" }, { from: "w", to: "b" }],
+  };
+  const r = await prepareDeliveryGraph(graph, { repository: REPO, baseBranch: "main", runKey: "rk" });
+  assert(!r.ok, "the deadlocking shape must fail fast");
+  assertEquals(r.errors.map((e) => e.path), ["nodes.b"]);
+  assert(r.errors[0].message.includes("repo-lock deadlock") && r.errors[0].message.includes("#1372"), r.errors[0].message);
+  // A repoless run takes no locks, so the same shape cannot deadlock and is accepted.
+  const repoless = await prepareDeliveryGraph(graph, { repoless: true, runKey: "rk" });
+  assert(repoless.ok, JSON.stringify(repoless));
+});
+
 test("PR #1363: a hold-to-end step keeps its lock after completing; the terminal poll releases it", async () => {
   await withApp(async (app) => {
     await app.engine.registerWorker("senior:feature", async () => ({ status: "done" }));
