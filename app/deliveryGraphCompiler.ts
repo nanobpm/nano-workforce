@@ -2160,12 +2160,16 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     // unmasked a downstream wait bound to it would probe the diagnostic instead of skipping. The metadata
     // itself stays node-local (CONNECTOR_RESULT_LOCAL_VARS) for progress. Issue #1335: a policy-carrying
     // agent (`converge`/`merge`) runs the same connector worker as its lowered enrollment, writing the
-    // same node-local metadata, so its emits are masked on an enrollment skip too.
+    // same node-local metadata, so an emit of that connector-owned metadata is masked on an enrollment
+    // skip too — but ONLY that metadata (PR #1443 review): the agent's own routing/data facts (e.g. a
+    // populated `approved`) must survive, or a no-default split would be left with no matching branch.
     const source = discardHumanValue
       ? "=null"
       : node.kind === "wait"
         ? `=if ${WAIT_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
-        : node.kind === "connector" || (node.kind === "agent" && agentEnrollmentTarget(node.agent) !== null)
+        : node.kind === "connector" || (node.kind === "agent" &&
+            agentEnrollmentTarget(node.agent) !== null &&
+            CONNECTOR_RESULT_LOCAL_VARS.some((v) => v === fact.name))
           ? `=if ${CONNECTOR_SKIPPED_FEEL} then null else ${guarded(factSourceVar(node.kind, fact)).slice(1)}`
           : guarded(factSourceVar(node.kind, fact));
     outputs.push({ source, target: `${el}_${fact.name}` });

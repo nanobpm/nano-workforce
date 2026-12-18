@@ -4879,7 +4879,7 @@ test("#1028 a skipped connector publishes null for its emits (no diagnostic leak
     name: "skip-connector-emits",
     nodes: [
       { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
-      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge-merge", payload: { pr: "impl.pr" } }, emits: [{ name: "connectorOutcome", type: "string" }, { name: "connectorDetail", type: "string" }] },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge-merge", payload: { pr: "impl.pr" } }, emits: [{ name: "connectorOutcome", type: "string" }, { name: "connectorDetail", type: "string" }, { name: "approved", type: "boolean" }] },
     ],
     edges: [{ from: "impl.pr", to: "conv" }],
   });
@@ -4930,7 +4930,7 @@ test("#1335 a skipped enrollment's connector diagnostics never publish through a
   const r = await compileOk({
     name: "skip-enrollment-emits",
     nodes: [
-      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, repository: "o/r", baseBranch: "main" }, emits: [{ name: "pr", type: "pr" }, { name: "connectorDetail", type: "string" }] },
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, repository: "o/r", baseBranch: "main" }, emits: [{ name: "pr", type: "pr" }, { name: "connectorDetail", type: "string" }, { name: "approved", type: "boolean" }] },
     ],
     edges: [],
   });
@@ -4939,6 +4939,10 @@ test("#1335 a skipped enrollment's connector diagnostics never publish through a
     r.bpmn.includes(`source='=if (is defined(connectorOutcome) and connectorOutcome = "skipped") then null else if (is defined(connectorDetail)) then connectorDetail else null' target="${el}_connectorDetail"`),
     "the skipped enrollment's connectorDetail publishes null",
   );
+  // PR #1443 review: only connector-owned metadata is masked — the agent's own routing/data facts
+  // (a populated `approved`, `pr`) survive a skipped enrollment so a no-default split still routes.
+  assert(r.bpmn.includes(`source="=if (is defined(approved)) then approved else null" target="${el}_approved"`), "a routing fact survives the enrollment skip");
+  assert(r.bpmn.includes(`source="=if (is defined(pr)) then pr else null" target="${el}_pr"`), "a data fact survives the enrollment skip");
   const plain = await compileOk({ name: "plain-agent-emits", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" }, emits: [{ name: "note", type: "string" }] }], edges: [] });
   assert(!plain.bpmn.includes('connectorOutcome = "skipped"'), "a non-enrolling agent's emits are unmasked");
 });
